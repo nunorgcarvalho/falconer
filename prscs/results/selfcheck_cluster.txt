@@ -1,0 +1,51 @@
+--- iter-100 ---
+--- iter-200 ---
+--- iter-100 ---
+--- iter-200 ---
+--- iter-100 ---
+--- iter-200 ---
+--- [1] iter-100 ---
+--- [2] iter-100 ---
+--- [1] iter-200 ---
+--- [1] iter-300 ---
+--- [2] iter-200 ---
+--- [2] iter-300 ---
+kernel: {'blas_threads': ['threadpoolctl', 'libscipy_openblas64_-8fb3d286.so', 'libscipy_openblas-b75cc656.so'], 'psd_c': True, 'dot_blas': "NumPy's CBLAS (scipy_cblas_dgemv64_)", 'rng_exact': True, 'quad_exact': True}
+ok   quadratic form: kernel BLAS calls == np.dot(np.dot(b.T, A), b), bit for bit
+     (rng_exact=True: normal/gamma variates drawn in the kernel)
+ok   MT19937 doubles == RandomState.random_sample
+ok   GIG draws == gigrnd.py, p=0.5 (6000 draws, same stream position)
+ok   GIG draws == gigrnd.py, p=1 (6000 draws, same stream position)
+ok   GIG draws == gigrnd.py, p=-0.5 (6000 draws, same stream position)
+ok   GIG draws == gigrnd.py, p=0 (6000 draws, same stream position)
+ok   GIG draws == gigrnd.py, p=2.5 (6000 draws, same stream position)
+ok   LD blocks == parse_ldblk, chr21 (5 blocks: subset, flipped, SVD-projected; kernel, 1 thread)
+ok   LD blocks == parse_ldblk, chr21 (5 blocks: subset, flipped, SVD-projected; kernel, 3 threads)
+ok   LD blocks == parse_ldblk, chr21 (5 blocks: subset, flipped, SVD-projected; SciPy calls)
+ok   LD blocks == parse_ldblk, chr22 (3 blocks: subset, flipped, SVD-projected; kernel, 1 thread)
+ok   LD blocks == parse_ldblk, chr22 (3 blocks: subset, flipped, SVD-projected; kernel, 3 threads)
+ok   LD blocks == parse_ldblk, chr22 (3 blocks: subset, flipped, SVD-projected; SciPy calls)
+ok   parse_sumstats == parse_genet.py, BETA_SE (473 SNPs: alleles, flips, effects bit for bit)
+ok   parse_sumstats == parse_genet.py, BETA_P (482 SNPs: alleles, flips, effects bit for bit)
+ok   parse_sumstats == parse_genet.py, OR_P (473 SNPs: alleles, flips, effects bit for bit)
+ok   parse_sumstats == parse_genet.py, OR_SE (482 SNPs: alleles, flips, effects bit for bit)
+ok   sampler == mcmc_gtb.py for --seed, case auto {} -- 2 files byte-identical
+ok   sampler == mcmc_gtb.py for --seed, case phi {'phi': 0.01} -- 2 files byte-identical
+ok   sampler == mcmc_gtb.py for --seed, case ab {'a': 1.5, 'b': 1.0, 'write_psi': 'TRUE'} -- 4 files byte-identical
+ok   sampler == mcmc_gtb.py for --seed, case ablt1 {'a': 0.3, 'b': 0.5, 'beta_std': 'TRUE'} -- 2 files byte-identical
+ok   sampler == mcmc_gtb.py for --seed, case pst {'write_pst': 'TRUE', 'thin': 5, 'n_iter': 40, 'n_burnin': 10, 'write_psi': 'TRUE'} -- 4 files byte-identical
+ok   sampler == mcmc_gtb.py for --seed, case a1 {'a': 0.5, 'b': 0.5, 'phi': 0.0001} -- 2 files byte-identical
+ok   3 threads, 2 chromosomes at once == 1 thread -- 2 files byte-identical
+ok   2 traits x 2 phi values x 2 chromosomes in one run (8 chains, 4 threads) == separate runs -- 8 output files
+ok   --stream=c == --stream=numpy (kernel generators are bit-identical to NumPy here)
+ok   4102 SNPs on one chromosome: 5 threads (GIG set-ups as parallel tasks) == 1 thread -- 2 files byte-identical
+ok   4102 SNPs on one chromosome: == mcmc_gtb.py (--stream=numpy) -- 2 files byte-identical
+ok   4102 SNPs on one chromosome: == mcmc_gtb.py (--stream=c, 5 threads) -- 2 files byte-identical
+ok   --linalg=fast agrees with --linalg=exact (max relative difference 0.0e+00, 212 of 212 printed values identical)
+ok   the default is --linalg=fast
+note default mode on the 4102-SNP chromosome (blocked Cholesky in use) vs --linalg=exact: 2 files byte-identical
+ok   LD block whose gesdd SVD fails: redone with gesvd (max difference 1.3e-15); --svd_fallback=FALSE stops like PRS-CS
+ok   --count_kept: posterior mean rescaled by 7/8 relative to PRS-CS (n_iter=40, n_burnin=10, thin=4)
+ok   posterior means track simulated effects (r = 0.788; marginal effects r = 0.516)
+
+34 checks, 0 failed

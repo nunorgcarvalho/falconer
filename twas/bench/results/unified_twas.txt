@@ -1,0 +1,14 @@
+=== TWAS, 20 traits: FUSION-exact weights (A) vs unified engine (B), lasso+top1+enet
+gene-trait tests: A 6218, B 6198, in both 6198
+TWAS.Z: correlation 0.98531; |difference| median 0.065, 95th pct 2.436, max 26.691; same model chosen in 81.6%
+  where the same model is chosen: correlation 0.99837, median |difference| 0.030
+significant (Bonferroni per trait): A 3910, B 3866, both 3761
+A: causal gene-trait pairs 160, tested 125, significant 111; mean chi2 at causal genes 493.56; non-causal significant 3799
+B: causal gene-trait pairs 160, tested 124, significant 110; mean chi2 at causal genes 502.14; non-causal significant 3756
+=== TWAS, 20 traits: FUSION-exact weights, 3 models (A) vs unified engine, all five models (B)
+gene-trait tests: A 6218, B 6198, in both 6198
+TWAS.Z: correlation 0.97626; |difference| median 0.260, 95th pct 4.065, max 22.832; same model chosen in 45.5%
+  where the same model is chosen: correlation 0.99944, median |difference| 0.001
+significant (Bonferroni per trait): A 3910, B 3878, both 3641
+A: causal gene-trait pairs 160, tested 125, significant 111; mean chi2 at causal genes 493.56; non-causal significant 3799
+B: causal gene-trait pairs 160, tested 124, significant 110; mean chi2 at causal genes 503.71; non-causal significant 3768

@@ -1,0 +1,7 @@
+PKG_CFLAGS = $(SHLIB_OPENMP_CFLAGS)
+PKG_LIBS = $(SHLIB_OPENMP_CFLAGS) $(LAPACK_LIBS) $(BLAS_LIBS) $(FLIBS)
+
+# the numerical kernels rely on -O3 (R's default flags come after PKG_CFLAGS, so it is appended
+# here) and on multiplications and additions never being fused (tie-preserving products)
+%.o: %.c
+	$(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) -O3 -ffp-contract=off -c $< -o $@

@@ -1,0 +1,13 @@
+CACNA1I    p= 413  h2 profile 0.48738  GCTA-style 0.48736  | incremental vs from-scratch log posterior: max diff 4.5e-13
+           blocked sampler vs long chains: median 0.013, max 0.029 (8 seeds; mean model size 35-131); the two long chains differ by 0.013;  6.45 s per chain vs 78.1 s
+CHKB       p= 298  h2 profile 0.07575  GCTA-style 0.07569  | incremental vs from-scratch log posterior: max diff 2.3e-13
+           blocked sampler vs long chains: median 0.048, max 0.107 (8 seeds; mean model size 13-86); the two long chains differ by 0.028;  1.61 s per chain vs 16.7 s
+CPT1B      p= 304  h2 profile 0.34601  GCTA-style 0.34598  | incremental vs from-scratch log posterior: max diff 2.3e-13
+           blocked sampler vs long chains: median 0.004, max 0.008 (8 seeds; mean model size 3-3); the two long chains differ by 0.003;  0.04 s per chain vs 1.1 s
+GP1BB      p= 597  h2 profile 0.09390  GCTA-style 0.09384  | incremental vs from-scratch log posterior: max diff 2.3e-13
+           blocked sampler vs long chains: median 0.019, max 0.034 (8 seeds; mean model size 3-5); the two long chains differ by 0.011;  0.08 s per chain vs 3.2 s
+H1F0       p= 420  h2 profile 0.22901  GCTA-style 0.22896  | incremental vs from-scratch log posterior: max diff 2.3e-13
+           blocked sampler vs long chains: median 0.012, max 0.087 (8 seeds; mean model size 3-32); the two long chains differ by 0.008;  0.23 s per chain vs 2.4 s
+TRABD      p= 401  h2 profile 0.00000  GCTA-style -0.02214  | incremental vs from-scratch log posterior: max diff 2.3e-13
+           blocked sampler vs long chains: median 0.031, max 0.152 (8 seeds; mean model size 2-14); the two long chains differ by 0.012;  0.08 s per chain vs 1.7 s
+OK

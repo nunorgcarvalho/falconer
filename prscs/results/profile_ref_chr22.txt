@@ -1,0 +1,14 @@
+chromosome 22: 17278 SNPs, 24 blocks (median 741, max 1197 SNPs)
+step                                    seconds  per 1000 iter
+parse_ref                                  1.10
+parse_bim                                  0.95
+parse_sumstats                             8.38
+parse_ldblk                               13.61
+mcmc: ld + diag                          0.0564           56.4   (7% of an iteration)
+mcmc: cholesky                           0.2939          293.9   (35% of an iteration)
+mcmc: triangular solves                  0.0370           37.0   (4% of an iteration)
+mcmc: quadratic form                     0.0135           13.5   (2% of an iteration)
+mcmc: sigma, delta (python sum)          0.0315           31.5   (4% of an iteration)
+mcmc: psi (gigrnd loop)                  0.3906          390.6   (47% of an iteration)
+mcmc: phi                                0.0153           15.3   (2% of an iteration)
+set-up 24.0 s; one iteration 0.838 s; default run (1000 iterations) ~ 862 s

@@ -1,0 +1,28 @@
+# panel built with sim/build_ldref.py, prostate cancer, chromosome 22
+{'blas_threads': ['threadpoolctl', 'libscipy_openblas64_-8fb3d286.so', 'libscipy_openblas-b75cc656.so'], 'psd_c': True, 'dot_blas': "NumPy's CBLAS (scipy_cblas_dgemv64_)", 'rng_exact': True, 'quad_exact': True}
+PRS-CS: parse 10.2 s, parse_ldblk 13.5 s (17231 SNPs, 24 blocks)
+fastprscs: parse 1.0 s; SNPs, alleles, flips, frequencies, standardised effects identical: True
+fastprscs LD blocks (kernel, 1 thread): 9.0 s; bit-identical to parse_ldblk: True (24 blocks, 13649725 matrix entries)
+fastprscs LD blocks (kernel, 8 threads): 2.4 s; bit-identical to parse_ldblk: True (24 blocks, 13649725 matrix entries)
+fastprscs LD blocks (SciPy calls): 7.3 s; bit-identical to parse_ldblk: True (24 blocks, 13649725 matrix entries)
+# panel built with sim/build_ldref.py, trait t5 (OR/P layout, 3% of SNPs missing), chromosome 16
+{'blas_threads': ['threadpoolctl', 'libscipy_openblas64_-8fb3d286.so', 'libscipy_openblas-b75cc656.so'], 'psd_c': True, 'dot_blas': "NumPy's CBLAS (scipy_cblas_dgemv64_)", 'rng_exact': True, 'quad_exact': True}
+PRS-CS: parse 14.0 s, parse_ldblk 35.2 s (35055 SNPs, 54 blocks)
+fastprscs: parse 1.5 s; SNPs, alleles, flips, frequencies, standardised effects identical: True
+fastprscs LD blocks (kernel, 1 thread): 17.3 s; bit-identical to parse_ldblk: True (54 blocks, 25818109 matrix entries)
+fastprscs LD blocks (kernel, 8 threads): 4.6 s; bit-identical to parse_ldblk: True (54 blocks, 25818109 matrix entries)
+fastprscs LD blocks (SciPy calls): 13.9 s; bit-identical to parse_ldblk: True (54 blocks, 25818109 matrix entries)
+# official ldblk_1kg_eur, prostate cancer, chromosome 21
+{'blas_threads': ['threadpoolctl', 'libscipy_openblas64_-8fb3d286.so', 'libscipy_openblas-b75cc656.so'], 'psd_c': True, 'dot_blas': "NumPy's CBLAS (scipy_cblas_dgemv64_)", 'rng_exact': True, 'quad_exact': True}
+PRS-CS: parse 9.5 s, parse_ldblk 12.8 s (15854 SNPs, 24 blocks)
+fastprscs: parse 1.0 s; SNPs, alleles, flips, frequencies, standardised effects identical: True
+fastprscs LD blocks (kernel, 1 thread): 8.9 s; bit-identical to parse_ldblk: True (24 blocks, 11868752 matrix entries)
+fastprscs LD blocks (kernel, 8 threads): 3.0 s; bit-identical to parse_ldblk: True (24 blocks, 11868752 matrix entries)
+fastprscs LD blocks (SciPy calls): 7.1 s; bit-identical to parse_ldblk: True (24 blocks, 11868752 matrix entries)
+# official ldblk_1kg_eur, trait t4, chromosome 22
+{'blas_threads': ['threadpoolctl', 'libscipy_openblas64_-8fb3d286.so', 'libscipy_openblas-b75cc656.so'], 'psd_c': True, 'dot_blas': "NumPy's CBLAS (scipy_cblas_dgemv64_)", 'rng_exact': True, 'quad_exact': True}
+PRS-CS: parse 9.5 s, parse_ldblk 12.0 s (15896 SNPs, 24 blocks)
+fastprscs: parse 1.1 s; SNPs, alleles, flips, frequencies, standardised effects identical: True
+fastprscs LD blocks (kernel, 1 thread): 8.5 s; bit-identical to parse_ldblk: True (24 blocks, 11641568 matrix entries)
+fastprscs LD blocks (kernel, 8 threads): 3.1 s; bit-identical to parse_ldblk: True (24 blocks, 11641568 matrix entries)
+fastprscs LD blocks (SciPy calls): 7.1 s; bit-identical to parse_ldblk: True (24 blocks, 11641568 matrix entries)

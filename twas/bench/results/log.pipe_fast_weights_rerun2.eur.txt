@@ -1,0 +1,8 @@
+440 phenotypes: 313 with weights, 127 skipped; 175.3s wall, 1341.0s in model fitting
+genes: 313 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    8.28e-13
+  worst cv.rsq     2.66e-15
+  worst enet       1.18e-12
+  worst lasso      3.32e-15
+  worst top1       2.28e-16

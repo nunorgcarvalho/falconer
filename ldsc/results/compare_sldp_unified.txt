@@ -1,0 +1,14 @@
+# fastsldp with the LD Score regression heritability (default) vs the original SLDP, 4 simulated traits x 20 annotations
+LD Score regression: h2g = 0.3379 (se 0.0068), intercept = 1.1711
+trait 1: original SLDP vs unified (LDSC h2):  h2g 0.4079 -> 0.3379;  corr(z) 0.99958, max |dz| 0.101;  corr(mu) 0.99975;  top annot TF1.R z=4.89 -> TF1.R z=4.89
+LD Score regression: h2g = 0.2439 (se 0.0061), intercept = 1.0282
+trait 2: original SLDP vs unified (LDSC h2):  h2g 0.2554 -> 0.2439;  corr(z) 0.99998, max |dz| 0.022;  corr(mu) 0.99998;  top annot TF2.R z=4.89 -> TF2.R z=4.89
+LD Score regression: h2g = 0.2952 (se 0.0072), intercept = 1.0347
+trait 3: original SLDP vs unified (LDSC h2):  h2g 0.3160 -> 0.2952;  corr(z) 0.99988, max |dz| 0.032;  corr(mu) 0.99990;  top annot TF15.R z=-1.69 -> TF15.R z=-1.66
+LD Score regression: h2g = 0.4145 (se 0.0102), intercept = 1.0243
+trait 4: original SLDP vs unified (LDSC h2):  h2g 0.4319 -> 0.4145;  corr(z) 0.99994, max |dz| 0.020;  corr(mu) 0.99996;  top annot TF17.R z=-2.07 -> TF17.R z=-2.08
+trait	h2	N	directional_annot	rf
+1	0.4251094017890158	379293.0	TF1	0.05
+2	0.28412262739581196	273129.0	TF2	0.05
+3	0.3455572923294905	211763.0	none	0.0
+4	0.4942211599403716	146793.0	none	0.0

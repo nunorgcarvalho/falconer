@@ -1,0 +1,173 @@
+## TWAS (PRAD, 1 process) vs FUSION.assoc_test.R
+PRAD.chr1	OK	rows=561 cells=10098 identical=10095 rounding_ties=3 beyond_tolerance=0 max_rel_diff_of_ties=5.4e-05
+PRAD.chr2	OK	rows=390 cells=7020 identical=7017 rounding_ties=3 beyond_tolerance=0 max_rel_diff_of_ties=5.4e-05
+PRAD.chr3	OK	rows=324 cells=5832 identical=5828 rounding_ties=4 beyond_tolerance=0 max_rel_diff_of_ties=4.1e-05
+PRAD.chr4	OK	rows=267 cells=4806 identical=4804 rounding_ties=2 beyond_tolerance=0 max_rel_diff_of_ties=2.0e-05
+PRAD.chr5	OK	rows=311 cells=5598 identical=5597 rounding_ties=1 beyond_tolerance=0 max_rel_diff_of_ties=7.3e-05
+PRAD.chr6	OK	rows=272 cells=4896 identical=4892 rounding_ties=4 beyond_tolerance=0 max_rel_diff_of_ties=2.8e-05
+PRAD.chr7	OK	rows=298 cells=5364 identical=5363 rounding_ties=1 beyond_tolerance=0 max_rel_diff_of_ties=1.1e-05
+PRAD.chr8	OK	rows=213 cells=3834 identical=3833 rounding_ties=1 beyond_tolerance=0 max_rel_diff_of_ties=1.3e-05
+PRAD.chr9	OK	rows=201 cells=3618 identical=3614 rounding_ties=4 beyond_tolerance=0 max_rel_diff_of_ties=2.0e-04
+PRAD.chr10	OK	rows=273 cells=4914 identical=4913 rounding_ties=1 beyond_tolerance=0 max_rel_diff_of_ties=9.9e-05
+PRAD.chr11	OK	rows=301 cells=5418 identical=5415 rounding_ties=3 beyond_tolerance=0 max_rel_diff_of_ties=3.7e-05
+PRAD.chr12	OK	rows=267 cells=4806 identical=4805 rounding_ties=1 beyond_tolerance=0 max_rel_diff_of_ties=8.9e-05
+PRAD.chr13	OK	rows=113 cells=2034 identical=2032 rounding_ties=2 beyond_tolerance=0 max_rel_diff_of_ties=9.3e-05
+PRAD.chr14	OK	rows=162 cells=2916 identical=2916 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+PRAD.chr15	OK	rows=193 cells=3474 identical=3473 rounding_ties=1 beyond_tolerance=0 max_rel_diff_of_ties=9.1e-05
+PRAD.chr16	OK	rows=200 cells=3600 identical=3600 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+PRAD.chr17	OK	rows=284 cells=5112 identical=5109 rounding_ties=3 beyond_tolerance=0 max_rel_diff_of_ties=8.9e-05
+PRAD.chr18	OK	rows=86 cells=1548 identical=1547 rounding_ties=1 beyond_tolerance=0 max_rel_diff_of_ties=4.4e-05
+PRAD.chr19	OK	rows=320 cells=5760 identical=5757 rounding_ties=3 beyond_tolerance=0 max_rel_diff_of_ties=5.5e-05
+PRAD.chr20	OK	rows=128 cells=2304 identical=2304 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+PRAD.chr21	OK	rows=61 cells=1098 identical=1098 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+PRAD.chr22	OK	rows=157 cells=2826 identical=2825 rounding_ties=1 beyond_tolerance=0 max_rel_diff_of_ties=4.4e-05
+PRAD.chr6.MHC	OK	rows=37 cells=666 identical=665 rounding_ties=1 beyond_tolerance=0 max_rel_diff_of_ties=7.0e-04
+## TWAS 8 processes vs 1 process (byte comparison)
+done
+## 50-trait run: traits sim1, sim2 vs FUSION
+sim1.chr1	OK	rows=561 cells=10098 identical=10098 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr2	OK	rows=390 cells=7020 identical=7020 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr3	OK	rows=324 cells=5832 identical=5832 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr4	OK	rows=267 cells=4806 identical=4806 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr5	OK	rows=311 cells=5598 identical=5598 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr6	OK	rows=272 cells=4896 identical=4896 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr7	OK	rows=298 cells=5364 identical=5364 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr8	OK	rows=213 cells=3834 identical=3834 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr9	OK	rows=201 cells=3618 identical=3618 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr10	OK	rows=273 cells=4914 identical=4914 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr11	OK	rows=301 cells=5418 identical=5418 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr12	OK	rows=267 cells=4806 identical=4806 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr13	OK	rows=113 cells=2034 identical=2034 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr14	OK	rows=162 cells=2916 identical=2916 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr15	OK	rows=193 cells=3474 identical=3474 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr16	OK	rows=200 cells=3600 identical=3600 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr17	OK	rows=284 cells=5112 identical=5112 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr18	OK	rows=86 cells=1548 identical=1548 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr19	OK	rows=320 cells=5760 identical=5760 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr20	OK	rows=128 cells=2304 identical=2304 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr21	OK	rows=61 cells=1098 identical=1098 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim1.chr22	OK	rows=157 cells=2826 identical=2826 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr1	OK	rows=561 cells=10098 identical=10098 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr2	OK	rows=390 cells=7020 identical=7020 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr3	OK	rows=324 cells=5832 identical=5832 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr4	OK	rows=267 cells=4806 identical=4806 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr5	OK	rows=311 cells=5598 identical=5594 rounding_ties=4 beyond_tolerance=0 max_rel_diff_of_ties=9.3e-03
+sim2.chr6	OK	rows=272 cells=4896 identical=4896 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr7	OK	rows=298 cells=5364 identical=5364 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr8	OK	rows=213 cells=3834 identical=3833 rounding_ties=1 beyond_tolerance=0 max_rel_diff_of_ties=2.6e-03
+sim2.chr9	OK	rows=201 cells=3618 identical=3618 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr10	OK	rows=273 cells=4914 identical=4914 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr11	OK	rows=301 cells=5418 identical=5418 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr12	OK	rows=267 cells=4806 identical=4806 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr13	OK	rows=113 cells=2034 identical=2034 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr14	OK	rows=162 cells=2916 identical=2916 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr15	OK	rows=193 cells=3474 identical=3474 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr16	OK	rows=200 cells=3600 identical=3600 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr17	OK	rows=284 cells=5112 identical=5106 rounding_ties=6 beyond_tolerance=0 max_rel_diff_of_ties=9.8e-03
+sim2.chr18	OK	rows=86 cells=1548 identical=1548 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr19	DIFFERENT	rows=320 cells=5760 identical=5759 rounding_ties=0 beyond_tolerance=1 max_rel_diff_of_ties=0.0e+00
+   BEST.GWAS.ID: ref=rs11085589 test=rs12984693  (row ['CMC.BRAIN.RNASEQ', '$WEIGHTS//CMC.BRAIN.RNASEQ/CMC.ZNF91.wgt.RDat', 'ZNF91'])
+sim2.chr20	OK	rows=128 cells=2304 identical=2304 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr21	OK	rows=61 cells=1098 identical=1098 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+sim2.chr22	OK	rows=157 cells=2826 identical=2826 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+## post_process vs FUSION.post_process.R
+PRAD.10.joint_dropped.dat MISSING
+PRAD.10.joint_included.dat MISSING
+PRAD.10.loc_12.cond MISSING
+PRAD.10.loc_23.cond MISSING
+PRAD.10.loc_24.cond MISSING
+PRAD.11.joint_dropped.dat MISSING
+PRAD.11.joint_included.dat MISSING
+PRAD.11.loc_10.cond MISSING
+PRAD.11.loc_11.cond MISSING
+PRAD.11.loc_18.cond MISSING
+PRAD.12.joint_dropped.dat MISSING
+PRAD.12.joint_included.dat MISSING
+PRAD.12.loc_10.cond MISSING
+PRAD.12.loc_12.cond MISSING
+PRAD.12.loc_22.cond MISSING
+PRAD.13.joint_dropped.dat MISSING
+PRAD.13.joint_included.dat MISSING
+PRAD.13.loc_9.cond MISSING
+PRAD.14.joint_dropped.dat MISSING
+PRAD.14.joint_included.dat MISSING
+PRAD.14.loc_12.cond MISSING
+PRAD.15.joint_dropped.dat MISSING
+PRAD.15.joint_included.dat MISSING
+PRAD.15.loc_6.cond MISSING
+PRAD.15.loc_7.cond MISSING
+PRAD.15.loc_8.cond MISSING
+PRAD.16.joint_dropped.dat MISSING
+PRAD.16.joint_included.dat MISSING
+PRAD.16.loc_10.cond MISSING
+PRAD.16.loc_12.cond MISSING
+PRAD.17.joint_dropped.dat MISSING
+PRAD.17.joint_included.dat MISSING
+PRAD.17.loc_1.cond MISSING
+PRAD.17.loc_2.cond MISSING
+PRAD.17.loc_5.cond MISSING
+PRAD.17.loc_6.cond MISSING
+PRAD.17.loc_9.cond MISSING
+PRAD.18.joint_dropped.dat MISSING
+PRAD.18.joint_included.dat MISSING
+PRAD.18.loc_12.cond MISSING
+PRAD.18.loc_15.cond MISSING
+PRAD.18.loc_20.cond MISSING
+PRAD.19.joint_dropped.dat MISSING
+PRAD.19.joint_included.dat MISSING
+PRAD.19.loc_1.cond MISSING
+PRAD.19.loc_3.cond MISSING
+PRAD.1.joint_dropped.dat MISSING
+PRAD.1.joint_included.dat MISSING
+PRAD.1.loc_24.cond MISSING
+PRAD.1.loc_25.cond MISSING
+PRAD.1.loc_33.cond MISSING
+PRAD.1.loc_9.cond MISSING
+PRAD.20.joint_dropped.dat MISSING
+PRAD.20.joint_included.dat MISSING
+PRAD.20.loc_15.cond MISSING
+PRAD.20.loc_6.cond MISSING
+PRAD.20.loc_8.cond MISSING
+PRAD.21.joint_dropped.dat MISSING
+PRAD.21.joint_included.dat MISSING
+PRAD.21.loc_5.cond MISSING
+PRAD.22.joint_dropped.dat MISSING
+PRAD.22.joint_included.dat MISSING
+PRAD.22.loc_4.cond MISSING
+PRAD.2.joint_dropped.dat MISSING
+PRAD.2.joint_included.dat MISSING
+PRAD.2.loc_17.cond MISSING
+PRAD.2.loc_31.cond MISSING
+PRAD.2.loc_49.cond MISSING
+PRAD.2.loc_4.cond MISSING
+PRAD.2.loc_7.cond MISSING
+PRAD.3.joint_dropped.dat MISSING
+PRAD.3.joint_included.dat MISSING
+PRAD.3.loc_10.cond MISSING
+PRAD.3.loc_22.cond MISSING
+PRAD.3.loc_25.cond MISSING
+PRAD.3.loc_29.cond MISSING
+PRAD.3.loc_3.cond MISSING
+PRAD.4.joint_dropped.dat MISSING
+PRAD.4.joint_included.dat MISSING
+PRAD.4.loc_21.cond MISSING
+PRAD.4.loc_23.cond MISSING
+PRAD.6.joint_dropped.dat MISSING
+PRAD.6.joint_included.dat MISSING
+PRAD.6.loc_10.cond MISSING
+PRAD.6.loc_13.cond MISSING
+PRAD.6.loc_18.cond MISSING
+PRAD.6.loc_38.cond MISSING
+PRAD.6.loc_39.cond MISSING
+PRAD.8.joint_dropped.dat MISSING
+PRAD.8.joint_included.dat MISSING
+PRAD.8.loc_33.cond MISSING
+PRAD.8.loc_4.cond MISSING
+PRAD.9.joint_dropped.dat MISSING
+PRAD.9.joint_included.dat MISSING
+PRAD.9.loc_11.cond MISSING
+PRAD.9.loc_25.cond MISSING
+PRAD.9.loc_26.cond MISSING
+## FOCUS vs pyfocus
+FOCUS.single	OK	rows=874 cells=17480 identical=17480 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+FOCUS.MA	OK	rows=1056 cells=31680 identical=31680 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00

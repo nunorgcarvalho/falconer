@@ -1,0 +1,54 @@
+=== option set: fam
+genes: 4 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    8.46e-14
+  worst cv.rsq     1.11e-16
+  worst enet       2.15e-13
+  worst lasso      0
+  worst top1       0
+=== option set: rn
+genes: 4 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    7.91e-14
+  worst cv.rsq     2.22e-16
+  worst enet       1.72e-13
+  worst lasso      0
+  worst top1       0
+=== option set: rncov
+genes: 4 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    7.14e-14
+  worst cv.rsq     4.44e-16
+  worst enet       1.21e-13
+  worst lasso      0
+  worst top1       0
+=== option set: resid
+genes: 4 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    5.73e-14
+  worst cv.rsq     3.33e-16
+  worst enet       6.7e-14
+  worst lasso      0
+  worst top1       4.12e-16
+=== option set: hsqset
+genes: 4 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    8.46e-14
+  worst cv.rsq     1.11e-16
+  worst enet       2.15e-13
+  worst lasso      0
+  worst top1       0
+=== option set: nocv
+genes: 4 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst enet       2.49e-13
+  worst lasso      0
+  worst top1       0
+=== option set: cv3
+genes: 4 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    9.96e-14
+  worst cv.rsq     2.22e-16
+  worst enet       1.78e-13
+  worst lasso      0
+  worst top1       0

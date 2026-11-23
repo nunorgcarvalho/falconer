@@ -1,0 +1,8 @@
+440 phenotypes: 313 with weights, 127 skipped; 134.3s wall, 1025.2s in model fitting
+=== compat (A) vs default (B), lasso+top1+enet
+phenotypes 440; pass the heritability gate: A 313, B 313, both 313
+h2 (B - A): mean +4.39e-05, max |diff| 8.72e-05;  SE ratio B/A: median 1.4149 (min 1.4143, max 1.4203)
+model   genes  max rel. weight diff (median / max)   weight correlation (median / min)   CV R2 B - A (mean / min / max)
+lasso     313  1.7e-06 / 1.1e-05                    1.000000 / 1.000000                 +0.00435 / -0.00680 / +0.22732
+top1      313  5.8e-07 / 1.7e-06                    1.000000 / 1.000000                 +0.00000 / -0.00000 / +0.00000
+enet      313  1.3e-06 / 1.1e-04                    1.000000 / 1.000000                 -0.00000 / -0.00000 / +0.00000

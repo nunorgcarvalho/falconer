@@ -1,0 +1,6 @@
+10 traits, 7 parameters each
+                rms_diff_in_SE  max_diff_in_SE  mean_SE_ratio
+method                                                       
+MPH                     0.1074          0.2682         1.0058
+fastgreml chol          0.0255          0.0728         1.0005
+fastgreml pcg           0.0255          0.0728         1.0005

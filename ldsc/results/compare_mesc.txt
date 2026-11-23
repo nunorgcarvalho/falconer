@@ -1,0 +1,702 @@
+== h2med indiv trait 1 (fast, 1 threads)
+.all.h2med                   differs: max |diff| 1.06e-14 in 8 of 12 numeric cells, NaN mismatches 0, text columns identical
+.categories.h2med            differs: max |diff| 3.15e-14 in 39 of 60 numeric cells, NaN mismatches 0, text columns identical
+== h2med indiv trait 1 (fast, 8 threads)
+.all.h2med                   differs: max |diff| 1.37e-14 in 9 of 12 numeric cells, NaN mismatches 0, text columns identical
+.categories.h2med            differs: max |diff| 3.74e-14 in 43 of 60 numeric cells, NaN mismatches 0, text columns identical
+== h2med indiv trait 2 (fast, 1 threads)
+.all.h2med                   differs: max |diff| 8.2e-15 in 10 of 12 numeric cells, NaN mismatches 0, text columns identical
+.categories.h2med            differs: max |diff| 1.21e-13 in 44 of 60 numeric cells, NaN mismatches 0, text columns identical
+== h2med indiv trait 2 (fast, 8 threads)
+.all.h2med                   differs: max |diff| 3.02e-14 in 10 of 12 numeric cells, NaN mismatches 0, text columns identical
+.categories.h2med            differs: max |diff| 1.51e-13 in 44 of 60 numeric cells, NaN mismatches 0, text columns identical
+== h2med indiv trait 3 (fast, 1 threads)
+.all.h2med                   differs: max |diff| 3.89e-15 in 10 of 12 numeric cells, NaN mismatches 0, text columns identical
+.categories.h2med            differs: max |diff| 2.44e-13 in 45 of 60 numeric cells, NaN mismatches 0, text columns identical
+== h2med indiv trait 3 (fast, 8 threads)
+.all.h2med                   differs: max |diff| 4.22e-14 in 10 of 12 numeric cells, NaN mismatches 0, text columns identical
+.categories.h2med            differs: max |diff| 1.64e-13 in 43 of 60 numeric cells, NaN mismatches 0, text columns identical
+== h2med ssg8 trait 1 (fast, 1 threads)
+.all.h2med                   differs: max |diff| 1.55e-15 in 10 of 12 numeric cells, NaN mismatches 0, text columns identical
+.categories.h2med            differs: max |diff| 1.63e-12 in 430 of 780 numeric cells, NaN mismatches 0, text columns identical
+== h2med ssg8 trait 1 (fast, 8 threads)
+.all.h2med                   differs: max |diff| 1.55e-15 in 10 of 12 numeric cells, NaN mismatches 0, text columns identical
+.categories.h2med            differs: max |diff| 1.57e-12 in 431 of 780 numeric cells, NaN mismatches 0, text columns identical
+== h2med ssg8 trait 2 (fast, 1 threads)
+.all.h2med                   differs: max |diff| 4.33e-15 in 10 of 12 numeric cells, NaN mismatches 0, text columns identical
+.categories.h2med            differs: max |diff| 8.55e-12 in 484 of 780 numeric cells, NaN mismatches 0, text columns identical
+== h2med ssg8 trait 2 (fast, 8 threads)
+.all.h2med                   differs: max |diff| 4.33e-15 in 10 of 12 numeric cells, NaN mismatches 0, text columns identical
+.categories.h2med            differs: max |diff| 8.52e-12 in 480 of 780 numeric cells, NaN mismatches 0, text columns identical
+== h2med ssg8 trait 3 (fast, 1 threads)
+.all.h2med                   differs: max |diff| 1.59e-14 in 10 of 12 numeric cells, NaN mismatches 0, text columns identical
+.categories.h2med            differs: max |diff| 5.73e-12 in 511 of 780 numeric cells, NaN mismatches 0, text columns identical
+== h2med ssg8 trait 3 (fast, 8 threads)
+.all.h2med                   differs: max |diff| 1.59e-14 in 10 of 12 numeric cells, NaN mismatches 0, text columns identical
+.categories.h2med            differs: max |diff| 5.73e-12 in 516 of 780 numeric cells, NaN mismatches 0, text columns identical
+== expscore-sumstat chr1
+.hsq                         identical (144325 bytes)
+.gannot.gz                   identical (88745 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (42 bytes)
+.expscore.gz                 identical (6182223 bytes)
+== expscore-sumstat chr2
+.hsq                         differs: max |diff| 1e-05 in 1 of 10044 numeric cells, NaN mismatches 0, text columns identical
+.gannot.gz                   identical (65371 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (41 bytes)
+.expscore.gz                 identical (6116913 bytes)
+== expscore-sumstat chr3
+.hsq                         identical (84971 bytes)
+.gannot.gz                   identical (52293 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (41 bytes)
+.expscore.gz                 identical (5065314 bytes)
+== expscore-sumstat chr4
+.hsq                         identical (64904 bytes)
+.gannot.gz                   identical (39943 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (42 bytes)
+.expscore.gz                 identical (4608065 bytes)
+== expscore-sumstat chr5
+.hsq                         identical (75975 bytes)
+.gannot.gz                   identical (46755 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (41 bytes)
+.expscore.gz                 identical (4709079 bytes)
+== expscore-sumstat chr6
+.hsq                         identical (63216 bytes)
+.gannot.gz                   identical (38903 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (42 bytes)
+.expscore.gz                 identical (4446233 bytes)
+== expscore-sumstat chr7
+.hsq                         identical (78647 bytes)
+.gannot.gz                   identical (48393 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (41 bytes)
+.expscore.gz                 identical (4110492 bytes)
+== expscore-sumstat chr8
+.hsq                         identical (61493 bytes)
+.gannot.gz                   identical (37863 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (41 bytes)
+.expscore.gz                 identical (3989268 bytes)
+== expscore-sumstat chr9
+.hsq                         identical (56050 bytes)
+.gannot.gz                   identical (34509 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (42 bytes)
+.expscore.gz                 identical (3458238 bytes)
+== expscore-sumstat chr10
+.hsq                         identical (60681 bytes)
+.gannot.gz                   identical (36485 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (42 bytes)
+.expscore.gz                 identical (4035232 bytes)
+== expscore-sumstat chr11
+.hsq                         differs: max |diff| 1e-05 in 1 of 8168 numeric cells, NaN mismatches 0, text columns identical
+.gannot.gz                   identical (53177 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (41 bytes)
+.expscore.gz                 identical (3820870 bytes)
+== expscore-sumstat chr12
+.hsq                         identical (78508 bytes)
+.gannot.gz                   identical (47197 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (41 bytes)
+.expscore.gz                 identical (3722775 bytes)
+== expscore-sumstat chr13
+.hsq                         identical (31334 bytes)
+.gannot.gz                   identical (18883 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (41 bytes)
+.expscore.gz                 identical (2801486 bytes)
+== expscore-sumstat chr14
+.hsq                         identical (56562 bytes)
+.gannot.gz                   identical (34015 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (42 bytes)
+.expscore.gz                 identical (2474368 bytes)
+== expscore-sumstat chr15
+.hsq                         identical (54294 bytes)
+.gannot.gz                   identical (32663 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (41 bytes)
+.expscore.gz                 identical (2298130 bytes)
+== expscore-sumstat chr16
+.hsq                         identical (66552 bytes)
+.gannot.gz                   identical (40021 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (41 bytes)
+.expscore.gz                 identical (2281486 bytes)
+== expscore-sumstat chr17
+.hsq                         differs: max |diff| 2e-05 in 2 of 7816 numeric cells, NaN mismatches 0, text columns identical
+.gannot.gz                   identical (50889 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (41 bytes)
+.expscore.gz                 identical (2009890 bytes)
+== expscore-sumstat chr18
+.hsq                         identical (31128 bytes)
+.gannot.gz                   identical (18753 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (41 bytes)
+.expscore.gz                 identical (2191680 bytes)
+== expscore-sumstat chr19
+.hsq                         differs: max |diff| 1e-05 in 1 of 8544 numeric cells, NaN mismatches 0, text columns identical
+.gannot.gz                   identical (55621 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (42 bytes)
+.expscore.gz                 identical (1431118 bytes)
+== expscore-sumstat chr20
+.hsq                         identical (38925 bytes)
+.gannot.gz                   identical (23433 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (42 bytes)
+.expscore.gz                 identical (1942269 bytes)
+== expscore-sumstat chr21
+.hsq                         identical (19777 bytes)
+.gannot.gz                   identical (11941 bytes)
+.G                           identical (15 bytes)
+.ave_h2cis                   identical (41 bytes)
+.expscore.gz                 identical (1088601 bytes)
+== expscore-sumstat chr22
+.hsq                         identical (37978 bytes)
+.gannot.gz                   identical (22861 bytes)
+.G                           identical (20 bytes)
+.ave_h2cis                   identical (42 bytes)
+.expscore.gz                 identical (1114898 bytes)
+== expscore-sumstat + gene sets chr1
+.hsq                         identical (144325 bytes)
+.gannot.gz                   identical (1320098 bytes)
+.G                           identical (453 bytes)
+.ave_h2cis                   identical (1504 bytes)
+.expscore.gz                 identical (146891816 bytes)
+== expscore-sumstat + gene sets chr2
+.hsq                         differs: max |diff| 1e-05 in 1 of 10044 numeric cells, NaN mismatches 0, text columns identical
+.gannot.gz                   identical (973084 bytes)
+.G                           identical (443 bytes)
+.ave_h2cis                   identical (1498 bytes)
+.expscore.gz                 identical (145364140 bytes)
+== expscore-sumstat + gene sets chr3
+.hsq                         identical (84971 bytes)
+.gannot.gz                   identical (778926 bytes)
+.G                           identical (434 bytes)
+.ave_h2cis                   identical (1502 bytes)
+.expscore.gz                 identical (120816920 bytes)
+== expscore-sumstat + gene sets chr4
+.hsq                         identical (64904 bytes)
+.gannot.gz                   identical (595576 bytes)
+.G                           identical (431 bytes)
+.ave_h2cis                   identical (1512 bytes)
+.expscore.gz                 identical (109591955 bytes)
+== expscore-sumstat + gene sets chr5
+.hsq                         identical (75975 bytes)
+.gannot.gz                   identical (696708 bytes)
+.G                           identical (434 bytes)
+.ave_h2cis                   identical (1502 bytes)
+.expscore.gz                 identical (112369151 bytes)
+== expscore-sumstat + gene sets chr6
+.hsq                         identical (63216 bytes)
+.gannot.gz                   identical (580136 bytes)
+.G                           identical (430 bytes)
+.ave_h2cis                   identical (1509 bytes)
+.expscore.gz                 identical (106218346 bytes)
+== expscore-sumstat + gene sets chr7
+.hsq                         identical (78647 bytes)
+.gannot.gz                   identical (721026 bytes)
+.G                           identical (431 bytes)
+.ave_h2cis                   identical (1504 bytes)
+.expscore.gz                 identical (98162814 bytes)
+== expscore-sumstat + gene sets chr8
+.hsq                         identical (61493 bytes)
+.gannot.gz                   identical (564696 bytes)
+.G                           identical (425 bytes)
+.ave_h2cis                   identical (1506 bytes)
+.expscore.gz                 identical (95090229 bytes)
+== expscore-sumstat + gene sets chr9
+.hsq                         identical (56050 bytes)
+.gannot.gz                   identical (514902 bytes)
+.G                           identical (429 bytes)
+.ave_h2cis                   identical (1507 bytes)
+.expscore.gz                 identical (82403254 bytes)
+== expscore-sumstat + gene sets chr10
+.hsq                         identical (60681 bytes)
+.gannot.gz                   identical (544238 bytes)
+.G                           identical (430 bytes)
+.ave_h2cis                   identical (1502 bytes)
+.expscore.gz                 identical (94650807 bytes)
+== expscore-sumstat + gene sets chr11
+.hsq                         differs: max |diff| 1e-05 in 1 of 8168 numeric cells, NaN mismatches 0, text columns identical
+.gannot.gz                   identical (792050 bytes)
+.G                           identical (437 bytes)
+.ave_h2cis                   identical (1503 bytes)
+.expscore.gz                 identical (90056418 bytes)
+== expscore-sumstat + gene sets chr12
+.hsq                         identical (78508 bytes)
+.gannot.gz                   identical (703270 bytes)
+.G                           identical (437 bytes)
+.ave_h2cis                   identical (1499 bytes)
+.expscore.gz                 identical (87373424 bytes)
+== expscore-sumstat + gene sets chr13
+.hsq                         identical (31334 bytes)
+.gannot.gz                   identical (282916 bytes)
+.G                           identical (411 bytes)
+.ave_h2cis                   identical (1501 bytes)
+.expscore.gz                 identical (66048888 bytes)
+== expscore-sumstat + gene sets chr14
+.hsq                         identical (56562 bytes)
+.gannot.gz                   identical (507568 bytes)
+.G                           identical (428 bytes)
+.ave_h2cis                   identical (1498 bytes)
+.expscore.gz                 identical (58355059 bytes)
+== expscore-sumstat + gene sets chr15
+.hsq                         identical (54294 bytes)
+.gannot.gz                   identical (487496 bytes)
+.G                           identical (428 bytes)
+.ave_h2cis                   identical (1503 bytes)
+.expscore.gz                 identical (54110981 bytes)
+== expscore-sumstat + gene sets chr16
+.hsq                         identical (66552 bytes)
+.gannot.gz                   identical (596734 bytes)
+.G                           identical (428 bytes)
+.ave_h2cis                   identical (1507 bytes)
+.expscore.gz                 identical (54035826 bytes)
+== expscore-sumstat + gene sets chr17
+.hsq                         differs: max |diff| 2e-05 in 2 of 7816 numeric cells, NaN mismatches 0, text columns identical
+.gannot.gz                   identical (758082 bytes)
+.G                           identical (432 bytes)
+.ave_h2cis                   identical (1503 bytes)
+.expscore.gz                 identical (47746656 bytes)
+== expscore-sumstat + gene sets chr18
+.hsq                         identical (31128 bytes)
+.gannot.gz                   identical (280986 bytes)
+.G                           identical (400 bytes)
+.ave_h2cis                   identical (1508 bytes)
+.expscore.gz                 identical (51854842 bytes)
+== expscore-sumstat + gene sets chr19
+.hsq                         differs: max |diff| 1e-05 in 1 of 8544 numeric cells, NaN mismatches 0, text columns identical
+.gannot.gz                   identical (828334 bytes)
+.G                           identical (436 bytes)
+.ave_h2cis                   identical (1504 bytes)
+.expscore.gz                 identical (34211753 bytes)
+== expscore-sumstat + gene sets chr20
+.hsq                         identical (38925 bytes)
+.gannot.gz                   identical (350466 bytes)
+.G                           identical (417 bytes)
+.ave_h2cis                   identical (1507 bytes)
+.expscore.gz                 identical (46109455 bytes)
+== expscore-sumstat + gene sets chr21
+.hsq                         identical (19777 bytes)
+.gannot.gz                   identical (179854 bytes)
+.G                           identical (375 bytes)
+.ave_h2cis                   identical (1506 bytes)
+.expscore.gz                 identical (25735322 bytes)
+== expscore-sumstat + gene sets chr22
+.hsq                         identical (37978 bytes)
+.gannot.gz                   identical (341974 bytes)
+.G                           identical (417 bytes)
+.ave_h2cis                   identical (1509 bytes)
+.expscore.gz                 identical (26485102 bytes)
+== expscore-indiv chr1
+hsq: genes 3410 vs 3410
+  h2cis     common 3410  NaN mismatch 47  max|diff| 0.02841  n(|diff|>1e-4) 46  n(>1e-3) 13  corr 0.999985
+  h2cis_se  common 3410  NaN mismatch 75  max|diff| 0.00289  n(|diff|>1e-4) 17  n(>1e-3) 3  corr 0.999989
+  h2cis_p   common 3410  NaN mismatch 47  max|diff| 0.25650  n(|diff|>1e-4) 53  n(>1e-3) 47  corr 0.999204
+lasso: nonzero weights 13937 vs 13925, shared 13738; genes 2626 vs 2624
+  weight correlation (union of supports) 0.998854; max|diff| on shared 0.00788; sum w^2 181.5481 vs 181.9700
+gannot: genes 2626 vs 2624, common 2619, same bin 2611
+G:         526 525 525 525 525 | 525 525 524 525 525
+ave_h2cis: 0.01454 0.05611 0.12317 0.21452 0.40997 | 0.01463 0.05642 0.12349 0.21473 0.41021
+expscore: rows 98642 vs 98642, same SNP order True
+  Cis_herit_bin_1    corr 0.990778  max|diff| 0.03015  mean 0.00154 vs 0.00154
+  Cis_herit_bin_2    corr 0.995542  max|diff| 0.08425  mean 0.00677 vs 0.00681
+  Cis_herit_bin_3    corr 0.998603  max|diff| 0.16031  mean 0.01524 vs 0.01520
+  Cis_herit_bin_4    corr 0.999535  max|diff| 0.16055  mean 0.02537 vs 0.02539
+  Cis_herit_bin_5    corr 0.997968  max|diff| 0.40583  mean 0.03845 vs 0.03851
+== expscore-indiv chr2
+hsq: genes 2511 vs 2511
+  h2cis     common 2511  NaN mismatch 34  max|diff| 0.03404  n(|diff|>1e-4) 43  n(>1e-3) 13  corr 0.999984
+  h2cis_se  common 2511  NaN mismatch 54  max|diff| 0.03321  n(|diff|>1e-4) 18  n(>1e-3) 8  corr 0.999041
+  h2cis_p   common 2511  NaN mismatch 34  max|diff| 0.19847  n(|diff|>1e-4) 47  n(>1e-3) 43  corr 0.999411
+lasso: nonzero weights 10640 vs 10658, shared 10508; genes 1977 vs 1977
+  weight correlation (union of supports) 0.998280; max|diff| on shared 0.00642; sum w^2 129.3886 vs 129.8275
+gannot: genes 1977 vs 1977, common 1975, same bin 1971
+G:         396 395 395 395 396 | 396 395 395 395 396
+ave_h2cis: 0.01490 0.05535 0.11489 0.20474 0.39642 | 0.01490 0.05547 0.11507 0.20502 0.39720
+expscore: rows 99735 vs 99735, same SNP order True
+  Cis_herit_bin_1    corr 0.992751  max|diff| 0.03246  mean 0.00126 vs 0.00126
+  Cis_herit_bin_2    corr 0.999581  max|diff| 0.06961  mean 0.00576 vs 0.00576
+  Cis_herit_bin_3    corr 0.997454  max|diff| 0.15306  mean 0.01121 vs 0.01124
+  Cis_herit_bin_4    corr 0.996676  max|diff| 0.25966  mean 0.01858 vs 0.01864
+  Cis_herit_bin_5    corr 0.996495  max|diff| 0.57230  mean 0.02960 vs 0.02961
+== expscore-indiv chr3
+hsq: genes 2008 vs 2008
+  h2cis     common 2008  NaN mismatch 29  max|diff| 0.03576  n(|diff|>1e-4) 29  n(>1e-3) 8  corr 0.999979
+  h2cis_se  common 2008  NaN mismatch 42  max|diff| 0.00492  n(|diff|>1e-4) 13  n(>1e-3) 4  corr 0.999963
+  h2cis_p   common 2008  NaN mismatch 29  max|diff| 0.06550  n(|diff|>1e-4) 32  n(>1e-3) 28  corr 0.999708
+lasso: nonzero weights 8441 vs 8450, shared 8329; genes 1593 vs 1585
+  weight correlation (union of supports) 0.999985; max|diff| on shared 0.00662; sum w^2 106.1091 vs 106.1028
+gannot: genes 1593 vs 1585, common 1585, same bin 1569
+G:         319 318 319 318 319 | 317 317 317 317 317
+ave_h2cis: 0.01470 0.05497 0.11476 0.20487 0.40475 | 0.01513 0.05574 0.11570 0.20572 0.40564
+expscore: rows 83036 vs 83036, same SNP order True
+  Cis_herit_bin_1    corr 0.979795  max|diff| 0.03366  mean 0.00139 vs 0.00144
+  Cis_herit_bin_2    corr 0.995010  max|diff| 0.07453  mean 0.00567 vs 0.00570
+  Cis_herit_bin_3    corr 0.996651  max|diff| 0.14914  mean 0.01312 vs 0.01315
+  Cis_herit_bin_4    corr 0.997890  max|diff| 0.25012  mean 0.02026 vs 0.02022
+  Cis_herit_bin_5    corr 0.999726  max|diff| 0.25006  mean 0.03078 vs 0.03069
+== expscore-indiv chr4
+hsq: genes 1533 vs 1533
+  h2cis     common 1533  NaN mismatch 17  max|diff| 0.01561  n(|diff|>1e-4) 29  n(>1e-3) 5  corr 0.999994
+  h2cis_se  common 1533  NaN mismatch 35  max|diff| 0.00180  n(|diff|>1e-4) 11  n(>1e-3) 2  corr 0.999988
+  h2cis_p   common 1533  NaN mismatch 17  max|diff| 0.08434  n(|diff|>1e-4) 31  n(>1e-3) 28  corr 0.999665
+lasso: nonzero weights 6262 vs 6278, shared 6190; genes 1189 vs 1186
+  weight correlation (union of supports) 0.999986; max|diff| on shared 0.00379; sum w^2 84.0592 vs 84.0395
+gannot: genes 1189 vs 1186, common 1184, same bin 1176
+G:         238 238 237 238 238 | 238 237 237 237 237
+ave_h2cis: 0.01576 0.05774 0.12488 0.21642 0.42006 | 0.01587 0.05832 0.12553 0.21713 0.42064
+expscore: rows 74924 vs 74924, same SNP order True
+  Cis_herit_bin_1    corr 0.982247  max|diff| 0.03231  mean 0.00092 vs 0.00091
+  Cis_herit_bin_2    corr 0.996849  max|diff| 0.07842  mean 0.00384 vs 0.00386
+  Cis_herit_bin_3    corr 0.997235  max|diff| 0.15769  mean 0.00927 vs 0.00931
+  Cis_herit_bin_4    corr 0.996767  max|diff| 0.24360  mean 0.01502 vs 0.01504
+  Cis_herit_bin_5    corr 0.999179  max|diff| 0.24409  mean 0.02275 vs 0.02266
+== expscore-indiv chr5
+hsq: genes 1795 vs 1795
+  h2cis     common 1795  NaN mismatch 20  max|diff| 0.01790  n(|diff|>1e-4) 22  n(>1e-3) 3  corr 0.999992
+  h2cis_se  common 1795  NaN mismatch 32  max|diff| 0.00329  n(|diff|>1e-4) 11  n(>1e-3) 3  corr 0.999979
+  h2cis_p   common 1795  NaN mismatch 20  max|diff| 0.04880  n(|diff|>1e-4) 22  n(>1e-3) 20  corr 0.999857
+lasso: nonzero weights 7551 vs 7586, shared 7466; genes 1386 vs 1386
+  weight correlation (union of supports) 0.999987; max|diff| on shared 0.00463; sum w^2 101.5712 vs 101.5820
+gannot: genes 1386 vs 1386, common 1383, same bin 1383
+G:         278 277 277 277 277 | 278 277 277 277 277
+ave_h2cis: 0.01799 0.06503 0.13150 0.22647 0.42341 | 0.01796 0.06503 0.13150 0.22647 0.42341
+expscore: rows 75164 vs 75164, same SNP order True
+  Cis_herit_bin_1    corr 0.998539  max|diff| 0.01450  mean 0.00143 vs 0.00142
+  Cis_herit_bin_2    corr 0.999984  max|diff| 0.00296  mean 0.00548 vs 0.00548
+  Cis_herit_bin_3    corr 0.999995  max|diff| 0.00191  mean 0.01260 vs 0.01260
+  Cis_herit_bin_4    corr 0.999999  max|diff| 0.00160  mean 0.01879 vs 0.01879
+  Cis_herit_bin_5    corr 0.999999  max|diff| 0.00613  mean 0.02800 vs 0.02800
+== expscore-indiv chr6
+hsq: genes 1853 vs 1853
+  h2cis     common 1853  NaN mismatch 13  max|diff| 0.01424  n(|diff|>1e-4) 22  n(>1e-3) 8  corr 0.999994
+  h2cis_se  common 1853  NaN mismatch 21  max|diff| 0.00216  n(|diff|>1e-4) 12  n(>1e-3) 4  corr 0.999983
+  h2cis_p   common 1853  NaN mismatch 13  max|diff| 0.19633  n(|diff|>1e-4) 25  n(>1e-3) 21  corr 0.998921
+lasso: nonzero weights 7875 vs 7853, shared 7786; genes 1479 vs 1479
+  weight correlation (union of supports) 0.999987; max|diff| on shared 0.00451; sum w^2 104.1286 vs 104.1186
+gannot: genes 1479 vs 1479, common 1475, same bin 1475
+G:         296 296 295 296 296 | 296 296 295 296 296
+ave_h2cis: 0.01549 0.05990 0.12256 0.21177 0.41080 | 0.01550 0.05990 0.12256 0.21177 0.41080
+expscore: rows 75358 vs 75358, same SNP order True
+  Cis_herit_bin_1    corr 0.999270  max|diff| 0.01351  mean 0.00125 vs 0.00125
+  Cis_herit_bin_2    corr 0.999991  max|diff| 0.00309  mean 0.00563 vs 0.00563
+  Cis_herit_bin_3    corr 0.999997  max|diff| 0.00270  mean 0.01147 vs 0.01147
+  Cis_herit_bin_4    corr 0.999999  max|diff| 0.00140  mean 0.01926 vs 0.01926
+  Cis_herit_bin_5    corr 1.000000  max|diff| 0.00183  mean 0.02938 vs 0.02938
+== expscore-indiv chr7
+hsq: genes 1858 vs 1858
+  h2cis     common 1858  NaN mismatch 27  max|diff| 0.01199  n(|diff|>1e-4) 22  n(>1e-3) 6  corr 0.999993
+  h2cis_se  common 1858  NaN mismatch 38  max|diff| 0.00342  n(|diff|>1e-4) 8  n(>1e-3) 2  corr 0.999984
+  h2cis_p   common 1858  NaN mismatch 27  max|diff| 0.12401  n(|diff|>1e-4) 26  n(>1e-3) 24  corr 0.999537
+lasso: nonzero weights 7814 vs 7806, shared 7718; genes 1467 vs 1467
+  weight correlation (union of supports) 0.999987; max|diff| on shared 0.0058; sum w^2 103.2705 vs 103.2733
+gannot: genes 1467 vs 1467, common 1463, same bin 1463
+G:         294 293 293 293 294 | 294 293 293 293 294
+ave_h2cis: 0.01658 0.06006 0.12522 0.21343 0.41584 | 0.01670 0.06006 0.12522 0.21343 0.41584
+expscore: rows 66171 vs 66171, same SNP order True
+  Cis_herit_bin_1    corr 0.995832  max|diff| 0.02885  mean 0.00167 vs 0.00169
+  Cis_herit_bin_2    corr 0.999992  max|diff| 0.00128  mean 0.00579 vs 0.00579
+  Cis_herit_bin_3    corr 0.999997  max|diff| 0.00188  mean 0.01250 vs 0.01250
+  Cis_herit_bin_4    corr 0.999999  max|diff| 0.00191  mean 0.02063 vs 0.02062
+  Cis_herit_bin_5    corr 0.999999  max|diff| 0.00402  mean 0.03351 vs 0.03351
+== expscore-indiv chr8
+hsq: genes 1453 vs 1453
+  h2cis     common 1453  NaN mismatch 24  max|diff| 0.01350  n(|diff|>1e-4) 24  n(>1e-3) 5  corr 0.999991
+  h2cis_se  common 1453  NaN mismatch 37  max|diff| 0.00576  n(|diff|>1e-4) 12  n(>1e-3) 1  corr 0.999945
+  h2cis_p   common 1453  NaN mismatch 24  max|diff| 0.04630  n(|diff|>1e-4) 28  n(>1e-3) 26  corr 0.999814
+lasso: nonzero weights 5672 vs 5687, shared 5627; genes 1145 vs 1142
+  weight correlation (union of supports) 0.999986; max|diff| on shared 0.00423; sum w^2 73.6763 vs 73.6734
+gannot: genes 1145 vs 1142, common 1142, same bin 1136
+G:         229 229 229 229 229 | 229 228 228 228 229
+ave_h2cis: 0.01401 0.05212 0.11309 0.20263 0.40230 | 0.01430 0.05264 0.11359 0.20284 0.40230
+expscore: rows 64975 vs 64975, same SNP order True
+  Cis_herit_bin_1    corr 0.979663  max|diff| 0.02537  mean 0.00106 vs 0.00109
+  Cis_herit_bin_2    corr 0.993933  max|diff| 0.07085  mean 0.00473 vs 0.00475
+  Cis_herit_bin_3    corr 0.996471  max|diff| 0.10391  mean 0.01027 vs 0.01027
+  Cis_herit_bin_4    corr 0.999295  max|diff| 0.10301  mean 0.01764 vs 0.01758
+  Cis_herit_bin_5    corr 0.999997  max|diff| 0.00347  mean 0.02616 vs 0.02616
+== expscore-indiv chr9
+hsq: genes 1324 vs 1324
+  h2cis     common 1324  NaN mismatch 16  max|diff| 0.01431  n(|diff|>1e-4) 25  n(>1e-3) 3  corr 0.999996
+  h2cis_se  common 1324  NaN mismatch 34  max|diff| 0.00078  n(|diff|>1e-4) 7  n(>1e-3) 0  corr 0.999998
+  h2cis_p   common 1324  NaN mismatch 16  max|diff| 0.07713  n(|diff|>1e-4) 26  n(>1e-3) 24  corr 0.999596
+lasso: nonzero weights 5367 vs 5385, shared 5312; genes 1035 vs 1036
+  weight correlation (union of supports) 0.999988; max|diff| on shared 0.00339; sum w^2 71.8062 vs 71.8102
+gannot: genes 1035 vs 1036, common 1032, same bin 1032
+G:         207 207 207 207 207 | 208 207 207 207 207
+ave_h2cis: 0.01558 0.05994 0.12482 0.21584 0.41994 | 0.01566 0.05994 0.12482 0.21584 0.41994
+expscore: rows 55464 vs 55464, same SNP order True
+  Cis_herit_bin_1    corr 0.986615  max|diff| 0.03354  mean 0.00100 vs 0.00101
+  Cis_herit_bin_2    corr 0.999989  max|diff| 0.00196  mean 0.00481 vs 0.00481
+  Cis_herit_bin_3    corr 0.999998  max|diff| 0.00133  mean 0.01127 vs 0.01127
+  Cis_herit_bin_4    corr 0.999999  max|diff| 0.00120  mean 0.01635 vs 0.01635
+  Cis_herit_bin_5    corr 1.000000  max|diff| 0.00177  mean 0.02559 vs 0.02559
+== expscore-indiv chr10
+hsq: genes 1400 vs 1400
+  h2cis     common 1400  NaN mismatch 16  max|diff| 0.00707  n(|diff|>1e-4) 20  n(>1e-3) 2  corr 0.999999
+  h2cis_se  common 1400  NaN mismatch 32  max|diff| 0.00108  n(|diff|>1e-4) 2  n(>1e-3) 1  corr 0.999998
+  h2cis_p   common 1400  NaN mismatch 16  max|diff| 0.07668  n(|diff|>1e-4) 22  n(>1e-3) 19  corr 0.999711
+lasso: nonzero weights 5997 vs 5989, shared 5919; genes 1088 vs 1091
+  weight correlation (union of supports) 0.999985; max|diff| on shared 0.00338; sum w^2 70.1838 vs 70.2028
+gannot: genes 1088 vs 1091, common 1086, same bin 1083
+G:         218 217 218 217 218 | 219 218 218 218 218
+ave_h2cis: 0.01424 0.05807 0.11770 0.19854 0.40341 | 0.01409 0.05771 0.11740 0.19833 0.40341
+expscore: rows 64067 vs 64067, same SNP order True
+  Cis_herit_bin_1    corr 0.988543  max|diff| 0.03132  mean 0.00091 vs 0.00091
+  Cis_herit_bin_2    corr 0.998963  max|diff| 0.05391  mean 0.00551 vs 0.00549
+  Cis_herit_bin_3    corr 0.999508  max|diff| 0.09368  mean 0.01102 vs 0.01101
+  Cis_herit_bin_4    corr 0.999605  max|diff| 0.09362  mean 0.01537 vs 0.01541
+  Cis_herit_bin_5    corr 0.999999  max|diff| 0.00448  mean 0.02525 vs 0.02525
+== expscore-indiv chr11
+hsq: genes 2042 vs 2042
+  h2cis     common 2042  NaN mismatch 21  max|diff| 0.03137  n(|diff|>1e-4) 40  n(>1e-3) 6  corr 0.999984
+  h2cis_se  common 2042  NaN mismatch 48  max|diff| 0.00154  n(|diff|>1e-4) 13  n(>1e-3) 4  corr 0.999990
+  h2cis_p   common 2042  NaN mismatch 21  max|diff| 0.20260  n(|diff|>1e-4) 42  n(>1e-3) 39  corr 0.999111
+lasso: nonzero weights 8512 vs 8513, shared 8406; genes 1600 vs 1597
+  weight correlation (union of supports) 0.999986; max|diff| on shared 0.00375; sum w^2 99.8337 vs 99.8576
+gannot: genes 1600 vs 1597, common 1596, same bin 1590
+G:         320 320 320 320 320 | 320 319 319 319 320
+ave_h2cis: 0.01344 0.05062 0.11293 0.20169 0.39451 | 0.01368 0.05100 0.11326 0.20185 0.39451
+expscore: rows 60977 vs 60977, same SNP order True
+  Cis_herit_bin_1    corr 0.961115  max|diff| 0.02932  mean 0.00155 vs 0.00165
+  Cis_herit_bin_2    corr 0.992618  max|diff| 0.05135  mean 0.00674 vs 0.00682
+  Cis_herit_bin_3    corr 0.994973  max|diff| 0.08164  mean 0.01496 vs 0.01487
+  Cis_herit_bin_4    corr 0.999221  max|diff| 0.08223  mean 0.02552 vs 0.02543
+  Cis_herit_bin_5    corr 0.999999  max|diff| 0.00241  mean 0.04407 vs 0.04407
+== expscore-indiv chr12
+hsq: genes 1812 vs 1812
+  h2cis     common 1812  NaN mismatch 24  max|diff| 0.11702  n(|diff|>1e-4) 37  n(>1e-3) 7  corr 0.999815
+  h2cis_se  common 1812  NaN mismatch 52  max|diff| 0.06074  n(|diff|>1e-4) 8  n(>1e-3) 4  corr 0.995036
+  h2cis_p   common 1812  NaN mismatch 24  max|diff| 0.11248  n(|diff|>1e-4) 39  n(>1e-3) 33  corr 0.999294
+lasso: nonzero weights 7407 vs 7409, shared 7313; genes 1414 vs 1416
+  weight correlation (union of supports) 0.999877; max|diff| on shared 0.00429; sum w^2 89.7236 vs 89.7521
+gannot: genes 1414 vs 1416, common 1412, same bin 1412
+G:         283 283 282 283 283 | 284 283 283 283 283
+ave_h2cis: 0.01517 0.05384 0.11151 0.19813 0.39452 | 0.01519 0.05384 0.11150 0.19813 0.39452
+expscore: rows 58543 vs 58543, same SNP order True
+  Cis_herit_bin_1    corr 0.996813  max|diff| 0.02436  mean 0.00142 vs 0.00142
+  Cis_herit_bin_2    corr 0.999985  max|diff| 0.00274  mean 0.00588 vs 0.00588
+  Cis_herit_bin_3    corr 0.999617  max|diff| 0.10228  mean 0.01369 vs 0.01371
+  Cis_herit_bin_4    corr 0.999999  max|diff| 0.00175  mean 0.02035 vs 0.02035
+  Cis_herit_bin_5    corr 0.999999  max|diff| 0.00274  mean 0.03401 vs 0.03401
+== expscore-indiv chr13
+hsq: genes 723 vs 723
+  h2cis     common 723  NaN mismatch 5  max|diff| 0.00906  n(|diff|>1e-4) 9  n(>1e-3) 1  corr 0.999997
+  h2cis_se  common 723  NaN mismatch 10  max|diff| 0.00141  n(|diff|>1e-4) 4  n(>1e-3) 1  corr 0.999991
+  h2cis_p   common 723  NaN mismatch 5  max|diff| 0.06384  n(|diff|>1e-4) 11  n(>1e-3) 8  corr 0.999833
+lasso: nonzero weights 2992 vs 2998, shared 2962; genes 577 vs 576
+  weight correlation (union of supports) 0.999988; max|diff| on shared 0.00345; sum w^2 40.6083 vs 40.6114
+gannot: genes 577 vs 576, common 576, same bin 572
+G:         116 115 115 115 116 | 116 115 115 115 115
+ave_h2cis: 0.01828 0.06470 0.12256 0.21609 0.41475 | 0.01846 0.06517 0.12313 0.21718 0.41589
+expscore: rows 45546 vs 45546, same SNP order True
+  Cis_herit_bin_1    corr 0.979739  max|diff| 0.02228  mean 0.00080 vs 0.00083
+  Cis_herit_bin_2    corr 0.986009  max|diff| 0.09138  mean 0.00339 vs 0.00341
+  Cis_herit_bin_3    corr 0.994605  max|diff| 0.15704  mean 0.00641 vs 0.00640
+  Cis_herit_bin_4    corr 0.988761  max|diff| 0.27397  mean 0.01056 vs 0.01068
+  Cis_herit_bin_5    corr 0.995231  max|diff| 0.27398  mean 0.01459 vs 0.01443
+== expscore-indiv chr14
+hsq: genes 1305 vs 1305
+  h2cis     common 1305  NaN mismatch 20  max|diff| 0.02069  n(|diff|>1e-4) 20  n(>1e-3) 7  corr 0.999982
+  h2cis_se  common 1305  NaN mismatch 32  max|diff| 0.00321  n(|diff|>1e-4) 6  n(>1e-3) 2  corr 0.999965
+  h2cis_p   common 1305  NaN mismatch 20  max|diff| 0.09540  n(|diff|>1e-4) 22  n(>1e-3) 22  corr 0.999525
+lasso: nonzero weights 5282 vs 5277, shared 5230; genes 1021 vs 1025
+  weight correlation (union of supports) 0.999986; max|diff| on shared 0.00506; sum w^2 73.0725 vs 73.0790
+gannot: genes 1021 vs 1025, common 1021, same bin 1011
+G:         205 204 204 204 204 | 205 205 205 205 205
+ave_h2cis: 0.01722 0.06373 0.12965 0.21547 0.41175 | 0.01672 0.06280 0.12871 0.21474 0.41108
+expscore: rows 39484 vs 39484, same SNP order True
+  Cis_herit_bin_1    corr 0.982991  max|diff| 0.03741  mean 0.00161 vs 0.00156
+  Cis_herit_bin_2    corr 0.989132  max|diff| 0.09008  mean 0.00718 vs 0.00709
+  Cis_herit_bin_3    corr 0.991375  max|diff| 0.16963  mean 0.01511 vs 0.01512
+  Cis_herit_bin_4    corr 0.995687  max|diff| 0.21878  mean 0.02048 vs 0.02056
+  Cis_herit_bin_5    corr 0.999491  max|diff| 0.21895  mean 0.03501 vs 0.03507
+== expscore-indiv chr15
+hsq: genes 1253 vs 1253
+  h2cis     common 1253  NaN mismatch 19  max|diff| 0.01445  n(|diff|>1e-4) 25  n(>1e-3) 4  corr 0.999993
+  h2cis_se  common 1253  NaN mismatch 40  max|diff| 0.00129  n(|diff|>1e-4) 5  n(>1e-3) 1  corr 0.999995
+  h2cis_p   common 1253  NaN mismatch 19  max|diff| 0.05718  n(|diff|>1e-4) 26  n(>1e-3) 26  corr 0.999644
+lasso: nonzero weights 5037 vs 5006, shared 4966; genes 989 vs 987
+  weight correlation (union of supports) 0.999984; max|diff| on shared 0.00607; sum w^2 62.7523 vs 62.7557
+gannot: genes 989 vs 987, common 985, same bin 981
+G:         198 198 197 198 198 | 198 197 197 197 198
+ave_h2cis: 0.01720 0.06239 0.11982 0.20793 0.39999 | 0.01735 0.06278 0.12016 0.20820 0.39999
+expscore: rows 35839 vs 35839, same SNP order True
+  Cis_herit_bin_1    corr 0.975712  max|diff| 0.03685  mean 0.00226 vs 0.00234
+  Cis_herit_bin_2    corr 0.996387  max|diff| 0.05129  mean 0.00817 vs 0.00812
+  Cis_herit_bin_3    corr 0.998117  max|diff| 0.07911  mean 0.01655 vs 0.01663
+  Cis_herit_bin_4    corr 0.999274  max|diff| 0.07950  mean 0.02459 vs 0.02448
+  Cis_herit_bin_5    corr 0.999999  max|diff| 0.00282  mean 0.04011 vs 0.04012
+== expscore-indiv chr16
+hsq: genes 1536 vs 1536
+  h2cis     common 1536  NaN mismatch 26  max|diff| 0.01262  n(|diff|>1e-4) 28  n(>1e-3) 7  corr 0.999992
+  h2cis_se  common 1536  NaN mismatch 43  max|diff| 0.00113  n(|diff|>1e-4) 9  n(>1e-3) 1  corr 0.999996
+  h2cis_p   common 1536  NaN mismatch 26  max|diff| 0.06151  n(|diff|>1e-4) 31  n(>1e-3) 28  corr 0.999490
+lasso: nonzero weights 5810 vs 5812, shared 5738; genes 1199 vs 1202
+  weight correlation (union of supports) 0.999986; max|diff| on shared 0.00463; sum w^2 84.2158 vs 84.2070
+gannot: genes 1199 vs 1202, common 1197, same bin 1191
+G:         240 240 239 240 240 | 241 240 240 240 241
+ave_h2cis: 0.01703 0.06201 0.12117 0.21426 0.40615 | 0.01674 0.06156 0.12074 0.21380 0.40559
+expscore: rows 36526 vs 36526, same SNP order True
+  Cis_herit_bin_1    corr 0.992646  max|diff| 0.03280  mean 0.00216 vs 0.00213
+  Cis_herit_bin_2    corr 0.997141  max|diff| 0.08896  mean 0.00915 vs 0.00910
+  Cis_herit_bin_3    corr 0.999120  max|diff| 0.09428  mean 0.01726 vs 0.01735
+  Cis_herit_bin_4    corr 0.999551  max|diff| 0.20050  mean 0.02914 vs 0.02909
+  Cis_herit_bin_5    corr 0.999767  max|diff| 0.20123  mean 0.04244 vs 0.04251
+== expscore-indiv chr17
+hsq: genes 1954 vs 1954
+  h2cis     common 1954  NaN mismatch 22  max|diff| 0.05997  n(|diff|>1e-4) 37  n(>1e-3) 7  corr 0.999953
+  h2cis_se  common 1954  NaN mismatch 49  max|diff| 0.00657  n(|diff|>1e-4) 14  n(>1e-3) 7  corr 0.999904
+  h2cis_p   common 1954  NaN mismatch 22  max|diff| 0.08334  n(|diff|>1e-4) 41  n(>1e-3) 37  corr 0.999608
+lasso: nonzero weights 7692 vs 7711, shared 7598; genes 1530 vs 1530
+  weight correlation (union of supports) 0.999962; max|diff| on shared 0.00313; sum w^2 102.7405 vs 102.7535
+gannot: genes 1530 vs 1530, common 1527, same bin 1526
+G:         306 306 306 306 306 | 306 306 306 306 306
+ave_h2cis: 0.01455 0.05825 0.12091 0.20863 0.40888 | 0.01437 0.05820 0.12091 0.20863 0.40888
+expscore: rows 32218 vs 32218, same SNP order True
+  Cis_herit_bin_1    corr 0.990860  max|diff| 0.02671  mean 0.00301 vs 0.00295
+  Cis_herit_bin_2    corr 0.999719  max|diff| 0.04661  mean 0.01468 vs 0.01471
+  Cis_herit_bin_3    corr 0.999997  max|diff| 0.00207  mean 0.02741 vs 0.02741
+  Cis_herit_bin_4    corr 0.999999  max|diff| 0.00140  mean 0.04275 vs 0.04276
+  Cis_herit_bin_5    corr 0.999999  max|diff| 0.00143  mean 0.05508 vs 0.05509
+== expscore-indiv chr18
+hsq: genes 718 vs 718
+  h2cis     common 718  NaN mismatch 8  max|diff| 0.00059  n(|diff|>1e-4) 7  n(>1e-3) 0  corr 1.000000
+  h2cis_se  common 718  NaN mismatch 11  max|diff| 0.00093  n(|diff|>1e-4) 2  n(>1e-3) 0  corr 0.999996
+  h2cis_p   common 718  NaN mismatch 8  max|diff| 0.03101  n(|diff|>1e-4) 7  n(>1e-3) 7  corr 0.999953
+lasso: nonzero weights 2755 vs 2763, shared 2719; genes 550 vs 552
+  weight correlation (union of supports) 0.999988; max|diff| on shared 0.00401; sum w^2 40.0239 vs 40.0415
+gannot: genes 550 vs 552, common 550, same bin 546
+G:         110 110 110 110 110 | 111 110 110 110 111
+ave_h2cis: 0.01774 0.07021 0.14099 0.22288 0.39363 | 0.01739 0.06959 0.14039 0.22191 0.39259
+expscore: rows 35513 vs 35513, same SNP order True
+  Cis_herit_bin_1    corr 0.993966  max|diff| 0.03918  mean 0.00087 vs 0.00087
+  Cis_herit_bin_2    corr 0.979141  max|diff| 0.10312  mean 0.00483 vs 0.00469
+  Cis_herit_bin_3    corr 0.991242  max|diff| 0.17261  mean 0.00852 vs 0.00861
+  Cis_herit_bin_4    corr 0.997551  max|diff| 0.27843  mean 0.01387 vs 0.01379
+  Cis_herit_bin_5    corr 0.998384  max|diff| 0.27843  mean 0.01812 vs 0.01825
+== expscore-indiv chr19
+hsq: genes 2136 vs 2136
+  h2cis     common 2136  NaN mismatch 21  max|diff| 0.02784  n(|diff|>1e-4) 28  n(>1e-3) 8  corr 0.999990
+  h2cis_se  common 2136  NaN mismatch 37  max|diff| 0.00135  n(|diff|>1e-4) 8  n(>1e-3) 2  corr 0.999993
+  h2cis_p   common 2136  NaN mismatch 21  max|diff| 0.04268  n(|diff|>1e-4) 28  n(>1e-3) 25  corr 0.999924
+lasso: nonzero weights 7921 vs 7934, shared 7840; genes 1664 vs 1662
+  weight correlation (union of supports) 0.999368; max|diff| on shared 0.00447; sum w^2 115.3337 vs 115.4558
+gannot: genes 1664 vs 1662, common 1660, same bin 1652
+G:         333 333 332 333 333 | 333 332 332 332 333
+ave_h2cis: 0.01815 0.06327 0.12573 0.21348 0.39702 | 0.01853 0.06367 0.12618 0.21395 0.39728
+expscore: rows 22509 vs 22509, same SNP order True
+  Cis_herit_bin_1    corr 0.971375  max|diff| 0.03791  mean 0.00340 vs 0.00353
+  Cis_herit_bin_2    corr 0.996941  max|diff| 0.09055  mean 0.01512 vs 0.01510
+  Cis_herit_bin_3    corr 0.998125  max|diff| 0.16558  mean 0.03090 vs 0.03093
+  Cis_herit_bin_4    corr 0.999127  max|diff| 0.16558  mean 0.05197 vs 0.05194
+  Cis_herit_bin_5    corr 0.995927  max|diff| 0.34507  mean 0.06852 vs 0.06895
+== expscore-indiv chr20
+hsq: genes 898 vs 898
+  h2cis     common 898  NaN mismatch 6  max|diff| 0.00752  n(|diff|>1e-4) 16  n(>1e-3) 3  corr 0.999997
+  h2cis_se  common 898  NaN mismatch 20  max|diff| 0.00174  n(|diff|>1e-4) 1  n(>1e-3) 1  corr 0.999992
+  h2cis_p   common 898  NaN mismatch 6  max|diff| 0.03769  n(|diff|>1e-4) 16  n(>1e-3) 16  corr 0.999834
+lasso: nonzero weights 3518 vs 3536, shared 3486; genes 701 vs 699
+  weight correlation (union of supports) 0.999984; max|diff| on shared 0.00589; sum w^2 45.7815 vs 45.7808
+gannot: genes 701 vs 699, common 699, same bin 697
+G:         141 140 140 140 140 | 140 140 139 140 140
+ave_h2cis: 0.01483 0.05621 0.11386 0.20492 0.40249 | 0.01507 0.05655 0.11409 0.20492 0.40249
+expscore: rows 31101 vs 31101, same SNP order True
+  Cis_herit_bin_1    corr 0.990369  max|diff| 0.03048  mean 0.00121 vs 0.00122
+  Cis_herit_bin_2    corr 0.997011  max|diff| 0.05034  mean 0.00546 vs 0.00551
+  Cis_herit_bin_3    corr 0.999420  max|diff| 0.05008  mean 0.01249 vs 0.01242
+  Cis_herit_bin_4    corr 0.999999  max|diff| 0.00135  mean 0.02071 vs 0.02071
+  Cis_herit_bin_5    corr 0.999999  max|diff| 0.00265  mean 0.03398 vs 0.03398
+== expscore-indiv chr21
+hsq: genes 456 vs 456
+  h2cis     common 456  NaN mismatch 7  max|diff| 0.00599  n(|diff|>1e-4) 3  n(>1e-3) 1  corr 0.999998
+  h2cis_se  common 456  NaN mismatch 7  max|diff| 0.00213  n(|diff|>1e-4) 4  n(>1e-3) 1  corr 0.999971
+  h2cis_p   common 456  NaN mismatch 7  max|diff| 0.07610  n(|diff|>1e-4) 5  n(>1e-3) 4  corr 0.999643
+lasso: nonzero weights 1666 vs 1664, shared 1650; genes 346 vs 345
+  weight correlation (union of supports) 0.999986; max|diff| on shared 0.00235; sum w^2 21.2947 vs 21.2923
+gannot: genes 346 vs 345, common 344, same bin 344
+G:         70 69 69 69 69 | 69 69 69 69 69
+ave_h2cis: 0.01753 0.05712 0.11460 0.20046 0.37966 | 0.01767 0.05712 0.11460 0.20046 0.37966
+expscore: rows 17040 vs 17040, same SNP order True
+  Cis_herit_bin_1    corr 0.999715  max|diff| 0.00739  mean 0.00142 vs 0.00142
+  Cis_herit_bin_2    corr 0.999997  max|diff| 0.00069  mean 0.00399 vs 0.00399
+  Cis_herit_bin_3    corr 0.999997  max|diff| 0.00195  mean 0.00947 vs 0.00947
+  Cis_herit_bin_4    corr 0.999998  max|diff| 0.00156  mean 0.01329 vs 0.01329
+  Cis_herit_bin_5    corr 0.999999  max|diff| 0.00151  mean 0.02199 vs 0.02199
+== expscore-indiv chr22
+hsq: genes 876 vs 876
+  h2cis     common 876  NaN mismatch 10  max|diff| 0.01326  n(|diff|>1e-4) 10  n(>1e-3) 1  corr 0.999995
+  h2cis_se  common 876  NaN mismatch 19  max|diff| 0.00024  n(|diff|>1e-4) 1  n(>1e-3) 0  corr 1.000000
+  h2cis_p   common 876  NaN mismatch 10  max|diff| 0.05021  n(|diff|>1e-4) 12  n(>1e-3) 10  corr 0.999811
+lasso: nonzero weights 3313 vs 3314, shared 3271; genes 672 vs 669
+  weight correlation (union of supports) 0.999984; max|diff| on shared 0.00869; sum w^2 44.0508 vs 44.0428
+gannot: genes 672 vs 669, common 669, same bin 663
+G:         135 134 134 134 135 | 134 134 133 134 134
+ave_h2cis: 0.01581 0.05943 0.12101 0.19793 0.39916 | 0.01640 0.06017 0.12181 0.19869 0.40021
+expscore: rows 17489 vs 17489, same SNP order True
+  Cis_herit_bin_1    corr 0.984661  max|diff| 0.03328  mean 0.00200 vs 0.00205
+  Cis_herit_bin_2    corr 0.994064  max|diff| 0.08580  mean 0.01059 vs 0.01069
+  Cis_herit_bin_3    corr 0.995994  max|diff| 0.14208  mean 0.01954 vs 0.01947
+  Cis_herit_bin_4    corr 0.996592  max|diff| 0.22294  mean 0.02731 vs 0.02731
+  Cis_herit_bin_5    corr 0.999167  max|diff| 0.22340  mean 0.04312 vs 0.04303
+
+#### run-to-run variability (chr21)
+== original run 1 vs original run 2
+hsq: genes 456 vs 456
+  h2cis     common 456  NaN mismatch 0  max|diff| 0.00000  n(|diff|>1e-4) 0  n(>1e-3) 0  corr 1.000000
+  h2cis_se  common 456  NaN mismatch 0  max|diff| 0.00000  n(|diff|>1e-4) 0  n(>1e-3) 0  corr 1.000000
+  h2cis_p   common 456  NaN mismatch 0  max|diff| 0.00000  n(|diff|>1e-4) 0  n(>1e-3) 0  corr 1.000000
+lasso: nonzero weights 1666 vs 1665, shared 1648; genes 346 vs 345
+  weight correlation (union of supports) 0.999986; max|diff| on shared 0.00312; sum w^2 21.2947 vs 21.2937
+gannot: genes 346 vs 345, common 345, same bin 345
+G:         70 69 69 69 69 | 69 69 69 69 69
+ave_h2cis: 0.01753 0.05712 0.11460 0.20046 0.37966 | 0.01767 0.05712 0.11460 0.20046 0.37966
+expscore: rows 17040 vs 17040, same SNP order True
+  Cis_herit_bin_1    corr 0.999792  max|diff| 0.00739  mean 0.00142 vs 0.00142
+  Cis_herit_bin_2    corr 0.999992  max|diff| 0.00145  mean 0.00399 vs 0.00399
+  Cis_herit_bin_3    corr 0.999998  max|diff| 0.00094  mean 0.00947 vs 0.00947
+  Cis_herit_bin_4    corr 0.999996  max|diff| 0.00220  mean 0.01329 vs 0.01329
+  Cis_herit_bin_5    corr 0.999999  max|diff| 0.00156  mean 0.02199 vs 0.02199
+== fast seed 1 vs fast seed 2
+hsq: genes 456 vs 456
+  h2cis     common 456  NaN mismatch 0  max|diff| 0.00000  n(|diff|>1e-4) 0  n(>1e-3) 0  corr 1.000000
+  h2cis_se  common 456  NaN mismatch 0  max|diff| 0.00000  n(|diff|>1e-4) 0  n(>1e-3) 0  corr 1.000000
+  h2cis_p   common 456  NaN mismatch 0  max|diff| 0.00000  n(|diff|>1e-4) 0  n(>1e-3) 0  corr 1.000000
+lasso: nonzero weights 1664 vs 1662, shared 1649; genes 345 vs 347
+  weight correlation (union of supports) 0.999989; max|diff| on shared 0.00272; sum w^2 21.2923 vs 21.3017
+gannot: genes 345 vs 347, common 345, same bin 341
+G:         69 69 69 69 69 | 70 69 69 69 70
+ave_h2cis: 0.01767 0.05712 0.11460 0.20046 0.37966 | 0.01707 0.05646 0.11360 0.19912 0.37770
+expscore: rows 17040 vs 17040, same SNP order True
+  Cis_herit_bin_1    corr 0.992967  max|diff| 0.02637  mean 0.00142 vs 0.00139
+  Cis_herit_bin_2    corr 0.994853  max|diff| 0.06513  mean 0.00399 vs 0.00398
+  Cis_herit_bin_3    corr 0.995149  max|diff| 0.11943  mean 0.00947 vs 0.00941
+  Cis_herit_bin_4    corr 0.994030  max|diff| 0.11936  mean 0.01329 vs 0.01327
+  Cis_herit_bin_5    corr 0.999035  max|diff| 0.11898  mean 0.02199 vs 0.02212
+== original run 1 vs fast seed 1
+hsq: genes 456 vs 456
+  h2cis     common 456  NaN mismatch 7  max|diff| 0.00599  n(|diff|>1e-4) 3  n(>1e-3) 1  corr 0.999998
+  h2cis_se  common 456  NaN mismatch 7  max|diff| 0.00213  n(|diff|>1e-4) 4  n(>1e-3) 1  corr 0.999971
+  h2cis_p   common 456  NaN mismatch 7  max|diff| 0.07610  n(|diff|>1e-4) 5  n(>1e-3) 4  corr 0.999643
+lasso: nonzero weights 1666 vs 1664, shared 1650; genes 346 vs 345
+  weight correlation (union of supports) 0.999986; max|diff| on shared 0.00235; sum w^2 21.2947 vs 21.2923
+gannot: genes 346 vs 345, common 344, same bin 344
+G:         70 69 69 69 69 | 69 69 69 69 69
+ave_h2cis: 0.01753 0.05712 0.11460 0.20046 0.37966 | 0.01767 0.05712 0.11460 0.20046 0.37966
+expscore: rows 17040 vs 17040, same SNP order True
+  Cis_herit_bin_1    corr 0.999715  max|diff| 0.00739  mean 0.00142 vs 0.00142
+  Cis_herit_bin_2    corr 0.999997  max|diff| 0.00069  mean 0.00399 vs 0.00399
+  Cis_herit_bin_3    corr 0.999997  max|diff| 0.00195  mean 0.00947 vs 0.00947
+  Cis_herit_bin_4    corr 0.999998  max|diff| 0.00156  mean 0.01329 vs 0.01329
+  Cis_herit_bin_5    corr 0.999999  max|diff| 0.00151  mean 0.02199 vs 0.02199

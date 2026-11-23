@@ -1,0 +1,18 @@
+40 phenotypes: 29 with weights, 11 skipped; 95.6s wall, 189.5s in model fitting
+40 phenotypes: 31 with weights, 9 skipped; 96.6s wall, 189.6s in model fitting
+=== fixed lasso lambda, no covariates
+genes: 29 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    1.13e-13
+  worst cv.rsq     5.55e-16
+  worst enet       1.33e-13
+  worst lasso      0
+  worst top1       0
+=== fixed lasso lambda, covariates
+genes: 31 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    3.28e-13
+  worst cv.rsq     1.33e-15
+  worst enet       1.97e-13
+  worst lasso      0
+  worst top1       1.07e-16

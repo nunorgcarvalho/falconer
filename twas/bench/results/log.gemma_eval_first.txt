@@ -1,0 +1,7 @@
+gene	set	n	snps	blup: max|diff|	bslmm: max|diff| alpha, beta, gamma, weight	corr(weight)	GEMMA s	fast s
+CPT1B	all	400	304/304	0	0, 0, 0, 0	1.000000	109.4	22.7
+CPT1B	fold	320	304/304	0	0, 0, 0, 0	1.000000	82.0	19.0
+GP1BB	all	400	597/597	0	0, 0, 0, 0	1.000000	119.5	55.8
+GP1BB	fold	320	597/597	0	0, 0, 0, 0	1.000000	90.4	26.2
+H1F0	all	400	420/420	0	0, 0, 0, 0	1.000000	97.8	22.7
+H1F0	fold	320	420/420	0	0, 0, 0, 0	1.000000	80.3	19.9

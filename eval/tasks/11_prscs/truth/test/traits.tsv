@@ -1,0 +1,5 @@
+trait	chrom	n_gwas	h2_region	frac_causal	n_causal	layout	frac_missing	var_g_target
+x1	21	100000	0.01	0.03	101	BETA_SE	0	0.0116094
+x2	21	300000	0.003	0.3	1317	OR_P	0.03	0.00367247
+x3	21	20000	0.03	0.002	12	BETA_P	0	0.0318422
+x4	21	1000000	0.005	0.01	47	OR_SE	0.1	0.00481394

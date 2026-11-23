@@ -1,0 +1,8 @@
+# chromosome 22: PLINK 2 b.1.4 --ld-score (1 cM radius) vs LDSC-format scores from fastldsc (identical to CBIIT/ldsc at the default chunk size)
+plain.vs.LDSC-default-chunk50 SNPs 141123 (PLINK 2 141123, LDSC 141123), columns 1: max |diff| 99.45, values beyond printed precision 137884 of 141123 (97.7%), min column correlation 0.999980; M equal True (max |diff| 0), M_5_50 equal True (max |diff| 0)
+plain.vs.LDSC-chunk1 SNPs 141123 (PLINK 2 141123, LDSC 141123), columns 1: max |diff| 0.00159, values beyond printed precision 1 of 141123 (0.000709%), min column correlation 1.000000; M equal True (max |diff| 0), M_5_50 equal True (max |diff| 0)
+annot97.vs.LDSC-default-chunk50 SNPs 141123 (PLINK 2 141123, LDSC 141123), columns 97: max |diff| 227.6, values beyond printed precision 8326031 of 13688931 (60.8%), min column correlation 0.999930; M equal False (max |diff| 0.212), M_5_50 equal False (max |diff| 0.42)
+annot97.vs.LDSC-chunk1 SNPs 141123 (PLINK 2 141123, LDSC 141123), columns 97: max |diff| 0.0124, values beyond printed precision 24 of 13688931 (0.000175%), min column correlation 1.000000; M equal False (max |diff| 0.212), M_5_50 equal False (max |diff| 0.42)
+# PLINK 2 output identical for 1 and 8 threads:
+plain yes
+annot yes

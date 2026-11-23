@@ -1,0 +1,6 @@
+   579 $FT_ROOT/work/pipe/focus/pyfocus.ma2.all.focus.tsv
+   579 $FT_ROOT/work/pipe/focus/fast.ma2.focus.tsv
+   579 $FT_ROOT/work/pipe/focus/fastdb.ma2.focus.tsv
+  1737 total
+MA-FOCUS.same-db	OK	rows=578 cells=17340 identical=17340 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00
+MA-FOCUS.panels-directly	OK	rows=578 cells=16184 identical=16184 rounding_ties=0 beyond_tolerance=0 max_rel_diff_of_ties=0.0e+00

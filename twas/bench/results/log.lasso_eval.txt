@@ -1,0 +1,10 @@
+CPT1B: min lambda, plink 0.11654 (sd 0.00027) vs kernel 0.11635 (sd 0.00058)
+GP1BB: min lambda, plink 0.12237 (sd 0.00038) vs kernel 0.12317 (sd 0.00061)
+H1F0: min lambda, plink 0.11739 (sd 0.00034) vs kernel 0.11806 (sd 0.00086)
+CHKB: min lambda, plink 0.11575 (sd 0.00113) vs kernel 0.11616 (sd 0.00067)
+TOP1P2: min lambda, plink 0.12019 (sd 0.00103) vs kernel 0.12085 (sd 0.00071)
+CACNA1I: min lambda, plink 0.11757 (sd 0.00016) vs kernel 0.11814 (sd 0.00050)
+CRKL: min lambda, plink 0.11764 (sd 0.00024) vs kernel 0.11811 (sd 0.00039)
+DGCR6L: min lambda, plink 0.11873 (sd 0.00017) vs kernel 0.11865 (sd 0.00055)
+explicit lambda: 120 runs, 0 with any difference in the reported effects (max abs diff 0)
+Monte-Carlo lambda: mean ratio kernel/plink over genes 1.0035

@@ -1,0 +1,11 @@
+440 phenotypes: 304 with weights, 136 skipped; 344.1s wall, 2715.2s in model fitting
+440 phenotypes: 304 with weights, 136 skipped; 321.7s wall, 2520.2s in model fitting
+440 phenotypes: 304 with weights, 136 skipped; 33.5s wall, 244.4s in model fitting
+=== fast vs FUSION weights (afr)
+genes: 304 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    1.06e-12
+  worst cv.rsq     3.33e-15
+  worst enet       9.32e-13
+  worst lasso      1.3e-16
+  worst top1       2.99e-16

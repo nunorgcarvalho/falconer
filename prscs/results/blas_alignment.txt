@@ -1,0 +1,6 @@
+dpotrf (scipy.linalg.cholesky)                             alignment-independent
+dtrtrs (scipy.linalg.solve_triangular)                     alignment-independent
+dgemv + ddot (np.dot(np.dot(b.T, A), b))                   alignment-independent
+dgemm (np.dot(v.T, s*v))                                   alignment-independent
+dgesdd (scipy.linalg.svd)                                  alignment-independent
+dgesdd from 6 threads at once vs serially                  identical

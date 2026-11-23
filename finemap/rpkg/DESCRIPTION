@@ -1,0 +1,13 @@
+Package: falconer
+Type: Package
+Title: Fast SuSiE Fine-Mapping and Colocalization for One or Many Traits
+Version: 0.1.0
+Description: Output-equivalent, faster and lower-memory implementations of SuSiE
+    fine-mapping (susieR) and SuSiE-based colocalization (coloc), with batched
+    many-trait variants.
+License: GPL (>= 3)
+Encoding: UTF-8
+Depends: R (>= 4.0.0)
+Imports: stats, utils, compiler, data.table
+Suggests: susieR, coloc
+NeedsCompilation: yes

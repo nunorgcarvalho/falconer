@@ -1,0 +1,10 @@
+17,489 variants to be matched.
+17,489 variants have been matched; 0 were flipped and 5,210 were reversed.
+17489 SNPs matched
+TIME	LD matrix (snp_cor, 3 cM window)	9.2
+LDSC h2 (this chromosome) = 0.0078
+TIME	LDpred2-inf	0.6
+TIME	LDpred2-auto, 1 chain, 1 core (burn-in 500 + 200 iterations)	0.6
+TIME	LDpred2-auto, 30 chains, 8 cores (burn-in 500 + 200 iterations)	24.8
+TIME	lassosum2, default grid (8 cores)	16.3
+LDpred2-auto: single chain finite: FALSE (h2 NA, p NA); 0 of 30 chains finite

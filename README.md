@@ -1,0 +1,123 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/falcon-dark.svg">
+  <img src="docs/falcon.svg" alt="Falconer" width="130" align="right">
+</picture>
+
+# Falconer
+
+Fast, lower-memory implementations of workhorse statistical-genetics methods, built on
+one shared numerical core.
+
+```bash
+bin/falconer <command> [arguments]        # or: python3 -m falconer <command> ...
+```
+
+| command | method | replaces | directory |
+|---|---|---|---|
+| `falconer ldsc` | LD Score regression: LD Scores, heritability, partitioned heritability, cell types, genetic correlation | `ldsc.py` | `ldsc/` |
+| `falconer mesc` | mediated expression score regression | MESC | `ldsc/` |
+| `falconer sldp` | signed LD profile regression | SLDP | `ldsc/` |
+| `falconer twas` | TWAS: `weights`, `assoc`, `post` (joint / conditional), `focus`, `convert` | FUSION, FOCUS | `twas/` |
+| `falconer greml` | REML variance components on dense GRMs (quantitative, binary, survival; many traits) | MPH / GCTA GREML | `greml/` |
+| `falconer susie` | SuSiE fine-mapping of summary statistics, many loci and traits | susieR | `finemap/` |
+| `falconer coloc` | fine-mapping plus colocalization of every pair of traits (coloc.susie, coloc.abf) | coloc | `finemap/` |
+| `falconer prscs` | PRS-CS polygenic scores | PRS-CS | `prscs/` |
+| `falconer impute` | imputation of summary statistics from a reference panel (pre-processing; one or many traits) | RAISS, SSimp | `sumstats/` |
+| `falconer smr` | SMR and HEIDI tests of eQTL summary data (BESD) against one or many GWAS | SMR | `smr/` |
+| `falconer magma` | MAGMA gene analysis (SNP-wise mean) and competitive gene-set analysis of summary statistics, one or many traits | MAGMA | `magma/` |
+| `falconer pops` | PoPS gene prioritisation from MAGMA gene results and a gene x feature matrix (one or many traits, leave-one-chromosome-out) | `pops.py` | `pops/` |
+
+`falconer/` is the Python package: the shared core every command imports (usable directly:
+`from falconer import susie, coloc, reml`) and the command dispatcher.  `finemap/rpkg` is an
+R package of the same name (`library(falconer)`) with drop-in `susie_rss()`,
+`coloc.susie()` ... over the same C core.  `eval/` is the evaluation framework that records
+every command against the published tool it replaces.
+
+**Summary statistics are imputed once, up front.**  No command imputes GWAS summary
+statistics internally (FUSION and FOCUS do, gene by gene; the corresponding Falconer steps
+use the variants the GWAS reports).  Every command that matches a GWAS to a reference
+prints a warning when the GWAS covers too few of the variants it needs and recommends
+`falconer impute`, which fills in the reference panel's variants for any number of traits
+in one pass.
+
+The name is for D. S. Falconer, whose *Introduction to Quantitative Genetics* defined much
+of what these methods estimate.  (The suite was developed under the working name
+fastStatGen; inside the tool directories some package names still carry the old `fast*`
+prefix.)
+
+Each tool directory has its own README (method, optimisations, benchmarks against the
+original software), `bench/` and `tests/`.
+
+## The shared core (`falconer/`)
+
+The tools were first written independently, each reproducing an original program, and
+several of them needed the same building blocks.  Those now exist once:
+
+| module | what | used by |
+|---|---|---|
+| `reml.py` | REML for one variance component in the eigenbasis of the kinship (profile search + Newton polish, conventional standard errors, likelihood-ratio test) | `falconer twas` (heritability gate, BLUP), `falconer mesc` (expression cis-heritability, through the TWAS engine), `falconer greml --solver eigen` (single trait) |
+| `penreg.py`, `_penreg.c` | lasso / elastic-net path by coordinate descent; the heritability-derived lasso penalty | `falconer twas` (lasso, elastic net), `falconer mesc` (LASSO eQTL weights, through the TWAS engine) |
+| `sumstats.py` | summary-statistics reader and allele alignment (coding, strand, the four orientations, sign flips), with each tool's rule as a named policy (LDSC, FUSION, FOCUS, PRSCS) | `falconer ldsc`, `falconer sldp`, `falconer twas` (assoc, post, focus), `falconer prscs`, `falconer susie` / `falconer coloc` |
+| `susie.py`, `_susie.c`, `_vexp.h` | SuSiE fine-mapping (individual-level data, sufficient statistics, summary statistics with an LD matrix or reference genotypes), many traits in lock-step; credible sets and purity. Plain C core with a Python front end; the R package compiles the same C | `falconer susie` / `falconer coloc`, `falconer twas focus --finemap susie`, the R package `finemap/rpkg` |
+| `coloc.py` | colocalisation: single causal variant (approximate Bayes factors, H0–H4) and every pair of SuSiE credible sets, for two traits or all pairs of many | `falconer twas assoc --coloc_P`, `falconer coloc` |
+| `geno.py`, `_geno.c` | PLINK .bed reader: genotypes stay 2-bit packed (in memory or memory-mapped) and are decoded, imputed and standardised only for the SNPs a computation uses | `falconer twas`, `falconer mesc`, `falconer sldp`, `falconer susie` / `falconer coloc`, `falconer prscs` simulations |
+| `threads.py`, `build.py`, `_vec.h` | BLAS pinning before forking workers; compile-on-first-use loader for C kernels; vector helpers | all Python tools |
+
+Consequences worth knowing:
+
+* **One gene-model computation serves TWAS and MESC.**  `falconer mesc --compute-expscore-indiv`
+  no longer fits its own REML and LASSO per gene: it runs the TWAS weights engine and
+  builds the expression scores from the result, and it leaves behind a weight panel
+  (`<out>.<chr>.weights.npz`) that `falconer twas assoc / post / focus` can use directly.
+* **The tools no longer reproduce the original programs digit for digit where that meant
+  carrying a second implementation.**  The emulations of FUSION's and MESC's bundled GCTA
+  binary (which stops short of the REML optimum and reports standard errors 1/√2 of the
+  conventional ones) and of PLINK's `--lasso` (whose penalty is random) were removed, with
+  `falconer twas --fusion_compat`.  Heritabilities are the REML optimum with conventional
+  standard errors; the lasso is solved to convergence and is reproducible for a `--seed`.
+  The validation of the removed emulations against the original programs is described in
+  each tool's README and in the git history.
+* **One SuSiE, in one language.**  Fine-mapping used to be an R package with its own C
+  code.  The C is now plain C in the core, with a Python front end and command-line tool;
+  the R package remains as a thin wrapper that compiles the same file, so R users keep
+  drop-in `susie_rss()` / `coloc.susie()`.  This is what lets `falconer twas focus` offer SuSiE
+  over genes (`--finemap susie`) and lets TWAS and fine-mapping share one coloc.
+  ColocBoost was dropped from the suite.
+* **Allele handling is one piece of code**, but each tool keeps the rule of the program it
+  replaces (for example, PRS-CS keeps strand-ambiguous SNPs and LD Score regression does
+  not), so results did not change.
+
+## Requirements
+
+Python ≥ 3.9 with NumPy, SciPy and pandas, and a C compiler (kernels are compiled on first
+use); `h5py` for `falconer prscs`; R ≥ 4.1 only for the optional R package `finemap/rpkg`.  The tools are run from a
+checkout of this repository (they locate `falconer/` relative to their own directory).
+
+## Benchmark and evaluation scripts
+
+The scripts under `*/bench/` and `eval/` record how every number in the READMEs was produced
+on a SLURM cluster.  They contain no host names or site paths: locations come from
+`FALCONER_WORK` (work directory), `FALCONER_REF` (public reference data: `1000G/`, `LDSC/`,
+`TWAS/` ...), `FALCONER_SCRATCH` and `PLINK19`; for `eval/` put them in `eval/env/site.sh`
+(a template is in `eval/env/site.example.sh`).
+
+## Tests
+
+```bash
+bin/falconer --help                  # the commands
+python3 ldsc/tests/selfcheck.py      # LD Scores, regressions, shared REML / lasso, SLDP pieces
+python3 greml/tests/smoke_test.py    # all falconer greml solvers and modes agree
+python3 prscs/tests/selfcheck.py     # sampler and parser against the PRS-CS reference code
+python3 finemap/tests/selfcheck.py   # fine-mapping and colocalization tool on a simulated panel
+python3 sumstats/tests/selfcheck.py  # summary-statistics imputation against a dense reference
+python3 smr/tests/selfcheck.py       # SMR / HEIDI on a simulated panel: BESD round trip, many traits, causal vs linkage
+python3 magma/tests/selfcheck.py     # MAGMA gene test, gene-gene correlations and gene sets against direct computation
+python3 pops/tests/selfcheck.py      # PoPS: whitening, marginal statistics and ridge against direct computation and scikit-learn
+tests/check_finemap_vs_R.sh RLIB     # Python SuSiE / coloc against the R package, susieR and coloc
+tests/check_coloc_vs_R.sh RLIB       # coloc.abf against the R package coloc
+```
+
+## Icon
+
+The falcon is "Falcon" by Sahiruddin from [Noun Project](https://thenounproject.com/icon/falcon-8159658/)
+(CC BY 3.0); `docs/falcon-dark.svg` is the same drawing recoloured for dark backgrounds.

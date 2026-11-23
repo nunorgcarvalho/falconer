@@ -1,0 +1,202 @@
+# fastprscs (default mode) against PRScs.py, same --seed
+genome.t1.fast-t1.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1176932 values	0 differ	max rel diff 0	min correlation 1.0000000000
+genome.prca.fast-t1.vs.ref	SUMMARY	21 files	21 byte-identical	0 missing	1110417 values	0 differ	max rel diff 0	min correlation 1.0000000000
+chr22.t2.fast-t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+chr22.t3.fast-t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+chr22.t4.fast-t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	16791 values	0 differ	max rel diff 0	min correlation 1.0000000000
+chr22.t5.fast-t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	16765 values	0 differ	max rel diff 0	min correlation 1.0000000000
+chr22.t6.fast-t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	15560 values	0 differ	max rel diff 0	min correlation 1.0000000000
+phi1e-2.fast-t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+phi1e-4.fast-t1.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	34556 values	0 differ	max rel diff 0	min correlation 1.0000000000
+ab.fast-t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+pst.fast-t1.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	1745078 values	0 differ	max rel diff 0	min correlation 1.0000000000
+genome.t1.fast-t8.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1176932 values	0 differ	max rel diff 0	min correlation 1.0000000000
+genome.prca.fast-t8.vs.ref	SUMMARY	21 files	21 byte-identical	0 missing	1110417 values	0 differ	max rel diff 0	min correlation 1.0000000000
+chr22.t2.fast-t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+chr22.t3.fast-t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+chr22.t4.fast-t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	16791 values	0 differ	max rel diff 0	min correlation 1.0000000000
+chr22.t5.fast-t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	16765 values	0 differ	max rel diff 0	min correlation 1.0000000000
+chr22.t6.fast-t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	15560 values	0 differ	max rel diff 0	min correlation 1.0000000000
+phi1e-2.fast-t8.vs.ref	SUMMARY	6 files	6 byte-identical	0 missing	100950 values	0 differ	max rel diff 0	min correlation 1.0000000000
+phi1e-4.fast-t8.vs.ref	SUMMARY	7 files	7 byte-identical	0 missing	118228 values	0 differ	max rel diff 0	min correlation 1.0000000000
+ab.fast-t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+pst.fast-t8.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	1745078 values	0 differ	max rel diff 0	min correlation 1.0000000000
+threads.fast-t2.vs.fast-t1	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+threads.fast-t4.vs.fast-t1	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+threads.fast-t16.vs.fast-t1	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+seed2.fast-t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+seed3.fast-t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+# many chains in one run against the separate reference runs
+multi-t8.phi-auto.vs.ref	SUMMARY	6 files	6 byte-identical	0 missing	100950 values	0 differ	max rel diff 0	min correlation 1.0000000000
+multi-t8.phi-1e-2.vs.ref	SUMMARY	6 files	6 byte-identical	0 missing	100950 values	0 differ	max rel diff 0	min correlation 1.0000000000
+multi-t8.phi-1e-4.vs.ref	SUMMARY	6 files	6 byte-identical	0 missing	100950 values	0 differ	max rel diff 0	min correlation 1.0000000000
+wholegenome-t8.t1.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1176932 values	0 differ	max rel diff 0	min correlation 1.0000000000
+multi-t16.phi-auto.vs.ref	SUMMARY	6 files	6 byte-identical	0 missing	100950 values	0 differ	max rel diff 0	min correlation 1.0000000000
+multi-t16.phi-1e-2.vs.ref	SUMMARY	6 files	6 byte-identical	0 missing	100950 values	0 differ	max rel diff 0	min correlation 1.0000000000
+multi-t16.phi-1e-4.vs.ref	SUMMARY	6 files	6 byte-identical	0 missing	100950 values	0 differ	max rel diff 0	min correlation 1.0000000000
+wholegenome-t16.t1.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1176932 values	0 differ	max rel diff 0	min correlation 1.0000000000
+wholegenome-t8.prca.vs.ref	SUMMARY	21 files	21 byte-identical	0 missing	1110417 values	0 differ	max rel diff 0	min correlation 1.0000000000
+# the official PRS-CS panel
+official.prca.fast-t1.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1106667 values	0 differ	max rel diff 0	min correlation 1.0000000000
+official.t1.fast-t1.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	108326 values	0 differ	max rel diff 0	min correlation 1.0000000000
+official.linalg-fast.prca.t1.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1106667 values	0 differ	max rel diff 0	min correlation 1.0000000000
+official.prca.fast-t8.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1106667 values	0 differ	max rel diff 0	min correlation 1.0000000000
+official.t1.fast-t8.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	108326 values	0 differ	max rel diff 0	min correlation 1.0000000000
+official.linalg-fast.prca.t8.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1106667 values	0 differ	max rel diff 0	min correlation 1.0000000000
+official.wholegenome-t8.prca.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1106667 values	0 differ	max rel diff 0	min correlation 1.0000000000
+official.wholegenome-t16.prca.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1106667 values	0 differ	max rel diff 0	min correlation 1.0000000000
+official.ref.blas8.vs.ref.blas1	SUMMARY	2 files	2 byte-identical	0 missing	108326 values	0 differ	max rel diff 0	min correlation 1.0000000000
+# the reference against itself
+ref.blas4.vs.ref.blas1	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+ref.blas8.vs.ref.blas1	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+ref.seed2.vs.ref.seed1	t1_pst_eff_a1_b0.5_phiauto_chr22.txt	17278 of 17278 values differ	max rel diff 2	median rel diff of differing 0.688	correlation 0.8505814793
+ref.seed2.vs.ref.seed1	SUMMARY	1 files	0 byte-identical	0 missing	17278 values	17278 differ	max rel diff 2	min correlation 0.8505814793
+ref.seed3.vs.ref.seed1	t1_pst_eff_a1_b0.5_phiauto_chr22.txt	17278 of 17278 values differ	max rel diff 2	median rel diff of differing 0.696	correlation 0.8430430733
+ref.seed3.vs.ref.seed1	SUMMARY	1 files	0 byte-identical	0 missing	17278 values	17278 differ	max rel diff 2	min correlation 0.8430430733
+ref.seed3.vs.ref.seed2	t1_pst_eff_a1_b0.5_phiauto_chr22.txt	17278 of 17278 values differ	max rel diff 2	median rel diff of differing 0.692	correlation 0.8189235311
+ref.seed3.vs.ref.seed2	SUMMARY	1 files	0 byte-identical	0 missing	17278 values	17278 differ	max rel diff 2	min correlation 0.8189235311
+# the default mode (--linalg=fast) against the reference, same --seed
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr1.txt	byte-identical	97407 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr10.txt	byte-identical	63261 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr11.txt	byte-identical	60362 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr12.txt	byte-identical	57907 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr13.txt	byte-identical	45061 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr14.txt	byte-identical	38953 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr15.txt	byte-identical	35400 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr16.txt	byte-identical	36151 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr17.txt	byte-identical	31821 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr18.txt	byte-identical	35179 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr19.txt	byte-identical	22219 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr2.txt	byte-identical	98718 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr20.txt	byte-identical	30765 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr21.txt	byte-identical	16876 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	17278 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr3.txt	byte-identical	82125 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr4.txt	byte-identical	74114 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr5.txt	byte-identical	74302 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr6.txt	byte-identical	74379 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr7.txt	byte-identical	65494 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr8.txt	byte-identical	64366 values
+linalg-fast.t1.t1.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr9.txt	byte-identical	54794 values
+linalg-fast.t1.t1.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1176932 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr1.txt	byte-identical	97258 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr10.txt	byte-identical	63246 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr11.txt	byte-identical	60358 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr12.txt	byte-identical	57820 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr13.txt	byte-identical	45011 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr14.txt	byte-identical	38924 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr15.txt	byte-identical	35400 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr16.txt	byte-identical	36129 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr17.txt	byte-identical	31800 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr18.txt	byte-identical	35179 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr19.txt	byte-identical	22219 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr2.txt	byte-identical	98551 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr20.txt	byte-identical	30764 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr21.txt	byte-identical	16876 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	17231 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr3.txt	byte-identical	82074 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr4.txt	byte-identical	73964 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr5.txt	byte-identical	74240 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr6.txt	byte-identical	74335 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr8.txt	byte-identical	64301 values
+linalg-fast.prca.t1.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr9.txt	byte-identical	54737 values
+linalg-fast.prca.t1.vs.ref	SUMMARY	21 files	21 byte-identical	0 missing	1110417 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr1.txt	byte-identical	97407 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr10.txt	byte-identical	63261 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr11.txt	byte-identical	60362 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr12.txt	byte-identical	57907 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr13.txt	byte-identical	45061 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr14.txt	byte-identical	38953 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr15.txt	byte-identical	35400 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr16.txt	byte-identical	36151 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr17.txt	byte-identical	31821 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr18.txt	byte-identical	35179 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr19.txt	byte-identical	22219 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr2.txt	byte-identical	98718 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr20.txt	byte-identical	30765 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr21.txt	byte-identical	16876 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	17278 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr3.txt	byte-identical	82125 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr4.txt	byte-identical	74114 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr5.txt	byte-identical	74302 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr6.txt	byte-identical	74379 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr7.txt	byte-identical	65494 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr8.txt	byte-identical	64366 values
+linalg-fast.t1.t8.vs.ref	t1_pst_eff_a1_b0.5_phiauto_chr9.txt	byte-identical	54794 values
+linalg-fast.t1.t8.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1176932 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr1.txt	byte-identical	97258 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr10.txt	byte-identical	63246 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr11.txt	byte-identical	60358 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr12.txt	byte-identical	57820 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr13.txt	byte-identical	45011 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr14.txt	byte-identical	38924 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr15.txt	byte-identical	35400 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr16.txt	byte-identical	36129 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr17.txt	byte-identical	31800 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr18.txt	byte-identical	35179 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr19.txt	byte-identical	22219 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr2.txt	byte-identical	98551 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr20.txt	byte-identical	30764 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr21.txt	byte-identical	16876 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	17231 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr3.txt	byte-identical	82074 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr4.txt	byte-identical	73964 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr5.txt	byte-identical	74240 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr6.txt	byte-identical	74335 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr8.txt	byte-identical	64301 values
+linalg-fast.prca.t8.vs.ref	prca_pst_eff_a1_b0.5_phiauto_chr9.txt	byte-identical	54737 values
+linalg-fast.prca.t8.vs.ref	SUMMARY	21 files	21 byte-identical	0 missing	1110417 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.t2.t1.vs.ref	t2_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	17278 values
+linalg-fast.t2.t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.t3.t1.vs.ref	t3_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	17278 values
+linalg-fast.t3.t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.t4.t1.vs.ref	t4_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	16791 values
+linalg-fast.t4.t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	16791 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.t5.t1.vs.ref	t5_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	16765 values
+linalg-fast.t5.t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	16765 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.t6.t1.vs.ref	t6_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	15560 values
+linalg-fast.t6.t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	15560 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.phi1e-2.t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.phi1e-4.t1.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	34556 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.ab.t1.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.pst.t1.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	1745078 values	0 differ	max rel diff 0	min correlation 1.0000000000
+official.linalg-fast.t1.t1.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	108326 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.t2.t8.vs.ref	t2_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	17278 values
+linalg-fast.t2.t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.t3.t8.vs.ref	t3_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	17278 values
+linalg-fast.t3.t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.t4.t8.vs.ref	t4_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	16791 values
+linalg-fast.t4.t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	16791 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.t5.t8.vs.ref	t5_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	16765 values
+linalg-fast.t5.t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	16765 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.t6.t8.vs.ref	t6_pst_eff_a1_b0.5_phiauto_chr22.txt	byte-identical	15560 values
+linalg-fast.t6.t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	15560 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.phi1e-2.t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.phi1e-4.t8.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	34556 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.ab.t8.vs.ref	SUMMARY	1 files	1 byte-identical	0 missing	17278 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.pst.t8.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	1745078 values	0 differ	max rel diff 0	min correlation 1.0000000000
+official.linalg-fast.t1.t8.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	108326 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.wholegenome-t16.t1.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1176932 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.wholegenome-t8.prca.vs.ref	SUMMARY	21 files	21 byte-identical	0 missing	1110417 values	0 differ	max rel diff 0	min correlation 1.0000000000
+official.linalg-fast.wholegenome-t8.prca.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1106667 values	0 differ	max rel diff 0	min correlation 1.0000000000
+official.linalg-fast.wholegenome-t16.prca.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1106667 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.t1.t8.vs.t1	SUMMARY	22 files	22 byte-identical	0 missing	1176932 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.wholegenome-t8.t1.vs.ref	SUMMARY	22 files	22 byte-identical	0 missing	1176932 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.multi-t8.phi-auto.vs.ref	SUMMARY	6 files	6 byte-identical	0 missing	100950 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.multi-t8.phi-1e-2.vs.ref	SUMMARY	6 files	6 byte-identical	0 missing	100950 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.multi-t8.phi-1e-4.vs.ref	SUMMARY	6 files	6 byte-identical	0 missing	100950 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.multi-t16.phi-auto.vs.ref	SUMMARY	6 files	6 byte-identical	0 missing	100950 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.multi-t16.phi-1e-2.vs.ref	SUMMARY	6 files	6 byte-identical	0 missing	100950 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.multi-t16.phi-1e-4.vs.ref	SUMMARY	6 files	6 byte-identical	0 missing	100950 values	0 differ	max rel diff 0	min correlation 1.0000000000
+# the thread-scaling batch (chromosomes 1 and 22 of trait t1)
+scal.fast-t1.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.scal.t1.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+scal.fast-t2.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.scal.t2.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+scal.fast-t4.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.scal.t4.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+scal.fast-t8.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.scal.t8.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+scal.fast-t16.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+linalg-fast.scal.t16.vs.ref	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000
+scal.ref.blas8.vs.ref.blas1	SUMMARY	2 files	2 byte-identical	0 missing	114685 values	0 differ	max rel diff 0	min correlation 1.0000000000

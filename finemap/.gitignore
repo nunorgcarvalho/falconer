@@ -1,0 +1,5 @@
+Rlib_local/
+ext/
+*.RData
+*.o
+*.so

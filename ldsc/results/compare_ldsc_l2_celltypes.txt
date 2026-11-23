@@ -1,0 +1,80 @@
+cts.ct10.chr22 .l2.ldscore.gz         text    identical 
+cts.ct10.chr22 .l2.M_5_50             text    identical 
+cts.ct10.chr22 .l2.M                  text    identical 
+cts.ct10.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct11.chr22 .l2.ldscore.gz         text    identical 
+cts.ct11.chr22 .l2.M_5_50             text    identical 
+cts.ct11.chr22 .l2.M                  text    identical 
+cts.ct11.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct12.chr22 .l2.ldscore.gz         text    identical 
+cts.ct12.chr22 .l2.M_5_50             text    identical 
+cts.ct12.chr22 .l2.M                  text    identical 
+cts.ct12.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct13.chr22 .l2.ldscore.gz         text    identical 
+cts.ct13.chr22 .l2.M_5_50             text    identical 
+cts.ct13.chr22 .l2.M                  text    identical 
+cts.ct13.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct14.chr22 .l2.ldscore.gz         text    identical 
+cts.ct14.chr22 .l2.M_5_50             text    identical 
+cts.ct14.chr22 .l2.M                  text    identical 
+cts.ct14.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct15.chr22 .l2.ldscore.gz         text    identical 
+cts.ct15.chr22 .l2.M_5_50             text    identical 
+cts.ct15.chr22 .l2.M                  text    identical 
+cts.ct15.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct16.chr22 .l2.ldscore.gz         text    identical 
+cts.ct16.chr22 .l2.M_5_50             text    identical 
+cts.ct16.chr22 .l2.M                  text    identical 
+cts.ct16.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct17.chr22 .l2.ldscore.gz         text    identical 
+cts.ct17.chr22 .l2.M_5_50             text    identical 
+cts.ct17.chr22 .l2.M                  text    identical 
+cts.ct17.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct18.chr22 .l2.ldscore.gz         text    identical 
+cts.ct18.chr22 .l2.M_5_50             text    identical 
+cts.ct18.chr22 .l2.M                  text    identical 
+cts.ct18.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct19.chr22 .l2.ldscore.gz         text    identical 
+cts.ct19.chr22 .l2.M_5_50             text    identical 
+cts.ct19.chr22 .l2.M                  text    identical 
+cts.ct19.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct1.chr22 .l2.ldscore.gz         text    identical 
+cts.ct1.chr22 .l2.M_5_50             text    identical 
+cts.ct1.chr22 .l2.M                  text    identical 
+cts.ct1.chr22 .log                   log     47 of 48 result lines differ 
+cts.ct20.chr22 .l2.ldscore.gz         text    identical 
+cts.ct20.chr22 .l2.M_5_50             text    identical 
+cts.ct20.chr22 .l2.M                  text    identical 
+cts.ct20.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct2.chr22 .l2.ldscore.gz         text    identical 
+cts.ct2.chr22 .l2.M_5_50             text    identical 
+cts.ct2.chr22 .l2.M                  text    identical 
+cts.ct2.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct3.chr22 .l2.ldscore.gz         text    identical 
+cts.ct3.chr22 .l2.M_5_50             text    identical 
+cts.ct3.chr22 .l2.M                  text    identical 
+cts.ct3.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct4.chr22 .l2.ldscore.gz         text    identical 
+cts.ct4.chr22 .l2.M_5_50             text    identical 
+cts.ct4.chr22 .l2.M                  text    identical 
+cts.ct4.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct5.chr22 .l2.ldscore.gz         text    identical 
+cts.ct5.chr22 .l2.M_5_50             text    identical 
+cts.ct5.chr22 .l2.M                  text    identical 
+cts.ct5.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct6.chr22 .l2.ldscore.gz         text    identical 
+cts.ct6.chr22 .l2.M_5_50             text    identical 
+cts.ct6.chr22 .l2.M                  text    identical 
+cts.ct6.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct7.chr22 .l2.ldscore.gz         text    identical 
+cts.ct7.chr22 .l2.M_5_50             text    identical 
+cts.ct7.chr22 .l2.M                  text    identical 
+cts.ct7.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct8.chr22 .l2.ldscore.gz         text    identical 
+cts.ct8.chr22 .l2.M_5_50             text    identical 
+cts.ct8.chr22 .l2.M                  text    identical 
+cts.ct8.chr22 .log                   log     48 of 48 result lines differ 
+cts.ct9.chr22 .l2.ldscore.gz         text    identical 
+cts.ct9.chr22 .l2.M_5_50             text    identical 
+cts.ct9.chr22 .l2.M                  text    identical 
+cts.ct9.chr22 .log                   log     48 of 48 result lines differ 

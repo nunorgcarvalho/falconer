@@ -1,0 +1,20 @@
+=== eur nocov : fast vs FUSION (work/wfusion/eur)
+genes: 29 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    1.13e-13
+  worst cv.rsq     5.55e-16
+  worst enet       1.33e-13
+  worst top1       0
+  lasso cv R2 difference (TEST-REF)    median 0.0000  mean -0.0001  min -0.0021  max 0.0007  (n=29)
+  lasso nonzero REF/TEST               mean 6.6 / 6.6
+  lasso weight correlation             median 1.0000  mean 1.0000  min 0.9998  max 1.0000  (n=29)
+=== eur cov : fast vs FUSION (work/wfusion/eur_cov)
+genes: 31 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    3.28e-13
+  worst cv.rsq     1.33e-15
+  worst enet       1.97e-13
+  worst top1       1.07e-16
+  lasso cv R2 difference (TEST-REF)    median -0.0000  mean 0.0000  min -0.0010  max 0.0013  (n=31)
+  lasso nonzero REF/TEST               mean 7.0 / 7.0
+  lasso weight correlation             median 1.0000  mean 0.9999  min 0.9997  max 1.0000  (n=31)

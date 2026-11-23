@@ -1,0 +1,9 @@
+genes: 6 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 2e-06)
+  worst blup       1.24e-17
+  worst bslmm      0
+  worst cv.pval    9.65e-14
+  worst cv.rsq     2.22e-16
+  worst enet       2.15e-13
+  worst lasso      0
+  worst top1       0

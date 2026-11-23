@@ -1,0 +1,15 @@
+# build products and caches
+*.so
+*.dylib
+*.o
+*.pyc
+__pycache__/
+.DS_Store
+# backups of the pre-merge per-tool repositories
+.repo_backup/
+# third-party reference packages and local R libraries (not ours to redistribute)
+finemap/ext/
+finemap/Rlib_local/
+*.RData
+# site paths of the evaluation scripts (see eval/env/site.example.sh)
+eval/env/site.sh

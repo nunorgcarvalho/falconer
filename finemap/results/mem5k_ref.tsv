@@ -1,0 +1,3 @@
+locus	mode	p	n_panel	trait	n_causal	t_ref	niter_ref	conv_ref	ncs_ref
+locus_a.rds	rss	5000	489	1	1	2.866	2	TRUE	1
+locus_a.rds	rss	5000	489	2	1	2.611	2	TRUE	1

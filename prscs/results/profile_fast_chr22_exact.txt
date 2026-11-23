@@ -1,0 +1,12 @@
+{'blas_threads': ['threadpoolctl', 'libscipy_openblas64_-8fb3d286.so', 'libscipy_openblas-b75cc656.so'], 'psd_c': True, 'dot_blas': "NumPy's CBLAS (scipy_cblas_dgemv64_)", 'rng_exact': True, 'quad_exact': True}
+chromosome 22: 17278 SNPs, 24 blocks (median 741, max 1197 SNPs), 1 thread(s)
+parse snpinfo (genome)                     1.49
+parse bim (genome)                         1.56
+parse sumstats (genome)                    5.72
+match SNPs (chromosome)                    0.15
+LD blocks: read + SVD projection           8.96
+blocks (Cholesky, solves; exact)         0.2899          289.9   (97% of an iteration)
+sigma, delta, psi (GIG)                  0.0077            7.7   (3% of an iteration)
+normal + gamma variates                  0.0022            2.2   (1% of an iteration)
+GIG: 1.167 proposals per draw; 447 ns per SNP per iteration
+set-up 17.9 s; one iteration 0.300 s; default run (1000 iterations) ~ 318 s

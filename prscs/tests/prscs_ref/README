@@ -1,0 +1,5 @@
+gigrnd.py, mcmc_gtb.py and parse_genet.py are copied from PRS-CS
+(https://github.com/getian107/PRScs, commit fbc9ec0, MIT licence, see LICENSE) for use as
+the test oracle of tests/selfcheck.py.  The only change is bench/prscs_numpy25.patch
+(1-element arrays are converted with .item() so that the code also runs on NumPy >= 2.5);
+no arithmetic is touched.

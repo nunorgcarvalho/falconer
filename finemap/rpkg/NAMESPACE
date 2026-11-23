@@ -1,0 +1,6 @@
+useDynLib(falconer, .registration = TRUE)
+export(susie, susie_rss, susie_ss, susie_suff_stat, susie_get_cs, susie_get_pip)
+export(read_plink_region, ld_matrix)
+export(runsusie, runsusie_multi, coloc.susie, coloc.bf_bf, coloc_susie_multi)
+import(data.table)
+importFrom(stats, var, median, cor)

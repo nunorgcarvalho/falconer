@@ -1,0 +1,345 @@
+"""
+LD preprocessing and the sampler driver.
+
+`LDReader.load` does what PRS-CS's parse_ldblk does to every LD block (subset to the matched
+SNPs, flip signs, replace the block by the average of itself and its SVD reconstruction
+V' S V, which removes negative eigenvalues).  The SVD step runs on the kernel's threads with
+the same LAPACK / BLAS calls SciPy and NumPy would make (`psd_block` is the SciPy version of
+the same step, used for blocks whose SVD fails and as the reference in the tests), so the
+matrices are bit-identical.
+
+`run` turns (trait, chromosome, phi) combinations into chains and hands them to the C pool.
+"""
+import ctypes
+import sys
+import time
+
+import numpy as np
+from scipy import linalg
+
+from . import kernel
+
+
+class LD(object):
+    """Processed LD blocks of one chromosome for one set of matched SNPs."""
+
+    def __init__(self, blocks, sizes):
+        self.blocks = blocks                  # list of C-contiguous float64 m x m arrays (m > 0)
+        self.sizes = sizes                    # PRS-CS's blk_size (zeros included)
+        self.bs = np.zeros(len(blocks) + 1, dtype=np.int64)
+        self.bs[1:] = np.cumsum([b.shape[0] for b in blocks])
+        self.p = int(self.bs[-1])
+        L = kernel.lib()
+        self._L = L
+        self.handles = (ctypes.c_void_p * max(len(blocks), 1))()
+        for k, b in enumerate(blocks):
+            self.handles[k] = L.fp_ld_new(b.shape[0], kernel.dptr(b))
+        self.nbytes = sum(b.nbytes for b in blocks)
+
+    def close(self):
+        if self.blocks is not None:
+            for k in range(len(self.blocks)):
+                self._L.fp_ld_free(self.handles[k])
+            self.blocks = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def psd_block(ld, fallback=True):
+    """PRS-CS:  _, s, v = linalg.svd(ld); h = np.dot(v.T, np.dot(np.diag(s), v)); (ld+h)/2
+
+    np.dot(np.diag(s), v) is a dense matrix product with a diagonal matrix; s[:, None] * v has
+    the same values (every other term of each sum is an exact zero) at a fraction of the cost.
+    It must be C-ordered like np.dot's result: for a Fortran-ordered operand np.dot passes a
+    transposition flag to dgemm, and OpenBLAS's small-matrix kernels round differently then."""
+    try:
+        _, s, v = linalg.svd(ld)
+    except linalg.LinAlgError:
+        # LAPACK's divide-and-conquer SVD (gesdd) occasionally fails on these rank-deficient
+        # matrices; PRS-CS stops there.  The QR-iteration driver does not have the problem.
+        if not fallback:
+            raise
+        _, s, v = linalg.svd(ld, lapack_driver='gesvd')
+        fell_back = True
+    else:
+        fell_back = False
+    h = np.dot(v.T, np.multiply(s[:, None], v, order='C'))
+    return (ld + h) / 2, fell_back
+
+
+class LDReader(object):
+    """ldblk_<tag>_chr<N>.hdf5 files of a reference panel."""
+
+    def __init__(self, ref):
+        self.ref = ref
+        self._snplists = {}
+
+    def snplists(self, chrom):
+        if chrom not in self._snplists:
+            import h5py
+            with h5py.File(self.ref.hdf5(chrom), 'r') as hdf:
+                n_blk = len(hdf)
+                self._snplists[chrom] = [
+                    [bb.decode('UTF-8') for bb in list(hdf['blk_' + str(blk)]['snplist'])]
+                    for blk in range(1, n_blk + 1)]
+        return self._snplists[chrom]
+
+    def plan(self, chrom, sst_dict):
+        """Per block: indices of the matched SNPs and their flips (positional, as in PRS-CS)."""
+        snps = set(sst_dict['SNP'])
+        flp = sst_dict['FLP']
+        plan, sizes, mm = [], [], 0
+        for blk, names in enumerate(self.snplists(chrom)):
+            idx = [ii for ii, snp in enumerate(names) if snp in snps]
+            sizes.append(len(idx))
+            if idx:
+                if mm + len(idx) > len(flp):
+                    raise ValueError('chromosome %d: the LD blocks contain more matched SNPs than the '
+                                     'summary statistics (duplicate ids in the LD panel?)' % chrom)
+                plan.append((blk + 1, idx, len(names), flp[mm:mm + len(idx)],
+                             [names[i] for i in idx]))
+                mm += len(idx)
+        if mm != len(flp):
+            raise ValueError('chromosome %d: %d matched SNPs are in snpinfo but in no LD block (PRS-CS '
+                             'stops with a division by zero in this case)' % (chrom, len(flp) - mm))
+        order_ok = [s for t in plan for s in t[4]] == list(sst_dict['SNP'])
+        return plan, sizes, order_ok
+
+    def load(self, chrom, sst_dict, n_threads=1, svd_fallback=True, use_kernel=True):
+        import h5py
+        plan, sizes, order_ok = self.plan(chrom, sst_dict)
+        if not order_ok:
+            sys.stderr.write('WARNING: chromosome %d: SNP order in the LD blocks differs from snpinfo; '
+                             'PRS-CS pairs them by position, and so does this run\n' % chrom)
+        # read, subset and flip (one raw block in memory at a time)
+        blocks = []
+        with h5py.File(self.ref.hdf5(chrom), 'r') as hdf:
+            for blk, idx, m_all, flip, _ in plan:
+                raw = np.array(hdf['blk_' + str(blk)]['ldblk'])
+                if len(idx) == m_all and raw.dtype == np.float64 and all(f == 1 for f in flip):
+                    ld = raw                                      # x[ix_(all, all)] * 1 is x
+                else:
+                    ld = raw[np.ix_(idx, idx)] * np.outer(flip, flip)
+                del raw
+                blocks.append(np.ascontiguousarray(ld, dtype=np.float64))
+        todo = list(range(len(blocks)))
+        fell = []
+        L = kernel.lib()
+        if use_kernel and kernel.status.get('psd_c') and blocks:
+            # the SVD projection of all blocks on the kernel's threads (largest first)
+            order = sorted(todo, key=lambda k: -blocks[k].shape[0])
+            n = len(order)
+            ms = np.array([blocks[k].shape[0] for k in order], dtype=np.int64)
+            lw = np.array([_gesdd_lwork(int(m)) for m in ms], dtype=np.int64)
+            ptrs = (kernel.c_double_p * n)(*[kernel.dptr(blocks[k]) for k in order])
+            st = np.full(n, -9, dtype=np.int32)
+            need = 8.0 * (3.0 * ms.astype(float) ** 2 + lw + 9.0 * ms)
+            budget = float(max(need.max(), (2.0 if n_threads > 1 else 0.0) * sum(b.nbytes for b in blocks)))
+            L.fp_psd_blocks(n, ptrs, ms.ctypes.data_as(kernel.c_int64_p), lw.ctypes.data_as(kernel.c_int64_p),
+                            st.ctypes.data_as(kernel.c_int32_p), int(n_threads), budget)
+            if (st == -1).any():
+                raise ValueError('array must not contain infs or NaNs')
+            todo = [order[i] for i in range(n) if st[i] != 0]     # dgesdd did not converge: as PRS-CS below
+        for k in todo:
+            blocks[k], fb = psd_block(blocks[k], svd_fallback)
+            blocks[k] = np.ascontiguousarray(blocks[k])
+            if fb:
+                fell.append(plan[k][0])
+        if fell:
+            sys.stderr.write('WARNING: chromosome %d: the SVD of LD block%s %s did not converge with LAPACK gesdd '
+                             '(PRS-CS stops with "SVD did not converge"); gesvd was used instead '
+                             '(--svd_fallback=FALSE reproduces the stop)\n'
+                             % (chrom, 's' if len(fell) > 1 else '', ','.join(str(x) for x in sorted(fell))))
+        ld = LD(blocks, sizes)
+        ld.svd_fallback_blocks = sorted(fell)
+        return ld
+
+
+_LWORK = {}
+
+
+def _gesdd_lwork(m):
+    """The workspace size scipy.linalg.svd passes to dgesdd for an m x m matrix."""
+    if m not in _LWORK:
+        from scipy.linalg import lapack
+        fn, = lapack.get_lapack_funcs(('gesdd_lwork',), (np.empty((1, 1)),), ilp64='preferred')
+        _LWORK[m] = int(lapack._compute_lwork(fn, m, m, compute_uv=True, full_matrices=True))
+    return _LWORK[m]
+
+
+class Chain(object):
+    """One Gibbs chain: a trait on a chromosome for one value of phi."""
+
+    def __init__(self, ld, beta_mrg, n, a=1, b=0.5, phi=None, n_iter=1000, n_burnin=500, thin=5,
+                 seed=None, write_pst=False, count_kept=False, label=None, linalg='fast'):
+        self.ld, self.n, self.a, self.b = ld, n, a, b
+        self.phi_updt = phi is None
+        self.phi0 = 1.0 if phi is None else phi
+        self.n_iter, self.n_burnin, self.thin = n_iter, n_burnin, thin
+        self.seed, self.label = seed, label
+        self.p = ld.p
+        if thin == 0:
+            raise ZeroDivisionError('--thin must not be 0')
+        self.beta_mrg = np.ascontiguousarray(beta_mrg, dtype=np.float64)
+        if len(self.beta_mrg) != self.p:
+            raise ValueError('beta and LD sizes differ')
+        self.n_kept = len([i for i in range(n_burnin + 1, n_iter + 1) if i % thin == 0])
+        self.n_pst = int((n_iter - n_burnin) / thin)              # PRS-CS's divisor
+        self.n_div = self.n_kept if count_kept else self.n_pst
+        self.n_store = (self.n_div if write_pst else 0)
+        self.beta_est = np.zeros(self.p)
+        self.psi_est = np.zeros(self.p)
+        self.beta_pst = np.zeros((self.p, max(self.n_store, 1))) if write_pst else None
+        self.rs = np.random.RandomState(seed)                     # == np.random.seed(seed)
+        st = self.rs.get_state(legacy=True)
+        key = np.ascontiguousarray(st[1], dtype=np.uint32)
+        L = kernel.lib()
+        self._L = L
+        n_div = float(self.n_div)
+        self.h = L.fp_chain_new(
+            self.p, len(ld.blocks), ld.bs.ctypes.data_as(kernel.c_int64_p), ld.handles,
+            kernel.dptr(self.beta_mrg), float(a), float(b), float(self.phi0), int(self.phi_updt),
+            float(n), n_iter, n_burnin, thin, n_div, self.n_store,
+            key.ctypes.data_as(kernel.c_uint32_p), int(st[2]), int(st[3]), float(st[4]),
+            kernel.dptr(self.beta_est), kernel.dptr(self.psi_est),
+            kernel.dptr(self.beta_pst) if write_pst else None)
+        if linalg not in ('exact', 'fast'):
+            raise ValueError("linalg must be 'exact' or 'fast'")
+        self.linalg = linalg
+        if linalg == 'fast':
+            L.fp_chain_set(self.h, 5, 64.0)       # block size of the blocked Cholesky (LAPACK's default)
+        self.sigma_est = self.phi_est = None
+        self.info = None
+
+    def _view(self, what, n):
+        return np.ctypeslib.as_array(self._L.fp_chain_ptr(self.h, what), shape=(max(n, 1),))[:n]
+
+    def collect(self):
+        out = np.zeros(11)
+        self._L.fp_chain_get(self.h, kernel.dptr(out))
+        self.sigma_est, self.phi_est = float(out[0]), float(out[1])
+        self.info = {'err': int(out[4]), 'blk': int(out[5]), 'lapack_info': int(out[6]),
+                     'gig_draws': int(out[7]), 'gig_trials': int(out[8])}
+        return self.info
+
+    def check(self):
+        info = self.info if self.info is not None else self.collect()
+        if info['err'] == 1:
+            raise linalg.LinAlgError('%s%d-th leading minor of the array is not positive definite '
+                                     '(LD block %d)' % (self._lab(), info['lapack_info'], info['blk'] + 1))
+        if info['err'] == 2:
+            raise linalg.LinAlgError('%ssingular matrix: resolution failed at diagonal %d'
+                                     % (self._lab(), info['lapack_info'] - 1))
+        if info['err'] == 3:
+            raise IndexError('%sindex %d is out of bounds for axis 1 with size %d (PRS-CS keeps '
+                             'int((n_iter-n_burnin)/thin) = %d posterior samples but %d iterations '
+                             'qualify; use --count_kept=TRUE)' % (self._lab(), self.n_store, self.n_store,
+                                                                  self.n_pst, self.n_kept))
+
+    def _lab(self):
+        return '' if self.label is None else '[%s] ' % (self.label,)
+
+    def close(self):
+        if self.h is not None:
+            self._L.fp_chain_free(self.h)
+            self.h = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _run_numpy_stream(ch, n_threads, verbose):
+    """The same chain with the normal and gamma variates drawn by NumPy itself (used when the
+    kernel's copies of NumPy's generators are not bit-identical on this platform).  The uniform
+    draws of the GIG sampler still continue the MT19937 state inside the kernel."""
+    L, h, rs, p = ch._L, ch.h, ch.rs, ch.p
+    z, gd = ch._view(3, p), ch._view(4, p)
+    key = np.zeros(624, dtype=np.uint32)
+    st2 = (ctypes.c_int32 * 2)()
+    for itr in range(1, ch.n_iter + 1):
+        if verbose and itr % 100 == 0:
+            print('--- iter-' + str(itr) + ' ---')
+            sys.stdout.flush()
+        z[:] = rs.standard_normal(p)
+        if L.fp_step_blocks(h, n_threads):
+            break
+        L.fp_chain_set(h, 0, float(rs.standard_gamma((ch.n + p) / 2.0)))
+        gd[:] = rs.standard_gamma(ch.a + ch.b, p)
+        st = rs.get_state(legacy=True)
+        key[:] = st[1]
+        st2[0] = int(st[2])
+        L.fp_chain_rng(h, 1, key.ctypes.data_as(kernel.c_uint32_p), st2)
+        L.fp_step_a(h)
+        L.fp_chain_rng(h, 0, key.ctypes.data_as(kernel.c_uint32_p), st2)
+        rs.set_state(('MT19937', key, int(st2[0]), st[3], st[4]))
+        if ch.phi_updt:
+            L.fp_chain_set(h, 1, float(rs.standard_gamma(1.0)))
+            L.fp_chain_set(h, 2, float(rs.standard_gamma(p * ch.b + 0.5)))
+        L.fp_step_b(h)
+
+
+def run(chains, n_threads=1, verbose=0, stream='auto'):
+    """Run chains to completion.  stream: 'c' (everything in the kernel), 'numpy' (normals and
+    gammas from NumPy), 'auto' (the kernel if it reproduces NumPy's stream on this machine)."""
+    L = kernel.lib()
+    st = kernel.check()
+    if stream == 'auto':
+        stream = 'c' if st['rng_exact'] else 'numpy'
+    t0 = time.time()
+    for i, ch in enumerate(chains):
+        L.fp_chain_set(ch.h, 3, float(verbose))
+        L.fp_chain_set(ch.h, 4, float(i + 1))
+    sys.stdout.flush()
+    if stream == 'c':
+        hs = (ctypes.c_void_p * len(chains))(*[ch.h for ch in chains])
+        L.fp_run(hs, len(chains), int(n_threads))
+    else:
+        for ch in chains:
+            _run_numpy_stream(ch, int(n_threads), verbose)
+    for ch in chains:
+        ch.collect()
+    return {'stream': stream, 'seconds': time.time() - t0}
+
+
+def write_chain(ch, sst_dict, chrom, out_dir, beta_std=False, write_psi=False, write_pst=False):
+    """PRS-CS's output files (same names, same formatting)."""
+    a, b = ch.a, ch.b
+    maf = np.array(sst_dict['MAF'], dtype=np.float64)
+    beta_est = ch.beta_est
+    beta_pst = ch.beta_pst
+    if not beta_std:
+        with np.errstate(divide='ignore', invalid='ignore'):
+            sc = np.sqrt(2.0 * maf * (1.0 - maf))
+            beta_est = beta_est / sc
+            if write_pst:
+                beta_pst = beta_pst / sc[:, None]
+
+    if ch.phi_updt:
+        tag = 'a%d_b%.1f_phiauto_chr%d.txt' % (a, b, chrom)
+    else:
+        tag = 'a%d_b%.1f_phi%1.0e_chr%d.txt' % (a, b, ch.phi0, chrom)
+    eff_file = out_dir + '_pst_eff_' + tag
+    with open(eff_file, 'w') as ff:
+        if write_pst:
+            fmt = '%d\t%s\t%d\t%s\t%s' + '\t%.6e' * ch.n_store + '\n'
+            ff.write(''.join([fmt % ((chrom, snp, bp, a1, a2) + tuple(row[:ch.n_store])) for snp, bp, a1, a2, row
+                              in zip(sst_dict['SNP'], sst_dict['BP'], sst_dict['A1'], sst_dict['A2'],
+                                     beta_pst.tolist())]))
+        else:
+            ff.write(''.join(['%d\t%s\t%d\t%s\t%s\t%.6e\n' % (chrom, snp, bp, a1, a2, beta) for snp, bp, a1, a2, beta
+                              in zip(sst_dict['SNP'], sst_dict['BP'], sst_dict['A1'], sst_dict['A2'],
+                                     beta_est.tolist())]))
+    files = [eff_file]
+    if write_psi:
+        psi_file = out_dir + '_pst_psi_' + tag
+        with open(psi_file, 'w') as ff:
+            ff.write(''.join(['%s\t%.6e\n' % (snp, psi) for snp, psi in zip(sst_dict['SNP'], ch.psi_est.tolist())]))
+        files.append(psi_file)
+    return files

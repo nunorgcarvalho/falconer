@@ -1,0 +1,35 @@
+=== FUSION-exact mode (A: blup,lasso,top1,enet) vs unified engine (B)
+phenotypes 440; pass the heritability gate: A 313, B 312, both 312
+h2 (B - A): mean +1.75e-03, max |diff| 2.01e-02;  SE ratio B/A: median 1.4204 (min 1.3481, max 1.4860)
+model   genes  mean CV R2 A / B     B - A (mean / min / max)        weight correlation (median / 5th pct / min)   max rel. weight diff (median)
+blup      312  0.1625 / 0.1680      +0.00555 / -0.01932 / +0.16722      0.970489 / 0.929065 / 0.426346                    4.8e-01
+lasso     312  0.2126 / 0.2172      +0.00455 / -0.00921 / +0.22804      0.999866 / 0.880621 / 0.152354                    1.5e-02
+top1      312  0.1698 / 0.1698      +0.00000 / -0.00000 / +0.00000      1.000000 / 1.000000 / 1.000000                    5.8e-07
+enet      312  0.2173 / 0.2174      +0.00011 / -0.05353 / +0.02837      0.996614 / 0.927004 / 0.504136                    7.0e-02
+=== exact-chain default mode (A: genes finished within the time limit) vs unified engine (B)
+model   genes  mean CV R2 A / B     B - A (mean / min / max)        weight correlation (median / 5th pct / min)   max rel. weight diff (median)
+blup      126  0.1807 / 0.1831      +0.00237 / -0.02170 / +0.05142      0.971631 / 0.943074 / 0.426346                    4.7e-01
+lasso     126  0.2518 / 0.2517      -0.00015 / -0.00921 / +0.00705      0.999914 / 0.852052 / 0.152356                    1.2e-02
+top1      126  0.1948 / 0.1948      -0.00000 / -0.00000 / +0.00000      1.000000 / 1.000000 / 1.000000                    5.6e-16
+enet      126  0.2533 / 0.2531      -0.00011 / -0.02437 / +0.02221      0.997834 / 0.933559 / 0.707091                    5.4e-02
+bslmm     126  0.2549 / 0.2635      +0.00853 / -0.01109 / +0.14123      0.983333 / 0.903828 / 0.821542                    5.0e-01
+=== out-of-sample accuracy, all genes: FUSION, FUSION-exact mode (fixed / Monte-Carlo lasso penalty), unified
+312 genes with weights in all runs and a genetic signal; 89 held-out samples
+mean r2 between prediction and true genetic value (held-out samples)
+run                                          lasso      top1      enet      blup     bslmm
+wfusion_eur                                 0.8454    0.6861    0.8427         -         -
+wfast_eur                                   0.8454    0.6861    0.8427         -         -
+wfast4_eur                                  0.8486    0.6861    0.8427    0.6457         -
+wuni5_eur                                   0.8484    0.6861    0.8408    0.6611    0.8587
+per-gene correlation of r2 with the first run
+wfast_eur                                   1.0000    1.0000    1.0000         -         -
+wfast4_eur                                  0.9950    1.0000    1.0000         -         -
+wuni5_eur                                   0.9951    1.0000    0.9566         -         -
+=== out-of-sample accuracy, genes with exact-chain BSLMM weights
+126 genes with weights in all runs and a genetic signal; 89 held-out samples
+mean r2 between prediction and true genetic value (held-out samples)
+run                                           blup     lasso      top1      enet     bslmm
+wdef5_eur                                   0.6108    0.8570    0.6892    0.8537    0.8551
+wuni5_eur                                   0.6241    0.8570    0.6892    0.8501    0.8732
+per-gene correlation of r2 with the first run
+wuni5_eur                                   0.9160    1.0000    1.0000    0.9321    0.9127

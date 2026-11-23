@@ -1,0 +1,13 @@
+DEFB115 nocov MISMATCH vg -0.090121 vs -0.090348; ve 5.36408 vs 5.36389; se_vg 0.043952 vs 0.043044; hsq -0.017088 vs -0.017132; hsq_se 0.008079 vs 0.0079; iters 10 vs 9
+ERG nocov MISMATCH vg -0.666712 vs -0.66671; ve 5.24945 vs 5.24944; hsq_se 0.000243 vs 0.000245
+LOC100129027 cov MISMATCH vg -0.274596 vs -0.357169; ve 4.00779 vs 4.10156; se_vg 0.025846 vs 0.034268; hsq -0.073555 vs -0.095388; hsq_se 5.3e-05 vs 0.001112; logL -144.615 vs -146.063; lrt 8.187 vs 5.292; pval 0.00211 vs 0.01071; iters 16 vs 14
+LOC284757 cov MISMATCH vg -0.603848 vs -0.603835; ve 4.90268 vs 4.90269; se_vg 0.057126 vs 0.057131; hsq -0.140468 vs -0.140464; hsq_se 0.000582 vs 0.000597
+MIR1914 nocov gcta: no hsq  fast: ok
+N6AMT1 cov gcta: ok  fast: failed to find a suitable step
+PLTP nocov MISMATCH vg -0.164175 vs -0.164178; ve 4.60569 vs 4.60577
+PLTP cov MISMATCH vg -0.129978 vs -0.129976; hsq_se 0.000137 vs 0.00014
+PPP1R16B nocov MISMATCH vg -0.414931 vs -0.415071; ve 6.69947 vs 6.69929; se_vg 0.064453 vs 0.063598; hsq -0.066024 vs -0.06605; hsq_se 0.007358 vs 0.007193; iters 15 vs 14
+RRP1 nocov MISMATCH vg -0.416413 vs -0.416402; ve 5.59996 vs 5.59979; se_vg 0.038435 vs 0.03843; iters 13 vs 10
+RWDD2B cov MISMATCH vg -0.143058 vs -0.143062; ve 4.1266 vs 4.12659; se_vg 0.015627 vs 0.015619; hsq_se 0.001683 vs 0.001678
+TCP10L nocov MISMATCH vg -0.343468 vs -0.343497; ve 5.72143 vs 5.72118; se_vg 0.055254 vs 0.055087; hsq -0.063866 vs -0.063874; hsq_se 0.007772 vs 0.007734; iters 13 vs 12
+600 runs, 12 mismatching

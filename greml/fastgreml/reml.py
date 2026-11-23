@@ -1,0 +1,997 @@
+"""
+REML for multi-component (and multi-trait) linear mixed models with dense GRMs.
+
+Model (T traits, n individuals, K GRMs; vectors are stacked by trait):
+
+    y = (I_T (x) X) b + g_1 + ... + g_K + e
+    cov(y) = H = sum_{blocks l=(g,k)} sum_i theta[l,i] * E_gk (x) G_i  +  theta[l,e] * E_gk (x) R_l
+
+Same parameterisation, REML objective, trust-region (dogleg) optimiser and convergence rule
+as MPH.  What differs is how the per-iteration quantities are obtained:
+
+    solver 'direct'   Cholesky + explicit inverse of H: exact gradient (exact traces), exact
+                      log-likelihood.  O(n^3) per iteration; the reference implementation.
+    solver 'pcg'      no factorisation.  H^-1 [y, X, probes] by preconditioned conjugate
+                      gradients (all right-hand sides at once: one BLAS-3 product per CG
+                      step), traces tr(P dH) by Hutchinson probes, with the products
+                      G_i * probes computed ONCE before the first iteration.  O(n^2) per
+                      iteration.
+
+In both, second-order information is the average-information matrix
+AI_lm = 1/2 y'P dH_l P dH_m P y, which needs only products with single vectors, instead of
+the K-times-(number of probes) products and solves that a stochastic Fisher matrix costs.
+"""
+import time
+
+import numpy as np
+from . import kernel, linalg
+
+
+class NotPD(Exception):
+    pass
+
+
+def _coldot(A, B):
+    return np.einsum('ij,ij->j', A, B, dtype=np.float64)
+
+
+# --------------------------------------------------------------------------
+# trust-region dogleg step (as in MPH: the region is ||diag(FI) p|| <= delta)
+# --------------------------------------------------------------------------
+def _optim_quad(a, b, c, xlb, xub):
+    f = lambda x: a * x * x + b * x + c  # noqa: E731
+    x0 = -b / (2 * a) if a != 0 else np.inf
+    ylb, yub = f(xlb), f(xub)
+    if xlb < x0 < xub:
+        y0 = f(x0)
+        if y0 < ylb:
+            return x0, y0
+        return (xlb, ylb) if ylb < yub else (xub, yub)
+    return (xlb, ylb) if ylb < yub else (xub, yub)
+
+
+def dogleg(grad, FI, delta):
+    '''maximise p'grad - p'FI p/2 subject to ||diag(FI) p|| <= delta.
+    Returns (step p, predicted increase, fraction of the Newton step taken).'''
+    diag = np.diag(FI).copy()
+    g = -grad / diag
+    B = FI / np.outer(diag, diag)
+    Bg = B @ g
+    pu = -(g @ g) / (g @ Bg) * g
+    pb = -np.linalg.solve(B, g)
+    pd = pb - pu
+    tU, fU = _optim_quad(0.5 * pu @ B @ pu, pu @ g, 0.0, 0.0, min(1.0, delta / np.linalg.norm(pu)))
+    ca, cb, cc = pd @ pd, 2 * pd @ pu, pu @ pu - delta * delta
+    disc = cb * cb - 4 * ca * cc
+    fa, fb, fc = 0.5 * pd @ B @ pd, pu @ B @ pd + pd @ g, 0.5 * pu @ B @ pu + pu @ g
+    if disc < 0 or ca == 0:
+        return tU * pu / diag, -fU, 0.0
+    lb, ub = (-cb - np.sqrt(disc)) / (2 * ca), (-cb + np.sqrt(disc)) / (2 * ca)
+    if ub <= 0 or lb > 1:
+        return tU * pu / diag, -fU, 0.0
+    tB, fB = _optim_quad(fa, fb, fc, max(0.0, lb), min(1.0, ub))
+    if fB < fU:
+        return (pu + tB * pd) / diag, -fB, tB
+    return tU * pu / diag, -fU, 0.0
+
+
+# --------------------------------------------------------------------------
+# solvers
+# --------------------------------------------------------------------------
+class _Base(object):
+    def __init__(self, model):
+        self.m = model
+        self.n, self.T = model.n, model.T
+        self.grms = model.grms
+
+    def _coef(self, theta, l):
+        nv = self.m.n_vcs
+        return theta[l * nv:(l + 1) * nv - 1], theta[(l + 1) * nv - 1]
+
+
+class DirectSolver(_Base):
+    '''Cholesky and explicit inverse of H: exact solves, traces and log-determinant.'''
+    exact = True
+
+    def __init__(self, model, dtype=np.float32):
+        _Base.__init__(self, model)
+        self.dtype = dtype
+        N = self.n * self.T
+        self.H = np.empty((N, N), dtype=dtype, order='F')
+
+    def factor(self, theta):
+        m, n = self.m, self.n
+        d = m.dsc
+        for l, (g, k) in enumerate(m.blocks):          # straight into the blocks of H
+            c, e = self._coef(theta, l)
+            if d is None:
+                self.grms.lincomb(c, self.H[g * n:(g + 1) * n, k * n:(k + 1) * n], e * m.rmat[:, l],
+                                  full=(g != k))
+            else:                                      # scaled form D A D + e I (see Model.set_data)
+                self.grms.lincomb(c, self.H, np.full(n, e), scale=d)
+        if linalg.potrf(self.H) != 0:
+            return False
+        self.logdet = 2.0 * np.sum(np.log(np.diag(self.H).astype(np.float64)))
+        if linalg.potri(self.H) != 0:
+            return False
+        if d is not None:                              # H^-1 = D (D A D + e I)^-1 D
+            # masked individuals contribute e on the diagonal: take them out of log|H|
+            self.logdet = None if m.wmode else self.logdet - m.n_pad * np.log(theta[m.n_vcs - 1])
+            dd = d.astype(self.dtype)
+            self.H *= dd[:, None]
+            self.H *= dd[None, :]
+        return True
+
+    def solve(self, B, **kw):
+        return linalg.symm(self.H, np.asfortranarray(B, dtype=self.dtype))
+
+    def tr_inv(self, l, i):
+        '''tr(H^-1 dH) for parameter (block l, component i; i == K is the error term).'''
+        n, m = self.n, self.m
+        g, k = m.blocks[l]
+        blk = self.H[g * n:(g + 1) * n, k * n:(k + 1) * n]
+        if i == m.K:
+            t = float(np.dot(np.diag(blk).astype(np.float64), m.rmat[:, l]))
+        elif g == k:
+            t = self.grms.trdot(i, blk)
+        else:
+            t = self.grms.trdot_gen(i, blk)
+        return t if g == k else 2.0 * t
+
+
+class EigenSolver(_Base):
+    '''One GRM, homoscedastic errors, data rotated by the eigenvectors of the GRM: H is
+    then block diagonal with one T x T block per eigenvalue,
+        M_j = Vg * s_j + Ve,
+    so that solves, exact traces and the log-determinant all cost O(n T^3).  The O(n^3)
+    eigendecomposition is done once and serves every trait, and every pair of traits, on
+    the same individuals.'''
+    exact = True
+
+    def factor(self, theta):
+        m, n, T = self.m, self.n, self.T
+        s = self.grms.s
+        M = np.empty((n, T, T))
+        for l, (g, k) in enumerate(m.blocks):
+            c, e = self._coef(theta, l)
+            M[:, g, k] = M[:, k, g] = c[0] * s + e * m.rmat[:, l]
+        try:
+            ev = np.linalg.eigvalsh(M)
+        except np.linalg.LinAlgError:
+            return False
+        if not np.all(ev[:, 0] > 0):
+            return False
+        self.Minv = np.linalg.inv(M)
+        self.logdet = float(np.sum(np.log(ev)))
+        return True
+
+    def solve(self, B, **kw):
+        n, T = self.n, self.T
+        B = np.asarray(B, dtype=np.float64)
+        Bb = B.reshape(T, n, -1)
+        out = np.einsum('jgk,kjc->gjc', self.Minv, Bb)
+        return out.reshape(T * n, -1)
+
+    def tr_inv(self, l, i):
+        m = self.m
+        g, k = m.blocks[l]
+        t = float(self.Minv[:, g, k] @ (self.grms.s if i < m.K else m.rmat[:, l]))
+        return t if g == k else 2.0 * t
+
+
+class PCGSolver(_Base):
+    """Iterative solver: preconditioned conjugate gradients on H for many right-hand sides
+    at once, with stochastic traces.
+
+    precond='jacobi'  no factorisation at all (block-Jacobi preconditioner): O(n^2) per CG
+                      step, the choice when n is so large that a Cholesky is unaffordable.
+    precond='chol'    H is factorised (Cholesky) and solves are direct.  At a later
+                      parameter value the previous factor can instead serve as the
+                      preconditioner ("factor once, then refine": CG then converges in a
+                      handful of steps because consecutive H differ little).  Which of the
+                      two is used is decided from measured timings: refinement costs about
+                      2 x (CG steps) x (time of one direct multi-vector solve), a new
+                      factorisation costs what the last one did.  Refinement wins only for
+                      very large n, where the O(n^3) factorisation dwarfs O(n^2) sweeps.
+    """
+    exact = False
+
+    def __init__(self, model, tol=1e-5, maxit=500, precond='jacobi'):
+        _Base.__init__(self, model)
+        self.tol, self.maxit, self.kind = tol, maxit, precond
+        self.Hb = None                 # n x n blocks of H, for products (allocated when needed)
+        self.n_matvec = 0
+        self.n_cg = []
+        self.L = None
+        self.direct_now = False
+        self.refactor = True
+        self.n_factor = 0
+        self.t_chol = self.t_solve = None
+        self.logdet = None
+        self.cg_expect = 5
+        self.ny = None
+
+    def _form_blocks(self, theta):
+        m = self.m
+        nv = m.n_vcs
+        if self.Hb is None:
+            self.Hb = [np.empty((self.n, self.n), dtype=np.float32, order='F') for _ in m.blocks]
+        coefs = np.array([theta[l * nv:(l + 1) * nv - 1] for l in range(len(m.blocks))])
+        dadd = np.array([theta[(l + 1) * nv - 1] * m.rmat[:, l] for l in range(len(m.blocks))])
+        if m.dsc is not None:
+            self.grms.lincomb(coefs[0], self.Hb[0], np.full(self.n, theta[nv - 1]), scale=m.dsc)
+        elif len(m.blocks) == 1:
+            self.grms.lincomb(coefs[0], self.Hb[0], dadd[0])
+        else:
+            self.grms.lincomb_multi(coefs, self.Hb, dadd)
+
+    def factor(self, theta):
+        m, n, T = self.m, self.n, self.T
+        self.direct_now = False
+        self.logdet = None
+        if self.kind == 'chol':
+            if self.t_chol is not None and self.t_solve is not None:
+                # refine only if ~2 solves (main + AI) x cg_expect steps x (precondition +
+                # product ~ 2 direct solves) is cheaper than factorising again
+                self.refactor = self.refactor or (4.0 * self.cg_expect * self.t_solve > self.t_chol)
+            if not self.refactor:
+                self._form_blocks(theta)             # products with the new H, old factor
+                return True
+            t0 = time.time()
+            N = n * T
+            if self.L is None:
+                self.L = np.empty((N, N), dtype=np.float32, order='F')
+            for l, (g, k) in enumerate(m.blocks):    # H is formed in place, then factorised
+                c, e = self._coef(theta, l)
+                if m.dsc is None:
+                    self.grms.lincomb(c, self.L[g * n:(g + 1) * n, k * n:(k + 1) * n], e * m.rmat[:, l],
+                                      full=(g != k))
+                else:
+                    self.grms.lincomb(c, self.L, np.full(n, e), scale=m.dsc)
+            if linalg.potrf(self.L) != 0:
+                self.refactor = True
+                return False
+            if not m.wmode:
+                self.logdet = 2.0 * np.sum(np.log(np.diag(self.L).astype(np.float64)))
+                if m.dsc is not None:
+                    self.logdet -= m.n_pad * np.log(theta[m.n_vcs - 1])
+            self.direct_now = True
+            self.refactor = False
+            self.n_factor += 1
+            self.t_chol = time.time() - t0
+            return True
+        self._form_blocks(theta)
+        # block-Jacobi preconditioner: the T x T diagonal blocks per individual
+        D = np.empty((n, T, T))
+        for l, (g, k) in enumerate(m.blocks):
+            d = np.diag(self.Hb[l]).astype(np.float64)
+            D[:, g, k] = d
+            D[:, k, g] = d
+        try:
+            if np.any(np.linalg.eigvalsh(D)[:, 0] <= 0):
+                return False
+            self.Minv = np.linalg.inv(D).astype(np.float32)
+        except np.linalg.LinAlgError:
+            return False
+        self.ny = None
+        if m.nystrom and m.r >= 8:
+            self._nystrom(theta)
+        return True
+
+    def _nystrom(self, theta):
+        """Randomised Nystrom preconditioner.  The products (genetic part of H) Z with the
+        probe vectors are already in memory, and they are a random sketch of the range of
+        that matrix: A ~ Y C^+ Y', Y = A Z, C = Z'A Z.  It captures the few large
+        eigenvalues that population structure and relatedness put on top of the bulk of
+        the GRM spectrum -- exactly the ones that make conjugate gradients slow -- at no
+        extra pass over the GRMs.  Preconditioner: M = D + Y C^+ Y' (D: block-Jacobi),
+        applied through the Woodbury identity in O(n r) per vector."""
+        m = self.m
+        Y = m.AZ(theta)
+        if m.dsc is not None:                  # scaled system D A D: sketch with test matrix D^-1 Z
+            Y *= m.dsc.astype(np.float32)[:, None]
+        C = (m.Z.T @ Y).astype(np.float64) if m.dsc is None else \
+            (m.Z.T @ m.AZ(theta)).astype(np.float64)
+        C = 0.5 * (C + C.T)
+        lam, V = np.linalg.eigh(C)
+        keep = lam > 1e-5 * lam[-1]
+        if lam[-1] <= 0 or not keep.any():
+            return
+        Yt = np.asfortranarray(Y @ (V[:, keep] / np.sqrt(lam[keep])).astype(np.float32))
+        DY = self._jacobi(Yt)
+        S = np.eye(Yt.shape[1]) + (Yt.T @ DY).astype(np.float64)
+        try:
+            Sinv = np.linalg.inv(0.5 * (S + S.T))
+            np.linalg.cholesky(Sinv)
+        except np.linalg.LinAlgError:
+            return
+        self.ny = (DY, Sinv.astype(np.float32))
+
+    def matvec(self, V):
+        n, T, m = self.n, self.T, self.m
+        self.n_matvec += V.shape[1]
+        if T == 1:
+            return linalg.symm(self.Hb[0], V)
+        out = np.zeros(V.shape, dtype=np.float32, order='F')
+        for l, (g, k) in enumerate(m.blocks):
+            out[g * n:(g + 1) * n] += linalg.symm(self.Hb[l], np.asfortranarray(V[k * n:(k + 1) * n]))
+            if g != k:
+                out[k * n:(k + 1) * n] += linalg.symm(self.Hb[l], np.asfortranarray(V[g * n:(g + 1) * n]))
+        return out
+
+    def precond(self, R):
+        if self.kind == 'chol':
+            return linalg.potrs(self.L, R)
+        Z = self._jacobi(R)
+        if self.ny is not None:
+            DY, Sinv = self.ny
+            Z -= DY @ (Sinv @ (DY.T @ R))
+        return Z
+
+    def _jacobi(self, R):
+        n, T = self.n, self.T
+        if T == 1:
+            return np.asfortranarray(R * self.Minv[:, 0, 0][:, None])
+        Z = np.empty(R.shape, dtype=np.float32, order='F')
+        for g in range(T):
+            acc = 0
+            for k in range(T):
+                acc = acc + self.Minv[:, g, k][:, None] * R[k * n:(k + 1) * n]
+            Z[g * n:(g + 1) * n] = acc
+        return Z
+
+    def solve(self, B, X0=None, tol=None):
+        """H X = B.  Weighted models are solved in the scaled form (see Model.set_data):
+        H^-1 B = D (D A D + e I)^-1 D B."""
+        d = self.m.dsc
+        if d is None:
+            return self._solve(B, X0, tol)
+        d32 = d.astype(np.float32)[:, None]
+        if X0 is not None:
+            X0 = np.where(d32 > 0, np.asarray(X0, dtype=np.float32) / np.maximum(d32, 1e-30), 0)
+        X = self._solve(d32 * np.asarray(B, dtype=np.float32), X0, tol)
+        X *= d32
+        return X
+
+    def _solve(self, B, X0=None, tol=None):
+        """H X = B column by column (independent CG recurrences sharing each product H P).
+        Raises NotPD if a search direction has non-positive curvature."""
+        B = np.asfortranarray(B, dtype=np.float32)
+        if self.direct_now:
+            t0 = time.time()
+            X = linalg.potrs(self.L, B)
+            if B.shape[1] >= 8 and self.t_solve is None:
+                self.t_solve = time.time() - t0
+            return X
+        nrhs = B.shape[1]
+        tol = np.broadcast_to(np.asarray(self.tol if tol is None else tol, dtype=np.float64), (nrhs,))
+        bnorm = np.sqrt(_coldot(B, B))
+        bnorm[bnorm == 0] = 1.0
+        t0 = time.time()
+        if self.kind == 'chol':
+            X0 = None                      # the old factor already gives an excellent start
+        if X0 is not None:
+            X = np.asfortranarray(X0, dtype=np.float32).copy(order='F')
+            R = B - self.matvec(X)
+        else:
+            X = np.zeros(B.shape, dtype=np.float32, order='F')
+            R = B.copy(order='F')
+        act = np.arange(nrhs)
+        Zp = self.precond(R)
+        P = Zp.copy(order='F')
+        rz = _coldot(R, Zp)
+        it = 0
+        Xa = X
+        while True:
+            rn = np.sqrt(_coldot(R, R))
+            done = rn <= tol[act] * bnorm[act]
+            if done.all() or it >= self.maxit:
+                X[:, act] = Xa
+                break
+            if done.sum() * 4 >= len(act):          # drop converged columns from the product
+                X[:, act] = Xa
+                keep = ~done
+                act = act[keep]
+                Xa, R, P, rz = (np.asfortranarray(Xa[:, keep]), np.asfortranarray(R[:, keep]),
+                                np.asfortranarray(P[:, keep]), rz[keep])
+            Q = self.matvec(P)
+            pq = _coldot(P, Q)
+            if np.any(pq <= 0):
+                raise NotPD()
+            alpha = (rz / pq).astype(np.float32)
+            Xa += P * alpha
+            R -= Q * alpha
+            Zp = self.precond(R)
+            rz_new = _coldot(R, Zp)
+            P *= (rz_new / rz).astype(np.float32)
+            P += Zp
+            rz = rz_new
+            it += 1
+        self.n_cg.append(it)
+        if self.kind == 'chol':
+            self.cg_expect = max(self.cg_expect, it)
+            if nrhs >= 8 and time.time() - t0 > self.t_chol:
+                self.refactor = True
+        return X
+
+
+# --------------------------------------------------------------------------
+# the model
+# --------------------------------------------------------------------------
+class Model(object):
+    def __init__(self, grms, Y, Q, rw=None, n_probes=100, seed=0, distribution='Rademacher',
+                 solver='pcg', double=False, cg_tol=1e-5, control_variates=True, log=print,
+                 share=None, nystrom=True, mask=None):
+        '''Y: n x T (already standardised), Q: n x c orthonormal basis of the covariates,
+        rw: n x T error-variance weights.
+        mask (T = 1): boolean, True for individuals in the analysis.  The model is then
+        fitted on the GRMs as they are, with the other individuals masked out (Y and Q must
+        be zero in their rows) -- algebraically the model on the sub-GRMs, but nothing has
+        to be gathered or recomputed when traits differ in who is missing.
+        share: an earlier Model on the same GRMs, whose probe products are reused.'''
+        self.grms, self.log = grms, log
+        self.n, self.T = Y.shape
+        self.K = grms.K
+        self.n_vcs = self.K + 1
+        self.blocks = [(g, k) for g in range(self.T) for k in range(g + 1)]
+        self.var_index = [self.blocks.index((g, g)) for g in range(self.T)]
+        self.n_params = len(self.blocks) * self.n_vcs
+        # positions of the residual variance of every trait in the parameter vector
+        self.resid_index = [l * self.n_vcs + self.K for l in self.var_index]
+        n, T = self.n, self.T
+        self.mask = None if mask is None or np.all(mask) else np.asarray(mask, dtype=bool)
+        if self.mask is not None:
+            if T != 1 or rw is not None:
+                raise ValueError('masked individuals need a single trait without error weights')
+            rw = self.mask.astype(np.float64)[:, None]
+        self.n_pad = 0 if self.mask is None else int(n - self.mask.sum())
+        rw = np.ones((n, T)) if rw is None else np.asarray(rw, dtype=np.float64)
+        self.rmat = np.column_stack([rw[:, g] if g == k else np.sqrt(rw[:, g] * rw[:, k])
+                                     for g, k in self.blocks])
+        self.y = np.asfortranarray(Y.T.reshape(-1)[:, None], dtype=np.float64)      # nT x 1
+        self.Q = Q
+        self.c = Q.shape[1]
+        c = self.c
+        self.X = np.zeros((n * T, c * T), order='F')
+        for g in range(T):
+            self.X[g * n:(g + 1) * n, g * c:(g + 1) * c] = Q
+        self.dof = (n - self.n_pad) * T - c * T
+        self.r = n_probes
+        self._probe_spec = (seed, distribution, n_probes)
+        if solver == 'eigen':
+            self.solver = EigenSolver(self)
+        elif solver == 'direct':
+            self.solver = DirectSolver(self, np.float64 if double else np.float32)
+        else:
+            self.solver = PCGSolver(self, tol=cg_tol, precond='chol' if solver == 'chol' else 'jacobi')
+        self.timing = {}
+        self._warm = None
+        self.dsc = None if self.mask is None else self.mask.astype(np.float64)
+        self.wmode = False
+        self.offdiag = False
+        self.nystrom = nystrom
+        self.control_variates = control_variates
+        # log-likelihood terms of the null model (no genetic variance), as MPH reports
+        # logLL relative to it
+        rvec = np.concatenate([rw[:, g] for g in range(T)])
+        if self.mask is not None:
+            rvec = np.ones(n)                    # masked rows of X and y are zero
+        yv = self.y[:, 0]
+        xrx = self.X.T @ (self.X / rvec[:, None])
+        xry = self.X.T @ (yv / rvec)
+        varp = (yv @ (yv / rvec) - xry @ np.linalg.solve(xrx, xry)) / self.dof
+        self.null_ldet_r = float(np.sum(np.log(rvec)) + (n - self.n_pad) * T * np.log(varp))
+        self.null_ldet_xrx = float(np.linalg.slogdet(xrx)[1] - self.X.shape[1] * np.log(varp))
+        if share is not None and share.grms is grms and share.T == T and \
+                share._probe_spec == self._probe_spec:
+            self._base = share._base             # probes and their products: computed once
+        else:
+            self._base = self._make_base()
+        self._derive()
+
+    def set_data(self, y, rw, offdiag=False):
+        '''Replace the response and the error weights (T = 1): used by the iteratively
+        reweighted models (PQL for binary traits), where both change every outer iteration
+        while the GRMs, the probes and all precomputed products stay valid.
+
+        offdiag=True: the estimating function of each GRM component uses offdiag(G_i) in
+        place of G_i,  1/2 [(Py)' B_i (Py) - tr(P B_i)],  B_i = G_i - diag(G_i), so that
+        the squares y_i^2 inform only the error scale (see marginal.py).'''
+        self.offdiag = bool(offdiag)
+        self.y = np.asfortranarray(np.asarray(y, dtype=np.float64)[:, None])
+        self.rmat = np.asarray(rw, dtype=np.float64)[:, None]
+        # Working weights W = 1/rw can be arbitrarily close to zero (rare outcomes, early
+        # censoring), which makes H = A + W^-1 badly scaled.  With D = W^(1/2),
+        #     H^-1 = D (D A D + I)^-1 D,
+        # and the matrix in the middle has unit "error" variance for everybody (individuals
+        # of vanishing weight simply decouple).  All solves go through that form.
+        self.dsc = 1.0 / np.sqrt(self.rmat[:, 0])
+        self.wmode = True
+        self._Sw = None
+
+    def _tick(self, name, t0):
+        self.timing[name] = self.timing.get(name, 0.0) + time.time() - t0
+
+    # ---- one pass over the GRMs before the first iteration ----
+    def _make_base(self):
+        '''What depends only on the GRMs: the probes Z, G_i Z for every GRM (one sgemm sweep
+        each; reused by every later iteration and by every other trait), the exact
+        tr(G_i G_j) and the diagonals.'''
+        t0 = time.time()
+        n, T = self.n, self.T
+        seed, distribution, r = self._probe_spec
+        rng = np.random.RandomState(seed)
+        if distribution.lower().startswith('g'):
+            Z = np.asfortranarray(rng.standard_normal((n * T, r)), dtype=np.float32)
+        else:
+            Z = np.asfortranarray(rng.randint(0, 2, (n * T, r)) * 2 - 1, dtype=np.float32)
+        V = np.empty((n, T * r), dtype=np.float32)
+        for g in range(T):
+            V[:, g * r:(g + 1) * r] = Z[g * n:(g + 1) * n]
+        GZ = np.empty((self.K, n * T, r), dtype=np.float32)            # block g = G_i Z_g
+        for i in range(self.K):
+            A = self.grms.gemm(i, V)
+            for g in range(T):
+                GZ[i, g * n:(g + 1) * n] = A[:, g * r:(g + 1) * r]
+        self._tick('precompute G*probes', t0)
+        t0 = time.time()
+        S = self.grms.gram()                                            # tr(G_i G_j), exact
+        dG = np.array([self.grms.diag(i) for i in range(self.K)])       # K x n diagonals
+        self._tick('tr(G_i G_j) for all pairs', t0)
+        return dict(Z=Z, GZ=GZ, S=S, dG=dG)
+
+    def _derive(self):
+        '''This model's versions of the shared quantities, and G_i [Q, y].'''
+        t0 = time.time()
+        n, T, K, c, b = self.n, self.T, self.K, self.c, self._base
+        if self.mask is None:
+            self.Z, self.GZ, self.S, self.dG = b['Z'], b['GZ'], b['S'], b['dG']
+        else:
+            # masked individuals: with W = diag(mask) the model needs W G_i W Z, the Gram
+            # matrix of the sub-GRMs and their diagonals.  All follow from the stored
+            # full-sample quantities and the few columns of each GRM that belong to the
+            # masked individuals:  G (W Z) = G Z - G[:, miss] Z[miss], and
+            # sum_{obs,obs} = sum_{all,all} - 2 sum_{all,miss} + sum_{miss,miss}.
+            miss = np.nonzero(~self.mask)[0]
+            mk = self.mask.astype(np.float32)[:, None]
+            self.Z = np.asfortranarray(b['Z'] * mk)
+            GZ = b['GZ'].copy()
+            T1, T2 = np.zeros((K, K)), np.zeros((K, K))
+            for c0 in range(0, len(miss), 256):
+                idx = miss[c0:c0 + 256]
+                cols = [self.grms.columns(i, idx) for i in range(K)]
+                Zm = np.ascontiguousarray(b['Z'][idx])
+                for i in range(K):
+                    GZ[i] -= cols[i] @ Zm
+                    for j in range(i + 1):
+                        T1[i, j] += np.einsum('ij,ij->', cols[i], cols[j], dtype=np.float64)
+                        T2[i, j] += np.einsum('ij,ij->', cols[i][miss], cols[j][miss], dtype=np.float64)
+            GZ *= mk[None]
+            self.GZ = GZ
+            T1, T2 = [M + M.T - np.diag(np.diag(M)) for M in (T1, T2)]
+            self.S = b['S'] - 2.0 * T1 + T2
+            self.dG = b['dG'] * self.mask[None, :]
+        V = np.hstack([self.Q, self.y.reshape(T, n).T])                 # n x (c + T)
+        self.GQ, self.Gy = [], []
+        for i in range(K):           # (used only by the Haseman-Elston start: single precision)
+            A = self.grms.symv(i, V) if V.shape[1] <= 2 else \
+                self.grms.gemm(i, V.astype(np.float32)).astype(np.float64)
+            if self.mask is not None:
+                A *= self.mask[:, None]
+            self.GQ.append(A[:, :c])
+            self.Gy.append(A[:, c:])
+        self._tick('G_i * [X, y]' + ('' if self.mask is None else ', masking'), t0)
+
+    def he_init(self):
+        '''Haseman-Elston (MINQUE(0)-type) regression on covariate-adjusted phenotypes,
+        used as the starting point:  sum_j tr(M G_i M G_j) theta_j = y'M G_i M y  with
+        M = I - QQ'.  The traces are exact: tr(G_i G_j) from the one-sweep Gram kernel and
+        the projection corrections from the products G_i Q computed in the same pass as
+        the probe products.'''
+        n, T, K, Q, c = self.n, self.T, self.K, self.Q, self.c
+        Y = self.y.reshape(T, n).T
+        QtY = Q.T @ Y
+        Yt = Y - Q @ QtY                                                 # M y, n x T
+        GYt = [self.Gy[i] - self.GQ[i] @ QtY for i in range(K)]          # G_i M y
+        QGQ = [Q.T @ self.GQ[i] for i in range(K)]                       # Q'G_i Q
+        theta = np.zeros(self.n_params)
+        nv = self.n_vcs
+        for l, (g, k) in enumerate(self.blocks):
+            rl = self.rmat[:, l]
+            RQ = rl[:, None] * Q
+            QRQ = Q.T @ RQ
+            Tm = np.empty((K + 1, K + 1))
+            for i in range(K):
+                for j in range(i + 1):
+                    Tm[i, j] = Tm[j, i] = (self.S[i, j] - 2.0 * np.sum(self.GQ[i] * self.GQ[j]) +
+                                           np.sum(QGQ[i] * QGQ[j].T))
+                Tm[i, K] = Tm[K, i] = (self.dG[i] @ rl - 2.0 * np.sum(self.GQ[i] * RQ) +
+                                       np.sum(QGQ[i] * QRQ.T))
+            Tm[K, K] = rl @ rl - 2.0 * np.sum(RQ * RQ) + np.sum(QRQ * QRQ.T)
+            rhs = np.array([Yt[:, g] @ GYt[i][:, k] for i in range(K)] + [Yt[:, g] @ (rl * Yt[:, k])])
+            try:
+                theta[l * nv:(l + 1) * nv] = np.linalg.solve(Tm, rhs)
+            except np.linalg.LinAlgError:
+                theta[l * nv:(l + 1) * nv] = np.nan
+        self.theta_he = theta.copy()
+        self.he_fallback = False
+        # make it a valid starting point: positive variances, bounded correlations
+        for g in range(T):
+            l = self.var_index[g]
+            v = theta[l * nv:(l + 1) * nv]
+            tot = max(float(Yt[:, g] @ Yt[:, g]) / n, 1e-6)
+            if not np.all(np.isfinite(v)):
+                v[:] = tot / nv
+            elif v[-1] < 0.1 * tot:
+                # The moment estimate leaves (almost) no residual variance.  That is where
+                # Haseman-Elston regression ends up when it is unreliable (population
+                # structure, few effective markers), and it is the worst place to start
+                # from: H is nearly singular there and the quadratic model of the likelihood
+                # is poor, so the first steps are rejected or tiny.  Keep its split between
+                # the genetic components and start from an even genetic / residual split.
+                gen = np.maximum(v[:-1], 0.0)
+                v[:-1] = 0.5 * tot * (gen / gen.sum() if gen.sum() > 0 else 1.0 / (nv - 1))
+                v[-1] = 0.5 * tot
+                self.he_fallback = True
+            v[:] = np.maximum(v, 0.02 * tot / nv)
+            v[-1] = max(v[-1], 0.05 * tot)
+        for l, (g, k) in enumerate(self.blocks):
+            if g == k:
+                continue
+            lim = 0.9 * np.sqrt(theta[self.var_index[g] * nv:(self.var_index[g] + 1) * nv] *
+                                theta[self.var_index[k] * nv:(self.var_index[k] + 1) * nv])
+            v = theta[l * nv:(l + 1) * nv]
+            v[~np.isfinite(v)] = 0.0
+            v[:] = np.clip(v, -lim, lim)
+        return theta
+
+    # ---- everything needed at one parameter value ----
+    def evaluate(self, theta):
+        '''Returns a dict with the REML gradient at theta (and the pieces the AI matrix and
+        the outputs need), or None if H(theta) is not positive definite.'''
+        n, T, K, r = self.n, self.T, self.K, self.r
+        sv = self.solver
+        t0 = time.time()
+        if not sv.factor(theta):
+            self._tick('form H / factorise', t0)
+            return None
+        self._tick('form H / factorise', t0)
+        t0 = time.time()
+        c_tot = self.X.shape[1]
+        try:
+            if sv.exact:
+                S = sv.solve(np.hstack([self.X, self.y])).astype(np.float64)
+                SZ = None
+            else:
+                B = np.asfortranarray(np.hstack([self.X, self.y, self.Z]), dtype=np.float32)
+                tol = np.full(B.shape[1], sv.tol)
+                X0 = self._warm
+                Sall = sv.solve(B, X0=X0, tol=tol)
+                self._new_warm = Sall
+                S = Sall[:, :c_tot + 1].astype(np.float64)
+                SZ = Sall[:, c_tot + 1:]
+        except NotPD:
+            self._tick('solve H^-1 [X, y, probes]', t0)
+            return None
+        self._tick('solve H^-1 [X, y, probes]', t0)
+        SX, Sy = S[:, :c_tot], S[:, c_tot]
+        W = self.X.T @ SX
+        W = 0.5 * (W + W.T)
+        try:
+            Wc = np.linalg.cholesky(W)
+        except np.linalg.LinAlgError:
+            return None
+        Winv = np.linalg.inv(W)
+        yv = self.y[:, 0]
+        Py = Sy - SX @ (Winv @ (SX.T @ yv))
+        # products of every GRM with the trait blocks of Py (one streaming pass per GRM)
+        t0 = time.time()
+        Pyb = Py.reshape(T, n).T                                         # n x T
+        if sv.exact:
+            V = np.hstack([Pyb] + [SX[g * n:(g + 1) * n] for g in range(T)])
+            GP, GSX = [], []
+            for i in range(K):
+                A = self.grms.symv(i, V) if V.shape[1] <= 32 else \
+                    self.grms.gemm(i, V.astype(np.float32)).astype(np.float64)
+                GP.append(A[:, :T])
+                GSX.append([A[:, T + g * c_tot:T + (g + 1) * c_tot] for g in range(T)])
+        else:
+            GP = [self.grms.symv(i, Pyb) for i in range(K)]
+        if self.mask is not None:
+            for A in GP:
+                A *= self.mask[:, None]
+        self._tick('G_i * Py pass', t0)
+        t0 = time.time()
+        nv = self.n_vcs
+        q = np.zeros(self.n_params)
+        tr = np.zeros(self.n_params)
+        if not sv.exact:
+            PZ = SZ.astype(np.float64) - SX @ (Winv @ (SX.T @ self.Z.astype(np.float64)))
+            wmode = self.wmode
+            HZ = self.HZ(theta) if self.control_variates and not wmode else None
+            if wmode and self.control_variates:
+                # weighted model: controls built with W = D^2 in place of the identity,
+                # z'W dH z (mean tr(W dH)) and z'A W dH z (mean tr(A W dH), from the
+                # weighted one-sweep Gram tr(G_a W G_b)); A = sum_i tau_i G_i
+                wv = self.dsc ** 2
+                if self._Sw is None:
+                    self._Sw = self.grms.gram(wv)
+                WZ = wv[:, None].astype(np.float32) * self.Z
+                AZ = np.zeros(self.Z.shape, dtype=np.float32)
+                for i in range(K):
+                    AZ += np.float32(theta[i]) * self.GZ[i]
+                AZ *= wv[:, None].astype(np.float32)                   # W A z
+            samples = np.zeros((self.n_params, r))       # z_k' P dH z_k per probe
+            ctrl0 = np.zeros((self.n_params, r))         # z_k' dH z_k        (mean known)
+            ctrl1 = np.zeros((self.n_params, r))         # z_k' H dH z_k      (mean known)
+            mu0 = np.zeros(self.n_params)
+            mu1 = np.zeros(self.n_params)
+        off = self.offdiag
+        if off and sv.exact:                             # diag(P), for tr(P diag(G_i))
+            dP = np.diag(sv.H).astype(np.float64) - np.einsum('ia,ab,ib->i', SX, Winv, SX)
+        for l, (g, k) in enumerate(self.blocks):
+            f = 1.0 if g == k else 2.0
+            sg, sk = slice(g * n, (g + 1) * n), slice(k * n, (k + 1) * n)
+            for i in range(K + 1):
+                if i < K:
+                    q[l * nv + i] = f * (Pyb[:, g] @ GP[i][:, k])
+                    if off:
+                        q[l * nv + i] -= Pyb[:, 0] @ (self.dG[i] * Pyb[:, 0])
+                else:
+                    q[l * nv + i] = f * (Pyb[:, g] @ (self.rmat[:, l] * Pyb[:, k]))
+                if sv.exact:
+                    # tr(P dH) = tr(H^-1 dH) - tr(W^-1 SX' dH SX)
+                    if i < K:
+                        Mx = SX[sg].T @ GSX[i][k]
+                    else:
+                        Mx = SX[sg].T @ (self.rmat[:, l][:, None] * SX[sk])
+                    corr = np.sum(Winv * (Mx + Mx.T)) if g != k else np.sum(Winv * Mx)
+                    tr[l * nv + i] = sv.tr_inv(l, i) - corr
+                    if off and i < K:
+                        tr[l * nv + i] -= self.dG[i] @ dP
+                else:
+                    if i < K:
+                        a_k, a_g = self.GZ[i, sk], self.GZ[i, sg]
+                        if off:
+                            a_k = a_k - self.dG[i][:, None].astype(np.float32) * self.Z
+                    else:
+                        a_k = self.rmat[:, l][:, None] * self.Z[sk]
+                        a_g = self.rmat[:, l][:, None] * self.Z[sg]
+                    p = l * nv + i
+                    samples[p] = _coldot(PZ[sg], a_k)
+                    if g != k:
+                        samples[p] += _coldot(PZ[sk], a_g)
+                    if self.control_variates and wmode:
+                        ctrl0[p] = _coldot(WZ, a_k)
+                        ctrl1[p] = _coldot(AZ, a_k)
+                        if i < K and off:
+                            mu0[p] = 0.0
+                            mu1[p] = theta[:K] @ (self._Sw[:, i] - (self.dG * wv) @ self.dG[i])
+                        elif i < K:
+                            mu0[p] = wv @ self.dG[i]
+                            mu1[p] = theta[:K] @ self._Sw[:, i]
+                        else:
+                            mu0[p] = n
+                            mu1[p] = theta[:K] @ self.dG.sum(axis=1)
+                    elif self.control_variates:
+                        ctrl0[p] = _coldot(self.Z[sg], a_k) * f
+                        ctrl1[p] = _coldot(HZ[sg], a_k)
+                        if g != k:
+                            ctrl1[p] += _coldot(HZ[sk], a_g)
+                        # exact expectations: tr(dH) and tr(H dH)
+                        th = theta[l * nv:(l + 1) * nv]
+                        rl = self.rmat[:, l]
+                        if i < K:
+                            mu0[p] = self.dG[i].sum() if g == k else 0.0
+                            mu1[p] = f * (th[:K] @ self.S[:, i] + th[K] * (self.dG[i] @ rl))
+                        else:
+                            mu0[p] = rl.sum() if g == k else 0.0
+                            mu1[p] = f * (th[:K] @ (self.dG @ rl) + th[K] * (rl @ rl))
+        if not sv.exact:
+            tr = samples.mean(axis=1)
+            self.trace_plain = tr.copy()
+            mc_sd = samples.std(axis=1, ddof=1) / np.sqrt(r)     # Monte-Carlo SD of each trace
+            if self.control_variates:
+                # Regression-adjusted Monte Carlo.  For every probe we also know two
+                # statistics whose expectations are known EXACTLY and which are strongly
+                # correlated with the unknown one, because P is close to a low-degree
+                # polynomial in H:  z'dH z (expectation tr dH) and z'H dH z (expectation
+                # tr(H dH), from the exact tr(G_i G_j)).  Subtract their fitted errors.
+                for p in range(self.n_params):
+                    Cc = np.column_stack([ctrl0[p] - ctrl0[p].mean(), ctrl1[p] - ctrl1[p].mean()])
+                    keepc = Cc.std(axis=0) > 1e-12 * (np.abs(Cc).max() + 1e-300)
+                    if not keepc.any():
+                        continue
+                    Cc = Cc[:, keepc]
+                    yc = samples[p] - samples[p].mean()
+                    beta = np.linalg.lstsq(Cc, yc, rcond=None)[0]
+                    err = np.array([ctrl0[p].mean() - mu0[p], ctrl1[p].mean() - mu1[p]])[keepc]
+                    tr[p] -= beta @ err
+                    mc_sd[p] = (yc - Cc @ beta).std(ddof=1 + Cc.shape[1]) / np.sqrt(r)
+            # sum_p theta_p tr(P dH_p) = tr(P H) = nT - rank(X) exactly: remove that component
+            # of the Monte-Carlo error as well
+            if not wmode:
+                tr *= self.dof / float(theta @ tr)
+        self._tick('traces / gradient', t0)
+        ev = dict(theta=theta.copy(), grad=0.5 * (q - tr), q=q, tr=tr, Py=Py, Pyb=Pyb, GP=GP, SX=SX,
+                  Winv=Winv, W=W, ypy=float(yv @ Py))
+        if not sv.exact:
+            ev['grad_mc_sd'] = 0.5 * mc_sd
+        if sv.logdet is not None:
+            ev['logdet_H'] = sv.logdet
+            ev['logdet_W'] = 2.0 * np.sum(np.log(np.diag(Wc)))
+        return ev
+
+    def AZ(self, theta):
+        '''(genetic part of H(theta)) Z from the stored products G_i Z: no pass over any
+        matrix.'''
+        n, K, nv = self.n, self.K, self.n_vcs
+        out = np.zeros(self.Z.shape, dtype=np.float32)
+        for l, (g, k) in enumerate(self.blocks):
+            th = theta[l * nv:(l + 1) * nv]
+            for a, b in ((g, k),) if g == k else ((g, k), (k, g)):
+                sa, sb = slice(a * n, (a + 1) * n), slice(b * n, (b + 1) * n)
+                for i in range(K):
+                    if th[i] != 0:
+                        out[sa] += np.float32(th[i]) * self.GZ[i, sb]
+        return out
+
+    def HZ(self, theta):
+        '''H(theta) Z, likewise.'''
+        n, K, nv = self.n, self.K, self.n_vcs
+        out = self.AZ(theta)
+        for l, (g, k) in enumerate(self.blocks):
+            e = theta[l * nv + K]
+            for a, b in ((g, k),) if g == k else ((g, k), (k, g)):
+                out[a * n:(a + 1) * n] += (e * self.rmat[:, l]).astype(np.float32)[:, None] * self.Z[b * n:(b + 1) * n]
+        return out
+
+    def accept(self):
+        if not self.solver.exact:
+            self._warm = self._new_warm
+
+    def average_information(self, ev):
+        '''AI_lm = 1/2 (dH_l Py)' P (dH_m Py): one solve with n_params right-hand sides.'''
+        t0 = time.time()
+        n, T, K = self.n, self.T, self.K
+        nv = self.n_vcs
+        D = np.zeros((n * T, self.n_params), order='F')
+        Pyb = ev['Pyb']
+        for l, (g, k) in enumerate(self.blocks):
+            sg, sk = slice(g * n, (g + 1) * n), slice(k * n, (k + 1) * n)
+            for i in range(K + 1):
+                col = l * nv + i
+                if i < K:
+                    D[sg, col] = ev['GP'][i][:, k]
+                    if g != k:
+                        D[sk, col] = ev['GP'][i][:, g]
+                else:
+                    D[sg, col] = self.rmat[:, l] * Pyb[:, k]
+                    if g != k:
+                        D[sk, col] = self.rmat[:, l] * Pyb[:, g]
+        sv = self.solver
+        if sv.exact:
+            S = sv.solve(D).astype(np.float64)
+        else:
+            S = sv.solve(D, tol=max(sv.tol, 1e-4)).astype(np.float64)   # curvature only: loose
+        PD = S - ev['SX'] @ (ev['Winv'] @ (ev['SX'].T @ D))
+        AI = 0.5 * (D.T @ PD)
+        self._tick('average information', t0)
+        return 0.5 * (AI + AI.T)
+
+    def jacobian_offdiag(self, ev):
+        '''For set_data(..., offdiag=True), T = 1: the (K+1) x (K+1) matrix
+        J_lm = 1/2 (O_l)' P (F_m), with F_m = dH_m Py (as in the AI matrix) and O_l the same
+        with offdiag(G_l) for the GRM components.  Its expectation is minus the derivative
+        of the estimating functions, 1/2 tr(P B_l P dH_m); it is not symmetric.'''
+        t0 = time.time()
+        K = self.K
+        Py = ev['Pyb'][:, 0]
+        F = np.zeros((self.n, K + 1), order='F')
+        for i in range(K):
+            F[:, i] = ev['GP'][i][:, 0]
+        F[:, K] = self.rmat[:, 0] * Py
+        sv = self.solver
+        S = (sv.solve(F) if sv.exact else sv.solve(F, tol=max(sv.tol, 1e-4))).astype(np.float64)
+        PF = S - ev['SX'] @ (ev['Winv'] @ (ev['SX'].T @ F))
+        O = F.copy()
+        O[:, :K] -= self.dG.T * Py[:, None]
+        self._tick('average information', t0)
+        return 0.5 * (O.T @ PF)
+
+    # ---- optimiser: MPH's trust-region logic, with AI in place of the Fisher matrix ----
+    def fit(self, theta0, max_iter=20, tol=0.01, verbose=True):
+        log = self.log
+        eta1, eta2, alpha1, alpha2 = 1e-4, 0.99, 0.25, 3.0
+        delta = 1e10
+        theta = np.array(theta0, dtype=np.float64)
+        ev = self.evaluate(theta)
+        if ev is None:
+            raise ValueError('H is not positive definite at the initial variance components.')
+        self.accept()
+        history = []
+        grad_first = None
+        converged = False
+        for it in range(1, max_iter + 1):
+            log('\nStarted REML iteration %d' % it)
+            AI = self.average_information(ev)
+            try:
+                np.linalg.cholesky(AI)
+            except np.linalg.LinAlgError:
+                raise ValueError('Average information matrix is not positive definite.')
+            grad = ev['grad']
+            if it == 2:
+                grad_first = grad
+            log('Gradient norm = %g' % np.linalg.norm(grad))
+            logLL = self.loglik(ev)
+            if logLL is not None:
+                log('logLL = %.4f' % logLL)
+            while True:
+                log('Try a trust-region step with radius %g' % delta)
+                step, dpred, tau_nr = dogleg(grad, AI, delta)
+                # a residual variance may lose at most 90% of its value in one step: beyond
+                # that H is (nearly) singular and the trial would only cost a factorisation
+                cut = 1.0
+                for j in self.resid_index:
+                    if step[j] < 0 and theta[j] > 0 and theta[j] + step[j] < 0.1 * theta[j]:
+                        cut = min(cut, 0.9 * theta[j] / -step[j])
+                if cut < 1.0:
+                    step = cut * step
+                    dpred = float(grad @ step - 0.5 * step @ AI @ step)
+                    tau_nr = min(tau_nr, 0.0)
+                    log('Step shortened to keep the residual variance positive (factor %.3f).' % cut)
+                log('Predicted delta logLL = %g  (Newton fraction %.3f)' % (dpred, tau_nr))
+                theta_new = theta + step
+                if (dpred < tol and tau_nr >= 0.995) or it == max_iter:
+                    converged = dpred < tol
+                    break
+                ev_new = self.evaluate(theta_new)
+                if ev_new is None:
+                    log('H is not positive definite given the step.')
+                    rho = -1.0
+                else:
+                    ll_new = self.loglik(ev_new)
+                    if logLL is not None and ll_new is not None:
+                        # the log-likelihood itself is known at both points (H was
+                        # factorised): the trust-region ratio is actual / predicted increase
+                        rho = (ll_new - logLL) / dpred
+                    else:
+                        rho = 0.5 * (grad + ev_new['grad']) @ step / dpred
+                        if np.linalg.norm(ev_new['grad']) > 2.0 * np.linalg.norm(grad):
+                            log('Gradient norm becomes too large given the step.')
+                            rho = -1.0
+                scaled = np.linalg.norm(np.diag(AI) * step)
+                if rho < eta1:
+                    delta = alpha1 * scaled
+                elif rho >= eta2:
+                    delta = max(delta, alpha2 * scaled)
+                if rho > eta1:
+                    log('Accept the step (actual/predicted delta logLL = %.3f).' % rho)
+                    break
+                log('Reject the step; reduced trust-region radius.')
+            history.append(dict(iter=it, logLL=logLL, dLLpred=dpred, dogleg_Newton=tau_nr,
+                                grad_norm=float(np.linalg.norm(grad))))
+            theta_prev, theta = theta, theta_new
+            if (dpred < tol and tau_nr >= 0.995) or it == max_iter:
+                break
+            ev = ev_new
+            self.accept()
+        if not converged:
+            log('\nWarning: not converged after %d iterations.' % max_iter)
+        self.theta, self.AI, self.ev, self.history, self.converged = theta, AI, ev, history, converged
+        # Monte-Carlo error of the estimates implied by the trace estimates, relative to the
+        # sampling standard errors (0 for the direct solver)
+        self.mc_rel = None
+        if 'grad_mc_sd' in ev:
+            cov = np.linalg.inv(AI)
+            mc_cov = cov @ np.diag(ev['grad_mc_sd'] ** 2) @ cov
+            self.mc_rel = np.sqrt(np.diag(mc_cov) / np.diag(cov))
+        return theta
+
+    def loglik(self, ev):
+        '''REML log-likelihood relative to the null model (as MPH); needs log|H|, which is
+        available whenever H was factorised at this parameter value.'''
+        if 'logdet_H' not in ev:
+            return None
+        return 0.5 * (self.null_ldet_r - ev['logdet_H']) + 0.5 * (self.null_ldet_xrx - ev['logdet_W']) + \
+            0.5 * (self.dof - ev['ypy'])

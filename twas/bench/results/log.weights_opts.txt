@@ -1,0 +1,60 @@
+=== option set: fam
+genes: 6 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    1.13e-13
+  worst cv.rsq     4.44e-16
+  worst enet       1.22e-13
+  worst lasso      0
+  worst top1       0
+=== option set: rn
+genes: 6 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    2.16e-13
+  worst cv.rsq     8.88e-16
+  worst enet       2.96e-13
+  worst lasso      0
+  worst top1       0
+=== option set: rncov
+genes: 6 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    1.67e-13
+  worst cv.rsq     6.66e-16
+  worst enet       1.56e-13
+  worst lasso      0
+  worst top1       0
+=== option set: resid
+genes: 6 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    5.73e-14
+  worst cv.rsq     4.44e-16
+  worst enet       6.99e-14
+  worst lasso      0
+  worst top1       4.24e-16
+=== option set: hsqset
+genes: 6 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    1.13e-13
+  worst cv.rsq     4.44e-16
+  worst enet       1.22e-13
+  worst lasso      0
+  worst top1       0
+=== option set: nocv
+genes: 6 in both, 0 only in REF [], 0 only in TEST []
+CACNA1I: cv lasso rsq: NA differs; cv lasso pval: NA differs; cv top1 rsq: NA differs; cv top1 pval: NA differs; cv enet rsq: NA differs; cv enet pval: NA differs
+CHKB: cv lasso rsq: NA differs; cv lasso pval: NA differs; cv top1 rsq: NA differs; cv top1 pval: NA differs; cv enet rsq: NA differs; cv enet pval: NA differs
+CPT1B: cv lasso rsq: NA differs; cv lasso pval: NA differs; cv top1 rsq: NA differs; cv top1 pval: NA differs; cv enet rsq: NA differs; cv enet pval: NA differs
+GP1BB: cv lasso rsq: NA differs; cv lasso pval: NA differs; cv top1 rsq: NA differs; cv top1 pval: NA differs; cv enet rsq: NA differs; cv enet pval: NA differs
+H1F0: cv lasso rsq: NA differs; cv lasso pval: NA differs; cv top1 rsq: NA differs; cv top1 pval: NA differs; cv enet rsq: NA differs; cv enet pval: NA differs
+TOP1P2: cv lasso rsq: NA differs; cv lasso pval: NA differs; cv top1 rsq: NA differs; cv top1 pval: NA differs; cv enet rsq: NA differs; cv enet pval: NA differs
+deterministic parts: 6 genes with differences beyond tolerance (rtol 1e-06)
+  worst enet       1.61e-13
+  worst lasso      0
+  worst top1       0
+=== option set: cv3
+genes: 6 in both, 0 only in REF [], 0 only in TEST []
+deterministic parts: 0 genes with differences beyond tolerance (rtol 1e-06)
+  worst cv.pval    1.35e-13
+  worst cv.rsq     6.66e-16
+  worst enet       1.38e-13
+  worst lasso      0
+  worst top1       0

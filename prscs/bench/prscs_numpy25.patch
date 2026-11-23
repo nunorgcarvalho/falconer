@@ -1,0 +1,40 @@
+--- PRScs/gigrnd.py	2026-11-21 15:29:30
++++ PRScs/gigrnd.py	2026-11-21 15:53:52
+@@ -35,7 +35,7 @@
+ 
+ def gigrnd(p, a, b):
+     # setup -- sample from the two-parameter version gig(lam,omega)
+-    p = float(p); a = float(a); b = float(b)
++    p = float(p); a = float(a.item() if hasattr(a, 'item') else a); b = float(b.item() if hasattr(b, 'item') else b)
+     lam = p
+     omega = math.sqrt(a*b)
+ 
+--- PRScs/mcmc_gtb.py	2026-11-21 15:29:30
++++ PRScs/mcmc_gtb.py	2026-11-21 18:02:20
+@@ -104,10 +104,10 @@
+     with open(eff_file, 'w') as ff:
+         if write_pst == 'TRUE':
+             for snp, bp, a1, a2, beta in zip(sst_dict['SNP'], sst_dict['BP'], sst_dict['A1'], sst_dict['A2'], beta_pst):
+-                ff.write(('%d\t%s\t%d\t%s\t%s' + '\t%.6e'*n_pst + '\n') % (chrom, snp, bp, a1, a2, *beta))
++                ff.write(('%d\t%s\t%d\t%s\t%s' + '\t%.6e'*n_pst + '\n') % (chrom, snp, bp, a1, a2, *beta.tolist()))
+         else:
+             for snp, bp, a1, a2, beta in zip(sst_dict['SNP'], sst_dict['BP'], sst_dict['A1'], sst_dict['A2'], beta_est):
+-                ff.write('%d\t%s\t%d\t%s\t%s\t%.6e\n' % (chrom, snp, bp, a1, a2, beta))
++                ff.write('%d\t%s\t%d\t%s\t%s\t%.6e\n' % (chrom, snp, bp, a1, a2, beta.item()))
+ 
+     # write posterior estimates of psi
+     if write_psi == 'TRUE':
+@@ -118,11 +118,11 @@
+ 
+         with open(psi_file, 'w') as ff:
+             for snp, psi in zip(sst_dict['SNP'], psi_est):
+-                ff.write('%s\t%.6e\n' % (snp, psi))
++                ff.write('%s\t%.6e\n' % (snp, psi.item()))
+ 
+     # print estimated phi
+     if phi_updt == True:
+-        print('... Estimated global shrinkage parameter: %1.2e ...' % phi_est )
++        print('... Estimated global shrinkage parameter: %1.2e ...' % np.ravel(phi_est)[0] )
+ 
+     print('... Done ...')
+ 

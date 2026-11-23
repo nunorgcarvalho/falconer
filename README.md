@@ -33,6 +33,21 @@ R package of the same name (`library(falconer)`) with drop-in `susie_rss()`,
 `coloc.susie()` ... over the same C core.  `eval/` is the evaluation framework that records
 every command against the published tool it replaces.
 
+## Benchmarks
+
+Every command is recorded against the published program it replaces, back to back on one
+exclusive node, on held-out data (`eval/`; all numbers, with accuracy against simulated
+truth, in [`eval/results/summary.md`](eval/results/summary.md)).
+
+![Speed-up and peak-memory ratio of Falconer against the published tools on the held-out sets](eval/results/performance_gains.png)
+
+With many traits in one call, whatever does not depend on the trait is computed once:
+
+![Speed-up on the held-out set and on the many-trait set, per task](eval/results/performance_gains_many_traits.png)
+
+Where a result is not the published program's (TWAS weights, summary-statistics imputation,
+the smallest MAGMA p-values) the task description under `eval/tasks/` says why.
+
 **Summary statistics are imputed once, up front.**  No command imputes GWAS summary
 statistics internally (FUSION and FOCUS do, gene by gene; the corresponding Falconer steps
 use the variants the GWAS reports).  Every command that matches a GWAS to a reference

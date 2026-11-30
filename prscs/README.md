@@ -227,6 +227,21 @@ All PRS-CS options are accepted with their meaning and defaults (`--a`, `--b`, `
 statistics and compares every stage with the reference implementation's own code
 (32 checks, 34 where the kernel's generators are bit-identical to NumPy's; no external data).
 
+**From Python, without files** (`falconer.prscs`): for callers that already hold the LD
+blocks and marginal effects as arrays, such as a simulator. The same sampler, the same
+numbers for the same seed, and BLAS limited to one thread only while the kernel runs (the
+caller's limits are restored afterwards):
+
+```python
+from falconer import prscs
+with prscs.ld_from_blocks(blocks) as ld:                  # reusable across traits and replicates
+    bm = prscs.standardized_marginal(beta=beta, se=se, n=N)   # beta/se/sqrt(N)
+    res = prscs.fit(ld, bm, N, seed=1, maf=panel_freq)    # res.beta_std, res.beta_per_allele, res.phi_est, res.sigma_est
+```
+
+The blocks must be in the effects' SNP order and allele orientation; the module docstring
+lists every convention. Tests: `python tests/api/test_prscs_api.py`.
+
 ---
 
 ## 4. Where PRS-CS spends its time

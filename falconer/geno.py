@@ -43,6 +43,16 @@ def read_fam(prefix):
                        keep_default_na=False, na_values=[])
 
 
+def _placeholder_bim(m):
+    return pd.DataFrame({'CHR': ['0'] * m, 'SNP': ['snp%d' % j for j in range(m)], 'CM': 0.0,
+                         'BP': np.arange(1, m + 1), 'A1': ['1'] * m, 'A2': ['2'] * m})
+
+
+def _placeholder_fam(n):
+    ids = [str(i) for i in range(n)]
+    return pd.DataFrame({'FID': ids, 'IID': ids, 'PID': '0', 'MID': '0', 'SEX': 0, 'PHENO': -9})
+
+
 class Bed(object):
     def __init__(self, prefix, bim=None, fam=None, mmap=False):
         self.prefix = prefix
@@ -59,6 +69,61 @@ class Bed(object):
         if len(raw) - 3 != self.bps * self.m:
             raise IOError(prefix + '.bed has the wrong size for its .bim/.fam')
         self.packed = raw[3:].reshape(self.m, self.bps)
+
+    # ---- in-memory genotypes (no files) ----
+    @classmethod
+    def from_packed(cls, packed, n, bim=None, fam=None):
+        """A Bed over genotypes already in PLINK's SNP-major 2-bit layout: `packed` is
+        (m, ceil(n/4)) uint8, one row per SNP, exactly the .bed body without its 3-byte
+        header (codes 00 = two copies of A1, 01 = missing, 10 = one copy, 11 = none).
+        `bim` / `fam` are optional DataFrames as read_bim / read_fam return; placeholders
+        (SNP 'snp<j>', A1 '1', A2 '2'; IID '<i>') are made when they are not given.  The
+        array is used as it is (no copy) when it is already C-contiguous uint8."""
+        packed = np.ascontiguousarray(packed, dtype=np.uint8)
+        n = int(n)
+        if packed.ndim != 2 or packed.shape[1] != (n + 3) // 4:
+            raise ValueError('packed genotypes must be (m, ceil(n/4)) = (m, %d), got %s'
+                             % ((n + 3) // 4, packed.shape))
+        m = packed.shape[0]
+        self = cls.__new__(cls)
+        self.prefix = None
+        self.bim = _placeholder_bim(m) if bim is None else bim
+        self.fam = _placeholder_fam(n) if fam is None else fam
+        if len(self.bim) != m or len(self.fam) != n:
+            raise ValueError('bim must have one row per SNP (%d) and fam one per individual (%d)' % (m, n))
+        self.n, self.m, self.bps = n, m, (n + 3) // 4
+        self.packed = packed
+        return self
+
+    @classmethod
+    def from_dosage(cls, G, bim=None, fam=None):
+        """A Bed from an (n individuals, m SNPs) matrix of A1 dosages in {0, 1, 2}, packed
+        once to 2 bits.  Missing calls are -1 (integer input) or NaN (float input).  The
+        dosage counts copies of the allele that `bim` calls A1: every reader of this class
+        (dosage, standardized) counts that allele."""
+        G = np.asarray(G)
+        if G.ndim != 2:
+            raise ValueError('G must be an (n, m) matrix of dosages')
+        n, m = G.shape
+        if G.dtype.kind == 'f':
+            miss = np.isnan(G)
+            d = np.where(miss, 0, G)
+            if not np.all(d == np.round(d)):
+                raise ValueError('dosages must be 0, 1 or 2 (hard calls)')
+            d = d.astype(np.int8)
+        else:
+            d = G.astype(np.int8)
+            miss = d == -1
+            d = np.where(miss, 0, d)
+        if d.size and (d.min() < 0 or d.max() > 2):
+            raise ValueError('dosages must be 0, 1, 2, or missing (-1 / NaN)')
+        code = np.array([3, 2, 0], dtype=np.uint8)[d]          # copies of A1 -> 2-bit code
+        code[miss] = 1
+        bps = (n + 3) // 4
+        c = np.zeros((m, 4 * bps), dtype=np.uint8)              # padding individuals: code 00
+        c[:, :n] = code.T
+        packed = c[:, 0::4] | (c[:, 1::4] << 2) | (c[:, 2::4] << 4) | (c[:, 3::4] << 6)
+        return cls.from_packed(packed, n, bim=bim, fam=fam)
 
     def dosage(self, cols, rows=None, impute=True):
         """(n, len(cols)) float64 matrix of A1 dosages; missing -> column mean (as

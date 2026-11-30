@@ -13,3 +13,7 @@ finemap/Rlib_local/
 *.RData
 # site paths of the evaluation scripts (see eval/env/site.example.sh)
 eval/env/site.sh
+# packaging and test caches
+*.egg-info/
+build/
+.pytest_cache/

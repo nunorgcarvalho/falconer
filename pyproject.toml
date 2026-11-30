@@ -1,0 +1,40 @@
+# Editable install only:  pip install -e .
+#
+# The tool packages keep their place inside the tool directories (ldsc/fastldsc, ...) and are
+# mapped to top-level names here, so that `falconer`, `fastldsc`, `fastgreml`, `fastprscs`
+# and `fasttwas` import from any working directory.  The C kernels compile on first use into
+# the package directories, so the checkout must stay writable; a non-editable install would
+# put them in site-packages (greml has no NumPy fallback and would fail there).  The
+# `falconer` command needs the checkout as well: it runs the tool scripts from it.
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "falconer"
+version = "0.2.0"
+description = "Fast, lower-memory implementations of workhorse statistical-genetics methods"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "pandas"]
+
+[project.optional-dependencies]
+# h5py: PRS-CS reference panels; threadpoolctl: scoped BLAS thread limits (falconer.threads)
+full = ["h5py", "threadpoolctl"]
+test = ["pytest"]
+
+[project.scripts]
+falconer = "falconer.cli:main"
+
+[tool.setuptools]
+packages = ["falconer", "fastldsc", "fastgreml", "fastprscs", "fasttwas"]
+
+[tool.setuptools.package-dir]
+falconer = "falconer"
+fastldsc = "ldsc/fastldsc"
+fastgreml = "greml/fastgreml"
+fastprscs = "prscs/fastprscs"
+fasttwas = "twas/fasttwas"
+
+[tool.setuptools.package-data]
+"*" = ["*.c", "*.h"]

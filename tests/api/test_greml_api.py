@@ -158,8 +158,10 @@ def test_reproduces_cli_univariate():
                      double=True, traits=['y1'], n_threads=1)
     close(res2.var, res.var, 1e-12, 'add_intercept=False with an intercept column')
     names = [e.name for e in res.table()]
-    assert names == ['var_1', 'var_2', 'var_3', 'var_e', 'h2_1', 'h2_2', 'h2_3', 'h2', 'enrich_1', 'enrich_2',
-                     'enrich_3', 'beta_intercept', 'beta_age', 'beta_sex'], names
+    assert names == ['var[1]', 'var[2]', 'var[3]', 'var_e', 'h2[1]', 'h2[2]', 'h2[3]', 'h2', 'enrichment[1]',
+                     'enrichment[2]', 'enrichment[3]', 'beta[intercept]', 'beta[age]', 'beta[sex]'], names
+    assert res.components == ['1', '2', '3'] and res.names == ['var[1]', 'var[2]', 'var[3]', 'var_e']
+    assert res.get('enrichment', '2').estimate == res.enrichment[1] and 'enrichment' not in res.diagnostics
     dd = res.to_dict()
     json.loads(json.dumps(dd))
     assert 'Py' not in dd and 'model' not in dd and dd['converged'] is True
@@ -182,13 +184,16 @@ def test_reproduces_cli_bivariate():
     cor = pd.read_csv(out + '.mq.cor.csv')
     K = 3
     for _, row in cor.iterrows():
-        i = K + 1 if row.vc_name == 'G' else K if row.vc_name == 'err' else res.components.index(row.vc_name)
+        i = K + 1 if row.vc_name == 'G' else K if row.vc_name == 'err' else smoke_data()['names'].index(row.vc_name)
         g, k = res.traits.index(row.trait_x), res.traits.index(row.trait_y)
         close(res.rg[i, g, k], row.cor, 1e-9, 'rg')
         close(res.rg_se[i, g, k], row.se, 1e-9, 'rg se')
     t = {e.name: e for e in res.table()}
-    assert {'var_1.y1', 'var_e.y2', 'cov_2.y1.y2', 'rg_g.y1.y2', 'rg_e.y1.y2', 'h2.y2', 'beta_age.y2'} <= set(t)
-    close(t['rg_g.y1.y2'].estimate, cor[cor.vc_name == 'G'].cor, 1e-9, 'table rg')
+    assert {'var[1](y1)', 'var_e(y2)', 'cov[2](y1,y2)', 'cov_e(y1,y2)', 'rg[3](y1,y2)', 'rg_g(y1,y2)',
+            'rg_e(y1,y2)', 'h2(y2)', 'h2[1](y1)', 'enrichment[1](y2)', 'beta[age](y2)'} <= set(t), sorted(t)
+    close(t['rg_g(y1,y2)'].estimate, cor[cor.vc_name == 'G'].cor, 1e-9, 'table rg')
+    assert res.get('rg_g', traits=('y1', 'y2')) == t['rg_g(y1,y2)']
+    assert res.get('cov', '2', ('y1', 'y2')).estimate == res.var[res.names.index('cov[2](y1,y2)')]
 
 
 def test_reproduces_cli_liability():
@@ -203,7 +208,8 @@ def test_reproduces_cli_liability():
     close(t['h2_liab'].estimate, liab.h2_liability.values[-1], 1e-5, 'table liability h2')
     # a prevalence for a trait that is not 0/1 gives no liability-scale h2 (as the program)
     r1 = _fit_smoke(['y1'], solver='direct', double=True, prevalence=0.2)
-    assert np.all(np.isnan(r1.h2_liab)) and 'h2_liab' not in {e.name for e in r1.table()}
+    assert np.all(np.isnan(r1.h2_liab)) and 'h2_liab' not in {e.param for e in r1.table()}
+    assert res.get('h2_liab', '1').estimate == res.h2_liab[0, 0]
 
 
 # ---------------------------------------------------------------------------------------
@@ -218,14 +224,24 @@ def test_one_grm_against_h2_eigen():
     G = greml.GRMSet.from_arrays([K], n_threads=1)
     eig = greml.eigen(K)
     e = greml.h2_eigen(y, X, eig=eig)
-    for solver in ('direct', 'eigen'):
-        r = greml.fit(G, y, X, solver=solver, double=True, n_threads=1)
+    eo = greml.h2_eigen(y, X, eig=eig, se='observed')
+    assert e.diagnostics['se'] == 'ai' and np.array_equal(eo.var, e.var)
+    # standard errors: h2_eigen's default is the average information, as fit reports.  The
+    # 'eigen' solver starts at the optimum and agrees to rounding; 'direct' takes its AI at
+    # the last evaluated iterate, one sub-tolerance step from the optimum (tighter with tol)
+    for solver, tol, rtol in (('eigen', 0.01, 1e-5), ('direct', 0.01, 5e-3), ('direct', 1e-4, 2e-4)):
+        r = greml.fit(G, y, X, solver=solver, double=True, tol=tol, n_threads=1)
         z = np.abs(r.var - e.var) / r.var_se
         assert z.max() < 0.02, (solver, r.var, e.var)
         assert abs(r.h2[0] - e.h2[0]) < 0.02 * r.h2_se[0]
-        assert abs(r.h2_se[0] - e.h2_se[0]) < 0.05 * r.h2_se[0]      # AI vs observed information
+        close(r.var_se, e.var_se, rtol, 'fit vs h2_eigen var se (%s, tol %g)' % (solver, tol))
+        close(r.h2_se, e.h2_se, rtol, 'fit vs h2_eigen h2 se (%s, tol %g)' % (solver, tol))
+        close(r.cov, e.cov, 2 * rtol, 'fit vs h2_eigen covariance (%s, tol %g)' % (solver, tol))
         assert abs(r.logL - e.logL) < 1e-3, (r.logL, e.logL)        # both relative to the null model
-    assert [x.name for x in e.table()] == ['var_1', 'var_e', 'h2_1', 'h2']
+        # the observed information is another matrix: about 1.4% apart here
+        assert 0.005 < abs(r.h2_se[0] / eo.h2_se[0] - 1) < 0.05
+    assert [x.name for x in e.table()] == ['var[1]', 'var_e', 'h2[1]', 'h2']
+    assert greml.h2_eigen(y, X, eig=eig, grm_name='snp').get('h2', 'snp').estimate == e.h2[0]
     assert e.pval < 0.05 and e.lrt > 0 and isinstance(e, greml.GremlResult)
     json.loads(json.dumps(e.to_dict()))
     try:
@@ -269,16 +285,27 @@ def rdr_data():
     return d
 
 
+def rdr_reference():
+    d = rdr_data()
+    if 'rdr_ref' not in d:
+        d['rdr_ref'] = greml.fit(d['grms'], d['y'], solver='direct', double=True, n_threads=1)
+    return d['rdr_ref']
+
+
 def test_indefinite_cross_component():
     d = rdr_data()
     ev = np.linalg.eigvalsh(d['Ks'][2])
     assert ev[0] < -0.05 * ev[-1]                        # the cross term is indefinite
-    ref = greml.fit(d['grms'], d['y'], solver='direct', double=True, n_threads=1)
+    ref = rdr_reference()
     assert ref.converged
     z = (ref.var - TRUTH) / ref.var_se
     print('    direct: var %s  se %s  z %s' % (np.round(ref.var, 3), np.round(ref.var_se, 3), np.round(z, 2)))
     assert np.all(np.abs(z) < 3), z                      # within their standard errors
     assert ref.var[2] < 0                                # a negative component is reported as such
+    # no enrichment: these GRMs carry no SNP counts, and the cross term partitions nothing
+    assert np.all(np.isnan(ref.enrichment)) and np.all(np.isnan(ref.enrichment_se))
+    assert np.all(np.isnan(ref.enrichment_cov)) and 'SNP counts' in ref.diagnostics['enrichment']
+    assert 'enrichment' not in {e.param for e in ref.table()}
     for solver in ('chol', 'pcg'):                       # stochastic traces handle it as well
         r = greml.fit(d['grms'], d['y'], solver=solver, n_threads=1)
         dz = np.abs(r.var - ref.var) / ref.var_se
@@ -305,6 +332,51 @@ def test_indefinite_failure_modes():
         assert 'positive definite' in str(e) and 'starting values' in str(e), e
     else:
         raise AssertionError('fit started from a non-positive-definite H')
+
+
+def test_enrichment_only_for_snp_partitions():
+    """Enrichment is reported when the GRMs come with SNP counts and none is indefinite: with
+    counts given, the offspring and parental GRMs (each positive semi-definite) get one, the
+    set with the indefinite cross term does not."""
+    d = rdr_data()
+    y, Ks = d['y'], d['Ks']                     # (a 400 x 400 corner of the cross term is positive definite)
+    two = greml.GRMSet.from_arrays(Ks[:2], wt=[2000.0, 1000.0], n_threads=1)
+    r = greml.fit(two, y, solver='direct', double=True, grm_names=['offspring', 'parental'], n_threads=1)
+    assert 'enrichment' not in r.diagnostics and r.diagnostics['indefinite_grms'] == []
+    nv = 3
+    share = r.var[:2] / r.var[:2].sum()
+    close(r.enrichment[:2], share / (np.array([2000.0, 1000.0]) / 3000.0), 1e-12, 'enrichment')
+    assert np.isnan(r.enrichment[nv - 1])                 # the error term has none
+    assert r.get('enrichment', 'parental').estimate == r.enrichment[1]
+    three = greml.GRMSet.from_arrays(Ks, wt=[1.0, 1.0, 1.0], n_threads=1)
+    r3 = greml.fit(three, y, solver='direct', double=True, grm_names=['o', 'p', 'op'], n_threads=1)
+    assert r3.diagnostics['indefinite_grms'] == ['op'] and 'indefinite' in r3.diagnostics['enrichment']
+    assert np.all(np.isnan(r3.enrichment)) and 'enrichment' not in {e.param for e in r3.table()}
+    # the variance components themselves are unaffected by the rule
+    close(r3.var, rdr_reference().var, 1e-12, 'var with and without SNP counts')
+
+
+def test_labels():
+    """Any string is a legal GRM, trait or covariate label; names cannot collide."""
+    d = smoke_data()
+    ok = d['ph'][['y1', 'y2']].notna().all(axis=1).values
+    G = d['grms']
+    r = greml.fit(G, d['ph'][['y1', 'y2']].values, d['cov'][['age']].values, covariate_names=['e'],
+                  traits=['liab', 'e'], grm_names=['e', 'liab', 'a b,c'], solver='direct', n_threads=1)
+    names = [x.name for x in r.table()]
+    assert len(set(names)) == len(names)
+    assert {'var[e](liab)', 'var_e(liab)', 'var[e](e)', 'cov[a b,c](liab,e)', 'beta[e](e)',
+            'beta[intercept](liab)'} <= set(names)
+    assert 'h2_liab' not in {x.param for x in r.table()}
+    assert r.get('var', 'e', 'liab').estimate != r.get('var_e', traits='liab').estimate
+    assert r.n == ok.sum()
+    for bad in (dict(grm_names=['a', 'a', 'b']), dict(traits=['t', 't'])):
+        try:
+            greml.fit(G, d['ph'][['y1', 'y2']].values, solver='direct', n_threads=1, **bad)
+        except ValueError as e:
+            assert 'distinct' in str(e)
+        else:
+            raise AssertionError('accepted duplicate labels %r' % bad)
 
 
 def test_single_indefinite_grm_eigen_solver():

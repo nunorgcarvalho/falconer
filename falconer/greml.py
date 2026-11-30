@@ -2,8 +2,9 @@
 
     from falconer import greml
     grms = greml.GRMSet.from_arrays([K1, K2], n_threads=1)     # once per set of matrices
-    res = greml.fit(grms, y, X)                                 # -> GremlResult
-    res.table()       # [Estimate('var_1', ...), ..., Estimate('h2', ...), ...]
+    res = greml.fit(grms, y, X, grm_names=['snp', 'rare'])     # -> GremlResult
+    res.table()       # [Estimate('var[snp]', ...), ..., Estimate('h2', ...), ...]
+    res.get('h2', 'snp')                                        # Estimate('h2[snp]', ...)
     res.to_dict()     # flat, JSON-safe
 
     eig = greml.eigen(K)                     # one GRM, many phenotypes: decompose once,
@@ -28,11 +29,32 @@ Conventions (the same as the program's unless said otherwise):
   variances of the same (co)variance block.
 * Individuals with a missing (NaN) phenotype, covariate or error weight are dropped (the
   GRMs are subset in memory); `GremlResult.individuals` gives the rows that were used.
-* Standard errors come from the average-information matrix at the last *evaluated*
-  iterate: on convergence the returned estimates include the final, sub-tolerance dogleg
-  step, which is never evaluated (as MPH).  With stochastic traces (solvers 'chol', 'pcg')
-  the covariance includes the Monte-Carlo error of the trace estimates (`mc_rel`).
+* Standard errors come from the average-information matrix, the matrix the iterations
+  use (see `fit`, "Algorithm and standard errors"), at the last *evaluated* iterate: on
+  convergence the returned estimates include the final, sub-tolerance dogleg step, which is
+  never evaluated (as MPH).  With stochastic traces (solvers 'chol', 'pcg') the covariance
+  includes the Monte-Carlo error of the trace estimates (`mc_rel`).  `h2_eigen` reports the
+  same kind by default (se='ai').
 * log-likelihoods are relative to the model with no genetic variance (as MPH).
+* Names (see falconer.results): a GRM component is labelled by `grm_names` (default "1",
+  "2", ...), a fixed effect by its covariate name, and the trait names appear only when
+  there are several traits: 'var[1]', 'var_e', 'h2[1]', 'h2', 'cov[snp](y1,y2)',
+  'rg_g(y1,y2)', 'beta[age]'.
+
+Enrichment
+----------
+The enrichment of component i is its share of the genetic variance divided by its share of
+the SNPs, (var_i / sum_j var_j) / (m_i / sum_j m_j).  It means something only when the GRMs
+are built from a partition of the SNPs (as in S-LDSC-style analyses) and m_i are their SNP
+counts.  The program always writes it, with m_i the GRM files' SNP weights.  The API reports
+it (`enrichment`, `enrichment_se`, `enrichment_cov` and the 'enrichment[...]' rows of
+`table()`) only when there are several GRMs, the GRMSet carries SNP counts (read from MPH
+files, or `GRMSet.from_arrays(..., wt=counts)`) and no GRM is indefinite; otherwise the
+arrays are NaN, `table()` leaves them out and `diagnostics['enrichment']` says why.  A GRM
+counts as indefinite when a short Lanczos run (60 steps) finds an eigenvalue below -1e-4
+times its largest; that is certain to catch a relatedness-disequilibrium cross term, whose
+negative eigenvalues are as large as its positive ones, but may miss a matrix whose negative
+eigenvalues are tiny.
 
 Indefinite components
 ---------------------
@@ -71,13 +93,15 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ._tools import import_tool
-from .results import Result
+from .results import Result, estimate_name
 from .threads import blas_threads
 
 __all__ = ['GRMSet', 'GremlResult', 'fit', 'fit_glmm', 'eigen', 'h2_eigen']
 
 _INIT_MAX_TOL = 1e-4          # the program's floor on tol (fastgreml.py)
 _NEG_EIG_TOL = 1e-6           # relative size of a negative eigenvalue that makes a GRM indefinite
+_LANCZOS_STEPS = 60           # enrichment: Lanczos steps of the indefiniteness check
+_LANCZOS_NEG_TOL = 1e-4       # ... and the relative size of a negative Ritz value that counts
 
 
 def __getattr__(name):        # GRMSet is fastgreml's class, imported on first use
@@ -92,18 +116,19 @@ class GremlResult(Result):
 
     Layout of the parameter vectors (`var`, `var_se`, `pve`, `pve_se`, `theta`, rows of
     `cov`): one block per trait pair (g, k), k <= g, in the order of `blocks`; each block
-    holds the K GRM components followed by the error term.  `names` labels them.
+    holds the K GRM components followed by the error term.  `names` gives their display
+    names.  `components`: the GRM labels (grm_names); `traits`: the trait names.
 
-    table() names (T = 1 has no suffixes; with several traits a variance gets ".<trait>"
-    and a covariance or correlation ".<trait_k>.<trait_g>", the traits in input order):
-        var_<i>, var_e              (co)variance of GRM component i = 1..K, error (cov_<i>,
-                                    cov_e for a pair of traits), original units
-        h2_<i>, h2                  PVE of component i, and their sum over the K GRMs
-        enrich_<i>                  enrichment of component i (K > 1)
-        rg_<i>, rg_e, rg_g          genetic correlation per component, of the errors, and
-                                    of the total genetic effects (T > 1)
-        h2_liab_<i>, h2_liab        liability-scale PVE (when a prevalence is given)
-        beta_<covariate>            fixed effects, original units ("beta_intercept")
+    table() rows, as (param, label): <c> is a GRM label, traits are given only when T > 1,
+    one trait (t) for a trait's own quantities and two (t_k,t_g), in input order, for a pair:
+        ('var', c), ('var_e', None)     (co)variance of a GRM component and of the error,
+        ('cov', c), ('cov_e', None)     original units: 'var[c]', 'var_e', 'cov[c](t1,t2)'
+        ('h2', c), ('h2', None)         PVE of a component, and their sum over the GRMs
+        ('enrichment', c)               enrichment of a component (see the module docstring)
+        ('rg', c), ('rg_e', None),      genetic correlation per component, of the errors, and
+        ('rg_g', None)                  of the total genetic effects (T > 1)
+        ('h2_liab', c), ('h2_liab', None)  liability-scale PVE (when a prevalence is given)
+        ('beta', covariate)             fixed effects, original units ('beta[intercept]')
     """
     traits: list
     components: list
@@ -151,51 +176,63 @@ class GremlResult(Result):
     def _params(self):
         T, K = len(self.traits), len(self.components)
         nv = K + 1
-        for p, nm in enumerate(self.names):
-            yield nm, None, (), self.var[p], self.var_se[p]
+        comps = self.components
+        for l, (g, k) in enumerate(self.blocks):
+            kind, ts = ('var', _tr(self.traits, g)) if g == k else ('cov', _tr(self.traits, k, g))
+            for i in range(K):
+                yield kind, comps[i], ts, self.var[l * nv + i], self.var_se[l * nv + i]
+            yield kind + '_e', None, ts, self.var[l * nv + K], self.var_se[l * nv + K]
+        enrich = self.enrichment is not None and bool(np.any(np.isfinite(self.enrichment)))
         for g in range(T):
-            sfx = _sfx(self.traits, g)
+            ts = _tr(self.traits, g)
             l = self.blocks.index((g, g))
             for i in range(K):
-                yield 'h2_%d%s' % (i + 1, sfx), None, (), self.pve[l * nv + i], self.pve_se[l * nv + i]
-            yield 'h2' + sfx, None, (), self.h2[g], self.h2_se[g]
-            if K > 1 and self.enrichment is not None:
+                yield 'h2', comps[i], ts, self.pve[l * nv + i], self.pve_se[l * nv + i]
+            yield 'h2', None, ts, self.h2[g], self.h2_se[g]
+            if enrich:
                 for i in range(K):
-                    yield 'enrich_%d%s' % (i + 1, sfx), None, (), self.enrichment[l * nv + i], self.enrichment_se[l * nv + i]
+                    yield 'enrichment', comps[i], ts, self.enrichment[l * nv + i], self.enrichment_se[l * nv + i]
         if self.rg is not None:
             for g, k in self.blocks:
                 if g == k:
                     continue
-                sfx = _sfx(self.traits, k, g)
+                ts = _tr(self.traits, k, g)
                 for i in range(K + 2):
-                    lab = str(i + 1) if i < K else ('e' if i == K else 'g')
-                    yield 'rg_%s%s' % (lab, sfx), None, (), self.rg[i, g, k], self.rg_se[i, g, k]
+                    param, lab = ('rg', comps[i]) if i < K else ('rg_e' if i == K else 'rg_g', None)
+                    yield param, lab, ts, self.rg[i, g, k], self.rg_se[i, g, k]
         if self.h2_liab is not None:
             for g in range(T):
                 if not np.isfinite(self.h2_liab[g, K]):
                     continue
-                sfx = _sfx(self.traits, g)
+                ts = _tr(self.traits, g)
                 for i in range(K):
-                    yield 'h2_liab_%d%s' % (i + 1, sfx), None, (), self.h2_liab[g, i], self.h2_liab_se[g, i]
-                yield 'h2_liab' + sfx, None, (), self.h2_liab[g, K], self.h2_liab_se[g, K]
+                    yield 'h2_liab', comps[i], ts, self.h2_liab[g, i], self.h2_liab_se[g, i]
+                yield 'h2_liab', None, ts, self.h2_liab[g, K], self.h2_liab_se[g, K]
         if self.beta is not None:
             for g in range(T):
-                sfx = _sfx(self.traits, g)
+                ts = _tr(self.traits, g)
                 for j, cn in enumerate(self.covariates):
-                    yield 'beta_%s%s' % (cn, sfx), None, (), self.beta[g, j], self.beta_se[g, j]
+                    yield 'beta', cn, ts, self.beta[g, j], self.beta_se[g, j]
 
 
-def _sfx(traits, *gs):
-    return '' if len(traits) == 1 else ''.join('.' + traits[g] for g in gs)
+def _tr(traits, *gs):
+    """The traits an estimate is about: none for a single-trait fit."""
+    return () if len(traits) == 1 else tuple(traits[g] for g in gs)
 
 
-def _param_names(traits, K, blocks):
+def _param_names(traits, comps, blocks):
     out = []
     for g, k in blocks:
-        kind = 'var' if g == k else 'cov'
-        sfx = _sfx(traits, g) if g == k else _sfx(traits, k, g)
-        out += ['%s_%d%s' % (kind, i + 1, sfx) for i in range(K)] + ['%s_e%s' % (kind, sfx)]
+        kind, ts = ('var', _tr(traits, g)) if g == k else ('cov', _tr(traits, k, g))
+        out += [estimate_name(kind, c, ts) for c in comps] + [estimate_name(kind + '_e', None, ts)]
     return out
+
+
+def _unique(names, what):
+    names = [str(v) for v in names]
+    if len(set(names)) != len(names):
+        raise ValueError('%s must be distinct, got %s' % (what, names))
+    return names
 
 
 def _sd(M):
@@ -247,6 +284,35 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
     share     a previous GremlResult (or Model) fitted on the same GRMSet object and the same
               individuals: its random probes and their products with the GRMs are reused
     log       callable for the progress lines (all lines also go to result.messages)
+    traits, grm_names, covariate_names
+              distinct names of the traits (default 'y', or 'y1', 'y2', ...), of the GRMs
+              (default '1', '2', ...) and of the columns of X (default 'x1', ...): the labels
+              of the estimates (see GremlResult).  The progress lines name the GRMs by
+              grm_names when given, else by the GRMSet's own names, as the program does.
+
+    Algorithm and standard errors.  Every solver runs the same algorithm: MPH's
+    trust-region (dogleg) REML iterations, with the average-information matrix
+    AI_lm = 1/2 y'P dH_l P dH_m P y (Gilmour, Thompson & Cullis 1995) as the curvature of
+    every step, in place of the Hessian (Newton-Raphson) or the expected information
+    (Fisher scoring).  There is no choice of algorithm (no EM, Newton-Raphson or Fisher
+    scoring option): `solver` chooses only how P y, the traces of the gradient and AI are
+    computed (exact or stochastic traces; Cholesky, conjugate gradients, or the eigenbasis of
+    one GRM), and `init` the starting values.  The reported sampling covariance (`cov`,
+    `var_se` and everything derived from them) is inv(AI) at the last evaluated iterate, plus
+    the Monte-Carlo term for 'chol' and 'pcg': the matrix the iterations use.  `h2_eigen`
+    reports the same kind by default (se='ai').
+
+    Precision.  Do not expect double precision.  The GRMs are always held in single
+    precision (float32, about 7 significant digits), and so is the n T x n T working matrix
+    (H and its inverse for 'direct', the eigenvectors for 'eigen', the Cholesky
+    preconditioner for 'chol') unless double=True, which only 'direct' and 'eigen' offer.
+    That matrix then takes 4 n^2 T^2 bytes instead of 8 n^2 T^2 (0.58 GB against 1.15 GB at
+    n T = 12000), and the O(n^3) steps run about twice as fast.  Estimates and standard
+    errors usually agree with a double-precision fit to 4 to 6 significant digits, far
+    inside their sampling error.  It can matter when H is ill-conditioned (h2 near 1,
+    near-duplicate individuals, nearly collinear GRMs), when comparing with other software
+    beyond those digits, and for log-likelihoods, whose rounding error grows with n, when
+    two nested fits differ little; use double=True there.
     """
     t_start = time.time()
     msgs = []
@@ -260,9 +326,10 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
     G = _as_grmset(grms, n_threads)
     nt = int(n_threads) if n_threads else G.nt
     n_all, K = G.n, G.K
-    comps = [str(v) for v in (G.names if grm_names is None else grm_names)]
-    if len(comps) != K:
+    if grm_names is not None and len(grm_names) != K:
         raise ValueError('grm_names must name each GRM')
+    comps = _unique(['%d' % (i + 1) for i in range(K)] if grm_names is None else grm_names, 'grm_names')
+    shown = [str(v) for v in (G.names if grm_names is None else grm_names)]     # progress lines
     Y = np.asarray(Y, dtype=np.float64)
     if Y.ndim == 1:
         Y = Y[:, None]
@@ -272,6 +339,7 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
     traits = list(traits) if traits is not None else (['y'] if T == 1 else ['y%d' % (g + 1) for g in range(T)])
     if len(traits) != T:
         raise ValueError('traits must name each column of Y')
+    traits = _unique(traits, 'traits')
     if X is None:
         X = np.zeros((n_all, 0))
         cnames = []
@@ -288,6 +356,7 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
     if add_intercept:
         X = np.column_stack([np.ones(n_all), X])
         cnames = ['intercept'] + cnames
+    cnames = _unique(cnames, 'covariate names (with the added intercept)')
     if X.shape[1] == 0:
         raise ValueError('no fixed effects: add_intercept=False needs covariates in X')
     if rw is not None:
@@ -376,8 +445,17 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
             model.ev['Pyb'] = (U @ model.ev['Pyb'].astype(U.dtype)).astype(np.float64)
             Q = Q_orig
         s = fg_analysis.summarize(model, theta, X, Q, Rq, pheno_mean, pheno_sd, solver, prevalence)
-        for line in fg_analysis.report_lines(model, s, traits, comps, n_probes):
+        for line in fg_analysis.report_lines(model, s, traits, shown, n_probes):
             say(line)
+        enrich_note = indefinite = None
+        if K > 1:
+            if not getattr(Gs, 'wt_given', False):
+                enrich_note = ('not reported: the GRMSet has no SNP counts (give GRMSet.from_arrays(..., wt=) '
+                               'the number of SNPs behind each GRM)')
+            else:
+                indefinite = [comps[k] for k in range(K) if _indefinite(Gs, k)]
+                if indefinite:
+                    enrich_note = 'not reported: indefinite GRM(s) %s, which do not partition SNPs' % indefinite
     diag = dict(init=label, he_fallback=bool(getattr(model, 'he_fallback', False)), tol=max(tol, _INIT_MAX_TOL),
                 se_at='last evaluated iterate (before the final dogleg step)')
     if solver in ('pcg', 'chol'):
@@ -385,15 +463,45 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
         diag.update(n_factor=sv.n_factor, n_cg_solves=len(sv.n_cg), n_cg_iter=list(sv.n_cg), n_matvec=sv.n_matvec)
     if evals is not None:
         diag['min_eigenvalue'] = float(evals.min())
+    if enrich_note is not None:
+        diag['enrichment'] = enrich_note
+    if indefinite is not None:
+        diag['indefinite_grms'] = indefinite
     timing = dict(model.timing)
     timing['total'] = time.time() - t_start
     model.solver = None                          # release the n x n work matrices
     return _result_from_summary(s, model, traits, comps, cnames, n, solver, msgs, timing,
-                                diag, prevalence, pheno_mean, pheno_sd, used)
+                                diag, prevalence, pheno_mean, pheno_sd, used, enrich_note is None)
+
+
+def _indefinite(G, k, steps=_LANCZOS_STEPS, seed=0):
+    '''Whether GRM k has an eigenvalue below -_LANCZOS_NEG_TOL times its largest, by a
+    Lanczos run with full reorthogonalisation from a fixed random start: its Ritz values lie
+    within the spectrum, so a negative one proves a negative eigenvalue.  O(steps n^2).'''
+    n = G.n
+    m = min(steps, n)
+    rng = np.random.RandomState(seed)
+    Q = np.zeros((n, m))
+    a, b = np.zeros(m), np.zeros(m)
+    q = rng.standard_normal(n)
+    q /= np.linalg.norm(q)
+    for j in range(m):
+        Q[:, j] = q
+        w = G.symv(k, q[:, None])[:, 0]
+        a[j] = q @ w
+        for _ in range(2):
+            w -= Q[:, :j + 1] @ (Q[:, :j + 1].T @ w)
+        b[j] = np.linalg.norm(w)
+        if j == m - 1 or b[j] <= 1e-10 * max(np.abs(a[:j + 1]).max(), 1e-300):
+            m = j + 1
+            break
+        q = w / b[j]
+    ritz = np.linalg.eigvalsh(np.diag(a[:m]) + np.diag(b[:m - 1], 1) + np.diag(b[:m - 1], -1))
+    return bool(ritz[0] < -_LANCZOS_NEG_TOL * max(abs(ritz[-1]), abs(ritz[0]), 1e-300))
 
 
 def _result_from_summary(s, model, traits, comps, cnames, n, solver, msgs, timing, diag, prevalence,
-                         pheno_mean, pheno_sd, used):
+                         pheno_mean, pheno_sd, used, enrich_ok=True):
     T, K = model.T, model.K
     blocks = [tuple(b) for b in model.blocks]
     rg = rg_se = None
@@ -408,6 +516,13 @@ def _result_from_summary(s, model, traits, comps, cnames, n, solver, msgs, timin
             rg[i, g, k] = rg[i, k, g] = r
             rg_se[i, g, k] = rg_se[i, k, g] = se
     liab = s['liability']
+    enr = enr_se = enr_cov = None
+    if K > 1:
+        enr_cov = s['enrichment_cov']
+        enr = np.where(s['enrichment'] == 0, np.nan, s['enrichment'])
+        enr_se = np.where(np.diag(enr_cov) == 0, np.nan, _sd(enr_cov))
+        if not enrich_ok:
+            enr, enr_se, enr_cov = (np.full_like(x, np.nan) for x in (enr, enr_se, enr_cov))
     hist = None
     if s['history']:
         keys = list(s['history'][0].keys())
@@ -415,13 +530,11 @@ def _result_from_summary(s, model, traits, comps, cnames, n, solver, msgs, timin
         hist['logLL'] = [math.nan if v is None else float(v) for v in hist['logLL']]
     return GremlResult(
         traits=list(traits), components=comps, covariates=list(cnames), blocks=blocks,
-        names=_param_names(traits, K, blocks), n=int(n), var=s['var'], var_se=_sd(s['cov']), cov=s['cov'],
+        names=_param_names(traits, comps, blocks), n=int(n), var=s['var'], var_se=_sd(s['cov']), cov=s['cov'],
         pve=s['pve'], pve_se=_sd(s['pve_cov']), h2=s['h2'], h2_se=np.sqrt(np.maximum(s['h2_var'], 0.0)),
         logL=math.nan if s['logL'] is None else float(s['logL']), converged=s['converged'],
         n_iter=len(s['history']), solver=solver, theta=s['theta'], pve_cov=s['pve_cov'],
-        enrichment=np.where(s['enrichment'] == 0, np.nan, s['enrichment']) if K > 1 else None,
-        enrichment_se=np.where(np.diag(s['enrichment_cov']) == 0, np.nan, _sd(s['enrichment_cov'])) if K > 1 else None,
-        enrichment_cov=s['enrichment_cov'] if K > 1 else None,
+        enrichment=enr, enrichment_se=enr_se, enrichment_cov=enr_cov,
         rg=rg, rg_se=rg_se, beta=s['beta'], beta_se=s['beta_se'], beta_p=s['beta_p'], beta_cov=s['beta_cov'],
         prevalence=None if prevalence is None else np.array([math.nan if v is None else v for v in prevalence]),
         h2_liab=None if liab is None else liab['h2'], h2_liab_se=None if liab is None else liab['se'],
@@ -466,18 +579,36 @@ def eigen(K, n_threads=1):
     return S, U
 
 
-def h2_eigen(y, X=None, *, eig=None, K=None, n_threads=1):
-    """One GRM, one phenotype: REML by falconer.reml (profile search, Newton polish, LRT),
-    O(n^2) per phenotype once the GRM is decomposed: eig = eigen(K), reused for every
-    phenotype and replicate on the same individuals.  Give eig or K.
+def h2_eigen(y, X=None, *, eig=None, K=None, se='ai', grm_name='1', n_threads=1):
+    """One GRM, one phenotype: REML by falconer.reml, O(n^2) per phenotype once the GRM is
+    decomposed: eig = eigen(K), reused for every phenotype and replicate on the same
+    individuals.  Give eig or K.
 
     y (n,) in original units, no missing values; X (n, c) covariates WITHOUT an intercept
     (one is always added).  Returns a GremlResult with T = K = 1: var = [vg, ve], cov their
-    2 x 2 sampling covariance (inverse observed information), pve = [h2, 1 - h2],
-    logL relative to the null model, lrt and pval; no fixed effects.  Raises ValueError for
-    an indefinite GRM."""
+    2 x 2 sampling covariance, pve = [h2, 1 - h2], logL relative to the null model, lrt and
+    pval; no fixed effects.  The GRM is labelled grm_name ('var[1]', 'h2[1]').  Raises
+    ValueError for an indefinite GRM.
+
+    Algorithm and standard errors.  This is not the AI-REML iteration of `fit`: a
+    one-dimensional search of the profile restricted likelihood over h2 (a grid, then
+    Brent's method) finds the optimum, and Newton-Raphson steps with the exact Hessian
+    polish it (the average information where minus the Hessian is not positive definite).
+    It reaches the same estimate as `fit`.  se chooses the information matrix at that
+    estimate behind `cov` and the standard errors:
+      'ai'        the average information, as `fit` reports (default): the two paths then
+                  agree on the standard errors as well as the estimates;
+      'observed'  minus the Hessian of the restricted log-likelihood (the observed
+                  information, the matrix of the Newton steps), as falconer.reml reports for
+                  TWAS and MESC.  Entry (i, j) differs from 'ai' by
+                  1/2 (y'P A_i P A_j P y - tr(P A_i P A_j)), A_i in {G, I}, which has
+                  expectation zero; the standard errors differ by a few percent at n of a
+                  few hundred.
+    At the boundary (h2 = 0) the standard error of h2 is NaN either way."""
     from . import reml as core
     t0 = time.time()
+    if se not in ('ai', 'observed'):
+        raise ValueError("se must be 'ai' or 'observed', got %r" % (se,))
     if eig is None:
         if K is None:
             raise ValueError('give eig=(S, U) or K')
@@ -500,19 +631,19 @@ def h2_eigen(y, X=None, *, eig=None, K=None, n_threads=1):
     if not np.all(np.isfinite(y)) or (X is not None and not np.all(np.isfinite(X))):
         raise ValueError('h2_eigen needs complete data (no NaN); use fit for missing values')
     with blas_threads(n_threads):
-        r = core.reml(None, y, X, eig=eig)
+        r = core.reml(None, y, X, eig=eig, se=se)
     V = np.asarray(r['cov'], dtype=np.float64)
     hsq, hse = r['hsq'], r['hsq_se']
     sd = float(np.sqrt(np.mean((y - y.mean()) ** 2)))
     msgs = ['h2 = %.5f (se %.5f); vg = %.6g, ve = %.6g; LRT = %.4g, P = %.4g' % (hsq, hse, r['vg'], r['ve'],
                                                                                   r['lrt'], r['pval'])]
     return GremlResult(
-        traits=['y'], components=['grm1'], covariates=['intercept'] + ['x%d' % (j + 1) for j in
+        traits=['y'], components=[str(grm_name)], covariates=['intercept'] + ['x%d' % (j + 1) for j in
                                                                     range(0 if X is None else X.shape[1])],
-        blocks=[(0, 0)], names=['var_1', 'var_e'], n=n, var=np.array([r['vg'], r['ve']]), var_se=_sd(V), cov=V,
+        blocks=[(0, 0)], names=_param_names(['y'], [str(grm_name)], [(0, 0)]), n=n, var=np.array([r['vg'], r['ve']]), var_se=_sd(V), cov=V,
         pve=np.array([hsq, 1.0 - hsq]), pve_se=np.array([hse, hse]), h2=np.array([hsq]), h2_se=np.array([hse]),
         logL=float(r['logL'] - r['logL0']), converged=True, n_iter=0, solver='eigen (falconer.reml)',
         theta=np.array([r['vg'], r['ve']]) / sd ** 2, lrt=float(r['lrt']), pval=float(r['pval']),
         pheno_mean=np.array([y.mean()]), pheno_sd=np.array([sd]), individuals=np.arange(n),
         messages=msgs, timing=dict(total=time.time() - t0),
-        diagnostics=dict(boundary=bool(hsq == 0.0), min_eigenvalue=float(np.min(eig[0]))))
+        diagnostics=dict(boundary=bool(hsq == 0.0), min_eigenvalue=float(np.min(eig[0])), se=se))

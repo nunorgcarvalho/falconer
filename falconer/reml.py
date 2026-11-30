@@ -14,7 +14,9 @@ effects.  The estimate is the REML optimum on h2 = Vg / (Vg + Ve) in [0, 1):
     so the restricted likelihood is a function of h2 alone; a grid locates the maximum and
     a bounded Brent search refines it (no starting values, no step control);
   * a few Newton steps with the exact Hessian polish it to full precision;
-  * standard errors come from the inverse observed information (delta method for h2);
+  * standard errors come from the inverse observed information (delta method for h2), the
+    matrix of those Newton steps; `reml(..., se='ai')` uses the average information at the
+    same estimate instead (as the multi-component fit of fastgreml reports);
   * the likelihood-ratio test against Vg = 0 has P = 0.5 * P(chi2_1 > LRT).
 
 Several phenotypes on the same kinship (tissues, contexts, cross-validation folds of one
@@ -171,13 +173,19 @@ def eigen(K):
     return S, U
 
 
-def reml(A, y, X=None, eig=None):
+def reml(A, y, X=None, eig=None, se='observed'):
     """REML of y on the kinship A with fixed effects X (an intercept is added).  `eig` =
     (S, U) may be supplied to reuse a decomposition (A is then not used and may be None).
+    se: the information matrix behind `cov` and the standard errors, at the estimate:
+    'observed' (minus the Hessian of the restricted log-likelihood, the matrix the Newton
+    polish uses; the average information where it is not positive definite) or 'ai' (the
+    average information, 1/2 y'P A_i P A_j P y).
 
     Returns a dict: vg, ve, vp, se_vg, hsq, hsq_se, logL, logL0, lrt, pval, n, and cov, the
     2 x 2 sampling covariance of (vg, ve).  hsq = 0 (with pval = 0.5) when the maximum is at
     the boundary."""
+    if se not in ('observed', 'ai'):
+        raise ValueError("se must be 'observed' or 'ai', got %r" % (se,))
     n = len(y)
     Xf = np.ones((n, 1)) if X is None else np.column_stack([np.ones(n), X])
     S, U = np.linalg.eigh(A) if eig is None else eig
@@ -195,6 +203,8 @@ def reml(A, y, X=None, eig=None):
         theta, st, M = _polish(full, theta, st)
     else:
         M = 0.5 * st['M'] if _pd(st['M']) else st['AI']
+    if se == 'ai':
+        M = st['AI']
     r0 = y - Xf @ np.linalg.lstsq(Xf, y, rcond=None)[0]
     theta0 = np.array([float(r0 @ r0) / (n - Xf.shape[1])])
     st0 = red.at(theta0)

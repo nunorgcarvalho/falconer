@@ -1,0 +1,394 @@
+"""Haseman-Elston regression in memory: variance components by the method of moments.
+
+    from falconer import he
+    res = he.fit([K1, K2], y, X)                     # -> HEResult
+    res.get('h2', 'grm1'), res.get('var_e'), res.get('h2')
+    res = he.fit(grms, y, X, se='jackknife', groups=family)
+
+Model and estimator
+-------------------
+The model is that of `falconer.greml.fit`: y = X b + sum_k g_k + e with cov(g_k) = var_k K_k
+(K_k = grms[k] / wt[k]) and cov(e) = var_e I.  With P = I - QQ' the projection off the
+covariates (an intercept is added unless add_intercept=False) and r = P y, every moment
+equation
+
+    r' A_a r  =  sum_k var_k tr(P A_a P K_k)  +  var_e tr(P A_a P)
+
+holds exactly in expectation, for any symmetric "test" matrix A_a.  `fit` solves the square
+system with one equation per GRM and one for the total variance (A = I):
+
+* diagonal=False (default; classic Haseman-Elston cross-product regression): the GRM
+  equations use only pairs of distinct individuals, A_a = K_a with its diagonal set to zero,
+  so the variance components are identified by covariances between individuals and var_e by
+  the total variance.  With one GRM and an intercept only, this is the regression of r_i r_j
+  on K_ij over pairs i < j, without an intercept.
+* diagonal=True: A_a = K_a, the MINQUE(0)-type equations that also use the squares r_i^2.
+  These are the equations `falconer greml` solves for its starting values; both variants are
+  built from that code (fastgreml.reml.he_equations).
+
+Variance components are in the phenotype's original units; h2 of a component is its share
+of the sum of all variance components (var_e included), and h2 is the sum of those shares
+over the GRMs.  Estimates are not constrained: they may be negative or exceed one.
+
+Standard errors
+---------------
+The products r_i r_j are far from independent (every pair that shares an individual is
+correlated), so ordinary least-squares errors over pairs are wrong.  Two methods:
+
+* se='sandwich' (default): cov(theta) = M^-1 cov(q) M^-T, with M the matrix of the
+  equations and the exact covariance of the quadratic forms q_a = r' A_a r of a Gaussian
+  phenotype, cov(q_a, q_b) = 2 tr(P A_a P V P A_b P V), at the fitted
+  V = sum_k var_k K_k + var_e I.  It accounts for every pair that shares an individual and
+  is calibrated for (near-)Gaussian phenotypes, which polygenic traits are: over 300
+  replicate phenotypes on one GRM (n = 500, m = 1000 markers, true h2 = 0.5) the mean
+  standard error was 1.04 times the standard deviation of the estimates.  Cost: one
+  n x n x n product per GRM; memory about K + 1 dense n x n double-precision matrices.
+* se='jackknife': delete-one-block jackknife over **individuals** (a block removes its
+  individuals and every pair they belong to), reusing the full-sample projection P.  Blocks
+  are contiguous runs of individuals in the order given, or whole groups (groups=, e.g.
+  families, which must not be split).  It needs no distributional assumption and O(n^2)
+  work, but like any jackknife of a degree-2 U-statistic it is conservative when pair-level
+  noise dominates, i.e. in weakly related samples: in the same calibration it overstated
+  the standard error by 28% (1.28 times the standard deviation).
+
+h2 standard errors follow from cov(theta) by the delta method (sandwich) or are jackknifed
+directly.
+
+Relationship matrices are held as a fastgreml GRMSet (single precision, as GRMs read from
+files; see falconer.greml), so estimates agree with a double-precision computation to about
+six significant digits.  They need not be positive semi-definite.  Threads: n_threads is
+used for the GRM kernels (OpenMP, per call) and as a BLAS limit scoped to the call
+(falconer.threads.blas_threads).
+"""
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from ._tools import import_tool
+from .greml import _as_grmset
+from .results import Result
+from .threads import blas_threads
+
+__all__ = ['HEResult', 'fit']
+
+_CHUNK_DOUBLES = 1 << 22      # default size of an n-wide temporary: 4M doubles (32 MB)
+
+
+@dataclass
+class HEResult(Result):
+    """The result of `fit`.
+
+    Parameter vectors (`var`, `var_se`, `pve`, `pve_se`, rows of `cov`, `pve_cov`) hold the
+    K GRM components followed by the error term.
+
+    table() estimates (param[label], label = the GRM's name):
+        var[<grm>], var_e     variance components, original units
+        h2[<grm>]             share of the sum of all variance components
+        h2                    sum of the shares over the GRMs
+    """
+    components: list
+    covariates: list
+    n: int
+    var: np.ndarray                     # (K + 1,)
+    var_se: np.ndarray
+    cov: np.ndarray                     # (K + 1, K + 1) sampling covariance of var
+    pve: np.ndarray                     # (K + 1,) var / sum(var)
+    pve_se: np.ndarray
+    pve_cov: np.ndarray
+    h2: float
+    h2_se: float
+    se_method: str                      # 'sandwich' or 'jackknife'
+    diagonal: bool
+    M: np.ndarray = None                # (K + 1, K + 1) the moment equations M var = q
+    q: np.ndarray = None
+    n_blocks: int = 0                   # jackknife blocks (0 for the sandwich)
+    jackknife: np.ndarray = None        # (n_blocks, K + 1) delete-one-block estimates of var
+    individuals: np.ndarray = field(default=None, repr=False)    # rows of the input used
+
+    _dict_exclude = ('individuals',)
+
+    def _params(self):
+        K = len(self.components)
+        for i, nm in enumerate(self.components):
+            yield 'var', nm, (), self.var[i], self.var_se[i]
+        yield 'var_e', None, (), self.var[K], self.var_se[K]
+        for i, nm in enumerate(self.components):
+            yield 'h2', nm, (), self.pve[i], self.pve_se[i]
+        yield 'h2', None, (), self.h2, self.h2_se
+
+
+def _sd(C):
+    with np.errstate(invalid='ignore'):
+        return np.sqrt(np.diag(C))
+
+
+def _blocks(n, n_blocks, groups):
+    """(n,) jackknife block per individual: contiguous runs in the given order, or whole
+    groups (in the order of their sorted labels)."""
+    if groups is None:
+        B = max(2, min(int(n_blocks), n))
+        return (np.arange(n) * B // n).astype(np.int64)
+    _, code = np.unique(groups, return_inverse=True)
+    n_groups = int(code.max()) + 1 if n else 0
+    if n_groups < 2:
+        raise ValueError('groups must define at least two jackknife units')
+    B = max(2, min(int(n_blocks), n_groups))
+    return (code * B // n_groups).astype(np.int64)
+
+
+def _equations(G, Q, y, diagonal):
+    """The moment equations (M, q) and the pieces the standard errors reuse: the diagonals
+    dG (K, n) and the products G_k Q.  M[a, k] = tr(P A_a P K_k), q[a] = r' A_a r; the last
+    row and column are the error term (A = I, K = I)."""
+    reml = import_tool('fastgreml', 'reml')
+    K, c = G.K, Q.shape[1]
+    S = G.gram()
+    dG = np.array([G.diag(k) for k in range(K)])
+    GQ, Gy = [], []
+    for k in range(K):
+        A = G.symv(k, np.column_stack([Q, y]))
+        GQ.append(np.ascontiguousarray(A[:, :c]))
+        Gy.append(A[:, c:])
+    M, q = reml.he_equations(S, dG, GQ, Q, y[:, None], Gy)
+    if not diagonal:
+        # A_a = K_a - D_a: remove tr(P D_a P B) = sum_i d_a,i (P B P)_ii from row a, and
+        # sum_i d_a,i r_i^2 from q_a
+        r = y - Q @ (Q.T @ y)
+        pdiag = [dG[j] - 2.0 * np.sum(Q * GQ[j], axis=1) + np.sum((Q @ (Q.T @ GQ[j])) * Q, axis=1)
+                 for j in range(K)] + [1.0 - np.sum(Q * Q, axis=1)]
+        for a in range(K):
+            M[a] -= [dG[a] @ p for p in pdiag]
+            q[a] -= dG[a] @ (r * r)
+    return M, q, dG, GQ
+
+
+def _test_rows(G, a, idx, dG, diagonal):
+    """Rows idx of the test matrix A_a, dense double precision (len(idx), n)."""
+    A = G.columns(a, idx).T.astype(np.float64)          # symmetric: columns are rows
+    if not diagonal:
+        A[np.arange(len(idx)), idx] -= dG[a][idx]
+    return A
+
+
+def _sandwich(G, Q, theta, M, dG, diagonal, chunk):
+    """cov(theta) = M^-1 cov(q) M^-T with cov(q_a, q_b) = 2 tr(A_a W A_b W), W = P V P."""
+    n, K = G.n, G.K
+    W = np.zeros((n, n), order='F')
+    G.lincomb(theta[:K], W, dadd=np.full(n, theta[K]), full=True)
+    VQ = W @ Q
+    R = 0.5 * Q @ (Q.T @ VQ) - VQ                         # P V P = V + Q R' + R Q'
+    for lo in range(0, n, chunk):
+        s = slice(lo, min(n, lo + chunk))
+        W[s] += Q[s] @ R.T + R[s] @ Q.T
+    F = []                                                # A_a W, then W itself (A = I)
+    for a in range(K):
+        Fa = np.empty((n, n))
+        for lo in range(0, n, chunk):
+            idx = np.arange(lo, min(n, lo + chunk))
+            Fa[idx] = _test_rows(G, a, idx, dG, diagonal) @ W
+        F.append(Fa)
+    F.append(W)
+    A = K + 1
+    Cq = np.zeros((A, A))
+    for a in range(A):
+        for b in range(a, A):
+            t = 0.0
+            for lo in range(0, n, chunk):                 # tr(F_a F_b) = sum_ij F_a,ij F_b,ji
+                s = slice(lo, min(n, lo + chunk))
+                t += float(np.sum(F[a][s] * F[b][:, s].T))
+            Cq[a, b] = Cq[b, a] = 2.0 * t
+    Minv = np.linalg.inv(M)
+    return Minv @ Cq @ Minv.T
+
+
+def _deletions(G, Q, y, dG, GQ, block, diagonal, chunk):
+    """Per jackknife block b, the contributions Dq[b] (A,) and DM[b] (A, A) to q and M of
+    every pair that involves an individual of block b (individuals sorted by block):
+    sum_{i in b} (2 sum_j w_ij - sum_{j in b} w_ij) for the pair terms w of each equation."""
+    n, K = G.n, G.K
+    A = K + 1
+    r = y - Q @ (Q.T @ y)
+    starts = np.flatnonzero(np.r_[True, block[1:] != block[:-1]])
+    dq = np.zeros((A, n))
+    dM = np.zeros((A, A, n))
+    AQ = [GQ[a] - (0.0 if diagonal else dG[a][:, None] * Q) for a in range(K)]     # A_a Q
+    QAQ = [Q.T @ AQ[a] for a in range(K)]
+    QT = Q.T
+    for lo in range(0, n, chunk):
+        idx = np.arange(lo, min(n, lo + chunk))
+        m = len(idx)
+        sel = (np.arange(m), block[idx])
+
+        def part(Wp):                                     # 2 row sums - sums within the block
+            return 2.0 * Wp.sum(axis=1) - np.add.reduceat(Wp, starts, axis=1)[sel]
+
+        Krows = [G.columns(k, idx).T.astype(np.float64) for k in range(K)]
+        for a in range(A):
+            if a < K:
+                Ar = Krows[a].copy()
+                if not diagonal:
+                    Ar[np.arange(m), idx] -= dG[a][idx]
+                # rows of P A P = A - Q (AQ)' - (AQ) Q' + Q (Q'AQ) Q'
+                PAP = Ar - Q[idx] @ AQ[a].T - AQ[a][idx] @ QT + (Q[idx] @ QAQ[a]) @ QT
+                Ar *= r[idx, None]
+                Ar *= r[None, :]
+                dq[a, idx] = part(Ar)
+                del Ar
+            else:
+                PAP = -(Q[idx] @ QT)
+                PAP[np.arange(m), idx] += 1.0
+                dq[a, idx] = r[idx] ** 2                  # diagonal pairs: counted once
+            for k in range(K):
+                dM[a, k, idx] = part(PAP * Krows[k])
+            dM[a, K, idx] = PAP[np.arange(m), idx]
+    Dq = np.add.reduceat(dq, starts, axis=1).T
+    DM = np.moveaxis(np.add.reduceat(dM, starts, axis=2), -1, 0)
+    return Dq, DM
+
+
+def _shares(th):
+    """(..., K + 1) variance components -> (..., K + 2): the K + 1 shares, then h2."""
+    tot = th.sum(axis=-1, keepdims=True)
+    return np.concatenate([th / tot, th[..., :-1].sum(axis=-1, keepdims=True) / tot], axis=-1)
+
+
+def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', groups=None, n_blocks=100,
+        add_intercept=True, covariate_names=None, chunk_rows=None, log=None, n_threads=1):
+    """Haseman-Elston regression of one phenotype on one or several relationship matrices.
+    Returns an HEResult (see the module docstring for the model and the standard errors).
+
+    grms      a GRMSet (falconer.greml.GRMSet.from_arrays, or read from files), or a list of
+              K (n, n) arrays (or one array); they need not be positive semi-definite
+    y         (n,) phenotype in original units; NaN = missing
+    X         (n, c) covariates or None.  With add_intercept=True (default) an intercept is
+              put in front.  Linearly dependent columns are dropped (with a message)
+    grm_names names of the GRMs (the labels of the estimates); default the GRMSet's
+    diagonal  False (default): distinct pairs only, the classic cross-product regression;
+              True: also the squares r_i^2 (MINQUE(0))
+    se        'sandwich' (default; exact for a Gaussian phenotype) or 'jackknife' (over
+              blocks of individuals)
+    groups    (n,) labels kept whole within one jackknife block (families); default
+              contiguous blocks in the given order.  se='jackknife' only
+    n_blocks  jackknife blocks, capped at the number of individuals or groups
+    chunk_rows  rows of an n x n matrix processed at a time; default about 32 MB per
+              temporary
+    log       callable for the progress lines (all lines also go to result.messages)
+
+    Individuals with a missing phenotype or covariate (or group) are dropped;
+    HEResult.individuals gives the rows used, in the order of the input."""
+    t_start = time.time()
+    msgs = []
+
+    def say(*a):
+        line = ' '.join(str(x) for x in a)
+        msgs.append(line)
+        if log is not None:
+            log(line)
+
+    if se not in ('sandwich', 'jackknife'):
+        raise ValueError("se must be 'sandwich' or 'jackknife', got %r" % (se,))
+    if groups is not None and se != 'jackknife':
+        raise ValueError("groups= defines jackknife blocks: use it with se='jackknife'")
+    inout = import_tool('fastgreml', 'inout')
+    from scipy.linalg import qr
+
+    G = _as_grmset(grms, n_threads)
+    nt = int(n_threads) if n_threads else G.nt
+    n_all, K = G.n, G.K
+    comps = [str(v) for v in (G.names if grm_names is None else grm_names)]
+    if len(comps) != K:
+        raise ValueError('grm_names must name each GRM')
+    if len(set(comps)) != K:
+        raise ValueError('the GRM names must be distinct: %s' % comps)
+    y = np.asarray(y, dtype=np.float64)
+    if y.ndim == 2 and y.shape[1] == 1:
+        y = y[:, 0]
+    if y.ndim != 1:
+        raise ValueError('he.fit fits one phenotype: y must be (n,), got shape %s' % (y.shape,))
+    if y.shape[0] != n_all:
+        raise ValueError('y must have one value per individual of the GRMs (%d), got %d' % (n_all, len(y)))
+    if X is None:
+        X = np.zeros((n_all, 0))
+        cnames = []
+    else:
+        X = np.asarray(X, dtype=np.float64)
+        X = X[:, None] if X.ndim == 1 else X
+        if X.shape[0] != n_all:
+            raise ValueError('X must have one row per individual (%d), got %s' % (n_all, X.shape))
+        cnames = list(covariate_names) if covariate_names is not None else \
+            ['x%d' % (j + 1) for j in range(X.shape[1])]
+        if len(cnames) != X.shape[1]:
+            raise ValueError('covariate_names must name each column of X')
+    if add_intercept:
+        X = np.column_stack([np.ones(n_all), X])
+        cnames = ['intercept'] + cnames
+    if X.shape[1] == 0:
+        raise ValueError('no fixed effects: add_intercept=False needs covariates in X')
+    ok = np.isfinite(y) & np.all(np.isfinite(X), axis=1)
+    if groups is not None:
+        groups = np.asarray(groups)
+        if groups.shape != (n_all,):
+            raise ValueError('groups must have one label per individual (%d), got shape %s'
+                             % (n_all, groups.shape))
+        if groups.dtype.kind == 'f':
+            ok &= np.isfinite(groups)
+    used = np.flatnonzero(ok)
+    if len(used) < n_all:
+        say('%d of %d individuals have the phenotype and every covariate observed' % (len(used), n_all))
+    if len(used) < 10:
+        raise ValueError('there are <10 individuals in analysis.')
+    if se == 'jackknife':
+        block = _blocks(len(used), n_blocks, None if groups is None else groups[used])
+        order = np.argsort(block, kind='stable')
+        keep, block = used[order], block[order]
+        B = int(block.max()) + 1
+    else:
+        keep, block, B = used, None, 0
+    n = len(keep)
+    chunk = int(chunk_rows) if chunk_rows else max(1, _CHUNK_DOUBLES // n)
+
+    with blas_threads(nt):
+        t0 = time.time()
+        Gs = G if n == n_all and np.array_equal(keep, np.arange(n)) else G.subset(keep)
+        Xk, cnames = inout.independent_columns(X[keep], cnames, say)
+        Q, _ = qr(Xk, mode='economic')
+        yk = y[keep]
+        M, q, dG, GQ = _equations(Gs, Q, yk, bool(diagonal))
+        theta = np.linalg.solve(M, q)
+        timing = dict(moments=time.time() - t0)
+        t0 = time.time()
+        shares = _shares(theta)
+        if se == 'sandwich':
+            cov = _sandwich(Gs, Q, theta, M, dG, bool(diagonal), chunk)
+            tot = theta.sum()
+            J = np.zeros((K + 2, K + 1))                  # d(shares, h2) / d(theta)
+            J[:K + 1] = (np.eye(K + 1) - shares[:K + 1, None]) / tot
+            J[K + 1] = (np.r_[np.ones(K), 0.0] - shares[K + 1]) / tot
+            scov = J @ cov @ J.T
+            jk = None
+        else:
+            Dq, DM = _deletions(Gs, Q, yk, dG, GQ, block, bool(diagonal), chunk)
+            jk = np.stack([np.linalg.solve(M - DM[b], q - Dq[b]) for b in range(B)])
+            f = (B - 1) / B
+
+            def jcov(Z):
+                D = Z - Z.mean(axis=0)
+                return f * D.T @ D
+
+            cov, scov = jcov(jk), jcov(_shares(jk))
+        timing['se'] = time.time() - t0
+    shares_se = _sd(scov)
+    res = HEResult(
+        components=comps, covariates=list(cnames), n=int(n), var=theta, var_se=_sd(cov), cov=cov,
+        pve=shares[:K + 1], pve_se=shares_se[:K + 1], pve_cov=scov[:K + 1, :K + 1],
+        h2=float(shares[K + 1]), h2_se=float(shares_se[K + 1]), se_method=se, diagonal=bool(diagonal),
+        M=M, q=q, n_blocks=B, jackknife=jk, individuals=np.sort(keep), messages=msgs,
+        diagnostics=dict(condition=float(np.linalg.cond(M)), n_covariates=int(Q.shape[1])))
+    say('Haseman-Elston regression (%s), n = %d, standard errors: %s'
+        % ('with the squares' if diagonal else 'distinct pairs', n,
+           se if se == 'sandwich' else 'jackknife over %d blocks' % B))
+    for e in res.table():
+        say('  %-24s %12.6g  (se %.4g)' % (e.name, e.estimate, e.se))
+    res.timing = dict(timing, total=time.time() - t_start)
+    return res

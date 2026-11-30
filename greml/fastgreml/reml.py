@@ -75,6 +75,32 @@ def dogleg(grad, FI, delta):
     return tU * pu / diag, -fU, 0.0
 
 
+def he_equations(S, dG, GQ, Q, Y, GY, g=0, k=0, rl=None):
+    '''Haseman-Elston (MINQUE(0)-type) moment equations of the (co)variance block (g, k),
+        sum_j tr(M A_i M A_j) theta_j = y_g' M A_i M y_k,   M = I - QQ',
+    over A = (G_1, ..., G_K, R), R = diag(rl) (default I).  Plain arrays, so the estimator
+    falconer.he uses the same code as the starting values here (Model.he_init).
+      S (K, K) tr(G_i G_j) (GRMSet.gram);  dG (K, n) diagonals;  GQ: K arrays (n, c), G_i Q;
+      Q (n, c) orthonormal;  Y (n, T) phenotypes;  GY: K arrays (n, T), G_i Y.
+    Returns (Tm (K+1, K+1), rhs (K+1,)).'''
+    K = len(GQ)
+    rl = np.ones(Y.shape[0]) if rl is None else rl
+    QtY = Q.T @ Y
+    Yt = Y - Q @ QtY                                                     # M y
+    ygt, ykt = Yt[:, g], Yt[:, k]
+    QGQ = [Q.T @ GQ[i] for i in range(K)]                               # Q'G_i Q
+    RQ = rl[:, None] * Q
+    QRQ = Q.T @ RQ
+    Tm = np.empty((K + 1, K + 1))
+    for i in range(K):
+        for j in range(i + 1):
+            Tm[i, j] = Tm[j, i] = S[i, j] - 2.0 * np.sum(GQ[i] * GQ[j]) + np.sum(QGQ[i] * QGQ[j].T)
+        Tm[i, K] = Tm[K, i] = dG[i] @ rl - 2.0 * np.sum(GQ[i] * RQ) + np.sum(QGQ[i] * QRQ.T)
+    Tm[K, K] = rl @ rl - 2.0 * np.sum(RQ * RQ) + np.sum(QRQ * QRQ.T)
+    rhs = np.array([ygt @ (GY[i] - GQ[i] @ QtY)[:, k] for i in range(K)] + [ygt @ (rl * ykt)])
+    return Tm, rhs
+
+
 # --------------------------------------------------------------------------
 # solvers
 # --------------------------------------------------------------------------
@@ -592,23 +618,10 @@ class Model(object):
         Y = self.y.reshape(T, n).T
         QtY = Q.T @ Y
         Yt = Y - Q @ QtY                                                 # M y, n x T
-        GYt = [self.Gy[i] - self.GQ[i] @ QtY for i in range(K)]          # G_i M y
-        QGQ = [Q.T @ self.GQ[i] for i in range(K)]                       # Q'G_i Q
         theta = np.zeros(self.n_params)
         nv = self.n_vcs
         for l, (g, k) in enumerate(self.blocks):
-            rl = self.rmat[:, l]
-            RQ = rl[:, None] * Q
-            QRQ = Q.T @ RQ
-            Tm = np.empty((K + 1, K + 1))
-            for i in range(K):
-                for j in range(i + 1):
-                    Tm[i, j] = Tm[j, i] = (self.S[i, j] - 2.0 * np.sum(self.GQ[i] * self.GQ[j]) +
-                                           np.sum(QGQ[i] * QGQ[j].T))
-                Tm[i, K] = Tm[K, i] = (self.dG[i] @ rl - 2.0 * np.sum(self.GQ[i] * RQ) +
-                                       np.sum(QGQ[i] * QRQ.T))
-            Tm[K, K] = rl @ rl - 2.0 * np.sum(RQ * RQ) + np.sum(QRQ * QRQ.T)
-            rhs = np.array([Yt[:, g] @ GYt[i][:, k] for i in range(K)] + [Yt[:, g] @ (rl * Yt[:, k])])
+            Tm, rhs = he_equations(self.S, self.dG, self.GQ, Q, Y, self.Gy, g, k, self.rmat[:, l])
             try:
                 theta[l * nv:(l + 1) * nv] = np.linalg.solve(Tm, rhs)
             except np.linalg.LinAlgError:

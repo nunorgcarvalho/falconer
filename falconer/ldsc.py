@@ -259,6 +259,12 @@ def _ld_scores_by_chrom(geno, window, coords, annot, chunk, maf_min, keep, n_thr
         coords = np.asarray(coords, dtype=np.float64)
         if coords.shape != (m,):
             raise ValueError('coords must have one entry per SNP (%d)' % m)
+    if isinstance(geno, tuple) or hasattr(geno, 'packed'):
+        m_geno = np.shape(geno[0] if isinstance(geno, tuple) else geno.packed)[0]
+    else:
+        m_geno = np.shape(geno)[1] if np.ndim(geno) == 2 else -1
+    if m_geno != m:
+        raise ValueError('chrom must have one label per SNP of geno (%d)' % m_geno)
     labels, first = np.unique(chrom, return_index=True)
     labels = labels[np.argsort(first)]                        # order of first appearance
     t0 = time.perf_counter()
@@ -266,12 +272,6 @@ def _ld_scores_by_chrom(geno, window, coords, annot, chunk, maf_min, keep, n_thr
     for lab in labels:
         idx = np.nonzero(chrom == lab)[0]
         g = _take_snps(geno, idx)
-        if isinstance(g, tuple):
-            n_geno_snps = np.shape(g[0])[0]
-        else:
-            n_geno_snps = g.shape[1]
-        if n_geno_snps != len(idx):
-            raise ValueError('chrom must have one label per SNP of geno')
         try:
             parts.append((idx, _ld_scores_one(
                 g, window, None if coords is None else coords[idx],

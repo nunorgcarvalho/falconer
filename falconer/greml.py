@@ -13,7 +13,10 @@
 This is the engine of `falconer greml` (fastgreml) without its files: `fit` runs the same
 steps as one analysis of the program (standardize, QR of the covariates, solver choice,
 starting values, the trust-region AI-REML fit) and returns every number the program writes,
-computed by the same code (fastgreml.analysis.summarize).  `h2_eigen` is the suite's
+computed by the same code (fastgreml.analysis.summarize).  One step is added by default:
+the standard errors, P y and the fixed effects are evaluated at the returned estimates, where
+the program takes them one step earlier (se_at='last_iterate' reproduces the program's
+numbers exactly; see the conventions below).  `h2_eigen` is the suite's
 shared one-GRM REML (falconer.reml) with the same result type.
 
 Conventions (the same as the program's unless said otherwise):
@@ -30,11 +33,11 @@ Conventions (the same as the program's unless said otherwise):
 * Individuals with a missing (NaN) phenotype, covariate or error weight are dropped (the
   GRMs are subset in memory); `GremlResult.individuals` gives the rows that were used.
 * Standard errors come from the average-information matrix, the matrix the iterations
-  use (see `fit`, "Algorithm and standard errors"), at the last *evaluated* iterate: on
-  convergence the returned estimates include the final, sub-tolerance dogleg step, which is
-  never evaluated (as MPH).  With stochastic traces (solvers 'chol', 'pcg') the covariance
-  includes the Monte-Carlo error of the trace estimates (`mc_rel`).  `h2_eigen` reports the
-  same kind by default (se='ai').
+  use (see `fit`, "Algorithm and standard errors"), evaluated at the returned estimates.
+  The program instead reports it at the last *evaluated* iterate, one sub-tolerance dogleg
+  step before them (as MPH); `fit(..., se_at='last_iterate')` reproduces that.  With
+  stochastic traces (solvers 'chol', 'pcg') the covariance includes the Monte-Carlo error
+  of the trace estimates (`mc_rel`).  `h2_eigen` reports the same kind by default (se='ai').
 * log-likelihoods are relative to the model with no genetic variance (as MPH).
 * Names (see falconer.results): a GRM component is labelled by `grm_names` (default "1",
   "2", ...), a fixed effect by its covariate name, and the trait names appear only when
@@ -259,7 +262,8 @@ def _as_grmset(grms, n_threads):
 def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_probes=100, seed=0,
         distribution='Rademacher', cg_tol=1e-5, max_iter=20, tol=0.01, add_intercept=True,
         prevalence=None, share=None, log=None, n_threads=None, traits=None, covariate_names=None,
-        grm_names=None, h2_init=0.5, vc_init=None, control_variates=True, nystrom=True):
+        grm_names=None, h2_init=0.5, vc_init=None, control_variates=True, nystrom=True,
+        se_at='estimates'):
     """REML fit of a (multi-component, multi-trait) linear mixed model.  Returns a
     GremlResult (see the module docstring for the conventions).
 
@@ -289,6 +293,9 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
               (default '1', '2', ...) and of the columns of X (default 'x1', ...): the labels
               of the estimates (see GremlResult).  The progress lines name the GRMs by
               grm_names when given, else by the GRMSet's own names, as the program does.
+    se_at     'estimates' (default): the standard errors, P y and the fixed effects are
+              evaluated at the returned estimates; 'last_iterate': at the last evaluated
+              iterate, as the program (MPH), which reproduces its files exactly.  See below.
 
     Algorithm and standard errors.  Every solver runs the same algorithm: MPH's
     trust-region (dogleg) REML iterations, with the average-information matrix
@@ -298,9 +305,28 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
     scoring option): `solver` chooses only how P y, the traces of the gradient and AI are
     computed (exact or stochastic traces; Cholesky, conjugate gradients, or the eigenbasis of
     one GRM), and `init` the starting values.  The reported sampling covariance (`cov`,
-    `var_se` and everything derived from them) is inv(AI) at the last evaluated iterate, plus
-    the Monte-Carlo term for 'chol' and 'pcg': the matrix the iterations use.  `h2_eigen`
-    reports the same kind by default (se='ai').
+    `var_se` and everything derived from them) is inv(AI), plus the Monte-Carlo term for
+    'chol' and 'pcg': the matrix the iterations use.  `h2_eigen` reports the same kind by
+    default (se='ai').
+
+    Which point the standard errors belong to.  The iterations stop when the predicted gain
+    of the next dogleg step is below tol, and that last step is taken without evaluating
+    the model at its end point (as MPH and the program).  With se_at='estimates' (the
+    default) `fit` evaluates AI once more at the returned estimates, so `cov` belongs to
+    them; for 'chol' and 'pcg' that evaluation reuses the iterations' probes, so its
+    Monte-Carlo term adds no new noise.  P y (`Py`), the fixed effects (`beta`, `beta_se`,
+    `beta_cov`) and `mc_rel` come from the same evaluation.  It costs one more iteration's
+    worth of work (a factorisation or set of solves, the traces and one AI solve), timed as
+    timing['evaluation at the estimates'] (the other timing entries cover the iterations
+    only).  With se_at='last_iterate' they all belong to the last evaluated iterate, one
+    sub-tolerance step away (on the test data, one GRM and the default tol: standard errors
+    1.6e-3 relative from those at the estimates, 6e-3 for the covariance of a two-GRM fit).
+    Evaluating at the estimates does not make them more converged: at the default tol an
+    estimate may still lie ~1e-3 of a standard error from the optimum, which moves its
+    standard error by ~5e-5 relative (1e-6 at tol=1e-4).  `logL` and `history` are
+    those of the iterations either way.  diagnostics['se_at'] says which point was used
+    (it falls back to the last iterate, with a message, if H or AI is not positive definite
+    at the estimates).
 
     Precision.  Do not expect double precision.  The GRMs are always held in single
     precision (float32, about 7 significant digits), and so is the n T x n T working matrix
@@ -317,6 +343,8 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
     little; use double=True there.
     """
     t_start = time.time()
+    if se_at not in ('estimates', 'last_iterate'):
+        raise ValueError("se_at must be 'estimates' or 'last_iterate', got %r" % (se_at,))
     msgs = []
     say = _logger(log, msgs)
     fg_analysis = import_tool('fastgreml', 'analysis')
@@ -436,7 +464,8 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
         for line in fg_analysis.start_lines(model, theta0, label):
             say(line)
         try:
-            theta = model.fit(theta0, max_iter=max_iter, tol=max(tol, _INIT_MAX_TOL))
+            theta = model.fit(theta0, max_iter=max_iter, tol=max(tol, _INIT_MAX_TOL),
+                              eval_at_estimate=(se_at == 'estimates'))
         except ValueError as e:
             if 'not positive definite at the initial' in str(e):
                 raise ValueError('%s  The covariance H = sum_i var_i G_i + var_e I must be positive '
@@ -459,7 +488,8 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
                 if indefinite:
                     enrich_note = 'not reported: indefinite GRM(s) %s, which do not partition SNPs' % indefinite
     diag = dict(init=label, he_fallback=bool(getattr(model, 'he_fallback', False)), tol=max(tol, _INIT_MAX_TOL),
-                se_at='last evaluated iterate (before the final dogleg step)')
+                se_at='estimates' if model.se_at == 'estimates' else
+                'last evaluated iterate (before the final dogleg step)')
     if solver in ('pcg', 'chol'):
         sv = model.solver
         diag.update(n_factor=sv.n_factor, n_cg_solves=len(sv.n_cg), n_cg_iter=list(sv.n_cg), n_matvec=sv.n_matvec)

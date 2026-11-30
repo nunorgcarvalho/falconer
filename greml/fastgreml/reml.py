@@ -913,7 +913,13 @@ class Model(object):
         return 0.5 * (O.T @ PF)
 
     # ---- optimiser: MPH's trust-region logic, with AI in place of the Fisher matrix ----
-    def fit(self, theta0, max_iter=20, tol=0.01, verbose=True):
+    def fit(self, theta0, max_iter=20, tol=0.01, verbose=True, eval_at_estimate=False):
+        '''Trust-region AI-REML from theta0; returns the estimates.  The last step (the one
+        that meets the convergence rule, or that of iteration max_iter) is taken without
+        evaluating the model at its end point, as MPH does, so self.AI and self.ev (P y, the
+        fixed effects, the Monte-Carlo SD of the traces) belong to the last evaluated
+        iterate.  eval_at_estimate=True evaluates them once more at the returned estimates
+        (see evaluate_at); the program leaves it off.'''
         log = self.log
         eta1, eta2, alpha1, alpha2 = 1e-4, 0.99, 0.25, 3.0
         delta = 1e10
@@ -992,14 +998,49 @@ class Model(object):
         if not converged:
             log('\nWarning: not converged after %d iterations.' % max_iter)
         self.theta, self.AI, self.ev, self.history, self.converged = theta, AI, ev, history, converged
-        # Monte-Carlo error of the estimates implied by the trace estimates, relative to the
-        # sampling standard errors (0 for the direct solver)
-        self.mc_rel = None
-        if 'grad_mc_sd' in ev:
-            cov = np.linalg.inv(AI)
-            mc_cov = cov @ np.diag(ev['grad_mc_sd'] ** 2) @ cov
-            self.mc_rel = np.sqrt(np.diag(mc_cov) / np.diag(cov))
+        self.se_at = 'last evaluated iterate'
+        self._set_mc_rel()
+        if eval_at_estimate:
+            self.evaluate_at(theta)
         return theta
+
+    def _set_mc_rel(self):
+        # Monte-Carlo error of the estimates implied by the trace estimates, relative to the
+        # sampling standard errors (None for the exact solvers)
+        self.mc_rel = None
+        if 'grad_mc_sd' in self.ev:
+            cov = np.linalg.inv(self.AI)
+            mc_cov = cov @ np.diag(self.ev['grad_mc_sd'] ** 2) @ cov
+            self.mc_rel = np.sqrt(np.diag(mc_cov) / np.diag(cov))
+
+    def evaluate_at(self, theta):
+        '''One more evaluation of the model, and of AI, at theta (the returned estimates),
+        so that the sampling covariance inv(AI), the Monte-Carlo SD of the stochastic traces,
+        P y and the fixed effects all belong to them.  The probes are the model's own (the
+        same as in every iteration), so no new Monte-Carlo noise enters.  Its cost is
+        timed as one entry, 'evaluation at the estimates'.  If H or AI is not positive
+        definite at theta (possible in principle: the last step was never checked), the
+        last evaluated iterate is kept, with a warning.  Returns whether it was replaced.'''
+        t0 = time.time()
+        steps = dict(self.timing)
+        ev = self.evaluate(theta)
+        AI = None
+        if ev is not None:
+            AI = self.average_information(ev)
+            try:
+                np.linalg.cholesky(AI)
+            except np.linalg.LinAlgError:
+                AI = None
+        self.timing = steps                      # the iterations' own steps stay as they were
+        self._tick('evaluation at the estimates', t0)
+        if AI is None:
+            self.log('Warning: H or the average information is not positive definite at the '
+                     'estimates; standard errors are those of the last evaluated iterate.')
+            return False
+        self.ev, self.AI = ev, AI
+        self.se_at = 'estimates'
+        self._set_mc_rel()
+        return True
 
     def loglik(self, ev):
         '''REML log-likelihood relative to the null model (as MPH); needs log|H|, which is

@@ -87,8 +87,10 @@ def summarize(model, theta, X, Q, Rq, pheno_mean, pheno_sd, solver, prevalence=N
     their economic QR.  model.ev['Pyb'] must be in the individuals' own order and basis.
     prevalence: None, or one population prevalence per trait (None for a trait without).
 
-    The sampling covariance is inv(AI) at the last evaluated iterate, plus, for stochastic
-    traces, the Monte-Carlo error of the trace estimates.'''
+    The sampling covariance is inv(model.AI), plus, for stochastic traces, the Monte-Carlo
+    error of the trace estimates; model.AI and model.ev belong to the last evaluated iterate
+    (the program, as MPH), or to theta itself after Model.fit(..., eval_at_estimate=True)
+    (model.se_at says which).'''
     T, K = model.T, model.K
     nv = K + 1
     npar = model.n_params

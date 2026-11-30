@@ -143,19 +143,27 @@ def _fit_smoke(traits, **kw):
 def test_reproduces_cli_univariate():
     out, stdout = cli('d64', 'k3', 'y1', '--solver', 'direct', '--double')
     # add_intercept=True with X = (age, sex) is the program's model with an intercept column
-    res = _fit_smoke(['y1'], solver='direct', double=True)
+    res = _fit_smoke(['y1'], solver='direct', double=True, se_at='last_iterate')
     assert res.covariates == ['intercept', 'age', 'sex'] and res.n == int(smoke_data()['ph'].y1.notna().sum())
     check_vc(res, out)
     check_blue(res, out)
     check_iter(res, out)
     check_messages(res, stdout)
+    assert res.diagnostics['se_at'].startswith('last evaluated iterate')
+    # the default evaluates the standard errors at the estimates: the same iterations and
+    # estimates, standard errors a little apart from the program's (taken one step earlier)
+    de = _fit_smoke(['y1'], solver='direct', double=True)
+    assert de.diagnostics['se_at'] == 'estimates' and de.timing['evaluation at the estimates'] > 0
+    assert np.array_equal(de.var, res.var) and de.n_iter == res.n_iter
+    rel = np.abs(de.var_se / res.var_se - 1)
+    assert 0 < rel.max() < 0.01, rel
     py = pd.read_csv(out + '.mq.py.csv')
     close(res.Py[:, 0], py.y1, 1e-9, 'P y')               # pandas reads floats to ~1e-16, not exactly
     # the same model written the program's way: no added intercept, an intercept column in X
     d = smoke_data()
     res2 = greml.fit(d['grms'], d['ph'].y1.values, d['cov'][['intercept', 'age', 'sex']].values,
                      covariate_names=['intercept', 'age', 'sex'], add_intercept=False, solver='direct',
-                     double=True, traits=['y1'], n_threads=1)
+                     double=True, traits=['y1'], n_threads=1, se_at='last_iterate')
     close(res2.var, res.var, 1e-12, 'add_intercept=False with an intercept column')
     names = [e.name for e in res.table()]
     assert names == ['var[1]', 'var[2]', 'var[3]', 'var_e', 'h2[1]', 'h2[2]', 'h2[3]', 'h2', 'enrichment[1]',
@@ -169,7 +177,7 @@ def test_reproduces_cli_univariate():
 
 def test_reproduces_cli_stochastic():
     out, stdout = cli('pcg', 'k3', 'y1', '--solver', 'pcg')
-    res = _fit_smoke(['y1'], solver='pcg')
+    res = _fit_smoke(['y1'], solver='pcg', se_at='last_iterate')
     check_vc(res, out)                       # includes the Monte-Carlo inflation of the covariance
     check_messages(res, stdout)
     assert res.mc_rel is not None and res.diagnostics['n_cg_solves'] > 0
@@ -177,7 +185,7 @@ def test_reproduces_cli_stochastic():
 
 def test_reproduces_cli_bivariate():
     out, stdout = cli('b_d64', 'k3', 'y1,y2', '--solver', 'direct', '--double')
-    res = _fit_smoke(['y1', 'y2'], solver='direct', double=True)
+    res = _fit_smoke(['y1', 'y2'], solver='direct', double=True, se_at='last_iterate')
     check_vc(res, out)
     check_blue(res, out)
     check_messages(res, stdout)
@@ -198,7 +206,7 @@ def test_reproduces_cli_bivariate():
 
 def test_reproduces_cli_liability():
     out, stdout = cli('liab', 'k3', 'y1,b', '--each_trait', '--solver', 'direct', '--double', '--prevalence', '0.2,0.1')
-    res = _fit_smoke(['b'], solver='direct', double=True, prevalence=0.1)
+    res = _fit_smoke(['b'], solver='direct', double=True, prevalence=0.1, se_at='last_iterate')
     out = out + '.b'
     check_vc(res, out)
     liab = pd.read_csv(out + '.liab.csv')
@@ -226,11 +234,16 @@ def test_one_grm_against_h2_eigen():
     e = greml.h2_eigen(y, X, eig=eig)
     eo = greml.h2_eigen(y, X, eig=eig, se='observed')
     assert e.diagnostics['se'] == 'ai' and np.array_equal(eo.var, e.var)
-    # standard errors: h2_eigen's default is the average information, as fit reports.  The
-    # 'eigen' solver starts at the optimum and agrees to rounding; 'direct' takes its AI at
-    # the last evaluated iterate, one sub-tolerance step from the optimum (tighter with tol)
-    for solver, tol, rtol in (('eigen', 0.01, 1e-5), ('direct', 0.01, 5e-3), ('direct', 1e-4, 2e-4)):
-        r = greml.fit(G, y, X, solver=solver, double=True, tol=tol, n_threads=1)
+    # standard errors: h2_eigen's default is the average information, as fit reports, both at
+    # the estimates.  The 'eigen' solver starts at the optimum and agrees to rounding.
+    # 'direct' starts from Haseman-Elston and stops after one iteration at the default tol,
+    # with its estimates ~1e-3 SE from the optimum, which moves the standard errors by ~5e-5
+    # relative; at tol=1e-4 they agree to ~1e-6.  Taken at the last evaluated iterate (as the
+    # program), one step before the estimates, they were 1.6e-3 and 4.5e-5 apart.
+    for solver, tol, se_at, rtol in (('eigen', 0.01, 'estimates', 1e-6), ('direct', 0.01, 'estimates', 1e-4),
+                                     ('direct', 1e-4, 'estimates', 5e-6), ('direct', 0.01, 'last_iterate', 5e-3),
+                                     ('direct', 1e-4, 'last_iterate', 2e-4)):
+        r = greml.fit(G, y, X, solver=solver, double=True, tol=tol, n_threads=1, se_at=se_at)
         z = np.abs(r.var - e.var) / r.var_se
         assert z.max() < 0.02, (solver, r.var, e.var)
         assert abs(r.h2[0] - e.h2[0]) < 0.02 * r.h2_se[0]
@@ -250,6 +263,53 @@ def test_one_grm_against_h2_eigen():
         pass
     else:
         raise AssertionError('h2_eigen accepted an intercept column')
+
+
+def test_se_at_the_estimates_two_grms():
+    """The reported covariance is inv(AI) at the returned estimates: AI computed here from
+    scratch in double precision, AI_lm = 1/2 (dH_l P y)' P (dH_m P y) at those estimates."""
+    d = smoke_data()
+    ok = d['ph'].y2.notna().values
+    Ks = [d['G32'][k].astype(np.float64)[np.ix_(ok, ok)] / d['m'] for k in range(2)]
+    y = d['ph'].y2.values[ok]
+    X = d['cov'][['age', 'sex']].values[ok]
+    G = greml.GRMSet.from_arrays(Ks, n_threads=1)
+    r = greml.fit(G, y, X, solver='direct', double=True, n_threads=1)
+    last = greml.fit(G, y, X, solver='direct', double=True, n_threads=1, se_at='last_iterate')
+    assert r.diagnostics['se_at'] == 'estimates' and np.array_equal(r.theta, last.theta)
+    th, sd = r.theta, r.pheno_sd[0]                     # standardized units: var = theta sd^2
+    ys = (y - y.mean()) / sd
+    Xf = np.column_stack([np.ones(len(y)), X])
+    Hi = np.linalg.inv(th[0] * Ks[0] + th[1] * Ks[1] + th[2] * np.eye(len(y)))
+    HX = Hi @ Xf
+    P = Hi - HX @ np.linalg.solve(Xf.T @ HX, HX.T)
+    Py = P @ ys
+    D = np.column_stack([Ks[0] @ Py, Ks[1] @ Py, Py])
+    cov = np.linalg.inv(0.5 * D.T @ P @ D) * sd ** 4
+    close(r.cov, cov, 1e-6, 'covariance vs inv(AI) at the estimates')
+    # the last evaluated iterate is measurably elsewhere (6e-3 here), so the check has power
+    assert np.max(np.abs(last.cov / cov - 1)) > 1e-3
+    # P y and the fixed effects come from the same evaluation
+    assert np.max(np.abs(r.Py[:, 0] - Py / sd)) < 1e-6 * np.max(np.abs(Py / sd)), 'P y at the estimates'
+    beta = np.linalg.solve(Xf.T @ HX, HX.T @ ys) * sd
+    beta[0] += y.mean()
+    close(r.beta[0], beta, 1e-6, 'BLUE at the estimates')
+
+
+def test_stochastic_se_within_monte_carlo_error():
+    """'chol' and 'pcg' at their own estimates agree with 'direct' within their Monte-Carlo
+    error: the estimates within a few Monte-Carlo SDs, the standard errors within one
+    (relative to the standard error).  Measured: estimates 0.02 SE apart, standard errors
+    1.5e-3 (y1) and 2.2e-3 (y1, y2) relative, against mc_rel up to 0.028 and 0.050."""
+    for traits in (['y1'], ['y1', 'y2']):
+        ref = _fit_smoke(traits, solver='direct', double=True)
+        for solver in ('chol', 'pcg'):
+            r = _fit_smoke(traits, solver=solver)
+            assert r.diagnostics['se_at'] == 'estimates' and r.mc_rel is not None
+            dz = np.abs(r.var - ref.var) / ref.var_se
+            assert np.all(dz < 3 * r.mc_rel + 1e-3), (solver, traits, dz, r.mc_rel)
+            rel = np.abs(r.var_se / ref.var_se - 1)
+            assert rel.max() < r.mc_rel.max(), (solver, traits, rel, r.mc_rel)
 
 
 # ---------------------------------------------------------------------------------------

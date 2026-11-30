@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""falconer.he: Haseman-Elston regression against a dense brute-force reference, against
+falconer.greml.fit, on indefinite matrices, and the calibration of its standard errors.
+
+    python3 tests/api/test_he_api.py        (or: pytest tests/api)
+
+Everything runs single-threaded.  The relationship matrices are held in single precision
+(GRMSet), so the dense references use the same single-precision values."""
+import json
+import math
+import os
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import numpy as np  # noqa: E402
+
+from falconer import greml, he  # noqa: E402
+
+
+def close(a, b, rtol, what, atol=0.0):
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    if a.shape != b.shape or not np.allclose(a, b, rtol=rtol, atol=atol):
+        raise AssertionError('%s: %s vs %s (max abs diff %.3g)' % (what, a, b, np.max(np.abs(a - b))))
+
+
+def genotypes(rng, n, m):
+    f = rng.uniform(0.05, 0.5, m)
+    Z = rng.binomial(2, f, (n, m)).astype(np.float64)
+    Z -= Z.mean(axis=0)
+    sd = Z.std(axis=0)
+    return Z[:, sd > 0] / sd[sd > 0]
+
+
+def phenotype(rng, Zs, vgs, ve):
+    y = rng.normal(0.0, math.sqrt(ve), Zs[0].shape[0])
+    for Z, vg in zip(Zs, vgs):
+        y += Z @ rng.normal(0.0, math.sqrt(vg / Z.shape[1]), Z.shape[1])
+    return y
+
+
+def single(K):
+    """K as the GRMSet holds it (single precision), back in double."""
+    return np.asarray(K, dtype=np.float32).astype(np.float64)
+
+
+_DATA = {}
+
+
+def small():
+    """Two GRMs, two covariates, n = 90."""
+    if 'small' not in _DATA:
+        rng = np.random.default_rng(21)
+        n = 90
+        Z = genotypes(rng, n, 300)
+        Za, Zb = Z[:, :150], Z[:, 150:]
+        C = rng.standard_normal((n, 2))
+        y = phenotype(rng, [Za, Zb], [0.4, 0.2], 0.4) + 1.0 + C @ [0.5, -0.3]
+        _DATA['small'] = (Za @ Za.T / Za.shape[1], Zb @ Zb.T / Zb.shape[1], y, C)
+    return _DATA['small']
+
+
+def reference(y, Ks, C, diagonal, block=None):
+    """Dense O(n^2)-per-pair reference: estimates [var, h2_k, h2], the exact Gaussian
+    sandwich covariance of var, and (with block) delete-a-block jackknife SEs."""
+    n = len(y)
+    C1 = np.ones((n, 1)) if C is None else np.column_stack([np.ones(n), C])
+    Q, _ = np.linalg.qr(C1)
+    P = np.eye(n) - Q @ Q.T
+    r = P @ y
+    tests = [K if diagonal else K - np.diag(np.diag(K)) for K in Ks] + [np.eye(n)]
+    models = list(Ks) + [np.eye(n)]
+    Wq = [np.outer(r, r) * A for A in tests]
+    WM = [[(P @ A @ P) * B for B in models] for A in tests]
+
+    def solve(keep):
+        sel = np.ix_(keep, keep)
+        q = np.array([W[sel].sum() for W in Wq])
+        M = np.array([[W[sel].sum() for W in row] for row in WM])
+        th = np.linalg.solve(M, q)
+        return np.concatenate([th, th[:-1] / th.sum(), [th[:-1].sum() / th.sum()]]), M
+
+    est, M = solve(np.ones(n, bool))
+    th = est[:len(Ks) + 1]
+    V = sum(t * B for t, B in zip(th, models))
+    Cq = np.array([[2 * np.trace(P @ A @ P @ V @ P @ B @ P @ V) for B in tests] for A in tests])
+    Mi = np.linalg.inv(M)
+    out = dict(est=est, cov=Mi @ Cq @ Mi.T)
+    if block is not None:
+        B = block.max() + 1
+        jk = np.array([solve(block != b)[0] for b in range(B)])
+        out['jk_se'] = np.sqrt((B - 1) / B * ((jk - jk.mean(0)) ** 2).sum(0))
+    return out
+
+
+def he_vector(r):
+    K = len(r.components)
+    return np.concatenate([r.var, r.pve[:K], [r.h2]])
+
+
+def he_se_vector(r):
+    K = len(r.components)
+    return np.concatenate([r.var_se, r.pve_se[:K], [r.h2_se]])
+
+
+# ---------------------------------------------------------------------------------------
+def test_matches_dense_reference():
+    """Estimates and jackknife SEs, both variants, with and without covariates, small row
+    chunks; the blocks are contiguous in the input order."""
+    Ka, Kb, y, C = small()
+    n = len(y)
+    block = np.arange(n) * 9 // n
+    for diagonal in (False, True):
+        for C_ in (None, C):
+            r = he.fit([Ka, Kb], y, C_, grm_names=['a', 'b'], diagonal=diagonal, se='jackknife',
+                       n_blocks=9, chunk_rows=17)
+            ref = reference(y, [single(Ka), single(Kb)], C_, diagonal, block)
+            what = 'diagonal=%s, covariates=%s' % (diagonal, C_ is not None)
+            close(he_vector(r), ref['est'], 1e-5, what + ': estimates')
+            close(he_se_vector(r), ref['jk_se'], 1e-4, what + ': jackknife SEs')
+            assert r.n_blocks == 9 and r.jackknife.shape == (9, 3) and r.diagonal is diagonal
+            assert r.diagnostics['n_covariates'] == (1 if C_ is None else 3)
+            close(r.pve.sum(), 1.0, 1e-12, 'shares sum to one')
+
+
+def test_sandwich_matches_dense_reference():
+    """cov(theta) = M^-1 cov(q) M^-T with cov(q_a, q_b) = 2 tr(P A_a P V P A_b P V); h2 SEs
+    by the delta method."""
+    Ka, Kb, y, C = small()
+    for diagonal in (False, True):
+        r = he.fit([Ka, Kb], y, C, grm_names=['a', 'b'], diagonal=diagonal, chunk_rows=23)
+        ref = reference(y, [single(Ka), single(Kb)], C, diagonal)
+        close(he_vector(r), ref['est'], 1e-5, 'estimates')
+        close(r.cov, ref['cov'], 1e-4, 'sandwich covariance', atol=1e-8)
+        close(r.var_se, np.sqrt(np.diag(ref['cov'])), 1e-4, 'sandwich SEs')
+        th = r.var
+        tot = th.sum()
+        g = np.array([1 / tot - th[0] / tot ** 2, -th[0] / tot ** 2, -th[0] / tot ** 2])
+        close(r.pve_se[0], math.sqrt(g @ r.cov @ g), 1e-10, 'delta method for h2[a]')
+        g = np.array([1 / tot - (th[0] + th[1]) / tot ** 2] * 2 + [-(th[0] + th[1]) / tot ** 2])
+        close(r.h2_se, math.sqrt(g @ r.cov @ g), 1e-10, 'delta method for h2')
+        assert r.se_method == 'sandwich' and r.n_blocks == 0 and r.jackknife is None
+
+
+def test_names_and_views():
+    Ka, Kb, y, C = small()
+    r = he.fit([Ka, Kb], y, C, grm_names=['snp', 'pedigree'])
+    assert [e.name for e in r.table()] == ['var[snp]', 'var[pedigree]', 'var_e', 'h2[snp]', 'h2[pedigree]', 'h2']
+    assert r.get('var', 'snp').estimate == r.var[0]
+    assert r.get('var_e').se == r.var_se[2]
+    assert r.get('h2', 'pedigree').estimate == r.pve[1]
+    assert r.get('h2').estimate == r.h2
+    d = r.to_dict()
+    json.dumps(d)
+    assert d['estimate.h2[snp]'] == r.pve[0] and 'individuals' not in d
+    assert r.covariates == ['intercept', 'x1', 'x2']
+    assert any('Haseman-Elston' in m for m in r.messages)
+    lines = []
+    he.fit([Ka], y, log=lines.append)
+    assert lines and lines[0].startswith('Haseman-Elston')
+
+
+def test_groups_stay_in_one_block():
+    Ka, _, y, _ = small()
+    n = len(y)
+    rng = np.random.default_rng(0)
+    groups = rng.permutation(np.repeat(np.arange(n // 3), 3))       # families of three, shuffled
+    r = he.fit([Ka], y, se='jackknife', groups=groups, n_blocks=10)
+    _, code = np.unique(groups, return_inverse=True)
+    block = code * 10 // (n // 3)
+    ref = reference(y, [single(Ka)], None, False, block)
+    close(he_vector(r), ref['est'], 1e-5, 'estimates')
+    close(he_se_vector(r), ref['jk_se'], 1e-4, 'jackknife SEs over groups')
+    close(r.individuals, np.arange(n), 0, 'individuals in input order')
+
+
+def test_single_grm_is_classic_cross_product_regression():
+    """One GRM, intercept only: var is the no-intercept regression of r_i r_j on K_ij over
+    pairs i < j, up to the O(1/n) projection correction."""
+    Ka, _, y, _ = small()
+    r = he.fit([Ka], y)
+    yc = y - y.mean()
+    iu = np.triu_indices(len(y), 1)
+    x, z = Ka[iu], np.outer(yc, yc)[iu]
+    slope = (x @ z) / (x @ x)
+    assert abs(r.var[0] - slope) < 0.1 * r.var_se[0], (r.var[0], slope)
+
+
+def test_inputs_missing_values_and_validation():
+    Ka, Kb, y, C = small()
+    n = len(y)
+    # a GRMSet (with normalisers) is the same as the arrays it holds
+    G = greml.GRMSet.from_arrays([2.0 * Ka, 4.0 * Kb], wt=[2.0, 4.0], names=['a', 'b'], n_threads=1)
+    r1 = he.fit(G, y, C)
+    r2 = he.fit([Ka, Kb], y, C, grm_names=['a', 'b'])
+    close(r1.var, r2.var, 1e-6, 'GRMSet with normalisers')
+    assert r1.components == ['a', 'b']
+    close(he.fit(Ka, y).var, he.fit([Ka], y).var, 0, 'one array')
+    # dependent covariates are dropped
+    r3 = he.fit([Ka, Kb], y, np.column_stack([C, C[:, 0] - C[:, 1]]), grm_names=['a', 'b'])
+    close(r3.var, r2.var, 1e-8, 'dependent covariate')
+    assert r3.diagnostics['n_covariates'] == 3
+    # missing values: the same as the complete-case analysis
+    y2 = y.copy()
+    y2[[3, 50]] = np.nan
+    C2 = C.copy()
+    C2[7, 1] = np.nan
+    keep = np.isfinite(y2) & np.isfinite(C2[:, 1])
+    for se in ('sandwich', 'jackknife'):
+        r = he.fit([Ka, Kb], y2, C2, se=se, n_blocks=12)
+        rr = he.fit([Ka[np.ix_(keep, keep)], Kb[np.ix_(keep, keep)]], y[keep], C[keep], se=se, n_blocks=12)
+        close(r.var, rr.var, 1e-12, 'missing values (%s)' % se)
+        close(r.var_se, rr.var_se, 1e-10, 'missing values, SEs (%s)' % se)
+        assert r.n == n - 3 and list(r.individuals) == list(np.flatnonzero(keep))
+        assert 'individuals' in r.messages[0]
+    for bad, what in (
+            (lambda: he.fit([Ka], np.column_stack([y, y])), 'one phenotype'),
+            (lambda: he.fit([Ka], y[:-1]), 'one value per individual'),
+            (lambda: he.fit([Ka], y, se='ols'), "'sandwich' or 'jackknife'"),
+            (lambda: he.fit([Ka], y, groups=np.arange(n)), 'jackknife'),
+            (lambda: he.fit([Ka], y, se='jackknife', groups=np.zeros(n)), 'two jackknife units'),
+            (lambda: he.fit([Ka, Kb], y, grm_names=['a']), 'name each GRM'),
+            (lambda: he.fit([Ka, Kb], y, grm_names=['a', 'a']), 'distinct')):
+        try:
+            bad()
+        except ValueError as e:
+            assert what in str(e), (what, str(e))
+        else:
+            raise AssertionError('accepted: ' + what)
+
+
+def test_indefinite_matrices():
+    """Relatedness-disequilibrium-style cross term R + R' (indefinite) next to a GRM: the
+    estimates match the dense reference and the sandwich is the exact formula."""
+    rng = np.random.default_rng(31)
+    n = 120
+    Z = genotypes(rng, n, 400)
+    K = Z @ Z.T / Z.shape[1]
+    Zp = genotypes(rng, n, 400)
+    R = Z @ Zp.T / Z.shape[1]
+    X = R + R.T
+    assert np.linalg.eigvalsh(X).min() < -0.1                       # indefinite
+    y = phenotype(rng, [Z], [0.5], 0.5)
+    for diagonal in (False, True):
+        r = he.fit([K, X], y, grm_names=['snp', 'cross'], diagonal=diagonal)
+        ref = reference(y, [single(K), single(X)], None, diagonal, np.arange(n) * 8 // n)
+        close(he_vector(r), ref['est'], 1e-5, 'indefinite: estimates')
+        close(r.cov, ref['cov'], 1e-4, 'indefinite: sandwich', atol=1e-8)
+        rj = he.fit([K, X], y, grm_names=['snp', 'cross'], diagonal=diagonal, se='jackknife', n_blocks=8)
+        close(he_se_vector(rj), ref['jk_se'], 1e-4, 'indefinite: jackknife')
+
+
+def test_agrees_with_greml():
+    """One GRM, n = 800: HE and REML agree within errors, and HE is the less efficient."""
+    rng = np.random.default_rng(23)
+    Z = genotypes(rng, 800, 1600)
+    K = Z @ Z.T / Z.shape[1]
+    C = rng.standard_normal((800, 2))
+    y = phenotype(rng, [Z], [0.5], 0.5) + C @ [1.0, -0.5]
+    G = greml.GRMSet.from_arrays([K], names=['snp'], n_threads=1)
+    a = he.fit(G, y, C)
+    b = greml.fit(G, y, C, solver='direct', n_threads=1)
+    for i in range(2):
+        assert abs(a.var[i] - b.var[i]) < 4 * a.var_se[i], (i, a.var[i], b.var[i], a.var_se[i])
+    assert abs(a.h2 - b.h2[0]) < 4 * a.h2_se
+    assert a.var_se[0] > b.var_se[0]
+    assert a.get('h2', 'snp').estimate == a.h2                         # one GRM: h2[snp] = h2
+
+
+def test_standard_errors_are_calibrated():
+    """Over replicate phenotypes on one GRM (n = 500, m = 1000, h2 = 0.5): the mean sandwich
+    SE matches the SD of the estimates; the jackknife over individuals is conservative
+    (documented), never small.  The SD of 300 estimates is known to about 4%; 20% is five
+    of its standard errors."""
+    rng = np.random.default_rng(29)
+    n, R = 500, 300
+    Z = genotypes(rng, n, 1000)
+    G = greml.GRMSet.from_arrays([Z @ Z.T / Z.shape[1]], names=['snp'], n_threads=1)
+    est, se_sw, se_jk = [], [], []
+    for _ in range(R):
+        y = phenotype(rng, [Z], [0.5], 0.5)
+        r = he.fit(G, y)
+        est.append(r.var[0])
+        se_sw.append(r.var_se[0])
+        se_jk.append(he.fit(G, y, se='jackknife', n_blocks=50).var_se[0])
+    est = np.array(est)
+    sd = est.std(ddof=1)
+    ratio_sw, ratio_jk = np.mean(se_sw) / sd, np.mean(se_jk) / sd
+    print('    mean SE / SD of estimates: sandwich %.3f, jackknife %.3f; mean estimate %.4f (SD %.4f)'
+          % (ratio_sw, ratio_jk, est.mean(), sd))
+    assert abs(ratio_sw - 1.0) < 0.2, ratio_sw
+    assert ratio_jk > 0.8, ratio_jk
+    assert abs(est.mean() - 0.5) < 5 * sd / math.sqrt(R)
+
+
+if __name__ == '__main__':
+    tests = [(k, v) for k, v in list(globals().items()) if k.startswith('test_') and callable(v)]
+    for name, fn in tests:
+        t0 = time.time()
+        fn()
+        print('%-50s ok  (%.1f s)' % (name, time.time() - t0))
+    print('\n%d / %d passed' % (len(tests), len(tests)))

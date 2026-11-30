@@ -318,7 +318,8 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
     `beta_cov`) and `mc_rel` come from the same evaluation.  It costs one more iteration's
     worth of work (a factorisation or set of solves, the traces and one AI solve), timed as
     timing['evaluation at the estimates'] (the other timing entries cover the iterations
-    only).  With se_at='last_iterate' they all belong to the last evaluated iterate, one
+    only): 18-30% of the time of a fit of n = 1500 that took 2 or 3 iterations, with any
+    solver.  With se_at='last_iterate' they all belong to the last evaluated iterate, one
     sub-tolerance step away (on the test data, one GRM and the default tol: standard errors
     1.6e-3 relative from those at the estimates, 6e-3 for the covariance of a two-GRM fit).
     Evaluating at the estimates does not make them more converged: at the default tol an

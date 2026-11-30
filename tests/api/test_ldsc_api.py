@@ -351,8 +351,108 @@ def test_partitioned_h2_two_annotations():
     assert np.allclose(rm.cat, rm.coef * rm.M) and np.allclose(rm.M_prop, rm.M / rm.M.sum())
     assert np.allclose(rm.enrichment, rm.prop / rm.M_prop)
     names = [e.name for e in rm.table()]
-    for nm in ('h2_base', 'h2_bin', 'prop_bin', 'enrichment_bin', 'coef_bin'):
+    for nm in ('h2[base]', 'h2[bin]', 'prop[bin]', 'enrichment[bin]', 'coef[bin]'):
         assert nm in names
+    e = rm.get('h2', 'bin')
+    assert e.label == 'bin' and e.param == 'h2' and e.estimate == rm.cat[1]
+    assert [x.name for x in L.table()][:3] == ['M[base]', 'M_5_50[base]', 'mean_l2[base]']
+    assert L.get('M_5_50', 'bin').estimate == L.M_5_50[1]
+
+
+def test_annotation_named_liab_does_not_collide():
+    """An annotation called "liab" is a label, so h2[liab] and h2_liab are distinct."""
+    G, z, n, m = _simulate(11, n=1500, m=3000)
+    rng = np.random.default_rng(5)
+    A = np.c_[np.ones(m), rng.random(m) < 0.3]
+    L = ldsc.ld_scores(G, 50, annot=A, names=['liab', 'h2'], chunk=1)
+    W = ldsc.ld_scores(G, 50, chunk=1)
+    ref = ldsc.LDSCReference.from_arrays(L.l2, W.l2[:, 0], L.M, names=L.names)
+    r = ldsc.h2(z, n, ref, n_blocks=30, samp_prev=0.5, pop_prev=0.1, warn_small=False)
+    names = [x.name for x in r.table()]
+    assert len(set(names)) == len(names)
+    for nm in ('h2_liab', 'h2[liab]', 'h2[h2]', 'prop[liab]', 'coef[h2]', 'enrichment[liab]'):
+        assert nm in names, nm
+    assert r.get('h2_liab').estimate == r.h2_liab and r.get('h2_liab').label is None
+    assert r.get('h2', 'liab').estimate == r.cat[0] and r.get('h2', 'h2').estimate == r.cat[1]
+    d = r.to_dict()
+    assert d['estimate.h2_liab'] == r.h2_liab and d['estimate.h2[liab]'] == r.cat[0]
+    assert d['estimate.h2'] == r.h2
+
+
+def test_ld_scores_by_chromosome():
+    """chrom= equals one call per chromosome, assembled in input order; chromosomes
+    interleaved in the input, coordinates restarting on each; Bed / packed / dense agree."""
+    rng = np.random.default_rng(21)
+    n, m = 60, 90
+    G = _ld_genotypes(rng, n, m, reset=30, miss=0.01)
+    G[:, 7] = 2                                        # a monomorphic SNP, dropped
+    chrom = np.repeat([1, 2, 3], 30)
+    pos = np.tile(np.arange(30) * 0.1, 3)
+    annot = np.c_[np.ones(m), rng.random(m) < 0.4]
+    # a permutation that interleaves the chromosomes but keeps each one in order
+    perm = np.argsort(np.arange(m) % 30 * 3 + np.repeat([0, 1, 2], 30), kind='stable')
+    for geno_form in ('dense', 'bed'):
+        if geno_form == 'dense':
+            g_all = G[:, perm]
+        else:
+            g_all = Bed.from_dosage(G[:, perm])
+        c = chrom[perm]
+        co = pos[perm]
+        a = annot[perm]
+        r = ldsc.ld_scores(g_all, 0.45, coords=co, annot=a, names=['a', 'b'], chrom=c,
+                           chunk=1)
+        want = np.full((m, 2), np.nan)
+        M = M5 = 0
+        n_snp = 0
+        for ch in (1, 2, 3):
+            idx = np.nonzero(c == ch)[0]
+            sub = G[:, perm][:, idx]
+            one = ldsc.ld_scores(sub, 0.45, coords=co[idx], annot=a[idx], names=['a', 'b'],
+                                 chunk=1)
+            want[idx] = one.l2
+            M, M5, n_snp = M + one.M, M5 + one.M_5_50, n_snp + one.n_snp
+            assert np.allclose(r.maf[idx], one.maf, rtol=0, atol=1e-12, equal_nan=True)
+            assert np.array_equal(r.kept[idx], one.kept)
+        assert np.allclose(r.l2, want, rtol=0, atol=1e-10, equal_nan=True)   # Bed: rounding
+        assert np.array_equal(np.isnan(r.l2), np.isnan(want))
+        assert np.array_equal(r.M, M) and np.array_equal(r.M_5_50, M5) and r.n_snp == n_snp
+        assert r.n_snp == m - 1 and r.names == ['a', 'b']
+        assert np.isnan(r.l2[np.nonzero(perm == 7)[0][0]]).all()
+    # windows never cross chromosomes: with one coordinate system running on, a plain call
+    # would reach into the neighbour, the chrom call must not
+    flat = ldsc.ld_scores(G, 100.0, coords=np.arange(m, dtype=float), chrom=chrom, chunk=1)
+    sep = ldsc.ld_scores(G[:, :30], 100.0, coords=np.arange(30, dtype=float), chunk=1)
+    assert np.array_equal(flat.l2[:30], sep.l2, equal_nan=True)
+    assert flat.max_window_snps <= 30
+    # packed tuple input, and the default coordinate (index within the chromosome)
+    pk = Bed.from_dosage(G)
+    t = ldsc.ld_scores((pk.packed, pk.n), 5, chrom=chrom, chunk=1)
+    d = ldsc.ld_scores(G, 5, chrom=chrom, chunk=1)
+    assert np.allclose(t.l2, d.l2, rtol=0, atol=1e-10, equal_nan=True)
+    assert np.allclose(d.l2[30:60], ldsc.ld_scores(G[:, 30:60], 5, chunk=1).l2, rtol=0,
+                       atol=1e-10, equal_nan=True)
+    # annotation DataFrame names, and a bad chrom length
+    df = pd.DataFrame(annot, columns=['u', 'v'])
+    assert ldsc.ld_scores(G, 5, annot=df, chrom=chrom).names == ['u', 'v']
+    try:
+        ldsc.ld_scores(G, 5, chrom=chrom[:-1])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('accepted a short chrom')
+
+
+def test_small_panel_warning():
+    G, z, n, m = _simulate(12, n=1000, m=2000)
+    L = ldsc.ld_scores(G, 50, chunk=1)
+    ref = ldsc.LDSCReference.from_arrays(L.l2, L.l2[:, 0], L.M_5_50)
+    warn = 'WARNING: number of SNPs less than 200k; this is almost always bad.'
+    assert warn in ldsc.h2(z, n, ref, n_blocks=20).messages
+    assert warn in ldsc.h2(z, n, ref, n_blocks=20, warn_small=True).messages
+    assert warn not in ldsc.h2(z, n, ref, n_blocks=20, warn_small=False).messages
+    z2 = z[::-1].copy()
+    assert warn in ldsc.rg(z, n, z2, n, ref, n_blocks=20).messages
+    assert warn not in ldsc.rg(z, n, z2, n, ref, n_blocks=20, warn_small=False).messages
 
 
 # --------------------------------------------------------------------------

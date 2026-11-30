@@ -30,8 +30,9 @@ LD Scores (`ld_scores`)
     in `l2` and False in `kept`; they take no part in anyone's LD Score.
   * Window: SNP k is in SNP j's window when |coords[k] - coords[j]| <= window.  With
     coords=None the coordinate is the SNP's index among the KEPT SNPs (as
-    --ld-wind-snps), not among the input SNPs.  Coordinates must be non-decreasing: run
-    one call per chromosome.
+    --ld-wind-snps), not among the input SNPs.  Coordinates must be non-decreasing; pass
+    `chrom` to have each chromosome computed separately (windows never cross chromosomes),
+    otherwise call once per chromosome.
   * chunk: LDSC does not use the exact window.  It walks the SNPs in chunks of `chunk`
     (default 50, --chunk-size) and pairs each chunk with ceil(w / chunk) * chunk SNPs to
     its left, where w is the window size in SNPs at the chunk's first SNP; the first
@@ -140,7 +141,8 @@ class LDScoreResult(Result):
     window, chunk: as given; max_window_snps: the largest window, in kept SNPs (the SNP
     itself included), before the chunk rounding.
 
-    table(): "M_<name>", "M_5_50_<name>", "mean_l2_<name>" (se NaN)."""
+    table(): "M[<name>]", "M_5_50[<name>]", "mean_l2[<name>]" (se NaN); the annotation
+    name is the `label` of each estimate, so any name is safe."""
     l2: np.ndarray
     M: np.ndarray
     M_5_50: np.ndarray
@@ -156,10 +158,10 @@ class LDScoreResult(Result):
 
     def _params(self):
         for k, nm in enumerate(self.names):
-            yield 'M_' + nm, None, (), self.M[k], None
-            yield 'M_5_50_' + nm, None, (), self.M_5_50[k], None
+            yield 'M', nm, (), self.M[k], None
+            yield 'M_5_50', nm, (), self.M_5_50[k], None
             col = self.l2[self.kept, k]
-            yield 'mean_l2_' + nm, None, (), float(np.mean(col)) if len(col) else math.nan, None
+            yield 'mean_l2', nm, (), float(np.mean(col)) if len(col) else math.nan, None
 
 
 def _bedfile(geno, keep, maf_min, n_threads, say):
@@ -195,7 +197,7 @@ def _bedfile(geno, keep, maf_min, n_threads, say):
 
 
 def ld_scores(geno, window, coords=None, annot=None, chunk=50, maf_min=None, keep=None,
-              n_threads=1, names=None):
+              n_threads=1, names=None, chrom=None):
     """LD Scores (`falconer ldsc --l2`) from genotypes in memory.
 
     geno: one of
@@ -205,7 +207,8 @@ def ld_scores(geno, window, coords=None, annot=None, chunk=50, maf_min=None, kee
       * a tuple (packed, n): (m, ceil(n/4)) uint8 in PLINK's SNP-major 2-bit layout.
     window: window half-width in the units of `coords` (cM for --ld-wind-cm, base pairs
       for --ld-wind-kb x 1000); with coords=None, in SNPs (--ld-wind-snps).
-    coords: (m,) non-decreasing coordinates, or None for the kept-SNP index.
+    coords: (m,) non-decreasing coordinates, or None for the kept-SNP index.  Without
+      `chrom` they must be non-decreasing over all SNPs; with it, within each chromosome.
     annot: None (one LD Score), or an (m,) / (m, k) annotation matrix (or DataFrame, whose
       column names become the names) in the input's SNP order; l2[j, c] = sum over SNPs i
       in j's window of r^2_ij * annot[i, c].
@@ -215,8 +218,89 @@ def ld_scores(geno, window, coords=None, annot=None, chunk=50, maf_min=None, kee
     n_threads: threads of the C kernel and BLAS (None: leave the process settings).
     names: annotation names (default: DataFrame columns, else "L2" for one unannotated
       score, else "CAT_<i>").
+    chrom: None, or an (m,) array of chromosome labels.  Each chromosome is then computed
+      separately, so windows never cross chromosomes and `coords` (or the kept-SNP index,
+      counted within the chromosome) need only be non-decreasing within one; the SNPs of a
+      chromosome need not be adjacent in the input.  l2, maf and kept are assembled in the
+      input order, M and M_5_50 are summed over chromosomes, n_snp is summed,
+      max_window_snps is the largest, and `messages` are those of each chromosome
+      prefixed by its label.
 
     Returns an LDScoreResult whose rows follow the input SNP order."""
+    if chrom is None:
+        return _ld_scores_one(geno, window, coords, annot, chunk, maf_min, keep, n_threads,
+                              names)
+    return _ld_scores_by_chrom(geno, window, coords, annot, chunk, maf_min, keep, n_threads,
+                               names, chrom)
+
+
+def _take_snps(geno, idx):
+    '''The SNPs idx of geno, as something _bedfile accepts.'''
+    if isinstance(geno, tuple):
+        return np.asarray(geno[0])[idx], geno[1]
+    if hasattr(geno, 'packed') and hasattr(geno, 'n'):
+        return np.asarray(geno.packed)[idx], int(geno.n)
+    return np.asarray(geno)[:, idx]
+
+
+def _ld_scores_by_chrom(geno, window, coords, annot, chunk, maf_min, keep, n_threads, names,
+                        chrom):
+    chrom = np.asarray(chrom)
+    if chrom.ndim != 1:
+        raise ValueError('chrom must be a 1-d array with one label per SNP')
+    m = len(chrom)
+    if names is None and hasattr(annot, 'columns'):
+        names = [str(x) for x in annot.columns]
+    if annot is not None:
+        annot = np.asarray(annot)
+        if annot.shape[:1] != (m,):
+            raise ValueError('annot must have one row per SNP (%d)' % m)
+    if coords is not None:
+        coords = np.asarray(coords, dtype=np.float64)
+        if coords.shape != (m,):
+            raise ValueError('coords must have one entry per SNP (%d)' % m)
+    labels, first = np.unique(chrom, return_index=True)
+    labels = labels[np.argsort(first)]                        # order of first appearance
+    t0 = time.perf_counter()
+    parts = []
+    for lab in labels:
+        idx = np.nonzero(chrom == lab)[0]
+        g = _take_snps(geno, idx)
+        if isinstance(g, tuple):
+            n_geno_snps = np.shape(g[0])[0]
+        else:
+            n_geno_snps = g.shape[1]
+        if n_geno_snps != len(idx):
+            raise ValueError('chrom must have one label per SNP of geno')
+        try:
+            parts.append((idx, _ld_scores_one(
+                g, window, None if coords is None else coords[idx],
+                None if annot is None else annot[idx], chunk, maf_min, keep, n_threads, names)))
+        except ValueError as e:
+            raise ValueError('chromosome %s: %s' % (lab, e))
+    r0 = parts[0][1]
+    l2 = np.full((m, r0.l2.shape[1]), np.nan)
+    maf = np.full(m, np.nan)
+    kept = np.zeros(m, dtype=bool)
+    msgs, timing = [], {}
+    for idx, r in parts:
+        l2[idx], maf[idx], kept[idx] = r.l2, r.maf, r.kept
+    lab_s = [str(x) for x in labels]
+    for lab, (idx, r) in zip(lab_s, parts):
+        msgs.extend('chromosome %s: %s' % (lab, x) for x in r.messages)
+        for k, v in r.timing.items():
+            timing[k] = timing.get(k, 0.0) + v
+    timing['total'] = time.perf_counter() - t0
+    return LDScoreResult(
+        l2=l2, M=sum(r.M for _, r in parts), M_5_50=sum(r.M_5_50 for _, r in parts),
+        maf=maf, kept=kept, names=list(r0.names), n_indiv=r0.n_indiv,
+        n_snp=sum(r.n_snp for _, r in parts), window=float(window), chunk=r0.chunk,
+        max_window_snps=max(r.max_window_snps for _, r in parts), messages=msgs, timing=timing,
+        diagnostics=dict(r0.diagnostics, n_input_snps=int(m), chromosomes=lab_s))
+
+
+def _ld_scores_one(geno, window, coords=None, annot=None, chunk=50, maf_min=None, keep=None,
+              n_threads=1, names=None):
     L = _fl('ldscore')
     msgs, timing = [], {}
     t0 = time.perf_counter()
@@ -238,8 +322,8 @@ def ld_scores(geno, window, coords=None, annot=None, chunk=50, maf_min=None, kee
             if not np.all(np.isfinite(c)):
                 raise ValueError('coords must be finite')
             if np.any(np.diff(c) < 0):
-                raise ValueError('coords must be non-decreasing (compute LD Scores one '
-                                 'chromosome at a time)')
+                raise ValueError('coords must be non-decreasing (pass chrom= to compute LD '
+                                 'Scores one chromosome at a time)')
         block_left = L.get_block_lefts(c, window)
         max_w = int(np.max(np.arange(bf.m) - block_left)) + 1 if bf.m else 0
         if bf.m and block_left[-1] == 0:
@@ -359,7 +443,7 @@ class LDSCReference(object):
             self.m, self.cnames, self.M_annot.ravel().tolist(), int(self.has_w.sum()))
 
 
-def _select(ref, rows, arrays, msgs):
+def _select(ref, rows, arrays, msgs, warn_small=True):
     '''Reference rows (ascending) used by a trait and its arrays aligned to them, dropping
     SNPs with a non-finite value, no LD Score or no weight.'''
     m = ref.m
@@ -414,7 +498,7 @@ def _select(ref, rows, arrays, msgs):
     if not ok.all():
         pos = pos[ok]
         out = [v[ok] for v in out]
-    if len(pos) < 200000:
+    if warn_small and len(pos) < 200000:
         msgs.append('WARNING: number of SNPs less than 200k; this is almost always bad.')
     return np.ascontiguousarray(pos), [np.ascontiguousarray(v) for v in out]
 
@@ -460,8 +544,9 @@ class H2Result(Result):
     twostep_filtered (SNPs above the cutoff, or None).  fit: the regressions.Hsq object.
 
     table(): "h2", "intercept", "ratio" (free intercept only), "h2_liab" (with
-    prevalences), "mean_chisq", "lambda_gc", and with k > 1 "h2_<name>", "prop_<name>",
-    "enrichment_<name>", "coef_<name>"."""
+    prevalences), "mean_chisq", "lambda_gc", and with k > 1 "h2[<name>]", "prop[<name>]",
+    "enrichment[<name>]", "coef[<name>]" (the annotation name is the estimate's `label`, so
+    an annotation called "liab" cannot be mistaken for "h2_liab")."""
     h2: float
     h2_se: float
     intercept: float
@@ -506,10 +591,10 @@ class H2Result(Result):
         yield 'lambda_gc', None, (), self.lambda_gc, None
         if len(self.names) > 1:
             for i, nm in enumerate(self.names):
-                yield 'h2_' + nm, None, (), self.cat[i], self.cat_se[i]
-                yield 'prop_' + nm, None, (), self.prop[i], self.prop_se[i]
-                yield 'enrichment_' + nm, None, (), self.enrichment[i], None
-                yield 'coef_' + nm, None, (), self.coef[i], self.coef_se[i]
+                yield 'h2', nm, (), self.cat[i], self.cat_se[i]
+                yield 'prop', nm, (), self.prop[i], self.prop_se[i]
+                yield 'enrichment', nm, (), self.enrichment[i], None
+                yield 'coef', nm, (), self.coef[i], self.coef_se[i]
 
 
 def _h2_result(h, names, n_snp, two_step, chisq_max, P=None, K=None, messages=None,
@@ -541,7 +626,7 @@ def _h2_result(h, names, n_snp, two_step, chisq_max, P=None, K=None, messages=No
 
 
 def h2(z, N, ref, rows=None, *, n_blocks=200, intercept=None, two_step='auto',
-       chisq_max='auto', samp_prev=None, pop_prev=None, n_threads=1):
+       chisq_max='auto', samp_prev=None, pop_prev=None, n_threads=1, warn_small=True):
     """SNP heritability by LD Score regression (`falconer ldsc --h2`) on aligned arrays.
 
     z, N: Z scores and sample sizes, either (m,) arrays in the reference's SNP order, or
@@ -556,6 +641,8 @@ def h2(z, N, ref, rows=None, *, n_blocks=200, intercept=None, two_step='auto',
     samp_prev, pop_prev: sample and population prevalence for the liability scale
       (--samp-prev / --pop-prev).
     n_threads: threads (None: leave the process settings).
+    warn_small: add the command line's "number of SNPs less than 200k" warning to `messages`
+      when fewer than 200k SNPs are used (default); False leaves the line out.
 
     Returns an H2Result (see its docstring for the fields)."""
     S = _fl('sumstats')
@@ -564,7 +651,7 @@ def h2(z, N, ref, rows=None, *, n_blocks=200, intercept=None, two_step='auto',
         raise ValueError('Must set both or neither of samp_prev and pop_prev.')
     msgs = []
     t0 = time.perf_counter()
-    pos, (Z, Nv) = _select(ref, rows, (z, N), msgs)
+    pos, (Z, Nv) = _select(ref, rows, (z, N), msgs, warn_small)
     lines = _Lines(msgs)
     with _threads(n_threads):
         h = S.fit_h2(ref, pos, Z, Nv, n_blocks, None if intercept is None else float(intercept),
@@ -624,20 +711,27 @@ class RGResult(Result):
 
 
 def rg(z1, N1, z2, N2, ref, rows=None, *, n_blocks=200, intercepts=(None, None, None),
-       two_step='auto', chisq_max=None, h2_cache=None, keys=None, n_threads=1):
+       two_step='auto', chisq_max=None, h2_cache=None, keys=None, n_threads=1, warn_small=True):
     """Genetic correlation by LD Score regression (`falconer ldsc --rg`) on aligned arrays.
 
     z1, N1, z2, N2: as z, N of h2(); z2 must count the same allele as z1 (no allele
       check).  A SNP is used when all four values are finite.
     ref, rows: as for h2().
     intercepts: (h2 intercept of trait 1, of trait 2, gencov intercept); None = free.
-      --no-intercept is (1, 1, 0).
+      --no-intercept is (1, 1, 0), which is right only when the two samples do not overlap
+      and nothing confounds the statistics.  The genetic covariance intercept is the
+      phenotypic correlation times N_s / sqrt(N1 N2), N_s being the number of individuals
+      in both samples, so 0 is right only for samples with no overlap; the two h2
+      intercepts are 1 only without confounding (such as stratification or cryptic
+      relatedness).  With overlapping samples leave the gencov intercept free (None) or
+      fix it at that value.
     two_step: a cutoff, None, or 'auto' = None (the command line uses the two-step
       estimator for --rg only when --two-step is given).
     chisq_max: None (default) or c: drops SNPs with z1^2 z2^2 >= c^2.
     h2_cache, keys: a dict and one hashable per trait (e.g. trait indices): reuses each
       trait's h2 fit across pairs on the same SNPs and settings (--rg-all-pairs does this).
     n_threads: threads (None: leave the process settings).
+    warn_small: as for h2().
 
     Returns an RGResult (see its docstring for the fields)."""
     S = _fl('sumstats')
@@ -653,7 +747,7 @@ def rg(z1, N1, z2, N2, ref, rows=None, *, n_blocks=200, intercepts=(None, None, 
         raise ValueError('h2_cache needs keys: one hashable per trait')
     msgs = []
     t0 = time.perf_counter()
-    pos, (Z1, Nv1, Z2, Nv2) = _select(ref, rows, (z1, N1, z2, N2), msgs)
+    pos, (Z1, Nv1, Z2, Nv2) = _select(ref, rows, (z1, N1, z2, N2), msgs, warn_small)
     if two_step is not None:
         msgs.append('Using two-step estimator with cutoff at {M}.'.format(M=two_step))
     with _threads(n_threads):

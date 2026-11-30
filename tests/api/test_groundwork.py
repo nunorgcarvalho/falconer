@@ -17,7 +17,7 @@ if ROOT not in sys.path:
 import numpy as np  # noqa: E402
 
 from falconer.geno import Bed  # noqa: E402
-from falconer.results import Estimate, Result  # noqa: E402
+from falconer.results import Estimate, Result, estimate_name  # noqa: E402
 from falconer.threads import blas_threads  # noqa: E402
 
 
@@ -136,9 +136,11 @@ class _Toy(Result):
     _dict_exclude = ('big',)
 
     def _params(self):
-        yield 'h2', self.h2, self.h2_se
+        yield 'h2', None, (), self.h2, self.h2_se
         for i, v in enumerate(self.var, 1):
-            yield 'var_%d' % i, v, None
+            yield 'var', 'grm %d' % i, (), v, None
+        yield 'rg', 'snp', ('edu', 'income'), 0.5, 0.1
+        yield 'var_e', None, 'edu', 1.0, None
 
 
 def test_result_views():
@@ -147,17 +149,51 @@ def test_result_views():
              messages=['line'], timing={'fit': 0.5}, diagnostics={'solver': 'direct', 'n': np.int64(3),
                                                                   'obj': object()})
     t = r.table()
-    assert t[0] == Estimate('h2', 0.25, t[0].se) and math.isnan(t[0].se)
-    assert [e.name for e in t] == ['h2', 'var_1', 'var_2'] and math.isnan(t[2].estimate)
-    assert all(isinstance(e.estimate, float) for e in t)
+    assert t[0][:3] == ('h2', 0.25, t[0].se) and math.isnan(t[0].se)
+    assert t[0] == Estimate('h2', 0.25, t[0].se, 'h2', None, ())
+    assert [e.name for e in t] == ['h2', 'var[grm 1]', 'var[grm 2]', 'rg[snp](edu,income)', 'var_e(edu)']
+    assert math.isnan(t[2].estimate)
+    assert all(isinstance(e.estimate, float) and isinstance(e.se, float) for e in t)
+    assert t[1].param == 'var' and t[1].label == 'grm 1' and t[1].traits == ()
+    assert t[3].traits == ('edu', 'income') and t[4].traits == ('edu',)
     d = r.to_dict()
     assert 'big' not in d and 'diagnostics.obj' not in d
     assert d['h2'] == 0.25 and d['var'][0] == 1.0 and math.isnan(d['var'][1])
     assert d['timing.fit'] == 0.5 and d['diagnostics.solver'] == 'direct' and d['diagnostics.n'] == 3
     assert d['sub.h2'] == 0.1 and d['sub.var'] == [2.0] and d['messages'] == ['line']
+    assert d['estimate.var[grm 1]'] == 1.0 and math.isnan(d['se.var[grm 1]'])
+    assert d['estimate.rg[snp](edu,income)'] == 0.5 and d['se.rg[snp](edu,income)'] == 0.1
+    assert d['sub.estimate.h2'] == 0.1 and d['sub.se.h2'] == 0.01
     assert not any(isinstance(v, dict) for v in d.values())
     json.loads(json.dumps(d))                       # JSON-safe (NaN allowed)
 
+
+def test_estimate_names():
+    assert estimate_name('h2') == 'h2'
+    assert estimate_name('h2_liab') == 'h2_liab'
+    assert estimate_name('var', 'snp') == 'var[snp]'
+    assert estimate_name('h2', 'coding') == 'h2[coding]'
+    assert estimate_name('rg', 'snp', ('edu', 'income')) == 'rg[snp](edu,income)'
+    assert estimate_name('var_e', None, 'edu') == 'var_e(edu)'
+    # any string is a legal label, and a label never collides with a reserved name
+    assert estimate_name('h2', 'liab') == 'h2[liab]' != estimate_name('h2_liab')
+    assert estimate_name('var', 'e') == 'var[e]' != estimate_name('var_e')
+    assert estimate_name('h2', '') == 'h2[]' != estimate_name('h2')
+
+
+def test_result_get():
+    r = _Toy(0.25, 0.05, np.array([1.0, 2.0]))
+    assert r.get('h2') == r.table()[0]
+    assert r.get('var', 'grm 2').estimate == 2.0
+    assert r.get('rg', 'snp', ('edu', 'income')).se == 0.1
+    assert r.get('var_e', traits='edu').estimate == 1.0         # one trait may be given as a string
+    for bad in (('var',), ('var', 'grm 3'), ('rg', 'snp', ('income', 'edu')), ('var_e',), ('h2', 'h2')):
+        try:
+            r.get(*bad)
+        except KeyError:
+            pass
+        else:
+            raise AssertionError('found %r' % (bad,))
 
 if __name__ == '__main__':
     n_ok = 0

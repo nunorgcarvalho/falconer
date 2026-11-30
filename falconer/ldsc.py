@@ -156,10 +156,10 @@ class LDScoreResult(Result):
 
     def _params(self):
         for k, nm in enumerate(self.names):
-            yield 'M_' + nm, self.M[k], None
-            yield 'M_5_50_' + nm, self.M_5_50[k], None
+            yield 'M_' + nm, None, (), self.M[k], None
+            yield 'M_5_50_' + nm, None, (), self.M_5_50[k], None
             col = self.l2[self.kept, k]
-            yield 'mean_l2_' + nm, float(np.mean(col)) if len(col) else math.nan, None
+            yield 'mean_l2_' + nm, None, (), float(np.mean(col)) if len(col) else math.nan, None
 
 
 def _bedfile(geno, keep, maf_min, n_threads, say):
@@ -496,20 +496,20 @@ class H2Result(Result):
     _dict_exclude = ('delete_values', 'part_delete_values', 'intercept_delete_values', 'fit')
 
     def _params(self):
-        yield 'h2', self.h2, self.h2_se
-        yield 'intercept', self.intercept, self.intercept_se
+        yield 'h2', None, (), self.h2, self.h2_se
+        yield 'intercept', None, (), self.intercept, self.intercept_se
         if not self.intercept_constrained:
-            yield 'ratio', self.ratio, self.ratio_se
+            yield 'ratio', None, (), self.ratio, self.ratio_se
         if not math.isnan(self.h2_liab):
-            yield 'h2_liab', self.h2_liab, self.h2_liab_se
-        yield 'mean_chisq', self.mean_chisq, None
-        yield 'lambda_gc', self.lambda_gc, None
+            yield 'h2_liab', None, (), self.h2_liab, self.h2_liab_se
+        yield 'mean_chisq', None, (), self.mean_chisq, None
+        yield 'lambda_gc', None, (), self.lambda_gc, None
         if len(self.names) > 1:
             for i, nm in enumerate(self.names):
-                yield 'h2_' + nm, self.cat[i], self.cat_se[i]
-                yield 'prop_' + nm, self.prop[i], self.prop_se[i]
-                yield 'enrichment_' + nm, self.enrichment[i], None
-                yield 'coef_' + nm, self.coef[i], self.coef_se[i]
+                yield 'h2_' + nm, None, (), self.cat[i], self.cat_se[i]
+                yield 'prop_' + nm, None, (), self.prop[i], self.prop_se[i]
+                yield 'enrichment_' + nm, None, (), self.enrichment[i], None
+                yield 'coef_' + nm, None, (), self.coef[i], self.coef_se[i]
 
 
 def _h2_result(h, names, n_snp, two_step, chisq_max, P=None, K=None, messages=None,
@@ -615,12 +615,12 @@ class RGResult(Result):
     _dict_exclude = ('gencov_delete_values', 'fit')
 
     def _params(self):
-        yield 'rg', self.rg, self.rg_se
-        yield 'gencov', self.gencov, self.gencov_se
-        yield 'gencov_intercept', self.gencov_intercept, self.gencov_intercept_se
+        yield 'rg', None, (), self.rg, self.rg_se
+        yield 'gencov', None, (), self.gencov, self.gencov_se
+        yield 'gencov_intercept', None, (), self.gencov_intercept, self.gencov_intercept_se
         for k, h in (('h2_1', self.h2_1), ('h2_2', self.h2_2)):
-            yield k, h.h2, h.h2_se
-            yield k + '_intercept', h.intercept, h.intercept_se
+            yield k, None, (), h.h2, h.h2_se
+            yield k + '_intercept', None, (), h.intercept, h.intercept_se
 
 
 def rg(z1, N1, z2, N2, ref, rows=None, *, n_blocks=200, intercepts=(None, None, None),

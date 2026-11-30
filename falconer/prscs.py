@@ -246,8 +246,8 @@ class PrscsResult(Result):
         tags = {'ld': 'g', 'trait': 't', 'phi': 'k'}
         for idx in np.ndindex(phi_est.shape):
             sfx = ''.join('_%s%d' % (tags[ax], i + 1) for ax, i in zip(self.chain_axes, idx))
-            yield 'phi' + sfx, float(phi_est[idx]), None
-            yield 'sigma' + sfx, float(sigma_est[idx]), None
+            yield 'phi' + sfx, None, (), float(phi_est[idx]), None
+            yield 'sigma' + sfx, None, (), float(sigma_est[idx]), None
 
 
 def _as_ld_list(ld, mcmc):

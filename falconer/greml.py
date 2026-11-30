@@ -152,16 +152,16 @@ class GremlResult(Result):
         T, K = len(self.traits), len(self.components)
         nv = K + 1
         for p, nm in enumerate(self.names):
-            yield nm, self.var[p], self.var_se[p]
+            yield nm, None, (), self.var[p], self.var_se[p]
         for g in range(T):
             sfx = _sfx(self.traits, g)
             l = self.blocks.index((g, g))
             for i in range(K):
-                yield 'h2_%d%s' % (i + 1, sfx), self.pve[l * nv + i], self.pve_se[l * nv + i]
-            yield 'h2' + sfx, self.h2[g], self.h2_se[g]
+                yield 'h2_%d%s' % (i + 1, sfx), None, (), self.pve[l * nv + i], self.pve_se[l * nv + i]
+            yield 'h2' + sfx, None, (), self.h2[g], self.h2_se[g]
             if K > 1 and self.enrichment is not None:
                 for i in range(K):
-                    yield 'enrich_%d%s' % (i + 1, sfx), self.enrichment[l * nv + i], self.enrichment_se[l * nv + i]
+                    yield 'enrich_%d%s' % (i + 1, sfx), None, (), self.enrichment[l * nv + i], self.enrichment_se[l * nv + i]
         if self.rg is not None:
             for g, k in self.blocks:
                 if g == k:
@@ -169,20 +169,20 @@ class GremlResult(Result):
                 sfx = _sfx(self.traits, k, g)
                 for i in range(K + 2):
                     lab = str(i + 1) if i < K else ('e' if i == K else 'g')
-                    yield 'rg_%s%s' % (lab, sfx), self.rg[i, g, k], self.rg_se[i, g, k]
+                    yield 'rg_%s%s' % (lab, sfx), None, (), self.rg[i, g, k], self.rg_se[i, g, k]
         if self.h2_liab is not None:
             for g in range(T):
                 if not np.isfinite(self.h2_liab[g, K]):
                     continue
                 sfx = _sfx(self.traits, g)
                 for i in range(K):
-                    yield 'h2_liab_%d%s' % (i + 1, sfx), self.h2_liab[g, i], self.h2_liab_se[g, i]
-                yield 'h2_liab' + sfx, self.h2_liab[g, K], self.h2_liab_se[g, K]
+                    yield 'h2_liab_%d%s' % (i + 1, sfx), None, (), self.h2_liab[g, i], self.h2_liab_se[g, i]
+                yield 'h2_liab' + sfx, None, (), self.h2_liab[g, K], self.h2_liab_se[g, K]
         if self.beta is not None:
             for g in range(T):
                 sfx = _sfx(self.traits, g)
                 for j, cn in enumerate(self.covariates):
-                    yield 'beta_%s%s' % (cn, sfx), self.beta[g, j], self.beta_se[g, j]
+                    yield 'beta_%s%s' % (cn, sfx), None, (), self.beta[g, j], self.beta_se[g, j]
 
 
 def _sfx(traits, *gs):

@@ -59,6 +59,19 @@ def _gcta_to_packed(prefix, n):
     return out
 
 
+def _check_symmetric(A, k, tile=1024):
+    '''Raise unless the dense matrix A is symmetric (relative tolerance 1e-5), checked by
+    tiles so that no n x n temporary is made.'''
+    n = A.shape[0]
+    scale = 0.0
+    for j0 in range(0, n, tile):
+        scale = max(scale, float(np.max(np.abs(A[:, j0:j0 + tile]))) if n else 0.0)
+    for j0 in range(0, n, tile):
+        d = np.max(np.abs(A[:, j0:j0 + tile] - A[j0:j0 + tile, :].T)) if n else 0.0
+        if d > 1e-5 * max(scale, 1e-300):
+            raise ValueError('GRM %d is not symmetric (max |A - A\'| = %g)' % (k, d))
+
+
 class GRMSet(object):
     '''K GRMs restricted to (and ordered as) the analysis individuals.
 
@@ -103,6 +116,60 @@ class GRMSet(object):
         self.K = len(self.G)
         self.wt = np.array(wt, dtype=np.float64)
         self._ptrs = kernel.ptr_array(self.G)
+
+    @classmethod
+    def from_arrays(cls, grms, wt=None, names=None, n_threads=1, ids=None):
+        '''A GRMSet from matrices in memory, no files.  grms: list of K symmetric (n, n)
+        arrays, or of packed lower triangles (float32, column by column, length n(n+1)/2: the
+        body of an MPH .grm.bin).  wt: (K,) normalisers, default 1; the GRM in the model is
+        grms[k] / wt[k].  Only the lower triangle of a dense matrix is read; a matrix that
+        is not symmetric is an error.  Stored in single precision, as GRMs read from files.
+        The matrices need not be positive semi-definite (see falconer.greml).'''
+        if not isinstance(grms, (list, tuple)):
+            grms = [grms]
+        G, n = [], None
+        for k, A in enumerate(grms):
+            A = np.asarray(A)
+            if A.ndim == 2:
+                m = A.shape[0]
+                if A.shape != (m, m):
+                    raise ValueError('GRM %d is not square: %s' % (k, A.shape))
+                _check_symmetric(A, k)
+                g = np.empty(m * (m + 1) // 2, dtype=np.float32)
+                off = 0
+                for j in range(m):                       # column j, rows j..m-1
+                    g[off:off + m - j] = A[j:, j]
+                    off += m - j
+            elif A.ndim == 1:
+                m = int(round((np.sqrt(8 * len(A) + 1) - 1) / 2))
+                if m * (m + 1) // 2 != len(A):
+                    raise ValueError('GRM %d: a packed triangle needs n(n+1)/2 values, got %d' % (k, len(A)))
+                g = np.ascontiguousarray(A, dtype=np.float32)
+            else:
+                raise ValueError('GRM %d must be an (n, n) matrix or a packed triangle' % k)
+            if n is not None and m != n:
+                raise ValueError('the GRMs differ in size (%d and %d individuals)' % (n, m))
+            if not np.all(np.isfinite(g)):
+                raise ValueError('GRM %d has missing or infinite values' % k)
+            n = m
+            G.append(g)
+        if not G:
+            raise ValueError('no GRMs given')
+        self = cls.__new__(cls)
+        self.lib = kernel.load()
+        self.nt = int(n_threads) if n_threads else self.lib.fg_max_threads()
+        self.K = len(G)
+        self.names = list(names) if names is not None else ['grm%d' % (k + 1) for k in range(self.K)]
+        if len(self.names) != self.K:
+            raise ValueError('names must have one entry per GRM')
+        self.ids = list(ids) if ids is not None else [str(i) for i in range(n)]
+        self.n = n
+        self.G = G
+        self.wt = np.ones(self.K) if wt is None else np.asarray(wt, dtype=np.float64).reshape(-1)
+        if len(self.wt) != self.K or not np.all(self.wt > 0):
+            raise ValueError('wt must hold one positive normaliser per GRM')
+        self._ptrs = kernel.ptr_array(self.G)
+        return self
 
     def subset(self, idx):
         '''The same GRMs restricted to individuals idx (in that order), gathered in memory:

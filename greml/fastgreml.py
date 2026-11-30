@@ -84,7 +84,7 @@ def main(argv=None):
     import numpy as np
     import pandas as pd
     from scipy.linalg import qr
-    from fastgreml import __version__, inout, linalg
+    from fastgreml import __version__, analysis, inout, linalg
     from fastgreml.grm import GRMSet, DiagGRM, eigen, read_ids
     from fastgreml.reml import Model
 
@@ -167,10 +167,7 @@ def main(argv=None):
         if n < 10:
             raise ValueError('there are <10 individuals in analysis.')
         X, cnames = inout.independent_columns(X, cnames, log)
-        pheno_mean = Y.mean(axis=0)
-        Yc = Y - pheno_mean
-        pheno_sd = np.sqrt((Yc ** 2).mean(axis=0))
-        Ys = Yc / pheno_sd
+        pheno_mean, pheno_sd, Ys = analysis.standardize(Y)
         if events is not None:
             if not np.all((surv_event == 0) | (surv_event == 1)) or np.any(surv_time < 0):
                 raise ValueError('--cox_event needs event indicators coded 0/1 and non-negative times.')
@@ -223,12 +220,7 @@ def main(argv=None):
             Ys_orig, Q_orig = Ys, Q
             Ys = (U.T @ Ys.astype(U.dtype)).astype(np.float64)
             Q = (U.T @ Q.astype(U.dtype)).astype(np.float64)
-        solver = a.solver
-        if solver == 'auto':
-            # exact (no probes) while an explicit inverse is cheap; beyond that Cholesky with
-            # stochastic traces.  'pcg' (no factorisation) is for problems whose factor does
-            # not fit in memory or would take too long.
-            solver = 'direct' if n * T <= 12000 else 'chol'
+        solver = analysis.choose_solver(a.solver, n, T)
         log('Solver: %s%s' % (solver, ' (double precision)' if a.double and solver == 'direct' else ''))
         if mask is None:
             Ym, Qm, Rm = Ys, Q, R
@@ -291,36 +283,16 @@ def main(argv=None):
                                 seconds=time.time() - t_job))
         else:
             if a.init == 'mph':
-                theta0 = np.zeros(model.n_params)
-                for g in range(T):
-                    l = model.var_index[g]
-                    v = vc_init.copy()
-                    if v.sum() > 0:
-                        v *= h2j[g] / v.sum()
-                    theta0[l * nv:l * nv + K] = v
-                    theta0[l * nv + K] = 1 - v.sum()
-                for l, (g, k) in enumerate(model.blocks):
-                    if g != k:
-                        pc = float(Ys[:, g] @ Ys[:, k]) / n
-                        vg = theta0[model.var_index[g] * nv:(model.var_index[g] + 1) * nv]
-                        vk = theta0[model.var_index[k] * nv:(model.var_index[k] + 1) * nv]
-                        theta0[l * nv:(l + 1) * nv] = np.sqrt(vg * vk) * pc
+                theta0 = analysis.mph_start(model, Ys, vc_init, h2j)
             elif a.solver == 'eigen' and T == 1:
-                # one GRM, one trait, in the GRM's eigenbasis: this is the model of the suite's
-                # shared REML (falconer.reml, also used for cis-heritability in fasttwas and
-                # fastmesc).  Its one-dimensional profile search lands on the optimum, so the
-                # iteration below only has to confirm it and supply the standard errors.
-                from falconer import reml as core_reml
-                h, s2, _ = core_reml.profile(Ys[:, 0], Q, grms.s)
-                theta0 = np.array([h * s2, (1.0 - h) * s2])
+                theta0 = analysis.profile_start(Ys[:, 0], Q, grms.s)
                 a.init = 'profile REML'
             else:
                 theta0 = model.he_init()
                 if model.he_fallback:
                     a.init = 'he at the boundary: even genetic / residual split'
-            log('Initial VC values (%s):' % a.init)
-            for l, (g, k) in enumerate(model.blocks):
-                log('[%d]x[%d] = %s' % (g, k, ' '.join('%.5g' % v for v in theta0[l * nv:(l + 1) * nv])))
+            for line in analysis.start_lines(model, theta0, a.init):
+                log(line)
             theta = model.fit(theta0, max_iter=a.num_iterations, tol=tol)
             if sel is not None:
                 model.ev['Pyb'] = model.ev['Pyb'][sel]
@@ -349,82 +321,46 @@ def write_outputs(a, out, model, theta, traits, vc_names, cnames, ids, X, Q, Rq,
                   solver, log):
     import numpy as np
     import pandas as pd
-    from fastgreml import inout
+    from fastgreml import analysis, inout
     T, K, n = model.T, model.K, len(ids)
-    nv = K + 1
-    cov = np.linalg.inv(model.AI)
-    if solver != 'direct' and model.mc_rel is not None:
-        # add the Monte-Carlo error of the trace estimates, as estimated from the probes
-        cov = cov + cov @ np.diag(model.ev['grad_mc_sd'] ** 2) @ cov
-    par, cov_s, pve, pve_var = inout.write_vc(out, model, theta, cov, traits, vc_names, pheno_sd)
-    if T > 1:
-        inout.write_cor(out, model, par, cov_s, traits, vc_names)
-    with open(out + '.mq.iter.csv', 'w') as o:
-        o.write('iter,num_traits,sample_size,num_GRMs,logLL,dLLpred,dogleg_Newton\n')
-        for h in model.history:
-            o.write('%d,%d,%d,%d,%s,%g,%g\n' % (h['iter'], T, n, K, 'NA' if h['logLL'] is None else '%.6g' % h['logLL'],
-                                                 h['dLLpred'], h['dogleg_Newton']))
-    ev = model.ev
-    res = pd.DataFrame(ev['Pyb'] / pheno_sd[None, :], columns=traits)
-    res.insert(0, 'IID', ids)
-    res.to_csv(out + '.mq.py.csv', index=False)
-    # fixed effects: back from the orthonormal basis to the covariates, and to the original units
-    c = Q.shape[1]
-    Rb = np.kron(np.eye(T), np.linalg.inv(Rq))
-    blue = Rb @ (ev['Winv'] @ (ev['SX'].T @ model.y[:, 0]))
-    blue_var = Rb @ ev['Winv'] @ Rb.T
-    adj_mean = np.linalg.solve(X.T @ X, X.T @ np.ones(n))
-    adj_pred = X @ adj_mean
-    shifting = abs(adj_pred.max() - 1.0) < 1e-4 and abs(adj_pred.min() - 1.0) < 1e-4
-    from math import erfc, sqrt
-    with open(out + '.mq.blue.csv', 'w') as o:
-        o.write('trait,covar,blue,se,pval' + ''.join(',%s.%s' % (t, cn) for t in traits for cn in cnames) + '\n')
-        row_scale = np.repeat(pheno_sd, c)
-        for g in range(T):
-            b = blue[g * c:(g + 1) * c].copy()
-            if shifting:
-                b += adj_mean * pheno_mean[g] / pheno_sd[g]
-            for j in range(c):
-                l = g * c + j
-                chi = blue[l] ** 2 / blue_var[l, l]
-                pval = erfc(sqrt(chi) * sqrt(0.5)) if chi > 0 else 1.0
-                o.write('%s,%s,%.8g,%.8g,%.6g,' % (traits[g], cnames[j], b[j] * pheno_sd[g],
-                                                   np.sqrt(blue_var[l, l]) * pheno_sd[g], pval) +
-                        ','.join('%.8g' % v for v in blue_var[l] * row_scale * pheno_sd[g]) + '\n')
-    log('\nVariance components (original units):')
-    for l, (g, k) in enumerate(model.blocks):
-        for i in range(nv):
-            p = l * nv + i
-            log('  %s x %s  %-12s var = %-12.6g se = %-12.6g pve = %.5f (%.5f)' % (
-                traits[g], traits[k], 'err' if i == K else os.path.basename(vc_names[i]), par[p],
-                np.sqrt(cov_s[p, p]), pve[p], np.sqrt(pve_var[p, p])))
-    if model.mc_rel is not None:
-        log('Monte-Carlo error of the estimates (stochastic traces, %d probes): %.2f%% of their '
-            'standard error on average, %.2f%% at most' % (a.num_random_vectors, 100 * model.mc_rel.mean(),
-                                                         100 * model.mc_rel.max()))
-    log('REML iterations: %d (%s)' % (len(model.history), 'converged' if model.converged else 'NOT converged'))
+    prevalence = None
     if a.prevalence:
-        # observed-scale h2 of a 0/1 trait -> liability scale: h2_l = h2_o K^2 (1-K)^2 / (z^2 P (1-P)),
-        # K population prevalence, P sample case fraction, z normal density at the threshold
-        from statistics import NormalDist
         prev = [float(v) for v in a.prevalence.split(',')]
         all_traits = a.trait.split(',')
+        prevalence = [prev[all_traits.index(t)] if len(prev) > 1 else prev[0] for t in traits]
+    s = analysis.summarize(model, theta, X, Q, Rq, pheno_mean, pheno_sd, solver, prevalence)
+    inout.write_vc(out, model, s, traits, vc_names)
+    if T > 1:
+        inout.write_cor(out, model, s, traits, vc_names)
+    with open(out + '.mq.iter.csv', 'w') as o:
+        o.write('iter,num_traits,sample_size,num_GRMs,logLL,dLLpred,dogleg_Newton\n')
+        for h in s['history']:
+            o.write('%d,%d,%d,%d,%s,%g,%g\n' % (h['iter'], T, n, K, 'NA' if h['logLL'] is None else '%.6g' % h['logLL'],
+                                                 h['dLLpred'], h['dogleg_Newton']))
+    res = pd.DataFrame(s['Py'], columns=traits)
+    res.insert(0, 'IID', ids)
+    res.to_csv(out + '.mq.py.csv', index=False)
+    c = len(cnames)
+    with open(out + '.mq.blue.csv', 'w') as o:
+        o.write('trait,covar,blue,se,pval' + ''.join(',%s.%s' % (t, cn) for t in traits for cn in cnames) + '\n')
+        for g in range(T):
+            for j in range(c):
+                o.write('%s,%s,%.8g,%.8g,%.6g,' % (traits[g], cnames[j], s['beta'][g, j], s['beta_se'][g, j],
+                                                   s['beta_p'][g, j]) +
+                        ','.join('%.8g' % v for v in s['beta_cov'][g * c + j]) + '\n')
+    liab = s['liability']
+    if liab is not None:
         with open(out + '.liab.csv', 'w') as o:
             o.write('trait,vc_name,prevalence,sample_case_fraction,h2_observed,h2_liability,se\n')
             for g, t in enumerate(traits):
-                Kp = prev[all_traits.index(t)] if len(prev) > 1 else prev[0]
-                P = float(pheno_mean[g])
-                if not (0 < Kp < 1 and 0 < P < 1):
+                if not np.isfinite(liab['factor'][g]):
                     continue
-                z = NormalDist().pdf(NormalDist().inv_cdf(1 - Kp))
-                fac = Kp ** 2 * (1 - Kp) ** 2 / (z ** 2 * P * (1 - P))
-                l = model.var_index[g]
-                idx = list(range(l * nv, l * nv + K))
-                for name, h, v in [(os.path.basename(vc_names[i]), pve[l * nv + i], pve_var[l * nv + i, l * nv + i])
-                                   for i in range(K)] + [('total', pve[idx].sum(), pve_var[np.ix_(idx, idx)].sum())]:
-                    o.write('%s,%s,%g,%.6g,%.6g,%.6g,%.6g\n' % (t, name, Kp, P, h, h * fac, np.sqrt(v) * fac))
-                log('Liability-scale h2 of %s (prevalence %g): %.5f (se %.5f)' % (
-                    t, Kp, pve[idx].sum() * fac, np.sqrt(pve_var[np.ix_(idx, idx)].sum()) * fac))
+                names = [os.path.basename(vc_names[i]) for i in range(K)] + ['total']
+                for i, name in enumerate(names):
+                    o.write('%s,%s,%g,%.6g,%.6g,%.6g,%.6g\n' % (t, name, liab['prevalence'][g], liab['case_fraction'][g],
+                                                               liab['h2_obs'][g, i], liab['h2'][g, i], liab['se'][g, i]))
+    for line in analysis.report_lines(model, s, traits, vc_names, a.num_random_vectors):
+        log(line)
 
 
 if __name__ == '__main__':

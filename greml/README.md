@@ -107,6 +107,29 @@ against the exact one (about a minute; passes on Linux/x86-64 with MKL and on ma
 without). **Install MKL** (`pip install mkl`)
 or point `FASTGREML_MKL` at a `libmkl_rt.so`: see [BLAS matters](#6-blas-matters).
 
+### From Python, without files
+
+`falconer.greml` runs the same analysis on matrices in memory and returns every number
+the program writes as one record (after `pip install -e .` at the repository root, or with
+the root on `PYTHONPATH`):
+
+```python
+from falconer import greml
+G = greml.GRMSet.from_arrays([K1, K2, K3], n_threads=4)   # (n, n) arrays or packed triangles
+res = greml.fit(G, y, X)              # X without an intercept: fit adds one (the program does not)
+res.table()                           # Estimate('var_1', est, se), ..., ('h2', ...), ('beta_intercept', ...)
+res.var, res.cov, res.pve, res.rg, res.beta, res.history, res.to_dict()
+
+eig = greml.eigen(K)                  # one GRM, many phenotypes: decompose once,
+greml.h2_eigen(y, X, eig=eig)         # then O(n^2) each (the suite's falconer.reml)
+```
+
+The arithmetic after the fit lives in `fastgreml/analysis.py` (`summarize`) and serves
+both; the output files only format it. Indefinite components (an offspring-parent cross
+term) are fitted by `fit`, which only needs the total covariance to be positive definite;
+`eigen` / `h2_eigen` refuse them. See the docstring of `falconer/greml.py`, and
+`tests/api/test_greml_api.py`.
+
 ## What is different from MPH, and why it is faster
 
 MPH is already a careful implementation (Fisher scoring ≡ iterated MINQUE, one

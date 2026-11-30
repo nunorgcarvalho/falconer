@@ -175,8 +175,9 @@ def reml(A, y, X=None, eig=None):
     """REML of y on the kinship A with fixed effects X (an intercept is added).  `eig` =
     (S, U) may be supplied to reuse a decomposition (A is then not used and may be None).
 
-    Returns a dict: vg, ve, vp, se_vg, hsq, hsq_se, logL, logL0, lrt, pval, n.  hsq = 0 (with
-    pval = 0.5) when the maximum is at the boundary."""
+    Returns a dict: vg, ve, vp, se_vg, hsq, hsq_se, logL, logL0, lrt, pval, n, and cov, the
+    2 x 2 sampling covariance of (vg, ve).  hsq = 0 (with pval = 0.5) when the maximum is at
+    the boundary."""
     n = len(y)
     Xf = np.ones((n, 1)) if X is None else np.column_stack([np.ones(n), X])
     S, U = np.linalg.eigh(A) if eig is None else eig
@@ -215,7 +216,7 @@ def reml(A, y, X=None, eig=None):
     se_h = math.sqrt(var_h) if var_h >= 0 else float('nan')
     pval = 0.5 * math.erfc(math.sqrt(0.5 * lrt))
     return dict(vg=vg, ve=ve, vp=vp, se_vg=math.sqrt(max(Vm[0, 0], 0.0)), hsq=hsq, hsq_se=se_h, logL=logL,
-                logL0=logL0, lrt=lrt, pval=pval, n=n)
+                logL0=logL0, lrt=lrt, pval=pval, n=n, cov=Vm)
 
 
 def ratio(eig, y):

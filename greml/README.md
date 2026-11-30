@@ -115,14 +115,21 @@ the root on `PYTHONPATH`):
 
 ```python
 from falconer import greml
-G = greml.GRMSet.from_arrays([K1, K2, K3], n_threads=4)   # (n, n) arrays or packed triangles
-res = greml.fit(G, y, X)              # X without an intercept: fit adds one (the program does not)
-res.table()                           # Estimate('var_1', est, se), ..., ('h2', ...), ('beta_intercept', ...)
+G = greml.GRMSet.from_arrays([K1, K2, K3], wt=snp_counts, n_threads=4)  # (n, n) arrays or packed triangles
+res = greml.fit(G, y, X, grm_names=['common', 'lowfreq', 'rare'])     # X without an intercept: fit adds one
+res.table()                           # Estimate('var[common]', est, se, 'var', 'common', ()), ..., ('h2', ...)
+res.get('h2', 'rare'), res.get('enrichment', 'rare'), res.get('beta', 'intercept')
 res.var, res.cov, res.pve, res.rg, res.beta, res.history, res.to_dict()
 
 eig = greml.eigen(K)                  # one GRM, many phenotypes: decompose once,
 greml.h2_eigen(y, X, eig=eig)         # then O(n^2) each (the suite's falconer.reml)
 ```
+
+Every solver of `fit` runs the AI-REML iterations described below and reports standard
+errors from the average-information matrix; `h2_eigen` (profile search and Newton steps)
+reports the same kind by default (`se='ai'`, or `se='observed'`). Enrichment is reported
+only for GRMs given with their SNP counts (`wt`) and none indefinite. The GRMs and, unless
+`double=True`, the working matrix are single precision: see the docstring of `fit`.
 
 The arithmetic after the fit lives in `fastgreml/analysis.py` (`summarize`) and serves
 both; the output files only format it. Indefinite components (an offspring-parent cross

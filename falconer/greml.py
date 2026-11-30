@@ -305,14 +305,16 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
     Precision.  Do not expect double precision.  The GRMs are always held in single
     precision (float32, about 7 significant digits), and so is the n T x n T working matrix
     (H and its inverse for 'direct', the eigenvectors for 'eigen', the Cholesky
-    preconditioner for 'chol') unless double=True, which only 'direct' and 'eigen' offer.
-    That matrix then takes 4 n^2 T^2 bytes instead of 8 n^2 T^2 (0.58 GB against 1.15 GB at
-    n T = 12000), and the O(n^3) steps run about twice as fast.  Estimates and standard
-    errors usually agree with a double-precision fit to 4 to 6 significant digits, far
-    inside their sampling error.  It can matter when H is ill-conditioned (h2 near 1,
-    near-duplicate individuals, nearly collinear GRMs), when comparing with other software
-    beyond those digits, and for log-likelihoods, whose rounding error grows with n, when
-    two nested fits differ little; use double=True there.
+    preconditioner for 'chol', the blocks of H for 'pcg') unless double=True, which only
+    'direct' and 'eigen' offer.  That matrix then takes 4 n^2 T^2 bytes instead of
+    8 n^2 T^2 (0.58 GB against 1.15 GB at n T = 12000), and the O(n^3) steps run about twice
+    as fast.  On the test data (n of 600 to 1500) estimates and standard errors differ from
+    a double-precision fit by 1e-7 to 1e-6 relative (more, relative to its size, for an
+    estimate near zero) and log-likelihoods by about 1e-5, far inside the sampling error.
+    It can matter when H is ill-conditioned (h2 near 1, near-duplicate individuals, nearly
+    collinear GRMs), when comparing with other software beyond those digits, and for
+    log-likelihoods, whose rounding error grows with n, when two nested fits differ
+    little; use double=True there.
     """
     t_start = time.time()
     msgs = []

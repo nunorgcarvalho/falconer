@@ -107,8 +107,12 @@ def test_api_matches_cli():
         beta, maf = np.concatenate(beta), np.concatenate(maf)
         try:
             # one chain per chromosome and phi value, as the command runs them
-            r = prscs.fit(lds, beta, n, seed=5, phi=[None, 1e-2], maf=maf, **mc)
+            names = ['chr%d' % c[0] for c in chroms]
+            r = prscs.fit(lds, beta, n, seed=5, phi=[None, 1e-2], maf=maf, ld_names=names, **mc)
             assert r.chain_axes == ('ld', 'phi') and r.beta_std.shape == (len(beta), 2)
+            assert [e.name for e in r.table()][:4] == ['phi[%s,phi=auto]' % names[0], 'sigma[%s,phi=auto]' % names[0],
+                                                     'phi[%s,phi=0.01]' % names[0], 'sigma[%s,phi=0.01]' % names[0]]
+            assert r.get('sigma', '%s,phi=0.01' % names[1]).estimate == r.sigma_est[1, 1]
             assert r.phi_est.shape == (2, 2) and np.all(r.phi_est[:, 1] == 1e-2)
             off = 0
             for gi, (chrom, sd, _, _) in enumerate(chroms):
@@ -183,7 +187,10 @@ def test_one_pass_equals_separate_runs():
     assert s.samples.shape == (len(bm), 8)
     assert np.allclose(s.samples.mean(axis=1), s.beta_std, rtol=1e-12, atol=1e-15)
     names = [e.name for e in allr.table()]
-    assert names[:4] == ['phi_t1_k1', 'sigma_t1_k1', 'phi_t1_k2', 'sigma_t1_k2'] and len(names) == 12
+    assert names[:4] == ['phi[phi=auto](y1)', 'sigma[phi=auto](y1)', 'phi[phi=0.001](y1)',
+                         'sigma[phi=0.001](y1)'] and len(names) == len(set(names)) == 12
+    assert allr.get('sigma', 'phi=0.001', 'y3').estimate == allr.sigma_est[2, 1]
+    assert [e.name for e in s.table()] == ['phi', 'sigma'] and s.get('sigma').estimate == s.sigma_est
     d = allr.to_dict()
     assert 'beta_std' not in d and d['diagnostics.n_chains'] == 6 and d['phi'] == [None, 1e-3]
 
@@ -378,6 +385,12 @@ def test_bad_arguments_raise_valueerror():
         _raises(prscs.fit, ld, bm, 1000, maf=np.full(p - 1, 0.2), **mc)
         _raises(prscs.fit, ld, bm, 1000, keep_samples=True, n_iter=40, n_burnin=10, thin=4)
         _raises(prscs.fit, [ld, blocks[0]], bm, 1000, **mc)
+        _raises(prscs.fit, ld, bm, 1000, traits=['a', 'b'], **mc)
+        _raises(prscs.fit, [ld, ld], np.concatenate([bm, bm]), 1000, ld_names=['x', 'x'], **mc)
+        two = prscs.fit([ld, ld], np.concatenate([bm, bm]), 1000, ld_names=['a', 'b'], **mc)
+        assert [e.name for e in two.table()][::2] == ['phi[a]', 'phi[b]']
+        named = prscs.fit(ld, bm, 1000, traits='height', ld_names='panel', n_iter=20, n_burnin=10, seed=1)
+        assert [e.name for e in named.table()] == ['phi[panel](height)', 'sigma[panel](height)']
     _raises(prscs.fit, ld, bm, 1000, **mc)                                 # closed
     _raises(prscs.ld_from_blocks, [np.ones((2, 3))])
     _raises(prscs.ld_from_blocks, [np.array([[1.0, 0.5], [0.4, 1.0]])])

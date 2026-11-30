@@ -78,6 +78,9 @@ class GRMSet(object):
     self.G[k]   packed lower triangle (float32, length n(n+1)/2), NOT yet divided by
     self.wt[k]  its normaliser (MPH stores Z Z' and sum of weights separately); every
                 operation below applies the 1/wt[k] factor on the fly.
+    self.wt_given  True when wt holds each GRM's number (or summed weight) of SNPs: GRMs
+                read from MPH files, or from_arrays(..., wt=...).  Only then are SNP-based
+                enrichments defined (falconer.greml).
     '''
 
     def __init__(self, prefixes, ids, nthreads=0, log=print):
@@ -87,6 +90,7 @@ class GRMSet(object):
         self.ids = list(ids)
         self.n = n = len(ids)
         self.G, wt = [], []
+        self.wt_given = True
         for pfx in prefixes:
             fids, fmt = read_ids(pfx)
             n_all = len(fids)
@@ -104,6 +108,7 @@ class GRMSet(object):
             else:
                 src = _gcta_to_packed(pfx, n_all)
                 w = 1.0
+                self.wt_given = False
             if n == n_all and np.array_equal(idx, np.arange(n)):
                 g = src                                           # whole file, in order
             else:
@@ -122,7 +127,8 @@ class GRMSet(object):
         '''A GRMSet from matrices in memory, no files.  grms: list of K symmetric (n, n)
         arrays, or of packed lower triangles (float32, column by column, length n(n+1)/2: the
         body of an MPH .grm.bin).  wt: (K,) normalisers, default 1; the GRM in the model is
-        grms[k] / wt[k].  Only the lower triangle of a dense matrix is read; a matrix that
+        grms[k] / wt[k]; give the GRMs' SNP counts here when grms[k] = Z_k Z_k' for a
+        partition of the SNPs, which also defines enrichments.  Only the lower triangle of a dense matrix is read; a matrix that
         is not symmetric is an error.  Stored in single precision, as GRMs read from files.
         The matrices need not be positive semi-definite (see falconer.greml).'''
         if not isinstance(grms, (list, tuple)):
@@ -166,6 +172,7 @@ class GRMSet(object):
         self.n = n
         self.G = G
         self.wt = np.ones(self.K) if wt is None else np.asarray(wt, dtype=np.float64).reshape(-1)
+        self.wt_given = wt is not None
         if len(self.wt) != self.K or not np.all(self.wt > 0):
             raise ValueError('wt must hold one positive normaliser per GRM')
         self._ptrs = kernel.ptr_array(self.G)
@@ -177,6 +184,7 @@ class GRMSet(object):
         idx = np.ascontiguousarray(idx, dtype=np.int64)
         new = GRMSet.__new__(GRMSet)
         new.lib, new.nt, new.names, new.K, new.wt = self.lib, self.nt, self.names, self.K, self.wt
+        new.wt_given = getattr(self, 'wt_given', False)
         new.ids = [self.ids[i] for i in idx]
         new.n = m = len(idx)
         new.G = []

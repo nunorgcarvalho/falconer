@@ -224,8 +224,14 @@ class PrscsResult(Result):
       sigma_est   residual variance (posterior mean, standardized phenotype).
     phi: the phi values run (None = learnt); n: the GWAS sample size per trait.
 
-    table() rows: 'phi' and 'sigma' with suffixes for the axes present, '_g<i>' (LD
-    object), '_t<i>' (trait), '_k<i>' (phi value), 1-based, e.g. 'sigma_t2_k1'; no SEs.
+    traits: the trait names (None without a trait axis); ld_names: one name per LD object
+    (None for a single unnamed object).
+
+    table() rows: param 'phi' and 'sigma' per chain, no SEs (see falconer.results).  The label
+    holds the LD object's name (when `ld` was a list or ld_names was given) and, for a list of
+    phi values, 'phi=<value>' ('phi=auto' when learnt), joined by ','; the trait is in
+    parentheses when beta_mrg was 2-D or traits was given.  For example 'phi', 'sigma(y2)',
+    'phi[chr1]', 'sigma[chr1,phi=0.0001](height)'.
     diagnostics: stream, linalg, rng_exact, quad_exact, n_chains, n_kept, n_div, n_threads,
     gig_draws, gig_trials, svd_fallback_blocks.  timing: 'ld' (when blocks were given),
     'sampling', 'total' (seconds)."""
@@ -238,16 +244,25 @@ class PrscsResult(Result):
     chain_axes: tuple
     beta_per_allele: np.ndarray = None
     samples: np.ndarray = None
+    traits: list = None
+    ld_names: list = None
 
     _dict_exclude = ('beta_std', 'psi', 'beta_per_allele', 'samples')
 
     def _params(self):
         phi_est, sigma_est = np.asarray(self.phi_est), np.asarray(self.sigma_est)
-        tags = {'ld': 'g', 'trait': 't', 'phi': 'k'}
+        ld_names = self.ld_names or [None]
         for idx in np.ndindex(phi_est.shape):
-            sfx = ''.join('_%s%d' % (tags[ax], i + 1) for ax, i in zip(self.chain_axes, idx))
-            yield 'phi' + sfx, None, (), float(phi_est[idx]), None
-            yield 'sigma' + sfx, None, (), float(sigma_est[idx]), None
+            at = dict(zip(self.chain_axes, idx))
+            parts = [ld_names[at.get('ld', 0)]]
+            if 'phi' in at:
+                ph = self.phi[at['phi']]
+                parts.append('phi=' + ('auto' if ph is None else repr(float(ph))))
+            parts = [str(x) for x in parts if x is not None]
+            label = ','.join(parts) if parts else None
+            traits = (self.traits[at.get('trait', 0)],) if self.traits else ()
+            yield 'phi', label, traits, float(phi_est[idx]), None
+            yield 'sigma', label, traits, float(sigma_est[idx]), None
 
 
 def _as_ld_list(ld, mcmc):
@@ -262,7 +277,8 @@ def _as_ld_list(ld, mcmc):
 
 
 def fit(ld, beta_mrg, n, *, a=1.0, b=0.5, phi=None, n_iter=1000, n_burnin=500, thin=5, seed=None,
-        keep_samples=False, count_kept=False, linalg='fast', n_threads=1, maf=None, stream='auto'):
+        keep_samples=False, count_kept=False, linalg='fast', n_threads=1, maf=None, stream='auto',
+        traits=None, ld_names=None):
     """Run PRS-CS on aligned arrays; returns a PrscsResult.
 
     ld: an LD object from `ld_from_blocks` (reusable), a list of them (one chain per object:
@@ -285,6 +301,10 @@ def fit(ld, beta_mrg, n, *, a=1.0, b=0.5, phi=None, n_iter=1000, n_burnin=500, t
     n_threads: the kernel's threads (chains and blocks in parallel); results do not depend on it.
     maf: (p,) allele frequencies in the LD panel, for `beta_per_allele`.
     stream: where normal and gamma variates are drawn: 'auto', 'c' or 'numpy' (as --stream).
+    traits: distinct names of the traits, the labels of table() (default 'y1', 'y2', ... when
+        beta_mrg is 2-D, none when it is 1-D).
+    ld_names: distinct names of the LD objects (default '1', '2', ... for a list, none for a
+        single object); a single object may be named by a string.
 
     Raises ValueError for bad arguments and LinAlgError (a ValueError) if a block's Cholesky
     factorisation fails during sampling."""
@@ -361,6 +381,18 @@ def fit(ld, beta_mrg, n, *, a=1.0, b=0.5, phi=None, n_iter=1000, n_burnin=500, t
             raise ValueError('n must be a scalar or have one value per trait (%d), got shape %s'
                              % (T, nn.shape))
         ns = [_positive('n', x) for x in ns]
+        if traits is not None:
+            traits = [traits] if isinstance(traits, str) else [str(t) for t in traits]
+            if len(traits) != T or len(set(traits)) != T:
+                raise ValueError('traits: %d distinct names needed, got %r' % (T, traits))
+        elif has_t:
+            traits = ['y%d' % (t + 1) for t in range(T)]
+        if ld_names is not None:
+            ld_names = [ld_names] if isinstance(ld_names, str) else [str(x) for x in ld_names]
+            if len(ld_names) != len(groups) or len(set(ld_names)) != len(ld_names):
+                raise ValueError('ld_names: %d distinct names needed, got %r' % (len(groups), ld_names))
+        elif has_g:
+            ld_names = ['%d' % (g + 1) for g in range(len(groups))]
         if maf is not None:
             maf = np.asarray(maf, dtype=np.float64)
             if maf.shape != (p,):
@@ -440,7 +472,7 @@ def fit(ld, beta_mrg, n, *, a=1.0, b=0.5, phi=None, n_iter=1000, n_burnin=500, t
         beta_std=beta_std,
         psi=np.ascontiguousarray(psi[snp_sel]),
         phi_est=per_chain(phi_est), sigma_est=per_chain(sigma_est),
-        phi=list(phis), n=ns if has_t else ns[0], chain_axes=chain_axes,
+        phi=list(phis), n=ns if has_t else ns[0], chain_axes=chain_axes, traits=traits, ld_names=ld_names,
         beta_per_allele=None if maf is None else per_allele(beta_std, maf=maf),
         samples=None if samples is None else np.ascontiguousarray(samples[snp_sel]),
         messages=messages,

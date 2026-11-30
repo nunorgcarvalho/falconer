@@ -410,6 +410,20 @@ def annot_overlap(fh_list, num=None, frqfile=None, nthreads=1, cache_dir=None):
 # --------------------------------------------------------------------------
 # the reference: LD Scores, weights, M -- loaded once, shared by all traits
 # --------------------------------------------------------------------------
+def novar_columns(X):
+    '''Boolean mask of the LD Score columns of X with zero variance (LDSC drops them, with
+    their M); an error when every column has zero variance.'''
+    n_annot = X.shape[1]
+    # only a constant column can have zero variance
+    const = X.min(axis=0) == X.max(axis=0) if len(X) else np.zeros(n_annot, dtype=bool)
+    ii = np.zeros(n_annot, dtype=bool)
+    for k in np.nonzero(const)[0]:
+        ii[k] = pd.Series(X[:, k]).var() == 0
+    if ii.all():
+        raise ValueError('All LD Scores have zero variance.')
+    return ii
+
+
 class Reference(object):
 
     def __init__(self, args, log):
@@ -446,13 +460,7 @@ class Reference(object):
             M_annot = np.array(M_annot).reshape((1, n_annot))
         except ValueError as e:
             raise ValueError('# terms in --M must match # of LD Scores in --ref-ld.\n' + str(e.args))
-        # zero-variance LD Scores (only a constant column can have zero variance)
-        const = X.min(axis=0) == X.max(axis=0) if len(X) else np.zeros(n_annot, dtype=bool)
-        ii = np.zeros(n_annot, dtype=bool)
-        for k in np.nonzero(const)[0]:
-            ii[k] = pd.Series(X[:, k]).var() == 0
-        if ii.all():
-            raise ValueError('All LD Scores have zero variance.')
+        ii = novar_columns(X)
         say('Removing partitioned LD Scores with zero variance.')
         if ii.any():
             X = np.ascontiguousarray(X[:, ~ii])
@@ -682,7 +690,7 @@ def _warn_length(log, n):
 
 def _rows_or_none(ref, pos):
     '''None when the trait uses every reference row (lets the regression slice, not gather).'''
-    return None if len(pos) == len(ref.snp) else pos
+    return None if len(pos) == ref.X.shape[0] else pos
 
 
 def _check_ld_condnum(args, log, ref, pos):
@@ -702,23 +710,38 @@ def _check_ld_condnum(args, log, ref, pos):
 # --------------------------------------------------------------------------
 # --h2
 # --------------------------------------------------------------------------
-def _h2_one(args, log, ref, t, out):
-    '''One trait: exactly what `ldsc.py --h2 trait --out out` logs and writes.'''
-    args = copy.copy(args)
-    _log_read(log, t)
-    pos, Z, N, _, _ = _merge_ref(log, ref, t)
-    _warn_length(log, len(pos))
+def _auto(x):
+    '''A command-line value, where None means "the default rule", as fit_h2 / fit_rg take it.'''
+    return 'auto' if x is None else x
+
+
+def fit_h2(ref, pos, Z, N, n_blocks=200, intercept=None, two_step='auto', chisq_max='auto',
+           log=None):
+    '''The h2 regression of one trait on the reference rows `pos` (strictly ascending; Z, N
+    aligned to them), with LDSC's defaults: what `ldsc.py --h2` does after merging.
+
+    two_step / chisq_max: a number, None (off), or 'auto', the rule of the command line
+    when the flag is not given: one LD Score column with a free intercept -> two-step
+    estimator with cutoff 30; several columns -> no two-step, the original weights, and
+    SNPs with chi^2 >= max(0.001 * max N, 80) removed.  The jackknife uses min(n_blocks,
+    number of SNPs) blocks of consecutive SNPs, counted before the chi^2 filter.
+    Logs to `log` (an object with .log(msg)) the lines the command line prints.  Returns
+    the regressions.Hsq object.'''
+    log = log if log is not None else _Quiet()
     n_snp = len(pos)
-    n_blocks = min(n_snp, args.n_blocks)
+    n_blocks = min(n_snp, n_blocks)
     n_annot = ref.n_annot
-    chisq_max = args.chisq_max
     old_weights = False
     if n_annot == 1:
-        if args.two_step is None and args.intercept_h2 is None:
-            args.two_step = 30
+        if two_step == 'auto':
+            two_step = 30 if intercept is None else None
+        if chisq_max == 'auto':
+            chisq_max = None
     else:
         old_weights = True
-        if args.chisq_max is None:
+        if two_step == 'auto':
+            two_step = None
+        if chisq_max == 'auto':
             chisq_max = max(0.001 * N.max(), 80)
     chisq = Z ** 2
     if chisq_max is not None:
@@ -727,17 +750,29 @@ def _h2_one(args, log, ref, t, out):
             C=chisq_max, N=np.sum(ii), M=n_snp - np.sum(ii)))
         if not ii.all():
             pos, N, chisq, Z = pos[ii], N[ii], chisq[ii], Z[ii]
-    if args.two_step is not None:
-        log.log('Using two-step estimator with cutoff at {M}.'.format(M=args.two_step))
+    if two_step is not None:
+        log.log('Using two-step estimator with cutoff at {M}.'.format(M=two_step))
     with TIMER('regression'):
         if _fast1d(ref):
             hsqhat = reg.Hsq.fast(np.ascontiguousarray(Z), np.ascontiguousarray(N), ref.x_tot, ref.w,
                                   np.ascontiguousarray(pos), ref.M_annot, n_blocks=n_blocks,
-                                  intercept=args.intercept_h2, twostep=args.two_step)
+                                  intercept=intercept, twostep=two_step)
         else:
             hsqhat = reg.Hsq(chisq, ref.X, _rows_or_none(ref, pos), ref.w[pos], N, ref.M_annot,
-                             n_blocks=n_blocks, intercept=args.intercept_h2, twostep=args.two_step,
+                             n_blocks=n_blocks, intercept=intercept, twostep=two_step,
                              old_weights=old_weights, x_tot=ref.x_tot[pos])
+    # the settings used, for callers that report them (falconer.ldsc)
+    hsqhat.n_snp, hsqhat.two_step, hsqhat.chisq_max = len(pos), two_step, chisq_max
+    return hsqhat
+
+
+def _h2_one(args, log, ref, t, out):
+    '''One trait: exactly what `ldsc.py --h2 trait --out out` logs and writes.'''
+    _log_read(log, t)
+    pos, Z, N, _, _ = _merge_ref(log, ref, t)
+    _warn_length(log, len(pos))
+    hsqhat = fit_h2(ref, pos, Z, N, args.n_blocks, args.intercept_h2, _auto(args.two_step),
+                    _auto(args.chisq_max), log)
     if args.print_cov:
         log.log('Printing covariance matrix of the estimates to {F}.'.format(F=out + '.cov'))
         np.savetxt(out + '.cov', hsqhat.coef_cov)
@@ -1014,17 +1049,32 @@ def _pair_data(args, log, ref, first, t2):
 
 def _rg_pair(args, ref, data, intercepts, hsq_cache=None, keys=None, want_lambda=True):
     pos, Z1, N1, Z2, N2 = data
-    if args.chisq_max is not None:
-        ii = Z1 ** 2 * Z2 ** 2 < args.chisq_max ** 2
+    return fit_rg(ref, pos, Z1, N1, Z2, N2, intercepts, args.n_blocks, args.two_step,
+                  args.chisq_max, hsq_cache, keys, want_lambda)
+
+
+def fit_rg(ref, pos, Z1, N1, Z2, N2, intercepts=(None, None, None), n_blocks=200, two_step=None,
+           chisq_max=None, hsq_cache=None, keys=None, want_lambda=True):
+    '''The rg regressions of one pair of traits on the reference rows `pos` (strictly
+    ascending; Z2 already sign-aligned to trait 1): what `ldsc.py --rg` does after merging.
+
+    intercepts: (h2 intercept of trait 1, of trait 2, gencov intercept), None = free.
+    two_step / chisq_max: None = off, as the command line's defaults for --rg (unlike
+    --h2, --rg uses the two-step estimator only when --two-step is given).  chisq_max
+    drops SNPs with z1^2 z2^2 >= chisq_max^2 before n_blocks = min(n_blocks, number of
+    SNPs) is set.  hsq_cache (a dict) with keys (one hashable per trait) reuses a trait's
+    h2 fit across pairs on the same SNPs.  Returns the regressions.RG object.'''
+    if chisq_max is not None:
+        ii = Z1 ** 2 * Z2 ** 2 < chisq_max ** 2
         pos, Z1, N1, Z2, N2 = pos[ii], Z1[ii], N1[ii], Z2[ii], N2[ii]
     n_snp = len(pos)
-    n_blocks = min(args.n_blocks, n_snp)
+    n_blocks = min(n_blocks, n_snp)
     fast = _fast1d(ref)
     if fast:
         pos, Z1, N1, Z2, N2 = (np.ascontiguousarray(v) for v in (pos, Z1, N1, Z2, N2))
 
         def hsq(Z, N, icpt):
-            return reg.Hsq.fast(Z, N, ref.x_tot, ref.w, pos, ref.M_annot, n_blocks, icpt, args.two_step,
+            return reg.Hsq.fast(Z, N, ref.x_tot, ref.w, pos, ref.M_annot, n_blocks, icpt, two_step,
                                 want_lambda)
     else:
         rows = _rows_or_none(ref, pos)
@@ -1033,12 +1083,12 @@ def _rg_pair(args, ref, data, intercepts, hsq_cache=None, keys=None, want_lambda
 
         def hsq(Z, N, icpt):
             return reg.Hsq(np.square(Z), ref.X, rows, w, N, ref.M_annot, n_blocks=n_blocks,
-                           intercept=icpt, twostep=args.two_step, x_tot=x_tot)
+                           intercept=icpt, twostep=two_step, x_tot=x_tot)
     h1 = h2 = None
     if hsq_cache is not None:
         # a trait's own h2 regression depends only on the trait and on the SNP set; when
         # several pairs share both (all traits on one SNP list), it is computed once
-        sig = hashlib.sha1(pos.tobytes()).digest() + repr((n_blocks, args.two_step)).encode()
+        sig = hashlib.sha1(pos.tobytes()).digest() + repr((n_blocks, two_step)).encode()
         k1 = (keys[0], sig, intercepts[0])
         k2 = (keys[1], sig, intercepts[1])
         h1 = hsq_cache.get(k1)
@@ -1048,13 +1098,16 @@ def _rg_pair(args, ref, data, intercepts, hsq_cache=None, keys=None, want_lambda
         if h2 is None:
             h2 = hsq_cache[k2] = hsq(Z2, N2, intercepts[1])
     if fast:
-        return reg.RG.fast(Z1, Z2, N1, N2, ref.x_tot, ref.w, pos, ref.M_annot,
-                           intercept_hsq1=intercepts[0], intercept_hsq2=intercepts[1],
-                           intercept_gencov=intercepts[2], n_blocks=n_blocks,
-                           twostep=args.two_step, hsq1=h1, hsq2=h2, want_lambda=want_lambda)
-    return reg.RG(Z1, Z2, ref.X, rows, w, N1, N2, ref.M_annot, intercept_hsq1=intercepts[0],
-                  intercept_hsq2=intercepts[1], intercept_gencov=intercepts[2], n_blocks=n_blocks,
-                  twostep=args.two_step, hsq1=h1, hsq2=h2, x_tot=x_tot)
+        rghat = reg.RG.fast(Z1, Z2, N1, N2, ref.x_tot, ref.w, pos, ref.M_annot,
+                            intercept_hsq1=intercepts[0], intercept_hsq2=intercepts[1],
+                            intercept_gencov=intercepts[2], n_blocks=n_blocks,
+                            twostep=two_step, hsq1=h1, hsq2=h2, want_lambda=want_lambda)
+    else:
+        rghat = reg.RG(Z1, Z2, ref.X, rows, w, N1, N2, ref.M_annot, intercept_hsq1=intercepts[0],
+                       intercept_hsq2=intercepts[1], intercept_gencov=intercepts[2],
+                       n_blocks=n_blocks, twostep=two_step, hsq1=h1, hsq2=h2, x_tot=x_tot)
+    rghat.n_snp = n_snp
+    return rghat
 
 
 def _print_gencor(args, log, rghat, ref_ld_cnames, i, n_pheno, print_hsq1, P, K):

@@ -94,23 +94,72 @@ def _filter(fname, noun, verb, merge_obj, log):
 # genotypes
 # --------------------------------------------------------------------------
 class BedFile(object):
-    '''PLINK .bed (SNP-major), memory mapped.  Mirrors LDSC's PlinkBEDFile filters.'''
+    '''PLINK .bed (SNP-major), memory mapped.  Mirrors LDSC's PlinkBEDFile filters.
+
+    Genotypes are read as LDSC reads them: copies of A2 (the second allele of the .bim
+    line; PLINK code 00 = 0, 10 = 1, 11 = 2, 01 = missing).  A SNP is kept when its minor
+    allele frequency among the non-missing calls exceeds `mafMin` (default 0, so monomorphic
+    SNPs are always dropped) and it is not heterozygous or missing in every individual.
+    `standardized` mean-imputes missing calls and divides by the population SD (divisor n).
+
+    `from_packed` / `from_dosage` build the same object from genotypes held in memory.'''
 
     def __init__(self, fname, n_all, m_all, keep_snps=None, keep_indivs=None, mafMin=None,
                  nthreads=0, log=None):
         if not fname.endswith('.bed'):
             raise ValueError('.bed filename must end in .bed')
-        self.bps = (n_all + 3) // 4
+        bps = (n_all + 3) // 4
         raw = np.memmap(fname, dtype=np.uint8, mode='r')
         if len(raw) < 3 or raw[0] != 0x6c or raw[1] != 0x1b:
             raise IOError("Magic number from Plink .bed file not recognized")
         if raw[2] != 1:
             raise IOError("Plink .bed file must be in default SNP-major mode")
-        if len(raw) - 3 != self.bps * m_all:
+        if len(raw) - 3 != bps * m_all:
             raise IOError("Plink .bed file has {n1} bits, expected {n2}".format(
-                n1=(len(raw) - 3) * 8, n2=self.bps * m_all * 8))
+                n1=(len(raw) - 3) * 8, n2=bps * m_all * 8))
         self.raw = raw
-        self.bed = raw[3:]
+        self._setup(raw[3:], n_all, m_all, keep_snps, keep_indivs, mafMin, nthreads, print)
+
+    @classmethod
+    def from_packed(cls, packed, n, keep_snps=None, keep_indivs=None, mafMin=None, nthreads=0,
+                    say=print):
+        '''The same object over genotypes already in memory in PLINK's SNP-major 2-bit layout:
+        `packed` is (m, ceil(n/4)) uint8, the .bed body without its 3-byte header (one row
+        per SNP; codes 00 = no copy of A2, 10 = one, 11 = two, 01 = missing).  Used without
+        a copy when it is C-contiguous uint8.  `say` receives the "After filtering" lines
+        that the file reader prints.'''
+        packed = np.ascontiguousarray(packed, dtype=np.uint8)
+        n = int(n)
+        if packed.ndim != 2 or packed.shape[1] != (n + 3) // 4:
+            raise ValueError('packed genotypes must be (m, ceil(n/4)) = (m, %d), got %s'
+                             % ((n + 3) // 4, packed.shape))
+        self = cls.__new__(cls)
+        self.raw = None
+        self._setup(packed.reshape(-1), n, packed.shape[0], keep_snps, keep_indivs, mafMin,
+                    nthreads, say)
+        return self
+
+    @classmethod
+    def from_dosage(cls, G, keep_snps=None, keep_indivs=None, mafMin=None, nthreads=0,
+                    say=print):
+        '''The same object from an (n individuals, m SNPs) matrix of hard calls, packed once
+        to 2 bits.  G counts copies of A2, LDSC's counted allele, so `unpack` gives G back;
+        missing calls are -1 (integer input) or NaN (float input).  LD Scores and the MAF
+        filter do not depend on which allele is counted.'''
+        from falconer.geno import Bed
+        G = np.asarray(G)
+        if G.ndim != 2:
+            raise ValueError('G must be an (n, m) matrix of dosages')
+        if G.dtype.kind != 'f' and G.size and (G.min() < -1 or G.max() > 2):
+            raise ValueError('dosages must be 0, 1, 2, or missing (-1 / NaN)')
+        # falconer.geno packs copies of A1 = 2 - copies of A2 (missing stays missing)
+        a1 = 2.0 - G if G.dtype.kind == 'f' else np.where(G == -1, -1, 2 - G.astype(np.int8))
+        return cls.from_packed(Bed.from_dosage(a1).packed, G.shape[0], keep_snps, keep_indivs,
+                               mafMin, nthreads, say)
+
+    def _setup(self, bed, n_all, m_all, keep_snps, keep_indivs, mafMin, nthreads, say):
+        self.bps = (n_all + 3) // 4
+        self.bed = bed
         self.n_all = n_all
         self.keep = None
         self.n = n_all
@@ -121,7 +170,7 @@ class BedFile(object):
             self.keep = keep_indivs
             self.n = len(keep_indivs)
             if self.n > 0:
-                print('After filtering, {n} individuals remain'.format(n=self.n))
+                say('After filtering, {n} individuals remain'.format(n=self.n))
             else:
                 raise ValueError('After filtering, no individuals remain')
         if keep_snps is not None:
@@ -148,7 +197,7 @@ class BedFile(object):
         self.freq = f[ok]
         self.m = int(ok.sum())
         if self.m > 0:
-            print('After filtering, {m} SNPs remain'.format(m=self.m))
+            say('After filtering, {m} SNPs remain'.format(m=self.m))
         else:
             raise ValueError('After filtering, no SNPs remain')
         self.maf = np.minimum(self.freq, 1.0 - self.freq)
@@ -498,6 +547,22 @@ def _fmt_M(M):
     return '\t'.join(map(str, M))
 
 
+def annot_M(annot_matrix, maf):
+    '''(M, M_5_50) of the .l2.M / .l2.M_5_50 files: per annotation, the column sum of the
+    annotation matrix over the SNPs that have LD Scores, and the same sum over the SNPs with
+    panel MAF > 0.05.  Without annotations (None): the number of SNPs, and the number with
+    MAF > 0.05.'''
+    if annot_matrix is None:
+        return [len(maf)], [np.sum(maf > 0.05)]
+    M = np.atleast_1d(np.squeeze(np.asarray(np.sum(annot_matrix, axis=0))))
+    ii = maf > 0.05
+    if isinstance(annot_matrix, np.matrix):
+        M_5_50 = np.atleast_1d(np.squeeze(np.asarray(np.sum(annot_matrix[ii, :], axis=0))))
+    else:  # same additions in the same order as summing annot_matrix[ii, :], no copy
+        M_5_50 = np.atleast_1d(np.sum(annot_matrix, axis=0, where=ii[:, None]))
+    return M, M_5_50
+
+
 def ldscore(args, log):
     '''ldsc.py --l2.  With comma-separated --annot and --out lists, LD Scores for every
     annotation file are computed in ONE pass over the genotypes (the r^2 values are
@@ -690,16 +755,7 @@ def ldscore(args, log):
         write_ldscore(out_fname + '.gz', ['CHR', 'SNP', 'BP'] + ldscore_colnames, prefixes,
                       lN_all, rows, cols=None if len(sets) == 1 else cols,
                       nthreads=max(1, nthreads or kernel.max_threads()))
-        if annot_matrix is not None:
-            M = np.atleast_1d(np.squeeze(np.asarray(np.sum(annot_matrix, axis=0))))
-            ii = geno.maf > 0.05
-            if isinstance(annot_matrix, np.matrix):
-                M_5_50 = np.atleast_1d(np.squeeze(np.asarray(np.sum(annot_matrix[ii, :], axis=0))))
-            else:  # same additions in the same order as summing annot_matrix[ii, :], no copy
-                M_5_50 = np.atleast_1d(np.sum(annot_matrix, axis=0, where=ii[:, None]))
-        else:
-            M = [geno.m]
-            M_5_50 = [np.sum(geno.maf > 0.05)]
+        M, M_5_50 = annot_M(annot_matrix, geno.maf)
         with open(out + '.' + file_suffix + '.M', 'w') as f:
             f.write(_fmt_M(M) + '\n')
         with open(out + '.' + file_suffix + '.M_5_50', 'w') as f:

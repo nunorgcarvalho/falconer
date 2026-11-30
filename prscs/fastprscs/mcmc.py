@@ -42,6 +42,12 @@ class LD(object):
                 self._L.fp_ld_free(self.handles[k])
             self.blocks = None
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
     def __del__(self):
         try:
             self.close()
@@ -126,9 +132,27 @@ class LDReader(object):
                     ld = raw[np.ix_(idx, idx)] * np.outer(flip, flip)
                 del raw
                 blocks.append(np.ascontiguousarray(ld, dtype=np.float64))
-        todo = list(range(len(blocks)))
-        fell = []
-        L = kernel.lib()
+        fell = [plan[k][0] for k in project_blocks(blocks, n_threads, svd_fallback, use_kernel)]
+        if fell:
+            sys.stderr.write('WARNING: chromosome %d: the SVD of LD block%s %s did not converge with LAPACK gesdd '
+                             '(PRS-CS stops with "SVD did not converge"); gesvd was used instead '
+                             '(--svd_fallback=FALSE reproduces the stop)\n'
+                             % (chrom, 's' if len(fell) > 1 else '', ','.join(str(x) for x in sorted(fell))))
+        ld = LD(blocks, sizes)
+        ld.svd_fallback_blocks = sorted(fell)
+        return ld
+
+
+def project_blocks(blocks, n_threads=1, svd_fallback=True, use_kernel=True):
+    """PRS-CS's PSD projection, (R + V'SV)/2, of every block of `blocks` (a list of
+    C-contiguous float64 square arrays, replaced in place).  The SVDs run on the kernel's
+    threads when it can bind SciPy's LAPACK, otherwise through `psd_block`; both give the same
+    matrices.  Returns the positions of the blocks whose gesdd SVD did not converge and were
+    redone with gesvd (svd_fallback=False raises LinAlgError there, as PRS-CS stops)."""
+    todo = list(range(len(blocks)))
+    fell = []
+    L = kernel.lib()
+    with kernel.serial_blas():
         if use_kernel and kernel.status.get('psd_c') and blocks:
             # the SVD projection of all blocks on the kernel's threads (largest first)
             order = sorted(todo, key=lambda k: -blocks[k].shape[0])
@@ -148,15 +172,8 @@ class LDReader(object):
             blocks[k], fb = psd_block(blocks[k], svd_fallback)
             blocks[k] = np.ascontiguousarray(blocks[k])
             if fb:
-                fell.append(plan[k][0])
-        if fell:
-            sys.stderr.write('WARNING: chromosome %d: the SVD of LD block%s %s did not converge with LAPACK gesdd '
-                             '(PRS-CS stops with "SVD did not converge"); gesvd was used instead '
-                             '(--svd_fallback=FALSE reproduces the stop)\n'
-                             % (chrom, 's' if len(fell) > 1 else '', ','.join(str(x) for x in sorted(fell))))
-        ld = LD(blocks, sizes)
-        ld.svd_fallback_blocks = sorted(fell)
-        return ld
+                fell.append(k)
+    return fell
 
 
 _LWORK = {}
@@ -297,15 +314,22 @@ def run(chains, n_threads=1, verbose=0, stream='auto'):
         L.fp_chain_set(ch.h, 3, float(verbose))
         L.fp_chain_set(ch.h, 4, float(i + 1))
     sys.stdout.flush()
-    if stream == 'c':
-        hs = (ctypes.c_void_p * len(chains))(*[ch.h for ch in chains])
-        L.fp_run(hs, len(chains), int(n_threads))
-    else:
-        for ch in chains:
-            _run_numpy_stream(ch, int(n_threads), verbose)
+    with kernel.serial_blas():
+        if stream == 'c':
+            hs = (ctypes.c_void_p * len(chains))(*[ch.h for ch in chains])
+            L.fp_run(hs, len(chains), int(n_threads))
+        else:
+            for ch in chains:
+                _run_numpy_stream(ch, int(n_threads), verbose)
     for ch in chains:
         ch.collect()
     return {'stream': stream, 'seconds': time.time() - t0}
+
+
+def allele_scale(maf):
+    """sqrt(2 MAF (1 - MAF)): the genotype SD under Hardy-Weinberg equilibrium, by which PRS-CS
+    divides a posterior mean per standardized genotype to get one per allele copy."""
+    return np.sqrt(2.0 * maf * (1.0 - maf))
 
 
 def write_chain(ch, sst_dict, chrom, out_dir, beta_std=False, write_psi=False, write_pst=False):
@@ -316,7 +340,7 @@ def write_chain(ch, sst_dict, chrom, out_dir, beta_std=False, write_psi=False, w
     beta_pst = ch.beta_pst
     if not beta_std:
         with np.errstate(divide='ignore', invalid='ignore'):
-            sc = np.sqrt(2.0 * maf * (1.0 - maf))
+            sc = allele_scale(maf)
             beta_est = beta_est / sc
             if write_pst:
                 beta_pst = beta_pst / sc[:, None]

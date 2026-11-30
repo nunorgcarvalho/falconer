@@ -9,6 +9,7 @@ reference implementation's:
   legacy normal and gamma generators reproduce NumPy bit for bit; if they do not (NumPy
   built with fused multiply-adds, say) the sampler falls back to drawing them with NumPy.
 """
+import contextlib
 import ctypes
 import glob
 import hashlib
@@ -37,10 +38,38 @@ class RngState(ctypes.Structure):
                 ('has_gauss', ctypes.c_int32), ('gauss', ctypes.c_double)]
 
 
+_OPENBLAS = None
+
+
+def _openblas_libs():
+    """[(file name, get_num_threads or None, set_num_threads)] of the OpenBLAS copies bundled
+    with NumPy and SciPy (found once per process)."""
+    global _OPENBLAS
+    if _OPENBLAS is None:
+        import scipy
+        found = []
+        for mod in (np, scipy):
+            base = os.path.dirname(os.path.dirname(os.path.abspath(mod.__file__)))
+            libs = glob.glob(os.path.join(base, mod.__name__ + '.libs', '*openblas*')) + \
+                glob.glob(os.path.join(base, mod.__name__, '.dylibs', '*openblas*'))
+            for path in libs:
+                try:
+                    lib = ctypes.CDLL(path)
+                except OSError:
+                    continue
+                for name in ('scipy_openblas_set_num_threads64_', 'scipy_openblas_set_num_threads',
+                             'openblas_set_num_threads64_', 'openblas_set_num_threads'):
+                    if hasattr(lib, name):
+                        get = name.replace('set_num_threads', 'get_num_threads')
+                        found.append((os.path.basename(path), getattr(lib, get, None), getattr(lib, name)))
+                        break
+        _OPENBLAS = found
+    return _OPENBLAS
+
+
 def limit_blas_threads():
-    """One BLAS thread: the kernel parallelises over blocks itself, and PRS-CS's numbers are
-    only reproducible for a fixed BLAS thread count (OpenBLAS's threaded dpotrf rounds
-    differently from its serial one)."""
+    """One BLAS thread for the rest of the process (what the kernel used to do on loading).
+    The kernel no longer calls this: it uses the scoped `serial_blas()` around each call."""
     done = []
     try:
         import threadpoolctl
@@ -48,23 +77,46 @@ def limit_blas_threads():
         done.append('threadpoolctl')
     except Exception:
         pass
-    import scipy
-    for mod in (np, scipy):
-        base = os.path.dirname(os.path.dirname(os.path.abspath(mod.__file__)))
-        libs = glob.glob(os.path.join(base, mod.__name__ + '.libs', '*openblas*')) + \
-            glob.glob(os.path.join(base, mod.__name__, '.dylibs', '*openblas*'))
-        for path in libs:
-            try:
-                lib = ctypes.CDLL(path)
-            except OSError:
-                continue
-            for name in ('scipy_openblas_set_num_threads64_', 'scipy_openblas_set_num_threads',
-                         'openblas_set_num_threads64_', 'openblas_set_num_threads'):
-                if hasattr(lib, name):
-                    getattr(lib, name)(ctypes.c_int(1))
-                    done.append(os.path.basename(path))
-                    break
+    for name, _, set_n in _openblas_libs():
+        set_n(ctypes.c_int(1))
+        done.append(name)
     return done
+
+
+@contextlib.contextmanager
+def serial_blas():
+    """One BLAS thread for the duration of a `with` block; the previous limits are restored
+    on exit (also on an exception).
+
+    The kernel parallelises over blocks and chains itself, and PRS-CS's numbers are only
+    reproducible for a fixed BLAS thread count (OpenBLAS's threaded dpotrf rounds differently
+    from its serial one), so every call that reaches BLAS or LAPACK (`check`, the SVD
+    projection of the LD blocks, the sampler) runs inside this.  Scoping it, rather than
+    limiting the process once, leaves the BLAS of a program that embeds the sampler as it was.
+    The command-line tool sets *_NUM_THREADS=1 before NumPy loads, so there it changes
+    nothing.  Uses threadpoolctl when it is installed, and sets the OpenBLAS bundled with
+    NumPy and SciPy directly in any case.  Not thread-safe: BLAS limits are process-wide."""
+    done = []
+    restore = []
+    with contextlib.ExitStack() as stack:
+        try:
+            import threadpoolctl
+            stack.enter_context(threadpoolctl.threadpool_limits(1, user_api='blas'))
+            done.append('threadpoolctl')
+        except Exception:
+            pass
+        try:
+            for name, get_n, set_n in _openblas_libs():
+                if get_n is None:                # cannot be restored: leave it alone
+                    continue
+                restore.append((set_n, int(get_n())))
+                set_n(ctypes.c_int(1))
+                done.append(name)
+            status.setdefault('blas_threads', list(done))
+            yield done
+        finally:
+            for set_n, old in reversed(restore):
+                set_n(ctypes.c_int(max(1, old)))
 
 
 def _capsule_ptr(cap):
@@ -135,7 +187,6 @@ def lib():
     global _lib
     if _lib is not None:
         return _lib
-    status['blas_threads'] = limit_blas_threads()
     L = ctypes.CDLL(_compile())
     vp, i64, dbl, cint = ctypes.c_void_p, ctypes.c_int64, ctypes.c_double, ctypes.c_int
     L.fp_set_lapack.argtypes = [vp, vp, vp, vp, cint]
@@ -208,6 +259,11 @@ def check(force=False):
     if 'rng_exact' in status and not force:
         return status
     L = lib()
+    with serial_blas():
+        return _check(L)
+
+
+def _check(L):
     ok = True
     rs = np.random.RandomState(20190416)
     s = rng_state(rs)

@@ -156,6 +156,18 @@ def _unique(ids, what):
     return idx
 
 
+def std_effect(beta, unc, kind, n):
+    """PRS-CS's standardized marginal effect from BETA (log OR for an odds ratio) and its SE
+    (kind 'SE') or P value (kind 'P'), for GWAS sample size n:
+    BETA/SE/sqrt(n), or sign(BETA)*|ndtri(P/2)|/sqrt(n) with P floored at 1e-323."""
+    n_sqrt = np.sqrt(n)
+    if kind == 'SE':
+        return beta / unc / n_sqrt
+    # norm.ppf(p/2) == special.ndtri(p/2) (loc 0, scale 1); max(p, 1e-323) as in PRS-CS
+    pv = np.where(unc < 1e-323, 1e-323, unc)
+    return np.sign(beta) * np.abs(special.ndtri(pv / 2.0)) / n_sqrt
+
+
 def parse_sumstats(ref, vld, sst, n_subj, chrom):
     """-> sst_dict (CHR, SNP, BP, A1, A2, MAF, BETA, FLP) for one chromosome, as PRS-CS's
     parse_genet.parse_sumstats(parse_ref(...), parse_bim(...), sst_file, n_subj).
@@ -202,17 +214,11 @@ def parse_sumstats(ref, vld, sst, n_subj, chrom):
     if len(use) and (sst.eff is None or sst.unc is None):
         raise ValueError('%s: the header must name BETA or OR, and SE or P' % sst.file)
 
-    n_sqrt = np.sqrt(n_subj)
     beta = np.array([float(x) for x in sst.c4[src[use]]], dtype=np.float64) if len(use) else np.zeros(0)
     if sst.eff == 'OR':
         beta = np.array([np.log(x) for x in beta], dtype=np.float64)
     unc = np.array([float(x) for x in sst.c5[src[use]]], dtype=np.float64) if len(use) else np.zeros(0)
-    if sst.unc == 'SE':
-        eff = beta / unc / n_sqrt
-    else:
-        # norm.ppf(p/2) == special.ndtri(p/2) (loc 0, scale 1); max(p, 1e-323) as in PRS-CS
-        pv = np.where(unc < 1e-323, 1e-323, unc)
-        eff = np.sign(beta) * np.abs(special.ndtri(pv / 2.0)) / n_sqrt
+    eff = std_effect(beta, unc, sst.unc, n_subj)
     eff = eff * sgn_of[use] if len(use) else eff
 
     # output in reference order with the .bim's alleles; the reference frequency and FLP

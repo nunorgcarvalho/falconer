@@ -137,6 +137,85 @@ term) are fitted by `fit`, which only needs the total covariance to be positive 
 `eigen` / `h2_eigen` refuse them. See the docstring of `falconer/greml.py`, and
 `tests/api/test_greml_api.py`.
 
+### Building the GRMs: `falconer grm` and `falconer.grm`
+
+```bash
+falconer grm --bfile geno --out grm/all --threads 16                          # GCTA files: .grm.bin/.grm.N.bin/.grm.id
+falconer grm --bfile geno --out grm/ldms --maf-bins 0.01,0.05 --format mph    # one GRM per MAF class, + grm/ldms.grm_list.txt
+falconer grm --bfile geno --out grm/loco --loco                               # grm/loco.loco<chr>.grm.*: chromosome <chr> left out
+falconer greml --reml --grm_list grm/ldms.grm_list.txt --phenotype_file phen.csv --trait y --output_file out
+```
+
+```python
+from falconer import grm, greml, geno
+bed = geno.Bed('geno')                                     # or (packed, n), or an (n, m) dosage matrix
+G = grm.build(bed, classes=annot_labels, n_threads=16)    # GRMSet: one GRM per class, wt = SNP counts
+res = greml.fit(G, y, X)                                   # enrichments reported (wt are SNP counts)
+Gc = grm.build(bed, loco=True)                             # {chromosome: GRMSet without it}
+grm.write(G, 'grm/annot', format='mph')
+```
+
+`K = Z Z' / D`, `Z` the A1 dosages centred at `2p` and scaled by `[2p(1-p)]^(alpha/2)`,
+`D = sum [2p(1-p)]^(1+alpha)` over the SNPs polymorphic among the individuals used (`D` = the
+number of SNPs at the default `alpha = -1`); in-sample `p`, or given ones (`freq=`,
+`--read-freq` with a PLINK `.afreq` / `.frq`, alleles aligned to the `.bim`).  Several classes of
+SNPs (`classes=`, `--partition SNP CLASS`, `--maf-bins`: GCTA `--make-grm-part`, GREML-LDMS) and
+leave-one-chromosome-out (`--loco`, from per-chromosome partial products of the same pass:
+`K_-c = (S - S_c) / (D - D_c)`) come from one pass over the genotypes.  Each class is normalized
+over its own SNPs, so the classes weighted by their SNP counts add up to the GRM of their union.
+
+Missing calls: `--missing mean` (default) counts a missing call as `2p` (standardized value 0)
+with one denominator for every pair, as popstatgensim, MPH's documentation and h2est assume (it
+keeps the aggregation over classes exact); `--missing pairwise` is GCTA's convention, each pair
+divided by the number of SNPs called in both (written to `.grm.N.bin`), at the cost of a second
+product over the SNPs that have missing calls.  `--format mph` keeps each GRM's SNP count in the
+file (the normalizer of an MPH `.grm.bin`), which `falconer greml` needs to report enrichments;
+GCTA files are read with normalizer 1.
+
+How it runs: SNPs are decoded straight from the 2-bit codes into float32 standardized values
+through a four-entry table per SNP (`falconer/_grm.c`, OpenMP over SNPs), in blocks of about
+128 MB; each block's product is formed with BLAS `sgemm` in column tiles of the lower triangle
+and added into the packed triangle (2n² bytes per GRM: the layout `GRMSet` and MPH files use),
+so no `n x n` matrix is ever held.  Accumulation is float32 across blocks, as GCTA and MPH
+(`double=True` / `--double` accumulates in float64).
+
+Agreement, on simulated data (`tests/api/test_grm_api.py`, `tests/grm_selfcheck.py`,
+`bench/grm_vs_popstatgensim.py`):
+
+| reference | setting | max \|difference\| |
+|---|---|---|
+| explicit NumPy computation | dense, `Bed`, `(packed, n)`; alpha -1, 0, -0.5; both missing modes; classes; LOCO; given frequencies; subsets of individuals | < 2e-6 (float32 rounding) |
+| GCTA 1.95 `--make-grm` (400 individuals, 3,000 SNPs, 1% missing calls) | `--missing pairwise` | `.grm.bin` 4.2e-7; `.grm.N.bin` and `.grm.id` identical |
+| MPH 0.55 `--make_grm` (same panel) | `--missing mean` | 4.9e-7 once missing calls are read as MPH reads them (as heterozygotes: MPH decodes code 01 as one copy); identical without missing calls |
+| popstatgensim `grm` / `grm_partition` (2,000 individuals, 6,000 SNPs) | alpha -1 and 0, MAF classes, LOCO over 10 chromosomes | 3.3e-7 (1.2e-6 on a 17-SNP class) |
+| popstatgensim `grm` (20,000 individuals, 50,000 SNPs) | alpha -1 | 3.3e-7 (256 rows and the full diagonal compared) |
+
+Time and memory, 20,000 individuals (10,000 sibling pairs) x 50,000 SNPs, 4 threads, on a
+shared node (`bench/grm_vs_popstatgensim.py`, `/usr/bin/time -v`):
+
+| | one GRM | peak memory above the inputs | whole process |
+|---|---|---|---|
+| popstatgensim `grm` (float64 `n x n` accumulator) | 120.9 s | 10.0 GB | 14.1 GB |
+| `falconer.grm.build` | 110.2 s | 1.15 GB | 3.0 GB |
+| `falconer.grm.build`, two MAF classes | 101.7 s | 1.9 GB | |
+
+The same panel written as a PLINK fileset, whole commands back to back (4 threads, reading
+the .bed and writing the GCTA files included; `/usr/bin/time -v`):
+
+| command | wall time | peak memory |
+|---|---|---|
+| GCTA 1.95 `--make-grm` | 176.6 s | 4.0 GB |
+| MPH 0.55 `--make_grm` | 164.6 s | 3.6 GB |
+| `falconer grm --missing pairwise` (GCTA's GRM, max \|difference\| 3.6e-7) | 59.9 s | 1.4 GB |
+
+The node was shared with other jobs and the same Falconer computation took between 57 and
+110 s across runs, so the times are indicative; the memory figures are not affected.
+Against popstatgensim the arithmetic is the same (`n² m` single-precision multiply-adds through
+BLAS, 99% of the time), so the time is about the same; what changes is memory: a GRM is accumulated in the
+packed float32 triangle it is returned in (2n² bytes) instead of a float64 `n x n` matrix plus
+a float32 product (12n² bytes), and leaving each of C chromosomes out costs C + 1 triangles
+(popstatgensim: C + 1 float64 `n x n` matrices, 35 GB at this size with 10 chromosomes).
+
 ## What is different from MPH, and why it is faster
 
 MPH is already a careful implementation (Fisher scoring ≡ iterated MINQUE, one
@@ -821,8 +900,7 @@ That part is plain numpy and has not been optimised.
   Over the 70 parameters of the ten-trait comparison they agreed to 0.6% on average.
 * **`--solver eigen`** needs one GRM, no error weights, and identical individuals across
   analyses.
-* **Not implemented:** MPH's `--save_memory`, GRM construction (`--make_grm`; use MPH),
-  prediction, sparse GRMs; for survival data, left truncation / start–stop records and
+* **Not implemented:** MPH's `--save_memory`, prediction, sparse GRMs; for survival data, left truncation / start–stop records and
   outcome-dependent sampling. The limits of the binary / survival estimators are listed
   under [Non-Gaussian outcomes](#limits).
 * **Efficiencies considered and not adopted because they are not general:** storing GRMs
@@ -859,6 +937,7 @@ Not run, and why:
 
 ```
 falconer greml            command-line program
+falconer grm              GRM construction (makegrm.py; the core is ../falconer/grm.py, _grm.c)
 fastgreml/_kernel.c     packed-storage kernels (OpenMP C)
 fastgreml/kernel.py     ctypes loader, self-compiling
 fastgreml/linalg.py     potrf / potri / potrs / symm / syevd through MKL or scipy
@@ -869,9 +948,11 @@ fastgreml/glmm.py       PQL for logit / probit / Cox, Anderson acceleration
 fastgreml/inout.py      MPH-compatible inputs and outputs
 sim/simulate_cohort.py  cohort + phenotype simulator (quantitative, binary, survival)
 tests/smoke_test.py     self-contained consistency check of all solvers and modes
+tests/grm_selfcheck.py  falconer grm against falconer.grm (and GCTA when found)
 bench/                  reference scripts (GMMAT, coxme, COXMM), trace-accuracy study,
                         experiments for binary / survival outcomes (pql_mechanism.py,
                         bias_vs_nm.py, case_control.py, coxmm_vs_nm.py, glmm_table.py)
+bench/grm_vs_popstatgensim.py  falconer.grm against popstatgensim's native GRMs
 bench/cluster/          SLURM job scripts used for every number in this README
 results/                raw timing table and summary tables
 ```

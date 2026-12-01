@@ -19,6 +19,7 @@ bin/falconer <command> [arguments]        # or: python3 -m falconer <command> ..
 | `falconer sldp` | signed LD profile regression | SLDP | `ldsc/` |
 | `falconer twas` | TWAS: `weights`, `assoc`, `post` (joint / conditional), `focus`, `convert` | FUSION, FOCUS | `twas/` |
 | `falconer greml` | REML variance components on dense GRMs (quantitative, binary, survival; many traits) | MPH / GCTA GREML | `greml/` |
+| `falconer grm` | genetic relationship matrices from a PLINK .bed: one or several classes of SNPs, leave-one-chromosome-out, in one pass | GCTA `--make-grm(-part)`, MPH `--make_grm`; popstatgensim's native GRMs | `greml/` |
 | `falconer susie` | SuSiE fine-mapping of summary statistics, many loci and traits | susieR | `finemap/` |
 | `falconer coloc` | fine-mapping plus colocalization of every pair of traits (coloc.susie, coloc.abf) | coloc | `finemap/` |
 | `falconer prscs` | PRS-CS polygenic scores | PRS-CS | `prscs/` |
@@ -79,6 +80,7 @@ several of them needed the same building blocks.  Those now exist once:
 | `coloc.py` | colocalisation: single causal variant (approximate Bayes factors, H0–H4) and every pair of SuSiE credible sets, for two traits or all pairs of many | `falconer twas assoc --coloc_P`, `falconer coloc` |
 | `geno.py`, `_geno.c` | PLINK .bed reader: genotypes stay 2-bit packed (in memory or memory-mapped) and are decoded, imputed and standardised only for the SNPs a computation uses | `falconer twas`, `falconer mesc`, `falconer sldp`, `falconer susie` / `falconer coloc`, `falconer prscs` simulations |
 | `gwas.py`, `_gwas.c` | per-SNP least squares on packed genotypes without decoding them to a matrix (population, sib_difference, trio), many traits per pass; in memory as `falconer.gwas.assoc` | `falconer gwas` |
+| `grm.py`, `_grm.c` | genetic relationship matrices from packed or dense genotypes: decoded through a per-SNP table into float32 blocks, BLAS products in tiles of the packed lower triangle, classes of SNPs and leave-one-chromosome-out in one pass; in memory as `falconer.grm.build`, which returns the GRMSet `falconer.greml` and `falconer.he` fit | `falconer grm` |
 | `pca.py`, `_pca.c` | the standardized genotype matrix as an operator (Z V, Z'U from packed genotypes through nibble look-up tables) and principal components, exact or randomized block Krylov; in memory as `falconer.pca.pca` | `falconer pca` |
 | `threads.py`, `build.py`, `_vec.h` | BLAS pinning before forking workers; compile-on-first-use loader for C kernels; vector helpers | all Python tools |
 
@@ -126,6 +128,7 @@ on a SLURM cluster.  They contain no host names or site paths: locations come fr
 bin/falconer --help                  # the commands
 python3 ldsc/tests/selfcheck.py      # LD Scores, regressions, shared REML / lasso, SLDP pieces
 python3 greml/tests/smoke_test.py    # all falconer greml solvers and modes agree
+python3 greml/tests/grm_selfcheck.py # GRM command (GCTA / MPH files, classes, LOCO) against the API (and GCTA if found)
 python3 prscs/tests/selfcheck.py     # sampler and parser against the PRS-CS reference code
 python3 finemap/tests/selfcheck.py   # fine-mapping and colocalization tool on a simulated panel
 python3 sumstats/tests/selfcheck.py  # summary-statistics imputation against a dense reference

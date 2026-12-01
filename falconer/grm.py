@@ -1,0 +1,680 @@
+"""Genetic relationship matrices in memory (GCTA / MPH --make-grm, --make-grm-part, LOCO):
+one or several classes of SNPs, optionally leaving each chromosome out, from one pass over the
+genotypes, returned as the GRMSet that `falconer.greml` and `falconer.he` fit.
+
+    from falconer import grm, greml
+    G = grm.build(bed)                                   # bed: falconer.geno.Bed, (packed, n) or (n, m)
+    res = greml.fit(G, y, X)
+    G = grm.build(bed, classes=maf_bin, class_names=['rare', 'low', 'common'])  # one GRM per class
+    Gc = grm.build(bed, loco=True)                       # {chromosome: GRMSet without it}
+    grm.write(G, 'out/snp', fid=fam.FID, iid=fam.IID)    # GCTA .grm.bin/.grm.N.bin/.grm.id (or format='mph')
+
+Model
+-----
+For the SNPs j of a class (polymorphic among the individuals used), with p_j the frequency of
+the counted allele and v_j = 2 p_j (1 - p_j),
+
+    Z[i, j] = (x_ij - 2 p_j) v_j^(alpha / 2),      D = sum_j v_j^(1 + alpha),      K = Z Z' / D
+
+so that the expected diagonal of an outbred individual in Hardy-Weinberg equilibrium is 1 for
+any alpha.  alpha = -1 (the default) gives the standardized genotypes of GCTA and MPH and
+D = the number of SNPs; alpha = 0 the centred dosages (common SNPs weigh more).  With classes,
+each class's GRM is normalized over its own SNPs, so sum_k D_k K_k / sum_k D_k is the GRM of
+all of them (the variant-count weighted aggregation of GCTA-LDMS / h2est).  With loco=True the
+GRM leaving out chromosome c is (S - S_c) / (D - D_c) from the per-chromosome cross-products
+S_c of the same pass, not a second pass.
+
+The returned GRMSet holds, per GRM, the cross-product S = Z Z' (packed lower triangle,
+float32) and wt = D, which is how falconer greml stores a GRM (the model's GRM is S / wt, as
+read from an MPH .grm.bin); `wt` are thus SNP counts at alpha = -1, and greml reports
+enrichments for a partition.
+
+Conventions
+-----------
+* Counted allele: A1 of the .bim (code 00 = two copies) for a .bed (`falconer.geno.Bed`, or a
+  (packed, n) tuple in PLINK's SNP-major 2-bit layout); a dense (n, m) matrix counts what it
+  holds (missing: NaN or negative).  Dense values need not be whole numbers.
+* Frequencies are in-sample by default: p_j = (sum of the called dosages) / (2 x number of
+  calls) over the individuals used, as GCTA, MPH and popstatgensim.  `freq=` gives external
+  frequencies of the counted allele instead (h2est's source-level frequencies, a reference
+  panel), so GRMs of different subsets of individuals are standardized alike.
+* SNPs with v_j = 0 (monomorphic among the individuals used, or under `freq`) carry no
+  information and are left out of Z and of D; `n_snps` counts the SNPs used.
+* Missing calls (missing='mean', the default): the standardized value is 0, i.e. the call is
+  replaced by 2 p_j, and D stays the same for every pair (fixed denominator: popstatgensim,
+  h2est, MPH; keeps the aggregation over classes exact).  missing='pairwise' is GCTA's
+  convention: K_ik = S_ik / N_ik with N_ik the (weighted) number of SNPs called in both i and
+  k (N_ii: called in i), at the cost of one more product over the SNPs that have missing
+  calls; then S is stored as S D / N so that S / wt = K, and `pair_counts` holds N (written to
+  .grm.N.bin).  Without missing calls both are the same.
+* GCTA's default GRM (--make-grm, --make-grm-alg 0) is the alpha = -1, missing='pairwise'
+  GRM; MPH's --make_grm is alpha = -1, missing='mean'; popstatgensim's `grm` is alpha = alpha,
+  missing='mean' (it has no missing calls).  GCTA's alternative diagonal (--make-grm-alg 1)
+  is not implemented.
+
+Computation
+-----------
+The SNPs of each class (and, with loco, each chromosome) are decoded in blocks straight from
+the 2-bit codes into float32 standardized values through a four-entry table per SNP (C
+kernel _grm.c, OpenMP over SNPs; dense input: NumPy), and each block's product is formed by
+BLAS sgemm in column tiles of the lower triangle and added into the packed accumulator (one
+pass per block over the triangle).  Memory: one packed triangle per output GRM (2 n^2 bytes in
+float32; with loco, one per class and chromosome plus one per class), one block of SNPs and one
+tile of the product (about 128 MB each by default); double=True accumulates in float64
+(twice the triangles), for reference.  Rounding: float32 within a block of SNPs, and float32
+(default) or float64 across blocks; the result is single precision either way, as GRMs read
+from files.
+
+Threads: n_threads limits the kernel's OpenMP team and BLAS (scoped to the call with
+falconer.threads.blas_threads; None: all available CPUs for the kernel, BLAS unchanged).
+"""
+import os
+import time
+
+import numpy as np
+
+from . import build as _build
+from .threads import available_cpus, blas_threads
+
+__all__ = ['allele_freq', 'build', 'write', 'MISSING']
+
+MISSING = ('mean', 'pairwise')
+
+_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_grm.c')
+_BLOCK_BYTES = 1 << 27          # decoded float32 SNPs per block: about 128 MB
+_TILE_BYTES = 1 << 27           # one tile of the product: about 128 MB
+
+# dosage per 2-bit code (copies of A1): 00 -> 2, 01 -> missing, 10 -> 1, 11 -> 0
+_DOSE = np.array([2.0, np.nan, 1.0, 0.0])
+
+
+def _lib():
+    lib = _build.load(_SRC, openmp=True)
+    if lib is not None and not getattr(lib, '_fsg_ready', False):
+        import ctypes
+        p, i64, ci, d = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.c_double
+        lib.fsg_grm_counts.argtypes = [p, i64, p, i64, p, i64, p, ci]
+        lib.fsg_grm_counts.restype = None
+        lib.fsg_grm_decode.argtypes = [p, i64, p, i64, p, i64, p, p, i64, ci]
+        lib.fsg_grm_decode.restype = None
+        for f in (lib.fsg_grm_addtile_f, lib.fsg_grm_addtile_d):
+            f.argtypes = [p, i64, i64, i64, p, i64, ci]
+            f.restype = None
+        lib.fsg_grm_rows.argtypes = [p, i64, i64, i64, d, p, ci]
+        lib.fsg_grm_rows.restype = None
+        lib.fsg_grm_pairwise.argtypes = [p, p, p, i64, d, p, ci]
+        lib.fsg_grm_pairwise.restype = i64
+        lib._fsg_ready = True
+    return lib
+
+
+def _colstart(j, n):
+    return j * n - j * (j - 1) // 2
+
+
+# --------------------------------------------------------------------------
+# genotype sources
+# --------------------------------------------------------------------------
+class _Geno(object):
+    """Genotypes as given: 2-bit packed (Bed, (packed, n)) or a dense (n, m) matrix.
+    `counts` and `decode` work on the individuals `rows` (None: all, in order)."""
+
+    def __init__(self, geno, lib):
+        self.lib, self.packed, self.dense, self.bim, self.fam = lib, None, None, None, None
+        if isinstance(geno, tuple):
+            if len(geno) != 2:
+                raise ValueError('geno: a tuple must be (packed, n)')
+            self.packed, self.n = np.ascontiguousarray(geno[0], dtype=np.uint8), int(geno[1])
+        elif hasattr(geno, 'packed') and hasattr(geno, 'n'):          # falconer.geno.Bed
+            self.packed, self.n = np.ascontiguousarray(geno.packed, dtype=np.uint8), int(geno.n)
+            self.bim, self.fam = getattr(geno, 'bim', None), getattr(geno, 'fam', None)
+        else:
+            self.dense = np.asarray(geno)
+            if self.dense.ndim != 2 or self.dense.dtype.kind not in 'biuf':
+                raise ValueError('geno must be an (n, m) numeric dosage matrix, a falconer.geno.Bed, '
+                                 'or a (packed, n) tuple')
+            self.n, self.m = self.dense.shape
+            return
+        if self.packed.ndim != 2 or self.packed.shape[1] != (self.n + 3) // 4:
+            raise ValueError('packed genotypes must be (m, ceil(n/4)) = (m, %d), got %s'
+                             % ((self.n + 3) // 4, self.packed.shape))
+        self.m, self.bps = self.packed.shape
+
+    def _dense_block(self, rows, cols):
+        X = self.dense[:, cols] if rows is None else self.dense[np.ix_(rows, cols)]
+        X = np.asarray(X, dtype=np.float64)
+        return X, ~(X >= 0)
+
+    def called(self, rows, cols, nt):
+        """(sum of the called dosages, number of calls) of SNPs cols over rows."""
+        cols = np.ascontiguousarray(cols, dtype=np.int64)
+        n = self.n if rows is None else len(rows)
+        if self.packed is not None:
+            if self.lib is not None:
+                cnt = np.empty((len(cols), 4), dtype=np.int64)
+                self.lib.fsg_grm_counts(_build.ptr(self.packed), self.bps, _build.ptr(rows), n,
+                                        _build.ptr(cols), len(cols), _build.ptr(cnt), nt)
+            else:
+                cnt = np.empty((len(cols), 4), dtype=np.int64)
+                for a in range(0, len(cols), 1024):
+                    c = self._codes(rows, cols[a:a + 1024])
+                    for u in range(4):
+                        cnt[a:a + 1024, u] = (c == u).sum(axis=1)
+            return (2 * cnt[:, 0] + cnt[:, 2]).astype(np.float64), n - cnt[:, 1]
+        s, nobs = np.empty(len(cols)), np.empty(len(cols), dtype=np.int64)
+        w = max(1, _BLOCK_BYTES // (8 * max(n, 1)))
+        for a in range(0, len(cols), w):
+            X, miss = self._dense_block(rows, cols[a:a + w])
+            s[a:a + w] = np.where(miss, 0.0, X).sum(axis=0)
+            nobs[a:a + w] = n - miss.sum(axis=0)
+        return s, nobs
+
+    def _codes(self, rows, cols):
+        """(len(cols), n) 2-bit codes (NumPy path)."""
+        b = self.packed[cols]
+        c = np.empty((len(cols), 4 * self.bps), dtype=np.uint8)
+        for u in range(4):
+            c[:, u::4] = (b >> (2 * u)) & 3
+        c = c[:, :self.n]
+        return c if rows is None else c[:, rows]
+
+    def decode(self, rows, cols, lut, out, nt):
+        """out[k, :] = lut[k, code of each individual at SNP cols[k]] (float32, (p, n)); for
+        dense input lut[k] = (centre, scale, value if missing) applied to the dosages."""
+        cols = np.ascontiguousarray(cols, dtype=np.int64)
+        n = out.shape[1]
+        if self.packed is not None:
+            lut = np.ascontiguousarray(lut, dtype=np.float32)
+            if self.lib is not None:
+                self.lib.fsg_grm_decode(_build.ptr(self.packed), self.bps, _build.ptr(rows), n,
+                                        _build.ptr(cols), len(cols), _build.ptr(lut),
+                                        _build.ptr(out), out.strides[0] // 4, nt)
+            else:
+                c = self._codes(rows, cols)
+                out[...] = np.take_along_axis(lut, c.astype(np.int64), axis=1)
+            return out
+        X, miss = self._dense_block(rows, cols)
+        Z = (X - lut[:, 0]) * lut[:, 1]
+        Z[miss] = np.broadcast_to(lut[:, 2], miss.shape)[miss]
+        out[...] = Z.T
+        return out
+
+
+def _rows(rows, n):
+    if rows is None:
+        return None
+    r = np.asarray(rows)
+    if r.dtype == bool:
+        if r.shape != (n,):
+            raise ValueError('rows: a boolean mask needs one entry per individual (%d)' % n)
+        r = np.flatnonzero(r)
+    r = np.ascontiguousarray(r, dtype=np.int64).reshape(-1)
+    if r.size and (r.min() < 0 or r.max() >= n):
+        raise ValueError('rows: indices out of bounds')
+    if np.unique(r).size != r.size:
+        raise ValueError('a GRM needs distinct individuals (rows repeats one)')
+    if r.size == n and np.array_equal(r, np.arange(n)):
+        return None
+    return r
+
+
+def allele_freq(geno, rows=None, n_threads=1):
+    """(freq, n_obs): frequency of the counted allele among the called genotypes of the
+    individuals `rows` (None: all; indices or a boolean mask), and the number of calls, per
+    SNP (NaN where nothing is called).  geno as in `build`."""
+    lib = _lib()
+    src = _Geno(geno, lib)
+    rows = _rows(rows, src.n)
+    nt = int(n_threads) if n_threads else available_cpus()
+    s, nobs = src.called(rows, np.arange(src.m), nt)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return s / (2.0 * nobs), nobs
+
+
+# --------------------------------------------------------------------------
+# classes of SNPs
+# --------------------------------------------------------------------------
+def _classes(classes, class_names, m):
+    """(codes (m,) int64, -1 = not used; labels)."""
+    if classes is None:
+        return np.zeros(m, dtype=np.int64), None
+    if isinstance(classes, dict):
+        names = list(classes.keys())
+        masks = [np.asarray(v, dtype=bool).reshape(-1) for v in classes.values()]
+        if any(mk.shape != (m,) for mk in masks):
+            raise ValueError('classes: each mask needs one entry per SNP (%d)' % m)
+        A = np.column_stack(masks) if masks else np.zeros((m, 0), dtype=bool)
+        if (A.sum(axis=1) > 1).any():
+            raise ValueError('classes overlap: a SNP may be in at most one class')
+        return np.where(A.any(axis=1), A.argmax(axis=1), -1).astype(np.int64), [str(x) for x in names]
+    a = np.asarray(classes)
+    if a.shape != (m,):
+        raise ValueError('classes must have one entry per SNP (%d), got shape %s' % (m, a.shape))
+    if a.dtype == bool:
+        return np.where(a, 0, -1).astype(np.int64), None
+    if a.dtype.kind in 'iu':
+        miss = a < 0
+    elif a.dtype.kind == 'f':
+        miss = ~np.isfinite(a) | (a < 0)
+    else:
+        a = a.astype(object)
+        miss = np.array([x is None or (isinstance(x, float) and np.isnan(x)) or str(x) == '' for x in a])
+        a = np.where(miss, '', a.astype(str))
+    vals = a[~miss]
+    uniq = list(np.unique(vals)) if vals.size else []
+    if class_names is not None:
+        names = [str(x) for x in class_names]
+        if sorted(names) != sorted(str(u) for u in uniq):
+            raise ValueError('class_names must list exactly the classes present: %s'
+                             % [str(u) for u in uniq])
+        uniq = [next(u for u in uniq if str(u) == nm) for nm in names]
+    codes = np.full(m, -1, dtype=np.int64)
+    for k, u in enumerate(uniq):
+        codes[~miss & (a == u)] = k
+    return codes, [str(u) for u in uniq]
+
+
+# --------------------------------------------------------------------------
+# accumulation
+# --------------------------------------------------------------------------
+class _Product(object):
+    """S += Z' Z for blocks Z (p, n) float32, into packed lower triangles."""
+
+    def __init__(self, n, lib, nt):
+        self.n, self.lib, self.nt = n, lib, nt
+        self.T = int(min(n, max(64, _TILE_BYTES // (4 * max(n, 1)))))
+        self.buf = np.empty(self.T * n, dtype=np.float32)
+
+    def add(self, acc, Z, Z2=None):
+        """acc += lower(Z' Z), or with Z2 lower(Z' Z2 + Z2' Z) (the symmetric cross term)."""
+        n, T = self.n, self.T
+        add = None
+        if self.lib is not None:
+            add = self.lib.fsg_grm_addtile_f if acc.dtype == np.float32 else self.lib.fsg_grm_addtile_d
+        for j0 in range(0, n, T):
+            j1 = min(n, j0 + T)
+            t = self.buf[:(j1 - j0) * (n - j0)].reshape(j1 - j0, n - j0)
+            np.matmul(Z[:, j0:j1].T, Z[:, j0:] if Z2 is None else Z2[:, j0:], out=t)
+            if Z2 is not None:
+                t += Z2[:, j0:j1].T @ Z[:, j0:]
+            if add is not None:
+                add(_build.ptr(acc), n, j0, j1 - j0, _build.ptr(t), n - j0, self.nt)
+            else:
+                for c in range(j1 - j0):
+                    j = j0 + c
+                    o = _colstart(j, n)
+                    acc[o:o + n - j] += t[c, c:]
+
+
+def _pairwise(G, M, r, D, lib, nt):
+    """G <- G D / N, M <- N (GCTA's per-pair SNP counts)."""
+    n = len(r)
+    if lib is not None:
+        bad = lib.fsg_grm_pairwise(_build.ptr(G), _build.ptr(M), _build.ptr(r), n, float(D),
+                                   _build.ptr(M), nt)
+    else:
+        bad = 0
+        for j in range(n):
+            o = _colstart(j, n)
+            N = D - r[j:] - r[j] + M[o:o + n - j].astype(np.float64)
+            N[0] = D - r[j]
+            ok = N > 0.5e-6 * D
+            bad += int((~ok).sum())
+            g = G[o:o + n - j].astype(np.float64)
+            G[o:o + n - j] = np.where(ok, g * D / np.where(ok, N, 1.0), 0.0)
+            M[o:o + n - j] = N
+    if bad:
+        raise ValueError('%d pair(s) of individuals have no SNP called in both' % bad)
+
+
+def build(geno, *, classes=None, class_names=None, loco=False, chrom=None, alpha=-1.0,
+          freq=None, rows=None, missing='mean', double=False, block_snps=None, ids=None,
+          names=None, log=None, n_threads=1):
+    """Genetic relationship matrices (see the module docstring for the model and conventions).
+
+    geno      genotypes of n individuals at m SNPs: an (n, m) dosage matrix (missing NaN or
+              negative), a falconer.geno.Bed, or a tuple (packed, n) with packed the
+              (m, ceil(n/4)) uint8 SNP-major 2-bit matrix (a .bed body)
+    classes   None (one GRM of all SNPs); an (m,) boolean mask (one GRM of the SNPs marked);
+              an (m,) array of class labels (integers with -1 = none, or strings with '' /
+              None = none): one GRM per class; or a dict {name: (m,) boolean mask} of
+              disjoint classes.  SNPs in no class are not used.
+    class_names  the labels of an (m,) label array in the order wanted (default: sorted)
+    loco      also leave each chromosome out: returns {chromosome: GRMSet of the classes
+              over the SNPs of all other chromosomes}, from one pass
+    chrom     (m,) chromosome labels (default: the .bim CHR of a Bed; needed for loco with
+              other inputs); order of first appearance is the order of the result
+    alpha     frequency weighting (-1: standardized genotypes, GCTA / MPH)
+    freq      (m,) frequencies of the counted allele to standardize with (default: in-sample)
+    rows      individuals to use, in the order of the GRM (indices or a boolean mask;
+              default all)
+    missing   'mean' (fixed denominator) or 'pairwise' (GCTA's per-pair SNP counts)
+    double    accumulate across blocks in float64 (twice the memory; the result is float32)
+    block_snps  SNPs decoded at a time (default: about 128 MB of float32)
+    ids       names of the individuals (default: the .fam IID of a Bed, else '0', '1', ...),
+              for the rows used
+    names     names of the GRMs (default: the class labels, or ['grm'] for one GRM)
+    log       callable for the progress lines (also kept in the result's `messages`)
+    n_threads threads of the kernel and BLAS
+
+    Returns a falconer.greml.GRMSet (single precision; G[k] = Z_k Z_k' packed, wt[k] = D_k),
+    or with loco=True a dict {chromosome: GRMSet}.  Extra attributes on each GRMSet:
+    n_snps (K,) SNPs used per GRM, alpha, missing, freq (m,) the frequencies used,
+    individuals (the rows of geno, in order), messages, timing, pair_counts (missing=
+    'pairwise' only: per GRM, the packed per-pair SNP counts N, else None)."""
+    t_start = time.time()
+    msgs = []
+
+    def say(*a):
+        line = ' '.join(str(x) for x in a)
+        msgs.append(line)
+        if log is not None:
+            log(line)
+
+    if missing not in MISSING:
+        raise ValueError('missing must be one of %s, got %r' % (MISSING, missing))
+    alpha = float(alpha)
+    lib = _lib()
+    src = _Geno(geno, lib)
+    n_all, m = src.n, src.m
+    rows = _rows(rows, n_all)
+    n = n_all if rows is None else len(rows)
+    if n < 1:
+        raise ValueError('no individuals')
+    nt = int(n_threads) if n_threads else available_cpus()
+    codes, labels = _classes(classes, class_names, m)
+
+    t0 = time.time()
+    if freq is None:
+        use = np.flatnonzero(codes >= 0)
+        s, nobs = src.called(rows, use, nt)
+        p = np.full(m, np.nan)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            p[use] = s / (2.0 * nobs)
+        anymiss = np.zeros(m, dtype=bool)
+        anymiss[use] = nobs < n
+    else:
+        p = np.asarray(freq, dtype=np.float64).reshape(-1)
+        if p.shape != (m,):
+            raise ValueError('freq must have one entry per SNP (%d)' % m)
+        anymiss = None
+    v = 2.0 * p * (1.0 - p)
+    poly = np.isfinite(v) & (v > 0)
+    n_mono = int(((codes >= 0) & ~poly).sum())
+    codes = np.where(poly, codes, -1)
+    if n_mono:
+        say('%d SNP(s) monomorphic%s left out' % (n_mono, '' if freq is None else ' under freq'))
+    K = int(codes.max()) + 1 if (codes >= 0).any() else 0
+    if labels is None:
+        labels = ['grm'] * max(K, 1)
+    if names is not None:
+        names = [str(x) for x in names]
+        if len(names) != len(labels):
+            raise ValueError('names must name each of the %d GRM(s)' % len(labels))
+    else:
+        names = list(labels)
+    counts = np.bincount(codes[codes >= 0], minlength=len(labels))
+    empty = [labels[k] for k in range(len(labels)) if counts[k] == 0]
+    if empty:
+        raise ValueError('no polymorphic SNP in class(es) %s' % empty)
+    K = len(labels)
+
+    if loco:
+        if chrom is None:
+            if src.bim is None:
+                raise ValueError('loco=True needs chrom= (chromosome labels of the SNPs)')
+            chrom = src.bim['CHR'].to_numpy()
+        chrom = np.asarray(chrom).astype(str).reshape(-1)
+        if chrom.shape != (m,):
+            raise ValueError('chrom must have one label per SNP (%d)' % m)
+        used = codes >= 0
+        order = list(dict.fromkeys(chrom[used].tolist()))
+        if len(order) < 2:
+            raise ValueError('loco=True needs SNPs on at least two chromosomes')
+        cidx = {c: i for i, c in enumerate(order)}
+        ccode = np.full(m, -1, dtype=np.int64)
+        ccode[used] = [cidx[c] for c in chrom[used]]
+        C = len(order)
+    else:
+        order, C = [None], 1
+        ccode = np.where(codes >= 0, 0, -1)
+
+    # per-SNP standardization: z = (x - 2p) v^(alpha/2), D = sum v^(1 + alpha)
+    sc = np.zeros(m)
+    wd = np.zeros(m)
+    sc[poly] = v[poly] ** (alpha / 2.0)
+    wd[poly] = v[poly] ** (1.0 + alpha)
+    if src.packed is not None:
+        lut = np.zeros((m, 4))
+        for u, x in ((0, 2.0), (2, 1.0), (3, 0.0)):
+            lut[:, u] = (x - 2.0 * p) * sc
+        lut[~poly] = 0.0
+        mlut = np.zeros((m, 4))
+        mlut[:, 1] = np.sqrt(wd)
+    else:
+        lut = np.column_stack([np.where(poly, 2.0 * p, 0.0), sc, np.zeros(m)])
+        mlut = np.column_stack([np.zeros(m), np.zeros(m), np.sqrt(wd)])    # 1 x sqrt(weight) if missing
+    pairwise = missing == 'pairwise'
+    if pairwise and anymiss is None:
+        use = np.flatnonzero(codes >= 0)
+        anymiss = np.zeros(m, dtype=bool)
+        anymiss[use] = src.called(rows, use, nt)[1] < n
+    if pairwise and not anymiss[codes >= 0].any():
+        say("no missing calls: missing='pairwise' is the same as 'mean'")
+        pairwise = False
+    timing = dict(frequencies=time.time() - t0)
+
+    # groups of SNPs: (class, chromosome); one accumulator each
+    groups = [(k, c) for k in range(K) for c in range(C)]
+    snps = {g: np.flatnonzero((codes == g[0]) & (ccode == g[1])) for g in groups}
+    D = {g: float(wd[snps[g]].sum()) for g in groups}
+    Mn = {g: len(snps[g]) for g in groups}
+    if loco:
+        for k in range(K):
+            Dk = sum(D[(k, c)] for c in range(C))
+            for c in range(C):
+                if Dk - D[(k, c)] <= 0:
+                    raise ValueError('class %s has no SNP outside chromosome %s' % (labels[k], order[c]))
+    acc_t = np.float64 if double else np.float32
+    npk = n * (n + 1) // 2
+    n_mat = len(groups) + (K if loco else 0)
+    gb = npk * np.dtype(acc_t).itemsize * n_mat * (2 if pairwise else 1) / 1e9
+    say('GRM%s: %d individuals, %d SNPs in %d class(es)%s, alpha = %g, missing = %s; %.2f GB of triangles'
+        % ('s' if K * C > 1 else '', n, int((codes >= 0).sum()), K,
+           ', leaving out each of %d chromosomes' % C if loco else '', alpha,
+           'pairwise' if pairwise else 'mean', gb))
+    acc = {g: np.zeros(npk, dtype=acc_t) for g in groups}
+    macc = {g: np.zeros(npk, dtype=np.float32) for g in groups} if pairwise else None
+    rsum = {g: np.zeros(n) for g in groups} if pairwise else None
+
+    w = int(block_snps) if block_snps else int(min(8192, max(64, _BLOCK_BYTES // (4 * n))))
+    w = max(1, w)
+    Zbuf = np.empty((w, n), dtype=np.float32)
+    prod = _Product(n, lib, nt)
+    t_dec = t_mul = 0.0
+    with blas_threads(n_threads):
+        for g in groups:
+            idx = snps[g]
+            for a in range(0, len(idx), w):
+                cols = idx[a:a + w]
+                ta = time.time()
+                Z = src.decode(rows, cols, lut[cols], Zbuf[:len(cols)], nt)
+                tb = time.time()
+                prod.add(acc[g], Z)
+                tc = time.time()
+                t_dec += tb - ta
+                t_mul += tc - tb
+                if pairwise:
+                    mc = cols[anymiss[cols]]
+                    if len(mc):
+                        ta = time.time()
+                        Mz = src.decode(rows, mc, mlut[mc], Zbuf[:len(mc)], nt)
+                        rsum[g] += Mz.T.astype(np.float64) @ np.sqrt(wd[mc])
+                        tb = time.time()
+                        prod.add(macc[g], Mz)
+                        t_dec += tb - ta
+                        t_mul += time.time() - tb
+        del Zbuf, prod
+        timing.update(decode=t_dec, product=t_mul)
+
+        tf = time.time()
+        sets = {}
+        for c in (range(C) if loco else [None]):
+            sets[c] = []
+        if loco:
+            for k in range(K):
+                tot = acc[(k, 0)].copy()
+                for c in range(1, C):
+                    tot += acc[(k, c)]
+                if pairwise:
+                    mtot = macc[(k, 0)].copy()
+                    rtot = rsum[(k, 0)].copy()
+                    for c in range(1, C):
+                        mtot += macc[(k, c)]
+                        rtot += rsum[(k, c)]
+                Dk = sum(D[(k, c)] for c in range(C))
+                Mk = sum(Mn[(k, c)] for c in range(C))
+                for c in range(C):
+                    g = (k, c)
+                    np.subtract(tot, acc[g], out=acc[g])
+                    D[g], Mn[g] = Dk - D[g], Mk - Mn[g]
+                    if pairwise:
+                        np.subtract(mtot, macc[g], out=macc[g])
+                        rsum[g] = rtot - rsum[g]
+                    sets[c].append(g)
+                del tot
+                if pairwise:
+                    del mtot
+        else:
+            sets[None] = [(k, 0) for k in range(K)]
+        out = {}
+        GRMSet = _grmset_class()
+        if ids is None:
+            if src.fam is not None:
+                fam_iid = src.fam['IID'].to_numpy().astype(str)
+                ids = list(fam_iid if rows is None else fam_iid[rows])
+            else:
+                ids = [str(i) for i in (range(n) if rows is None else rows)]
+        ids = [str(x) for x in ids]
+        if len(ids) != n:
+            raise ValueError('ids must name each of the %d individuals used' % n)
+        for c, gs in sets.items():
+            mats, pc = [], []
+            for g in gs:
+                G = acc.pop(g)
+                if G.dtype != np.float32:
+                    G = G.astype(np.float32)
+                if pairwise:
+                    _pairwise(G, macc[g], rsum[g], D[g], lib, nt)
+                    pc.append(macc.pop(g))
+                mats.append(G)
+            S = GRMSet.from_arrays(mats, wt=[D[g] for g in gs], names=names, n_threads=nt, ids=ids)
+            S.n_snps = np.array([Mn[g] for g in gs], dtype=np.int64)
+            S.alpha, S.missing, S.freq = alpha, 'pairwise' if pairwise else 'mean', p
+            S.individuals = np.arange(n_all) if rows is None else rows
+            S.pair_counts = pc if pairwise else None
+            S.messages = msgs
+            out[order[c] if loco else None] = S
+        timing['finish'] = time.time() - tf
+    timing['total'] = time.time() - t_start
+    say('done in %.1f s (decode %.1f s, product %.1f s)' % (timing['total'], t_dec, t_mul))
+    for S in out.values():
+        S.timing = timing
+    return out if loco else out[None]
+
+
+def _grmset_class():
+    from ._tools import import_tool
+    return import_tool('fastgreml', 'grm').GRMSet
+
+
+# --------------------------------------------------------------------------
+# files
+# --------------------------------------------------------------------------
+def _atomic(path):
+    return '%s.tmp.%d' % (path, os.getpid())
+
+
+def write(grms, prefix, *, format='gcta', fid=None, iid=None, n_threads=1):
+    """Write the GRMs of a GRMSet to files falconer greml (and GCTA / MPH) read.
+
+    prefix    one GRM: <prefix>.grm.*; several: <prefix>.<name>.grm.* per GRM
+    format    'gcta': .grm.bin (float32 lower triangle row by row, the GRM S / wt),
+              .grm.N.bin (float32, the number of SNPs per pair: n_snps, or the pair counts
+              of missing='pairwise', weighted when alpha != -1), .grm.id (FID IID); 'mph': .grm.bin (int32 n, float32 wt,
+              then S packed column by column) and .grm.iid (one ID per line), which keeps
+              the SNP counts that greml uses for enrichments
+    fid, iid  identifiers of the individuals (default: the GRMSet's ids, FID = IID)
+    Returns the list of prefixes written.  Each file is written under a temporary name and
+    renamed when complete."""
+    if format not in ('gcta', 'mph'):
+        raise ValueError("format must be 'gcta' or 'mph'")
+    n = grms.n
+    iid = [str(x) for x in (grms.ids if iid is None else iid)]
+    fid = list(iid) if fid is None else [str(x) for x in fid]
+    if len(iid) != n or len(fid) != n:
+        raise ValueError('fid and iid need one entry per individual (%d)' % n)
+    if any(any(ch.isspace() for ch in s) or not s for s in iid + fid):
+        raise ValueError('identifiers may not be empty or contain white space')
+    lib = _lib()
+    nt = int(n_threads) if n_threads else available_cpus()
+    pc = getattr(grms, 'pair_counts', None)
+    nsnp = getattr(grms, 'n_snps', None)
+    d = os.path.dirname(os.path.abspath(prefix))
+    os.makedirs(d, exist_ok=True)
+    done = []
+    for k in range(grms.K):
+        pfx = prefix if grms.K == 1 else '%s.%s' % (prefix, grms.names[k])
+        G, wt = grms.G[k], float(grms.wt[k])
+        count = wt if nsnp is None else float(nsnp[k])
+        if format == 'mph':
+            tmp = _atomic(pfx + '.grm.bin')
+            with open(tmp, 'wb') as f:
+                np.array([n], dtype=np.int32).tofile(f)
+                np.array([wt], dtype=np.float32).tofile(f)
+                G.tofile(f)
+            os.replace(tmp, pfx + '.grm.bin')
+            tmp = _atomic(pfx + '.grm.iid')
+            with open(tmp, 'w') as f:
+                f.writelines(s + '\n' for s in iid)
+            os.replace(tmp, pfx + '.grm.iid')
+        else:
+            for ext, src, scale in (('.grm.bin', G, 1.0 / wt),
+                                    ('.grm.N.bin', None if pc is None else pc[k], 1.0)):
+                tmp = _atomic(pfx + ext)
+                with open(tmp, 'wb') as f:
+                    if src is None:                     # the same count for every pair
+                        step = 1 << 24
+                        tot = n * (n + 1) // 2
+                        for a in range(0, tot, step):
+                            np.full(min(step, tot - a), count, dtype=np.float32).tofile(f)
+                    else:
+                        _write_rows(f, src, n, scale, lib, nt)
+                os.replace(tmp, pfx + ext)
+            tmp = _atomic(pfx + '.grm.id')
+            with open(tmp, 'w') as f:
+                f.writelines('%s\t%s\n' % (a, b) for a, b in zip(fid, iid))
+            os.replace(tmp, pfx + '.grm.id')
+        done.append(pfx)
+    return done
+
+
+def _write_rows(f, G, n, scale, lib, nt):
+    """Packed columns -> GCTA's row-by-row lower triangle, in chunks of about 64 MB."""
+    i0 = 0
+    while i0 < n:
+        i1 = i0 + 1
+        while i1 < n and (i1 * (i1 + 1) - i0 * (i0 + 1)) // 2 < (1 << 24):
+            i1 += 1
+        cnt = (i1 * (i1 + 1) - i0 * (i0 + 1)) // 2
+        out = np.empty(cnt, dtype=np.float32)
+        if lib is not None:
+            lib.fsg_grm_rows(_build.ptr(G), n, i0, i1, float(scale), _build.ptr(out), nt)
+        else:
+            o = 0
+            for i in range(i0, i1):
+                j = np.arange(i + 1)
+                out[o:o + i + 1] = G[j * n - j * (j - 1) // 2 + i - j] * scale
+                o += i + 1
+        out.tofile(f)
+        i0 = i1

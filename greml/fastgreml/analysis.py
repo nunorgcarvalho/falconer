@@ -207,7 +207,8 @@ def summarize(model, theta, X, Q, Rq, pheno_mean, pheno_sd, solver, prevalence=N
                 pve_cov=pve_var, enrichment=enr, enrichment_cov=enr_var, h2=h2_tot, h2_var=h2_tot_var,
                 cor=cor, beta=beta, beta_se=beta_se, beta_p=beta_p, beta_cov=beta_cov,
                 Py=ev['Pyb'] / pheno_sd[None, :], history=list(model.history),
-                logL=model.history[-1]['logLL'] if model.history else None,
+                logL=(model.logL_at_estimates if getattr(model, 'history_at_estimates', None) is not None
+                      else model.history[-1]['logLL'] if model.history else None),
                 converged=bool(model.converged), mc_rel=model.mc_rel, liability=liab)
 
 

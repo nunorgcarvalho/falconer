@@ -296,6 +296,64 @@ def test_se_at_the_estimates_two_grms():
     close(r.beta[0], beta, 1e-6, 'BLUE at the estimates')
 
 
+def _dense_reml_logl(r, Ks, y, X):
+    """REML log-likelihood relative to the null model (no genetic variance, residual variance
+    at its REML value), computed from scratch in double precision at r.theta (standardized
+    units): -1/2 [log|H| + log|X'H^-1 X| + y'Py], minus the same at the null."""
+    th = r.theta
+    n = len(y)
+    ys = (y - y.mean()) / r.pheno_sd[0]
+    Xf = np.column_stack([np.ones(n), X])
+    dof = n - Xf.shape[1]
+
+    def ll(H):
+        Hi = np.linalg.inv(H)
+        HX = Hi @ Xf
+        W = Xf.T @ HX
+        P = Hi - HX @ np.linalg.solve(W, HX.T)
+        return -0.5 * (np.linalg.slogdet(H)[1] + np.linalg.slogdet(W)[1] + ys @ P @ ys)
+
+    H = th[-1] * np.eye(n) + sum(t * K for t, K in zip(th[:-1], Ks))
+    varp = (ys @ ys - ys @ Xf @ np.linalg.solve(Xf.T @ Xf, Xf.T @ ys)) / dof
+    return ll(H) - ll(varp * np.eye(n))
+
+
+def test_logl_and_history_at_the_estimates():
+    """logL is the REML log-likelihood at the returned estimates (checked against a dense
+    computation there), for one and for two GRMs; the history gets a final row marked as
+    that evaluation; se_at='last_iterate' keeps the last iterate's; 'pcg' cannot report it."""
+    d = smoke_data()
+    ok = d['ph'].y2.notna().values
+    Ks = [d['G32'][k].astype(np.float64)[np.ix_(ok, ok)] / d['m'] for k in range(2)]
+    y = d['ph'].y2.values[ok]
+    X = d['cov'][['age', 'sex']].values[ok]
+    for kk in (1, 2):
+        G = greml.GRMSet.from_arrays(Ks[:kk], n_threads=1)
+        for solver in ('direct', 'chol'):
+            r = greml.fit(G, y, X, solver=solver, double=True, n_threads=1)
+            want = _dense_reml_logl(r, Ks[:kk], y, X)
+            tol = 1e-6 if solver == 'direct' else 1e-5   # single-precision GRMs; chol's factor is float32 (measured 8e-7)
+            assert abs(r.logL - want) < tol * max(1.0, abs(want)), (kk, solver, r.logL, want)
+            assert r.diagnostics['logL_at'] == 'estimates'
+            h = r.history
+            assert h['at_estimates'] == [False] * r.n_iter + [True] and len(h['iter']) == r.n_iter + 1
+            assert h['logLL'][-1] == r.logL and h['iter'][-1] == r.n_iter
+            assert math.isnan(h['dLLpred'][-1]) and h['grad_norm'][-1] >= 0
+            last = greml.fit(G, y, X, solver=solver, double=True, n_threads=1, se_at='last_iterate')
+            assert last.diagnostics['logL_at'] == 'last evaluated iterate' and 'at_estimates' not in last.history
+            assert last.logL == last.history['logLL'][-1] and last.n_iter == r.n_iter
+            # the last iterate is one step short of the optimum, so its value is lower
+            assert last.logL <= r.logL + 1e-9
+            # the iterations' own rows are unchanged
+            assert h['logLL'][:-1] == last.history['logLL']
+    G = greml.GRMSet.from_arrays(Ks[:1], n_threads=1)
+    e = greml.fit(G, y, X, solver='eigen', double=True, n_threads=1)
+    assert abs(e.logL - _dense_reml_logl(e, Ks[:1], y, X)) < 1e-6
+    p = greml.fit(G, y, X, solver='pcg', n_threads=1)
+    assert math.isnan(p.logL) and p.diagnostics['logL_at'] == 'not available'
+    assert math.isnan(p.history['logLL'][-1]) and p.history['at_estimates'][-1]
+
+
 def test_stochastic_se_within_monte_carlo_error():
     """'chol' and 'pcg' at their own estimates agree with 'direct' within their Monte-Carlo
     error: the estimates within a few Monte-Carlo SDs, the standard errors within one

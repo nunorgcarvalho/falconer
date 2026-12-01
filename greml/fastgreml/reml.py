@@ -919,7 +919,7 @@ class Model(object):
         evaluating the model at its end point, as MPH does, so self.AI and self.ev (P y, the
         fixed effects, the Monte-Carlo SD of the traces) belong to the last evaluated
         iterate.  eval_at_estimate=True evaluates them once more at the returned estimates
-        (see evaluate_at); the program leaves it off.'''
+        (see evaluate_at), and then the log-likelihood too; the program leaves it off.'''
         log = self.log
         eta1, eta2, alpha1, alpha2 = 1e-4, 0.99, 0.25, 3.0
         delta = 1e10
@@ -999,6 +999,7 @@ class Model(object):
             log('\nWarning: not converged after %d iterations.' % max_iter)
         self.theta, self.AI, self.ev, self.history, self.converged = theta, AI, ev, history, converged
         self.se_at = 'last evaluated iterate'
+        self.logL_at_estimates = self.history_at_estimates = None
         self._set_mc_rel()
         if eval_at_estimate:
             self.evaluate_at(theta)
@@ -1020,9 +1021,16 @@ class Model(object):
         same as in every iteration), so no new Monte-Carlo noise enters.  Its cost is
         timed as one entry, 'evaluation at the estimates'.  If H or AI is not positive
         definite at theta (possible in principle: the last step was never checked), the
-        last evaluated iterate is kept, with a warning.  Returns whether it was replaced.'''
+        last evaluated iterate is kept, with a warning.  Also sets logL_at_estimates, the
+        REML log-likelihood there (None if log|H| is not available), and
+        history_at_estimates, the entry for it.  The 'chol' preconditioner is factorized
+        afresh for this evaluation (which gives log|H|; the iterations may have refined an
+        older factor).  Returns whether it was replaced.'''
         t0 = time.time()
         steps = dict(self.timing)
+        sv = self.solver
+        if getattr(sv, 'kind', None) == 'chol':
+            sv.refactor = True        # a fresh Cholesky factor also gives log|H| (the log-likelihood)
         ev = self.evaluate(theta)
         AI = None
         if ev is not None:
@@ -1040,6 +1048,13 @@ class Model(object):
         self.ev, self.AI = ev, AI
         self.se_at = 'estimates'
         self._set_mc_rel()
+        # the log-likelihood at the estimates (None where log|H| is not available: the pcg
+        # solver with the Jacobi preconditioner never factorizes H and does not estimate the
+        # log-determinant; nor does any solver with weights), as a last history entry
+        self.logL_at_estimates = self.loglik(ev)
+        self.history_at_estimates = dict(iter=len(self.history), logLL=self.logL_at_estimates,
+                                         dLLpred=None, dogleg_Newton=None,
+                                         grad_norm=float(np.linalg.norm(ev['grad'])), at_estimates=True)
         return True
 
     def loglik(self, ev):

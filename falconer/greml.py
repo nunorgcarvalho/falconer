@@ -167,7 +167,8 @@ class GremlResult(Result):
     lrt: float = math.nan               # h2_eigen: 2 (logL - logL of the null model)
     pval: float = math.nan              # h2_eigen: 0.5 P(chi2_1 > lrt)
     mc_rel: np.ndarray = None           # Monte-Carlo SD / sampling SD per parameter
-    history: dict = None                # per iteration: iter, logLL, dLLpred, dogleg_Newton, grad_norm
+    history: dict = None                # per iteration: iter, logLL, dLLpred, dogleg_Newton, grad_norm;
+                                        # with se_at='estimates' one more row, at_estimates=True
     pheno_mean: np.ndarray = None
     pheno_sd: np.ndarray = None
     Py: np.ndarray = field(default=None, repr=False)            # (n_used, T), P y / SD
@@ -324,10 +325,24 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
     1.6e-3 relative from those at the estimates, 6e-3 for the covariance of a two-GRM fit).
     Evaluating at the estimates does not make them more converged: at the default tol an
     estimate may still lie ~1e-3 of a standard error from the optimum, which moves its
-    standard error by ~5e-5 relative (1e-6 at tol=1e-4).  `logL` and `history` are
-    those of the iterations either way.  diagnostics['se_at'] says which point was used
-    (it falls back to the last iterate, with a message, if H or AI is not positive definite
-    at the estimates).
+    standard error by ~5e-5 relative (1e-6 at tol=1e-4).  diagnostics['se_at'] says which
+    point was used (it falls back to the last iterate, with a message, if H or AI is not
+    positive definite at the estimates).
+
+    The log-likelihood follows the standard errors.  With se_at='estimates' `logL` is the
+    REML log-likelihood (relative to the null model) at the returned estimates, a by-product
+    of the same evaluation, and `history` gets one more row after the iterations, marked
+    at_estimates=True (iter = the number of iterations, logLL at the estimates, grad_norm
+    there, dLLpred and dogleg_Newton NaN); `n_iter` still counts the iterations only.  With
+    se_at='last_iterate' (and in the program) `logL` and `history` are those of the last
+    evaluated iterate.  The log-likelihood needs log|H|, which exists wherever H is
+    factorized: 'direct', 'eigen' (exact), and 'chol' (the preconditioner is factorized
+    afresh for this evaluation, even if the iterations refined an older factor; this is part
+    of the cost above).  'pcg' with its default Jacobi preconditioner never factorizes H
+    and does not estimate log|H| (that would need a stochastic Lanczos quadrature, not
+    implemented), so its `logL` is NaN, as it was before, at any point; so is `logL` with
+    error weights.  diagnostics['logL_at'] says 'estimates', 'last evaluated iterate' or
+    'not available'.
 
     Precision.  Do not expect double precision.  The GRMs are always held in single
     precision (float32, about 7 significant digits), and so is the n T x n T working matrix
@@ -490,7 +505,9 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
                     enrich_note = 'not reported: indefinite GRM(s) %s, which do not partition SNPs' % indefinite
     diag = dict(init=label, he_fallback=bool(getattr(model, 'he_fallback', False)), tol=max(tol, _INIT_MAX_TOL),
                 se_at='estimates' if model.se_at == 'estimates' else
-                'last evaluated iterate (before the final dogleg step)')
+                'last evaluated iterate (before the final dogleg step)',
+                logL_at='not available' if s['logL'] is None else
+                ('estimates' if model.se_at == 'estimates' else 'last evaluated iterate'))
     if solver in ('pcg', 'chol'):
         sv = model.solver
         diag.update(n_factor=sv.n_factor, n_cg_solves=len(sv.n_cg), n_cg_iter=list(sv.n_cg), n_matvec=sv.n_matvec)
@@ -558,9 +575,14 @@ def _result_from_summary(s, model, traits, comps, cnames, n, solver, msgs, timin
             enr, enr_se, enr_cov = (np.full_like(x, np.nan) for x in (enr, enr_se, enr_cov))
     hist = None
     if s['history']:
-        keys = list(s['history'][0].keys())
-        hist = {key: [h.get(key) for h in s['history']] for key in keys}
-        hist['logLL'] = [math.nan if v is None else float(v) for v in hist['logLL']]
+        rows = list(s['history'])
+        final = getattr(model, 'history_at_estimates', None)
+        if final is not None:
+            rows = [dict(h, at_estimates=False) for h in rows] + [final]
+        keys = list(rows[0].keys())
+        hist = {key: [h.get(key) for h in rows] for key in keys}
+        for key in ('logLL', 'dLLpred', 'dogleg_Newton'):
+            hist[key] = [math.nan if v is None else float(v) for v in hist[key]]
     return GremlResult(
         traits=list(traits), components=comps, covariates=list(cnames), blocks=blocks,
         names=_param_names(traits, comps, blocks), n=int(n), var=s['var'], var_se=_sd(s['cov']), cov=s['cov'],

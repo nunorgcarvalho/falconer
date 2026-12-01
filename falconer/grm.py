@@ -549,15 +549,7 @@ def build(geno, *, classes=None, class_names=None, loco=False, chrom=None, alpha
             sets[None] = [(k, 0) for k in range(K)]
         out = {}
         GRMSet = _grmset_class()
-        if ids is None:
-            if src.fam is not None:
-                fam_iid = src.fam['IID'].to_numpy().astype(str)
-                ids = list(fam_iid if rows is None else fam_iid[rows])
-            else:
-                ids = [str(i) for i in (range(n) if rows is None else rows)]
-        ids = [str(x) for x in ids]
-        if len(ids) != n:
-            raise ValueError('ids must name each of the %d individuals used' % n)
+        ids = _default_ids(ids, src, rows, n)
         for c, gs in sets.items():
             mats, pc = [], []
             for g in gs:
@@ -678,3 +670,248 @@ def _write_rows(f, G, n, scale, lib, nt):
                 o += i + 1
         out.tofile(f)
         i0 = i1
+
+
+# --------------------------------------------------------------------------
+# relatedness disequilibrium regression: R_oo, R_pp, R_op
+# --------------------------------------------------------------------------
+def _std_lut(src, centre, scale):
+    """Decoding table of standardized values (x - centre) * scale, 0 where missing: four
+    codes per SNP for packed genotypes, (centre, scale, 0) for dense ones."""
+    if src.packed is not None:
+        lut = np.zeros((len(centre), 4))
+        for u, x in ((0, 2.0), (2, 1.0), (3, 0.0)):
+            lut[:, u] = (x - centre) * scale
+        return lut
+    return np.column_stack([centre, scale, np.zeros(len(centre))])
+
+
+def _is_index(v):
+    return (v is not None and not isinstance(v, tuple) and not hasattr(v, 'packed')
+            and np.ndim(v) == 1 and np.asarray(v).dtype.kind in 'iu')
+
+
+def _parent_sources(mother, father, parental_sum, n, m, lib):
+    """('index', mo, fa) | ('pair', msrc, fsrc) | ('sum', psrc)."""
+    if parental_sum is not None:
+        if mother is not None or father is not None:
+            raise ValueError('give mother and father, or parental_sum, not both')
+        s = _Geno(parental_sum, lib)
+        if s.packed is not None:
+            raise ValueError('parental_sum must be a dense (n, m) matrix of summed dosages (0-4)')
+        if (s.n, s.m) != (n, m):
+            raise ValueError('parental_sum must have the shape of geno (%d, %d), got (%d, %d)'
+                             % (n, m, s.n, s.m))
+        return ('sum', s)
+    if mother is None or father is None:
+        raise ValueError('RDR needs mother= and father=, or parental_sum=')
+    idx = [_is_index(v) for v in (mother, father)]
+    if idx[0] != idx[1]:
+        raise ValueError('mother and father must both be row indices, or both genotypes')
+    if idx[0]:
+        out = []
+        for v, nm in ((mother, 'mother'), (father, 'father')):
+            v = np.asarray(v, dtype=np.int64)
+            if v.shape != (n,):
+                raise ValueError('%s must have one index per individual (%d)' % (nm, n))
+            if v.max(initial=-1) >= n:
+                raise ValueError('%s indices out of bounds' % nm)
+            out.append(v)
+        return ('index', out[0], out[1])
+    out = []
+    for v, nm in ((mother, 'mother'), (father, 'father')):
+        s = _Geno(v, lib)
+        if (s.n, s.m) != (n, m):
+            raise ValueError('%s genotypes must have the shape of geno (%d individuals, %d SNPs), '
+                             'got (%d, %d)' % (nm, n, m, s.n, s.m))
+        out.append(s)
+    return ('pair', out[0], out[1])
+
+
+def rdr(geno, mother=None, father=None, *, parental_sum=None, rows=None, freq=None,
+        names=('o', 'p', 'op'), double=False, block_snps=None, ids=None, log=None, n_threads=1):
+    """The three relationship matrices of relatedness disequilibrium regression (RDR; Young et
+    al. 2018), from one pass over the genotypes.
+
+    For offspring genotypes x_o and parental genotype sums g = x_mother + x_father, with
+    frequencies p_o (offspring) and p_par (parents: the called parental dosages / (2 x the
+    number of parental calls), i.e. mean(g) / 4 without missing calls),
+
+        Z_o = (x_o - 2 p_o) / sqrt(2 p_o (1 - p_o)),   Z_p = (g - 4 p_par) / sqrt(2 p_par (1 - p_par))
+
+    over the M SNPs polymorphic in both, and
+
+        R_oo = Z_o Z_o' / M,   R_pp = Z_p Z_p' / (2 M),   R_op = (Z_o Z_p' + Z_p Z_o') / (2 M)
+
+    (popstatgensim's `rdr_grms`).  Each has unit expected diagonal under Hardy-Weinberg and
+    random mating; R_op is indefinite, which falconer.greml and falconer.he fit.  In
+    y = g_o + g_par + e the variance components are Var(g_o), Var(g_par), 2 Cov(g_o, g_par).
+
+    geno      offspring genotypes, as in `build` (dense (n, m) dosages, a Bed, (packed, n))
+    mother, father
+              either (n,) integer row indices into geno (-1 = unknown; the offspring are
+              the rows with both parents known), or genotypes of n rows and the m SNPs of
+              geno whose row i is the parent of row i (as `falconer.gwas.assoc`): packed or
+              dense, and dense may hold non-integer (e.g. imputed) dosages, NaN = missing.
+              The two need not be of the same kind (one observed and packed, one imputed).
+    parental_sum
+              instead of mother and father: an (n, m) dense matrix of g = x_mother + x_father
+              (0-4, non-integer allowed, NaN = missing), aligned with geno's rows
+    rows      offspring to use (indices or a boolean mask; default all, or with parent
+              indices all with both parents known)
+    freq      (m,) external frequencies of the counted allele, used for both p_o and p_par
+              (default: in-sample, as above)
+    names     names of the three GRMs (default popstatgensim's labels 'o', 'p', 'op')
+    double, block_snps, ids, log, n_threads   as in `build`
+
+    The matrices depend on the parents only through g: a parent whose genotype is missing
+    counts as 2 p_par (so g = 2 p_par + the other parent's dosage; both missing: Z_p = 0),
+    and an imputed pair given as mother = father = the expected mean parent (what snipar
+    returns when neither parent is observed) gives the right sum.  Missing offspring calls
+    count as 2 p_o (Z_o = 0).  Only the mean-imputation convention is offered.
+
+    Returns a GRMSet of three GRMs (G = Z_o Z_o', Z_p Z_p' / 2, (Z_o Z_p' + Z_p Z_o') / 2,
+    each with wt = M) and the attributes of `build` (individuals: the offspring rows of geno;
+    freq: p_o) plus freq_parents (p_par)."""
+    t_start = time.time()
+    msgs = []
+
+    def say(*a):
+        line = ' '.join(str(x) for x in a)
+        msgs.append(line)
+        if log is not None:
+            log(line)
+
+    lib = _lib()
+    src = _Geno(geno, lib)
+    n_all, m = src.n, src.m
+    par = _parent_sources(mother, father, parental_sum, n_all, m, lib)
+    nt = int(n_threads) if n_threads else available_cpus()
+    if par[0] == 'index':
+        mo, fa = par[1], par[2]
+        cand = np.arange(n_all) if rows is None else _rows(rows, n_all)
+        if cand is None:
+            cand = np.arange(n_all)
+        keep = cand[(mo[cand] >= 0) & (fa[cand] >= 0)]
+        if len(keep) < len(cand):
+            say('%d of %d individuals have both parents known: the offspring used'
+                % (len(keep), len(cand)))
+        orows = _rows(keep, n_all)
+        if orows is None:
+            keep = np.arange(n_all)
+        mrows, frows = mo[keep], fa[keep]
+    else:
+        orows = _rows(rows, n_all)
+    n = n_all if orows is None else len(orows)
+    if n < 1:
+        raise ValueError('no offspring')
+    names = [str(x) for x in names]
+    if len(names) != 3:
+        raise ValueError('names must name the three GRMs')
+
+    t0 = time.time()
+    allc = np.arange(m)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        if freq is None:
+            s, nobs = src.called(orows, allc, nt)
+            p_o = s / (2.0 * nobs)
+            if par[0] == 'sum':
+                s, nobs = par[1].called(orows, allc, nt)
+                p_p = s / (4.0 * nobs)
+            else:
+                if par[0] == 'index':
+                    sm, nm_ = src.called(mrows, allc, nt)
+                    sf, nf = src.called(frows, allc, nt)
+                else:
+                    sm, nm_ = par[1].called(orows, allc, nt)
+                    sf, nf = par[2].called(orows, allc, nt)
+                p_p = (sm + sf) / (2.0 * (nm_ + nf))
+        else:
+            p_o = np.asarray(freq, dtype=np.float64).reshape(-1)
+            if p_o.shape != (m,):
+                raise ValueError('freq must have one entry per SNP (%d)' % m)
+            p_p = p_o.copy()
+    use = np.isfinite(p_o) & np.isfinite(p_p) & (p_o > 0) & (p_o < 1) & (p_p > 0) & (p_p < 1)
+    M = int(use.sum())
+    if M == 0:
+        raise ValueError('no SNP is polymorphic in both the offspring and their parents')
+    if M < m:
+        say('%d SNP(s) monomorphic in the offspring or the parents left out' % (m - M))
+    s_o = np.zeros(m)
+    s_p = np.zeros(m)
+    s_o[use] = 1.0 / np.sqrt(2.0 * p_o[use] * (1.0 - p_o[use]))
+    s_p[use] = 1.0 / np.sqrt(2.0 * p_p[use] * (1.0 - p_p[use]))
+    c_o = np.where(use, 2.0 * p_o, 0.0)
+    c_p = np.where(use, 2.0 * p_p, 0.0)
+    lut_o = _std_lut(src, c_o, s_o)
+    if par[0] == 'index':
+        lut_p = _std_lut(src, c_p, s_p)
+        luts = [(src, mrows, lut_p), (src, frows, lut_p)]
+    elif par[0] == 'pair':
+        luts = [(par[1], orows, _std_lut(par[1], c_p, s_p)), (par[2], orows, _std_lut(par[2], c_p, s_p))]
+    else:
+        luts = [(par[1], orows, _std_lut(par[1], 2.0 * c_p, s_p))]
+    timing = dict(frequencies=time.time() - t0)
+
+    acc_t = np.float64 if double else np.float32
+    npk = n * (n + 1) // 2
+    say('RDR GRMs: %d offspring, %d SNPs (%s parents); %.2f GB of triangles'
+        % (n, M, {'index': 'parent rows of geno', 'pair': 'aligned parental genotypes',
+                  'sum': 'aligned parental sums'}[par[0]], 3 * npk * np.dtype(acc_t).itemsize / 1e9))
+    acc = [np.zeros(npk, dtype=acc_t) for _ in range(3)]
+    idx = np.flatnonzero(use)
+    w = int(block_snps) if block_snps else int(min(8192, max(64, _BLOCK_BYTES // (4 * n))))
+    w = max(1, w)
+    Zo_buf = np.empty((w, n), dtype=np.float32)
+    Zp_buf = np.empty((w, n), dtype=np.float32)
+    tmp = np.empty((w, n), dtype=np.float32) if len(luts) == 2 else None
+    prod = _Product(n, lib, nt)
+    t_dec = t_mul = 0.0
+    with blas_threads(n_threads):
+        for a in range(0, M, w):
+            cols = idx[a:a + w]
+            p = len(cols)
+            ta = time.time()
+            Zo = src.decode(orows, cols, lut_o[cols], Zo_buf[:p], nt)
+            s0, r0, l0 = luts[0]
+            Zp = s0.decode(r0, cols, l0[cols], Zp_buf[:p], nt)
+            if tmp is not None:
+                s1, r1, l1 = luts[1]
+                Zp += s1.decode(r1, cols, l1[cols], tmp[:p], nt)
+            tb = time.time()
+            prod.add(acc[0], Zo)
+            prod.add(acc[1], Zp)
+            prod.add(acc[2], Zo, Zp)
+            t_dec += tb - ta
+            t_mul += time.time() - tb
+        del Zo_buf, Zp_buf, tmp, prod
+    timing.update(decode=t_dec, product=t_mul)
+    acc[1] *= 0.5
+    acc[2] *= 0.5
+    mats = [g if g.dtype == np.float32 else g.astype(np.float32) for g in acc]
+    del acc
+    ids = _default_ids(ids, src, orows, n)
+    S = _grmset_class().from_arrays(mats, wt=[float(M)] * 3, names=names, n_threads=nt, ids=ids)
+    S.wt_given = False                      # not a partition of the SNPs: no enrichments
+    S.n_snps = np.full(3, M, dtype=np.int64)
+    S.alpha, S.missing, S.freq, S.freq_parents = -1.0, 'mean', p_o, p_p
+    S.individuals = np.arange(n_all) if orows is None else orows
+    S.pair_counts = None
+    S.messages = msgs
+    timing['total'] = time.time() - t_start
+    S.timing = timing
+    say('done in %.1f s (decode %.1f s, product %.1f s)' % (timing['total'], t_dec, t_mul))
+    return S
+
+
+def _default_ids(ids, src, rows, n):
+    if ids is None:
+        if src.fam is not None:
+            fam_iid = src.fam['IID'].to_numpy().astype(str)
+            ids = list(fam_iid if rows is None else fam_iid[rows])
+        else:
+            ids = [str(i) for i in (range(n) if rows is None else rows)]
+    ids = [str(x) for x in ids]
+    if len(ids) != n:
+        raise ValueError('ids must name each of the %d individuals used' % n)
+    return ids

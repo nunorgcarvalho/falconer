@@ -12,6 +12,7 @@
     falconer smr ...        SMR and HEIDI tests of eQTL summary data against GWAS
     falconer magma ...      gene and gene-set analysis of summary statistics (MAGMA)
     falconer pops ...       gene prioritisation from MAGMA results and gene features (PoPS)
+    falconer gwas ...       linear association of individual genotypes: population, sibships, trios
 
 Everything after the subcommand is passed to that tool unchanged (`falconer ldsc --help`).
 This module imports nothing heavy: several tools pin the number of BLAS threads before
@@ -45,6 +46,8 @@ COMMANDS = {
                                     'gene test, gene-gene correlations, competitive gene sets; one or many traits'),
     'pops': ('pops/pops.py', [], 'polygenic priority scores (PoPS) from MAGMA gene results and a gene x feature '
                                  'matrix: one or many traits, leave-one-chromosome-out; munge'),
+    'gwas': ('gwas/gwas.py', [], 'linear association of individual genotypes with one or many traits: population '
+                                 'sample, within sibships (sib_difference), trios (direct and parental effects)'),
 }
 
 

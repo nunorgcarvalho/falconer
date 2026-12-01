@@ -5,7 +5,7 @@
     falconer sldp   ...     signed LD profile regression
     falconer twas   ...     expression weights, association, conditional analysis, FOCUS
     falconer greml  ...     REML variance components from genetic relationship matrices
-    falconer grm    ...     genetic relationship matrices (GCTA --make-grm), classes of SNPs, LOCO
+    falconer grm    ...     genetic relationship matrices (GCTA --make-grm), classes of SNPs, LOCO, RDR, DGRM
     falconer susie  ...     SuSiE fine-mapping of summary statistics
     falconer coloc  ...     colocalisation of every pair of traits (coloc.susie, coloc.abf)
     falconer prscs  ...     PRS-CS polygenic scores
@@ -38,7 +38,7 @@ COMMANDS = {
     'greml': ('greml/fastgreml.py', [], 'REML variance components from dense GRMs: one or many traits, '
                                         'genetic correlation, binary and survival traits'),
     'grm': ('greml/makegrm.py', [], 'genetic relationship matrices from a PLINK .bed: classes of SNPs, '
-                                    'leave-one-chromosome-out; GCTA / MPH files for falconer greml'),
+                                    'leave-one-chromosome-out, RDR, DGRM; GCTA / MPH files for falconer greml'),
     'susie': ('finemap/finemap.py', ['susie'], 'SuSiE fine-mapping of summary statistics against a PLINK '
                                               'reference panel, many loci and traits'),
     'coloc': ('finemap/finemap.py', ['coloc'], 'fine-mapping plus colocalisation of every pair of traits'),

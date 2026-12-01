@@ -752,11 +752,15 @@ def rdr(geno, mother=None, father=None, *, parental_sum=None, rows=None, freq=No
               either (n,) integer row indices into geno (-1 = unknown; the offspring are
               the rows with both parents known), or genotypes of n rows and the m SNPs of
               geno whose row i is the parent of row i (as `falconer.gwas.assoc`): packed or
-              dense, and dense may hold non-integer (e.g. imputed) dosages, NaN = missing.
-              The two need not be of the same kind (one observed and packed, one imputed).
+              dense, and dense may hold non-integer (e.g. imputed) dosages on the 0-2 scale
+              of one genotype, NaN = missing.  The two need not be of the same kind (one
+              observed and packed, one imputed).
     parental_sum
               instead of mother and father: an (n, m) dense matrix of g = x_mother + x_father
-              (0-4, non-integer allowed, NaN = missing), aligned with geno's rows
+              on the 0-4 scale (non-integer allowed, e.g. fam_impute's / snipar's imputed
+              parental sums; NaN = missing), aligned with geno's rows; standardized as above,
+              (g - 4 p_par) / sqrt(2 p_par (1 - p_par)), exactly as popstatgensim's
+              rdr_grms standardizes mother + father
     rows      offspring to use (indices or a boolean mask; default all, or with parent
               indices all with both parents known)
     freq      (m,) external frequencies of the counted allele, used for both p_o and p_par

@@ -7,7 +7,11 @@ and a PLINK 2 .afreq file.  Checks: the command's files (GCTA and MPH formats) a
 `falconer.grm.build` on the same arrays, for one GRM, --missing pairwise, --partition,
 --maf-bins, --loco, --keep / --remove / --extract / --chr / --maf and --read-freq; that
 `falconer greml` fits the written --grm_list; and, when GCTA is found (environment variable
-GCTA, or gcta64 on the PATH), the --missing pairwise GRM against `gcta64 --make-grm`.  The
+GCTA, or gcta64 on the PATH), the --missing pairwise GRM against `gcta64 --make-grm`.
+On a second, family fileset (parents in the .fam PAT / MAT columns): --rdr against
+`falconer.grm.rdr`, --dgrm (both methods, --dgrm-chrom-per-snp) against `falconer.grm.dgrm`,
+falconer greml fitting the GRM + DGRM list, and, when the authors' makeDGRM is found
+(environment variable MAKEDGRM), its GRM and DGRM files against --dgrm.  The
 in-memory API itself is tested against explicit computations in tests/api/test_grm_api.py.
 
 usage: python3 greml/tests/grm_selfcheck.py
@@ -61,6 +65,35 @@ def simulate(work, rng, n=300, m=1200):
     bim.to_csv(pfx + '.bim', sep='\t', header=False, index=False)
     fam.to_csv(pfx + '.fam', sep=' ', header=False, index=False)
     return pfx, G, bim, fam
+
+
+def family(work, rng, couples=60, kids=2, m=800):
+    """Founder couples and their children on four chromosomes; .fam PAT / MAT filled."""
+    f = rng.uniform(0.05, 0.5, m)
+    P = rng.binomial(2, f, (2 * couples, m)).astype(np.float64)
+    mo = np.repeat(np.arange(couples), kids)
+    fa = mo + couples
+    C = (rng.binomial(1, P[mo] / 2) + rng.binomial(1, P[fa] / 2)).astype(np.float64)
+    G = np.vstack([P, C])
+    G[rng.random(G.shape) < 0.01] = np.nan
+    n = len(G)
+    chrom = np.repeat(['1', '2', '3', '4'], m // 4)
+    bim = pd.DataFrame({'CHR': chrom, 'SNP': ['fs%d' % j for j in range(m)], 'CM': 0.0,
+                        'BP': np.tile(np.arange(m // 4), 4) * 1000 + 1, 'A1': 'A', 'A2': 'G'})
+    fid = ['fam%d' % (i % couples) for i in range(2 * couples)] + ['fam%d' % k for k in mo]
+    iid = ['p%d' % i for i in range(2 * couples)] + ['c%d' % i for i in range(len(mo))]
+    pat = ['0'] * (2 * couples) + ['p%d' % k for k in fa]
+    mat = ['0'] * (2 * couples) + ['p%d' % k for k in mo]
+    fam = pd.DataFrame({'FID': fid, 'IID': iid, 'PID': pat, 'MID': mat, 'SEX': 0, 'PHENO': -9})
+    b = geno.Bed.from_dosage(G, bim=bim, fam=fam)
+    pfx = os.path.join(work, 'fam')
+    with open(pfx + '.bed', 'wb') as o:
+        o.write(b'\x6c\x1b\x01' + b.packed.tobytes())
+    bim.to_csv(pfx + '.bim', sep='\t', header=False, index=False)
+    fam.to_csv(pfx + '.fam', sep=' ', header=False, index=False)
+    mo_idx = np.r_[np.full(2 * couples, -1), mo].astype(np.int64)
+    fa_idx = np.r_[np.full(2 * couples, -1), fa].astype(np.int64)
+    return pfx, G, chrom, iid, mo_idx, fa_idx
 
 
 def read(prefix, ids, fmt):
@@ -164,6 +197,50 @@ def main():
                             '--trait', 'y', '--num_threads', '2', '--output_file', out + '/fit'],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
         check(r.returncode == 0 and os.path.exists(out + '/fit.mq.vc.csv'), 'falconer greml reads the --grm_list')
+
+        # RDR and DGRM on a family fileset
+        fpfx, FG, fchrom, fiid, mo, fa = family(work, rng)
+        falconer('grm', '--bfile', fpfx, '--out', out + '/rdr', '--rdr')
+        off = np.flatnonzero(mo >= 0)
+        R = grm.rdr(FG, mo, fa)
+        lst = open(out + '/rdr.grm_list.txt').read().split()
+        okr = lst == [out + '/rdr.' + k for k in ('o', 'p', 'op')]
+        for k, nm in enumerate(('o', 'p', 'op')):
+            okr &= np.abs(read(out + '/rdr.' + nm, [fiid[i] for i in off], 'gcta')[1] - packed(R, k)).max() < 1e-6
+        check(okr, '--rdr: R_oo, R_pp, R_op of the children (parents from the .fam) = falconer.grm.rdr')
+        fids = list(fiid)
+        for meth in ('between_chroms', 'genome_wide'):
+            falconer('grm', '--bfile', fpfx, '--out', out + '/am_' + meth, '--dgrm', meth)
+            D = grm.dgrm(FG, method=meth, chrom=fchrom, with_grm=True)
+            okd = np.abs(read(out + '/am_' + meth, fids, 'gcta')[1] - packed(D, 0)).max() < 1e-6
+            okd &= np.abs(read(out + '/am_' + meth + '.dgrm', fids, 'gcta')[1] - packed(D, 1)).max() < 1e-6
+            check(okd, '--dgrm %s: GRM and DGRM = falconer.grm.dgrm' % meth)
+        falconer('grm', '--bfile', fpfx, '--out', out + '/am_snp', '--dgrm', '--dgrm-chrom-per-snp')
+        D = grm.dgrm(FG, chrom=np.arange(FG.shape[1]))
+        check(np.abs(read(out + '/am_snp.dgrm', fids, 'gcta')[1] - packed(D, 0)).max() < 1e-6,
+              '--dgrm --dgrm-chrom-per-snp (every SNP its own chromosome)')
+        yf = rng.normal(size=len(fids))
+        pd.DataFrame({'IID': fids, 'y': yf}).to_csv(os.path.join(work, 'phenf.csv'), index=False)
+        r = subprocess.run([sys.executable, os.path.join(ROOT, 'bin', 'falconer'), 'greml', '--reml', '--grm_list',
+                            out + '/am_between_chroms.grm_list.txt', '--phenotype_file',
+                            os.path.join(work, 'phenf.csv'), '--trait', 'y', '--num_threads', '2',
+                            '--output_file', out + '/fitd'],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        check(r.returncode == 0 and os.path.exists(out + '/fitd.mq.vc.csv'),
+              'falconer greml fits the GRM + DGRM list (DGREML)')
+        mk = os.environ.get('MAKEDGRM')
+        if mk:
+            subprocess.run([mk, '--bfile', fpfx, '--out', out + '/mk', '--nthreads', '2'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            okm = True
+            for a_, b_ in (('/mk.grm.bin', '/am_between_chroms.grm.bin'),
+                           ('/mk.gpd.grm.bin', '/am_between_chroms.dgrm.grm.bin')):
+                x = np.fromfile(out + a_, dtype=np.float32)
+                z = np.fromfile(out + b_, dtype=np.float32)
+                okm &= x.shape == z.shape and np.abs(x - z).max() < 1e-6
+            check(okm, 'makeDGRM GRM and DGRM = falconer grm --dgrm (%s)' % mk)
+        else:
+            print('skip makeDGRM comparison (set MAKEDGRM=/path/to/makeDGRM)')
 
         gcta = os.environ.get('GCTA') or shutil.which('gcta64')
         if gcta:

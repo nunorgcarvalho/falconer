@@ -8,6 +8,8 @@ files `falconer greml`, GCTA and MPH read.
                [--partition snp_class.txt | --maf-bins 0.01,0.05] [--loco] [--alpha -1]
                [--missing mean|pairwise] [--read-freq geno.afreq] [--format gcta|mph]
                [--threads 8]
+  falconer grm --bfile geno --out out/rdr --rdr [--keep ...] [--extract ...] [--maf ...]
+  falconer grm --bfile geno --out out/am  --dgrm [between_chroms|genome_wide] [--keep ...]
 
 K = Z Z' / D, Z the genotypes (copies of the .bim A1) centred at 2p and scaled by
 [2p(1-p)]^(alpha/2), D = sum [2p(1-p)]^(1+alpha) (the number of SNPs at alpha = -1), over
@@ -20,6 +22,20 @@ SNPs: --extract (IDs, first column), --chr (comma-separated), --maf (in-sample m
 frequency >= this).  Classes: --partition, a whitespace-separated table SNP CLASS (an
 optional header line starting with SNP; SNPs not listed are not used), or --maf-bins EDGES
 (classes maf_<lo>_<hi> of the in-sample MAF).  Individuals: --keep / --remove (FID IID).
+
+RDR (--rdr; relatedness disequilibrium regression, Young et al. 2018): the three matrices
+R_oo, R_pp, R_op of the offspring in the fileset whose father and mother (the .fam PAT and MAT
+columns, within the same FID) are also in it, from one pass: <out>.o / .p / .op.grm.*.  Parents
+need not be kept (--keep / --remove choose the offspring).  Imputed or other parental dosages
+go through the Python API (falconer.grm.rdr, which takes aligned dense parental genotypes or
+parental sums).  Only --missing mean; --partition, --maf-bins, --loco, --alpha, --read-freq
+do not apply.
+
+DGRM (--dgrm; DGREML's disequilibrium relationship matrix, Zhang et al. 2025): the GRM and the
+between-chromosome (default, makeDGRM's construction) or genome-wide DGRM of the same SNPs:
+<out>.grm.* and <out>.dgrm.grm.*, both in <out>.grm_list.txt for falconer greml.  Chromosomes
+are the .bim CHR column; --dgrm-chrom-per-snp treats every SNP as its own chromosome
+(independent sites).  --read-freq applies; classes, --loco and --alpha do not.
 
 Outputs (format gcta: .grm.bin, .grm.N.bin, .grm.id; format mph: .grm.bin, .grm.iid, which
 keeps the SNP counts greml uses for enrichments):
@@ -65,6 +81,10 @@ def build_parser():
     add('--threads', type=int, default=1)
     add('--block-snps', type=int, default=None, help='SNPs decoded at a time (default: about 128 MB)')
     add('--mmap', action='store_true', help='memory-map the .bed instead of reading it')
+    add('--rdr', action='store_true', help="RDR's R_oo, R_pp, R_op for the offspring with both parents (.fam PAT/MAT) in the fileset")
+    add('--dgrm', nargs='?', const='between_chroms', default=None, choices=['between_chroms', 'genome_wide'],
+        help="DGREML's GRM and DGRM (default method between_chroms)")
+    add('--dgrm-chrom-per-snp', action='store_true', help='--dgrm: every SNP its own chromosome (independent sites)')
     return p
 
 
@@ -101,6 +121,16 @@ def main(argv=None):
     a = build_parser().parse_args(argv)
     if a.partition and a.maf_bins:
         raise SystemExit('use --partition or --maf-bins, not both')
+    if a.rdr and a.dgrm:
+        raise SystemExit('use --rdr or --dgrm, not both')
+    if a.rdr or a.dgrm:
+        bad = [o for o, v in (('--partition', a.partition), ('--maf-bins', a.maf_bins), ('--loco', a.loco),
+                              ('--alpha', a.alpha != -1.0), ('--missing pairwise', a.missing != 'mean'),
+                              ('--double', a.double), ('--read-freq', a.rdr and a.read_freq)) if v]
+        if bad:
+            raise SystemExit('%s: not used with %s' % (', '.join(bad), '--rdr' if a.rdr else '--dgrm'))
+    if a.dgrm_chrom_per_snp and not a.dgrm:
+        raise SystemExit('--dgrm-chrom-per-snp needs --dgrm')
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     logf = open(a.out + '.log', 'w')
 
@@ -156,6 +186,8 @@ def main(argv=None):
     if a.maf is not None:
         snp &= maf >= a.maf
         log('--maf %g: %d SNPs' % (a.maf, snp.sum()))
+    if a.rdr or a.dgrm:
+        return _family_matrices(a, bed, rows, snp, freq, log, t0, logf)
     if a.partition:
         t = pd.read_csv(a.partition, sep=r'\s+', header=None, dtype=str, comment='#', usecols=[0, 1])
         if t.iloc[0, 0].upper() == 'SNP':
@@ -207,6 +239,71 @@ def main(argv=None):
     log('done in %.1f s' % (time.time() - t0))
     logf.close()
     return 0
+
+
+def _family_matrices(a, bed, rows, snp, freq, log, t0, logf):
+    """--rdr and --dgrm."""
+    import numpy as np
+    import pandas as pd
+    from falconer import geno, grm
+    fam, bim = bed.fam, bed.bim
+    cols = np.flatnonzero(snp)
+    if len(cols) == 0:
+        raise SystemExit('no SNPs left')
+    sub = bed if len(cols) == bed.m else (np.ascontiguousarray(bed.packed[cols]), bed.n)
+    if a.rdr:
+        fid, iid = fam['FID'].astype(str).to_numpy(), fam['IID'].astype(str).to_numpy()
+        pos = {(f, i): k for k, (f, i) in enumerate(zip(fid, iid))}
+        par = {}
+        for col, nm in (('MID', 'mother'), ('PID', 'father')):
+            ids = fam[col].astype(str).to_numpy()
+            par[nm] = np.array([pos.get((f, p), -1) if p not in ('0', '') else -1
+                                for f, p in zip(fid, ids)], dtype=np.int64)
+        both = (par['mother'] >= 0) & (par['father'] >= 0)
+        off = rows[both[rows]]
+        log('--rdr: %d of the %d individuals used have both parents in the fileset' % (len(off), len(rows)))
+        if len(off) == 0:
+            raise SystemExit('--rdr: no individual with both parents (.fam PAT and MAT) in the fileset')
+        S = grm.rdr(sub, par['mother'], par['father'], rows=off, block_snps=a.block_snps, log=log,
+                    ids=list(iid[off]), n_threads=a.threads)
+        out_rows = off
+        prefix_names = None
+        snp_freq = S.freq
+    else:
+        chrom = np.arange(len(cols)) if a.dgrm_chrom_per_snp else bim['CHR'].to_numpy()[cols]
+        S = grm.dgrm(sub, method=a.dgrm, chrom=chrom, rows=rows, with_grm=True,
+                     freq=None if freq is None else freq[cols], block_snps=a.block_snps, log=log,
+                     ids=list(fam['IID'].astype(str).to_numpy()[rows]), n_threads=a.threads)
+        out_rows = rows
+        snp_freq = S.freq
+    fidr, iidr = fam['FID'].to_numpy()[out_rows], fam['IID'].to_numpy()[out_rows]
+    if a.dgrm:
+        written = [grm.write(_one(S, 0), a.out, format=a.format, fid=fidr, iid=iidr, n_threads=a.threads)[0],
+                   grm.write(_one(S, 1), a.out + '.dgrm', format=a.format, fid=fidr, iid=iidr,
+                             n_threads=a.threads)[0]]
+    else:
+        written = grm.write(S, a.out, format=a.format, fid=fidr, iid=iidr, n_threads=a.threads)
+    with open(a.out + '.grm_list.txt', 'w') as f:
+        f.writelines(w + '\n' for w in written)
+    log('written: %s (%d SNPs)' % (', '.join(written), int(S.n_snps[0])))
+    used = np.isfinite(snp_freq) & (snp_freq > 0) & (snp_freq < 1)
+    if a.rdr:
+        used &= np.isfinite(S.freq_parents) & (S.freq_parents > 0) & (S.freq_parents < 1)
+    pd.DataFrame({'SNP': bim['SNP'].to_numpy()[cols][used], 'CHR': bim['CHR'].to_numpy()[cols][used],
+                  'CLASS': 'rdr' if a.rdr else 'dgrm', 'FREQ': snp_freq[used]}).to_csv(
+        a.out + '.grm.snps.tsv', sep='\t', index=False, float_format='%.6g')
+    log('done in %.1f s' % (time.time() - t0))
+    logf.close()
+    return 0
+
+
+def _one(S, k):
+    """GRM k of a GRMSet as a GRMSet of its own (for writing it under its own prefix)."""
+    from falconer.grm import _grmset_class
+    T = _grmset_class().from_arrays([S.G[k]], wt=[float(S.wt[k])], names=[S.names[k]], n_threads=1, ids=S.ids)
+    T.n_snps = S.n_snps[k:k + 1]
+    T.pair_counts = None
+    return T
 
 
 if __name__ == '__main__':

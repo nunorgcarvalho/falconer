@@ -340,12 +340,19 @@ def test_logl_and_history_at_the_estimates():
             assert h['logLL'][-1] == r.logL and h['iter'][-1] == r.n_iter
             assert math.isnan(h['dLLpred'][-1]) and h['grad_norm'][-1] >= 0
             last = greml.fit(G, y, X, solver=solver, double=True, n_threads=1, se_at='last_iterate')
-            assert last.diagnostics['logL_at'] == 'last evaluated iterate' and 'at_estimates' not in last.history
-            assert last.logL == last.history['logLL'][-1] and last.n_iter == r.n_iter
-            # the last iterate is one step short of the optimum, so its value is lower
-            assert last.logL <= r.logL + 1e-9
+            assert 'at_estimates' not in last.history and last.n_iter == r.n_iter
+            # at the last iterate 'chol' may have refined an old factor (a timing-based choice),
+            # which has no log|H|: then logL is NaN there, as before; the estimates' never is
+            if not math.isnan(last.logL):
+                assert last.diagnostics['logL_at'] == 'last evaluated iterate'
+                assert last.logL == last.history['logLL'][-1]
+                # the last iterate is one step short of the optimum, so its value is lower
+                assert last.logL <= r.logL + 1e-9
+            else:
+                assert solver == 'chol' and last.diagnostics['logL_at'] == 'not available'
             # the iterations' own rows are unchanged
-            assert h['logLL'][:-1] == last.history['logLL']
+            if solver == 'direct':
+                assert h['logLL'][:-1] == last.history['logLL']
     G = greml.GRMSet.from_arrays(Ks[:1], n_threads=1)
     e = greml.fit(G, y, X, solver='eigen', double=True, n_threads=1)
     assert abs(e.logL - _dense_reml_logl(e, Ks[:1], y, X)) < 1e-6

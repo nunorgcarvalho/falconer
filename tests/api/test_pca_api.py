@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""falconer.pca: the kernel's products against a dense standardized matrix, the exact and
+randomized methods against a dense eigendecomposition, the input forms, subsets of
+individuals, and the record views.
+
+    python3 tests/api/test_pca_api.py        (or: pytest tests/api)
+"""
+import os
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import numpy as np  # noqa: E402
+
+from falconer import geno, pca  # noqa: E402
+
+
+def standardized(G, rows=None):
+    """Dense reference: (x - 2p) / sqrt(2p(1-p)), missing 0, monomorphic 0; and m_poly."""
+    X = (G if rows is None else G[rows]).astype(np.float64)
+    X[~(X >= 0)] = np.nan
+    p = np.nanmean(X, axis=0) / 2
+    ok = (p > 0) & (p < 1)
+    Z = np.where(ok, (X - 2 * p) / np.sqrt(np.where(ok, 2 * p * (1 - p), 1.0)), 0.0)
+    Z[np.isnan(Z)] = 0.0
+    return Z, int(ok.sum())
+
+
+def structured(n=600, m=1500, demes=4, fst=0.03, miss=0.01, seed=2):
+    """Balding-Nichols demes (demes - 1 components stand out), a few missing calls, two
+    monomorphic SNPs."""
+    rng = np.random.default_rng(seed)
+    p0 = rng.uniform(0.05, 0.95, m)
+    P = rng.beta(p0 * (1 - fst) / fst, (1 - p0) * (1 - fst) / fst, (demes, m))
+    G = rng.binomial(2, P[rng.integers(0, demes, n)]).astype(np.int8)
+    G[:, 3], G[:, 11] = 0, 2
+    G[rng.random(G.shape) < miss] = -1
+    return G
+
+
+def reference(G, k, rows=None):
+    Z, mp = standardized(G, rows)
+    ev, U = np.linalg.eigh(Z @ Z.T / mp)
+    return Z, mp, ev[::-1][:k], U[:, ::-1][:, :k], float(np.sum(ev))
+
+
+def same_vectors(A, B, what, atol):
+    """Columns equal up to sign (and the sign convention: largest |entry| positive in A)."""
+    for j in range(A.shape[1]):
+        i = np.argmax(np.abs(A[:, j]))
+        assert A[i, j] > 0, '%s: sign convention, column %d' % (what, j)
+        s = np.sign(A[:, j] @ B[:, j])
+        d = np.max(np.abs(A[:, j] - s * B[:, j]))
+        assert d < atol, '%s: column %d differs by %.3g' % (what, j, d)
+
+
+def test_products_against_dense():
+    rng = np.random.default_rng(3)
+    for n, m in ((203, 517), (517, 203), (64, 64), (5, 9)):
+        G = rng.binomial(2, rng.uniform(0.02, 0.98, m), (n, m)).astype(np.int8)
+        G[:, 2] = 2
+        G[rng.random((n, m)) < 0.02] = -1
+        bed = geno.Bed.from_dosage(G)
+        for rows in (None, rng.permutation(n)[:max(2, n // 2)], np.r_[np.arange(4), np.arange(3)]):
+            Zr, mp = standardized(G, rows)
+            for g in (bed, (bed.packed, n), G.astype(np.float64)):
+                Z = pca.Standardized(g, individuals=rows, n_threads=2)
+                assert Z.kernel == (not isinstance(g, np.ndarray))
+                assert Z.m_poly == mp and np.isclose(Z.trace, np.sum(Zr ** 2) / mp)
+                for l in (1, 7, 16, 21):
+                    U, V = rng.standard_normal((Z.n, l)), rng.standard_normal((m, l))
+                    assert np.allclose(Z.rmatvec(U), Zr.T @ U, atol=1e-10)
+                    assert np.allclose(Z.matvec(V), Zr @ V, atol=1e-10)
+                assert np.allclose(Z.matvec(V[:, 0]), Zr @ V[:, 0], atol=1e-10)
+                assert np.allclose(np.tril(Z.gram('n')), np.tril(Zr @ Zr.T), atol=1e-9)
+                if Z.kernel:
+                    assert np.allclose(np.tril(Z.gram('m')), np.tril(Zr.T @ Zr), atol=1e-9)
+                assert np.allclose(Z.block(1, min(m, 40)), Zr[:, 1:min(m, 40)])
+
+
+def test_exact_against_eigh():
+    k = 5
+    for n, m in ((300, 900), (700, 250)):              # Gram of the individuals, then of the SNPs
+        G = structured(n, m)
+        Zr, mp, ev, U, tr = reference(G, k)
+        for g in (geno.Bed.from_dosage(G), G.astype(np.float64)):
+            r = pca.pca(g, k, 'exact', n_threads=2)
+            assert r.method == 'exact' and r.n == n and r.n_sites == mp
+            assert np.allclose(r.values, ev, rtol=1e-12, atol=0)
+            assert np.isclose(r.trace, tr, rtol=1e-12)
+            same_vectors(r.vectors, U, 'exact vectors', 1e-9)
+            L = Zr.T @ r.vectors / np.sqrt(r.values * mp)
+            assert np.allclose(r.loadings, L, atol=1e-10)
+            assert np.allclose(r.scores, r.vectors * np.sqrt(r.values))
+            assert np.allclose(r.explained, r.values / r.trace)
+
+
+def test_randomized_against_exact():
+    G = structured(900, 2500, demes=5)
+    bed = geno.Bed.from_dosage(G)
+    ex = pca.pca(bed, 4, 'exact')
+    r = pca.pca(bed, 4, 'randomized', tol=1e-8)
+    d = r.diagnostics
+    assert r.method == 'randomized' and d['converged'] and d['residual'] <= 1e-8
+    assert d['passes'] == 2 * d['blocks'] + 2 and d['block'] == 8
+    assert np.allclose(r.values, ex.values, rtol=1e-12, atol=0)
+    same_vectors(r.vectors, ex.vectors, 'randomized vectors', 1e-7)
+    assert np.allclose(r.loadings, ex.loadings, atol=1e-7)          # signs follow the vectors
+    # same seed, same result; another seed agrees to the tolerance
+    r2 = pca.pca(bed, 4, 'randomized', tol=1e-8)
+    assert np.array_equal(r.vectors, r2.vectors)
+    r3 = pca.pca(bed, 4, 'randomized', tol=1e-8, seed=5, block=16, n_threads=3)
+    assert np.allclose(r3.values, ex.values, rtol=1e-12, atol=0)
+    # the components beyond the structure (the bulk) converge too, more slowly
+    r4 = pca.pca(bed, 8, 'randomized', tol=1e-6)
+    assert r4.diagnostics['converged']
+    assert np.allclose(r4.values, pca.pca(bed, 8, 'exact').values, rtol=1e-9, atol=0)
+    # fewer SNPs than individuals: the Krylov basis is on the SNP side
+    G2 = structured(800, 300, demes=3)
+    e2, r5 = pca.pca(G2.astype(float), 3, 'exact'), pca.pca(geno.Bed.from_dosage(G2), 3, 'randomized', tol=1e-9)
+    assert r5.diagnostics['side'] == 'm' and np.allclose(r5.values, e2.values, rtol=1e-12, atol=0)
+    same_vectors(r5.vectors, e2.vectors, 'randomized, SNP side', 1e-7)
+
+
+def test_individuals_and_fallback():
+    G = structured(400, 800)
+    bed = geno.Bed.from_dosage(G)
+    rows = np.random.default_rng(1).permutation(400)[:250]
+    a = pca.pca(bed, 3, 'exact', individuals=rows)
+    b = pca.pca(G[rows].astype(float), 3, 'exact')
+    assert np.array_equal(a.individuals, rows)
+    assert np.allclose(a.values, b.values, rtol=1e-12) and np.allclose(a.vectors, b.vectors, atol=1e-10)
+    mask = np.zeros(400, dtype=bool)
+    mask[rows] = True
+    c = pca.pca(bed, 3, 'randomized', individuals=mask, tol=1e-9)
+    assert np.array_equal(c.individuals, np.sort(rows))
+    assert np.allclose(c.values, a.values, rtol=1e-10)
+    # packed genotypes without the C kernel: the NumPy path
+    lib = pca._lib
+    pca._lib = lambda: None
+    try:
+        Z = pca.Standardized(bed)
+        assert not Z.kernel
+        d = pca.pca(bed, 3, 'randomized', tol=1e-9)
+        assert not d.diagnostics['kernel']
+    finally:
+        pca._lib = lib
+    e = pca.pca(bed, 3, 'randomized', tol=1e-9)
+    assert np.allclose(d.values, e.values, rtol=1e-10) and np.allclose(d.vectors, e.vectors, atol=1e-7)
+
+
+def test_views_and_errors():
+    G = structured(200, 400)
+    r = pca.pca(G, 3, 'auto')
+    assert r.method == 'exact' and r.k == 3
+    names = [e.name for e in r.table()]
+    assert names == ['eigenvalue[PC1]', 'explained[PC1]', 'eigenvalue[PC2]', 'explained[PC2]',
+                     'eigenvalue[PC3]', 'explained[PC3]'], names
+    assert np.isclose(r.get('explained', 'PC2').estimate, r.values[1] / r.trace)
+    dct = r.to_dict()
+    assert dct['method'] == 'exact' and 'vectors' not in dct and 'estimate.eigenvalue[PC1]' in dct
+    f = r.frame(geno._placeholder_fam(200))
+    assert list(f.columns) == ['FID', 'IID', 'PC1', 'PC2', 'PC3']
+    assert np.allclose(r.frame(scores=True)['PC2'], r.scores[:, 1])
+    bad = [dict(k=0), dict(k=201), dict(method='nope')]
+    for kw in bad:
+        try:
+            pca.pca(G, **kw)
+        except ValueError:
+            continue
+        raise AssertionError('no error for %s' % kw)
+    try:
+        pca.pca(np.zeros((10, 5)), 1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('no error without polymorphic SNPs')
+
+
+if __name__ == '__main__':
+    tests = [(k, v) for k, v in list(globals().items()) if k.startswith('test_') and callable(v)]
+    for name, fn in tests:
+        t0 = time.time()
+        fn()
+        print('%-50s ok  (%.1f s)' % (name, time.time() - t0))
+    print('\n%d / %d passed' % (len(tests), len(tests)))

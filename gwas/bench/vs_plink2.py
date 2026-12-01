@@ -10,8 +10,10 @@ quantitative trait on each variant plus covariates), on the cohort of vs_popstat
         --covar $W/plink/covar.txt --threads 4 --out $W/plink/falconer
     python3 $S compare --work $W
 
-PLINK 2 counts the .bim's A1 (its ALT) like Falconer, so the signs agree.  Its tables carry
-about six significant digits, so the comparison is relative, at that precision."""
+PLINK 2 reports the effect of its own A1 column, which need not be the allele Falconer counts
+(the .bim's A1), so the comparison flips the sign of BETA and T and takes 1 - A1_FREQ where
+the two differ.  PLINK 2's tables carry about six significant digits, so the comparison is
+relative, at that precision."""
 import argparse
 import glob
 import os
@@ -55,23 +57,29 @@ def files(a):
 
 def compare(a):
     d = os.path.join(a.work, 'plink')
-    worst = {}
+    worst, same = {}, True
     for path in sorted(glob.glob(os.path.join(d, 'plink2.*.glm.linear'))):
         trait = path.split('.')[-3]
         p = pd.read_csv(path, sep='\t')
         f = pd.read_csv(os.path.join(d, 'falconer.%s.gwas.tsv' % trait), sep='\t')
-        assert (p['ID'].to_numpy() == f['SNP'].to_numpy()).all() and (p['A1'] == f['A1']).all()
+        assert (p['ID'].to_numpy() == f['SNP'].to_numpy()).all()
+        flip = (p['A1'] != f['A1']).to_numpy()
         for pc, fc in (('BETA', 'BETA'), ('SE', 'SE'), ('T_STAT', 'T'), ('P', 'P'), ('A1_FREQ', 'FREQ'),
                        ('OBS_CT', 'N_OBS')):
             x, y = p[pc].to_numpy(dtype=float), f[fc].to_numpy(dtype=float)
+            if pc in ('BETA', 'T_STAT'):
+                x = np.where(flip, -x, x)
+            elif pc == 'A1_FREQ':
+                x = np.where(flip, 1.0 - x, x)
             ok = np.isfinite(x) & np.isfinite(y) & (np.abs(y) > 0)
             rel = float(np.max(np.abs(x[ok] - y[ok]) / np.abs(y[ok]))) if ok.any() else 0.0
             worst[fc] = max(worst.get(fc, 0.0), rel)
             if pc == 'BETA':
-                worst['same NaN'] = worst.get('same NaN', True) and bool(np.array_equal(np.isfinite(x), np.isfinite(y)))
-        print('%s: %d SNPs compared' % (trait, len(p)))
+                same = same and bool(np.array_equal(np.isfinite(x), np.isfinite(y)))
+        print('%s: %d SNPs compared (%d with the other allele counted)' % (trait, len(p), flip.sum()))
     for k, v in worst.items():
-        print('  %-8s max relative difference %s' % (k, v))
+        print('  %-8s max relative difference %.3g' % (k, v))
+    print('  same SNPs undefined (NaN): %s' % same)
 
 
 def main():

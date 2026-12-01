@@ -104,7 +104,7 @@ def _lib():
     if lib is not None and not getattr(lib, '_fsg_ready', False):
         import ctypes
         p, i64, ci = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int
-        lib.fsg_gwas_xv.argtypes = [p, i64, p, i64, i64, i64, p, i64, p, i64, p, p, p, p, ci]
+        lib.fsg_gwas_xv.argtypes = [p, i64, p, i64, i64, i64, p, i64, i64, p, i64, p, p, p, p, ci]
         lib.fsg_gwas_xv.restype = None
         lib.fsg_gwas_trio.argtypes = [p, p, p, p, p, p, i64, i64, i64, i64, p, i64,
                                       p, p, p, p, p, p, p, ci]
@@ -473,6 +473,10 @@ def assoc(geno, Y, X=None, *, design='population', family=None, mother=None, fat
         c = V.shape[1]
         if kernel:                       # nothing decoded: blocks only bound the outputs
             w = int(block_snps) if block_snps else 4096
+            cp = -(-(c + 1) // 8) * 8    # V padded to a multiple of 8 columns, one of them ones
+            Vk = np.zeros((n, cp))
+            Vk[:, :c] = V
+            Vk[:, c] = 1.0
         else:                            # decoded blocks of (w, n) doubles
             n_arr = 3 if trio else 1
             w = int(block_snps) if block_snps else int(min(8192, max(16, _BLOCK_BYTES // (8 * n * n_arr))))
@@ -493,19 +497,19 @@ def assoc(geno, Y, X=None, *, design='population', family=None, mother=None, fat
             if kernel:
                 s, nobs = np.empty(wb), np.empty(wb, dtype=np.int64)
                 if not trio:
-                    A, ss = np.empty((wb, c)), np.empty(wb)
-                    lib.fsg_gwas_xv(P(src.packed), src.bps, P(crows), n, lo, wb, P(V), c, P(starts),
+                    A, ss = np.empty((wb, cp)), np.empty(wb)
+                    lib.fsg_gwas_xv(P(src.packed), src.bps, P(crows), n, lo, wb, P(Vk), cp, c, P(starts),
                                     len(starts) - 1, P(A), P(s), P(nobs), P(ss), nt)
                 else:
-                    A, At = np.empty((wb, c)), np.empty((wb, c))
+                    A, At = np.empty((wb, cp)), np.empty((wb, cp))
                     ss, tt, xt = np.empty(wb), np.empty(wb), np.empty(wb)
                     lib.fsg_gwas_trio(P(src.packed), P(crows), P(psrc[0].packed), P(prow[0]),
-                                      P(psrc[1].packed), P(prow[1]), src.bps, n, lo, wb, P(V), c,
+                                      P(psrc[1].packed), P(prow[1]), src.bps, n, lo, wb, P(Vk), cp,
                                       P(A), P(At), P(s), P(nobs), P(ss), P(tt), P(xt), nt)
-                QX, sxy = A[:, :r], A[:, r:]
+                QX, sxy = A[:, :r], A[:, r:c]
                 sxx = ss - np.einsum('ij,ij->i', QX, QX)
                 if trio:
-                    QT, sty = At[:, :r], At[:, r:]
+                    QT, sty = At[:, :r], At[:, r:c]
                     stt = tt - np.einsum('ij,ij->i', QT, QT)
                     sxt = xt - np.einsum('ij,ij->i', QX, QT)
             else:

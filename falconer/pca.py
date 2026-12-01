@@ -520,7 +520,7 @@ def _randomized(Z, k, side, block, tol, max_iter, rng, say):
              residual=float(res.max()), residuals=[float(x) for x in res], converged=bool(conv), tol=float(tol))
 
 
-def pca(geno, k=10, method='auto', *, individuals=None, block=None, tol=1e-6, max_iter=50, seed=0,
+def pca(geno, k=10, method='auto', *, individuals=None, block=None, tol=1e-4, max_iter=50, seed=0,
         block_snps=None, log=None, n_threads=1):
     """The k leading principal components of the genotypes.  Returns a PCAResult (see the
     module docstring for the definitions and methods).

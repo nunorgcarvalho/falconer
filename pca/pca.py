@@ -4,7 +4,7 @@ falconer pca: principal components of the genotypes of a PLINK .bed, exactly or 
 randomized block Krylov method, from the packed genotypes.
 
   falconer pca --bfile geno [--pcs 10] [--method auto|exact|randomized] [--keep keep.txt]
-               [--tol 1e-6] [--max-iter 50] [--seed 0] [--loadings] [--threads 8] --out out
+               [--tol 1e-4] [--max-iter 50] [--seed 0] [--loadings] [--threads 8] --out out
 
 The components are the leading eigenvectors of the genetic relationship matrix
 K = Z Z' / m, Z the genotypes standardized by 2p(1-p) (p the frequency of A1 among the
@@ -46,7 +46,7 @@ def build_parser():
     add('--pcs', type=int, default=10, help='number of components (default 10)')
     add('--method', default='auto', choices=['auto', 'exact', 'randomized'])
     add('--keep', default=None, help='individuals to use: FID IID per line')
-    add('--tol', type=float, default=1e-6, help='randomized: largest relative residual (default 1e-6)')
+    add('--tol', type=float, default=1e-4, help="randomized: largest relative residual (default 1e-4)")
     add('--max-iter', type=int, default=50, help='randomized: largest number of Krylov blocks (default 50)')
     add('--block', type=int, default=None, help='randomized: columns per block (default: multiple of 8 >= pcs + 2)')
     add('--seed', type=int, default=0, help='randomized: seed of the start block')

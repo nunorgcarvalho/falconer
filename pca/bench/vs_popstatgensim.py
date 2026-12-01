@@ -136,24 +136,26 @@ def run_falconer(a):
         _reset_peak()
         t0 = time.time()
         r = pca.pca((packed, P['n']), a.k, meth, tol=a.tol, n_threads=a.threads)
-        _record(out, timing, 'falconer.' + meth, r, time.time() - t0, _status('VmHWM') - rss0,
+        tag = meth if meth == 'exact' or a.tol == 1e-4 else '%s_tol%g' % (meth, a.tol)
+        _record(out, timing, 'falconer.' + tag, r, time.time() - t0, _status('VmHWM') - rss0,
                 r.vectors, r.values, r.loadings, dict(stages=r.timing, diagnostics=r.diagnostics))
         out['falconer.trace'] = r.trace
         print('   ', ', '.join('%s %.2f' % kv for kv in r.timing.items()),
               ' '.join('%s=%s' % (k, v) for k, v in r.diagnostics.items() if k != 'residuals'))
-    tag = '_'.join(a.methods.split(','))
+    tag = '_'.join(a.methods.split(',')) + ('' if a.tol == 1e-4 else '_tol%g' % a.tol)
     np.savez(os.path.join(a.work, 'falconer_%s.npz' % tag), **out)
     json.dump(timing, open(os.path.join(a.work, 'falconer_%s_t%d.json' % (tag, a.threads)), 'w'), indent=1)
 
 
 def _accuracy(U, val, Ur, valr):
-    """largest relative eigenvalue error, per-component sines, largest principal-angle sine"""
+    """largest relative eigenvalue error, per-component sines ||u - v v'u|| (u, v unit), and the
+    sine of the largest principal angle between the subspaces, ||(I - Ur Ur') U||_2"""
     k = min(U.shape[1], Ur.shape[1])
+    U, Ur = U[:, :k], Ur[:, :k]
     rel = np.abs(val[:k] - valr[:k]) / valr[:k]
-    cos = np.abs(np.sum(U[:, :k] * Ur[:, :k], axis=0))
-    sin = np.sqrt(np.maximum(0.0, 1.0 - cos ** 2))
-    s = np.linalg.svd(Ur[:, :k].T @ U[:, :k], compute_uv=False)
-    return rel, sin, float(np.sqrt(max(0.0, 1.0 - s.min() ** 2)))
+    sin = np.linalg.norm(U - Ur * np.sum(Ur * U, axis=0), axis=0)
+    R = U - Ur @ (Ur.T @ U)
+    return rel, sin, float(np.linalg.svd(R, compute_uv=False).max())
 
 
 def compare(a):
@@ -223,7 +225,7 @@ def main():
     p.add_argument('--chrom', type=int, default=10)
     p.add_argument('--k', type=int, default=10)
     p.add_argument('--methods', default='exact,randomized')
-    p.add_argument('--tol', type=float, default=1e-6)
+    p.add_argument('--tol', type=float, default=1e-4)
     p.add_argument('--exact-max', type=int, default=0)
     p.add_argument('--threads', type=int, default=4)
     p.add_argument('--seed', type=int, default=7)

@@ -216,6 +216,72 @@ packed float32 triangle it is returned in (2n² bytes) instead of a float64 `n x
 a float32 product (12n² bytes), and leaving each of C chromosomes out costs C + 1 triangles
 (popstatgensim: C + 1 float64 `n x n` matrices, 35 GB at this size with 10 chromosomes).
 
+### Family and assortative-mating matrices: RDR and the DGRM
+
+```bash
+falconer grm --bfile fam --out grm/rdr --rdr                  # grm/rdr.{o,p,op}.grm.*: offspring with both parents (.fam PAT/MAT) in the fileset
+falconer grm --bfile geno --out grm/am --dgrm                 # grm/am.grm.* and grm/am.dgrm.grm.* (between-chromosome DGRM), + grm_list
+falconer grm --bfile geno --out grm/amg --dgrm genome_wide
+falconer grm --bfile sim --out grm/ams --dgrm --dgrm-chrom-per-snp    # independent sites: every SNP its own chromosome
+falconer greml --reml --grm_list grm/am.grm_list.txt --phenotype_file phen.csv --trait y --output_file out   # DGREML
+```
+
+```python
+from falconer import grm, greml
+R = grm.rdr(bed, mother_rows, father_rows)         # (n,) row indices into bed, -1 = unknown
+R = grm.rdr(kids, mother_geno, father_geno)        # aligned genotypes: packed or dense (0-2, imputed allowed, NaN missing)
+R = grm.rdr(kids, parental_sum=par_sum)            # aligned (n, m) parental sums, 0-4 scale (e.g. imputed)
+D = grm.dgrm(bed, with_grm=True)                   # GRMSet [grm, dgrm]; method='genome_wide' for H = G G - (n/M) G
+res = greml.fit(D, y, X)
+```
+
+**RDR** (Young et al. 2018; popstatgensim's `rdr_grms`): with the offspring standardized as
+`Z_o = (x_o - 2p_o) / sqrt(2p_o(1-p_o))` and the parental sum `g = x_mother + x_father` as
+`Z_p = (g - 4p_par) / sqrt(2p_par(1-p_par))`, over the `M` SNPs polymorphic in both,
+`R_oo = Z_o Z_o' / M`, `R_pp = Z_p Z_p' / (2M)`, `R_op = (Z_o Z_p' + Z_p Z_o') / (2M)` (indefinite).
+All three come from one pass: each block of SNPs is decoded once for the offspring and once
+per parent, and the three products go into packed float32 triangles, the cross term as two
+tile products into one triangle. Parents can be given as row indices into the same genotypes,
+as aligned genotypes (packed or dense, of different kinds if needed), or as aligned parental
+sums. The matrices depend on the parents only through `g`: a missing parental call counts as
+`2p_par`, and an imputed pair given as mother = father = the expected mean parent (what snipar
+returns when neither parent is observed) gives the right matrices.
+
+**DGRM** (Zhang et al. 2025, DGREML): the between-chromosome matrix the paper recommends and
+the authors' makeDGRM writes, `B = (S S - sum_c S_c S_c) / (n M^2)` scaled to mean diagonal
+`1 - sum_c pi_c^2`, or the genome-wide `H = G G - (n/M) G` scaled to mean diagonal 1. makeDGRM
+and popstatgensim compute one `n^3` product `S_c S_c` per chromosome, which is fine for 22
+autosomes but grows linearly with the number of chromosomes (simulations with thousands of
+chromosomes, or independent sites). Falconer uses `S_c S_c = Z_c (Z_c'Z_c) Z_c'` (cheaper when a
+chromosome has fewer SNPs than a third of the sample, and batched over small chromosomes),
+or, when `M` is small next to `n`, `Z (R - R_within) Z'` with no `n^3` term at all; the cost
+then grows with the number of SNPs, not with the number of chromosomes. The derivation and
+cost model are in [`docs/dgrm.md`](../docs/dgrm.md).
+
+Agreement and time, on cohorts simulated with popstatgensim (children of unrelated founder
+couples, sibling pairs, linked maps; `bench/family_grms_vs_refs.py`; 4 threads on a shared
+node, so times are indicative; memory is the peak above the inputs of the call):
+
+| matrix | panel | popstatgensim | makeDGRM | Falconer | max \|difference\| |
+|---|---|---|---|---|---|
+| RDR (three matrices) | 4,000 children, 20,000 sites | 12.0 s, 0.66 GB | | 4.7 s, 0.64 GB | 3.3e-7 (psgs) |
+| RDR (three matrices) | 10,000 children, 20,000 sites | 96.5 s, 4.2 GB | | 41.2 s, 1.3 GB | 3.1e-7 (psgs) |
+| DGRM between chromosomes | 4,000 children, 20,000 sites, 22 chromosomes | 21.2 s, 0.79 GB | 147.6 s (whole program) | 10.8 s, 0.52 GB | 2.2e-7 (psgs), 1.2e-7 (makeDGRM) |
+| DGRM genome-wide | same | 2.7 s, 0.64 GB | | 3.6 s, 0.43 GB | 3.1e-7 (psgs) |
+| DGRM between chromosomes | 2,000 children, 20,000 sites, 2,000 chromosomes | 816 s, 0.20 GB | about 25 min (estimated) | 3.4 s, 0.41 GB | 6.4e-8 (psgs) |
+| DGRM between chromosomes | 4,000 children, 20,000 sites, 2,000 chromosomes | (about 2 h by its cost) | | 12.4 s, 0.55 GB | |
+| DGRM between chromosomes | 4,000 children, 20,000 sites, one per chromosome | (refuses an unlinked map) | | 21.0 s, 0.68 GB | |
+| DGRM between chromosomes | 10,000 children, 20,000 sites, 22 / 20,000 chromosomes | | | 81.0 / 86.3 s, 1.4 GB | |
+
+The API tests (`tests/api/test_grm_family_api.py`) check every input form and both DGRM
+strategies against the dense reference constructions to float32 rounding (< 2e-6), and
+`tests/grm_selfcheck.py` checks the command's files against the API and, with
+`MAKEDGRM=/path/to/makeDGRM`, against the authors' program (built from the Zenodo source).
+The RDR products are single precision, as `grm.build`. The DGRM is computed in double
+precision from float32-decoded genotypes, like makeDGRM and popstatgensim. Its genome-wide
+form spends its time on the `n^2 M` product in float64, where popstatgensim uses float32,
+hence the slightly longer time there.
+
 ## What is different from MPH, and why it is faster
 
 MPH is already a careful implementation (Fisher scoring ≡ iterated MINQUE, one

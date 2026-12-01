@@ -245,7 +245,7 @@ def _family_matrices(a, bed, rows, snp, freq, log, t0, logf):
     """--rdr and --dgrm."""
     import numpy as np
     import pandas as pd
-    from falconer import geno, grm
+    from falconer import grm
     fam, bim = bed.fam, bed.bim
     cols = np.flatnonzero(snp)
     if len(cols) == 0:

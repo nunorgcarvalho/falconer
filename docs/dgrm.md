@@ -138,3 +138,20 @@ in single precision, like every GRM in `falconer greml`.
   Its `.grm.bin` and `.gpd.grm.bin` equal `falconer grm --dgrm` to float32 rounding.
 - `greml/bench/family_grms_vs_refs.py` compares Falconer with popstatgensim's `dgrm`, both
   methods, and with `makeDGRM`. It also records time and memory; see `greml/README.md`.
+
+## Measured
+
+Simulated sibling pairs, 20,000 sites, 4 threads on a shared node, between-chromosome DGRM
+(`greml/bench/family_grms_vs_refs.py`):
+
+| children | chromosomes | popstatgensim | makeDGRM | Falconer |
+|---|---|---|---|---|
+| 4,000 | 22 | 21.2 s | 147.6 s | 10.8 s |
+| 2,000 | 2,000 | 816 s | about 25 min (estimated) | 3.4 s |
+| 4,000 | 2,000 | about 2 h (estimated) | | 12.4 s |
+| 4,000 | 20,000 (one site each) | not supported (one nominal chromosome) | | 21.0 s |
+| 10,000 | 22 / 20,000 | | | 81.0 s / 86.3 s |
+
+Falconer matches popstatgensim to at most 2.2e-7 and makeDGRM to at most 1.2e-7. Its time
+barely changes from 22 chromosomes to one per site, while the per-chromosome construction
+grows linearly with the number of chromosomes.

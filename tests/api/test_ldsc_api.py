@@ -45,7 +45,7 @@ def _ld_genotypes(rng, n, m, copy=0.9, reset=100, miss=0.0):
 
 
 def _direct_l2(G, coords, window, annot, maf_min=0.0):
-    '''LD Scores by the textbook formula: mean-imputed, population-SD standardised
+    '''LD Scores by the textbook formula: mean-imputed, population-SD standardized
     genotypes, r = X'X / n, r2 - (1 - r2) / (n - 2), exact window |c_i - c_j| <= window.'''
     g = G.astype(float)
     g[G < 0] = np.nan
@@ -419,7 +419,7 @@ def test_ld_scores_by_chromosome():
         assert r.n_snp == m - 1 and r.names == ['a', 'b']
         assert np.isnan(r.l2[np.nonzero(perm == 7)[0][0]]).all()
     # windows never cross chromosomes: with one coordinate system running on, a plain call
-    # would reach into the neighbour, the chrom call must not
+    # would reach into the neighbor, the chrom call must not
     flat = ldsc.ld_scores(G, 100.0, coords=np.arange(m, dtype=float), chrom=chrom, chunk=1)
     sep = ldsc.ld_scores(G[:, :30], 100.0, coords=np.arange(30, dtype=float), chunk=1)
     assert np.array_equal(flat.l2[:30], sep.l2, equal_nan=True)
@@ -461,7 +461,7 @@ def test_small_panel_warning():
 def _simulate(seed, n=3000, m=6000, h2=0.4, region=100):
     '''Genotypes in independent LD regions of `region` SNPs whose LD strength varies (as
     in a real genome, LD Scores need a spread for the intercept and slope to separate), and
-    an infinitesimal trait: all m SNPs causal, effects N(0, h2/m) per standardised SNP.'''
+    an infinitesimal trait: all m SNPs causal, effects N(0, h2/m) per standardized SNP.'''
     rng = np.random.default_rng(seed)
     freq = rng.uniform(0.05, 0.5, m)
     cp = np.repeat(rng.uniform(0.3, 0.98, m // region + 1), region)[:m]
@@ -474,7 +474,7 @@ def _simulate(seed, n=3000, m=6000, h2=0.4, region=100):
     G = hap[:n] + hap[n:]
     X = G.astype(float)
     X = (X - X.mean(0)) / X.std(0)                     # population SD, as LDSC
-    beta = rng.normal(size=m) * np.sqrt(h2 / m)        # infinitesimal, per standardised SNP
+    beta = rng.normal(size=m) * np.sqrt(h2 / m)        # infinitesimal, per standardized SNP
     g = X @ beta
     y = g + rng.normal(size=n) * np.sqrt(1 - h2)
     y = (y - y.mean()) / y.std()

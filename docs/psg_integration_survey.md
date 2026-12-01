@@ -294,7 +294,7 @@ greml/fastgreml.py:14 main(argv)
    GRMSet(prefixes, ids, nthreads)            grm.py:62-105   (reads .grm.bin once, union of individuals)
    per job (:158-342):
       independent_columns(X)                  inout.py:59-70  (pivoted QR, float32, rel. tol 1e-5)
-      standardize Y: centre, / population SD  :170-173
+      standardize Y: center, / population SD  :170-173
       Q, Rq = qr(X, economic)                 :184
       subset / mask / eigendecomposition      :189-225
       solver = auto -> direct if n*T <= 12000 else chol     :227-231
@@ -326,7 +326,7 @@ lines: `G = [A.T[np.triu_indices(n)].astype(float32)]`, `wt = [1]`).
 
 **`Model(grms, Y, Q, rw=None, n_probes=100, seed=0, distribution='Rademacher', solver='pcg', double=False, cg_tol=1e-5, control_variates=True, log=print, share=None, nystrom=True, mask=None)`**
 (`reml.py:421-490`):
-- `Y`: (n, T) float64, **already centred and divided by the population SD**
+- `Y`: (n, T) float64, **already centered and divided by the population SD**
   (`fastgreml.py:170-173`).
 - `Q`: (n, c) orthonormal basis of the covariates (economic QR). The covariates are
   **as given**: an intercept column is only made when no `--covariate_names` are given
@@ -454,7 +454,7 @@ prscs/fastprscs.py  (module level :45-47: all *_NUM_THREADS = 1 at import)
   - It must be in the same SNP order as the concatenated blocks; `plan` checks the order and
     the count (`mcmc.py:100-109`).
   - `n` is a scalar GWAS sample size.
-  - `phi=None` means phi is learnt from the data ("auto").
+  - `phi=None` means phi is learned from the data ("auto").
   - The RNG is `np.random.RandomState(seed)`, legacy MT19937 (`:197`). `seed=None` is not
     reproducible.
 - `run(chains, n_threads, verbose, stream)` runs any number of chains (traits ×
@@ -742,7 +742,7 @@ PRS-CS still holds (prscs's self-check covers it).
 - All new functions take `n_threads` and run inside
   `threadpoolctl.threadpool_limits(n_blas)`.
 - None of them sets environment variables or forks.
-- The many-trait fork pool stays a CLI feature: popstatgensim parallelises replicates
+- The many-trait fork pool stays a CLI feature: popstatgensim parallelizes replicates
   itself.
 - Never call `falconer.cli.main` in-process.
 

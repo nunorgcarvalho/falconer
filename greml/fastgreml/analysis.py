@@ -1,7 +1,7 @@
 """The steps of one analysis around the REML fit, shared by the command-line program
 (fastgreml.py) and the in-memory API (falconer.greml):
 
-    standardize       centre and scale the phenotypes (population SD)
+    standardize       center and scale the phenotypes (population SD)
     choose_solver     'auto' -> 'direct' or 'chol'
     mph_start         MPH's starting values (--init mph)
     profile_start     one GRM in its eigenbasis: the shared core's profile REML as the start
@@ -30,7 +30,7 @@ def standardize(Y):
 
 def choose_solver(solver, n, T):
     '''exact (no probes) while an explicit inverse is cheap; beyond that Cholesky with
-    stochastic traces.  'pcg' (no factorisation) is for problems whose factor does not fit
+    stochastic traces.  'pcg' (no factorization) is for problems whose factor does not fit
     in memory or would take too long.'''
     if solver == 'auto':
         return 'direct' if n * T <= 12000 else 'chol'

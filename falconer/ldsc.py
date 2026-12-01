@@ -19,7 +19,7 @@ LD Scores (`ld_scores`)
   * Counted allele: LDSC counts copies of A2 (PLINK code 11 = two copies).  Nothing here
     depends on it: r^2 and the MAF are unchanged when the counted allele is swapped.  A
     dense dosage matrix may count either allele.
-  * Standardisation: each SNP is mean-imputed (missing calls get the mean of the observed
+  * Standardization: each SNP is mean-imputed (missing calls get the mean of the observed
     calls) and divided by its population SD (divisor n, not n - 1); r is then the
     Pearson correlation over the n individuals used, so the divisor cancels in r itself.
   * r^2 is LDSC's bias-corrected r^2 - (1 - r^2) / (n - 2), so an LD Score can be negative,

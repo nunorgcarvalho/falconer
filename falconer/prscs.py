@@ -33,7 +33,7 @@ Conventions the caller (a simulator, say) must match
   frequency f in the LD reference panel (the command uses the panel's frequency; f and 1 - f
   give the same scale).  If the blocks were computed from genotypes standardized by their
   empirical SD s, use `beta_std / s` instead (`per_allele(beta_std, sd=s)`).  A score is then
-  `sum_j g_ij w_j`, with g_ij the count of the allele the effects refer to; centring the
+  `sum_j g_ij w_j`, with g_ij the count of the allele the effects refer to; centering the
   genotypes only shifts every score by the same constant.
 * **Chromosomes.**  The command fits each chromosome separately, with its own global
   shrinkage phi and residual variance sigma.  To reproduce that, pass one LD object per
@@ -220,16 +220,16 @@ class PrscsResult(Result):
     Per-chain values have one axis per element of `chain_axes`, a subset of
     ('ld', 'trait', 'phi') (an 'ld' axis when `ld` was a list of LD objects), and are plain
     floats when it is empty:
-      phi_est     global shrinkage parameter (posterior mean when learnt, else the value given);
+      phi_est     global shrinkage parameter (posterior mean when learned, else the value given);
       sigma_est   residual variance (posterior mean, standardized phenotype).
-    phi: the phi values run (None = learnt); n: the GWAS sample size per trait.
+    phi: the phi values run (None = learned); n: the GWAS sample size per trait.
 
     traits: the trait names (None without a trait axis); ld_names: one name per LD object
     (None for a single unnamed object).
 
     table() rows: param 'phi' and 'sigma' per chain, no SEs (see falconer.results).  The label
     holds the LD object's name (when `ld` was a list or ld_names was given) and, for a list of
-    phi values, 'phi=<value>' ('phi=auto' when learnt), joined by ','; the trait is in
+    phi values, 'phi=<value>' ('phi=auto' when learned), joined by ','; the trait is in
     parentheses when beta_mrg was 2-D or traits was given.  For example 'phi', 'sigma(y2)',
     'phi[chr1]', 'sigma[chr1,phi=0.0001](height)'.
     diagnostics: stream, linalg, rng_exact, quad_exact, n_chains, n_kept, n_div, n_threads,
@@ -307,7 +307,7 @@ def fit(ld, beta_mrg, n, *, a=1.0, b=0.5, phi=None, n_iter=1000, n_burnin=500, t
         single object); a single object may be named by a string.
 
     Raises ValueError for bad arguments and LinAlgError (a ValueError) if a block's Cholesky
-    factorisation fails during sampling."""
+    factorization fails during sampling."""
     t_all = time.time()
     mcmc, kernel = _tool('mcmc'), _tool('kernel')
 

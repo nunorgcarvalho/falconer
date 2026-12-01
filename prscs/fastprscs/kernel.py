@@ -88,7 +88,7 @@ def serial_blas():
     """One BLAS thread for the duration of a `with` block; the previous limits are restored
     on exit (also on an exception).
 
-    The kernel parallelises over blocks and chains itself, and PRS-CS's numbers are only
+    The kernel parallelizes over blocks and chains itself, and PRS-CS's numbers are only
     reproducible for a fixed BLAS thread count (OpenBLAS's threaded dpotrf rounds differently
     from its serial one), so every call that reaches BLAS or LAPACK (`check`, the SVD
     projection of the LD blocks, the sampler) runs inside this.  Scoping it, rather than

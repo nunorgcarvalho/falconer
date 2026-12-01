@@ -27,7 +27,7 @@ Conventions (the same as the program's unless said otherwise):
   front of X.  This differs from the program, which follows MPH and adds an intercept only
   when no covariates are named; pass add_intercept=False and your own intercept column to
   reproduce it.  `h2_eigen` always adds one (falconer.reml).
-* Phenotypes are centred and divided by their population SD (divisor n) before the fit;
+* Phenotypes are centered and divided by their population SD (divisor n) before the fit;
   every reported variance is back in the original units, PVE = var_i / sum of the
   variances of the same (co)variance block.
 * Individuals with a missing (NaN) phenotype, covariate or error weight are dropped (the
@@ -39,7 +39,7 @@ Conventions (the same as the program's unless said otherwise):
   stochastic traces (solvers 'chol', 'pcg') the covariance includes the Monte-Carlo error
   of the trace estimates (`mc_rel`).  `h2_eigen` reports the same kind by default (se='ai').
 * log-likelihoods are relative to the model with no genetic variance (as MPH).
-* Names (see falconer.results): a GRM component is labelled by `grm_names` (default "1",
+* Names (see falconer.results): a GRM component is labeled by `grm_names` (default "1",
   "2", ...), a fixed effect by its covariate name, and the trait names appear only when
   there are several traits: 'var[1]', 'var_e', 'h2[1]', 'h2', 'cov[snp](y1,y2)',
   'rg_g(y1,y2)', 'beta[age]'.
@@ -67,7 +67,7 @@ term, and the cross term (R_op + R_op') is indefinite.  The model only needs the
 covariance H = sum_i var_i G_i + var_e I to be positive definite at the parameter values the
 fit visits, and that is what the solvers of `fit` check:
 
-* 'direct' and 'chol' form H and factorise it (Cholesky); a parameter value where H is not
+* 'direct' and 'chol' form H and factorize it (Cholesky); a parameter value where H is not
   positive definite is rejected (the trust region shrinks), the traces are exact ('direct')
   or Hutchinson estimates, which are unbiased for any symmetric matrix ('chol', 'pcg');
 * 'pcg' needs no factor; its conjugate gradients stop with an error on a non-positive
@@ -316,7 +316,7 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
     them; for 'chol' and 'pcg' that evaluation reuses the iterations' probes, so its
     Monte-Carlo term adds no new noise.  P y (`Py`), the fixed effects (`beta`, `beta_se`,
     `beta_cov`) and `mc_rel` come from the same evaluation.  It costs one more iteration's
-    worth of work (a factorisation or set of solves, the traces and one AI solve), timed as
+    worth of work (a factorization or set of solves, the traces and one AI solve), timed as
     timing['evaluation at the estimates'] (the other timing entries cover the iterations
     only): 18-30% of the time of a fit of n = 1500 that took 2 or 3 iterations, with any
     solver.  With se_at='last_iterate' they all belong to the last evaluated iterate, one
@@ -509,7 +509,7 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
 
 def _indefinite(G, k, steps=_LANCZOS_STEPS, seed=0):
     '''Whether GRM k has an eigenvalue below -_LANCZOS_NEG_TOL times its largest, by a
-    Lanczos run with full reorthogonalisation from a fixed random start: its Ritz values lie
+    Lanczos run with full reorthogonalization from a fixed random start: its Ritz values lie
     within the spectrum, so a negative one proves a negative eigenvalue.  O(steps n^2).'''
     n = G.n
     m = min(steps, n)
@@ -620,7 +620,7 @@ def h2_eigen(y, X=None, *, eig=None, K=None, se='ai', grm_name='1', n_threads=1)
     y (n,) in original units, no missing values; X (n, c) covariates WITHOUT an intercept
     (one is always added).  Returns a GremlResult with T = K = 1: var = [vg, ve], cov their
     2 x 2 sampling covariance, pve = [h2, 1 - h2], logL relative to the null model, lrt and
-    pval; no fixed effects.  The GRM is labelled grm_name ('var[1]', 'h2[1]').  Raises
+    pval; no fixed effects.  The GRM is labeled grm_name ('var[1]', 'h2[1]').  Raises
     ValueError for an indefinite GRM.
 
     Algorithm and standard errors.  This is not the AI-REML iteration of `fit`: a

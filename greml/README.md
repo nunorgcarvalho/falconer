@@ -199,8 +199,19 @@ shared node (`bench/grm_vs_popstatgensim.py`, `/usr/bin/time -v`):
 | `falconer.grm.build` | 110.2 s | 1.15 GB | 3.0 GB |
 | `falconer.grm.build`, two MAF classes | 101.7 s | 1.9 GB | |
 
-The arithmetic is the same (`n² m` single-precision multiply-adds through BLAS, 99% of the
-time), so the time is about the same; what changes is memory: a GRM is accumulated in the
+The same panel written as a PLINK fileset, whole commands back to back (4 threads, reading
+the .bed and writing the GCTA files included; `/usr/bin/time -v`):
+
+| command | wall time | peak memory |
+|---|---|---|
+| GCTA 1.95 `--make-grm` | 176.6 s | 4.0 GB |
+| MPH 0.55 `--make_grm` | 164.6 s | 3.6 GB |
+| `falconer grm --missing pairwise` (GCTA's GRM, max \|difference\| 3.6e-7) | 59.9 s | 1.4 GB |
+
+The node was shared with other jobs and the same Falconer computation took between 57 and
+110 s across runs, so the times are indicative; the memory figures are not affected.
+Against popstatgensim the arithmetic is the same (`n² m` single-precision multiply-adds through
+BLAS, 99% of the time), so the time is about the same; what changes is memory: a GRM is accumulated in the
 packed float32 triangle it is returned in (2n² bytes) instead of a float64 `n x n` matrix plus
 a float32 product (12n² bytes), and leaving each of C chromosomes out costs C + 1 triangles
 (popstatgensim: C + 1 float64 `n x n` matrices, 35 GB at this size with 10 chromosomes).

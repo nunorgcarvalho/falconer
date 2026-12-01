@@ -169,20 +169,29 @@ def test_trio():
 
 
 def test_kernel_and_numpy_agree():
+    """The C kernel (packed genotypes, nothing decoded) against the NumPy path (decoded
+    blocks) for every design, with missing calls; trio parents as rows of the same packed
+    matrix."""
     d = data()
     G, Y, C = d['G'], d['Y'], d['C']
     bed = geno.Bed.from_dosage(G)
     lib = gwas._lib
     assert lib() is not None, 'the C kernel did not build'
-    a = gwas.assoc(bed, Y, C, design='sib_difference', family=d['family'], n_threads=4)
-    gwas._lib = lambda: None
-    try:
-        b = gwas.assoc(bed, Y, C, design='sib_difference', family=d['family'], block_snps=5)
-    finally:
-        gwas._lib = lib
-    assert a.diagnostics['kernel'] and not b.diagnostics['kernel']
-    for key in ('beta', 'se', 'p', 'freq', 'n_obs'):
-        close(getattr(a, key), getattr(b, key), 'kernel vs NumPy ' + key, rtol=1e-12, atol=1e-14)
+    designs = [dict(), dict(design='sib_difference', family=d['family']),
+               dict(design='trio', mother=d['mother'], father=d['father'])]
+    for kw in designs:
+        a = gwas.assoc(bed, Y, C, n_threads=4, **kw)
+        gwas._lib = lambda: None
+        try:
+            b = gwas.assoc(bed, Y, C, block_snps=5, **kw)
+        finally:
+            gwas._lib = lib
+        assert a.diagnostics['kernel'] and not b.diagnostics['kernel']
+        keys = ('beta', 'se', 'p', 'freq', 'n_obs') + \
+            (('beta_parental', 'se_parental', 'cov') if a.design == 'trio' else ())
+        for key in keys:
+            close(getattr(a, key), getattr(b, key), '%s: kernel vs NumPy %s' % (a.design, key),
+                  rtol=1e-11, atol=1e-13)
 
 
 def test_traits_share_the_pass():

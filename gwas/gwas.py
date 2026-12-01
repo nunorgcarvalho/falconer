@@ -147,8 +147,7 @@ def main(argv=None):
         res.frame(tr, bed.bim).to_csv(path, sep='\t', index=False, na_rep='NA', float_format='%.6g')
         e = res.get('lambda_gc', 'direct' if a.design == 'trio' else None, tr)
         log('%s: lambda_GC %.4f -> %s' % (tr, e.estimate, path))
-    log('done in %.1f s (decode %.1f s, regressions %.1f s)'
-        % (time.time() - t0, res.timing['decode'], res.timing['regress']))
+    log('done in %.1f s (pass over the genotypes %.1f s)' % (time.time() - t0, res.timing['genotypes']))
     logf.close()
     return 0
 

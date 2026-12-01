@@ -27,12 +27,18 @@ parents' genotypes, per parental allele) jointly; their sampling covariance is `
 Computation (Frisch-Waugh-Lovell): the nuisance terms N (intercept or family indicators,
 plus covariates) are removed once from the phenotypes and from the covariates, r = M Y with
 M = I - N (N'N)^-1 N'; each SNP then needs only x'M x, x'M Y (and, in trios, the same with
-the parental sum t and x'M t).  M x is the dosage centred within its group (the sample, or
-the family) minus its projection on the centred covariates, so for a block of SNPs the C
-kernel decodes the 2-bit genotypes, imputes and centres them in one pass, and a single
-matrix product with [Q, M Y] (Q an orthonormal basis of the centred covariates) gives every
-cross-product of the block, for all phenotypes at once.  Memory is the genotypes as given
-plus one block of decoded SNPs (`block_snps` x n doubles, three of them in trios).
+the parental sum t and x'M t).  With Q an orthonormal basis of the covariates after removing
+the intercept or the family means, M x = x_c - Q Q'x_c where x_c is x centred within its group
+(the sample, or the family), and every column of V = [Q, M Y] sums to zero within each group,
+so x'M Y and Q'x_c are the products g'V of the raw dosage g with V.  For packed genotypes the
+C kernel (_gwas.c) gets them without decoding anything to a matrix: g takes one value per
+2-bit code, so g'V is a sum of the rows of V of the individuals with each code (one pass over
+the individuals for a tile of SNPs, V read once per tile, OpenMP over tiles); x_c'x_c comes
+from the code counts (exactly, in integers, when no call is missing) and the per-family sums;
+in trios the products of own and parental dosages come from joint histograms of the codes.
+Dense input (and packed input without a C compiler) is decoded in blocks of SNPs, imputed
+and centred, and multiplied by V with BLAS.  Memory: the genotypes as given, V, and the
+per-SNP outputs (dense input: plus one block of `block_snps` x n doubles, three in trios).
 
 Estimates and standard errors are the usual ones: beta = x'M y / x'M x, residual variance
 s2 = (y'M y - beta x'M y) / df with df = n - rank(N) - (1, or 2 in trios), se =
@@ -98,8 +104,11 @@ def _lib():
     if lib is not None and not getattr(lib, '_fsg_ready', False):
         import ctypes
         p, i64, ci = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int
-        lib.fsg_gwas_center.argtypes = [p, i64, p, i64, i64, i64, p, i64, p, p, p, p, ci]
-        lib.fsg_gwas_center.restype = None
+        lib.fsg_gwas_xv.argtypes = [p, i64, p, i64, i64, i64, p, i64, p, i64, p, p, p, p, ci]
+        lib.fsg_gwas_xv.restype = None
+        lib.fsg_gwas_trio.argtypes = [p, p, p, p, p, p, i64, i64, i64, i64, p, i64,
+                                      p, p, p, p, p, p, p, ci]
+        lib.fsg_gwas_trio.restype = None
         lib._fsg_ready = True
     return lib
 
@@ -199,7 +208,8 @@ class GWASResult(Result):
 class _Source(object):
     """Genotypes as given: 2-bit packed (Bed, (packed, n)) or a dense (n, m) matrix.
     `centered(rows, lo, hi, starts)` returns SNPs lo..hi-1 of the rows (None: all, in order),
-    imputed and centred within the groups `starts`."""
+    decoded, imputed and centred within the groups `starts` (the NumPy path: dense input, or
+    packed input without the C kernel)."""
 
     def __init__(self, geno, what='geno'):
         self.packed = None
@@ -226,20 +236,11 @@ class _Source(object):
         self.m = self.packed.shape[0]
         self.bps = self.packed.shape[1]
 
-    def centered(self, rows, lo, hi, starts, nt, out):
+    def centered(self, rows, lo, hi, starts, out):
         w = hi - lo
         n = self.n if rows is None else len(rows)
         X = out[:w * n].reshape(w, n)
         if self.packed is not None:
-            lib = _lib()
-            if lib is not None:
-                s = np.empty(w)
-                nobs = np.empty(w, dtype=np.int64)
-                ss = np.empty(w)
-                lib.fsg_gwas_center(build.ptr(self.packed), self.bps, build.ptr(rows), n, lo, w,
-                                    build.ptr(starts), len(starts) - 1, build.ptr(X), build.ptr(s),
-                                    build.ptr(nobs), build.ptr(ss), int(nt))
-                return X, s, nobs, ss
             g = _LUT[self.packed[lo:hi]].reshape(w, -1)[:, :self.n]
             X[...] = g if rows is None else g[:, rows]
         else:
@@ -249,8 +250,8 @@ class _Source(object):
 
 
 def _center(X, starts):
-    """NumPy counterpart of the kernel, in place on the (w, n) dosages X (NaN or negative:
-    missing)."""
+    """Impute and centre, in place, the (w, n) dosages X (NaN or negative: missing); returns
+    X, the sums and numbers of the called dosages, and the sums of squares of the result."""
     miss = ~(X >= 0)
     if miss.any():
         nobs = (~miss).sum(axis=1)
@@ -370,7 +371,8 @@ def assoc(geno, Y, X=None, *, design='population', family=None, mother=None, fat
               row i of geno
     traits    names of the phenotypes (default 'y', or 'y1', 'y2', ...)
     covariate_names  names of the columns of X (default 'x1', 'x2', ...)
-    block_snps  SNPs decoded at a time (default: about 64 MB of doubles)
+    block_snps  SNPs per block (default: 4096 for packed genotypes with the C kernel; for
+              dense input, as many as make about 64 MB of decoded doubles)
     log       callable for the progress lines (all lines also go to result.messages)
     n_threads threads of the kernel and BLAS (None: all available to the process for the
               kernel, BLAS left unchanged)"""
@@ -465,32 +467,63 @@ def assoc(geno, Y, X=None, *, design='population', family=None, mother=None, fat
                 psrc = [src, src]
             else:
                 prow, psrc = [crows, crows], [msrc, fsrc]
-        n_arr = 3 if trio else 1
-        w = int(block_snps) if block_snps else int(min(8192, max(16, _BLOCK_BYTES // (8 * n * n_arr))))
+        lib = _lib()
+        kernel = lib is not None and src.packed is not None and \
+            (not trio or all(ps.packed is not None for ps in psrc))
+        c = V.shape[1]
+        if kernel:                       # nothing decoded: blocks only bound the outputs
+            w = int(block_snps) if block_snps else 4096
+        else:                            # decoded blocks of (w, n) doubles
+            n_arr = 3 if trio else 1
+            w = int(block_snps) if block_snps else int(min(8192, max(16, _BLOCK_BYTES // (8 * n * n_arr))))
+            bufs = [np.empty(min(w, m) * n) for _ in range(n_arr)]
         w = max(1, min(w, m))
-        bufs = [np.empty(w * n) for _ in range(n_arr)]
         timing = dict(setup=time.time() - t0)
 
         names = ('beta', 'se') + (('beta_parental', 'se_parental', 'cov') if trio else ())
         out = {nm: np.full((m, k), np.nan) for nm in names}
         freq = np.full(m, np.nan)
         n_obs = np.zeros(m, dtype=np.int64)
-        t_dec = t_mul = 0.0
+        t_pass = t_est = 0.0
+        P = build.ptr
         for lo in range(0, m, w):
             hi = min(m, lo + w)
+            wb = hi - lo
             ta = time.time()
-            Xc, s, nobs, ss = src.centered(crows, lo, hi, starts, nt, bufs[0])
-            if trio:
-                Tm, _, _, _ = psrc[0].centered(prow[0], lo, hi, starts, nt, bufs[1])
-                Tf, _, _, _ = psrc[1].centered(prow[1], lo, hi, starts, nt, bufs[2])
-                Tm += Tf
+            if kernel:
+                s, nobs = np.empty(wb), np.empty(wb, dtype=np.int64)
+                if not trio:
+                    A, ss = np.empty((wb, c)), np.empty(wb)
+                    lib.fsg_gwas_xv(P(src.packed), src.bps, P(crows), n, lo, wb, P(V), c, P(starts),
+                                    len(starts) - 1, P(A), P(s), P(nobs), P(ss), nt)
+                else:
+                    A, At = np.empty((wb, c)), np.empty((wb, c))
+                    ss, tt, xt = np.empty(wb), np.empty(wb), np.empty(wb)
+                    lib.fsg_gwas_trio(P(src.packed), P(crows), P(psrc[0].packed), P(prow[0]),
+                                      P(psrc[1].packed), P(prow[1]), src.bps, n, lo, wb, P(V), c,
+                                      P(A), P(At), P(s), P(nobs), P(ss), P(tt), P(xt), nt)
+                QX, sxy = A[:, :r], A[:, r:]
+                sxx = ss - np.einsum('ij,ij->i', QX, QX)
+                if trio:
+                    QT, sty = At[:, :r], At[:, r:]
+                    stt = tt - np.einsum('ij,ij->i', QT, QT)
+                    sxt = xt - np.einsum('ij,ij->i', QX, QT)
+            else:
+                Xc, s, nobs, ss = src.centered(crows, lo, hi, starts, bufs[0])
+                A = Xc @ V
+                QX, sxy = A[:, :r], A[:, r:]
+                sxx = ss - np.einsum('ij,ij->i', QX, QX)
+                if trio:
+                    Tm = psrc[0].centered(prow[0], lo, hi, starts, bufs[1])[0]
+                    Tm += psrc[1].centered(prow[1], lo, hi, starts, bufs[2])[0]
+                    At = Tm @ V
+                    QT, sty = At[:, :r], At[:, r:]
+                    stt = np.einsum('ij,ij->i', Tm, Tm) - np.einsum('ij,ij->i', QT, QT)
+                    sxt = np.einsum('ij,ij->i', Xc, Tm) - np.einsum('ij,ij->i', QX, QT)
             tb = time.time()
             with np.errstate(divide='ignore', invalid='ignore'):
                 freq[lo:hi] = s / (2.0 * nobs)
             n_obs[lo:hi] = nobs
-            A = Xc @ V
-            QX, sxy = A[:, :r], A[:, r:]
-            sxx = ss - np.einsum('ij,ij->i', QX, QX)
             if not trio:
                 good = sxx > _TOL * n
                 b = sxy[good] / sxx[good, None]
@@ -498,10 +531,6 @@ def assoc(geno, Y, X=None, *, design='population', family=None, mother=None, fat
                 out['beta'][lo:hi][good] = b
                 out['se'][lo:hi][good] = np.sqrt(s2 / sxx[good, None])
             else:
-                At = Tm @ V
-                QT, sty = At[:, :r], At[:, r:]
-                stt = np.einsum('ij,ij->i', Tm, Tm) - np.einsum('ij,ij->i', QT, QT)
-                sxt = np.einsum('ij,ij->i', Xc, Tm) - np.einsum('ij,ij->i', QX, QT)
                 det = sxx * stt - sxt ** 2
                 good = (sxx > _TOL * n) & (stt > _TOL * n) & (det > _TOL * sxx * stt)
                 with np.errstate(divide='ignore', invalid='ignore'):
@@ -514,8 +543,8 @@ def assoc(geno, Y, X=None, *, design='population', family=None, mother=None, fat
                     out['se'][lo:hi] = np.sqrt(s2 * stt[:, None] * inv)
                     out['se_parental'][lo:hi] = np.sqrt(s2 * sxx[:, None] * inv)
                     out['cov'][lo:hi] = -s2 * sxt[:, None] * inv
-            t_dec += tb - ta
-            t_mul += time.time() - tb
+            t_pass += tb - ta
+            t_est += time.time() - tb
     from scipy.special import stdtr
 
     def tp(b, se):
@@ -535,10 +564,10 @@ def assoc(geno, Y, X=None, *, design='population', family=None, mother=None, fat
                      n_obs=n_obs, individuals=np.sort(rows), messages=msgs, **extra,
                      diagnostics=dict(n_snps=int(m), n_traits=int(k), block_snps=int(w),
                                       n_snps_undefined=n_nan,
-                                      kernel=src.packed is not None and _lib() is not None))
+                                      kernel=bool(kernel)))
     say('GWAS (%s): %d individuals%s, %d SNPs, %d phenotype(s), %d covariate(s), df = %d'
         % (design, n, ' in %d families' % G if design == 'sib_difference' else '', m, k, r, df))
     if n_nan:
         say('%d SNP(s) without variation after removing the nuisance terms: NaN' % n_nan)
-    res.timing = dict(timing, decode=t_dec, regress=t_mul, total=time.time() - t_start)
+    res.timing = dict(timing, genotypes=t_pass, estimates=t_est, total=time.time() - t_start)
     return res

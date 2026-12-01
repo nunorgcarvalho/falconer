@@ -76,7 +76,7 @@ import numpy as np
 from . import build as _build
 from .threads import available_cpus, blas_threads
 
-__all__ = ['allele_freq', 'build', 'write', 'MISSING']
+__all__ = ['allele_freq', 'build', 'dgrm', 'rdr', 'write', 'MISSING', 'DGRM_METHODS']
 
 MISSING = ('mean', 'pairwise')
 
@@ -915,3 +915,334 @@ def _default_ids(ids, src, rows, n):
     if len(ids) != n:
         raise ValueError('ids must name each of the %d individuals used' % n)
     return ids
+
+
+# --------------------------------------------------------------------------
+# disequilibrium relationship matrix (DGREML)
+# --------------------------------------------------------------------------
+DGRM_METHODS = ('between_chroms', 'genome_wide')
+_SYM_CHUNK = 2048
+
+
+def _symmetrize(X):
+    """Copy the lower triangle of the square Fortran-ordered X onto its upper triangle."""
+    n = X.shape[0]
+    for a in range(0, n, _SYM_CHUNK):
+        b = min(n, a + _SYM_CHUNK)
+        X[a:b, b:] = X[b:, a:b].T
+        d = X[a:b, a:b]
+        iu = np.triu_indices(b - a, 1)
+        d[iu] = d.T[iu]
+
+
+def _pack_lower(X, scale=1.0):
+    """Lower triangle of the Fortran-ordered X, packed column by column, float32, times scale."""
+    n = X.shape[0]
+    g = np.empty(n * (n + 1) // 2, dtype=np.float32)
+    o = 0
+    for j in range(n):
+        g[o:o + n - j] = X[j:, j] * scale
+        o += n - j
+    return g
+
+
+def _dgrm_costs(n, M, m_c, between, with_grm):
+    """Floating-point operations (multiply-adds) of the two strategies, and per chromosome
+    whether the within-chromosome product is cheaper as S_c S_c (True) or Z_c R_c Z_c'."""
+    n, M = float(n), float(M)
+    m_c = np.asarray(m_c, dtype=np.float64)
+    snps = 3 * n * M * M + 2 * n * n * M + (n * n * M if with_grm else 0.0)
+    low = 3 * n * m_c * m_c + 2 * n * n * m_c
+    square = low > n ** 3
+    ind = n * n * M + n ** 3 + (float(np.minimum(low, n ** 3).sum()) if between else 0.0)
+    return snps, ind, square
+
+
+def dgrm(geno, *, method='between_chroms', chrom=None, rows=None, freq=None, with_grm=False,
+         strategy='auto', within='auto', block_snps=None, ids=None, names=None, log=None,
+         n_threads=1):
+    """The disequilibrium relationship matrix (DGRM) of DGREML (Zhang et al. 2025, Nature
+    Genetics 57:1418), the relationship matrix of the genetic variance that gametic phase
+    disequilibrium (e.g. from assortative mating) adds; fitted next to the GRM.  Not a
+    dominance matrix.  See docs/dgrm.md for the derivations.
+
+    With Z the (n, M) standardized genotypes (x - 2p) / sqrt(2p(1-p)) over the M polymorphic
+    SNPs (in-sample p over the individuals used, or `freq`; missing calls count as 2p),
+    S = Z Z' and R = Z'Z:
+
+    method='between_chroms' (the paper's recommended DGRM, Supplementary Note 6 eq. 6.2, and
+        what the authors' makeDGRM writes): with S_c the cross-product of chromosome c's
+        SNPs and pi_c = M_c / M,
+            B = (S S - sum_c S_c S_c) / (n M^2) = Z (R - R_within) Z' / (n M^2),
+            D = (1 - sum_c pi_c^2) B / mean(diag B)
+        where R_within is R with every product of SNPs on different chromosomes set to 0.
+    method='genome_wide' (main text eq. 2 / Methods eq. 5): with K = S / M,
+            H = K K - (n / M) K = Z (R - n I) Z' / M^2,   D = H / mean(diag H).
+
+    No step costs one n^3 product per chromosome: B is computed either in SNP space,
+    Z (R - R_within) Z' (about 3 n M^2 + 2 n^2 M operations, no n^3 at all; chosen when
+    M is small next to n), or in individual space as S S - W with one n^3 product, where the
+    within-chromosome part W = sum_c Z_c R_c Z_c' takes, per chromosome, the cheaper of
+    S_c S_c (n^3) and Z_c (Z_c'Z_c) Z_c' (2 n^2 M_c + 3 n M_c^2), the latter batched over
+    small chromosomes.  The cost grows with the number of SNPs, not with the number of
+    chromosomes (nor of chromosome pairs): thousands of chromosomes, or one SNP per
+    chromosome for independent sites (chrom=np.arange(m)), are fine.
+
+    geno      genotypes, as in `build`
+    method    'between_chroms' (default) or 'genome_wide'
+    chrom     (m,) chromosome labels (default: the .bim CHR of a Bed; needed for
+              'between_chroms' with other inputs); at least two must hold polymorphic SNPs
+    rows, freq, block_snps, ids, log, n_threads   as in `build`
+    with_grm  also return the GRM K = Z Z' / M of the same SNPs (first; DGREML fits both)
+    strategy  'auto' (the cheaper by operation count), 'snps' or 'individuals'
+    within    'auto', 'square' or 'lowrank': how 'individuals' forms each S_c S_c (testing)
+    names     names of the matrices (default ['dgrm'], or ['grm', 'dgrm'])
+
+    Computed in double precision (the result is stored in single precision).  Memory:
+    'individuals' holds up to three (n, n) float64 matrices (S, W, and one S_c when a
+    chromosome takes the square route), 'snps' Z and R Z (n x M float64 each), R (M x M)
+    and the result.
+
+    Returns a GRMSet: the DGRM with wt = 1 (with_grm: the GRM, packed Z Z' with wt = M, then
+    the DGRM), wt_given False; attributes n_snps, method, strategy, chrom_order,
+    chrom_snps (M_c), between_share (1 - sum pi_c^2), trace_scale (the factor applied to
+    S S - W or Z (R - .) Z'), freq, individuals, messages, timing."""
+    from scipy.linalg import blas
+    t_start = time.time()
+    msgs = []
+
+    def say(*a):
+        line = ' '.join(str(x) for x in a)
+        msgs.append(line)
+        if log is not None:
+            log(line)
+
+    if method not in DGRM_METHODS:
+        raise ValueError('method must be one of %s, got %r' % (DGRM_METHODS, method))
+    if strategy not in ('auto', 'snps', 'individuals'):
+        raise ValueError("strategy must be 'auto', 'snps' or 'individuals'")
+    if within not in ('auto', 'square', 'lowrank'):
+        raise ValueError("within must be 'auto', 'square' or 'lowrank'")
+    between = method == 'between_chroms'
+    lib = _lib()
+    src = _Geno(geno, lib)
+    n_all, m = src.n, src.m
+    rows = _rows(rows, n_all)
+    n = n_all if rows is None else len(rows)
+    if n < 2:
+        raise ValueError('a DGRM needs at least two individuals')
+    nt = int(n_threads) if n_threads else available_cpus()
+
+    t0 = time.time()
+    if freq is None:
+        s, nobs = src.called(rows, np.arange(m), nt)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            p = s / (2.0 * nobs)
+    else:
+        p = np.asarray(freq, dtype=np.float64).reshape(-1)
+        if p.shape != (m,):
+            raise ValueError('freq must have one entry per SNP (%d)' % m)
+    v = 2.0 * p * (1.0 - p)
+    poly = np.isfinite(v) & (v > 0)
+    M = int(poly.sum())
+    if M == 0:
+        raise ValueError('no polymorphic SNP')
+    if M < m:
+        say('%d SNP(s) monomorphic%s left out' % (m - M, '' if freq is None else ' under freq'))
+    sc = np.zeros(m)
+    sc[poly] = 1.0 / np.sqrt(v[poly])
+    lut = _std_lut(src, np.where(poly, 2.0 * p, 0.0), sc)
+
+    if between:
+        if chrom is None:
+            if src.bim is None:
+                raise ValueError("method='between_chroms' needs chrom= (chromosome labels of the SNPs)")
+            chrom = src.bim['CHR'].to_numpy()
+        chrom = np.asarray(chrom).astype(str).reshape(-1)
+        if chrom.shape != (m,):
+            raise ValueError('chrom must have one label per SNP (%d)' % m)
+        order = list(dict.fromkeys(chrom[poly].tolist()))
+        if len(order) < 2:
+            raise ValueError("method='between_chroms' needs polymorphic SNPs on at least two chromosomes")
+        cidx = {c: i for i, c in enumerate(order)}
+        ccode = np.full(m, -1, dtype=np.int64)
+        ccode[poly] = [cidx[c] for c in chrom[poly]]
+        idx = np.flatnonzero(poly)
+        idx = idx[np.argsort(ccode[idx], kind='stable')]          # SNPs grouped by chromosome
+        m_c = np.bincount(ccode[idx], minlength=len(order))
+    else:
+        order, idx, m_c = None, np.flatnonzero(poly), np.array([M])
+    bounds = np.r_[0, np.cumsum(m_c)]
+    pi = m_c / float(M)
+    share = 1.0 - float(np.sum(pi * pi)) if between else 1.0
+
+    c_snps, c_ind, square = _dgrm_costs(n, M, m_c, between, with_grm)
+    if within != 'auto':
+        square = np.full(len(m_c), within == 'square')
+        c_ind = n * n * M + n ** 3 + (float(np.where(square, n ** 3, 3 * n * m_c ** 2 + 2 * n * n * m_c).sum())
+                                      if between else 0.0)
+    if strategy == 'auto':
+        strategy = 'snps' if c_snps <= c_ind else 'individuals'
+    if strategy == 'snps':
+        gb = 8.0 * (2 * n * M + M * M + n * n * (2 if with_grm else 1)) / 1e9
+    else:
+        gb = 8.0 * n * n * (2 + int(between and bool(square.any()))) / 1e9
+    say('DGRM (%s): %d individuals, %d SNPs%s; %s space (about %.3g vs %.3g multiply-adds in %s space)%s; '
+        'about %.2f GB of float64 matrices'
+        % (method, n, M, ' on %d chromosomes (between-chromosome share of SNP pairs %.4f)' % (len(m_c), share)
+           if between else '', 'SNP' if strategy == 'snps' else 'individual',
+           c_snps if strategy == 'snps' else c_ind, c_ind if strategy == 'snps' else c_snps,
+           'individual' if strategy == 'snps' else 'SNP',
+           (', %d chromosome(s) as S_c S_c' % int(square.sum())) if between and strategy == 'individuals' else '',
+           gb))
+    timing = dict(frequencies=time.time() - t0)
+
+    w = int(block_snps) if block_snps else int(min(8192, max(64, _BLOCK_BYTES // (8 * n))))
+    w = max(1, w)
+    buf = np.empty((w, n), dtype=np.float32)
+
+    def decode(cols):
+        """(len(cols), n) float64 standardized genotypes (rows: SNPs)."""
+        out = np.empty((len(cols), n))
+        for a in range(0, len(cols), w):
+            c = cols[a:a + w]
+            out[a:a + len(c)] = src.decode(rows, c, lut[c], buf[:len(c)], nt)
+        return out
+
+    def syrk(C, A, beta=1.0):
+        """C (lower) = A'A + beta C, A (p, n) rows of SNPs."""
+        return blas.dsyrk(1.0, A.T, beta=beta, c=C, trans=0, lower=1, overwrite_c=1)
+
+    t_dec = t_mul = 0.0
+    Sg = None
+    with blas_threads(n_threads):
+        if strategy == 'snps':
+            ta = time.time()
+            A = decode(idx)                                  # Z' (M, n)
+            tb = time.time()
+            R = A @ A.T                                      # Z'Z (M, M)
+            if between:
+                for c in range(len(m_c)):
+                    R[bounds[c]:bounds[c + 1], bounds[c]:bounds[c + 1]] = 0.0
+            else:
+                R[np.diag_indices(M)] -= float(n)
+            T = R @ A                                        # (R - .) Z'
+            del R
+            X = np.zeros((n, n), order='F')
+            X = blas.dsyr2k(0.5, A.T, T.T, beta=0.0, c=X, trans=0, lower=1, overwrite_c=1)
+            del T
+            if with_grm:
+                Sg = syrk(np.zeros((n, n), order='F'), A, beta=0.0)
+            del A
+            t_dec += tb - ta
+            t_mul += time.time() - tb
+        else:
+            S = np.zeros((n, n), order='F')
+            W = np.zeros((n, n), order='F') if between else None
+            Sc = None
+            batch = []
+
+            def flush(batch):
+                nonlocal t_dec, t_mul
+                cols = np.concatenate([idx[bounds[c]:bounds[c + 1]] for c in batch])
+                ta = time.time()
+                A = decode(cols)
+                tb = time.time()
+                syrk(S, A)
+                T = np.empty_like(A)
+                o = 0
+                single = []
+                for c in batch:
+                    k = m_c[c]
+                    if k == 1:
+                        single.append(o)
+                    else:
+                        Ac = A[o:o + k]
+                        T[o:o + k] = (Ac @ Ac.T) @ Ac          # R_c Z_c'
+                    o += k
+                if single:
+                    j = np.asarray(single)
+                    T[j] = np.einsum('ij,ij->i', A[j], A[j])[:, None] * A[j]
+                blas.dsyr2k(0.5, A.T, T.T, beta=1.0, c=W, trans=0, lower=1, overwrite_c=1)
+                t_dec += tb - ta
+                t_mul += time.time() - tb
+
+            for c in range(len(m_c)):
+                cols = idx[bounds[c]:bounds[c + 1]]
+                if not between:
+                    for a in range(0, len(cols), w):
+                        ta = time.time()
+                        A = decode(cols[a:a + w])
+                        tb = time.time()
+                        syrk(S, A)
+                        t_dec += tb - ta
+                        t_mul += time.time() - tb
+                elif square[c]:
+                    if Sc is None:
+                        Sc = np.zeros((n, n), order='F')
+                    else:
+                        Sc[...] = 0.0
+                    for a in range(0, len(cols), w):
+                        ta = time.time()
+                        A = decode(cols[a:a + w])
+                        tb = time.time()
+                        syrk(Sc, A)
+                        t_dec += tb - ta
+                        t_mul += time.time() - tb
+                    tb = time.time()
+                    _symmetrize(Sc)
+                    S += Sc
+                    blas.dsyrk(1.0, Sc, beta=1.0, c=W, trans=0, lower=1, overwrite_c=1)
+                    t_mul += time.time() - tb
+                else:
+                    batch.append(c)
+                    if sum(m_c[b] for b in batch) >= w:
+                        flush(batch)
+                        batch = []
+            if batch:
+                flush(batch)
+            del Sc
+            tb = time.time()
+            _symmetrize(S)
+            if between:
+                X = blas.dsyrk(1.0, S, beta=-1.0, c=W, trans=0, lower=1, overwrite_c=1)    # S S - W
+            else:
+                X = np.array(S, order='F')
+                X = blas.dsyrk(1.0, S, beta=-float(n), c=X, trans=0, lower=1, overwrite_c=1)  # S S - n S
+            t_mul += time.time() - tb
+            Sg = S if with_grm else None
+            del S, W
+    del buf
+    timing.update(decode=t_dec, product=t_mul)
+
+    tr = float(np.trace(X))
+    if not np.isfinite(tr) or abs(tr) <= 1e-12 * float(M) ** 2:
+        raise ValueError('DGRM normalization (the mean diagonal) is (numerically) zero')
+    scale = share * n / tr
+    mats, wt = [], []
+    if with_grm:
+        mats.append(_pack_lower(Sg))
+        wt.append(float(M))
+    del Sg
+    mats.append(_pack_lower(X, scale))
+    wt.append(1.0)
+    del X
+    if names is None:
+        names = ['grm', 'dgrm'] if with_grm else ['dgrm']
+    names = [str(x) for x in names]
+    if len(names) != len(mats):
+        raise ValueError('names must name each of the %d matrices' % len(mats))
+    ids = _default_ids(ids, src, rows, n)
+    out = _grmset_class().from_arrays(mats, wt=wt, names=names, n_threads=nt, ids=ids)
+    out.wt_given = False
+    out.n_snps = np.full(len(mats), M, dtype=np.int64)
+    out.method, out.strategy = method, strategy
+    out.chrom_order, out.chrom_snps = order, m_c
+    out.between_share, out.trace_scale = share, scale
+    out.alpha, out.missing, out.freq, out.pair_counts = -1.0, 'mean', p, None
+    out.individuals = np.arange(n_all) if rows is None else rows
+    out.messages = msgs
+    timing['total'] = time.time() - t_start
+    out.timing = timing
+    say('done in %.1f s (decode %.1f s, products %.1f s)' % (timing['total'], t_dec, t_mul))
+    return out

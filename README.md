@@ -26,6 +26,7 @@ bin/falconer <command> [arguments]        # or: python3 -m falconer <command> ..
 | `falconer smr` | SMR and HEIDI tests of eQTL summary data (BESD) against one or many GWAS | SMR | `smr/` |
 | `falconer magma` | MAGMA gene analysis (SNP-wise mean) and competitive gene-set analysis of summary statistics, one or many traits | MAGMA | `magma/` |
 | `falconer pops` | PoPS gene prioritisation from MAGMA gene results and a gene x feature matrix (one or many traits, leave-one-chromosome-out) | `pops.py` | `pops/` |
+| `falconer gwas` | linear association of individual genotypes with one or many traits: population sample, within sibships, trios (direct and parental effects) | PLINK `--glm` (linear); popstatgensim's native GWAS | `gwas/` |
 
 `falconer/` is the Python package: the shared core every command imports (usable directly:
 `from falconer import susie, coloc, reml`) and the command dispatcher.  `finemap/rpkg` is an
@@ -76,6 +77,7 @@ several of them needed the same building blocks.  Those now exist once:
 | `susie.py`, `_susie.c`, `_vexp.h` | SuSiE fine-mapping (individual-level data, sufficient statistics, summary statistics with an LD matrix or reference genotypes), many traits in lock-step; credible sets and purity. Plain C core with a Python front end; the R package compiles the same C | `falconer susie` / `falconer coloc`, `falconer twas focus --finemap susie`, the R package `finemap/rpkg` |
 | `coloc.py` | colocalisation: single causal variant (approximate Bayes factors, H0–H4) and every pair of SuSiE credible sets, for two traits or all pairs of many | `falconer twas assoc --coloc_P`, `falconer coloc` |
 | `geno.py`, `_geno.c` | PLINK .bed reader: genotypes stay 2-bit packed (in memory or memory-mapped) and are decoded, imputed and standardised only for the SNPs a computation uses | `falconer twas`, `falconer mesc`, `falconer sldp`, `falconer susie` / `falconer coloc`, `falconer prscs` simulations |
+| `gwas.py`, `_gwas.c` | per-SNP least squares on packed genotypes without decoding them to a matrix (population, sib_difference, trio), many traits per pass; in memory as `falconer.gwas.assoc` | `falconer gwas` |
 | `threads.py`, `build.py`, `_vec.h` | BLAS pinning before forking workers; compile-on-first-use loader for C kernels; vector helpers | all Python tools |
 
 Consequences worth knowing:
@@ -128,6 +130,7 @@ python3 sumstats/tests/selfcheck.py  # summary-statistics imputation against a d
 python3 smr/tests/selfcheck.py       # SMR / HEIDI on a simulated panel: BESD round trip, many traits, causal vs linkage
 python3 magma/tests/selfcheck.py     # MAGMA gene test, gene-gene correlations and gene sets against direct computation
 python3 pops/tests/selfcheck.py      # PoPS: whitening, marginal statistics and ridge against direct computation and scikit-learn
+python3 gwas/tests/selfcheck.py      # GWAS command (population, sibships, trios) against the API and explicit fits
 tests/check_finemap_vs_R.sh RLIB     # Python SuSiE / coloc against the R package, susieR and coloc
 tests/check_coloc_vs_R.sh RLIB       # coloc.abf against the R package coloc
 ```

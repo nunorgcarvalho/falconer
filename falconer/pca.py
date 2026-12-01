@@ -72,7 +72,11 @@ Conventions
   individual used, in that order.
 
 Threads: n_threads limits the kernel's OpenMP team (per call) and BLAS (scoped to the call
-with falconer.threads.blas_threads).
+with falconer.threads.blas_threads).  The two never run side by side: the randomized
+method keeps BLAS to one thread for its small dense steps, and the exact method's Gram
+matrix decodes its blocks with one thread and leaves the threads to BLAS (OpenBLAS and
+OpenMP threads that spin-wait next to each other slowed the randomized method 7-fold on a
+4-core allocation).
 """
 import os
 import time
@@ -247,12 +251,12 @@ class Standardized(object):
         self.tab = np.ascontiguousarray(tab)
 
     # ---- decoded blocks ----
-    def block(self, lo, hi):
+    def block(self, lo, hi, n_threads=None):
         """(n, hi-lo) standardized columns lo..hi-1 (rows: the individuals used)."""
         if self.kernel:
             X = np.empty((self.n, hi - lo))
             self.lib.fsg_pca_decode(build.ptr(self.pt), self.bpt, 0, self.n, lo, hi - lo, build.ptr(self.tab),
-                                    build.ptr(X), self.n_threads)
+                                    build.ptr(X), self.n_threads if n_threads is None else n_threads)
             return X
         g = self._raw(lo, hi)
         g -= self.mu[lo:hi]
@@ -264,7 +268,7 @@ class Standardized(object):
         """(hi-lo, m) standardized rows lo..hi-1 of the individuals used (kernel only)."""
         X = np.empty((hi - lo, self.m))
         self.lib.fsg_pca_decode(build.ptr(self.pt), self.bpt, lo, hi - lo, 0, self.m, build.ptr(self.tab),
-                                build.ptr(X), self.n_threads)
+                                build.ptr(X), 1)
         return X
 
     # ---- products ----
@@ -326,14 +330,16 @@ class Standardized(object):
 
     def gram(self, side='n'):
         """Z Z' (side 'n', n x n) or Z'Z (side 'm', m x m), lower triangle filled (the upper
-        is not referenced), Fortran order, accumulated with BLAS dsyrk."""
+        is not referenced), Fortran order, accumulated with BLAS dsyrk.  The blocks are decoded
+        by one thread: the time is in dsyrk, and OpenMP threads left spinning next to BLAS
+        threads would slow both."""
         from scipy.linalg.blas import dsyrk
         d = self.n if side == 'n' else self.m
         K = np.zeros((d, d), order='F')
         if side == 'n':
             for lo in range(0, self.m, self._block):
                 hi = min(self.m, lo + self._block)
-                X = self.block(lo, hi)                      # (n, w) C order: X.T is (w, n) Fortran
+                X = self.block(lo, hi, 1)                   # (n, w) C order: X.T is (w, n) Fortran
                 K = dsyrk(1.0, X.T, beta=1.0, c=K, trans=1, lower=1, overwrite_c=1)
         else:
             if not self.kernel:
@@ -577,8 +583,11 @@ def pca(geno, k=10, method='auto', *, individuals=None, block=None, tol=1e-4, ma
             b = _pad8(k + 2) if block is None else int(block)
             if b < 1:
                 raise ValueError('block must be positive')
-            U, th, V, tm, diag = _randomized(Z, k, side, b, float(tol), int(max_iter),
-                                             np.random.default_rng(seed), say)
+            # the dense steps are small next to the passes over the genotypes; BLAS threads
+            # spinning between them would compete with the kernel's OpenMP threads
+            with blas_threads(1):
+                U, th, V, tm, diag = _randomized(Z, k, side, b, float(tol), int(max_iter),
+                                                 np.random.default_rng(seed), say)
         timing.update(tm)
     _fix_signs(U, V)
     values = th / Z.m_poly

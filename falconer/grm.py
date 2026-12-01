@@ -453,8 +453,7 @@ def build(geno, *, classes=None, class_names=None, loco=False, chrom=None, alpha
         mlut[:, 1] = np.sqrt(wd)
     else:
         lut = np.column_stack([np.where(poly, 2.0 * p, 0.0), sc, np.zeros(m)])
-        mlut = np.column_stack([np.zeros(m), np.zeros(m), np.sqrt(wd)])
-        mlut[:, 1] = 0.0
+        mlut = np.column_stack([np.zeros(m), np.zeros(m), np.sqrt(wd)])    # 1 x sqrt(weight) if missing
     pairwise = missing == 'pairwise'
     if pairwise and anymiss is None:
         use = np.flatnonzero(codes >= 0)
@@ -601,8 +600,8 @@ def write(grms, prefix, *, format='gcta', fid=None, iid=None, n_threads=1):
 
     prefix    one GRM: <prefix>.grm.*; several: <prefix>.<name>.grm.* per GRM
     format    'gcta': .grm.bin (float32 lower triangle row by row, the GRM S / wt),
-              .grm.N.bin (float32, the number of SNPs per pair: wt, or the pair counts of
-              missing='pairwise'), .grm.id (FID IID); 'mph': .grm.bin (int32 n, float32 wt,
+              .grm.N.bin (float32, the number of SNPs per pair: n_snps, or the pair counts
+              of missing='pairwise', weighted when alpha != -1), .grm.id (FID IID); 'mph': .grm.bin (int32 n, float32 wt,
               then S packed column by column) and .grm.iid (one ID per line), which keeps
               the SNP counts that greml uses for enrichments
     fid, iid  identifiers of the individuals (default: the GRMSet's ids, FID = IID)
@@ -620,12 +619,14 @@ def write(grms, prefix, *, format='gcta', fid=None, iid=None, n_threads=1):
     lib = _lib()
     nt = int(n_threads) if n_threads else available_cpus()
     pc = getattr(grms, 'pair_counts', None)
+    nsnp = getattr(grms, 'n_snps', None)
     d = os.path.dirname(os.path.abspath(prefix))
     os.makedirs(d, exist_ok=True)
     done = []
     for k in range(grms.K):
         pfx = prefix if grms.K == 1 else '%s.%s' % (prefix, grms.names[k])
         G, wt = grms.G[k], float(grms.wt[k])
+        count = wt if nsnp is None else float(nsnp[k])
         if format == 'mph':
             tmp = _atomic(pfx + '.grm.bin')
             with open(tmp, 'wb') as f:
@@ -646,7 +647,7 @@ def write(grms, prefix, *, format='gcta', fid=None, iid=None, n_threads=1):
                         step = 1 << 24
                         tot = n * (n + 1) // 2
                         for a in range(0, tot, step):
-                            np.full(min(step, tot - a), wt, dtype=np.float32).tofile(f)
+                            np.full(min(step, tot - a), count, dtype=np.float32).tofile(f)
                     else:
                         _write_rows(f, src, n, scale, lib, nt)
                 os.replace(tmp, pfx + ext)

@@ -23,7 +23,8 @@ popstatgensim is found through PSGS_SRC (its src/ directory) unless it is instal
 rebuilds the same sample from the seed (popstatgensim's PCA needs its genome store) and times
 only the PCA calls (default options: randomized with 4 power iterations and 10 extra
 columns); `falconer` reads the packed genotypes `prep` wrote.  `compare` takes Falconer's
-exact result as the reference (after checking it against popstatgensim's exact one when
+exact result as the reference (--ref: another, e.g. falconer.randomized_tol1e-10 when the
+exact one is too large to run) (after checking it against popstatgensim's exact one when
 both ran) and reports, per result, the largest relative eigenvalue error and the sine of the
 angle between each component and the reference one (and of the largest principal angle
 between the two k-dimensional subspaces).  Each step also records the peak resident memory
@@ -135,7 +136,7 @@ def run_falconer(a):
         rss0 = _status('VmRSS')
         _reset_peak()
         t0 = time.time()
-        r = pca.pca((packed, P['n']), a.k, meth, tol=a.tol, n_threads=a.threads)
+        r = pca.pca((packed, P['n']), a.k, meth, tol=a.tol, max_iter=a.max_iter, n_threads=a.threads)
         tag = meth if meth == 'exact' or a.tol == 1e-4 else '%s_tol%g' % (meth, a.tol)
         _record(out, timing, 'falconer.' + tag, r, time.time() - t0, _status('VmHWM') - rss0,
                 r.vectors, r.values, r.loadings, dict(stages=r.timing, diagnostics=r.diagnostics))
@@ -163,9 +164,9 @@ def compare(a):
     for fn in sorted(os.listdir(a.work)):
         if fn.endswith('.npz') and (fn.startswith('psgs') or fn.startswith('falconer')):
             R.update(dict(np.load(os.path.join(a.work, fn))))
-    ref = 'falconer.exact'
+    ref = a.ref
     rows = []
-    if 'psgs.exact.values' in R:
+    if 'psgs.exact.values' in R and ref + '.values' in R:
         rel, sin, sub = _accuracy(R['psgs.exact.vectors'], R['psgs.exact.values'], R[ref + '.vectors'],
                                   R[ref + '.values'])
         d = np.max(np.abs(R['psgs.exact.vectors'] - R[ref + '.vectors']))
@@ -226,6 +227,8 @@ def main():
     p.add_argument('--k', type=int, default=10)
     p.add_argument('--methods', default='exact,randomized')
     p.add_argument('--tol', type=float, default=1e-4)
+    p.add_argument('--max-iter', type=int, default=50)
+    p.add_argument('--ref', default='falconer.exact', help='compare: the reference result')
     p.add_argument('--exact-max', type=int, default=0)
     p.add_argument('--threads', type=int, default=4)
     p.add_argument('--seed', type=int, default=7)

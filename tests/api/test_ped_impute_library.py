@@ -162,7 +162,8 @@ def test_loglik_marginalizes_absent_statistics():
              + stats.gamma.logpdf(ex, c['shape_mult'] * ks, scale=c['scale_cm']) + math.log(G))
         t[ex <= 0] = -np.inf
         terms.append(t)
-    want = special.logsumexp(terms) + stats.halfnorm.logpdf(0.0, scale=0.002)
+    want = special.logsumexp(terms) + float(L.zero_logpdf(0.0, 0.002, L.ZERO_EPS,
+                                                          L.ZERO_BG_CM / G))
     assert abs(ll[3, 1] - want) < 1e-6
     # a pair with no statistics scores log p_listed; reversed codes and labels agree
     assert np.allclose(lib.loglik({'ibd1': np.array([np.nan])}, ['HS'])[0, 0],
@@ -280,6 +281,27 @@ def test_shipped_discriminate_and_include():
     ks = L.load('king_seg')
     assert ks.p_listed('FS') > 0.99 and ks.p_listed('deg6') < ks.p_listed('deg4')
 
+
+
+def test_ibd2_background_does_not_rule_out_parent_offspring():
+    """A parent and child whose other parent is a distant relative share IBD2 on their common
+    segments (here 1% of the genome).  At the smallest learnable half-normal scale the
+    contaminated density keeps parent-offspring far ahead of full siblings, while a pair with
+    sibling-like IBD2 still scores full siblings far ahead."""
+    lib = L.load('segments', min_cm=3)
+    nu = {'ibd2_zero_sd': 5e-4}
+    po = {'ibd1': np.array([0.99, 0.5]), 'ibd2': np.array([0.01, 0.25]),
+          'n_seg_merged': np.array([23.0, 47.0])}
+    ll = lib.loglik(po, ['u1v0a1', 'u1v1a2'], nu)
+    assert ll[0, 0] - ll[0, 1] > 20
+    assert ll[1, 1] - ll[1, 0] > 100
+    # the background part is what keeps it: without it the parent is ruled out
+    nu0 = dict(nu, ibd2_zero_eps=0.0)
+    assert lib.loglik(po, ['u1v0a1'], nu0)[0, 0] < ll[0, 0] - 100
+    # IBD2 exactly 0 loses at most log(1 - eps)
+    z = {'ibd1': np.array([0.99]), 'ibd2': np.array([0.0]), 'n_seg_merged': np.array([23.0])}
+    d = lib.loglik(z, ['u1v0a1'], nu)[0, 0] - lib.loglik(z, ['u1v0a1'], nu0)[0, 0]
+    assert math.log1p(-L.ZERO_EPS) <= d < 0
 
 if __name__ == '__main__':
     n = 0

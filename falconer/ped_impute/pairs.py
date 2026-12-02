@@ -21,10 +21,12 @@ to implied relationships.
 Background ('UN') for segment profiles.  The library has no density for unrelated pairs that
 share segments by distant relatedness (S3 section 4.4).  `Background` supplies one, in the
 ERSA form (Huff et al. 2011): a mixture of theory components for the degrees just beyond
-d_max (the merged segment count zero-truncated Poisson with ERSA's mean, the length beyond
-the threshold exponential with mean 100/m cM for m meioses) and one free component for
-older sharing (count zero-truncated Poisson with parameter $\\lambda$, length beyond
-$n\\,t_{\\min}$ a gamma $\\Gamma(\\kappa n, \\theta)$), with IBD2 a half-normal at zero.  The
+d_max (the merged segment count zero-truncated negative binomial with ERSA's mean, both
+scaled and overdispersed as the library's deepest degree class, see `distant_count_shape`;
+the length beyond the threshold exponential with mean 100/m cM for m meioses) and one free
+component for older sharing (count zero-truncated Poisson with parameter $\\lambda$, length beyond
+$n\\,t_{\\min}$ a gamma $\\Gamma(\\kappa n, \\theta)$), with IBD2 as for the library's $k_2 = 0$
+types (a half-normal at zero contaminated by background stretches).  The
 weights and the free component are learned in the sample; the listing probability is absorbed
 into the weights and $r_{UN}$.  For `king_seg` (no counts)
 the background is a gamma on IBD1.  `king_kin` has its own 'UN' density in the library.
@@ -35,7 +37,7 @@ independent, so layer 1 scores the rows of one profile: by default the richest p
 ('segments' > 'king_seg' > 'king_kin').
 
 Public names: PairData, Background, PairResult, infer_pairs, type_space, loglik_matrix,
-prior_matrix, absent_logp, truth_class.
+prior_matrix, absent_logp, truth_class, distant_count_shape.
 """
 import math
 from dataclasses import dataclass, field, replace
@@ -49,9 +51,11 @@ from . import schema as S
 from . import types as T
 
 __all__ = ['PairData', 'Background', 'PairResult', 'infer_pairs', 'type_space',
-           'loglik_matrix', 'prior_matrix', 'absent_logp', 'truth_class', 'D_MAX_DEFAULT']
+           'loglik_matrix', 'prior_matrix', 'absent_logp', 'truth_class', 'D_MAX_DEFAULT',
+           'distant_count_shape']
 
 D_MAX_DEFAULT = {'segments': 6, 'king_seg': 4, 'king_kin': 4}
+IBD2_SD_FLOOR = 5e-4         # smallest learned half-normal scale of IBD2 at zero
 _PRIORITY = ('segments', 'king_seg', 'king_kin')
 
 
@@ -203,6 +207,9 @@ class Background:
                 mean 100 / m cM (m meioses)
     weights     mixture weights of the distant degrees and, last, the free component (among
                 listed background pairs, so each absorbs its own listing probability)
+    phi         overdispersion of the distant components' counts: negative binomial with
+                $\\mathrm{Var}(n) = \\lambda (1 + \\phi)$ (0 is Poisson); from the library's
+                deepest degree class (`distant_count_shape`)
     """
     kind: str
     lam: float = 1.2
@@ -213,34 +220,35 @@ class Background:
     genome_cm: float = 3560.0
     distant: tuple = ()
     weights: tuple = (1.0,)
+    phi: float = 0.0
 
     def to_dict(self):
         return {'kind': self.kind, 'lam': self.lam, 'shape_mult': self.shape_mult,
                 'scale': self.scale, 'ibd2_sd': self.ibd2_sd,
                 'distant_degrees': [d for d, _ in self.distant],
-                'weights': [float(w) for w in self.weights]}
+                'weights': [float(w) for w in self.weights], 'phi': float(self.phi)}
 
     # -- count model components -------------------------------------------------------
 
-    def _comp_logpdf(self, lam, shape_mult, scale, nn, ibd1, has_n, has_l):
+    def _comp_logpdf(self, lam, shape_mult, scale, nn, ibd1, has_n, has_l, phi=0.0):
         """log of P(n | n >= 1) Gamma(L - n t; shape_mult n, scale) in ibd1 units, with the
-        count or the length marginalized where absent."""
+        count or the length marginalized where absent; the count is Poisson, or negative
+        binomial with variance lam (1 + phi) for phi > 0."""
         g = self.genome_cm
         lam = max(lam, 1e-9)
-        lz = math.log(-math.expm1(-lam))
         out = np.zeros(nn.size)
         both = has_n & has_l
         if both.any():
             k = np.maximum(np.rint(nn[both]), 1.0)
             ex = g * ibd1[both] - k * self.min_cm
-            lp = k * math.log(lam) - lam - special.gammaln(k + 1) - lz
+            lp = _zt_count_logpmf(k, lam, phi)
             lg = np.where(ex > 0, stats.gamma.logpdf(np.maximum(ex, 1e-9), shape_mult * k,
                                                      scale=scale) + math.log(g), -50.0)
             out[both] = lp + lg
         only_l = has_l & ~has_n
         if only_l.any():
             ks = np.arange(1, 40, dtype=float)
-            lp = ks * math.log(lam) - lam - special.gammaln(ks + 1) - lz
+            lp = _zt_count_logpmf(ks, lam, phi)
             ex = g * ibd1[only_l][:, None] - ks[None, :] * self.min_cm
             lg = np.where(ex > 0, stats.gamma.logpdf(np.maximum(ex, 1e-9),
                                                      shape_mult * ks[None, :],
@@ -249,7 +257,7 @@ class Background:
         only_n = has_n & ~has_l
         if only_n.any():
             k = np.maximum(np.rint(nn[only_n]), 1.0)
-            out[only_n] = k * math.log(lam) - lam - special.gammaln(k + 1) - lz
+            out[only_n] = _zt_count_logpmf(k, lam, phi)
         return out
 
     def _components(self, stats_):
@@ -260,7 +268,8 @@ class Background:
         has_n, has_l = np.isfinite(nn), np.isfinite(ibd1)
         rows = []
         for _, mem in self.distant:
-            sub = [math.log(wm) + self._comp_logpdf(lam, 1.0, sc, nn, ibd1, has_n, has_l)
+            sub = [math.log(wm) + self._comp_logpdf(lam, 1.0, sc, nn, ibd1, has_n, has_l,
+                                                    self.phi)
                    for lam, sc, wm in mem]
             rows.append(special.logsumexp(np.array(sub), axis=0))
         rows.append(self._comp_logpdf(self.lam, self.shape_mult, self.scale, nn, ibd1,
@@ -268,12 +277,15 @@ class Background:
         return np.array(rows)
 
     def _ibd2_logpdf(self, stats_, n):
+        """IBD2 as for the library's k2 = 0 types: a half-normal at zero contaminated by
+        background stretches (`library.zero_logpdf`, weight `library.ZERO_EPS`, mean
+        `library.ZERO_BG_CM` cM)."""
         out = np.zeros(n)
         if 'ibd2' in stats_:
             x2 = np.asarray(stats_['ibd2'], float)
             ok = np.isfinite(x2)
-            out[ok] = math.log(2.0) + stats.norm.logpdf(np.maximum(x2[ok], 0.0), 0.0,
-                                                        self.ibd2_sd)
+            out[ok] = Lb.zero_logpdf(x2[ok], self.ibd2_sd, Lb.ZERO_EPS,
+                                     Lb.ZERO_BG_CM / self.genome_cm)
         return out
 
     def loglik(self, stats_):
@@ -302,7 +314,14 @@ class Background:
         o2 = ok & np.isfinite(x2)
         ibd2_sd = self.ibd2_sd
         if w[o2].sum() >= 5:
-            ibd2_sd = max(math.sqrt(np.average(np.maximum(x2[o2], 0) ** 2, weights=w[o2])), 1e-5)
+            # scale of the half-normal part: weighted by its responsibility against the
+            # background part of the density, floored as the library's (`learn.LEARNABLE`)
+            x = np.maximum(x2[o2], 0.0)
+            hn = Lb.zero_logpdf(x, self.ibd2_sd)
+            tot = Lb.zero_logpdf(x, self.ibd2_sd, Lb.ZERO_EPS, Lb.ZERO_BG_CM / self.genome_cm)
+            rw = w[o2] * np.exp(math.log1p(-Lb.ZERO_EPS) + hn - tot)
+            if rw.sum() >= 5:
+                ibd2_sd = max(math.sqrt(np.average(x ** 2, weights=rw)), IBD2_SD_FLOOR)
         if self.kind == 'gamma':
             m = np.average(ibd1[ok], weights=w[ok])
             v = np.average((ibd1[ok] - m) ** 2, weights=w[ok])
@@ -336,8 +355,9 @@ class Background:
     @classmethod
     def initial(cls, kind, stats_, lib, min_cm, d_max, n_distant=6):
         """A starting value.  Count model: theory components for degrees d_max + 1 to
-        d_max + n_distant and a free component started from the pairs sharing least (total
-        IBD below the mean of degree d_max + 2), equal weights."""
+        d_max + n_distant (ERSA means scaled and overdispersed as the library's deepest
+        degree class, `distant_count_shape`) and a free component started from the pairs
+        sharing least (total IBD below the mean of degree d_max + 2), equal weights."""
         min_cm = float(min_cm or 0.0)
         ibd1 = np.asarray(stats_['ibd1'], float)
         low = np.isfinite(ibd1) & (ibd1 < 2.0 ** (1 - (d_max + 2)))
@@ -345,6 +365,7 @@ class Background:
             bg = cls('gamma', shape_mult=1.0, scale=2.0 ** (1 - (d_max + 2)), min_cm=min_cm,
                      genome_cm=lib.genome_cm)
             return bg.fit(stats_, low.astype(float)) if low.sum() >= 20 else bg
+        ratio, phi = distant_count_shape(lib, d_max, min_cm)
         distant = []
         for d in range(d_max + 1, d_max + 1 + int(n_distant)):
             mem = {}
@@ -352,14 +373,14 @@ class Background:
                 u, v, a = T.parse_code(c)
                 if u == 0 or v == 0:
                     continue                         # collateral members, as the library
-                key = (round(float(Lb.ersa_count(c, lib.genome_cm, lib.n_chrom, min_cm)), 9),
-                       100.0 / (u + v))
+                lam = ratio * float(Lb.ersa_count(c, lib.genome_cm, lib.n_chrom, min_cm))
+                key = (round(lam, 9), 100.0 / (u + v))
                 mem[key] = mem.get(key, 0) + 1
             tot = sum(mem.values())
             distant.append((d, tuple((lam, sc, cnt / tot) for (lam, sc), cnt in mem.items())))
         k = len(distant) + 1
         bg = cls('count', min_cm=min_cm, genome_cm=lib.genome_cm, distant=tuple(distant),
-                 weights=tuple([1.0 / k] * k))
+                 weights=tuple([1.0 / k] * k), phi=phi)
         if low.sum() >= 20:
             nn = np.asarray(stats_['n_seg_merged'], float)
             ok = low & np.isfinite(nn) & (nn >= 1)
@@ -372,6 +393,48 @@ class Background:
                 bg = replace(bg, lam=_zt_poisson_lambda(float(kk.mean())),
                              shape_mult=kt / theta, scale=theta)
         return bg
+
+
+def _zt_count_logpmf(k, lam, phi=0.0):
+    """$\\log P(n = k \\mid n \\ge 1)$ for a Poisson count with mean lam (phi = 0) or a
+    negative binomial with mean lam and variance $\\lambda (1 + \\phi)$ (size
+    $r = \\lambda / \\phi$)."""
+    k = np.asarray(k, float)
+    if phi < 1e-6:
+        return k * math.log(lam) - lam - special.gammaln(k + 1) - math.log(-math.expm1(-lam))
+    r = lam / phi
+    lq = -math.log1p(phi)                       # log of r / (r + lam)
+    l1q = math.log(phi) - math.log1p(phi)       # log of lam / (r + lam)
+    return (special.gammaln(k + r) - special.gammaln(r) - special.gammaln(k + 1) + r * lq
+            + k * l1q - math.log(-math.expm1(r * lq)))
+
+
+def distant_count_shape(lib, d_max, min_cm):
+    """(ratio, phi) for the background's theory components, from the library's deepest
+    degree class up to d_max: `ratio` the mean over its members of the fitted segment count
+    over ERSA's (`library.ersa_count`), `phi` the mean of $\\lambda / \\text{size}$ (the
+    overdispersion of a negative binomial, $\\mathrm{Var}(n) = \\lambda(1 + \\phi)$; 0 for a
+    Poisson member).  (1, 0), ERSA's own Poisson, when the library has no degree class.
+
+    Counts of distant relatives are overdispersed (the segments of one surviving stretch of
+    chromosome cluster); in popstatgensim pedigrees $\\phi$ is 0.15 to 0.3 for degrees 6 to 11
+    and the fitted mean 0.97 to 1.05 of ERSA's.  A Poisson background makes distant pairs with
+    many segments look like the deepest explicit degree."""
+    have = sorted(T.get_type(c).degree for c in lib.codes if T.is_degree_class(c)
+                  and T.get_type(c).degree <= d_max)
+    if not have:
+        return 1.0, 0.0
+    cm = lib.entry(T.degree_class(have[-1])).get('count_model')
+    if not cm:
+        return 1.0, 0.0
+    ratios, phis = [], []
+    for c in cm['components']:
+        th = Lb.ersa_count(c['member'], lib.genome_cm, lib.n_chrom, min_cm)
+        if th:
+            ratios.append(c['mean'] / th)
+        phis.append(c['mean'] / c['size'] if c['family'] == 'negbin' and c['size'] else 0.0)
+    ratio = float(np.mean(ratios)) if ratios else 1.0
+    return ratio, float(np.mean(phis))
 
 
 def _zt_poisson_lambda(mbar):

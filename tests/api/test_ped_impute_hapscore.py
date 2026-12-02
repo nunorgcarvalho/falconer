@@ -28,6 +28,7 @@ except ImportError:                                           # pytest, rootdir 
     from tests.api.test_ped_impute_multiway import make_case, SECOND, HS, GP, AV  # noqa: E402
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'c4')
+NAN = np.nan
 
 
 def _pair(rows):

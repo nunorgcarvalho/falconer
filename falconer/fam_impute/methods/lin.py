@@ -68,7 +68,9 @@ and records, per target, by cause (`diagnostics['repairs']`, counts per cause, a
     the range of $K_{AA}$;
   * `tau2_clipped`: $s^\top w>V_T$ after the repair; $\tau^2$ is set to 0.
 
-With pedImpute input the counts should be zero; a nonzero count is a bug report.
+With pedImpute input the counts should be zero; a nonzero count is a bug report.  In realized
+mode (`kinship='realized'`, `_structure.realized_set_solve`) the counts also include
+`mendel_bound` and `ill_conditioned`, the repairs of noisy realized moments (`_structure`).
 """
 import re
 

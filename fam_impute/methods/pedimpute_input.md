@@ -50,41 +50,76 @@ So a **Schur check** runs per target, and repairs are counted by cause (`nonfini
 ## Realized kinship (`kinship='realized'`)
 
 With realized kinship among genotyped rows (`from_structure(fs, realized=...)`, a table or a
-matrix of $\phi$), realized values are used on **both** sides, so that $K$ and $s$ are coherent:
+matrix of $\phi$), realized values are used **only where the target's covariances stay known:
+between genotyped full sibs** (decision D-0054, after BEN-1's benchmark):
 
-- $K=2\Phi^{\rm real}_{OO}$, except that a parent-offspring pair of the skeleton keeps its expected
-  kinship $\tfrac12$: a child carries exactly one allele of each parent at every locus, so any
-  difference in the input is estimation noise (otherwise a trio would lose $\tau^2=0$);
-- a child of the couple, or a genotyped parent, keeps its expected covariance ($\tfrac12$ outbred);
-- any other $\ell$ that is not a descendant of a genotyped child $c$ gets
-  $s_\ell=\mathrm{mean}_c\,K^{\rm real}_{c\ell}$, by the identity $\phi_{M\ell}+\phi_{F\ell}=2\phi_{c\ell}$
-  ([linear.md](linear.md#blup-weights-default));
-- a descendant of every child keeps its expected $\bar s_\ell$ (counted in
-  `realized_descendants`);
-- a couple with **both parents genotyped** is observed exactly: $\hat T=\tfrac12(g_M+g_F)$ with
-  $\tau^2=0$, its moments read off the parents' realized rows.
+- for each pair of genotyped full sibs $i,j$ of the skeleton (two children of one couple, a
+  latent parent included) in the conditioning set, the realized deviation
+  $\delta_{ij}=K^{\rm real}_{ij}-\bar K_{ij}$ is read as the covariance of their Mendelian
+  sampling terms;
+- it reaches every member that descends from a sib through the skeleton's gene flow $L$
+  ($L_{ax}$ is the expected share of $x$'s genome in $a$: $(\tfrac12)^{\rm generations}$ summed
+  over descent paths, $L_{xx}=1$). With $\Delta$ the matrix of the $\delta_{ij}$,
+  $$K=\bar K+L\Delta L^\top,\qquad s_t=\bar s_t+\tfrac12(L_{M_t}+L_{F_t})\Delta L^\top,\qquad
+    M_{tt'}=\bar M_{tt'}+\tfrac14(L_{M_t}+L_{F_t})\Delta(L_{M_{t'}}+L_{F_{t'}})^\top,$$
+  where $M_t,F_t$ are the target's parent slots (a latent slot has no ancestors in the
+  skeleton, so only a genotyped parent carries a deviation into $s$);
+- every other moment keeps its expected value, and a couple with **both parents genotyped** is
+  observed exactly: $\hat T=\tfrac12(g_M+g_F)$ with $\tau^2=0$, its moments read off the $K$ used.
 
-A pair the realized input does not list keeps its expected value (`realized_missing_pairs`).
-The last three bullets' exact-parent rules are implementation-time refinements of the design.
+A sib pair the realized input does not list has $\delta=0$ (`realized_missing_pairs`);
+`realized_descendants` counts the members that receive a deviation of their ancestors' sib
+pairs. A target whose set holds no pair of genotyped full sibs is solved exactly as in expected
+mode. For example, a genotyped mother's realized sharing with her sister moves the kinship of the
+mother's children with the aunt, and $s$ of the aunt, by half of it; given the mother, the aunt
+still carries no information about $T$, as with the true moments.
 
-For one proband with relatives that are neither its descendants nor its parents this gives the
-closed forms of [linear.md](linear.md#the-odds-identity):
-$$w=e_i-\tfrac12K^{-1}e_i,\qquad \tau^2=\tfrac12-\tfrac14(K^{-1})_{ii},\qquad
-  \theta^\perp=(K^{-1})_{ii}-1=\frac{R_i^2}{1-R_i^2}$$
-(spot-checked against the code with a perturbed realized $K$).
+**Why only sibs.** A child of the couple has $s_c=\mathrm{Cov}(T,g_c)=\tfrac12$ in every
+realization, since it carries one allele of each parent. So the realized sharing within a sibship
+enters with known moments, and the realized BLUP of a sibship is calibrated. For any other
+relative $\ell$, $s_\ell=\phi_{M\ell}+\phi_{F\ell}$ needs the parents' realized kinship, which the data
+do not give: a child's realized $K_{c\ell}=s_\ell+\mathrm{Cov}(m_c,g_\ell)$ also carries the child's
+own transmission $m_c$. The first design used $s_\ell=\mathrm{mean}_c\,K^{\rm real}_{c\ell}$ (the
+identity $\phi_{M\ell}+\phi_{F\ell}=2\phi_{c\ell}$ holds only in expectation) and with it realized mode
+was worse than expected mode even on the true pedigree. On BEN-1's S5 (small, one seed), for
+targets without two genotyped parents, MSE/Var(T) was 0.343 in expected mode, 0.411 with the rule,
+and 0.315 with the realized $K$ and the true $s$. Shrinking the rule's deviation by the best
+constant still gave 0.356, because $K^{-1}$ amplifies any error in $s$, and a relative's realized
+row of $K$ with its expected $s$ is no better.
 
-**Mendel's bound and its repair.** The forms are valid while $(K^{-1})_{ii}\le2$: relatives can
-explain at most half of the proband's genotype variance. Noisy realized kinship can break this.
-A group whose realized moments fail (a $K$ that is not positive definite, or $\tau^2_t<0$ for a
-target) is shrunk toward its expected moments,
-$$K(\alpha)=\bar K+\alpha(K^{\rm real}-\bar K),$$
-with $s(\alpha)$ from the same rules, at the largest $\alpha\in[0,1]$ that passes (bisection). The
-repair cause is `mendel_bound`, and `realized_alpha_min` reports the smallest $\alpha$ used.
-Shrinking toward the expected moments, rather than toward 0 as the design first proposed, keeps
-sibships valid: siblings' $s=\tfrac12$ is fixed, so zeroing their mutual kinship could itself break
-the bound (an implementation-time refinement).
+For $N$ genotyped full sibs alone ($K=K^{\rm real}_{CC}$, $s=\tfrac12\mathbf 1$),
+$$w=\tfrac12K^{-1}\mathbf 1,\qquad \tau^2=\tfrac12-\tfrac14\,\mathbf 1^\top K^{-1}\mathbf 1 .$$
 
-The benchmark compares the two modes.
+**Mendel's bound and its repair.** Relatives can explain at most half of a child's genotype
+variance; for a sibship alone this is $\mathbf 1^\top K^{-1}\mathbf 1\le2$ (for two sibs, a realized
+sharing $k\ge0$). Noisy realized kinship can break it. A group whose realized moments fail (a $K$
+that is not positive definite, or $\tau^2_t<0$ for a target) is shrunk toward its expected
+moments, $\Delta\to\alpha\Delta$, i.e.
+$$K(\alpha)=\bar K+\alpha(K^{\rm real}-\bar K)$$
+with $s$ and $M$ alike, at the largest $\alpha\in[0,1]$ that passes (bisection). The repair cause
+is `mendel_bound`, and `realized_alpha_min` reports the smallest $\alpha$ used. Shrinking toward
+the expected moments, rather than toward 0, keeps sibships valid: siblings' $s=\tfrac12$ is fixed,
+so zeroing their mutual kinship could itself break the bound.
+
+**Conditioning guard** (cause `ill_conditioned`). When $K^{\rm real}$ is not positive definite,
+$K(\alpha)$ turns singular at some $\alpha_s\le1$, and the largest $\alpha$ that passes the Mendel
+bound lies just below it: $\tau^2=0$ there, and the weights along the vanishing direction grow
+like $\sqrt{V_T/\lambda_{\min}}$ (in a group, also for targets whose own $\tau^2$ looks normal).
+BEN-1 saw sums of $|w|$ up to about 115. Since $\tau^2_t\ge0$ means $w_t^\top K(\alpha)w_t\le V_t$
+(the estimate varies no more than the target), the guard asks the same under the expected kinship,
+$w_t^\top\bar Kw_t\le V_t$, for every target not observed exactly, and lowers $\alpha$ further when
+needed. It has no tuning constant, always holds at $\alpha=0$, and never acts in expected mode. For
+two sibs it caps the usable realized sharing from below at $\sqrt{3/2}-1\approx0.22$, which binds
+only on a short genome.
+
+**Benchmark** (BEN-1's S5, `rm` small, seeds 1-3, pooled MSE/Var(T), realized vs expected).
+True pedigree: glaive 0.273 vs 0.278, `lin_eq2[blup]` 0.275 vs 0.281, `lin_FS[blup]` 0.227 vs
+0.238, `best` 0.2505 vs 0.2506. Spurious cousin links: glaive 0.297 vs 0.300 (before this rule
+and the guard, $1.2\times10^4$; `lin_eq2[blup]` $1.9\times10^5$). Parent-offspring pairs recorded
+as sibs: glaive 0.297 vs 0.299. The largest sum of $|w|$ is 1.17 on the true pedigree (expected
+mode 1.18). A recorded "full-sib" pair that is in fact unrelated (realized sharing near 0) is read
+as realized variation and can still give a poor target (one target, sum $|w|\approx3$, on the
+cousin-error pedigree): detecting such pedigree errors is pedImpute's job.
 
 ## Soft pair membership in `lin_*`
 

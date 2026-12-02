@@ -35,6 +35,7 @@ import argparse
 import datetime
 import json
 import os
+import pickle
 import shutil
 import subprocess
 import sys
@@ -308,9 +309,12 @@ def collect(psg, R, ind, tab, copies, king_copies, args, seed, rng):
 
 # ---- checks --------------------------------------------------------------------------------
 
-def theory_check(lib, data, codes, listed):
+def theory_check(lib, data, codes, listed, nuisance=None):
     """Per type and statistic: theory, library mean, held-out mean with its standard error,
-    and the difference in units of the type's SD."""
+    and the difference in units of the type's SD (at least the SD floor, which governs
+    statistics with less simulated spread).  `nuisance`: sample-level values of the held-out
+    sample (theory is recomputed with them)."""
+    nu = dict(lib.nuisance, **(nuisance or {}))
     out = {}
     for c in lib.codes:
         e = lib.entry(c)
@@ -326,7 +330,7 @@ def theory_check(lib, data, codes, listed):
             if k.any():
                 w[k] = 1.0 / k.sum()
         w = w[sel] / w[sel].sum()
-        lm = lib.mean(c)
+        lm = lib.mean(c, nuisance)
         row = {}
         for s in lib.stats:
             x = np.asarray(data[s], dtype=float)[sel]
@@ -334,18 +338,25 @@ def theory_check(lib, data, codes, listed):
             sd = float(np.sqrt(np.sum(w * (x - mu) ** 2)))
             neff = 1.0 / np.sum(w ** 2)
             th = e['theory'].get(s)
+            if nuisance and th is not None and s in ('kinship', 'ibs0'):
+                th = L.theory_mean(c, s, kinship_bias=nu['kinship_bias'], ibs0_scale=nu['ibs0_scale'])
+            # a statistic whose spread is below the SD floor is governed by the floor: its
+            # deviation from theory is reported in absolute terms only
+            floor_gov = s in e.get('degenerate', ()) or sd < lib.sd_floor.get(s, 0.0)
             row[s] = {'theory': th, 'library': lm.get(s), 'heldout_mean': mu, 'heldout_sd': sd,
                       'se': sd / np.sqrt(neff), 'n': int(sel.sum()),
-                      'diff_over_sd': None if th is None or sd <= 1e-6 else (mu - th) / sd,
+                      'diff_over_sd': None if th is None or floor_gov else (mu - th) / sd,
+                      'diff': None if th is None else mu - th, 'floor_governed': floor_gov,
                       'library_minus_theory': None if th is None or lm.get(s) is None
                       else lm[s] - th}
         out[c] = row
     return out
 
 
-def pit_check(lib, data, codes, listed, rng):
+def pit_check(lib, data, codes, listed, rng, nuisance=None):
     """KS distance of each type's PITs from uniform, its p-value and decile counts."""
-    p = L.pit(lib, {s: np.asarray(v)[listed] for s, v in data.items()}, codes[listed], rng=rng)
+    p = L.pit(lib, {s: np.asarray(v)[listed] for s, v in data.items()}, codes[listed], rng=rng,
+              nuisance=nuisance)
     out = {}
     for c, d in p.items():
         out[c] = {}
@@ -384,6 +395,8 @@ def main():
     ap.add_argument('--n-unrelated', type=int, default=20000)
     ap.add_argument('--king', default=os.path.expanduser('~/my_software/king'))
     ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('--reuse', action='store_true',
+                    help='refit from the simulated pairs cached in --work (same arguments)')
     args = ap.parse_args()
     os.makedirs(args.work, exist_ok=True)
     os.makedirs(args.out, exist_ok=True)
@@ -395,22 +408,34 @@ def main():
     rng = np.random.default_rng(args.seed)
     ind = design()
     tab = role_types(ind)
-    train = collect(psg, R, ind, tab, args.copies_train, args.king_copies_train, args,
-                    args.seed, rng)
-    test = collect(psg, R, ind, tab, args.copies_test, args.king_copies_test, args,
-                   args.seed + 1, rng)
-
     def git(path):
         try:
-            return subprocess.run(['git', '-C', path, 'rev-parse', '--short', 'HEAD'],
+            return subprocess.run(['git', '-C', path, 'describe', '--always', '--dirty'],
                                   capture_output=True, text=True, check=True).stdout.strip()
         except Exception:      # noqa: BLE001
             return 'unknown'
 
+    cache = os.path.join(args.work, 'collected.pkl')
+    if args.reuse and os.path.exists(cache):
+        with open(cache, 'rb') as f:
+            train, test, sim_meta = pickle.load(f)
+        log('reusing the simulated pairs in %s' % cache)
+    else:
+        # commits as imported, before the simulation (a shared checkout can move meanwhile)
+        sim_meta = {'popstatgensim_commit': git(os.path.dirname(os.path.dirname(psg.__file__))),
+                    'falconer_commit_simulation': git(ROOT)}
+        train = collect(psg, R, ind, tab, args.copies_train, args.king_copies_train, args,
+                        args.seed, rng)
+        test = collect(psg, R, ind, tab, args.copies_test, args.king_copies_test, args,
+                       args.seed + 1, rng)
+        with open(cache, 'wb') as f:
+            pickle.dump((train, test, sim_meta), f)
+
     king_version = subprocess.run([args.king], capture_output=True, text=True).stdout.split('\n')[0]
     base = {'generator': 'ped_impute/sim/make_library.py',
             'falconer_commit': git(ROOT),
-            'popstatgensim_commit': git(os.path.dirname(os.path.dirname(psg.__file__))),
+            'popstatgensim_commit': sim_meta['popstatgensim_commit'],
+            'falconer_commit_simulation': sim_meta['falconer_commit_simulation'],
             'popstatgensim_version': getattr(psg, '__version__', 'unknown'),
             'created': datetime.date.today().isoformat(),
             'map': 'popstatgensim GenomeMap.human_like: 22 autosomes, sex-averaged, Haldane',
@@ -462,13 +487,15 @@ def main():
                         realized={'kinship': tk['real_kinship'], 'ibd0': tk['real_ibd0']},
                         unrelated=train['unrelated'])
     L_obj = L.Library(lib)
-    allk = np.ones(sk['codes'].size, bool)
-    sdat = dict(sk)
-    sdat_un = test['unrelated']
-    codes_un = np.concatenate([sk['codes'], np.full(sdat_un['kinship'].size, 'UN')])
-    dat_un = {s: np.concatenate([sk[s], sdat_un[s]]) for s in ('kinship', 'ibs0')}
-    lib['checks'] = {'theory': theory_check(L_obj, sdat, sk['codes'], allk),
-                     'pit': pit_check(L_obj, dat_un, codes_un, np.ones(codes_un.size, bool), rng)}
+    # KING's bias and the IBS0 scale depend on the sample's allele frequencies: as in the
+    # sample-level learning of A5, the held-out sample's values come from its own unrelated pairs
+    un_t = test['unrelated']
+    nu_t = {'kinship_bias': float(np.mean(un_t['kinship'])), 'ibs0_scale': float(np.mean(un_t['ibs0']))}
+    codes_un = np.concatenate([sk['codes'], np.full(un_t['kinship'].size, 'UN')])
+    dat_un = {s: np.concatenate([sk[s], un_t[s]]) for s in ('kinship', 'ibs0')}
+    lib['checks'] = {'heldout_nuisance': nu_t,
+                     'theory': theory_check(L_obj, sk, sk['codes'], np.ones(sk['codes'].size, bool), nu_t),
+                     'pit': pit_check(L_obj, dat_un, codes_un, np.ones(codes_un.size, bool), rng, nu_t)}
     written.append(_write(args.out, 'king_kin', lib))
     summarize(lib, 'king_kin')
     log('wrote %s in %.1f min' % (', '.join(written), (time.time() - t0) / 60))

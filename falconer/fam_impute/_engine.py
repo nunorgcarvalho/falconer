@@ -1,0 +1,365 @@
+"""The streaming engine (design 3.5 and 9.2): `impute` and `plan`.
+
+One pass over SNP blocks per run.  For each block:
+
+  1. decode the genotypes of the rows the plans read (falconer.grm._Geno: 2-bit packed,
+     `Bed`, or dense), through a per-SNP table that centers them by the mean model's mu (a
+     missing call becomes 0, which is the expected-value fill mu = 2 p, never p);
+  2. apply every linear plan at once, one sparse product per mode: T_hat = mu_T + W (g - mu),
+     stored value = scale * T_hat;  mode 'renormalized' plans form the sum over the called
+     members divided by the sum of their weights;
+  3. for block methods, decode float32 dosages (NaN missing) of their rows and call
+     `impute_block`;
+  4. write the (b, t) block to the sink: an in-memory array, or the `fam_impute.v1` store
+     (a .npy memmap, optionally uint16 fixed point).
+
+The result is a `FamImputeResult`.  The NumPy path here is written so that the fused C kernel
+of task FI-10 can replace steps 1-2 for centered plans: it takes the same arguments (packed
+genotypes, the union rows, the stacked CSR W, the per-SNP table) and must return the same
+(b, t) block.
+
+Determinism.  A SNP's value is a sum over the same non-zeros in the same order whatever the
+block size, and decoding has no cross-thread reductions, so results are bit-identical across
+`block_snps` and `n_threads`.
+
+Memory.  A block of b SNPs holds the decoded rows (`4 b r` bytes, r the rows read; scipy makes
+one transposed copy for the product) and about three (b, t) float32 blocks of output; the
+default b keeps the sum near 128 MB (`block_snps` overrides it).  Besides blocks the run holds
+the (m, t) store (4 m t bytes, 2 m t as uint16, none as a file memmap) and the plans (sparse W,
+megabytes).  Measured, simulated: 30,000 couples, 60,000 parental rows, 3,000 SNPs, packed
+genotypes: 2.3 s; peak 1.06 GB with the 360 MB store in memory.
+"""
+import time
+
+import numpy as np
+import scipy.sparse as sp
+
+from .. import grm as _grm
+from ..threads import available_cpus
+from . import _fill
+from ._freq import make_mean_model
+from ._plan import stack_plans
+from ._registry import Cascade, Context, resolve
+from ._result import FamImputeResult
+from ._sink import ParSumSink, write_v1
+
+__all__ = ['impute', 'plan', 'Block']
+
+_BLOCK_BYTES = 1 << 27
+
+
+class Block:
+    """What a block method's `impute_block` gets for one block of SNPs.
+
+    pos    slice into the run's sites
+    cols   (b,) SNP indices of the input
+    rows   (r,) genotype rows of the method's BlockPlan.rows
+    g      (r, b) float32 dosages of those rows, NaN = missing
+    mu     (b,) float64 expected dosage 2 p of the run's mean model"""
+
+    def __init__(self, pos, cols, rows, g, mu):
+        self.pos, self.cols, self.rows, self.g, self.mu = pos, cols, rows, g, mu
+
+
+def _proband_rows(targets, fam, n_rows):
+    """Sorted distinct genotype rows of the probands: the default is every row of a graph
+    node with at least one known parent."""
+    if targets is None or (isinstance(targets, str) and targets == 'parents'):
+        rows = np.flatnonzero(fam.row_node >= 0)
+        node = fam.row_node[rows]
+        return rows[(fam.mother[node] >= 0) | (fam.father[node] >= 0)].astype(np.int64)
+    t = np.asarray(targets)
+    if t.dtype == bool:
+        if t.shape != (n_rows,):
+            raise ValueError('a boolean targets mask needs one entry per genotype row (%d)'
+                             % n_rows)
+        return np.flatnonzero(t).astype(np.int64)
+    if t.size and t.dtype.kind not in 'iu':
+        raise ValueError('targets must be None, rows (integers) or a boolean mask')
+    rows = np.unique(t.astype(np.int64).reshape(-1))
+    if rows.size and (rows[0] < 0 or rows[-1] >= n_rows):
+        raise ValueError('targets: rows out of range [0, %d)' % n_rows)
+    return rows
+
+
+def _build_plans(casc, ctx, probands, say):
+    """Assign probands to the methods of a cascade and build their plans.
+    Returns (items, assign, methods) with items = [(method, positions, plan)]."""
+    ms = casc.methods if isinstance(casc, Cascade) else [casc]
+    single = not isinstance(casc, Cascade)
+    if single:
+        miss = ms[0].run_tokens_missing(ctx)
+        if miss:
+            raise ValueError('%s needs %s, which this run does not supply'
+                             % (ms[0].key, ', '.join(miss)))
+    assign = Cascade(ms).assign(ctx.fam, probands, ctx)
+    items = []
+    for k, m in enumerate(ms):
+        sel = np.flatnonzero(assign == k)
+        if not sel.size:
+            say('%s: no probands' % m.label)
+            continue
+        sub = ctx.sub(probands[sel])
+        p = m.plan(sub) if m.kind == 'linear' else m.prepare(sub)
+        if not np.array_equal(p.probands, sub.probands):
+            raise ValueError('%s returned a plan for other probands than it was given' % m.key)
+        items.append((m, sel, p))
+        say('%s: %d probands, %d targets' % (m.label, sel.size, p.n_targets))
+    return items, assign, ms
+
+
+def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None):
+    """The plan(s) of `method` for the probands `targets` (default: every genotyped node with
+    a known parent), without genotypes: weights, theta, theta_perp and tau2 can be tabulated
+    before a run.  Returns the LinearPlan (or BlockPlan) for a single method, a list of them
+    (one per method that serves a proband, in cascade order) for a list or a cascade.
+    `mean` (a MeanModel) is only needed by methods that read it."""
+    n_rows = fam.n_rows if n_rows is None else int(n_rows)
+    probands = _proband_rows(targets, fam, n_rows)
+    casc = resolve(method)
+    ctx = Context(fam, probands, mean, n_rows, None, dict(options or {}))
+    items, _, _ = _build_plans(casc, ctx, probands, lambda *a: None)
+    plans = [p for _, _, p in items]
+    if isinstance(casc, Cascade):
+        return plans
+    if not plans:
+        raise ValueError('%s covers none of the probands' % casc.key)
+    return plans[0]
+
+
+def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, freq_rows=None,
+           sites=None, block_snps=None, out=None, dtype='float32', n_threads=1, log=None,
+           ids=None, bim=None, ibd=None, phased=None, pcs=None, chrom=None, pos=None, cm=None,
+           kinship='expected'):
+    """Impute the parental sums of probands from their family (design 10.1).
+
+    geno      genotypes as in falconer.grm.build: a falconer.geno.Bed, a (packed, n) tuple,
+              or dense (n, m) dosages of the counted allele A1 (NaN or negative = missing).
+              Genotype row i is individual i of `fam` (FamilyGraph rows)
+    fam       the FamilyGraph (its n_rows must not exceed the rows of geno)
+    method    a registry key (`'uaf_pop'`, `'lin_eq2:weights=equal'`), a Method, or a list of
+              them: a cascade, each proband taking the first method that covers it.
+              `methods()` lists the registry
+    targets   the probands: None or 'parents' (every genotyped node with a known parent),
+              genotype rows, or a boolean mask over the rows
+    freq      (m,) external frequencies of A1, one per SNP of geno (mean='given')
+    mean      None (given if freq else 'pop'), 'pop' (in-sample over `freq_rows`), 'given', or
+              a MeanModel
+    freq_rows rows the in-sample frequencies are computed over (default: all rows of geno)
+    sites     SNP indices to impute (default all); the result's `sites`
+    block_snps  SNPs per block (default: sized to about 128 MB of working blocks, see the
+              module docstring); results do not depend on it
+    out       a path prefix: the fam_impute.v1 fileset is written there (par_sum.npy block by
+              block through a memmap) and the result's arrays are memory-mapped from it.  None:
+              in memory
+    dtype     'float32' (NaN = not imputed) or 'uint16' (fixed point x65534/4, 65535 = not
+              imputed; the result's arrays decode on indexing)
+    n_threads decode threads (None: all CPUs); results do not depend on it
+    log       callable taking one line
+    ids, bim  DataFrames with FID/IID (one row per genotype row) and the source .bim, for the
+              v1 files; taken from a Bed when not given
+    ibd, phased, pcs, chrom, pos, cm   inputs of block methods and the PC mean (FI-4/5)
+    kinship   'expected' (recorded in the manifest; the realized mode comes with FI-6)
+
+    Probands that no method covers get NaN and `source == ''`.  Returns a FamImputeResult."""
+    t_start = time.time()
+    msgs = []
+
+    def say(*a):
+        line = ' '.join(str(x) for x in a)
+        msgs.append(line)
+        if log is not None:
+            log(line)
+
+    if kinship != 'expected':
+        raise NotImplementedError("kinship='realized' comes with task FI-6")
+    lib = _grm._lib()
+    src = _grm._Geno(geno, lib)
+    nt = int(n_threads) if n_threads else available_cpus()
+    if fam.n_rows > src.n:
+        raise ValueError('the family graph has %d genotype rows, geno only %d'
+                         % (fam.n_rows, src.n))
+    m_all = src.m
+    sites = (np.arange(m_all, dtype=np.int64) if sites is None
+             else np.ascontiguousarray(np.asarray(sites, dtype=np.int64).reshape(-1)))
+    if sites.size and (sites.min() < 0 or sites.max() >= m_all):
+        raise ValueError('sites out of range [0, %d)' % m_all)
+    m = int(sites.size)
+    if dtype not in ('float32', 'uint16'):
+        raise ValueError("dtype must be 'float32' or 'uint16'")
+    bim = bim if bim is not None else src.bim
+    ids = ids if ids is not None else src.fam
+
+    # probands, the mean model, the plans
+    t0 = time.time()
+    probands = _proband_rows(targets, fam, src.n)
+    if probands.size and probands[-1] >= fam.n_rows:
+        raise ValueError('proband rows up to %d are outside the family graph (%d genotype rows): '
+                         'build it with n_rows=%d' % (probands[-1], fam.n_rows, src.n))
+    n = int(probands.size)
+    mu = make_mean_model(mean, freq, src, sites, freq_rows, nt)
+    ctx = Context(fam, probands, mu, src.n, sites, {'kinship': kinship}, ibd, phased, pcs,
+                  chrom, pos, cm, say)
+    casc = resolve(method)
+    items, assign, ms = _build_plans(casc, ctx, probands, say)
+    timing = {'plan': time.time() - t0}
+    n_unc = int((assign < 0).sum())
+    if n_unc:
+        say('%d of %d probands are covered by no method: NaN, source empty' % (n_unc, n))
+    if mu.invalid.any():
+        say('%d SNP(s) without a usable frequency: NaN' % int(mu.invalid.sum()))
+
+    # target layout: the plans' targets in order, then one all-NaN target for the uncovered
+    offsets, off = [], 0
+    for _, _, p in items:
+        offsets.append(off)
+        off += p.n_targets
+    null_t = off if n_unc else -1
+    t_total = off + (1 if n_unc else 0)
+    target = np.full(n, null_t, dtype=np.int64)
+    status = np.full((n, 2), -1, dtype=np.int8)
+    source = np.full(n, '', dtype=object)
+    theta, theta_perp, tau2 = (np.full(t_total, np.nan) for _ in range(3))
+    tid = np.array(['uncovered'] * t_total, dtype=object)
+    weights = set()
+    for (mth, sel, p), o in zip(items, offsets):
+        target[sel] = o + p.target
+        status[sel] = p.status
+        source[sel] = p.source
+        sl = slice(o, o + p.n_targets)
+        theta[sl], theta_perp[sl], tau2[sl] = p.theta, p.theta_perp, p.tau2
+        tid[sl] = (p.target_ids if p.target_ids is not None
+                   else ['%s:%d' % (p.key, i) for i in range(p.n_targets)])
+        weights.add(p.weights)
+    pp = fam.parents_of(probands)
+
+    lin = [(mth, p, o) for (mth, _, p), o in zip(items, offsets) if p.kind == 'linear']
+    blk = [(mth, p, o) for (mth, _, p), o in zip(items, offsets) if p.kind == 'block']
+    groups = []                     # (Stacked, global target columns, filled-count spec)
+    for mode in ('centered', 'renormalized'):
+        ps = [(p, o) for _, p, o in lin if p.mode == mode]
+        if ps:
+            stk = stack_plans([p for p, _ in ps])
+            tcols = np.concatenate([np.arange(o, o + p.n_targets) for p, o in ps])
+            groups.append((stk, tcols))
+    if any(p.pcov is not None for _, p, _ in lin):
+        say('note: pcov is not assembled in this version')
+
+    # block size
+    r_max = max([g[0].rows.size for g in groups] + [p.rows.size for _, p, _ in blk] + [1])
+    if block_snps:
+        w = int(block_snps)
+    else:
+        # the decoded block, scipy's transposed copy of it, and about three (b, t) blocks
+        w = int(min(8192, max(16, _BLOCK_BYTES // (4 * (2 * r_max + 3 * t_total + 1)))))
+    w = max(1, min(w, max(m, 1)))
+    n_blocks = (m + w - 1) // w
+    say('fam_impute: %d probands, %d targets, %d SNPs; %d block(s) of %d SNPs; %s'
+        % (n, t_total, m, n_blocks, w, ', '.join(mth.label for mth, _, _ in items) or 'no method'))
+
+    # the pass
+    sink = ParSumSink(m, t_total, dtype, None if out is None else str(out) + '.par_sum.npy')
+    need2 = any(g[0].mode == 'renormalized' or any(p.count_filled for p in g[0].plans)
+                for g in groups)
+    buf = np.empty(w * r_max, dtype=np.float32) if r_max > 0 else None
+    buf2 = np.empty(w * r_max, dtype=np.float32) if need2 and r_max > 0 else None
+    Yb = np.empty((w, max(t_total, 1)), dtype=np.float32)
+    lin_cols = (np.concatenate([g[1] for g in groups]) if groups
+                else np.zeros(0, dtype=np.int64))
+    filled = {}
+    t_dec = t_app = t_wr = 0.0
+    for a in range(0, m, w):
+        b = min(w, m - a)
+        sl = slice(a, a + b)
+        cols = sites[sl]
+        mub = mu.mu_block(sl)
+        Y = Yb[:b, :t_total]
+        Y.fill(np.nan)
+        for stk, tcols in groups:
+            r = stk.rows.size
+            if r == 0:
+                Y[:, tcols] = (mub[:, None] * stk.scale[None, :]).astype(np.float32)
+                continue
+            D = buf[:b * r].reshape(b, r)
+            ta = time.time()
+            if stk.mode == 'centered' and not mu.uniform:
+                tb = ta
+                Z = np.asarray(mu.apply_centered(src, stk, sl, cols, D, nt), dtype=np.float32)
+            elif stk.mode == 'centered':
+                src.decode(stk.rows, cols, _fill.decode_luts(src, mub, 'centered'), D, nt)
+                tb = time.time()
+                Z = np.asarray((stk.W @ D.T).T)
+                Z += mub.astype(np.float32)[:, None]
+                Z *= stk.scale[None, :]
+            elif not mu.uniform:
+                raise NotImplementedError("a 'renormalized' plan with a non-uniform mean model")
+            else:
+                src.decode(stk.rows, cols, _fill.decode_luts(src, mub, 'raw'), D, nt)
+                O = buf2[:b * r].reshape(b, r)
+                src.decode(stk.rows, cols, _fill.decode_luts(src, mub, 'missing'), O, nt)
+                np.subtract(1.0, O, out=O)              # 1 where called
+                tb = time.time()
+                num = np.asarray((stk.W @ D.T).T)
+                cnt = np.asarray((stk.W @ O.T).T)
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    Z = np.where(cnt > 0, num / cnt, mub.astype(np.float32)[:, None])
+                Z *= stk.scale[None, :]
+            t_dec += tb - ta
+            t_app += time.time() - tb
+            Y[:, tcols] = Z
+            for k, p in enumerate(stk.plans):
+                if p.count_filled and stk.mode == 'centered':
+                    o0, o1 = stk.offset[k], stk.offset[k + 1]
+                    Wp = stk.W[o0:o1]
+                    Wp = sp.csr_matrix((np.ones_like(Wp.data), Wp.indices, Wp.indptr),
+                                       shape=Wp.shape)
+                    M = buf2[:b * r].reshape(b, r)
+                    src.decode(stk.rows, cols, _fill.decode_luts(src, mub, 'missing'), M, nt)
+                    hit = np.asarray((Wp @ M.T)) > 0
+                    filled[p.key] = filled.get(p.key, 0) + int(hit.sum())
+        for mth, p, o in blk:
+            r = p.rows.size
+            tb = time.time()
+            G = np.empty((b, r), dtype=np.float32)
+            if r:
+                src.decode(p.rows, cols, _fill.decode_luts(src, mub, 'nan'), G, nt)
+            t_dec += time.time() - tb
+            tb = time.time()
+            res_b = np.asarray(mth.impute_block(p, Block(sl, cols, p.rows, G.T, mub)),
+                               dtype=np.float32)
+            if res_b.shape != (b, p.n_targets):
+                raise ValueError('%s.impute_block returned shape %s, expected %s'
+                                 % (mth.key, res_b.shape, (b, p.n_targets)))
+            Y[:, o:o + p.n_targets] = res_b
+            t_app += time.time() - tb
+        inv = mu.invalid[sl]
+        if inv.any() and lin_cols.size:
+            Y[np.ix_(np.flatnonzero(inv), lin_cols)] = np.nan
+        tb = time.time()
+        sink.write(a, Y)
+        t_wr += time.time() - tb
+    view = sink.close()
+    timing.update(decode=t_dec, apply=t_app, write=t_wr, total=time.time() - t_start)
+
+    wm = weights.pop() if len(weights) == 1 else None
+    options = {'mean_model': mu.to_dict(), 'weights': wm, 'kinship': kinship, 'dtype': dtype,
+               'block_snps': w, 'n_threads': nt}
+    n_by = {}
+    for lab in source[source != '']:
+        n_by[lab] = n_by.get(lab, 0) + 1
+    diag = {'n_probands': n_by, 'n_uncovered': n_unc, 'n_blocks': n_blocks,
+            'filled_cells': filled}
+    for mth, _, p in items:
+        if p.diagnostics:
+            diag[mth.label] = p.diagnostics
+    label = casc.label if isinstance(casc, Cascade) else casc.label
+    res = FamImputeResult(
+        method=label, individuals=probands, sites=sites, target=target, target_par_sum=view,
+        parent_status=status, mother_row=pp.mother_row, father_row=pp.father_row,
+        source=source.astype(str), theta=theta, theta_perp=theta_perp, tau2=tau2,
+        target_ids=tid.astype(str), n_rows=src.n, options=options)
+    res.messages, res.timing, res.diagnostics = msgs, timing, diag
+    if out is not None:
+        write_v1(res, str(out), bim=bim, ids=ids, skip_array=True)
+        say('wrote fam_impute.v1 fileset %s.*' % out)
+    return res

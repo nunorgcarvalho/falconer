@@ -206,14 +206,16 @@ def test_pcs_from_unrelated_and_projected():
     s = demes(500, 12, 2, 300, 0.1, seed=5)
     G = s['G']
     fam = graph_of(s)
-    # the default fit set: rows outside the graph (all here are nodes), one per component
+    # the default fit set: rows outside the graph (all here are nodes), plus a greedy set
+    # unrelated beyond degree 3: both parents of each family, no child
     u = pcf.unrelated_rows(fam, G.shape[0])
-    comp = fam.components().label[fam.row_node[u]]
-    assert np.unique(comp).size == u.size and np.array_equal(u, np.sort(u))
-    assert np.isin(s['out'], u).all()
-    # one member per family, the mother of lowest depth and row
+    assert np.array_equal(u, np.sort(u)) and np.isin(s['out'], u).all()
     fam_rows = u[u >= 500]
-    assert fam_rows.size == 12 and np.array_equal(fam_rows, 500 + np.arange(12))
+    assert fam_rows.size == 24 and np.array_equal(fam_rows, 500 + np.arange(24))
+    # max_degree=None is the first default: one member per pedigree component
+    u1 = pcf.unrelated_rows(fam, G.shape[0], max_degree=None)
+    comp = fam.components().label[fam.row_node[u1]]
+    assert np.unique(comp).size == u1.size and u1[u1 >= 500].size == 12
     K = 3
     m = fi.MeanModel.pc(G, np.arange(300), fam, n_pcs=K, unrelated=s['out'])
     res = pca.pca(G, k=K, individuals=s['out'])
@@ -803,3 +805,95 @@ if __name__ == '__main__':
                 print('FAIL', name)
                 traceback.print_exc()
     sys.exit(1 if fails else 0)
+
+
+def closed_population(n_gen=4, size=60, seed=0):
+    """A closed random-mating population: every person of generation g > 0 has both parents in
+    generation g-1, so the pedigree is one component.  Returns (mother, father, gen)."""
+    rng = np.random.default_rng(seed)
+    mo, fa, gen = [], [], []
+    first = 0
+    for g in range(n_gen):
+        n_g = size
+        if g == 0:
+            mo += [-1] * n_g
+            fa += [-1] * n_g
+        else:
+            prev = np.arange(first - size, first)
+            mo += list(rng.choice(prev[: size // 2], n_g))
+            fa += list(rng.choice(prev[size // 2:], n_g))
+        gen += [g] * n_g
+        first += n_g
+    return np.array(mo), np.array(fa), np.array(gen)
+
+
+def test_default_fit_set_closed_population():
+    mo, fa, gen = closed_population()
+    n = mo.size
+    fam = fi.FamilyGraph.from_parents(mo, fa, probands=gen == gen.max())
+    lab = fam.components().label
+    assert np.bincount(lab).max() > 0.8 * n            # one component holds nearly everyone
+    # one member per component is a handful of people; the default is a degree-3 set
+    assert pcf.unrelated_rows(fam, n, max_degree=None).size == np.unique(lab).size
+    u = pcf.unrelated_rows(fam, n)
+    assert u.size >= 10 and np.array_equal(u, np.unique(u))
+    # pairwise unrelated beyond degree 3: no member is a relative of another
+    r = fam.relatives(fam.row_node[u], 3, min_degree=0, genotyped_only=True)
+    q = np.repeat(np.arange(u.size), np.diff(r.indptr))
+    member = np.zeros(n, dtype=bool)
+    member[fam.row_node[u]] = True
+    assert np.array_equal(r.nodes[member[r.nodes]], fam.row_node[u][q][member[r.nodes]])
+    assert (member[r.nodes] == (r.nodes == fam.row_node[u][q])).all()
+    # maximal: every genotyped node is a relative (within degree 3) of some member
+    near = np.zeros(n, dtype=bool)
+    near[r.nodes] = True
+    assert near.all() and u.size < n
+    # equal to an independent dense greedy on the kinship matrix (the BEN-1 workaround)
+    phi = fam.kinship_matrix()
+    deg = fi._kinship.degree_of_kinship(phi) if hasattr(fi, '_kinship') else None
+    if deg is None:
+        from falconer.fam_impute import _kinship as _k
+        deg = _k.degree_of_kinship(phi)
+    near_d = (deg >= 0) & (deg <= 3)
+    free = np.ones(n, dtype=bool)
+    ref = []
+    for v in np.lexsort((fam.row, fam.depth)):
+        if free[v]:
+            ref.append(fam.row[v])
+            free &= ~near_d[v]
+            free[v] = False
+    assert np.array_equal(u, np.sort(ref))
+    # the same set from a pair table (the pedImpute hand-over)
+    from falconer.ped_impute.result import FamilyStructure
+    sex = (np.arange(n) % 60 >= 30).astype(np.int8)        # first half of a generation female
+    fs = FamilyStructure.from_pedigree({'mother': mo, 'father': fa, 'sex': sex}, np.arange(n))
+    g2 = fi.FamilyGraph.from_structure(fs)
+    u2 = pcf.unrelated_rows(g2, n)
+    assert u2.size >= 10
+    assert np.array_equal(u2, u) or abs(u2.size - u.size) <= 0.2 * u.size
+
+
+def test_pc_mean_runs_in_closed_population():
+    mo, fa, gen = closed_population(size=80, seed=2)
+    n = mo.size
+    rng = np.random.default_rng(1)
+    M = 60
+    p = rng.uniform(0.1, 0.9, M)
+    G = np.zeros((n, M))
+    for i in range(n):
+        if mo[i] < 0:
+            G[i] = rng.binomial(2, p)
+        else:
+            G[i] = rng.binomial(1, G[mo[i]] / 2.0) + rng.binomial(1, G[fa[i]] / 2.0)
+    fam = fi.FamilyGraph.from_parents(mo, fa, probands=gen == gen.max())
+    m = fi.MeanModel.pc(G, np.arange(M), fam, n_pcs=0)
+    u = pcf.unrelated_rows(fam, n)
+    assert np.array_equal(m.fit_rows, u) and m.diagnostics['n_fit'] == u.size >= 10
+    assert m.diagnostics['fit_set'] == 'unrelated_deg3'
+    # equal to the explicit degree-3 workaround (unrelated=)
+    mw = fi.MeanModel.pc(G, np.arange(M), fam, n_pcs=0, unrelated=u)
+    assert np.array_equal(m.coef, mw.coef)
+    assert mw.diagnostics['fit_set'] == 'given'
+    # the override and the fit_degree option are honored
+    m1 = fi.MeanModel.pc(G, np.arange(M), fam, n_pcs=0, fit_degree=1)
+    assert m1.diagnostics['n_fit'] >= m.diagnostics['n_fit']

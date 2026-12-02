@@ -12,7 +12,8 @@ expected dosage mu_{lj} = 2 f_{lj} from a per-variant regression on principal co
 What it does
 ------------
 1. **PCs from unrelated people, projected onto everyone.**  The fit set is the *unrelated*
-   subset (rows outside the graph, and one genotyped member per pedigree component; or
+   subset (rows outside the graph, and a greedy set of genotyped members unrelated to each
+   other beyond degree 3, which stays large in a closed population; or
    `unrelated=`).  PCs are computed on it with `falconer.pca` and projected onto every other
    row with the fit set's own frequencies and loadings (never re-fitted per row).  Given PCs
    (`pcs=`, one row per genotype row) are used as they are.
@@ -118,21 +119,43 @@ def _std_luts(src, mu, inv):
 
 # ---- unrelated rows, PCs, projection --------------------------------------------------------
 
-def unrelated_rows(fam, n_rows):
-    """The default fit set: every genotype row outside the graph, and from each pedigree
-    component the genotyped node of smallest depth (then smallest row), first row of an MZ
-    group.  Sorted genotype rows."""
+def unrelated_rows(fam, n_rows, max_degree=3):
+    """The default fit set: every genotype row outside the graph, plus a greedy maximal set
+    of genotyped nodes that are unrelated to each other beyond degree `max_degree` (default 3;
+    kinship below $2^{-(d+1.5)}$ counts as unrelated).  Nodes are taken in order of depth
+    (founders first), then genotype row, so the set is deterministic; once a node is taken, its
+    genotyped relatives of degree 0 (MZ twins) through `max_degree` are excluded.  Relatives
+    come from `fam.relatives` (the graph's expected kinship, or the pair table when the graph
+    comes from pedImpute), and only the kinship rows of the selected nodes are queried.
+
+    In a closed population, where one pedigree component holds nearly everyone, this gives a
+    large fit set, where one member per component would give a single person.
+    `max_degree=None` restores one member per component (the first FI-4 default).  Returns
+    sorted genotype rows."""
     outside = np.flatnonzero(fam.row_node[:n_rows] < 0) if fam.row_node.size else np.arange(n_rows)
     outside = np.union1d(outside, np.arange(fam.n_rows, n_rows))
     gen = np.flatnonzero(fam.genotyped)
-    if gen.size:
+    if not gen.size:
+        return np.unique(outside).astype(np.int64)
+    if max_degree is None:
         comp = fam.components().label[gen]
         o = np.lexsort((fam.row[gen], fam.depth[gen], comp))
         first = np.ones(gen.size, dtype=bool)
         first[1:] = comp[o][1:] != comp[o][:-1]
         keep = fam.row[gen[o][first]]
-    else:
-        keep = np.zeros(0, dtype=np.int64)
+        return np.unique(np.concatenate([outside, keep])).astype(np.int64)
+    order = gen[np.lexsort((fam.row[gen], fam.depth[gen]))]
+    free = np.zeros(fam.n_nodes, dtype=bool)
+    free[gen] = True
+    chosen = []
+    for v in order:
+        if not free[v]:
+            continue
+        chosen.append(v)
+        free[v] = False
+        rel = fam.relatives([v], int(max_degree), min_degree=0, genotyped_only=True)
+        free[rel.nodes] = False
+    keep = fam.row[np.asarray(chosen, dtype=np.int64)]
     return np.unique(np.concatenate([outside, keep])).astype(np.int64)
 
 
@@ -473,15 +496,17 @@ class PCMeanModel(MeanModel):
 
     @classmethod
     def fit(cls, geno, sites, fam, *, pcs=None, n_pcs=None, max_pcs=20, unrelated=None,
-            missing='fill', shrink=True, cv_fraction=0.2, cv_sites=20000, seed=0, n_threads=1,
-            log=None):
+            fit_degree=3, missing='fill', shrink=True, cv_fraction=0.2, cv_sites=20000, seed=0,
+            n_threads=1, log=None):
         """Fit the model for the SNPs `sites` of `geno` (a `_Geno`, a falconer.geno.Bed, a
         (packed, n) tuple or an (n, m) array) and the graph `fam`.
 
         pcs        (n_rows, k) given PC scores (projected, one row per genotype row), else
                    computed with falconer.pca on the unrelated rows and projected
         n_pcs      K: fixed, or None to choose it by cross-validation in 0..max_pcs
-        unrelated  genotype rows (or a boolean mask) of the fit set; default `unrelated_rows`
+        unrelated  genotype rows (or a boolean mask) of the fit set; default `unrelated_rows`:
+                   a greedy set unrelated beyond degree `fit_degree`
+        fit_degree degree of the default fit set (3; None: one person per pedigree component)
         missing    'fill' or 'mask' (module docstring, item 2)
         shrink     per-variant shrinkage (item 3); False gives the plain OLS frequencies
         cv_fraction, cv_sites, seed   the held-out share and variants of the K search"""
@@ -494,7 +519,7 @@ class PCMeanModel(MeanModel):
         if fam.n_rows > n_rows:
             raise ValueError('the family graph has more genotype rows than geno')
         if unrelated is None:
-            fit_rows = unrelated_rows(fam, n_rows)
+            fit_rows = unrelated_rows(fam, n_rows, fit_degree)
         else:
             u = np.asarray(unrelated)
             fit_rows = np.flatnonzero(u) if u.dtype == bool else np.unique(u.astype(np.int64))
@@ -505,7 +530,8 @@ class PCMeanModel(MeanModel):
             raise ValueError('the PC mean needs at least %d unrelated individuals, got %d'
                              % (_MIN_FIT, n_f))
         all_rows = np.arange(n_rows, dtype=np.int64)
-        diag = {'n_fit': n_f, 'missing': missing}
+        diag = {'n_fit': n_f, 'missing': missing,
+                'fit_set': 'given' if unrelated is not None else 'unrelated_deg%s' % fit_degree}
         if pcs is not None:
             pcs = np.asarray(pcs, dtype=np.float64)
             if pcs.ndim == 1:
@@ -602,6 +628,7 @@ class PCMeanModel(MeanModel):
 
     def to_dict(self):
         return {'kind': 'pc', 'n_pcs': int(self.n_pcs), 'n_fit': int(self.fit_rows.size),
+                'fit_set': self.diagnostics.get('fit_set'),
                 'missing': self.missing, 'shrink': self.shrink, 'epsilon': self.eps}
 
     def pooled(self):

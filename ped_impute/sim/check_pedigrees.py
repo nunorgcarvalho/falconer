@@ -478,11 +478,13 @@ def stage_report(args):
                                       'layer3': z['post3'][0][ok][unc]}, Y[ok][unc], codes,
                                      floor=args.floor) \
                 if unc.any() else None
+            sib = sibship_split(z, ok, Y, codes)
             bl = z['blocks']['blocks'].get('1.0', [])
             cfg = [b for b in bl if b['representable']]
             cell['seeds'][name] = {
                 'compare': cmp_s, 'compare_uncertain': cmp_u,
                 'n_rows': int(ok.sum()), 'n_uncertain_rows': int(unc.sum()),
+                'sibship_split': sib,
                 'search': z['blocks']['temperatures'],
                 'configuration': {
                     'n_blocks': len(bl), 'n_representable': len(cfg),
@@ -514,6 +516,28 @@ def stage_report(args):
         f.write(md_report(rep))
     PL.save_layers(figdir, 'summary', gain=summary_gain(rep))
     print('wrote', os.path.join(args.out, 'report.md'))
+
+
+def sibship_split(z, ok, Y, codes):
+    """Change in mean log P(true type), layer 3 minus layer 1, for close (degree 1 to 3) and
+    distant true types, in blocks that hold a true full-sibling pair and in the others: the
+    product of pairwise likelihoods counts the sharing of a relative with each member of a
+    sibship as independent evidence (design section 2.5, item 2)."""
+    tr = z['truth'][ok]
+    blk = z['block'][ok]
+    has = np.isin(blk, np.unique(blk[tr == 'u1v1a2']))
+    ar = np.arange(Y[ok].size)
+    l1 = np.log(np.clip(z['post1'][ok][ar, Y[ok]], _FLOOR['p'], 1.0))
+    l3 = np.log(np.clip(z['post3'][0][ok][ar, Y[ok]], _FLOOR['p'], 1.0))
+    dist = np.isin(tr, ['deg4', 'deg5', 'deg6', 'UN'])
+    out = {}
+    for name, h in (('with_sibship', has), ('without_sibship', ~has)):
+        for g, m in (('close', ~dist), ('distant', dist)):
+            sel = h & m
+            out['%s_%s' % (name, g)] = {'n': int(sel.sum()),
+                                        'dlog': float((l3[sel] - l1[sel]).mean())
+                                        if sel.any() else None}
+    return out
 
 
 def _groups_of_codes(codes):
@@ -563,6 +587,13 @@ def md_report(rep):
                          o['layer3']['ece_top1'],
                          '%.3f' % c['mean_p_true'] if c['mean_p_true'] is not None else '-',
                          '%.3f' % c['top_right'] if c['top_right'] is not None else '-', ap))
+        L += ['', 'Change in mean log P(true type), layer 3 minus layer 1, in blocks with a true '
+              'full-sibling pair and without (n in brackets):', '']
+        for name, s in sorted(cell['seeds'].items()):
+            sp = s['sibship_split']
+            L.append('- %s: ' % name + '; '.join(
+                '%s %s [%d]' % (k.replace('_', ' '), '%+.3f' % v['dlog'] if v['dlog'] is not None
+                                else '-', v['n']) for k, v in sp.items()))
         L += ['', 'By true type (seeds pooled, T = 1): n; mean log P(true type) L1 -> L3; mean '
               'log P(type | degree) L1 -> L3; top-1 within the degree L1 -> L3; pairs with '
               'P(true type) < 1e-12 L1 / L3.', '',

@@ -698,6 +698,69 @@ def test_realized_conditioning_guard(monkeypatch):
         assert np.isclose(mse, V - 2 * wt @ sb + wt @ Kb @ wt, rtol=0.05)
 
 
+def _gene_drop(mo, fa, n_chrom, m_per, rng):
+    """Haplotypes (N, 2, m) of a pedigree by gene drop, allele frequency 1/2, with Haldane
+    crossovers on n_chrom chromosomes of 1 M (m_per evenly spaced loci each)."""
+    N = mo.size
+    m = n_chrom * m_per
+    pos = np.tile(np.linspace(0, 1, m_per), n_chrom)
+    chrom = np.repeat(np.arange(n_chrom), m_per)
+    H = np.zeros((N, 2, m), dtype=np.int8)
+    for i in range(N):
+        for k, par in enumerate((mo[i], fa[i])):
+            if par < 0:
+                H[i, k] = rng.random(m) < 0.5
+                continue
+            src = np.empty(m, dtype=np.int64)
+            for c in range(n_chrom):
+                x = np.sort(rng.random(rng.poisson(1.0)))
+                sel = chrom == c
+                src[sel] = (rng.integers(0, 2) + np.searchsorted(x, pos[sel])) % 2
+            H[i, k] = H[par, src, np.arange(m)]
+    return H
+
+
+def test_realized_sibships_calibrated():
+    """Sibships on a short genome (two chromosomes of 1 M), so the realized sharing of full
+    sibs varies widely; the realized kinship is the GRM / 2 of the loci that are scored.  In
+    realized mode the guarded BLUP beats expected mode, and its reported tau2 matches the
+    realized error variance."""
+    rng = np.random.default_rng(11)
+    mo, fa, nodes = [], [], []
+    for _ in range(150):
+        base = len(mo)
+        mo += [-1, -1]
+        fa += [-1, -1]
+        for _ in range(rng.integers(2, 5)):
+            nodes.append(len(mo))
+            mo.append(base)
+            fa.append(base + 1)
+    mo, fa, nodes = np.array(mo), np.array(fa), np.array(nodes)
+    Z = (_gene_drop(mo, fa, 2, 1000, rng).sum(1) - 1.0) / np.sqrt(0.5)
+    n = nodes.size
+    Zr = Z[nodes]
+    grm = Zr @ Zr.T / Z.shape[1]
+    fs, sg = structure_of(mo, fa, nodes)
+    ke = fs.kinship_expected
+    a, b = np.asarray(ke['row1']), np.asarray(ke['row2'])
+    off = a != b
+    g = structure_of(mo, fa, nodes, realized={'row1': a[off], 'row2': b[off],
+                                              'phi': 0.5 * grm[a[off], b[off]]})[1]
+    out = {}
+    for graph, mode in ((sg, 'expected'), (g, 'realized')):
+        pl = fi.plan(graph, 'lin_FS', targets=np.arange(n), options={'kinship': mode})
+        mn = nodes[pl.probands]
+        T = 0.5 * (Z[mo[mn]] + Z[fa[mn]])
+        mse = np.mean(((pl.W.tocsr() @ Zr[pl.rows])[pl.target] - T) ** 2)
+        out[mode] = (mse, np.mean(pl.tau2[pl.target]), pl)
+    pr = out['realized'][2]
+    assert pr.diagnostics['repairs']['ill_conditioned'] > 0           # it acts here
+    assert np.abs(pr.W.toarray()).sum(1).max() < 1.5
+    assert out['realized'][0] < 0.95 * out['expected'][0]
+    for mse, tau2, _ in out.values():
+        assert abs(mse / tau2 - 1) < 0.05
+
+
 def test_realized_sibship_parent_descendant():
     """Realized moments of a couple with two genotyped children, a genotyped mother, a
     grandchild (a descendant of one child only), an aunt and a missing pair, against a

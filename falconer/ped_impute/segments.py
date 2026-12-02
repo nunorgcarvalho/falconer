@@ -25,15 +25,20 @@ paternal), which would be side evidence no real data have.  `randomize_phase` tu
 what a phased caller would report: an independent flip per person and chromosome, and
 optionally switch errors at a rate per cM, which split the segments they fall in.
 
-Public names: SegmentIndex, PairSegments, union, intersect, length, summarize_pairs,
-randomize_phase.
+`hap_scores` is PONDEROSA's haplotype score of a phased pair (task C3): the fraction of the
+pair's sharing that lies on one haplotype of a person, chromosome by chromosome, for each
+member of the pair.
+
+Public names: SegmentIndex, PairSegments, union, intersect, subtract, length, summarize_pairs,
+randomize_phase, HapScores, hap_scores.
 """
+from collections import namedtuple
 from dataclasses import dataclass
 
 import numpy as np
 
-__all__ = ['SegmentIndex', 'PairSegments', 'union', 'intersect', 'length', 'summarize_pairs',
-           'randomize_phase']
+__all__ = ['SegmentIndex', 'PairSegments', 'union', 'intersect', 'subtract', 'length',
+           'summarize_pairs', 'randomize_phase', 'HapScores', 'hap_scores']
 
 
 # ---- interval sets -----------------------------------------------------------------------------
@@ -91,6 +96,28 @@ def intersect(a, b):
             i += 1
         else:
             j += 1
+    if not out_c:
+        return _empty()
+    return (np.array(out_c, np.int64), np.array(out_s), np.array(out_e))
+
+
+def subtract(a, b):
+    """Interval set a minus interval set b (both sorted and disjoint), as such a set."""
+    out_c, out_s, out_e = [], [], []
+    j = 0
+    cb, sb, eb = b
+    for c, s0, e0 in zip(*a):
+        cur = s0
+        while j < cb.size and (cb[j] < c or (cb[j] == c and eb[j] <= cur)):
+            j += 1
+        k = j
+        while k < cb.size and cb[k] == c and sb[k] < e0:
+            if sb[k] > cur:
+                out_c.append(c), out_s.append(cur), out_e.append(sb[k])
+            cur = max(cur, eb[k])
+            k += 1
+        if cur < e0:
+            out_c.append(c), out_s.append(cur), out_e.append(e0)
     if not out_c:
         return _empty()
     return (np.array(out_c, np.int64), np.array(out_s), np.array(out_e))
@@ -261,6 +288,70 @@ def summarize_pairs(table, genome_cm, *, merge_gap_cm=1.0, min_cm=None, profile=
     t['n_seg_merged'] = t['n_seg_merged'].astype(np.int64)
     t['profile'] = np.full(t['id1'].size, profile)
     return t
+
+
+# ---- haplotype scores ----------------------------------------------------------------------------
+
+HapScores = namedtuple('HapScores', 'h_x h_y cm')
+HapScores.__doc__ = """The haplotype scores of a pair seen from its first person x: `h_x`, `h_y`
+(in [1/2, 1]; NaN when the pair has no phased sharing outside IBD2) and `cm`, the length of the
+sharing they are computed over."""
+
+
+def _ibd2(ps):
+    """The IBD2 regions of a phased pair: where two haplotype segments overlap on different
+    haplotypes of both people (as `summarize_pairs`)."""
+    two = []
+    for p in range(ps.n):
+        for q in range(p + 1, ps.n):
+            if ps.chrom[q] != ps.chrom[p] or ps.start[q] >= ps.end[p]:
+                break
+            if ps.hap_x[p] != ps.hap_x[q] and ps.hap_y[p] != ps.hap_y[q]:
+                lo, hi = max(ps.start[p], ps.start[q]), min(ps.end[p], ps.end[q])
+                if hi > lo:
+                    two.append((ps.chrom[p], lo, hi))
+    return union(*map(np.array, zip(*two))) if two else _empty()
+
+
+def hap_scores(ps, *, mask_ibd2=True):
+    r"""PONDEROSA's haplotype scores of a phased pair (`PairSegments`, from x's view): for a
+    person with haplotype index $h$ on each segment,
+
+    $$h_x = \frac{\sum_c \max_{k \in \{0, 1\}} \ell_{c,k}}{\sum_c \ell_c},$$
+
+    with $\ell_{c,k}$ the length of the pair's sharing on chromosome $c$ lying on x's haplotype
+    $k$ (a union, so overlapping segments count once) and IBD2 regions left out
+    (`mask_ibd2`).  $h_y$ is the same with y's haplotype.  It is near 1 for a person whose
+    sharing with the other runs through one parent (half-sibling, grandchild with a
+    grandparent, niece with an aunt: that person's score), and lower for the other member
+    ($\approx 0.5$ plus the chance of a long run, as the transmitting parent's crossovers move the sharing
+    between that person's two haplotypes).  Haplotype indices are arbitrary per chromosome, which the
+    max over $k$ removes; switch errors lower a score toward 1/2.  Unphased pairs give NaN."""
+    nan = HapScores(float('nan'), float('nan'), 0.0)
+    if ps.n == 0 or (ps.hap_x < 0).any() or (ps.hap_y < 0).any():
+        return nan
+    mask = _ibd2(ps) if mask_ibd2 else _empty()
+    tot = {}
+    for who, h in (('x', ps.hap_x), ('y', ps.hap_y)):
+        best = 0.0
+        full = 0.0
+        for k in (0, 1):
+            m = h == k
+            iv = union(ps.chrom[m], ps.start[m], ps.end[m])
+            if mask[0].size:
+                iv = subtract(iv, mask)
+            tot[(who, k)] = iv
+        for c in np.unique(np.r_[tot[(who, 0)][0], tot[(who, 1)][0]]):
+            l = [float(np.sum((tot[(who, k)][2] - tot[(who, k)][1])[tot[(who, k)][0] == c]))
+                 for k in (0, 1)]
+            best += max(l)
+            full += sum(l)
+        tot[who] = (best, full)
+    full = tot['x'][1]
+    if full <= 0:
+        return nan
+    return HapScores(tot['x'][0] / full, tot['y'][0] / tot['y'][1] if tot['y'][1] > 0 else float('nan'),
+                     float(full))
 
 
 # ---- phase as a statistical phaser reports it ----------------------------------------------------

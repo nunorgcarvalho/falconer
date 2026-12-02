@@ -78,14 +78,27 @@ mass (conservative: the discarded pedigrees are not scored).  A hypothesis the p
 search pruned beyond `search_delta` cannot be recovered; the check reports how often the truth
 is kept.  `infer_pedigrees` does this over the blocks and returns a `search.Layer3`.
 
-**For the phased haplotype scores (C3).**  A single relative's part of the phase evidence (is
-$j$'s sharing on one haplotype of $i$, as a sided relative's must be, or on both) is a term of
-the same kind: `Structure.side[(i, j)]` says whether $H$ makes $j$ sided from $i$, `side_loglik`
-is the sided model of one relative's indices on a chromosome (with `observations` or the raw
-`SegmentIndex.pair`), and a new term is a method of `BlockEvidence` added to `terms` and to
-TERMS, so that `rescore_block` and `infer_pedigrees` use it unchanged.
+**Haplotype scores (PONDEROSA; phased input; task C3).**  The single-relative part of the
+phase evidence.  For a pair $(i, j)$ the haplotype score of $i$ (`segments.hap_scores`) is the
+fraction of the pair's sharing that lies on one haplotype of $i$, chromosome by chromosome,
+IBD2 left out.  It is near 1 when the sharing runs through one parent of $i$ and about 0.6 or
+lower when it comes through both or through a mosaic of the relative's haplotypes: a
+half-sibling pair has both scores near 1, a grandparent or an aunt or uncle has a younger
+member near 1 and an older member lower, which also orients the pair.  The term is
+$\log f_R(h_i, h_j) - \log \bar f_{d(R)}(h_i, h_j)$ for each pair of the block that $H$ calls
+a second- or third-degree type $R$ and that shares segments, with $f_R$ from the haplotype
+library (`HapLibrary`, `library_data/hapscore_t*.json`: histograms of $1 - h$ per type, per
+member, from designed-pedigree simulations, at a grid of switch-error rates, interpolated at
+`MultiwayParams.switch_per_cm`) and $\bar f_d$ the equal mixture of the types of degree $d$ (as
+the sibship term, it refines the type within a degree).  The two scores are taken as
+independent given the type.  Real phasing makes the scores lose their power as the switch rate
+grows (PONDEROSA: at about one error per 25 cM); the library at the model's rate flattens
+the density with it, so the term goes quiet rather than wrong.  The side term above reads the
+cross-relative information, this one each relative alone, so they add.  New terms follow the
+same pattern: a method of `BlockEvidence` added to `terms` and to TERMS, which `rescore_block`
+and `infer_pedigrees` use unchanged.
 
-Public names: MultiwayParams, Multiway, BlockEvidence, SibshipLibrary, Structure,
+Public names: MultiwayParams, Multiway, BlockEvidence, SibshipLibrary, HapLibrary, Structure,
 sibship_psi, log_psi, side_loglik, estimate_switch_rate, rescore_block, side_probabilities,
 infer_pedigrees, DEFAULT_SEARCH_DELTA, PSI_FLOOR, PSI_DF.
 """
@@ -104,7 +117,8 @@ from . import segments as G
 from . import slots as Sl
 from . import types as T
 
-__all__ = ['MultiwayParams', 'Multiway', 'BlockEvidence', 'SibshipLibrary', 'Structure',
+__all__ = ['MultiwayParams', 'Multiway', 'BlockEvidence', 'SibshipLibrary', 'HapLibrary',
+           'Structure',
            'sibship_psi', 'log_psi', 'side_loglik', 'estimate_switch_rate', 'rescore_block',
            'side_probabilities', 'infer_pedigrees', 'DEFAULT_SEARCH_DELTA', 'PSI_FLOOR',
            'PSI_DF', 'TERMS']
@@ -114,7 +128,7 @@ PSI_FLOOR = 0.1             # psi is scored on log(max(psi, PSI_FLOOR))
 PSI_DF = 8                  # degrees of freedom of the Student-t of log psi
 MIN_PIECE_CM = 2.0          # shortest exclusive piece of a segment used as a phase observation
 MAX_FREE = 10               # free relatives summed over in the side term (the most observed)
-TERMS = ('side', 'overlap', 'sibship')
+TERMS = ('side', 'overlap', 'sibship', 'hap')
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'library_data')
 _UN, _CX = T.UNRELATED, T.COMPLEX
 
@@ -134,6 +148,7 @@ class MultiwayParams:
     overlap_eps      $\\varepsilon_{\\text{ov}}$: probability of an overlap that the pedigree
                      forbids
     sib_degrees      degrees (to the sibship) at which the sibship term applies
+    hap_degrees      degrees of the pairs the haplotype-score term applies to
     psi_sd_floor     added in quadrature to the library's scale of log psi
     """
     terms: tuple = TERMS
@@ -143,6 +158,7 @@ class MultiwayParams:
     overlap_tol_cm: float = 1.0
     overlap_eps: float = 0.01
     sib_degrees: tuple = (2, 3)
+    hap_degrees: tuple = (2, 3)
     psi_sd_floor: float = 0.01
 
 
@@ -228,29 +244,91 @@ class SibshipLibrary:
         return float(lr - (special.logsumexp(mix) - math.log(len(mix))))
 
 
-def _subtract(a, b):
-    """Interval set a minus interval set b (both sorted and disjoint)."""
-    out_c, out_s, out_e = [], [], []
-    j = 0
-    cb, sb, eb = b
-    for c, s0, e0 in zip(*a):
-        cur = s0
-        while j < cb.size and (cb[j] < c or (cb[j] == c and eb[j] <= cur)):
-            j += 1
-        k = j
-        while k < cb.size and cb[k] == c and sb[k] < e0:
-            if sb[k] > cur:
-                out_c.append(c), out_s.append(cur), out_e.append(sb[k])
-            cur = max(cur, eb[k])
-            k += 1
-        if cur < e0:
-            out_c.append(c), out_s.append(cur), out_e.append(e0)
-    return (np.array(out_c, np.int64), np.array(out_s), np.array(out_e))
+class HapLibrary:
+    """The haplotype-score densities of the types (module notes), from `library_data/hapscore_t*.json`.
+
+    Per raw type (from the younger member's view as simulated: the first member x, the second y)
+    and per switch-error rate on the library's grid, a histogram of $1 - h$ for x and for y over
+    `edges`; log densities are interpolated linearly in the rate."""
+
+    def __init__(self, d):
+        self.d = d
+        self.min_cm = float(d['min_cm'])
+        self.edges = np.asarray(d['edges'], float)
+        self.rho = np.asarray(d['rho'], float)
+        w = np.diff(self.edges)
+        self.types = {}
+        for c, e in d['types'].items():
+            self.types[c] = tuple(np.log(np.maximum(np.asarray(e[m], float), 1e-12) / w)
+                                  for m in ('x', 'y'))        # (rates, bins)
+        self._all = set(self.types) | {_reverse(c) for c in self.types}
+        self.by_degree = {}
+        for c in sorted(self._all):
+            self.by_degree.setdefault(_raw_degree(c), []).append(c)
+
+    @classmethod
+    def load(cls, min_cm=None, path=None):
+        """The shipped library at threshold `min_cm` (the nearest one at or below it), or a
+        file."""
+        if path is None:
+            have = sorted(float(f[len('hapscore_t'):-5]) for f in os.listdir(DATA_DIR)
+                          if f.startswith('hapscore_t') and f.endswith('.json'))
+            if not have:
+                raise FileNotFoundError('no haplotype-score library in %s' % DATA_DIR)
+            t = 0.0 if min_cm is None else float(min_cm)
+            below = [h for h in have if h <= t + 1e-9]
+            t = below[-1] if below else have[0]
+            path = os.path.join(DATA_DIR, 'hapscore_t%g.json' % t)
+        with open(path) as f:
+            return cls(json.load(f))
+
+    def _dens(self, arr, u, rho):
+        b = min(max(int(np.searchsorted(self.edges, u, 'right')) - 1, 0), arr.shape[1] - 1)
+        r = float(np.clip(rho, self.rho[0], self.rho[-1]))
+        k = min(max(int(np.searchsorted(self.rho, r, 'right')) - 1, 0), self.rho.size - 2) \
+            if self.rho.size > 1 else 0
+        if self.rho.size == 1:
+            return float(arr[0, b])
+        w = (r - self.rho[k]) / (self.rho[k + 1] - self.rho[k])
+        return float((1 - w) * arr[k, b] + w * arr[k + 1, b])
+
+    def logpdf(self, code, h_a, h_b, rho=0.0):
+        """log density of the scores (h_a of the first person, h_b of the second, whose
+        relationship is `code` from the first's view) under the type, or None when the library
+        has neither the type nor its reverse."""
+        if code in self.types:
+            lx, ly = self.types[code]
+            ua, ub = 1.0 - h_a, 1.0 - h_b
+        elif _reverse(code) in self.types:
+            lx, ly = self.types[_reverse(code)]
+            ua, ub = 1.0 - h_b, 1.0 - h_a
+        else:
+            return None
+        return self._dens(lx, ua, rho) + self._dens(ly, ub, rho)
+
+    def term(self, code, h_a, h_b, rho=0.0):
+        """log f_R(h_a, h_b) minus the log of the equal mixture over the library's types of R's
+        degree (0 when the library lacks R)."""
+        lr = self.logpdf(code, h_a, h_b, rho)
+        if lr is None:
+            return 0.0
+        mix = [self.logpdf(c, h_a, h_b, rho) for c in self.by_degree.get(_raw_degree(code), [])]
+        mix = [x for x in mix if x is not None]
+        return float(lr - (special.logsumexp(mix) - math.log(len(mix))))
+
+
+_subtract = G.subtract
 
 
 def _raw_degree(code):
     u, v, a = T.parse_code(code)
     return T.degree_of_kinship(a * 0.5 ** (u + v + 1))
+
+
+def _reverse(code):
+    """The same relationship from the other person's view."""
+    u, v, a = T.parse_code(code)
+    return T.type_code(v, u, a)
 
 
 # ---- the side model ----------------------------------------------------------------------------
@@ -383,17 +461,23 @@ class Multiway:
     iids     (n,) person id of every row of the individuals table (as in `PedInput`)
     params   `MultiwayParams`
     library  `SibshipLibrary` (default: the shipped one at the segments' threshold `min_cm`)
+    hap_library   `HapLibrary` for the haplotype-score term (default: the shipped one at `min_cm`
+             when the term is on and the segments are phased)
     min_cm   the segments' detection threshold, for the library (default 0)
     genome_cm   total map length (default the library's)
     """
 
-    def __init__(self, index, iids, params=None, *, library=None, min_cm=None, genome_cm=None):
+    def __init__(self, index, iids, params=None, *, library=None, min_cm=None, genome_cm=None,
+                 hap_library=None):
         self.index = index
         self.iids = np.asarray(iids).astype(str)
         self.params = params or MultiwayParams()
         if 'sibship' in self.params.terms and library is None:
             library = SibshipLibrary.load(min_cm)
         self.library = library
+        if 'hap' in self.params.terms and hap_library is None and index.phased:
+            hap_library = HapLibrary.load(min_cm)
+        self.hap_library = hap_library
         self.genome_cm = float(genome_cm) if genome_cm else (
             library.genome_cm if library is not None else None)
 
@@ -428,6 +512,8 @@ class BlockEvidence:
         self._sib = {}          # (sibship, x, code) -> term
         self._psi = {}          # (sibship, x) -> (psi, k)
         self._cov = {}
+        self._hs = {}           # (a, b) -> haplotype scores of the pair
+        self._hap = {}          # (a, b, code) -> haplotype-score term
 
     # -- data ---------------------------------------------------------------------------------
 
@@ -669,6 +755,35 @@ class BlockEvidence:
                 tot += v
         return tot
 
+    def hap_scores(self, a, b):
+        """`segments.HapScores` of block people a and b (a's view), cached."""
+        k = (a, b)
+        v = self._hs.get(k)
+        if v is None:
+            v = G.hap_scores(self.mw.index.pair(self.ids[a], self.ids[b]))
+            self._hs[k] = v
+        return v
+
+    def hap_term(self, st):
+        """Sum over pairs sharing segments that the hypothesis calls a type of degree in
+        `hap_degrees` of the haplotype-score term (module notes)."""
+        lib = self.mw.hap_library
+        if lib is None or not self.mw.phased:
+            return 0.0
+        tot = 0.0
+        for (a, b), code in st.rel.items():
+            if a > b or code in (_UN, _CX) or _raw_degree(code) not in self.p.hap_degrees:
+                continue
+            key = (a, b, code)
+            v = self._hap.get(key)
+            if v is None:
+                hs = self.hap_scores(a, b)
+                v = 0.0 if not np.isfinite(hs.h_x) or not np.isfinite(hs.h_y) else lib.term(
+                    code, hs.h_x, hs.h_y, self.p.switch_per_cm)
+                self._hap[key] = v
+            tot += v
+        return tot
+
     def terms(self, P, st=None):
         """{term: value} for hypothesis P (a `slots.Partition` on the block's people) and the
         `Structure` used."""
@@ -680,6 +795,8 @@ class BlockEvidence:
             out['overlap'] = self.overlap_term(st)
         if 'sibship' in self.p.terms:
             out['sibship'] = self.sibship_term(st)
+        if 'hap' in self.p.terms:
+            out['hap'] = self.hap_term(st)
         return out, st
 
 

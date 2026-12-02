@@ -71,8 +71,40 @@ def test_plots_on_a_fit(tmp_path=None):
         assert os.path.getsize(made[name]) > 5000, name
 
 
+def test_segment_landscape():
+    from falconer.ped_impute import library as L, schema as S
+    lib = L.load('segments', min_cm=3)
+    rng = np.random.default_rng(5)
+    rows = []
+    for c, n in (('u1v1a2', 30), ('u2v2a2', 60)):
+        st, cov = lib.cov(c)
+        mu = lib.mean(c)
+        for r in rng.multivariate_normal([mu[k] for k in st], cov, size=n):
+            d = dict(zip(st, r))
+            d.setdefault('ibd2', 0.0)
+            rows.append(d)
+    for _ in range(200):
+        k = max(1, rng.poisson(1.2))
+        rows.append({'ibd1': (k * 3 + rng.gamma(k, 1.5)) / 3560, 'ibd2': 0.0,
+                     'n_seg_merged': k})
+    n = len(rows)
+    iid = np.array(['q%05d' % q for q in range(2 * n)])
+    ps = {'id1': iid[0::2], 'id2': iid[1::2], 'profile': np.full(n, 'seg')}
+    for s in ('ibd1', 'ibd2', 'n_seg_merged'):
+        ps[s] = np.array([max(r[s], 0.0) for r in rows])
+    ps['n_seg_merged'] = np.rint(ps['n_seg_merged']).astype(np.int64)
+    inp = S.PedInput(individuals={'iid': iid, 'sex': np.full(2 * n, 'unknown')},
+                     pair_summary=ps,
+                     profiles={'seg': S.EvidenceProfile(tool='simulated', mode='exact',
+                                                        min_cm=3.0)}).validate()
+    res = Pa.infer_pairs(inp)
+    for f in (PL.fig_landscape(res), PL.fig_population(res), PL.fig_em(res.history)):
+        f.canvas.draw()
+
+
 if __name__ == '__main__':
     test_metrics_calibrated_and_overconfident()
     test_confusion_rows_and_columns()
     test_plots_on_a_fit()
+    test_segment_landscape()
     print('ok')

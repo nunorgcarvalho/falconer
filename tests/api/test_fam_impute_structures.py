@@ -494,7 +494,7 @@ def test_fam_impute_result():
     json.dumps(d)
     assert d['method'] == 'lin_FS[blup]' and d['options.weights'] == 'blup'
     assert 'target_par_sum' not in d and 'individuals' not in d
-    a = r.rdr_args()
+    a = r.rdr_args(dense=True)
     assert a['parental_sum'].shape == (8, 4) and np.isnan(a['parental_sum'][0]).all()
     assert np.array_equal(a['parental_sum'][5], r.target_par_sum[1])
     assert a['rows'].tolist() == [2, 3, 5]

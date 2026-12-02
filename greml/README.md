@@ -220,6 +220,7 @@ a float32 product (12n² bytes), and leaving each of C chromosomes out costs C +
 
 ```bash
 falconer grm --bfile fam --out grm/rdr --rdr                  # grm/rdr.{o,p,op}.grm.*: offspring with both parents (.fam PAT/MAT) in the fileset
+falconer grm --bfile kids --out grm/rdr --rdr --parental-sum imp/run   # parental sums from a fam_impute.v1 fileset (falconer fam-impute --out imp/run)
 falconer grm --bfile geno --out grm/am --dgrm                 # grm/am.grm.* and grm/am.dgrm.grm.* (between-chromosome DGRM), + grm_list
 falconer grm --bfile geno --out grm/amg --dgrm genome_wide
 falconer grm --bfile sim --out grm/ams --dgrm --dgrm-chrom-per-snp    # independent sites: every SNP its own chromosome
@@ -231,6 +232,7 @@ from falconer import grm, greml
 R = grm.rdr(bed, mother_rows, father_rows)         # (n,) row indices into bed, -1 = unknown
 R = grm.rdr(kids, mother_geno, father_geno)        # aligned genotypes: packed or dense (0-2, imputed allowed, NaN missing)
 R = grm.rdr(kids, parental_sum=par_sum)            # aligned (n, m) parental sums, 0-4 scale (e.g. imputed)
+R = grm.rdr(kids, parental_sum=(sums_mt, target_of))   # (m, t) sums per target + (n,) target of each row: full sibs share a column
 D = grm.dgrm(bed, with_grm=True)                   # GRMSet [grm, dgrm]; method='genome_wide' for H = G G - (n/M) G
 res = greml.fit(D, y, X)
 ```
@@ -245,7 +247,14 @@ tile products into one triangle. Parents can be given as row indices into the sa
 as aligned genotypes (packed or dense, of different kinds if needed), or as aligned parental
 sums. The matrices depend on the parents only through `g`: a missing parental call counts as
 `2p_par`, and an imputed pair given as mother = father = the expected mean parent (what snipar
-returns when neither parent is observed) gives the right matrices.
+returns when neither parent is observed) gives the right matrices. `fam_impute`'s parental sums
+come in compactly: `parental_sum=(values_mt, target_of)` takes the SNP-major `(m, t)` array of
+one column per target (full sibs share one; float32, a memmap, or uint16 fixed point) and the
+target of each genotype row, and expands the targets to offspring block by block, so sibs are
+never duplicated in memory or on disk. `falconer grm --rdr --parental-sum PREFIX` reads a
+`fam_impute.v1` fileset that way: probands are aligned to the `.fam` by FID and IID, SNPs to the
+`.bim` by ID (swapped A1/A2 use `4 - s`, other allele disagreements are refused), and the
+result equals the in-memory and the dense computations.
 
 **DGRM** (Zhang et al. 2025, DGREML): the between-chromosome matrix the paper recommends and
 the authors' makeDGRM writes, `B = (S S - sum_c S_c S_c) / (n M^2)` scaled to mean diagonal

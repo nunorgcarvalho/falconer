@@ -55,7 +55,7 @@ from ._pcfreq import PCMeanModel, ScoreModel, unrelated_rows  # noqa: F401
 from ._registry import (Method, Context, Coverage, Cascade, register, register_cascade,  # noqa: F401
                         resolve, GRAPH_TOKENS, RUN_TOKENS)
 from . import _registry
-from ._sink import read_v1, write_v1, FixedPointView, encode_u16, decode_u16  # noqa: F401
+from ._sink import read_v1, write_v1, rdr_inputs, V1Sums, FixedPointView, encode_u16, decode_u16  # noqa: F401
 from ._engine import impute, plan, Block  # noqa: F401
 from ._gv import genetic_values, pgs, PGS, GeneticValues  # noqa: F401
 from ._gaussian import GaussianPlan, covariance_plan, THETA_PERP_CLASSES  # noqa: F401

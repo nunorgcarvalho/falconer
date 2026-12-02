@@ -34,7 +34,7 @@ import math
 from dataclasses import dataclass, field, replace
 
 import numpy as np
-from scipy import optimize, special
+from scipy import optimize
 
 from . import ages as A
 from . import priors as P
@@ -126,8 +126,15 @@ def _log_prior(sp, codes, S0):
     return S0 + (lr + le)[None, :]
 
 
+def _lse(x):
+    """Row-wise log-sum-exp (n, 1), plain NumPy (SciPy's is slow on many small calls)."""
+    m = x.max(axis=1, keepdims=True)
+    m = np.where(np.isfinite(m), m, 0.0)
+    return m + np.log(np.exp(x - m).sum(axis=1, keepdims=True))
+
+
 def _normalize(x):
-    return x - special.logsumexp(x, axis=1, keepdims=True)
+    return x - _lse(x)
 
 
 def _update_rates(sp, codes, S0, gamma, fixed, learn_rates, learn_enrich, c_r=1.0, c_e=20.0,
@@ -143,7 +150,7 @@ def _update_rates(sp, codes, S0, gamma, fixed, learn_rates, learn_enrich, c_r=1.
     es = np.exp(S0 - S0.max(axis=1, keepdims=True))
     for _ in range(inner):
         lp = _log_prior(sp, codes, S0)
-        Z = np.exp(special.logsumexp(lp - S0.max(axis=1, keepdims=True), axis=1))
+        Z = np.exp(_lse(lp - S0.max(axis=1, keepdims=True))[:, 0])
         E = (es / Z[:, None]).sum(axis=0)
         e = np.array([sp.enrich.get(c, 1.0) for c in codes])
         old = dict(sp.rates)
@@ -348,7 +355,7 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
     for it in range(int(n_iter) + 1):
         lp = _normalize(_log_prior(sp, codes, S0))
         joint = L + lp
-        ll = float(special.logsumexp(joint, axis=1).sum())
+        ll = float(_lse(joint).sum())
         gamma = np.exp(_normalize(joint))
         history.append({'iter': it, 'loglik': ll, 'rates': dict(sp.rates),
                         'ages': sp.ages.to_dict(), 'nuisance': dict(sp.nuisance)})

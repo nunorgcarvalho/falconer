@@ -40,7 +40,6 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy import special, stats
 
-from . import ages as A
 from . import library as Lb
 from . import priors as P
 from . import schema as S

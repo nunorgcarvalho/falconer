@@ -14,7 +14,8 @@ Checks:
   * node targets: the precision form equals the dense covariance form (tau2, P, dosages);
     masked grandparents and unsampled sibs are recovered with calibrated tau2 in a Mendelian
     simulation (gene dropping), and two parent nodes give the parental plan's par_sum and
-    tau2;
+    tau2; node targets by weights (one solve per node) equal those by per-block solves with
+    the selected inverse;
   * options and errors.
 Simulated data only.
 
@@ -290,6 +291,52 @@ def test_nodes_precision_equals_covariance():
     G2[mrows] = 2.0 - np.nan_to_num(G2[mrows], nan=1.0)
     rd = fi.impute_nodes(G2, fam, nodes, mask=mask, freq=p)
     assert np.array_equal(rd.dosage, rb.dosage)
+
+
+def test_nodes_weights_equal_solves():
+    """Node targets by weights (one solve per node) equal those by per-block solves with the
+    selected inverse, and the dense covariance form: a looped pedigree in one latent
+    component, and families in several batches; 'auto' takes weights for a few nodes in a
+    large component and solves for every latent node of small families."""
+    rng = np.random.default_rng(12)
+    fam = random_pedigree(3, n_gen=7, n_per_gen=100)
+    lat = np.flatnonzero(fam.latent)
+    gen = np.flatnonzero(fam.genotyped)
+    nodes = np.sort(np.concatenate([rng.choice(lat, 12, replace=False),
+                                    rng.choice(gen, 4, replace=False)]))
+    mask = rng.choice(gen, 10, replace=False)
+    p = rng.uniform(0.1, 0.9, 20)
+    X, _ = mendel(fam, p, rng)
+    G = rows_matrix(fam, X)
+    G[rng.random(G.shape) < 0.05] = np.nan
+    a = fi.impute_nodes(G, fam, nodes, mask=mask, freq=p, pcov=True, solver='weights')
+    b = fi.impute_nodes(G, fam, nodes, mask=mask, freq=p, pcov=True, solver='solves')
+    c = fi.impute_nodes(G, fam, nodes, mask=mask, freq=p, pcov=True, form='covariance')
+    d = fi.impute_nodes(G, fam, nodes, mask=mask, freq=p, pcov=True)
+    assert a.diagnostics['n_nodes_by_weights'] == nodes.size
+    assert b.diagnostics['n_nodes_by_solves'] == nodes.size
+    assert d.diagnostics['n_nodes_by_weights'] == nodes.size
+    for r in (b, c):
+        assert np.allclose(a.dosage, r.dosage, atol=1e-5)
+        assert np.allclose(a.tau2, r.tau2, atol=1e-10)
+        assert np.allclose(a.pcov.toarray(), r.pcov.toarray(), atol=1e-10)
+    assert np.allclose(a.pcov.diagonal(), a.tau2, atol=1e-12)
+    # three-generation families over several batches, a mix of both solvers
+    fam = three_generation(3, n_fam=60)
+    lat = np.flatnonzero(fam.latent)
+    p = rng.uniform(0.1, 0.9, 15)
+    X, _ = mendel(fam, p, rng)
+    G = rows_matrix(fam, X)
+    pa = fi.node_plan(fam, lat, pcov=True, solver='weights', max_batch=50)
+    pb = fi.node_plan(fam, lat, pcov=True, solver='solves', max_batch=50)
+    pd = fi.node_plan(fam, lat, pcov=True, max_batch=50)
+    assert pa.diagnostics['n_batches'] > 1 and pd.diagnostics['n_nodes_by_solves'] == lat.size
+    assert np.allclose(pa.tau2, pb.tau2, atol=1e-12)
+    assert np.allclose(pa.pcov.toarray(), pb.pcov.toarray(), atol=1e-12)
+    ra = fi.impute_nodes(G, fam, lat, freq=p, solver='weights', max_batch=50)
+    rb = fi.impute_nodes(G, fam, lat, freq=p, max_batch=50)
+    assert np.allclose(ra.dosage, rb.dosage, atol=1e-5)
+    assert raises(ValueError, fi.node_plan, fam, lat, solver='dense')
 
 
 def test_masked_nodes_recovered():

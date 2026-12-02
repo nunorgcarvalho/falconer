@@ -780,11 +780,60 @@ def test_realized_sibships_calibrated():
         assert abs(mse / tau2 - 1) < 0.05
 
 
+def test_realized_propagation_calibrated():
+    """Three-generation families on a short genome: latent grandparents; a genotyped mother
+    and her genotyped sister; the mother's genotyped children (latent father) and the aunt's
+    genotyped child.  The sisters' realized deviation reaches the children through the gene
+    flow; with it, realized mode beats expected mode for the children's parents and its
+    tau2 matches the realized error variance."""
+    rng = np.random.default_rng(11)
+    mo, fa, nodes, kids = [], [], [], []
+    for _ in range(150):
+        b = len(mo)
+        # b GM, b+1 GF, b+2 mother, b+3 aunt, b+4 father, b+5 the aunt's spouse
+        mo += [-1, -1, b, b, -1, -1]
+        fa += [-1, -1, b + 1, b + 1, -1, -1]
+        nodes += [b + 2, b + 3]
+        for _ in range(rng.integers(1, 4)):
+            nodes.append(len(mo))
+            kids.append(len(nodes) - 1)
+            mo.append(b + 2)
+            fa.append(b + 4)
+        nodes.append(len(mo))
+        mo.append(b + 3)
+        fa.append(b + 5)
+    mo, fa, nodes, kids = np.array(mo), np.array(fa), np.array(nodes), np.array(kids)
+    Z = (_gene_drop(mo, fa, 2, 1000, rng).sum(1) - 1.0) / np.sqrt(0.5)
+    Zr = Z[nodes]
+    grm = Zr @ Zr.T / Z.shape[1]
+    fs, sg = structure_of(mo, fa, nodes)
+    ke = fs.kinship_expected
+    a, b = np.asarray(ke['row1']), np.asarray(ke['row2'])
+    off = a != b
+    g = structure_of(mo, fa, nodes, realized={'row1': a[off], 'row2': b[off],
+                                              'phi': 0.5 * grm[a[off], b[off]]})[1]
+    out = {}
+    for graph, mode in ((sg, 'expected'), (g, 'realized')):
+        pl = fi.plan(graph, 'glaive', targets=kids, options={'kinship': mode})
+        mn = nodes[pl.probands]
+        T = 0.5 * (Z[mo[mn]] + Z[fa[mn]])
+        mse = np.mean(((pl.W.tocsr() @ Zr[pl.rows])[pl.target] - T) ** 2)
+        out[mode] = (mse, np.mean(pl.tau2[pl.target]), pl)
+    pr = out['realized'][2]
+    assert pr.diagnostics['realized_descendants'] > 0
+    assert np.abs(pr.W.toarray()).sum(1).max() < 1.5
+    assert out['realized'][0] < 0.98 * out['expected'][0]
+    for mse, tau2, _ in out.values():
+        assert abs(mse / tau2 - 1) < 0.05
+
+
 def test_realized_sibship_moments():
     """Realized moments of a couple with two genotyped children, a genotyped mother, her
-    sister and a grandchild, against a hand-built solve: only pairs of full sibs take their
-    realized kinship, s stays expected except through the genotyped mother's realized sib
-    kinship, Var(T) stays expected; an unlisted sib pair keeps its expected value."""
+    sister and a grandchild, against a hand-built solve: the realized deviations of the two
+    pairs of full sibs, pushed through the gene flow, K = K_bar + L D L', s = s_bar +
+    (L_M + L_F) D L' / 2.  Given the mother and the children, the aunt and the grandchild
+    then carry no information (weight 0), as with the true moments; an unlisted sib pair
+    keeps its expected value."""
     # nodes: 0 GM, 1 GF (latent); 2 mother (genotyped), 3 father; 4 aunt (genotyped);
     # 5, 6 children; 7 spouse of child 5; 8 grandchild (child of 5 and 7)
     mo = np.array([-1, -1, 0, -1, 0, 2, 2, -1, 5])
@@ -802,20 +851,23 @@ def test_realized_sibship_moments():
     cid = int(fs.family[0])
     Sb = g.cross([cid], np.arange(n))[0]
     # the two children (0, 1) and the mother and her sister (2, 3) are pairs of full sibs;
-    # the mother is genotyped, so her realized sib kinship also moves s of the aunt
-    K = Kb.copy()
-    for i, j in ((0, 1), (2, 3)):
-        K[i, j] = K[j, i] = Kr[i, j]
-    S = Sb.copy()
-    S[3] += 0.5 * (Kr[2, 3] - Kb[2, 3])
+    # gene flow from them (columns) into the set (rows: c1, c2, mother, aunt, gc)
+    L = np.array([[1, 0, 0.5, 0], [0, 1, 0.5, 0], [0, 0, 1, 0], [0, 0, 0, 1],
+                  [0.5, 0, 0.25, 0]])
+    D = np.zeros((4, 4))
+    D[0, 1] = D[1, 0] = Kr[0, 1] - Kb[0, 1]
+    D[2, 3] = D[3, 2] = Kr[2, 3] - Kb[2, 3]
+    K = Kb + L @ D @ L.T
+    S = Sb + 0.5 * L[2] @ D @ L.T                            # slots: the mother, a latent father
     w = np.linalg.solve(K, S)
+    assert np.allclose(w[[3, 4]], 0, atol=1e-12)
     t = pl.target[0]
     assert pl.target[0] == pl.target[1] and pl.n_targets == 1
     assert np.allclose(dense_w(pl, t, n), w, atol=1e-12)
     assert np.isclose(pl.tau2[t], pe.var_target[pe.target[0]] - S @ w)
     assert np.isclose(pl.var_target[t], pe.var_target[pe.target[0]])
     d = pl.diagnostics
-    assert d['realized_missing_pairs'] == 0 and d['realized_descendants'] == 0
+    assert d['realized_missing_pairs'] == 0 and d['realized_descendants'] == 3
     assert sum(d['repairs'].values()) == 0
     assert not np.allclose(dense_w(pe, pe.target[0], n), w)
     # no sib pair listed: the expected plan
@@ -825,6 +877,7 @@ def test_realized_sibship_moments():
     p2 = fi.plan(g2, 'glaive:degree=none', targets=[0, 1], options={'kinship': 'realized'})
     assert np.allclose(dense_w(p2, p2.target[0], n), dense_w(pe, pe.target[0], n), atol=1e-12)
     assert p2.diagnostics['realized_missing_pairs'] == 2
+
 
 def test_realized_trio_exact():
     """Both parents genotyped: the realized mode imputes their mean exactly (tau2 = 0, no

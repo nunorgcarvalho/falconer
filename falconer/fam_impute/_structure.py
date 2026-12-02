@@ -50,17 +50,30 @@ only by degree make it approximate across blocks.  Repairs are counted per targe
 `nonfinite` (zero weights), `indefinite` and `singular` ($\bar K$ eigenvalues clipped, a
 pseudo-inverse), `tau2_clipped` ($\tau^2<0$ set to 0).
 
-`kinship='realized'` (review S2, revised by task-20261201-232001) uses the realized kinship
-where the target's covariances stay known.  It needs the realized kinship among genotyped rows
-(`from_structure(fs, realized=...)`):
-  * $K$ is the expected $\bar K$, except that each pair of **genotyped full sibs** of the
-    skeleton (two children of one couple, a latent parent included) takes its realized value
-    $2\phi^{\rm real}$ (a sib pair that the input does not list keeps its expected value,
-    counted in `realized_missing_pairs`);
-  * $s$ (but see below), $\mathrm{Var}(T)$ and the covariances between targets keep their
-    expected values; a couple with **both parents genotyped** is observed exactly,
-    $T=\tfrac12(g_M+g_F)$, with its moments read off the $K$ used, so its BLUP is
-    $\tfrac12(g_M+g_F)$ with $\tau^2=0$, as in expected mode.
+`kinship='realized'` (review S2; the rule below is decision D-0054) uses the realized
+kinship of **genotyped full sibs** only, where the target's covariances stay known.  It needs
+the realized kinship among genotyped rows (`from_structure(fs, realized=...)`).
+  * For each pair of genotyped full sibs $i,j$ of the skeleton (two children of one couple, a
+    latent parent included) in the set, the realized deviation
+    $\delta_{ij}=K^{\rm real}_{ij}-\bar K_{ij}$ is read as the covariance of their Mendelian
+    sampling terms (a sib pair that the input does not list has $\delta=0$, counted in
+    `realized_missing_pairs`).
+  * It reaches every member that descends from a sib through the skeleton's gene flow $L$
+    ($L_{ax}$ = the expected share of $x$'s genome in $a$, $(\tfrac12)^{\rm generations}$
+    summed over descent paths, $L_{xx}=1$), with $\Delta$ the matrix of the $\delta_{ij}$:
+    $$K=\bar K+L\Delta L^\top,\qquad s_t=\bar s_t+\tfrac12(L_{M_t}+L_{F_t})\Delta L^\top,\qquad
+    M_{tt'}=\bar M_{tt'}+\tfrac14(L_{M_t}+L_{F_t})\Delta(L_{M_{t'}}+L_{F_{t'}})^\top,$$
+    $M_t,F_t$ the target's parent slots (a latent slot has no ancestors in the skeleton, so
+    only a genotyped parent carries a deviation).  `realized_descendants` counts the members
+    that receive a deviation of their ancestors' sib pairs.  All other moments stay expected.
+  * A couple with **both parents genotyped** is observed exactly, $T=\tfrac12(g_M+g_F)$, with
+    its moments read off the $K$ used, so its BLUP is $\tfrac12(g_M+g_F)$ with $\tau^2=0$, as
+    in expected mode.
+
+So the joint moments are those of the pedigree with the sibs' realized Mendelian
+covariances: e.g. a genotyped mother's realized sharing with her sister moves the kinship of
+the mother's children with the aunt by half of it and $s$ of the aunt by half of it, and
+given the mother the aunt still carries no information about $T$.
 
 Why only sibs.  A child of the couple has $s_c=\mathrm{Cov}(T,g_c)=\tfrac12$ in every
 realization (it carries one allele of each parent), so the realized sharing within a
@@ -71,22 +84,17 @@ give: a child's realized $K_{c\ell}=s_\ell+\mathrm{Cov}(m_c,g_\ell)$ also carrie
 transmission, and $K^{-1}$ amplifies the error of any plug-in (the first design's rule
 $s_\ell=\operatorname{mean}_cK^{\rm real}_{c\ell}$ made realized mode worse than expected mode
 on the true pedigree; BEN-1 S5).  Mixing a relative's realized row of $K$ with its expected
-$s$ is no better.  Hence the realized deviations of other pairs are not used, except that a
-genotyped parent $P$'s realized sib kinship moves the target's covariance with that sib,
-$s_\ell=\tfrac12(K_{P\ell}+K_{P'\ell})$ (identified).  Known approximation: a realized sib
-deviation is not propagated to the sibs' descendants (a child of $P$ keeps its expected
-kinship with $P$'s sib), so the joint moments are only approximately consistent; the
-repairs below catch the failures.  A target without two genotyped full sibs in its set is
-solved exactly as in expected mode (`realized_descendants` is kept in the diagnostics and is
-always 0).
+$s$ is no better.  A target whose set holds no pair of genotyped full sibs is solved exactly
+as in expected mode.
 
 For $N$ genotyped full sibs alone ($K=K^{\rm real}_{CC}$, $s=\tfrac12\mathbf1$),
 $$w=\tfrac12K^{-1}\mathbf1,\qquad\tau^2=\tfrac12-\tfrac14\,\mathbf1^\top K^{-1}\mathbf1,$$
 valid while $\mathbf1^\top K^{-1}\mathbf1\le2$ (Mendel's bound; for two sibs, a realized sharing
 $k\ge0$).  **Repair** (cause `mendel_bound`): a group whose realized moments fail (a $K$ that is
 not positive definite, or $\tau^2_t<0$ for a target) is shrunk toward its expected moments,
-$K(\alpha)=\bar K+\alpha(K^{\rm real}-\bar K)$, at the largest $\alpha\in[0,1]$ that passes
-(bisection); `realized_alpha_min` reports the smallest $\alpha$ used.
+$K(\alpha)=\bar K+\alpha(K^{\rm real}-\bar K)$ (and $s$, $M$ alike, i.e. $\Delta\to\alpha\Delta$),
+at the largest $\alpha\in[0,1]$ that passes (bisection); `realized_alpha_min` reports the
+smallest $\alpha$ used.
 
 **Conditioning guard** (cause `ill_conditioned`).  When $K^{\rm real}$ is not positive definite,
 $K(\alpha)$ turns singular at some $\alpha_s\le1$, and the largest $\alpha$ that passes the
@@ -126,7 +134,7 @@ from scipy.sparse.csgraph import connected_components
 from ..ped_impute import types as _types
 from ..ped_impute.schema import OTHER
 from ._family import Components, FamilyGraph, Relatives
-from ._gaussian import (GaussianPlan, MAX_COMPONENT, THETA_PERP_CLASSES, _children_nodes,
+from ._gaussian import (GaussianPlan, MAX_COMPONENT, THETA_PERP_CLASSES,
                         _group_phis, _groups, _nb_pairs, _solver_diagnostics, _two_set,
                         _uncapped_sets, classify, targets_of)
 from ._kinship import degree_of_kinship
@@ -717,24 +725,25 @@ def _bisect(ok_at, lo, hi, best):
     return lo, best
 
 
-def _solve_realized(Kb, Sb, Kr, Sr, M, exact=()):
+def _solve_realized(Kb, Sb, Kr, Sr, M, exact=(), Mr=None):
     """The realized solve with the Mendel-bound repair and the conditioning guard (module
     docstring): returns (B, tau2, K, S, M, alpha, causes) with the moments used.  `exact`:
     (target, i, j) of the targets whose two parents are genotyped at positions i and j
-    (`_exact_moments`)."""
+    (`_exact_moments`); `Mr` the realized target covariances (default M)."""
     t = Sb.shape[0]
     causes = {c: np.zeros(t, dtype=bool) for c in REPAIR_CAUSES}
     if not (np.isfinite(Kr).all() and np.isfinite(Sr).all()):
         causes['nonfinite'][:] = True
         Kr, Sr = Kb, Sb
     Kr = 0.5 * (Kr + Kr.T)
+    Mr = M if Mr is None else 0.5 * (Mr + Mr.T)
     free = np.ones(t, dtype=bool)                # targets whose weights are solved for
     for k, _, _ in exact:
         free[k] = False
 
     def at(a):
         K = Kb + a * (Kr - Kb)
-        S, Ma = _exact_moments(K, Sb + a * (Sr - Sb), M, exact)
+        S, Ma = _exact_moments(K, Sb + a * (Sr - Sb), M + a * (Mr - M), exact)
         return K, S, Ma
 
     def mendel(a):
@@ -768,29 +777,61 @@ def _solve_realized(Kb, Sb, Kr, Sr, M, exact=()):
     return best[0], best[1], K, S, Ma, alpha, causes
 
 
-def _realize(fam, obs, Kb, Sb, kids, pars):
-    """Realized K and S of a conditioning set `obs` (nodes) for targets with genotyped parents
-    `pars[k]` (positions in obs) (module docstring): the realized kinship of each pair of
-    genotyped full sibs of the skeleton, the expected moments elsewhere, except that a
-    genotyped parent's realized sib kinship also moves the target's covariance with that sib,
-    $s_\ell=\tfrac12(K_{P\ell}+K_{P'\ell})$.  `kids` is not needed.  Returns (Kr, Sr,
-    n_missing_pairs, 0)."""
+def _gene_flow(fam, nodes, sources):
+    r"""(len(nodes), len(sources)) gene flow on the skeleton: $L_{ax}$ is the expected share of
+    source $x$'s genome in node $a$, the sum over the descent paths from $x$ to $a$ of
+    $(\tfrac12)^{\rm generations}$ ($L_{xx}=1$; 0 when $a$ does not descend from $x$; a node
+    of -1 has a zero row)."""
+    src = {int(x): j for j, x in enumerate(sources)}
+    L = np.zeros((len(nodes), len(src)))
+    for i, a in enumerate(nodes):
+        level = {int(a): 1.0} if a >= 0 else {}
+        while level:
+            up = {}
+            for u, c in level.items():
+                j = src.get(u)
+                if j is not None:
+                    L[i, j] += c
+                for q in (int(fam.mother[u]), int(fam.father[u])):
+                    if q >= 0:
+                        up[q] = up.get(q, 0.0) + 0.5 * c
+            level = up
+    return L
+
+
+def _realize(fam, obs, Kb, Sb, M, slots):
+    r"""Realized moments of a conditioning set `obs` (sorted nodes) for targets with parent
+    slots `slots[k]` (nodes, -1 none) (module docstring): the realized deviations
+    $\delta_{ij}=K^{\rm real}_{ij}-\bar K_{ij}$ of the pairs of genotyped full sibs, as the
+    covariances of their Mendelian sampling terms, pushed through the skeleton's gene flow $L$
+    (`_gene_flow`): $K=\bar K+L\Delta L^\top$, $s_t=\bar s_t+\tfrac12(L_{M_t}+L_{F_t})\Delta L^\top$,
+    $M_{tt'}=\bar M_{tt'}+\tfrac14(L_{M_t}+L_{F_t})\Delta(L_{M_{t'}}+L_{F_{t'}})^\top$.  Returns
+    (Kr, Sr, Mr, n_missing_pairs, n_descendants): n_descendants counts the members of the set
+    that receive the deviation of a sib pair of their ancestors."""
     rows = fam.row[obs]
     a, b = np.triu_indices(rows.size, 1)
     na, nb = obs[a], obs[b]
     sib = ((fam.mother[na] >= 0) & (fam.mother[na] == fam.mother[nb])
            & (fam.father[na] >= 0) & (fam.father[na] == fam.father[nb]))
     a, b = a[sib], b[sib]
+    if not a.size:
+        return Kb.copy(), Sb.copy(), M.copy(), 0, 0
     vr, found = fam.realized_rows(rows[a], rows[b], 0.5 * Kb[a, b])
-    Kr = Kb.copy()
-    Kr[a, b] = 2.0 * vr
-    Kr[b, a] = 2.0 * vr
-    Sr = Sb.copy()
-    D = Kr - Kb
-    for k in range(Sb.shape[0]):
-        for q in pars[k]:
-            Sr[k] += 0.5 * D[q]
-    return Kr, Sr, int((~found).sum()), 0
+    pos = np.unique(np.concatenate([a, b]))                 # the sib nodes, positions in obs
+    D = np.zeros((pos.size, pos.size))
+    ia, ib = np.searchsorted(pos, a), np.searchsorted(pos, b)
+    D[ia, ib] = 2.0 * vr - Kb[a, b]
+    D[ib, ia] = D[ia, ib]
+    src = obs[pos]
+    L = _gene_flow(fam, obs, src)
+    LS = np.stack([_gene_flow(fam, np.asarray(sl, dtype=np.int64), src).sum(axis=0)
+                   for sl in slots])                         # (t, sources): L_M + L_F
+    LD = L @ D
+    Kr = Kb + LD @ L.T
+    Sr = Sb + 0.5 * LS @ LD.T
+    Mr = M + 0.25 * LS @ D @ LS.T
+    desc = (L > 0) & (obs[:, None] != src[None, :])
+    return Kr, Sr, Mr, int((~found).sum()), int(desc.any(axis=1).sum())
 
 
 def _decompose(fam, obs, Kc, K, s, rep, slots, var_t, tau2_self, assumed=None):
@@ -919,21 +960,18 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
             B, t2, causes = _solve_checked(K, S, M)
             Ku, Su = K, S
         else:
-            # the couple's genotyped children in the set (a capped set may lack some)
-            kids = [np.searchsorted(obs_n, np.intersect1d(_children_nodes(fam, tg, tt), obs_n))
-                    for tt in ts]
             pars = []
             for tt in ts:
                 sl = tg.slots[tt]
                 sl = sl[(sl >= 0)]
                 sl = sl[fam.row[sl] >= 0]
                 pars.append(np.searchsorted(obs_n, sl[np.isin(sl, obs_n)]))
-            Kr, Sr, nm, nd = _realize(fam, obs_n, K, S, kids, pars)
+            Kr, Sr, Mr, nm, nd = _realize(fam, obs_n, K, S, M, [tg.slots[tt] for tt in ts])
             n_miss += nm
             n_desc += nd
             exact = [(k, int(pars[k][0]), int(pars[k][1])) for k in range(ts.size)
                      if pars[k].size == 2]
-            B, t2, Ku, Su, M, alpha, causes = _solve_realized(K, S, Kr, Sr, M, exact)
+            B, t2, Ku, Su, M, alpha, causes = _solve_realized(K, S, Kr, Sr, M, exact, Mr)
             alpha_min = min(alpha_min, alpha)
         if causes is not None:
             for c in REPAIR_CAUSES:
@@ -1035,13 +1073,12 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
 
 def _realized_two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, rep_causes, uncapped=None):
     r"""Realized-mode two-set P between neighborhood targets (`_neighborhood`), pair by pair
-    on the union $U=A_t\cup A_{t'}$: the realized $K_{UU}$ and the $s$ of both
-    targets (`_realize`, each target's own genotyped children in its own set), then
+    on the union $U=A_t\cup A_{t'}$: the realized $K_{UU}$, the $s$ of both targets and
+    their $M$ (`_realize`), then
     $P_{tt'}=M_{tt'}-w_t^\top s_{t'}-w_{t'}^\top s_t+w_t^\top K w_{t'}$.  A pair with a
     target whose own solve was repaired is skipped (its weights are not those of the realized
     moments).  Returns (rows, cols, values, number skipped)."""
     ts = np.asarray(nb_t, dtype=np.int64)
-    kids = [_children_nodes(fam, tg, int(x)) for x in ts]
     a, b = _nb_pairs(fam, tg, degree, ts, uncapped)
     repaired = np.zeros(tg.n, dtype=bool)
     for c in REPAIR_CAUSES:
@@ -1054,15 +1091,13 @@ def _realized_two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, rep_causes, uncappe
         Kb = 2.0 * fam.kinship(U[:, None], U[None, :])
         Sb = fam.cross(cid[[x, y]], fam.row[U])
         M = fam.couple_cov(cid[[x, y]])
-        kd, pr = [], []
+        pr = []
         for z in (x, y):
-            own = np.intersect1d(kids[z], nb_nodes[z])
-            kd.append(np.searchsorted(U, own))
             sl = tg.slots[ts[z]]
             sl = sl[(sl >= 0)]
             sl = sl[(fam.row[sl] >= 0) & np.isin(sl, nb_nodes[z])]
             pr.append(np.searchsorted(U, sl))
-        Kr, Sr, _, _ = _realize(fam, U, Kb, Sb, kd, pr)
+        Kr, Sr, M, _, _ = _realize(fam, U, Kb, Sb, M, [tg.slots[ts[z]] for z in (x, y)])
         Kr = 0.5 * (Kr + Kr.T)
         exact = [(k, int(pr[k][0]), int(pr[k][1])) for k in range(2) if pr[k].size == 2]
         Sr, M = _exact_moments(Kr, Sr, M, exact)
@@ -1104,15 +1139,14 @@ def realized_set_solve(fam, mother, father, indptr, nodes):
         c = couple_of.get((int(mother[t]), int(father[t])), -1)
         kids_all = (np.intersect1d(N, cp.children_of(c)) if c >= 0
                     else np.zeros(0, dtype=np.int64))
-        kids = [np.searchsorted(N, kids_all)]
         par = np.array([x for x in (mother[t], father[t]) if fam.row[x] >= 0 and x in N],
                        dtype=np.int64)
         pars = [np.searchsorted(N, par)]
-        Kr, Sr, nm, nd = _realize(fam, N, Kb, Sb, kids, pars)
+        Kr, Sr, Mr, nm, nd = _realize(fam, N, Kb, Sb, M, [np.array([mother[t], father[t]])])
         n_miss += nm
         n_desc += nd
         exact = [(0, int(pars[0][0]), int(pars[0][1]))] if pars[0].size == 2 else []
-        B, t2, Ku, Su, Mu, _, causes = _solve_realized(Kb, Sb, Kr, Sr, M, exact)
+        B, t2, Ku, Su, Mu, _, causes = _solve_realized(Kb, Sb, Kr, Sr, M, exact, Mr)
         w[indptr[t]:indptr[t + 1]] = B[0]
         tau2[t] = t2[0]
         v_t[t] = Mu[0, 0]

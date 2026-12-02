@@ -1,0 +1,697 @@
+"""Tables of pedImpute: definitions, validation and text files (design sections 6 and 7.1).
+
+In memory a table is a dict {column: 1-D NumPy array}, all columns of one length.  A table is
+described by a `TableSpec` (columns with a kind, whether required, and for enums the allowed
+values); `validate_table(name, table)` checks one against the spec of that name and returns a
+normalized copy (arrays of the spec's dtype), `read_table` / `write_table` move one to and from
+tab-separated text (gzipped when the path ends in .gz).  Missing numbers are NaN in memory and
+'NA' in files.  Strings are never interpreted: an id 'NA' stays an id.
+
+Kinds: 'str' (str array), 'float', 'int' (int64), 'bool', and 'enum' (str array whose values
+must be in the spec's list).  Columns not in the spec are an error with `extra='error'`, are
+left alone with `extra='keep'` (the default) and are dropped with `extra='drop'`.
+
+Input tables (section 6.1)         individuals, pair_summary, segments, side_evidence,
+                                   known_links, universe
+Output tables (section 6.3)        pairs, skeleton, pedigrees, pedigree_weights, blocks,
+                                   components
+Hand-over tables (section 7.1)     couples, proband_couple, couple_relative, couple_couple,
+                                   kinship_expected
+
+`EvidenceProfile` names the evidence a pair table carries (tool, mode, thresholds, map,
+inclusion rule, library); `PedInput` bundles the input tables, the profiles and the params
+(a plain dict) and validates the references between them.
+
+Sex.  Inside the package sex is an int8 array in popstatgensim's coding: 0 female, 1 male,
+-1 unknown (SEX_FEMALE, SEX_MALE, SEX_UNKNOWN).  The input table `individuals` and the
+pedigree tables hold the names 'male', 'female', 'unknown' (SEX_NAMES); named converters
+(`sex_names_to_int8`, `sex_int8_to_names`, `sex_from_plink`, `sex_from_ukb`,
+`sex_to_plink`) are the only way file codes get in or out.
+
+Ids.  Canonical pairs have id1 < id2 as strings.  An id is non-empty and does not begin with
+'-' (a PLINK option) or '~' (the prefix of latent people, `LATENT_PREFIX`); with
+`strict_ids=True` it also has no '_' (IBDkin and snipar join FID_IID).
+
+Public names: SchemaError, Column, TableSpec, SPECS, SEX_*, sex converters, LATENT_PREFIX,
+OTHER, validate_table, empty_table, read_table, write_table, canonical_pair, check_ids,
+EvidenceProfile, PedInput.
+"""
+import gzip
+import json
+import math
+import os
+from dataclasses import dataclass, field, asdict
+
+import numpy as np
+
+from . import types as _types
+
+__all__ = ['SchemaError', 'Column', 'TableSpec', 'SPECS', 'SEX_FEMALE', 'SEX_MALE',
+           'SEX_UNKNOWN', 'SEX_NAMES', 'sex_names_to_int8', 'sex_int8_to_names',
+           'sex_from_plink', 'sex_from_ukb', 'sex_to_plink', 'LATENT_PREFIX', 'OTHER',
+           'validate_table', 'empty_table', 'read_table', 'write_table', 'canonical_pair',
+           'check_ids', 'EvidenceProfile', 'PedInput']
+
+LATENT_PREFIX = '~'     # latent people are named ~<iid>.M, ~<iid>.FM, ...; no real id begins so
+OTHER = 'other'         # type of the residual row of a pair in the `pairs` table
+
+SEX_FEMALE, SEX_MALE, SEX_UNKNOWN = 0, 1, -1
+SEX_NAMES = ('male', 'female', 'unknown')
+
+
+class SchemaError(ValueError):
+    """A table or record does not match its definition."""
+
+
+# ---- sex ---------------------------------------------------------------------------------
+
+def sex_names_to_int8(names):
+    """'female' -> 0, 'male' -> 1, 'unknown' -> -1, as an int8 array.  Anything else is an
+    error (no silent fallback)."""
+    names = np.asarray(names).astype(str)
+    out = np.full(names.shape, SEX_UNKNOWN, dtype=np.int8)
+    out[names == 'female'] = SEX_FEMALE
+    out[names == 'male'] = SEX_MALE
+    bad = ~np.isin(names, SEX_NAMES)
+    if bad.any():
+        raise SchemaError("sex must be 'male', 'female' or 'unknown'; got %s"
+                          % sorted(set(names[bad].tolist()))[:5])
+    return out
+
+
+def sex_int8_to_names(codes):
+    """0 -> 'female', 1 -> 'male', -1 -> 'unknown' (a str array)."""
+    codes = np.asarray(codes)
+    if not np.isin(codes, (SEX_FEMALE, SEX_MALE, SEX_UNKNOWN)).all():
+        raise SchemaError('sex codes must be 0 (female), 1 (male) or -1 (unknown)')
+    out = np.full(codes.shape, 'unknown', dtype=object)
+    out[codes == SEX_FEMALE] = 'female'
+    out[codes == SEX_MALE] = 'male'
+    return out.astype(str)
+
+
+def _as_float_codes(codes):
+    return np.asarray(codes, dtype=np.float64)
+
+
+def sex_from_plink(codes):
+    """PLINK .fam/.psam coding (1 male, 2 female, 0 or anything else unknown) to int8."""
+    c = _as_float_codes(codes)
+    out = np.full(c.shape, SEX_UNKNOWN, dtype=np.int8)
+    out[c == 1] = SEX_MALE
+    out[c == 2] = SEX_FEMALE
+    return out
+
+
+def sex_to_plink(codes):
+    """int8 sex to PLINK coding (1 male, 2 female, 0 unknown), an int8 array."""
+    codes = np.asarray(codes)
+    out = np.zeros(codes.shape, dtype=np.int8)
+    out[codes == SEX_MALE] = 1
+    out[codes == SEX_FEMALE] = 2
+    return out
+
+
+def sex_from_ukb(codes):
+    """UK Biobank coding (1 male, 0 female, NaN or anything else unknown) to int8."""
+    c = _as_float_codes(codes)
+    out = np.full(c.shape, SEX_UNKNOWN, dtype=np.int8)
+    out[c == 1] = SEX_MALE
+    out[c == 0] = SEX_FEMALE
+    return out
+
+
+# ---- ids ---------------------------------------------------------------------------------
+
+def check_ids(ids, what='id', strict_ids=False):
+    """Raise SchemaError if an id is empty, begins with '-' or '~' (or, when strict_ids,
+    contains '_')."""
+    for i in np.asarray(ids).astype(str):
+        if i == '':
+            raise SchemaError('%s: empty id' % what)
+        if i[0] in '-' + LATENT_PREFIX:
+            raise SchemaError("%s: an id cannot begin with %r (%r)" % (what, i[0], i))
+        if strict_ids and '_' in i:
+            raise SchemaError("%s: '_' in id %r (strict_ids)" % (what, i))
+
+
+def canonical_pair(id1, id2):
+    """(id1, id2) ordered as strings, smaller first."""
+    id1, id2 = str(id1), str(id2)
+    return (id1, id2) if id1 <= id2 else (id2, id1)
+
+
+# ---- specs -------------------------------------------------------------------------------
+
+_KINDS = ('str', 'float', 'int', 'bool', 'enum')
+
+
+@dataclass(frozen=True)
+class Column:
+    """One column: name, kind, required, allowed values (enum only), and a one-line note."""
+    name: str
+    kind: str
+    required: bool = False
+    values: tuple = ()
+    note: str = ''
+
+    def __post_init__(self):
+        if self.kind not in _KINDS:
+            raise ValueError('bad column kind %r' % self.kind)
+
+
+@dataclass(frozen=True)
+class TableSpec:
+    """A table: its name, its columns in file order, and `key` (columns that identify a row,
+    unique together when `unique`)."""
+    name: str
+    columns: tuple
+    key: tuple = ()
+    unique: bool = False
+    note: str = ''
+
+    def column(self, name):
+        for c in self.columns:
+            if c.name == name:
+                return c
+        raise KeyError(name)
+
+    @property
+    def names(self):
+        return tuple(c.name for c in self.columns)
+
+
+def _c(name, kind, required=False, values=(), note=''):
+    return Column(name, kind, required, tuple(values), note)
+
+
+_SEX = ('male', 'female', 'unknown')
+_ROLE = ('mother', 'father')
+
+SPECS = {s.name: s for s in [
+    TableSpec('individuals', (
+        _c('iid', 'str', True), _c('sex', 'enum', True, _SEX),
+        _c('p_male', 'float', note='probabilistic sex'),
+        _c('birth_year', 'float'), _c('birth_year_sd', 'float'),
+        _c('genotyped', 'bool', note='false for placeholders supplied by the user'),
+        _c('F_hbd', 'float'), _c('population', 'str'), _c('pofo_prob', 'float'),
+    ), key=('iid',), unique=True, note='one row per sampled person'),
+    TableSpec('universe', (_c('iid', 'str', True),), key=('iid',), unique=True,
+              note='everyone the pair table was computed over'),
+    TableSpec('pair_summary', (
+        _c('id1', 'str', True), _c('id2', 'str', True),
+        _c('profile', 'str', note='key of the evidence profile; empty for the only one'),
+        _c('kinship', 'float'), _c('ibs0', 'float'), _c('hethet', 'float'), _c('n_snp', 'int'),
+        _c('ibd0', 'float'), _c('ibd1', 'float'), _c('ibd2', 'float'),
+        _c('n_seg_ibd1', 'int'), _c('n_seg_ibd2', 'int'),
+        _c('len_ibd1_cm', 'float'), _c('len_ibd2_cm', 'float'), _c('n_seg_merged', 'int'),
+        _c('hap_score_1', 'float'), _c('hap_score_2', 'float'),
+        _c('x_ibd_cm', 'float'), _c('x_max_seg_cm', 'float'), _c('mt_mvs', 'float'),
+        _c('degree_call', 'str', note='the source tool call, for comparison only'),
+        _c('type_call', 'str', note='the source tool call, for comparison only'),
+    ), key=('id1', 'id2', 'profile'), unique=True, note='canonical pairs, id1 < id2'),
+    TableSpec('segments', (
+        _c('id1', 'str', True), _c('hap1', 'int', note='-1 when unphased'),
+        _c('id2', 'str', True), _c('hap2', 'int', note='-1 when unphased'),
+        _c('chrom', 'str', True), _c('start_bp', 'int', True), _c('end_bp', 'int', True),
+        _c('start_cm', 'float'), _c('end_cm', 'float'),
+        _c('ibd_type', 'int', True, note='1 or 2'),
+        _c('p_ibd', 'float', note='1 when missing'),
+    ), note='IBD segments, long'),
+    TableSpec('side_evidence', (
+        _c('target', 'str', True), _c('relative', 'str', True),
+        _c('p_maternal', 'float', True, note='P(relative connects through target\'s mother)'),
+        _c('method', 'str'),
+    )),
+    TableSpec('known_links', (
+        _c('child', 'str', True), _c('parent', 'str', True),
+        _c('role', 'enum', True, _ROLE), _c('p', 'float', note='weight, default 0.99'),
+    ), key=('child', 'role'), unique=True),
+    # outputs
+    TableSpec('pairs', (
+        _c('id1', 'str', True), _c('id2', 'str', True), _c('type', 'str', True),
+        _c('orientation', 'str', True, note="'' or path sexes of the u side, e.g. 'm', 'mf'"),
+        _c('p', 'float', True, note='pedigree marginal'),
+        _c('p_pairwise', 'float', True, note='layer-1 value'),
+    ), key=('id1', 'id2', 'type', 'orientation'), unique=True,
+        note="p >= 0.01 rows plus one 'other' row per pair"),
+    TableSpec('skeleton', (
+        _c('family', 'int', True, note='sibship label, -1 for none'),
+        _c('mother_row', 'int', True, note='row of a sampled mother, -1 for none'),
+        _c('father_row', 'int', True, note='row of a sampled father, -1 for none'),
+        _c('twin_of', 'int', True, note='row of the twin, -1 for none'),
+        _c('p_skeleton', 'float', True),
+    ), note='arrays over the sampled people, by row'),
+    TableSpec('pedigrees', (
+        _c('block', 'int', True), _c('pedigree', 'int', True), _c('iid', 'str', True),
+        _c('father', 'str', True), _c('mother', 'str', True),
+        _c('sex', 'enum', True, _SEX), _c('sampled', 'bool', True),
+    ), key=('block', 'pedigree', 'iid'), unique=True,
+        note="latent people are named ~<iid>.M, ~<iid>.FM, ...; '' for no parent"),
+    TableSpec('pedigree_weights', (
+        _c('block', 'int', True), _c('pedigree', 'int', True),
+        _c('log_score', 'float', True), _c('p', 'float', True),
+    ), key=('block', 'pedigree'), unique=True),
+    TableSpec('blocks', (
+        _c('block', 'int', True), _c('residual', 'float', True),
+        _c('approximate', 'bool', True),
+    ), key=('block',), unique=True, note='mass outside the kept pedigrees, per block'),
+    TableSpec('components', (
+        _c('block', 'int', True), _c('n_sampled', 'int', True), _c('n_latent', 'int', True),
+        _c('n_pedigrees', 'int', True), _c('entropy', 'float', True), _c('flags', 'str'),
+    ), key=('block',), unique=True),
+    # hand-over (section 7.1)
+    TableSpec('couples', (
+        _c('couple_id', 'int', True), _c('oriented', 'bool', True),
+        _c('phi_mm', 'float', True), _c('phi_ff', 'float', True), _c('phi_mf', 'float', True),
+    ), key=('couple_id',), unique=True),
+    TableSpec('proband_couple', (_c('row', 'int', True), _c('couple_id', 'int', True)),
+              key=('row',), unique=True),
+    TableSpec('couple_relative', (
+        _c('couple_id', 'int', True), _c('genotyped_row', 'int', True),
+        _c('phi_mother', 'float', True), _c('phi_father', 'float', True),
+    ), key=('couple_id', 'genotyped_row'), unique=True),
+    TableSpec('couple_couple', (
+        _c('couple_id1', 'int', True), _c('couple_id2', 'int', True),
+        _c('phi_mm', 'float', True), _c('phi_mf', 'float', True),
+        _c('phi_fm', 'float', True), _c('phi_ff', 'float', True),
+    ), key=('couple_id1', 'couple_id2'), unique=True),
+    TableSpec('kinship_expected', (
+        _c('row1', 'int', True), _c('row2', 'int', True), _c('phi', 'float', True),
+    ), key=('row1', 'row2'), unique=True),
+]}
+
+_NP = {'str': str, 'float': np.float64, 'int': np.int64, 'bool': np.bool_, 'enum': str}
+
+
+def _spec(name):
+    try:
+        return SPECS[name]
+    except KeyError:
+        raise SchemaError('no table named %r; the tables are %s' % (name, ', '.join(SPECS)))
+
+
+def _coerce(col, x, table):
+    """One column to its kind; SchemaError on failure."""
+    a = np.asarray(x)
+    if a.ndim != 1:
+        raise SchemaError('%s.%s: not one-dimensional' % (table, col.name))
+    try:
+        if col.kind in ('str', 'enum'):
+            if a.dtype.kind not in 'USO':
+                raise SchemaError('%s.%s: expected strings, got dtype %s' % (table, col.name, a.dtype))
+            if a.dtype.kind == 'O' and not all(isinstance(v, str) for v in a.tolist()):
+                raise SchemaError('%s.%s: expected strings' % (table, col.name))
+            out = a.astype(str)
+            if col.kind == 'enum':
+                bad = ~np.isin(out, col.values)
+                if bad.any():
+                    raise SchemaError('%s.%s: values must be in %s; got %s'
+                                      % (table, col.name, list(col.values),
+                                         sorted(set(out[bad].tolist()))[:5]))
+            return out
+        if col.kind == 'float':
+            if a.dtype.kind not in 'biuf':
+                raise SchemaError('%s.%s: expected numbers, got dtype %s' % (table, col.name, a.dtype))
+            return a.astype(np.float64)
+        if col.kind == 'int':
+            if a.dtype.kind == 'f':
+                if not np.isfinite(a).all() or (a != np.round(a)).any():
+                    raise SchemaError('%s.%s: expected integers' % (table, col.name))
+            elif a.dtype.kind not in 'iub':
+                raise SchemaError('%s.%s: expected integers, got dtype %s' % (table, col.name, a.dtype))
+            return a.astype(np.int64)
+        if col.kind == 'bool':
+            if a.dtype.kind != 'b':
+                raise SchemaError('%s.%s: expected booleans, got dtype %s' % (table, col.name, a.dtype))
+            return a.astype(np.bool_)
+    except (TypeError, ValueError) as e:
+        raise SchemaError('%s.%s: %s' % (table, col.name, e))
+    raise AssertionError(col.kind)
+
+
+def _check_content(name, t, strict_ids):
+    """Checks beyond kinds: canonical pairs, ranges, keys."""
+    n = len(next(iter(t.values()))) if t else 0
+    if name in ('individuals', 'universe'):
+        check_ids(t['iid'], name + '.iid', strict_ids)
+    if name == 'individuals':
+        for c in ('p_male', 'pofo_prob'):
+            if c in t and (np.nanmin(t[c], initial=0) < 0 or np.nanmax(t[c], initial=0) > 1):
+                raise SchemaError('individuals.%s: not in [0, 1]' % c)
+        if 'birth_year_sd' in t and np.nanmin(t['birth_year_sd'], initial=0) < 0:
+            raise SchemaError('individuals.birth_year_sd: negative')
+    if name in ('pair_summary', 'pairs', 'segments'):
+        check_ids(np.concatenate([t['id1'], t['id2']]), name, strict_ids)
+        if (t['id1'] >= t['id2']).any():
+            raise SchemaError('%s: pairs must be canonical (id1 < id2 as strings)' % name)
+    if name == 'pair_summary':
+        for c in ('ibd0', 'ibd1', 'ibd2'):
+            if c in t and (np.nanmin(t[c], initial=0) < 0 or np.nanmax(t[c], initial=0) > 1):
+                raise SchemaError('pair_summary.%s: not in [0, 1]' % c)
+    if name == 'segments':
+        if not np.isin(t['ibd_type'], (1, 2)).all():
+            raise SchemaError('segments.ibd_type must be 1 or 2')
+        if (t['end_bp'] < t['start_bp']).any():
+            raise SchemaError('segments: end_bp before start_bp')
+        if 'end_cm' in t and 'start_cm' in t and (t['end_cm'] < t['start_cm']).any():
+            raise SchemaError('segments: end_cm before start_cm')
+        for c in ('hap1', 'hap2'):
+            if c in t and not np.isin(t[c], (-1, 0, 1)).all():
+                raise SchemaError('segments.%s must be -1, 0 or 1' % c)
+        if 'p_ibd' in t and (np.nanmin(t['p_ibd'], initial=1) < 0 or np.nanmax(t['p_ibd'], initial=0) > 1):
+            raise SchemaError('segments.p_ibd: not in [0, 1]')
+    if name == 'side_evidence':
+        p = t['p_maternal']
+        if np.isnan(p).any() or (p < 0).any() or (p > 1).any():
+            raise SchemaError('side_evidence.p_maternal: must be in [0, 1], no NaN')
+    if name == 'known_links':
+        check_ids(np.concatenate([t['child'], t['parent']]), name, strict_ids)
+        if (t['child'] == t['parent']).any():
+            raise SchemaError('known_links: a person is their own parent')
+        if 'p' in t and (np.nanmin(t['p'], initial=1) <= 0 or np.nanmax(t['p'], initial=0) > 1):
+            raise SchemaError('known_links.p: must be in (0, 1]')
+    if name == 'pairs':
+        for ty in np.unique(t['type']):
+            if ty != OTHER:
+                try:
+                    _types.get_type(ty)
+                except KeyError:
+                    raise SchemaError('pairs.type: unknown type %r' % ty)
+        for c in ('p', 'p_pairwise'):
+            x = t[c]
+            if (x < 0).any() or (x > 1 + 1e-9).any():       # NaN allowed for p_pairwise only
+                raise SchemaError('pairs.%s: not in [0, 1]' % c)
+        if np.isnan(t['p']).any():
+            raise SchemaError('pairs.p: NaN')
+    if name == 'skeleton':
+        for c in ('family', 'mother_row', 'father_row', 'twin_of'):
+            if (t[c] < -1).any():
+                raise SchemaError('skeleton.%s: below -1' % c)
+        for c in ('mother_row', 'father_row', 'twin_of'):
+            if (t[c] >= n).any():
+                raise SchemaError('skeleton.%s: row index out of range' % c)
+        rows = np.arange(n)
+        for c in ('mother_row', 'father_row', 'twin_of'):
+            if (t[c] == rows).any():
+                raise SchemaError('skeleton.%s: a person is their own relative' % c)
+        both = (t['mother_row'] >= 0) & (t['mother_row'] == t['father_row'])
+        if both.any():
+            raise SchemaError('skeleton: mother_row equals father_row')
+        if (t['p_skeleton'] < 0).any() or (t['p_skeleton'] > 1 + 1e-9).any():
+            raise SchemaError('skeleton.p_skeleton: not in [0, 1]')
+    if name == 'pedigrees':
+        _check_pedigrees(t)
+    if name in ('pedigree_weights',):
+        if (t['p'] < 0).any() or (t['p'] > 1 + 1e-9).any():
+            raise SchemaError('pedigree_weights.p: not in [0, 1]')
+    if name == 'blocks':
+        if (t['residual'] < 0).any() or (t['residual'] > 1 + 1e-9).any():
+            raise SchemaError('blocks.residual: not in [0, 1]')
+    for c in ('phi', 'phi_mm', 'phi_ff', 'phi_mf', 'phi_fm', 'phi_mother', 'phi_father'):
+        if name in ('couples', 'couple_couple', 'couple_relative', 'kinship_expected') and c in t:
+            if np.isnan(t[c]).any():
+                raise SchemaError('%s.%s: NaN' % (name, c))
+
+
+def _check_pedigrees(t):
+    key = t['block'].astype(str).astype(object) + '/' + t['pedigree'].astype(str).astype(object)
+    for k in np.unique(key.astype(str)):
+        m = key == k
+        ids = set(t['iid'][m].tolist())
+        for who in ('father', 'mother'):
+            for p, i in zip(t[who][m], t['iid'][m]):
+                if p != '' and p not in ids:
+                    raise SchemaError('pedigrees: %s %r of %r is not in pedigree %s' % (who, p, i, k))
+                if p == i:
+                    raise SchemaError('pedigrees: %r is their own %s' % (i, who))
+    if (np.char.startswith(t['iid'], LATENT_PREFIX) & t['sampled']).any():
+        raise SchemaError("pedigrees: a sampled person's id begins with %r" % LATENT_PREFIX)
+
+
+def validate_table(name, table, *, extra='keep', strict_ids=False):
+    """Check `table` (a dict of 1-D arrays) against the spec `name`; return a normalized copy.
+
+    Raises SchemaError for a missing required column, unequal lengths, a wrong kind, a value
+    outside an enum or range, an id that breaks the id rules, non-canonical pairs, duplicate
+    keys, or a table-specific constraint (see the spec's note).  `extra`: what to do with
+    columns the spec does not list ('keep', 'drop' or 'error')."""
+    spec = _spec(name)
+    if extra not in ('keep', 'drop', 'error'):
+        raise ValueError("extra must be 'keep', 'drop' or 'error'")
+    if not hasattr(table, 'keys'):
+        raise SchemaError('%s: a table is a dict of arrays' % name)
+    for c in spec.columns:
+        if c.required and c.name not in table:
+            raise SchemaError('%s: missing required column %r' % (name, c.name))
+    unknown = [k for k in table if k not in spec.names]
+    if unknown and extra == 'error':
+        raise SchemaError('%s: columns not in the schema: %s' % (name, unknown))
+    out = {}
+    for c in spec.columns:
+        if c.name in table:
+            out[c.name] = _coerce(c, table[c.name], name)
+    if extra == 'keep':
+        for k in unknown:
+            out[k] = np.asarray(table[k])
+    lens = {len(v) for v in out.values()}
+    if len(lens) > 1:
+        raise SchemaError('%s: columns have different lengths' % name)
+    _check_content(name, out, strict_ids)
+    if spec.unique and spec.key and all(k in out for k in spec.key) and len(next(iter(out.values()))):
+        seen = set(zip(*[out[k].tolist() for k in spec.key]))
+        if len(seen) != len(out[spec.key[0]]):
+            raise SchemaError('%s: duplicate rows for key %s' % (name, spec.key))
+    return out
+
+
+def empty_table(name):
+    """A valid table with the spec's required columns and no rows."""
+    return {c.name: np.zeros(0, dtype=_NP[c.kind]) for c in _spec(name).columns if c.required}
+
+
+# ---- text files --------------------------------------------------------------------------
+
+def _fmt(kind, v):
+    if kind == 'float':
+        return 'NA' if math.isnan(v) else repr(float(v))
+    if kind == 'bool':
+        return 'True' if v else 'False'
+    return str(v)
+
+
+def _open(path, mode):
+    return gzip.open(path, mode + 't') if str(path).endswith('.gz') else open(path, mode)
+
+
+def write_table(name, table, path):
+    """Write a validated table as tab-separated text (gzipped if `path` ends in .gz): a
+    header line, then one line per row; NaN as 'NA'.  Strings must not contain tabs or
+    newlines."""
+    t = validate_table(name, table)
+    spec = _spec(name)
+    cols = [c for c in spec.columns if c.name in t]
+    n = len(t[cols[0].name]) if cols else 0
+    for c in cols:
+        if c.kind in ('str', 'enum') and (np.char.find(t[c.name], '\t') >= 0).any() \
+                or c.kind in ('str', 'enum') and (np.char.find(t[c.name], '\n') >= 0).any():
+            raise SchemaError('%s.%s: a tab or newline in a value' % (name, c.name))
+    with _open(path, 'w') as f:
+        f.write('\t'.join(c.name for c in cols) + '\n')
+        data = [t[c.name].tolist() for c in cols]
+        for i in range(n):
+            f.write('\t'.join(_fmt(c.kind, data[j][i]) for j, c in enumerate(cols)) + '\n')
+
+
+def _parse(col, vals, name):
+    try:
+        if col.kind == 'float':
+            return np.array([math.nan if v in ('NA', 'NaN', 'nan', '') else float(v)
+                             for v in vals], dtype=np.float64)
+        if col.kind == 'int':
+            return np.array([int(v) for v in vals], dtype=np.int64)
+        if col.kind == 'bool':
+            m = {'True': True, 'true': True, '1': True, 'False': False, 'false': False, '0': False}
+            return np.array([m[v] for v in vals], dtype=np.bool_)
+    except (ValueError, KeyError) as e:
+        raise SchemaError('%s.%s: cannot read a value (%s)' % (name, col.name, e))
+    return np.array(vals, dtype=str)
+
+
+def read_table(name, path, *, extra='keep', strict_ids=False):
+    """Read a tab-separated file written by `write_table` (or by hand: same header, 'NA' or an
+    empty field for a missing number) and validate it.  Columns not in the spec are read as
+    strings."""
+    spec = _spec(name)
+    with _open(path, 'r') as f:
+        lines = f.read().split('\n')
+    if lines and lines[-1] == '':
+        lines.pop()
+    if not lines:
+        raise SchemaError('%s: empty file %s' % (name, path))
+    head = lines[0].split('\t')
+    rows = [ln.split('\t') for ln in lines[1:]]
+    for r in rows:
+        if len(r) != len(head):
+            raise SchemaError('%s: a row has %d fields, the header %d' % (name, len(r), len(head)))
+    t = {}
+    for j, h in enumerate(head):
+        vals = [r[j] for r in rows]
+        t[h] = _parse(spec.column(h), vals, name) if h in spec.names else np.array(vals, dtype=str)
+    return validate_table(name, t, extra=extra, strict_ids=strict_ids)
+
+
+# ---- evidence profile and the input bundle -----------------------------------------------
+
+@dataclass(frozen=True)
+class EvidenceProfile:
+    """What a pair table's evidence is: the likelihood library and the absent-pair term are
+    chosen by it (design section 6.1).
+
+    tool            source ('king', 'hap-ibd', 'ibdkin', 'ibis', 'simulated', ...)
+    mode            statistics available ('kinship', 'segments', 'exact', ...)
+    min_cm, min_mb  segment-length threshold in centimorgans or megabases (None if not used)
+    map             genetic map ('sex-averaged', a file, ...), or ''
+    inclusion_rule  which pairs the table lists ('degree<=4', 'kinship>0.0442', ...), or ''
+    library         name of the likelihood library, or '' (chosen from tool and mode)
+    """
+    tool: str
+    mode: str
+    min_cm: object = None
+    min_mb: object = None
+    map: str = ''
+    inclusion_rule: str = ''
+    library: str = ''
+
+    def __post_init__(self):
+        if not isinstance(self.tool, str) or not self.tool:
+            raise SchemaError('EvidenceProfile.tool must be a non-empty string')
+        if not isinstance(self.mode, str) or not self.mode:
+            raise SchemaError('EvidenceProfile.mode must be a non-empty string')
+        for f in ('min_cm', 'min_mb'):
+            v = getattr(self, f)
+            if v is not None and not (isinstance(v, (int, float)) and v >= 0):
+                raise SchemaError('EvidenceProfile.%s must be None or a number >= 0' % f)
+        for f in ('map', 'inclusion_rule', 'library'):
+            if not isinstance(getattr(self, f), str):
+                raise SchemaError('EvidenceProfile.%s must be a string' % f)
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d):
+        return cls(**d)
+
+
+@dataclass
+class PedInput:
+    """The inputs of `infer` as validated tables (design section 6.1).
+
+    individuals   table 'individuals' (required)
+    pair_summary  table 'pair_summary', or None
+    profiles      {profile key: EvidenceProfile}; the key '' is the profile of rows whose
+                  `profile` is empty or absent
+    universe      table 'universe', or None (None: the individuals)
+    segments, side_evidence, known_links   tables, or None
+    params        dict of universal defaults and user-set sample-level values (YAML on disk)
+    """
+    individuals: dict
+    pair_summary: object = None
+    profiles: dict = field(default_factory=dict)
+    universe: object = None
+    segments: object = None
+    side_evidence: object = None
+    known_links: object = None
+    params: dict = field(default_factory=dict)
+
+    _TABLES = ('individuals', 'pair_summary', 'universe', 'segments', 'side_evidence',
+               'known_links')
+
+    def validate(self, strict_ids=False):
+        """Validate every table, then the references between them; returns a normalized
+        PedInput.  Every id in a table must be in `individuals` (or `universe`), every profile
+        a pair_summary row names must be defined, and a pair_summary needs at least one
+        profile."""
+        tabs = {}
+        for n in self._TABLES:
+            v = getattr(self, n)
+            if v is None:
+                if n == 'individuals':
+                    raise SchemaError('individuals is required')
+                tabs[n] = None
+            else:
+                tabs[n] = validate_table(n, v, strict_ids=strict_ids)
+        known = set(tabs['individuals']['iid'].tolist())
+        if tabs['universe'] is not None:
+            known |= set(tabs['universe']['iid'].tolist())
+        for n, cols in (('pair_summary', ('id1', 'id2')), ('segments', ('id1', 'id2')),
+                        ('side_evidence', ('target', 'relative')),
+                        ('known_links', ('child', 'parent'))):
+            if tabs[n] is not None:
+                for c in cols:
+                    miss = set(tabs[n][c].tolist()) - known
+                    if miss:
+                        raise SchemaError('%s.%s: %d ids are not in individuals or universe'
+                                          % (n, c, len(miss)))
+        profiles = {}
+        for k, p in self.profiles.items():
+            profiles[str(k)] = p if isinstance(p, EvidenceProfile) else EvidenceProfile.from_dict(p)
+        ps = tabs['pair_summary']
+        if ps is not None:
+            used = set(ps['profile'].tolist()) if 'profile' in ps else {''}
+            miss = used - set(profiles)
+            if miss:
+                raise SchemaError('pair_summary uses profiles with no definition: %s' % sorted(miss))
+        if not isinstance(self.params, dict):
+            raise SchemaError('params must be a dict')
+        return PedInput(profiles=profiles, params=dict(self.params), **tabs)
+
+    # -- files: a directory with <table>.tsv, profiles.json and params.yaml (or .json) --
+
+    def write(self, directory):
+        """Write the bundle into `directory` (created): one <table>.tsv per table present,
+        profiles.json, and params.yaml (JSON text, which YAML reads, when PyYAML is absent)."""
+        v = self.validate()
+        os.makedirs(directory, exist_ok=True)
+        for n in self._TABLES:
+            if getattr(v, n) is not None:
+                write_table(n, getattr(v, n), os.path.join(directory, n + '.tsv'))
+        with open(os.path.join(directory, 'profiles.json'), 'w') as f:
+            json.dump({k: p.to_dict() for k, p in v.profiles.items()}, f, indent=1)
+        try:
+            import yaml
+            text = yaml.safe_dump(v.params, sort_keys=True)
+        except ImportError:
+            text = json.dumps(v.params, indent=1, sort_keys=True)
+        with open(os.path.join(directory, 'params.yaml'), 'w') as f:
+            f.write(text)
+
+    @classmethod
+    def read(cls, directory):
+        """Read a directory written by `write`; tables are read from <table>.tsv or .tsv.gz."""
+        tabs = {}
+        for n in cls._TABLES:
+            for ext in ('.tsv', '.tsv.gz'):
+                p = os.path.join(directory, n + ext)
+                if os.path.exists(p):
+                    tabs[n] = read_table(n, p)
+                    break
+        p = os.path.join(directory, 'profiles.json')
+        profiles = {}
+        if os.path.exists(p):
+            with open(p) as f:
+                profiles = {k: EvidenceProfile.from_dict(d) for k, d in json.load(f).items()}
+        params = {}
+        p = os.path.join(directory, 'params.yaml')
+        if os.path.exists(p):
+            with open(p) as f:
+                text = f.read()
+            try:
+                import yaml
+                params = yaml.safe_load(text) or {}
+            except ImportError:
+                params = json.loads(text) if text.strip() else {}
+        if 'individuals' not in tabs:
+            raise SchemaError('no individuals table in %s' % directory)
+        return cls(profiles=profiles, params=params, **tabs).validate()

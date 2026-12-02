@@ -19,7 +19,7 @@ from .._registry import Method, register
 
 
 def _require_pop_mean(ctx, key):
-    if ctx.mean is not None and getattr(ctx.mean, 'n_pcs', 0) > 0:
+    if ctx.mean is not None and getattr(ctx.mean, 'kind', None) == 'pc':
         raise ValueError("%s uses the population mean; for a PC mean use the *_pc method" % key)
 
 

@@ -13,18 +13,19 @@ One pass over SNP blocks per run.  For each block:
   4. write the (b, t) block to the sink: an in-memory array, or the `fam_impute.v1` store
      (a .npy memmap, optionally uint16 fixed point).
 
-The result is a `FamImputeResult`.  The NumPy path here is written so that the fused C kernel
-of task FI-10 can replace steps 1-2 for centered plans: it takes the same arguments (packed
-genotypes, the union rows, the stacked CSR W, the per-SNP table) and must return the same
-(b, t) block.
+The result is a `FamImputeResult`.  Steps 1-2 run through the fused C kernel (`_kernel`,
+`_famimpute.c`) for packed genotypes with a uniform mean, centered and renormalized plans alike:
+it reads the 2-bit codes in place and never builds the decoded block.  The NumPy path here is
+the reference and the fallback (dense input, a non-uniform mean model, no compiler,
+`FSG_NO_KERNEL=1`); the kernel returns the same (b, t) block bit for bit.
 
 Determinism.  A SNP's value is a sum over the same non-zeros in the same order whatever the
 block size, and decoding has no cross-thread reductions, so results are bit-identical across
 `block_snps` and `n_threads`.
 
-Memory.  A block of b SNPs holds the decoded rows (`4 b r` bytes, r the rows read; scipy makes
-one transposed copy for the product) and about three (b, t) float32 blocks of output; the
-default b keeps the sum near 128 MB (`block_snps` overrides it).  Besides blocks the run holds
+Memory.  On the NumPy path a block of b SNPs holds the decoded rows (`4 b r` bytes, r the rows
+read; scipy makes one transposed copy for the product) and about three (b, t) float32 blocks of
+output; the default b keeps the sum near 128 MB (the fused kernel holds only the output blocks) (`block_snps` overrides it).  Besides blocks the run holds
 the (m, t) store (4 m t bytes, 2 m t as uint16, none as a file memmap) and the plans (sparse W,
 megabytes).  Measured, simulated: 30,000 couples, 60,000 parental rows, 3,000 SNPs, packed
 genotypes: 2.3 s; peak 1.06 GB with the 360 MB store in memory.
@@ -37,6 +38,8 @@ import scipy.sparse as sp
 from .. import grm as _grm
 from ..threads import available_cpus
 from . import _fill
+from . import _gv
+from . import _kernel
 from ._freq import make_mean_model
 from ._plan import stack_plans
 from ._registry import Cascade, Context, resolve
@@ -167,7 +170,7 @@ def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None, ibd
 def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, freq_rows=None,
            sites=None, block_snps=None, out=None, dtype='float32', n_threads=1, log=None,
            ids=None, bim=None, ibd=None, phased=None, pcs=None, chrom=None, pos=None, cm=None,
-           kinship='expected', per_parent=False):
+           kinship='expected', per_parent=False, betas=None, store=True, mean_options=None):
     """Impute the parental sums of probands from their family (design 10.1).
 
     geno      genotypes as in falconer.grm.build: a falconer.geno.Bed, a (packed, n) tuple,
@@ -180,8 +183,9 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     targets   the probands: None or 'parents' (every genotyped node with a known parent),
               genotype rows, or a boolean mask over the rows
     freq      (m,) external frequencies of A1, one per SNP of geno (mean='given')
-    mean      None (given if freq else 'pop'), 'pop' (in-sample over `freq_rows`), 'given', or
-              a MeanModel
+    mean      None (given if freq else 'pop'; 'pc' when a method requires the 'pcs' token, e.g.
+              uaf_pc), 'pop' (in-sample over `freq_rows`), 'given', 'pc' (the PC mean: see
+              falconer.fam_impute._pcfreq), or a MeanModel (e.g. MeanModel.pc(...))
     freq_rows rows the in-sample frequencies are computed over (default: all rows of geno)
     sites     SNP indices to impute (default all); the result's `sites`
     block_snps  SNPs per block (default: sized to about 128 MB of working blocks, see the
@@ -195,15 +199,26 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     log       callable taking one line
     ids, bim  DataFrames with FID/IID (one row per genotype row) and the source .bim, for the
               v1 files; taken from a Bed when not given
-    ibd, phased, pcs, chrom, pos, cm   inputs of block methods and the PC mean.  `chrom`
+    ibd, phased, pcs, chrom, pos, cm   inputs of block methods and the PC mean (`pcs`: one row
+              per genotype row, the PC mean's given scores).  `chrom`
               (labels), `pos` (bp) and `cm` are (m,) arrays with one entry per SNP of geno
               (indexed like `sites`); a Bed supplies chrom and pos from its .bim when they
               are not given.  `ibd` and `phased` are the `snipar` method's inputs (see
               methods/snipar.py)
-    kinship   'expected' (recorded in the manifest; the realized mode comes with FI-6)
+    kinship   'expected' (pedigree-expected kinship) or 'realized' (realized kinship on both
+              sides, for glaive and BLUP lin on FamilyGraph.from_structure(fs, realized=...);
+              design 8.2); recorded in the manifest
     per_parent  ask block methods for per-parent values: `target_mother` / `target_father`
               of the result (in memory, float32, never written to the fileset), NaN for the
               targets whose method gives only the sum (linear methods, for now)
+    betas     effects (n_snps_of_geno,) or (n_snps_of_geno, k): the imputed parental genetic
+              values $\\sum_j\\beta_j \\hat S_j$ (parental-sum scale) are accumulated block by
+              block for any method and returned in `gv` (n_o, k), with `gv_var` for linear
+              methods (design section 7, `_gv`)
+    store     False: do not keep the imputed values, only the genetic values (needs betas); the
+              result's `par_sum` is then a NaN placeholder and no fileset is written
+    mean_options  dict of options of the PC mean (n_pcs, max_pcs, unrelated, missing, shrink,
+              ...: MeanModel.pc) when it is built here
 
     Probands that no method covers get NaN and `source == ''`.  Returns a FamImputeResult."""
     t_start = time.time()
@@ -215,8 +230,8 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         if log is not None:
             log(line)
 
-    if kinship != 'expected':
-        raise NotImplementedError("kinship='realized' comes with task FI-6")
+    if kinship not in ('expected', 'realized'):
+        raise ValueError("kinship must be 'expected' or 'realized', got %r" % (kinship,))
     lib = _grm._lib()
     src = _grm._Geno(geno, lib)
     nt = int(n_threads) if n_threads else available_cpus()
@@ -231,6 +246,11 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     m = int(sites.size)
     if dtype not in ('float32', 'uint16'):
         raise ValueError("dtype must be 'float32' or 'uint16'")
+    if not store and betas is None:
+        raise ValueError('store=False keeps only genetic values: pass betas')
+    if not store and out is not None:
+        raise ValueError('store=False writes no fileset: out must be None')
+    betas_m = None if betas is None else _gv.as_betas(betas, m_all)
     bim = bim if bim is not None else src.bim
     ids = ids if ids is not None else src.fam
 
@@ -241,7 +261,12 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         raise ValueError('proband rows up to %d are outside the family graph (%d genotype rows): '
                          'build it with n_rows=%d' % (probands[-1], fam.n_rows, src.n))
     n = int(probands.size)
-    mu = make_mean_model(mean, freq, src, sites, freq_rows, nt)
+    casc = resolve(method)
+    if mean is None and freq is None and any(
+            'pcs' in m.requires for m in (casc.methods if isinstance(casc, Cascade) else [casc])):
+        mean = 'pc'
+    mu = make_mean_model(mean, freq, src, sites, freq_rows, nt, fam=fam, pcs=pcs,
+                         options=mean_options, log=say)
     if src.bim is not None:
         if chrom is None and 'CHR' in src.bim:
             chrom = src.bim['CHR'].to_numpy()
@@ -249,7 +274,6 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             pos = src.bim['BP'].to_numpy()
     ctx = Context(fam, probands, mu, src.n, sites, {'kinship': kinship, 'n_threads': nt}, ibd,
                   phased, pcs, chrom, pos, cm, say)
-    casc = resolve(method)
     items, assign, ms = _build_plans(casc, ctx, probands, say)
     timing = {'plan': time.time() - t0}
     n_unc = int((assign < 0).sum())
@@ -337,10 +361,20 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         return out.T
 
     # the pass
-    sink = ParSumSink(m, t_total, dtype, None if out is None else str(out) + '.par_sum.npy')
+    sink = (ParSumSink(m, t_total, dtype, None if out is None else str(out) + '.par_sum.npy')
+            if store else _gv.NullSink(m, t_total))
+    gvacc = None if betas_m is None else _gv.GVAccumulator(betas_m, sites, mu, t_total)
     need2 = any(g[0].mode == 'renormalized' or any(p.count_filled for p in g[0].plans)
                 for g in groups)
-    r_lin = max([g[0].rows.size for g in groups] + [0])
+    # the fused kernel (FI-10) applies a packed, uniform-mean group straight from the 2-bit
+    # genotypes; the NumPy path below is its reference and the fallback
+    fused = [None] * len(groups)
+    if _kernel.available(src, mu):
+        for gi, (stk, tcols) in enumerate(groups):
+            if stk.rows.size:
+                fused[gi] = _kernel.Fused(stk, tcols, stk.mode == 'centered'
+                                          and any(p.count_filled for p in stk.plans))
+    r_lin = max([g[0].rows.size for gi, g in enumerate(groups) if fused[gi] is None] + [0])
     buf = np.empty(w * r_lin, dtype=np.float32) if r_lin > 0 else None
     buf2 = np.empty(w * r_lin, dtype=np.float32) if need2 and r_lin > 0 else None
     Yb = np.empty((w, max(t_total, 1)), dtype=np.float32)
@@ -353,12 +387,17 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         mub = mu.mu_block(sl)
         Y = Yb[:b, :t_total]
         Y.fill(np.nan)
-        for stk, tcols in groups:
+        for gi, (stk, tcols) in enumerate(groups):
             r = stk.rows.size
-            if r == 0:
+            if r == 0 and mu.uniform:
                 Y[:, tcols] = (mub[:, None] * stk.scale[None, :]).astype(np.float32)
                 continue
-            D = buf[:b * r].reshape(b, r)
+            if fused[gi] is not None:
+                ta = time.time()
+                fused[gi].apply(src, cols, mub, Y, nt)
+                t_app += time.time() - ta
+                continue
+            D = buf[:b * r].reshape(b, r) if r else np.empty((b, 0), dtype=np.float32)
             ta = time.time()
             if stk.mode == 'centered' and not mu.uniform:
                 tb = ta
@@ -429,20 +468,44 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             if Mo is not None:
                 Mo[:, a + np.flatnonzero(inv)] = np.nan
                 Fa[:, a + np.flatnonzero(inv)] = np.nan
+        if gvacc is not None:
+            gvacc.update(a, Y)
         tb = time.time()
         sink.write(a, Y)
         t_wr += time.time() - tb
+    for fg in fused:
+        if fg is not None and fg.filled is not None:
+            for k, p in enumerate(fg.plans):
+                if p.count_filled and n_blocks:
+                    o0, o1 = fg.offset[k], fg.offset[k + 1]
+                    filled[p.key] = filled.get(p.key, 0) + int(fg.filled[o0:o1].sum())
     view = sink.close()
     timing.update(decode=t_dec, apply=t_app, write=t_wr, total=time.time() - t_start)
 
+    gv = gv_var = None
+    if gvacc is not None:
+        tscale = np.full(t_total, np.nan)
+        for _, p, o in lin:
+            tscale[o:o + p.n_targets] = p.scale
+        gv_t, var_t, n_nan = gvacc.finish(tau2, tscale, null_t)
+        gv, gv_var = gv_t[target], var_t[target]
+        if n_unc:
+            gv_var[target == null_t] = np.nan
+        say('genetic values: %d trait(s); %d imputed SNP cell(s) of covered targets were NaN '
+            'and add nothing' % (gvacc.k, int(n_nan[np.arange(t_total) != null_t].sum())))
+
     wm = weights.pop() if len(weights) == 1 else None
     options = {'mean_model': mu.to_dict(), 'weights': wm, 'kinship': kinship, 'dtype': dtype,
-               'block_snps': w, 'n_threads': nt}
+               'block_snps': w, 'n_threads': nt, 'store': bool(store)}
     n_by = {}
     for lab in source[source != '']:
         n_by[lab] = n_by.get(lab, 0) + 1
     diag = {'n_probands': n_by, 'n_uncovered': n_unc, 'n_blocks': n_blocks,
             'filled_cells': filled}
+    if gvacc is not None:
+        diag['gv'] = {'k': gvacc.k, 'n_sites_used': int(gvacc.valid.sum()), 'vg': gvacc.vg.tolist(),
+                      'mu_gv': gvacc.mu_gv.tolist(), 'streamed': True, 'store': bool(store),
+                      'gv_var_methods': [mth.label for mth, _, _ in lin]}
     for mth, _, p in items:
         if p.diagnostics:
             diag[mth.label] = p.diagnostics
@@ -452,9 +515,9 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         parent_status=status, mother_row=pp.mother_row, father_row=pp.father_row,
         source=source.astype(str), theta=theta, theta_perp=theta_perp, tau2=tau2,
         target_ids=tid.astype(str), pcov=pcov, n_rows=src.n, options=options,
-        target_mother=Mo, target_father=Fa)
+        target_mother=Mo, target_father=Fa, gv=gv, gv_var=gv_var)
     res.messages, res.timing, res.diagnostics = msgs, timing, diag
-    if out is not None:
+    if out is not None and store:
         write_v1(res, str(out), bim=bim, ids=ids, skip_array=True)
         say('wrote fam_impute.v1 fileset %s.*' % out)
     return res

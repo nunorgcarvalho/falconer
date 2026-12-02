@@ -406,6 +406,48 @@ def test_nodes_options_and_errors():
     assert r.dosage.shape == (0, 12)
 
 
+def test_precision_with_pc_mean_and_structure_graphs():
+    """After FI-4 and FI-6: the precision form on the PC mean equals the covariance form there
+    (the plan carries the same slots and representative rows), and it refuses a from_structure
+    graph (moment tables have no A^-1) and the realized kinship mode."""
+    from test_fam_impute_pc import demes
+    from test_fam_impute_structure import both_graphs, genotype_subset, local_pedigree
+    s = demes(300, 12, 3, 30, 0.08, seed=4, miss=0.05)
+    G = s['G']
+    n = G.shape[0]
+    mo, fa, kids = s['mo'].copy(), s['fa'].copy(), s['kids']
+    fa[kids[:3]] = -1                                       # a phantom father
+    n_lat = 4
+    mother = np.concatenate([mo, np.full(n_lat, -1)])
+    father = np.concatenate([fa, np.full(n_lat, -1)])
+    row = np.concatenate([np.arange(n), np.full(n_lat, -1)])
+    for f in range(2):                                      # two families with latent parents
+        ks = kids[3 * (f + 2):3 * (f + 3)]
+        mother[ks] = n + 2 * f
+        father[ks] = n + 2 * f + 1
+    fam = fi.FamilyGraph.from_pedigree(mother, father, row)
+    m = fi.MeanModel.pc(G, np.arange(30), fam, n_pcs=2, unrelated=s['out'], seed=1)
+    a = fi.plan(fam, 'glaive:mean=pc,degree=none', targets=kids, mean=m)
+    b = fi.plan(fam, 'glaive:mean=pc,form=precision', targets=kids, mean=m)
+    assert b.key == 'glaive[pc]' and (b.solver == 'precision').all()
+    assert np.allclose(dense_w(a, n), dense_w(b, n), atol=1e-10)
+    assert np.allclose(a.tau2, b.tau2, atol=1e-10)
+    ra = fi.impute(G, fam, 'glaive:mean=pc,degree=none', targets=kids, mean=m)
+    rb = fi.impute(G, fam, 'glaive:mean=pc,form=precision', targets=kids, mean=m)
+    assert np.allclose(np.asarray(ra.target_par_sum), np.asarray(rb.target_par_sum), atol=1e-4)
+    # structure graphs and the realized mode
+    mo, fa, sex, row = local_pedigree(11, n0=20, n_gen=3)
+    mo, fa, sex, row, nodes = genotype_subset(mo, fa, sex, row, 3, 0.75, 0.0)
+    fam, sg, _ = both_graphs(mo, fa, sex, row, nodes)
+    assert raises(NotImplementedError, fi.plan, sg, 'glaive:form=precision')
+    rng = np.random.default_rng(0)
+    p = rng.uniform(0.1, 0.9, 10)
+    Gs = rng.binomial(2, p, size=(nodes.size, p.size)).astype(float)
+    assert raises(NotImplementedError, fi.impute, Gs, fam, 'glaive:form=precision', freq=p,
+                  kinship='realized')
+    assert fi.impute(Gs, fam, 'glaive:form=precision', freq=p).source.size > 0
+
+
 if __name__ == '__main__':
     n = 0
     for name, f in list(globals().items()):

@@ -431,7 +431,7 @@ def test_mean_models_and_errors():
     r = fi.impute(G0, g, 'observed', targets=d['kids'])
     assert np.allclose(r.par_sum[:, 0], 4.0)
     # errors
-    assert raises(NotImplementedError, fi.impute, G, g, 'uaf_pop', mean='pc')
+    assert raises(ValueError, fi.impute, G, g, 'uaf_pop', mean='pc')       # uaf_pop refuses a PC mean (FI-4)
     assert raises(ValueError, fi.impute, G, g, 'uaf_pop', freq=f[:5])
     assert raises(ValueError, fi.impute, G, g, 'uaf_pop', mean='pop', freq=f)
     assert raises(ValueError, fi.impute, G, g, 'uaf_pop', sites=[0, 99])
@@ -443,7 +443,7 @@ def test_mean_models_and_errors():
     r = fi.impute(G, small, 'uaf_pop', targets=[2])
     assert r.n_rows == G.shape[0] and r.individuals.tolist() == [2]
     assert raises(ValueError, fi.impute, G, small, 'uaf_pop', targets=[5])
-    assert raises(NotImplementedError, fi.impute, G, g, 'uaf_pop', kinship='realized')
+    assert raises(ValueError, fi.impute, G, g, 'uaf_pop', kinship='bogus')
 
 
 # ---- a renormalized plan and a block method, as the method authors will write them -------------------------

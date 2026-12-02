@@ -96,6 +96,7 @@ __all__ = ['PartitionConflict', 'Partition', 'Quotient', 'Couple', 'DEFAULT_DEPT
 DEFAULT_DEPTH = 3           # great-grandparents (design section 2.1)
 DEFAULT_MIN_GAP = 13.0      # years between a parent's birth and a child's (as h2est)
 MAX_EXACT_GROUPS = 12       # canonical_key enumerates 2**k mirror images up to this k
+_DENSE_MAX = 2000           # ancestral closures up to this size use dense T (kinship)
 
 
 class PartitionConflict(ValueError):
@@ -271,40 +272,63 @@ class _Henderson:
         F = np.zeros(nc)
         D = np.ones(nc)
         bounds = np.searchsorted(lev, np.arange(int(lev.max(initial=0)) + 2))
-        T = sp.csr_matrix((0, nc))
+        self.dense = nc <= _DENSE_MAX
+        T = np.zeros((nc, nc)) if self.dense else sp.csr_matrix((0, nc))
         for L in range(len(bounds) - 1):
             a, b = int(bounds[L]), int(bounds[L + 1])
             k = b - a
             if k == 0:
                 continue
-            ident = sp.csr_matrix((np.ones(k), (np.arange(k), np.arange(a, b))), shape=(k, nc))
             pm, pf = lm[a:b], lf[a:b]
-            if L == 0:
-                Tl = ident
+            if self.dense:
+                # T_x = e_x + (T_M(x) + T_F(x)) / 2, the parents' rows already final
+                T[np.arange(a, b), np.arange(a, b)] = 1.0
+                if L > 0:
+                    for par in (pm, pf):
+                        h = np.flatnonzero(par >= 0)
+                        T[a + h, :a] += 0.5 * T[par[h], :a]
+                Tp = T
             else:
-                r = np.concatenate([np.flatnonzero(pm >= 0), np.flatnonzero(pf >= 0)])
-                c = np.concatenate([pm[pm >= 0], pf[pf >= 0]])
-                Sel = sp.csr_matrix((np.full(r.size, 0.5), (r, c)), shape=(k, a))
-                Tl = (Sel @ T[:a] + ident).tocsr()
+                ident = sp.csr_matrix((np.ones(k), (np.arange(k), np.arange(a, b))),
+                                      shape=(k, nc))
+                if L == 0:
+                    Tl = ident
+                else:
+                    r = np.concatenate([np.flatnonzero(pm >= 0), np.flatnonzero(pf >= 0)])
+                    c = np.concatenate([pm[pm >= 0], pf[pf >= 0]])
+                    Sel = sp.csr_matrix((np.full(r.size, 0.5), (r, c)), shape=(k, a))
+                    Tl = (Sel @ T[:a] + ident).tocsr()
+                Tp = T
+            if L > 0:
                 both = np.flatnonzero((pm >= 0) & (pf >= 0))
                 if both.size:
-                    X = T[pm[both]].multiply(T[pf[both]])
-                    F[a + both] = 0.5 * np.asarray(X @ D).ravel()
+                    if self.dense:
+                        X = Tp[pm[both], :a] * Tp[pf[both], :a]
+                        F[a + both] = 0.5 * (X @ D[:a])
+                    else:
+                        X = Tp[pm[both]].multiply(Tp[pf[both]])
+                        F[a + both] = 0.5 * np.asarray(X @ D).ravel()
                 Fm = np.where(pm >= 0, F[np.maximum(pm, 0)], -1.0)
                 Ff = np.where(pf >= 0, F[np.maximum(pf, 0)], -1.0)
                 D[a:b] = 1.0 - (2.0 + Fm + Ff) / 4.0
-            T = sp.vstack([T, Tl], format='csr')
+            if not self.dense:
+                T = sp.vstack([T, Tl], format='csr')
         self.T, self.D, self.F = T, D, F
 
     def rows(self, nodes):
         return self.T[self.pos[np.asarray(nodes, dtype=np.int64)]]
 
     def pairs(self, a, b):
+        if self.dense:
+            return 0.5 * ((self.rows(a) * self.rows(b)) @ self.D)
         X = self.rows(a).multiply(self.rows(b))
         return 0.5 * np.asarray(X @ self.D).ravel()
 
     def matrix(self, nodes):
+        """Kinship among nodes, a scipy csr matrix (zeros not stored)."""
         Tq = self.rows(nodes)
+        if self.dense:
+            return sp.csr_matrix(0.5 * ((Tq * self.D) @ Tq.T))
         K = (0.5 * (Tq @ sp.diags(self.D) @ Tq.T)).tocsr()
         K.eliminate_zeros()
         return K
@@ -515,6 +539,15 @@ class Partition:
     Partition(n, sex=None, birth_year=None, *, depth=3, min_gap=13.0) is "everyone unrelated".
     sex is int8 per sampled person (0 female, 1 male, -1 unknown), birth_year a float per
     person (NaN unknown).  Slots are global indices (`slot(i, path)`).
+
+    building     generators(i, j, code), identify(s, t), identify_all(pairs) (in place,
+                 PartitionConflict), with_identified(pairs) (new or None), orient(s),
+                 from_parents(mother, father, rows, ...) (a known pedigree)
+    reading      same(s, t), quotient(), relationship(i, j), pair_type(i, j, d_max),
+                 pair_types(d_max), kinship(i, j), kinship_slots(s, t), kinship_matrix()
+    couples      couples(), mirror_groups(), multiplicity(), canonical_key(), canonical(),
+                 key() (exact, labels as given)
+    output       names(iids), pedigree_table(iids, block=, pedigree=, latent=)
     """
 
     def __init__(self, n, sex=None, birth_year=None, *, depth=DEFAULT_DEPTH,
@@ -675,7 +708,12 @@ class Partition:
 
     def _build_quotient(self):
         L = self._L
-        roots = np.fromiter((self.find(s) for s in range(L.N)), dtype=np.int64, count=L.N)
+        roots = np.asarray(self._parent, dtype=np.int64)
+        while True:                                   # pointer jumping to the roots
+            nxt = roots[roots]
+            if np.array_equal(nxt, roots):
+                break
+            roots = nxt
         uniq, first, inv = np.unique(roots, return_index=True, return_inverse=True)
         order = np.argsort(first, kind='stable')
         rank = np.empty(uniq.size, dtype=np.int64)
@@ -1065,17 +1103,16 @@ class Partition:
 
     def pedigree_table(self, iids=None, *, block=0, pedigree=0, latent='used'):
         """This hypothesis as rows of the schema table 'pedigrees'.  latent='used' lists the
-        sampled people, their parents, and every latent person at or below a common ancestor
-        of two sampled people (the people the hypothesis says something about); 'all' lists
-        every class.  A parent that is not listed is written ''."""
+        sampled people, their parents, and every latent person at or below one with two or
+        more children (where lines of descent branch: the people the hypothesis says something
+        about); 'all' lists every class.  A parent that is not listed is written ''."""
         q = self.quotient()
         names = self.names(iids)
         if latent == 'used':
-            trees = q.cls.reshape(self.n, self.S)
-            count = np.zeros(q.n_classes, dtype=np.int64)
-            for i in range(self.n):
-                count[np.unique(trees[i])] += 1
-            below = count > 1                       # at or below a common ancestor
+            kids = np.zeros(q.n_classes, dtype=np.int64)
+            for par in (q.mother, q.father):
+                np.add.at(kids, par[par >= 0], 1)
+            below = kids > 1                        # at or below a branching person
             for c in np.argsort(q.level, kind='stable'):
                 for par in (q.mother[c], q.father[c]):
                     if par >= 0 and below[par]:

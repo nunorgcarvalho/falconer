@@ -11,6 +11,16 @@ and the per-degree rates $r_d$, enrichments $e_R$, age parameters and nuisance p
 learned by `learn.fit` (the EM of section 3.1) unless set by the user.  'CX' has no density and
 is not scored.
 
+Degree classes.  A class 'deg{d}' gathers member types $m$ (`priors.degree_members`) whose
+segment counts and lengths differ, so its joint with the pair's ages is the mixture of
+products $\\sum_m N_m\\, g_m(\\Delta)\\, f_m(t)$, not the product of an age mixture and a
+genetic mixture with separate weights.  The prior keeps $N_d\\, g_d(\\Delta) = \\sum_m N_m\\,
+g_m(\\Delta)$ and the class's log likelihood is $\\log \\sum_m \\pi_m(\\Delta) f_m(t)$ with
+pair-specific weights $\\pi_m(\\Delta) \\propto N_m\\, g_m(\\Delta)$ (`member_log_weights`): in a
+one-generation recruitment window a degree-5 pair is a second cousin, not a first cousin twice
+removed, and its sharing is scored as such.  Members the library was not fitted on take the
+fitted member with the same meioses and common ancestors (`member_map`).
+
 Listed pairs only.  The rows are the pairs the tool listed.  Conditioning on being listed is
 exact for them: $P(R \\mid \\text{listed}, t) \\propto P(R)\\,P(\\text{listed} \\mid R)\\,
 f(t \\mid R, \\text{listed})$ and the library's `loglik` is the last two factors.  So the rates
@@ -37,7 +47,8 @@ independent, so layer 1 scores the rows of one profile: by default the richest p
 ('segments' > 'king_seg' > 'king_kin').
 
 Public names: PairData, Background, PairResult, infer_pairs, type_space, loglik_matrix,
-prior_matrix, absent_logp, truth_class, distant_count_shape.
+prior_matrix, absent_logp, truth_class, distant_count_shape, member_map, member_log_weights,
+class_member_logliks, mix_class_columns.
 """
 import math
 from dataclasses import dataclass, field, replace
@@ -52,7 +63,8 @@ from . import types as T
 
 __all__ = ['PairData', 'Background', 'PairResult', 'infer_pairs', 'type_space',
            'loglik_matrix', 'prior_matrix', 'absent_logp', 'truth_class', 'D_MAX_DEFAULT',
-           'distant_count_shape']
+           'distant_count_shape', 'member_map', 'member_log_weights', 'class_member_logliks',
+           'mix_class_columns']
 
 D_MAX_DEFAULT = {'segments': 6, 'king_seg': 4, 'king_kin': 4}
 IBD2_SD_FLOOR = 5e-4         # smallest learned half-normal scale of IBD2 at zero
@@ -90,6 +102,9 @@ class PairData:
     window          (lo, hi): the recruitment window of birth years (observed range, with
                     half a year on each side for years of birth)
     n_people        number of people in the universe (or individuals)
+    ages_known      False when nobody in the cohort has a birth year: there is no $h$ to
+                    average over, and the age factor of the prior is left out (constant
+                    across types) rather than evaluated at a placeholder
     """
     id1: np.ndarray
     id2: np.ndarray
@@ -107,6 +122,7 @@ class PairData:
     hist: tuple
     window: tuple
     n_people: int
+    ages_known: bool = True
 
     @property
     def n(self):
@@ -156,13 +172,13 @@ class PairData:
             hist = (grid, cnt / cnt.sum())
             window = (lo - 0.5, hi + 0.5)
         else:
-            hist = (np.array([0.0]), np.array([1.0]))
+            hist = (np.array([0.0]), np.array([1.0]))     # placeholder; ages_known False
             window = (-np.inf, np.inf)
         n_people = len(inp.universe['iid']) if inp.universe is not None else len(iid)
         return cls(id1=id1, id2=id2, row1=row1, row2=row2, stats=st, b1=by[row1], b2=by[row2],
                    sex1=sex[row1], sex2=sex[row2], extra_var=bsd[row1] ** 2 + bsd[row2] ** 2,
                    key=profile, profile=ep, kind=kind, hist=hist, window=window,
-                   n_people=n_people)
+                   n_people=n_people, ages_known=bool(yrs.size))
 
     def subset(self, rows):
         """A PairData of some rows."""
@@ -171,7 +187,8 @@ class PairData:
                                                   'sex1', 'sex2', 'extra_var')}
         return PairData(stats={s: v[rows] for s, v in self.stats.items()}, key=self.key,
                         profile=self.profile, kind=self.kind, hist=self.hist,
-                        window=self.window, n_people=self.n_people, **kw)
+                        window=self.window, n_people=self.n_people,
+                        ages_known=self.ages_known, **kw)
 
 
 def type_space(lib, d_max):
@@ -455,12 +472,22 @@ def _zt_poisson_lambda(mbar):
 
 # ---- matrices -------------------------------------------------------------------------------
 
-def loglik_matrix(pd, codes, lib, nuisance=None, background=None):
+def loglik_matrix(pd, codes, lib, nuisance=None, background=None, ages=None):
     """(n, K) log likelihoods of the rows under each code (canonical columns computed once;
-    'UN' from the library when it has one, else from `background`)."""
+    'UN' from the library when it has one, else from `background`).
+
+    With `ages` (an `ages.Ages`), a degree class whose library density is a mixture over
+    member types is scored as that mixture with each pair's own weights
+    (`member_log_weights`), $\\log \\sum_m \\pi_{ijm} f_m(t_{ij})$, so that with the prior
+    matrix's $N_d\\, g_d(\\Delta_{ij})$ the pair's joint is the mixture of products
+    $\\sum_m N_m\\, g_m(\\Delta_{ij})\\, f_m(t_{ij})$.  Without, the library's own (equal)
+    weights."""
     out = np.zeros((pd.n, len(codes)))
     canon = {}
+    mixed = class_member_logliks(pd, codes, lib, nuisance) if ages is not None else {}
     for q, c in enumerate(codes):
+        if q in mixed:
+            continue
         if c == T.UNRELATED and not lib.has(c):
             if background is None:
                 raise ValueError('a background model is needed for UN with library %s' % lib.name)
@@ -472,18 +499,94 @@ def loglik_matrix(pd, codes, lib, nuisance=None, background=None):
         L = lib.loglik(pd.stats, cc, nuisance)
         for k, c in enumerate(cc):
             out[:, canon[c]] = L[:, [k]]
+    if mixed:
+        mix_class_columns(out, pd, codes, lib, ages, mixed)
     return out
+
+
+def member_map(lib, code):
+    """[(member, columns)] for a degree class: each member type of the prior
+    (`priors.degree_members`, both orientations, lineal types included) with the columns of
+    `library.Library.members(code)` whose density it takes: its own canonical code where the
+    library has it, else the fitted member with the same number of meioses ($u + v$) and of
+    common ancestors ($a$), the one nearest in $|u - v|$; else every column (the class's
+    mixture, equal weights)."""
+    lm = list(lib.members(code))
+    parsed = [T.parse_code(c) for c in lm]
+    out = []
+    for m in P.degree_members(T.get_type(code).degree):
+        c = Lb.canonical(m)
+        if c in lm:
+            out.append((m, [lm.index(c)]))
+            continue
+        u, v, a = T.parse_code(c)
+        near = [(abs((x - y) - (u - v)), k) for k, (x, y, z) in enumerate(parsed)
+                if x + y == u + v and z == a]
+        out.append((m, [min(near)[1]] if near else list(range(len(lm)))))
+    return out
+
+
+def member_log_weights(pd, code, lib, ages):
+    """(n, M) log weights of a degree class's library members for each row:
+    $\\pi_{ijm} = N_m\\, g_m(\\Delta_{ij}) / \\sum_{m'} N_{m'}\\, g_{m'}(\\Delta_{ij})$ summed over
+    the prior's members that take column m (`member_map`), with $N_m$ from
+    `priors.n_relatives` and $g_m$ the member's birth-year gap density with unknown sexes along
+    the path (`ages.Ages.log_density_pairs`, averaged over the cohort's birth years where an
+    age is missing).  In a one-generation recruitment window nearly every degree-5 pair of
+    the cohort is a second cousin, and the age gap says so."""
+    mm = member_map(lib, code)
+    M = len(lib.members(code))
+    unk = np.full(pd.n, -1, dtype=np.int8)
+    acc = [[] for _ in range(M)]
+    for m, cols in mm:
+        s = np.full(pd.n, math.log(P.n_relatives(m, ages.family)) - math.log(len(cols)))
+        if pd.ages_known:                # else the members' expected counts alone
+            s = s + ages.log_density_pairs(m, pd.b1, pd.b2, unk, unk, pd.extra_var, pd.hist)
+        s = np.where(np.isfinite(s), s, -np.inf)
+        for k in cols:
+            acc[k].append(s)
+    lw = np.array([special.logsumexp(np.array(a), axis=0) if a else np.full(pd.n, -np.inf)
+                   for a in acc]).T
+    z = special.logsumexp(lw, axis=1, keepdims=True)
+    bad = ~np.isfinite(z[:, 0])
+    out = lw - np.where(bad[:, None], 0.0, z)
+    if bad.any():                        # no usable age density: the library's own weights
+        out[bad] = -math.log(M)
+    return out
+
+
+def class_member_logliks(pd, codes, lib, nuisance=None):
+    """{column: (n, M) member log likelihoods} for the codes that are degree classes with
+    more than one member in the library (`library.Library.member_loglik`)."""
+    out = {}
+    for q, c in enumerate(codes):
+        if T.is_degree_class(c) and lib.has(c) and len(lib.members(c)) > 1:
+            out[q] = lib.member_loglik(pd.stats, c, nuisance)[1]
+    return out
+
+
+def mix_class_columns(L, pd, codes, lib, ages, member_ll):
+    """Set the degree-class columns of L (n, K) to their age-weighted member mixtures, from
+    `class_member_logliks`; in place, returns L."""
+    for q, Lm in member_ll.items():
+        lw = member_log_weights(pd, codes[q], lib, ages)
+        L[:, q] = special.logsumexp(Lm + lw, axis=1)
+    return L
 
 
 def prior_matrix(pd, codes, ages):
     """(n, K) $\\log N_R + \\log g_R(\\Delta)$ per row and code ('UN': 0), with missing ages
-    averaged over the cohort's birth years."""
+    averaged over the cohort's birth years.  When nobody in the cohort has a birth year
+    (`PairData.ages_known` False) there is no distribution to average over and the age factor
+    is left out: $\\log N_R$ alone."""
     out = np.zeros((pd.n, len(codes)))
     for q, c in enumerate(codes):
         if c == T.UNRELATED:
             continue
-        lg = ages.log_density_pairs(c, pd.b1, pd.b2, pd.sex1, pd.sex2, pd.extra_var, pd.hist)
-        out[:, q] = math.log(P.n_relatives(c, ages.family)) + lg
+        out[:, q] = math.log(P.n_relatives(c, ages.family))
+        if pd.ages_known:
+            out[:, q] += ages.log_density_pairs(c, pd.b1, pd.b2, pd.sex1, pd.sex2,
+                                                pd.extra_var, pd.hist)
     return out
 
 
@@ -525,7 +628,8 @@ class PairResult:
     codes       list of the scored codes (columns)
     data        the PairData scored
     post        (n, K) posterior probabilities
-    loglik      (n, K) log likelihoods; logprior (n, K) normalized log prior
+    loglik      (n, K) log likelihoods (a degree class's is its members' mixture with the
+                pair's own age weights, `loglik_matrix`); logprior (n, K) normalized log prior
     params      the learned / default / user `learn.SampleParams`
     history     list of dicts per EM iteration (marginal log likelihood, rates, ...)
     library     the Library used
@@ -595,7 +699,7 @@ def _library_rule(rule):
 
 
 def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, library=None,
-                n_iter=30, tol=1e-6, verbose=False):
+                n_iter=30, tol=1e-6, verbose=False, age_weighted_classes=True):
     """Layer-1 pair posteriors with the sample's parameters learned by EM.
 
     Parameters
@@ -616,6 +720,10 @@ def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, libra
         'nuisance': {...}, 'background': {...}}.
     library : Library, optional
         Default `library.load(profile)`.
+    age_weighted_classes : bool
+        Score each degree class as the mixture of its member types weighted by their expected
+        counts and the pair's birth-year gap (default; see the module notes); False uses the
+        library's equal weights over members, independent of the gap.
 
     Returns
     -------
@@ -633,6 +741,7 @@ def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, libra
     if params:
         user.update(params)
     sp, post, L, lp, hist = Le.fit(pd, lib, codes, user=user, learn=learn, n_iter=n_iter,
-                                   tol=tol, d_max=d_max, verbose=verbose)
+                                   tol=tol, d_max=d_max, verbose=verbose,
+                                   age_weighted_classes=age_weighted_classes)
     return PairResult(codes=codes, data=pd, post=post, loglik=L, logprior=lp, params=sp,
                       history=hist, library=lib)

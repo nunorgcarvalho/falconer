@@ -1,7 +1,9 @@
 """The sample's own parameters, learned by EM over the pair posteriors (design sections 2.4,
 3.1 and 4.2).
 
-E step: the layer-1 posteriors (`pairs`).  M step, each value shrinking toward its default
+E step: the layer-1 posteriors (`pairs`), with each degree class scored as the mixture of
+its member types weighted by their expected counts and the pair's birth-year gap
+(`pairs.loglik_matrix`), reweighted whenever the age parameters change.  M step, each value shrinking toward its default
 with a stated pseudo-count, and never touching a value the user set:
 
 * **rates per degree** $r_d$ (and $r_{UN}$).  The prior of type $R$ for pair $ij$ is
@@ -326,10 +328,26 @@ def _initial_nuisance(lib, pd, d_max, kind):
     return nu
 
 
+def _loglik(pd, codes, lib, sp, ages, age_weighted=True):
+    """(L, Lm): the (n, K) log likelihood matrix, degree classes scored as their
+    age-weighted member mixtures (`pairs.loglik_matrix`), and the classes' member log
+    likelihoods {column: (n, M)}, kept so that new age parameters only reweight them."""
+    from . import pairs as Pa
+    Lm = Pa.class_member_logliks(pd, codes, lib, sp.nuisance) if age_weighted else {}
+    rest = [q for q in range(len(codes)) if q not in Lm]
+    L = np.zeros((pd.n, len(codes)))
+    if rest:
+        L[:, rest] = Pa.loglik_matrix(pd, [codes[q] for q in rest], lib, sp.nuisance,
+                                      sp.background)
+    Pa.mix_class_columns(L, pd, codes, lib, ages, Lm)
+    return np.where(np.isfinite(L), L, -1e6), Lm
+
+
 def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, verbose=False,
-        c_r=1.0, c_e=20.0, age_pseudo=10.0):
+        c_r=1.0, c_e=20.0, age_pseudo=10.0, age_weighted_classes=True):
     """Run the EM.  Returns (SampleParams, posterior (n, K), loglik (n, K), normalized log
-    prior (n, K), history)."""
+    prior (n, K), history).  `age_weighted_classes` False scores degree classes with the
+    library's equal member weights (`pairs.infer_pairs`)."""
     from . import pairs as Pa
     if learn is True:
         learn = set(KINDS)
@@ -363,8 +381,7 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
     S0 = Pa.prior_matrix(pd, codes, ages)
     S0 = np.where(np.isfinite(S0), S0, -1e3)
     q_un = codes.index(T.UNRELATED) if T.UNRELATED in codes else None
-    L = Pa.loglik_matrix(pd, codes, lib, sp.nuisance, sp.background)
-    L = np.where(np.isfinite(L), L, -1e6)
+    L, Lm = _loglik(pd, codes, lib, sp, ages, age_weighted_classes)
     history = []
     prev = -np.inf
     for it in range(int(n_iter) + 1):
@@ -388,13 +405,16 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
                 ages = A.Ages(sp.ages, sp.family)
                 S0 = Pa.prior_matrix(pd, codes, ages)
                 S0 = np.where(np.isfinite(S0), S0, -1e3)
+                if Lm:
+                    cls = list(Lm)
+                    Pa.mix_class_columns(L, pd, codes, lib, ages, Lm)
+                    L[:, cls] = np.where(np.isfinite(L[:, cls]), L[:, cls], -1e6)
         if 'nuisance' in learn:
             old = dict(sp.nuisance)
             sp = _update_nuisance(sp, pd, lib, codes, gamma, fixed, kind)
             if any(abs(sp.nuisance[k] - old[k]) > 1e-9 * max(abs(old[k]), 1e-12)
                    for k in old):
-                L = Pa.loglik_matrix(pd, codes, lib, sp.nuisance, sp.background)
-                L = np.where(np.isfinite(L), L, -1e6)
+                L, Lm = _loglik(pd, codes, lib, sp, ages, age_weighted_classes)
         if 'background' in learn and sp.background is not None and 'background' not in fixed:
             sp.background = sp.background.fit(pd.stats, gamma[:, q_un])
             sp.provenance['background'] = 'learned (%.0f)' % gamma[:, q_un].sum()

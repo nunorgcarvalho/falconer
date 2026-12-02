@@ -35,7 +35,10 @@ Densities.  With $k = (k_0, k_1, k_2)$ the identity coefficients and $\\phi$ the
   $L = G\\,\\mathrm{ibd1}$ ($G$ the map length in cM) exceeds $n\\,t_{\\min}$ by a gamma variable,
   $L - n\\,t_{\\min} \\mid n \\sim \\Gamma(\\text{shape } \\kappa_m n, \\text{scale } \\theta_m)$:
   $f(n, \\mathrm{ibd1}) = \\sum_m w_m\\, P_m(n)\\, G\\, g_m(G\\,\\mathrm{ibd1} - n t_{\\min})$ in density
-  units of ibd1.
+  units of ibd1.  The equal weights $w_m$ are the library's own and what `loglik` uses;
+  `member_loglik` gives each member's density $f_m$ alone, which the inference layer mixes
+  with pair-specific weights (`pairs.loglik_matrix`: the members' expected counts times their
+  birth-year gap densities, so that a pair's age gap selects the member).
 * in `king_seg` and `king_kin` every type, degree classes included, is normal (with the
   half-normal factors above); `king_kin` also has 'UN'.
 
@@ -510,7 +513,8 @@ class Library:
         return mean, var
 
     # -- the count model of degree classes ------------------------------------------------------
-    # An equal mixture over member types m of P_m(n) Gamma(L - n t; kappa_m n, theta_m).
+    # A mixture over member types m of P_m(n) Gamma(L - n t; kappa_m n, theta_m), with the
+    # stored equal weights in `loglik` and pair-specific ones from `member_loglik`.
 
     def _comp_extra_var(self, c, nu):
         """Variance beyond Poisson of one component: lambda^2 (1/size + Var f)."""
@@ -526,11 +530,6 @@ class Library:
         r = lam * lam / extra
         return stats.nbinom(r, r / (r + lam))
 
-    def _count_logpmf(self, cm, n, nu):
-        n = np.asarray(n, dtype=float)
-        return special.logsumexp([math.log(c['weight']) + self._comp_dist(c, nu).logpmf(n)
-                                  for c in cm['components']], axis=0)
-
     def _count_cdf(self, cm, n, nu):
         n = np.asarray(n, dtype=float)
         return sum(c['weight'] * self._comp_dist(c, nu).cdf(n) for c in cm['components'])
@@ -544,11 +543,6 @@ class Library:
         out[ok] = (stats.gamma.logpdf(ex[ok], c['shape_mult'] * n[ok], scale=c['scale_cm'])
                    + math.log(g))
         return out
-
-    def _joint_terms(self, cm, n, ibd1, nu):
-        """(components, ...) log w_m + log P_m(n) + log g_m(length | n)."""
-        return np.array([math.log(c['weight']) + self._comp_dist(c, nu).logpmf(n)
-                         + self._comp_length_logpdf(cm, c, n, ibd1) for c in cm['components']])
 
     def loglik(self, data, codes=None, nuisance=None):
         """Log likelihood of each pair under each type.
@@ -571,6 +565,14 @@ class Library:
         """
         codes = list(self.codes if codes is None else codes)
         nu = self._nuis(nuisance)
+        X, obs = self._matrix(data)
+        out = np.zeros((X.shape[0], len(codes)))
+        for q, code in enumerate(codes):
+            out[:, q] = self._loglik_one(self._entry(code), X, obs, nu)
+        return out
+
+    def _matrix(self, data):
+        """(X, observed) of the profile's statistics, (n, len(stats)), NaN where absent."""
         n = None
         cols = {}
         for s in self.stats:
@@ -583,11 +585,7 @@ class Library:
             n = len(next(iter(data.values()))) if data else 0
         X = np.column_stack([cols.get(s, np.full(n, np.nan)) for s in self.stats]) if n else \
             np.zeros((0, len(self.stats)))
-        obs = ~np.isnan(X)
-        out = np.zeros((n, len(codes)))
-        for q, code in enumerate(codes):
-            out[:, q] = self._loglik_one(self._entry(code), X, obs, nu)
-        return out
+        return X, ~np.isnan(X)
 
     def _loglik_one(self, e, X, obs, nu):
         n = X.shape[0]
@@ -618,34 +616,81 @@ class Library:
         return out
 
     def _loglik_count_model(self, cm, e, X, obs, idx, nu):
+        lw = np.log([c['weight'] for c in cm['components']])
+        return special.logsumexp(self._member_terms(cm, X, obs, idx, nu) + lw[:, None], axis=0)
+
+    def _member_terms(self, cm, X, obs, idx, nu):
+        """(M, n) log densities of the count model's components (one per member type),
+        without their weights, with the count or the length marginalized where absent and
+        $\\log(1 - P_m(0))$ for a row with neither."""
         qn, ql = idx[cm['stat']], idx[cm['length']]
         has_n, has_l = obs[:, qn], obs[:, ql]
-        out = np.zeros(X.shape[0])
+        comps = cm['components']
+        out = np.zeros((len(comps), X.shape[0]))
+        dists = [self._comp_dist(c, nu) for c in comps]
         both = has_n & has_l
         if both.any():
             nn, ll = np.rint(X[both, qn]), X[both, ql]
-            v = special.logsumexp(self._joint_terms(cm, nn, ll, nu), axis=0)
+            v = np.array([d.logpmf(nn) + self._comp_length_logpdf(cm, c, nn, ll)
+                          for c, d in zip(comps, dists)])
             zero = (nn == 0) & (ll <= 0)
-            v[zero] = self._count_logpmf(cm, np.zeros(zero.sum()), nu)
-            out[both] = v
+            if zero.any():
+                v[:, zero] = np.array([d.logpmf(0.0) for d in dists])[:, None]
+            out[:, both] = v
         only_n = has_n & ~has_l
         if only_n.any():
-            out[only_n] = self._count_logpmf(cm, np.rint(X[only_n, qn]), nu)
+            nn = np.rint(X[only_n, qn])
+            out[:, only_n] = np.array([d.logpmf(nn) for d in dists])
         only_l = has_l & ~has_n
         if only_l.any():
             ll = X[only_l, ql]
             hi = max(int(c['mean'] + 12 * math.sqrt(c['mean'] + self._comp_extra_var(c, nu)) + 30)
-                     for c in cm['components'])
+                     for c in comps)
             ks = np.arange(1, hi + 1, dtype=float)
             kk = np.broadcast_to(ks, (ll.size, ks.size)).copy()
             lb = np.broadcast_to(ll[:, None], (ll.size, ks.size)).copy()
-            v = special.logsumexp(self._joint_terms(cm, kk, lb, nu), axis=(0, 2))
+            v = np.array([special.logsumexp(d.logpmf(kk) + self._comp_length_logpdf(cm, c, kk, lb),
+                                            axis=1) for c, d in zip(comps, dists)])
             zero = ll <= 0
-            v[zero] = self._count_logpmf(cm, np.zeros(zero.sum()), nu)
-            out[only_l] = v
+            if zero.any():
+                v[:, zero] = np.array([d.logpmf(0.0) for d in dists])[:, None]
+            out[:, only_l] = v
         none = ~has_n & ~has_l
-        out[none] = math.log(max(self.p_listed(e['code'], nu), 1e-300))
+        if none.any():
+            out[:, none] = np.array([math.log(max(float(d.sf(0.0)), 1e-300))
+                                     for d in dists])[:, None]
         return out
+
+    def members(self, code):
+        """The member types of a type's density: for a degree class with a count model, the
+        canonical codes of its components in order; otherwise the type itself (one density
+        for every member)."""
+        e = self._entry(code)
+        cm = e.get('count_model')
+        if cm:
+            return tuple(c['member'] for c in cm['components'])
+        return (e['code'],)
+
+    def member_loglik(self, data, code, nuisance=None):
+        """Log likelihood of each pair under each member type of a type (`members`).
+
+        For a degree class with a count model, column m is the class's density with its
+        mixture over members replaced by member m alone, so that
+        `loglik(code)` $= \\log \\sum_m w_m \\exp(\\text{column}_m)$ with the stored weights
+        $w_m$; `pairs.loglik_matrix` mixes the columns with pair-specific weights instead.
+        For any other type, one column equal to `loglik(code)`.
+
+        Returns (members, (n, M) float array)."""
+        e = self._entry(code)
+        cm = e.get('count_model')
+        if not cm:
+            return self.members(code), self.loglik(data, [code], nuisance)
+        nu = self._nuis(nuisance)
+        X, obs = self._matrix(data)
+        idx = {s: q for q, s in enumerate(self.stats)}
+        common = self._loglik_one(dict(e, count_model=None, p_listed=1.0), X, obs, nu)
+        terms = self._member_terms(cm, X, obs, idx, nu)
+        return self.members(code), (terms + common[None, :]).T
 
     # -- probability integral transforms ------------------------------------------------------
 

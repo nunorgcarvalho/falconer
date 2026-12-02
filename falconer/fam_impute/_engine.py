@@ -37,6 +37,7 @@ import scipy.sparse as sp
 from .. import grm as _grm
 from ..threads import available_cpus
 from . import _fill
+from . import _gv
 from ._freq import make_mean_model
 from ._plan import stack_plans
 from ._registry import Cascade, Context, resolve
@@ -167,7 +168,7 @@ def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None, ibd
 def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, freq_rows=None,
            sites=None, block_snps=None, out=None, dtype='float32', n_threads=1, log=None,
            ids=None, bim=None, ibd=None, phased=None, pcs=None, chrom=None, pos=None, cm=None,
-           kinship='expected', per_parent=False):
+           kinship='expected', per_parent=False, betas=None, store=True):
     """Impute the parental sums of probands from their family (design 10.1).
 
     geno      genotypes as in falconer.grm.build: a falconer.geno.Bed, a (packed, n) tuple,
@@ -204,6 +205,12 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     per_parent  ask block methods for per-parent values: `target_mother` / `target_father`
               of the result (in memory, float32, never written to the fileset), NaN for the
               targets whose method gives only the sum (linear methods, for now)
+    betas     effects (n_snps_of_geno,) or (n_snps_of_geno, k): the imputed parental genetic
+              values $\\sum_j\\beta_j \\hat S_j$ (parental-sum scale) are accumulated block by
+              block for any method and returned in `gv` (n_o, k), with `gv_var` for linear
+              methods (design section 7, `_gv`)
+    store     False: do not keep the imputed values, only the genetic values (needs betas); the
+              result's `par_sum` is then a NaN placeholder and no fileset is written
 
     Probands that no method covers get NaN and `source == ''`.  Returns a FamImputeResult."""
     t_start = time.time()
@@ -231,6 +238,11 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     m = int(sites.size)
     if dtype not in ('float32', 'uint16'):
         raise ValueError("dtype must be 'float32' or 'uint16'")
+    if not store and betas is None:
+        raise ValueError('store=False keeps only genetic values: pass betas')
+    if not store and out is not None:
+        raise ValueError('store=False writes no fileset: out must be None')
+    betas_m = None if betas is None else _gv.as_betas(betas, m_all)
     bim = bim if bim is not None else src.bim
     ids = ids if ids is not None else src.fam
 
@@ -337,7 +349,9 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         return out.T
 
     # the pass
-    sink = ParSumSink(m, t_total, dtype, None if out is None else str(out) + '.par_sum.npy')
+    sink = (ParSumSink(m, t_total, dtype, None if out is None else str(out) + '.par_sum.npy')
+            if store else _gv.NullSink(m, t_total))
+    gvacc = None if betas_m is None else _gv.GVAccumulator(betas_m, sites, mu, t_total)
     need2 = any(g[0].mode == 'renormalized' or any(p.count_filled for p in g[0].plans)
                 for g in groups)
     r_lin = max([g[0].rows.size for g in groups] + [0])
@@ -429,20 +443,38 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             if Mo is not None:
                 Mo[:, a + np.flatnonzero(inv)] = np.nan
                 Fa[:, a + np.flatnonzero(inv)] = np.nan
+        if gvacc is not None:
+            gvacc.update(a, Y)
         tb = time.time()
         sink.write(a, Y)
         t_wr += time.time() - tb
     view = sink.close()
     timing.update(decode=t_dec, apply=t_app, write=t_wr, total=time.time() - t_start)
 
+    gv = gv_var = None
+    if gvacc is not None:
+        tscale = np.full(t_total, np.nan)
+        for _, p, o in lin:
+            tscale[o:o + p.n_targets] = p.scale
+        gv_t, var_t, n_nan = gvacc.finish(tau2, tscale, null_t)
+        gv, gv_var = gv_t[target], var_t[target]
+        if n_unc:
+            gv_var[target == null_t] = np.nan
+        say('genetic values: %d trait(s); %d imputed SNP cell(s) of covered targets were NaN '
+            'and add nothing' % (gvacc.k, int(n_nan[np.arange(t_total) != null_t].sum())))
+
     wm = weights.pop() if len(weights) == 1 else None
     options = {'mean_model': mu.to_dict(), 'weights': wm, 'kinship': kinship, 'dtype': dtype,
-               'block_snps': w, 'n_threads': nt}
+               'block_snps': w, 'n_threads': nt, 'store': bool(store)}
     n_by = {}
     for lab in source[source != '']:
         n_by[lab] = n_by.get(lab, 0) + 1
     diag = {'n_probands': n_by, 'n_uncovered': n_unc, 'n_blocks': n_blocks,
             'filled_cells': filled}
+    if gvacc is not None:
+        diag['gv'] = {'k': gvacc.k, 'n_sites_used': int(gvacc.valid.sum()), 'vg': gvacc.vg.tolist(),
+                      'mu_gv': gvacc.mu_gv.tolist(), 'streamed': True, 'store': bool(store),
+                      'gv_var_methods': [mth.label for mth, _, _ in lin]}
     for mth, _, p in items:
         if p.diagnostics:
             diag[mth.label] = p.diagnostics
@@ -452,9 +484,9 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         parent_status=status, mother_row=pp.mother_row, father_row=pp.father_row,
         source=source.astype(str), theta=theta, theta_perp=theta_perp, tau2=tau2,
         target_ids=tid.astype(str), pcov=pcov, n_rows=src.n, options=options,
-        target_mother=Mo, target_father=Fa)
+        target_mother=Mo, target_father=Fa, gv=gv, gv_var=gv_var)
     res.messages, res.timing, res.diagnostics = msgs, timing, diag
-    if out is not None:
+    if out is not None and store:
         write_v1(res, str(out), bim=bim, ids=ids, skip_array=True)
         say('wrote fam_impute.v1 fileset %s.*' % out)
     return res

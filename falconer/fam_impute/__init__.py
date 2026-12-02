@@ -42,6 +42,7 @@ from ._registry import (Method, Context, Coverage, Cascade, register, register_c
 from . import _registry
 from ._sink import read_v1, write_v1, FixedPointView, encode_u16, decode_u16  # noqa: F401
 from ._engine import impute, plan, Block  # noqa: F401
+from ._gv import genetic_values, pgs, PGS, GeneticValues  # noqa: F401
 from ._gaussian import GaussianPlan, covariance_plan, THETA_PERP_CLASSES  # noqa: F401
 from ._ensemble import FamilyEnsemble  # noqa: F401
 from . import _fill  # noqa: F401

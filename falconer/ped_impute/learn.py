@@ -1,0 +1,383 @@
+"""The sample's own parameters, learned by EM over the pair posteriors (design sections 2.4,
+3.1 and 4.2).
+
+E step: the layer-1 posteriors (`pairs`).  M step, each value shrinking toward its default
+with a stated pseudo-count, and never touching a value the user set:
+
+* **rates per degree** $r_d$ (and $r_{UN}$).  The prior of type $R$ for pair $ij$ is
+  $\\pi_{ijR} = r_{d(R)} e_R s_{ijR} / Z_{ij}$ with $s_{ijR} = N_R g_R(\\Delta_{ij})$ fixed.
+  With expected counts $n_R = \\sum_{ij} \\gamma_{ijR}$ and exposures
+  $E_R = \\sum_{ij} s_{ijR} / Z_{ij}$, the update is the fixed point
+  $r_d = (n_d + c_r) / (\\sum_{R \\in d} e_R E_R + c_r / \\bar r)$, which shrinks each degree's
+  rate toward the common rate $\\bar r$ (the demographic model's split between degrees);
+  $r_{UN}$ is not shrunk.  Default pseudo-count $c_r = 1$.
+* **enrichments** $e_R$ per explicit type in a degree with several types:
+  $e_R = (n_R + c_e) / (r_d E_R + c_e)$, a Gamma$(c_e, c_e)$ prior with mean 1; default
+  $c_e = 20$ pairs.  Degree classes and 'UN' keep $e = 1$.
+* **age parameters** from pairs whose posterior for parent-offspring or full sibling exceeds
+  0.99: the density of $b_j$ given $b_i$ and the recruitment window (`ages.Ages.
+  log_density_window`; a window keeps only close parent-offspring pairs, which would bias a
+  plain average), maximized over $(\\mu_f, \\mu_m, \\log\\sigma_G, \\log\\sigma_S)$ with a normal
+  prior at the defaults (SD 3 years for the means, 0.3 for the log SDs, at the default
+  `age_pseudo` = 10; its precision scales with `age_pseudo`).
+* **nuisance parameters** of the library (`LEARNABLE`), one at a time by bounded 1-D
+  maximization of the expected complete log likelihood plus a weak normal prior at the
+  default; `ratio_fm` is never learned (1 in simulation, set about 1.6 for real data).
+* **background** ('UN' for segment profiles): weighted moments (`pairs.Background.fit`).
+
+Provenance of every value: 'default', 'learned (n)' with n the effective number of pairs
+behind it, or 'user'.
+
+Public names: SampleParams, LEARNABLE, fit.
+"""
+import math
+from dataclasses import dataclass, field, replace
+
+import numpy as np
+from scipy import optimize, special
+
+from . import ages as A
+from . import priors as P
+from . import types as T
+
+__all__ = ['SampleParams', 'LEARNABLE', 'fit']
+
+# nuisance parameters learned per library: name -> (transform, prior sd on that scale, bounds)
+LEARNABLE = {
+    'segments': {'ibd2_zero_sd': ('log', 2.0, (1e-5, 0.05))},
+    'king_seg': {'ibd2_zero_sd': ('log', 2.0, (1e-5, 0.05)),
+                 'ibd2_scale': ('log', 0.5, (0.3, 3.0))},
+    'king_kin': {'kinship_bias': ('id', 0.02, (-0.05, 0.05)),
+                 'ibs0_scale': ('log', 0.5, (0.01, 0.5)),
+                 'noise_scale': ('log', 1.0, (0.1, 10.0)),
+                 'ibs0_floor_sd': ('log', 2.0, (1e-5, 0.02))},
+}
+KINDS = ('rates', 'enrich', 'ages', 'nuisance', 'background')
+
+
+@dataclass
+class SampleParams:
+    """Sample-level values with provenance.
+
+    rates       {group: r} with groups 'd0', 'd1', ... and 'UN' (see `group_of`)
+    enrich      {code: e}
+    ages        ages.AgeParams
+    family      priors.FamilyModel (universal; user may set)
+    nuisance    {name: value} for the library
+    background  pairs.Background or None
+    provenance  {name: 'default' | 'learned (n)' | 'user'} for 'rates.<g>', 'enrich.<code>',
+                'ages.<field>', 'family.<field>', 'nuisance.<name>', 'background'
+    """
+    rates: dict
+    enrich: dict
+    ages: object
+    family: object
+    nuisance: dict
+    background: object = None
+    provenance: dict = field(default_factory=dict)
+
+    def to_dict(self):
+        """Every value with its provenance, as plain JSON values."""
+        out = {'rates': dict(self.rates), 'enrich': dict(self.enrich),
+               'ages': self.ages.to_dict(), 'family': self.family.to_dict(),
+               'nuisance': dict(self.nuisance),
+               'background': None if self.background is None else self.background.to_dict(),
+               'provenance': dict(self.provenance)}
+        return out
+
+
+def group_of(code):
+    """Rate group of a code: 'd{degree}' or 'UN'."""
+    d = T.get_type(code).degree
+    return 'UN' if d is None else 'd%d' % d
+
+
+def _apply_user(sp, user):
+    """Set user values (dict of dicts) and mark them 'user'."""
+    fixed = set()
+    if not user:
+        return sp, fixed
+    if 'ages' in user:
+        sp.ages = replace(sp.ages, **user['ages'])
+        for k in user['ages']:
+            sp.provenance['ages.' + k] = 'user'
+            fixed.add('ages.' + k)
+    if 'family' in user:
+        sp.family = replace(sp.family, **user['family'])
+        for k in user['family']:
+            sp.provenance['family.' + k] = 'user'
+    for part in ('rates', 'enrich', 'nuisance'):
+        for k, v in (user.get(part) or {}).items():
+            getattr(sp, part)[k] = float(v)
+            sp.provenance['%s.%s' % (part, k)] = 'user'
+            fixed.add('%s.%s' % (part, k))
+    if user.get('background'):
+        for k, v in user['background'].items():
+            setattr(sp.background, k, float(v))
+        sp.provenance['background'] = 'user'
+        fixed.add('background')
+    return sp, fixed
+
+
+def _log_prior(sp, codes, S0):
+    """(n, K) unnormalized log prior: log r + log e + s."""
+    lr = np.array([math.log(max(sp.rates[group_of(c)], 1e-300)) for c in codes])
+    le = np.array([math.log(sp.enrich.get(c, 1.0)) for c in codes])
+    return S0 + (lr + le)[None, :]
+
+
+def _normalize(x):
+    return x - special.logsumexp(x, axis=1, keepdims=True)
+
+
+def _update_rates(sp, codes, S0, gamma, fixed, learn_rates, learn_enrich, c_r=1.0, c_e=20.0,
+                  inner=10):
+    """Fixed-point M step for the rates and enrichments (see the module notes)."""
+    groups = np.array([group_of(c) for c in codes])
+    nR = gamma.sum(axis=0)
+    multi = {}
+    for g in set(groups.tolist()):
+        cols = [q for q in np.flatnonzero(groups == g) if T.get_type(codes[q]).explicit]
+        if len(cols) > 1:
+            multi[g] = cols
+    es = np.exp(S0 - S0.max(axis=1, keepdims=True))
+    for _ in range(inner):
+        lp = _log_prior(sp, codes, S0)
+        Z = np.exp(special.logsumexp(lp - S0.max(axis=1, keepdims=True), axis=1))
+        E = (es / Z[:, None]).sum(axis=0)
+        e = np.array([sp.enrich.get(c, 1.0) for c in codes])
+        old = dict(sp.rates)
+        rel = [g for g in set(groups.tolist()) if g != 'UN']
+        nd = {g: nR[groups == g].sum() for g in set(groups.tolist())}
+        Ed = {g: (e * E)[groups == g].sum() for g in set(groups.tolist())}
+        rbar = sum(nd[g] for g in rel) / max(sum(Ed[g] for g in rel), 1e-300)
+        if learn_rates:
+            for g in nd:
+                if 'rates.' + g in fixed:
+                    continue
+                if g == 'UN':
+                    sp.rates[g] = max(nd[g], 1e-3) / max(Ed[g], 1e-300)
+                else:
+                    sp.rates[g] = (nd[g] + c_r) / (Ed[g] + c_r / max(rbar, 1e-300))
+        if learn_enrich:
+            for g, cols in multi.items():
+                for q in cols:
+                    c = codes[q]
+                    if 'enrich.' + c in fixed:
+                        continue
+                    sp.enrich[c] = (nR[q] + c_e) / (sp.rates[g] * E[q] + c_e)
+        if all(abs(math.log(sp.rates[g] / old[g])) < 1e-8 for g in old):
+            break
+    for g in sp.rates:
+        if 'rates.' + g not in fixed and learn_rates:
+            sp.provenance['rates.' + g] = 'learned (%.0f)' % nR[groups == g].sum()
+    if learn_enrich:
+        for g, cols in multi.items():
+            for q in cols:
+                if 'enrich.' + codes[q] not in fixed:
+                    sp.provenance['enrich.' + codes[q]] = 'learned (%.0f)' % nR[q]
+    return sp
+
+
+def _age_pairs(pd, codes, gamma, thr=0.99):
+    """Confident parent-offspring and full-sibling rows with both years: (rows, code)."""
+    idx = {c: q for q, c in enumerate(codes)}
+    both = np.isfinite(pd.b1) & np.isfinite(pd.b2)
+    out = []
+    for c in ('u1v0a1', 'u0v1a1', 'u1v1a2'):
+        if c in idx:
+            r = np.flatnonzero(both & (gamma[:, idx[c]] > thr))
+            if r.size:
+                out.append((r, c))
+    return out
+
+
+def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
+    sel = _age_pairs(pd, codes, gamma)
+    n_po = sum(r.size for r, c in sel if c != 'u1v1a2')
+    n_fs = sum(r.size for r, c in sel if c == 'u1v1a2')
+    if n_po + n_fs == 0:
+        return sp, 0, 0
+    d0 = A.AgeParams.default(min_parent_age=sp.ages.min_parent_age,
+                             rounding_var=sp.ages.rounding_var)
+    names = ('mean_mother', 'mean_father', 'sd_interval', 'sd_spacing')
+    free = [k for k in names if 'ages.' + k not in fixed]
+    if not free:
+        return sp, n_po, n_fs
+    # prior: normal at the defaults, SD 3 years for the means and 0.3 for the log SDs at
+    # age_pseudo = 10; its precision scales with age_pseudo
+    x0 = np.array([sp.ages.mean_mother, sp.ages.mean_father, math.log(sp.ages.sd_interval),
+                   math.log(sp.ages.sd_spacing)])
+    prior_mu = np.array([d0.mean_mother, d0.mean_father, math.log(d0.sd_interval),
+                         math.log(d0.sd_spacing)])
+    prior_sd = np.array([3.0, 3.0, 0.3, 0.3])
+    free_mask = np.array([k in free for k in names])
+
+    def unpack(x):
+        full = np.where(free_mask, x, x0)
+        return replace(sp.ages, mean_mother=full[0], mean_father=full[1],
+                       sd_interval=math.exp(full[2]), sd_spacing=math.exp(full[3]))
+
+    def nll(x):
+        ap = unpack(x)
+        ag = A.Ages(ap, sp.family)
+        tot = 0.0
+        for rows, c in sel:
+            v = ag.log_density_window(c, pd.b1[rows], pd.b2[rows], pd.sex1[rows], pd.sex2[rows],
+                                      pd.extra_var[rows], pd.window)
+            v = np.where(np.isfinite(v), v, -50.0)
+            tot += v.sum()
+        z = (np.where(free_mask, x, x0) - prior_mu) / prior_sd
+        pen = 0.5 * (z[free_mask] ** 2).sum() * age_pseudo / 10.0
+        return -tot + pen
+
+    res = optimize.minimize(nll, x0, method='Nelder-Mead',
+                            options={'xatol': 1e-4, 'fatol': 1e-4, 'maxiter': 2000})
+    sp.ages = unpack(res.x)
+    for k in free:
+        if k in ('mean_mother', 'mean_father'):
+            n = sum(r.size for r, c in sel if c != 'u1v1a2')
+        elif k == 'sd_spacing':
+            n = n_fs
+        else:
+            n = n_po
+        sp.provenance['ages.' + k] = 'learned (%d)' % n
+    return sp, n_po, n_fs
+
+
+def _update_nuisance(sp, pd, lib, codes, gamma, fixed, kind, max_rows=20000, seed=0):
+    """One bounded 1-D maximization per learnable nuisance parameter of the expected complete
+    log likelihood (rows weighted by their posteriors) plus a normal prior at the library's
+    default.  Rows with weight on library types are used; above `max_rows` a fixed random
+    subsample, its log likelihood scaled up to the full weight."""
+    from . import pairs as Pa
+    spec = LEARNABLE.get(kind, {})
+    todo = [k for k in spec if 'nuisance.' + k not in fixed and k in sp.nuisance]
+    if not todo:
+        return sp
+    cols = [q for q, c in enumerate(codes) if c != T.UNRELATED or lib.has(c)]
+    w = gamma[:, cols]
+    rows = np.flatnonzero(w.sum(axis=1) > 1e-3)
+    if rows.size < 10:
+        return sp
+    w_total = w[rows].sum()
+    if rows.size > max_rows:
+        rows = np.sort(np.random.default_rng(seed).choice(rows, size=max_rows, replace=False))
+    sub = pd.subset(rows)
+    w = w[rows]
+    scale = w_total / max(w.sum(), 1e-300)
+    used = w.sum(axis=0) > 1e-6
+    ccodes = [codes[q] for k, q in enumerate(cols) if used[k]]
+    w = w[:, used]
+    for name in todo:
+        tr, psd, (lo, hi) = spec[name]
+        d0 = lib.nuisance[name]
+        f = (lambda x: math.log(x)) if tr == 'log' else (lambda x: x)
+        finv = (lambda y: math.exp(y)) if tr == 'log' else (lambda y: y)
+
+        def obj(y):
+            nu = dict(sp.nuisance)
+            nu[name] = finv(y)
+            L = Pa.loglik_matrix(sub, ccodes, lib, nu, None)
+            L = np.where(np.isfinite(L), L, -1e6)
+            return -scale * (w * L).sum() + 0.5 * ((y - f(d0)) / psd) ** 2
+
+        r = optimize.minimize_scalar(obj, bounds=(f(lo), f(hi)), method='bounded',
+                                     options={'xatol': 1e-3})
+        sp.nuisance[name] = float(finv(r.x))
+        sp.provenance['nuisance.' + name] = 'learned (%.0f)' % w_total
+    return sp
+
+
+def _initial_nuisance(lib, pd, d_max, kind):
+    """KING's bias and IBS0 scale depend on the sample's allele frequencies: start them from
+    the rows that look unrelated (kinship below the degree d_max + 1 cut), when there are
+    enough."""
+    nu = dict(lib.nuisance)
+    if kind == 'king_kin':
+        kin = pd.stats['kinship']
+        ibs0 = pd.stats['ibs0']
+        low = np.isfinite(kin) & np.isfinite(ibs0) & (kin < 2.0 ** -(d_max + 2.5))
+        if low.sum() >= 50:
+            nu['kinship_bias'] = float(np.median(kin[low]))
+            nu['ibs0_scale'] = float(np.median(ibs0[low]))
+    return nu
+
+
+def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, verbose=False,
+        c_r=1.0, c_e=20.0, age_pseudo=10.0):
+    """Run the EM.  Returns (SampleParams, posterior (n, K), loglik (n, K), normalized log
+    prior (n, K), history)."""
+    from . import pairs as Pa
+    if learn is True:
+        learn = set(KINDS)
+    elif learn is False or learn is None:
+        learn = set()
+    else:
+        learn = set(learn)
+        bad = learn - set(KINDS)
+        if bad:
+            raise ValueError('unknown learn targets %s' % sorted(bad))
+    kind = pd.kind
+    bg = None
+    if not lib.has(T.UNRELATED):
+        bg = Pa.Background.initial(kind, pd.stats, lib, lib.profile.get('min_cm'), d_max)
+    sp = SampleParams(rates={group_of(c): 1.0 for c in codes}, enrich={},
+                      ages=A.AgeParams.default(), family=P.FamilyModel.default(),
+                      nuisance=_initial_nuisance(lib, pd, d_max, kind), background=bg)
+    for k in A.AgeParams.default().to_dict():
+        sp.provenance['ages.' + k] = 'default'
+    for k in sp.family.to_dict():
+        sp.provenance['family.' + k] = 'default'
+    for k in sp.nuisance:
+        sp.provenance['nuisance.' + k] = 'default'
+    for g in sp.rates:
+        sp.provenance['rates.' + g] = 'default'
+    if bg is not None:
+        sp.provenance['background'] = 'default'
+    sp, fixed = _apply_user(sp, user)
+
+    ages = A.Ages(sp.ages, sp.family)
+    S0 = Pa.prior_matrix(pd, codes, ages)
+    S0 = np.where(np.isfinite(S0), S0, -1e3)
+    q_un = codes.index(T.UNRELATED) if T.UNRELATED in codes else None
+    L = Pa.loglik_matrix(pd, codes, lib, sp.nuisance, sp.background)
+    L = np.where(np.isfinite(L), L, -1e6)
+    history = []
+    prev = -np.inf
+    for it in range(int(n_iter) + 1):
+        lp = _normalize(_log_prior(sp, codes, S0))
+        joint = L + lp
+        ll = float(special.logsumexp(joint, axis=1).sum())
+        gamma = np.exp(_normalize(joint))
+        history.append({'iter': it, 'loglik': ll, 'rates': dict(sp.rates),
+                        'ages': sp.ages.to_dict(), 'nuisance': dict(sp.nuisance)})
+        if verbose:
+            print('EM %d loglik %.3f' % (it, ll), flush=True)
+        if it == n_iter or not learn or (it > 2 and abs(ll - prev) < tol * max(pd.n, 1)):
+            break
+        prev = ll
+        sp = _update_rates(sp, codes, S0, gamma, fixed, 'rates' in learn, 'enrich' in learn,
+                           c_r=c_r, c_e=c_e)
+        if 'ages' in learn and it >= 1:
+            old = sp.ages
+            sp, n_po, n_fs = _update_ages(sp, pd, codes, gamma, fixed, age_pseudo)
+            if sp.ages != old:
+                ages = A.Ages(sp.ages, sp.family)
+                S0 = Pa.prior_matrix(pd, codes, ages)
+                S0 = np.where(np.isfinite(S0), S0, -1e3)
+        if 'nuisance' in learn:
+            old = dict(sp.nuisance)
+            sp = _update_nuisance(sp, pd, lib, codes, gamma, fixed, kind)
+            if any(abs(sp.nuisance[k] - old[k]) > 1e-9 * max(abs(old[k]), 1e-12)
+                   for k in old):
+                L = Pa.loglik_matrix(pd, codes, lib, sp.nuisance, sp.background)
+                L = np.where(np.isfinite(L), L, -1e6)
+        if 'background' in learn and sp.background is not None and 'background' not in fixed:
+            sp.background = sp.background.fit(pd.stats, gamma[:, q_un])
+            sp.provenance['background'] = 'learned (%.0f)' % gamma[:, q_un].sum()
+            v = sp.background.loglik(pd.stats)
+            L[:, q_un] = np.where(np.isfinite(v), v, -1e6)
+    lp = _normalize(_log_prior(sp, codes, S0))
+    post = np.exp(_normalize(L + lp))
+    return sp, post, L, lp, history

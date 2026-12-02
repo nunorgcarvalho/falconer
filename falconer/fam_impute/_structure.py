@@ -84,6 +84,18 @@ used.  With a single relative this is the design's off-diagonal shrinkage; shrin
 expected moments instead of toward 0 keeps sibships valid (siblings' $s=\tfrac12$ is fixed, so
 zeroing their mutual kinship can itself break the bound).
 
+**Conditioning guard** (cause `ill_conditioned`).  When $K^{\rm real}$ is not positive definite,
+$K(\alpha)$ turns singular at some $\alpha_s\le1$, and the largest $\alpha$ that passes the
+Mendel bound lies just below $\alpha_s$: there $\tau^2=0$ and the weights along the vanishing
+eigenvector grow like $\sqrt{V_T/\lambda_{\min}}$ (in a group, also for the targets whose own
+$\tau^2$ is not at the bound).  $\tau^2_t\ge0$ is $w_t^\top K(\alpha)w_t\le V_t$: the estimate varies
+no more than the target under the moments used.  The guard asks the same under the expected
+kinship, $w_t^\top\bar Kw_t\le V_t$ for every target that is not observed exactly, so a direction
+that only the realized matrix declares nearly invariant cannot carry a large weight.  When the
+check fails at the $\alpha$ the Mendel bound allows, $\alpha$ is lowered (bisection) to the largest
+value that passes both.  It holds at $\alpha=0$ ($\bar w^\top\bar K\bar w=\bar s^\top\bar w\le V$),
+it has no tuning constant, and it never acts in expected mode.
+
 Soft pair membership for lin (design 5.3)
 -----------------------------------------
 With a pair table (`fs.pairs`, by ids: pass `iids`), `pair_dist` holds the probability of each
@@ -120,9 +132,11 @@ __all__ = ['StructureGraph', 'from_structure', 'structure_plan', 'soft_equal_pla
            'KINSHIP_MODES', 'REPAIR_CAUSES']
 
 KINSHIP_MODES = ('expected', 'realized')
-REPAIR_CAUSES = ('nonfinite', 'indefinite', 'singular', 'tau2_clipped', 'mendel_bound')
+REPAIR_CAUSES = ('nonfinite', 'indefinite', 'singular', 'tau2_clipped', 'mendel_bound',
+                 'ill_conditioned')
 _RTOL = 1e-9                # eigenvalues within RTOL * the largest are zero (as lin)
 _EPS_TAU2 = 1e-12           # tau2 down to -EPS counts as 0, not as a failure
+_SPREAD_RTOL = 1e-9         # the conditioning guard's relative tolerance
 _ID_TOL = 1e-9              # tolerance of the identity s_l = K_cl (non-descendants)
 _W_EPS = 1e-12              # weights at or below this are dropped from W (as glaive)
 _N_REL_EPS = 1e-8
@@ -672,47 +686,81 @@ def _exact_moments(K, S, M, exact):
     return S, M
 
 
-def _solve_realized(Kb, Sb, Kr, Sr, M, exact=()):
-    """The realized solve with the Mendel-bound repair (module docstring): returns (B, tau2,
-    K, S, M, alpha, causes) with the moments used.  `exact`: (target, i, j) of the targets
-    whose two parents are genotyped at positions i and j (`_exact_moments`)."""
-    t = Sb.shape[0]
-    causes = {c: np.zeros(t, dtype=bool) for c in REPAIR_CAUSES}
-    if not (np.isfinite(Kr).all() and np.isfinite(Sr).all()):
-        causes['nonfinite'][:] = True
-        Kr, Sr = Kb, Sb
-    Kr = 0.5 * (Kr + Kr.T)
+def _spread_ok(B, Kb, M, free):
+    r"""The conditioning guard: $b_t^\top\bar Kb_t\le V_t$ for the targets `free` (rows of B),
+    the variance of the estimate under the expected kinship at most that of the target."""
+    if not free.any():
+        return True
+    Bf = B[free]
+    q = np.einsum('to,op,tp->t', Bf, Kb, Bf)
+    v = np.diag(M)[free]
+    return bool(np.all(q <= v * (1.0 + _SPREAD_RTOL) + _EPS_TAU2))
 
-    def at(a):
-        K = Kb + a * (Kr - Kb)
-        S, Ma = _exact_moments(K, Sb + a * (Sr - Sb), M, exact)
-        return K, S, Ma
 
-    K1, S1, M1 = at(1.0)
-    r = _attempt(K1, S1, M1)
-    if r is not None:
-        return r[0], r[1], K1, S1, M1, 1.0, causes
-    causes['mendel_bound'][:] = True
-    K0, S0, M0 = at(0.0)
-    best = _attempt(K0, S0, M0)
-    if best is None:
-        # the expected moments themselves fail: their repaired solve
-        B, tau2, c2 = _solve_checked(K0, S0, M0)
-        for c in c2:
-            causes[c] |= c2[c]
-        return B, tau2, K0, S0, M0, 0.0, causes
-    lo, hi = 0.0, 1.0
+def _bisect(ok_at, lo, hi, best):
+    """Largest alpha in [lo, hi) at which ok_at(alpha) returns a solve, given best =
+    ok_at(lo) (not None): returns (alpha, best)."""
     for _ in range(_BISECT):
         mid = 0.5 * (lo + hi)
-        r = _attempt(*at(mid))
+        r = ok_at(mid)
         if r is None:
             hi = mid
         else:
             lo, best = mid, r
         if hi - lo < 1e-12:
             break
-    K, S, Ma = at(lo)
-    return best[0], best[1], K, S, Ma, lo, causes
+    return lo, best
+
+
+def _solve_realized(Kb, Sb, Kr, Sr, M, exact=()):
+    """The realized solve with the Mendel-bound repair and the conditioning guard (module
+    docstring): returns (B, tau2, K, S, M, alpha, causes) with the moments used.  `exact`:
+    (target, i, j) of the targets whose two parents are genotyped at positions i and j
+    (`_exact_moments`)."""
+    t = Sb.shape[0]
+    causes = {c: np.zeros(t, dtype=bool) for c in REPAIR_CAUSES}
+    if not (np.isfinite(Kr).all() and np.isfinite(Sr).all()):
+        causes['nonfinite'][:] = True
+        Kr, Sr = Kb, Sb
+    Kr = 0.5 * (Kr + Kr.T)
+    free = np.ones(t, dtype=bool)                # targets whose weights are solved for
+    for k, _, _ in exact:
+        free[k] = False
+
+    def at(a):
+        K = Kb + a * (Kr - Kb)
+        S, Ma = _exact_moments(K, Sb + a * (Sr - Sb), M, exact)
+        return K, S, Ma
+
+    def mendel(a):
+        return _attempt(*at(a))
+
+    def guarded(a):
+        K, S, Ma = at(a)
+        r = _attempt(K, S, Ma)
+        return r if r is not None and _spread_ok(r[0], Kb, Ma, free) else None
+
+    alpha, best = 1.0, mendel(1.0)
+    if best is None:
+        causes['mendel_bound'][:] = True
+        best = mendel(0.0)
+        if best is None:
+            # the expected moments themselves fail: their repaired solve
+            K0, S0, M0 = at(0.0)
+            B, tau2, c2 = _solve_checked(K0, S0, M0)
+            for c in c2:
+                causes[c] |= c2[c]
+            return B, tau2, K0, S0, M0, 0.0, causes
+        alpha, best = _bisect(mendel, 0.0, 1.0, best)
+    if not _spread_ok(best[0], Kb, at(alpha)[2], free):
+        causes['ill_conditioned'][:] = True
+        b0 = guarded(0.0)
+        if b0 is None:                           # the expected moments: never guarded
+            alpha, best = 0.0, mendel(0.0)
+        else:
+            alpha, best = _bisect(guarded, 0.0, alpha, b0)
+    K, S, Ma = at(alpha)
+    return best[0], best[1], K, S, Ma, alpha, causes
 
 
 def _realize(fam, obs, Kb, Sb, kids, pars):

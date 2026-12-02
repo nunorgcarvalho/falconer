@@ -640,6 +640,64 @@ def test_mendel_bound_repair():
     assert p2.diagnostics['repairs']['mendel_bound'] == 0
 
 
+def test_realized_conditioning_guard(monkeypatch):
+    """A noisy realized kinship that is not positive definite: the Mendel-bound repair alone
+    stops next to the alpha at which K(alpha) turns singular (tau2 = 0) and gives weights of
+    sum |w| about 90; the conditioning guard (w' K_bar w <= Var(T)) shrinks a little further,
+    records `ill_conditioned`, and the weights stay bounded.  On a Mendelian simulation of the
+    pedigree (unlinked loci) the guarded estimate beats the mean, the unguarded one is off by
+    hundreds of Var(T)."""
+    from falconer.fam_impute import _structure as st
+    # 0 GM (genotyped), 1 GF; 2 M, 3 F (latent); 4 aunt (M's sister); 5, 6 the sibship;
+    # 7 the aunt's spouse; 8 cousin; 9 a half sib (of M and 10)
+    mo = np.array([-1, -1, 0, -1, 0, 2, 2, -1, 4, 2, -1])
+    fa = np.array([-1, -1, 1, -1, 1, 3, 3, -1, 7, 10, -1])
+    nodes = np.array([5, 6, 0, 4, 8, 9])
+    fs, sg = structure_of(mo, fa, nodes)
+    n = nodes.size
+    Kb = 2 * sg.kinship(np.arange(n)[:, None], np.arange(n)[None, :])
+    a, b = np.triu_indices(n, 1)
+    E = np.triu(np.random.default_rng(102).normal(0, 0.12, (n, n)), 1)
+    Kr = Kb + E + E.T
+    assert np.linalg.eigvalsh(Kr)[0] < 0
+    g = structure_of(mo, fa, nodes, realized={'row1': a, 'row2': b, 'phi': 0.5 * Kr[a, b]})[1]
+    opts = {'kinship': 'realized'}
+    pl = fi.plan(g, 'glaive:degree=none', targets=[0, 1], options=opts)
+    pn = fi.plan(g, 'lin_leq3', targets=[0, 1], options=opts)
+    t = pl.target[0]
+    w = dense_w(pl, t, n)
+    V = pl.var_target[t]
+    d = pl.diagnostics
+    assert d['repairs']['mendel_bound'] == 1 and d['repairs']['ill_conditioned'] == 1
+    assert d['repair_targets']['ill_conditioned'] == ['c0']
+    assert np.abs(w).sum() < 2 and w @ Kb @ w <= V * (1 + 1e-9)
+    assert 0 < pl.tau2[t] < V
+    assert np.allclose(dense_w(pn, pn.target[0], n), w, atol=1e-10)    # lin: the same solve
+    assert pn.diagnostics['repairs']['ill_conditioned'] == 1
+    # without the guard: the Mendel-bound repair alone
+    monkeypatch.setattr(st, '_spread_ok', lambda *x: True)
+    pu = fi.plan(g, 'glaive:degree=none', targets=[0, 1], options=opts)
+    monkeypatch.undo()
+    wu = dense_w(pu, pu.target[0], n)
+    assert np.abs(wu).sum() > 50 and abs(pu.tau2[pu.target[0]]) < 1e-8
+    assert pu.diagnostics['realized_alpha_min'] > d['realized_alpha_min']
+    # a Mendelian simulation of the pedigree: unlinked loci at frequency 1/2
+    rng = np.random.default_rng(7)
+    m = 20000
+    H = np.zeros((mo.size, 2, m), dtype=np.int8)
+    for i in range(mo.size):
+        for k, par in enumerate((mo[i], fa[i])):
+            H[i, k] = (rng.random(m) < 0.5) if par < 0 else \
+                H[par, rng.integers(0, 2, m), np.arange(m)]
+    Zs = (H.sum(1) - 1.0) / np.sqrt(0.5)
+    T = 0.5 * (Zs[2] + Zs[3])
+    sb = sg.cross([int(fs.family[0])], np.arange(n))[0]
+    for wt, lo, hi in ((w, 0.0, 0.5), (wu, 100.0, np.inf)):
+        mse = np.mean((wt @ Zs[nodes] - T) ** 2)
+        assert lo < mse < hi
+        assert np.isclose(mse, V - 2 * wt @ sb + wt @ Kb @ wt, rtol=0.05)
+
+
 def test_realized_sibship_parent_descendant():
     """Realized moments of a couple with two genotyped children, a genotyped mother, a
     grandchild (a descendant of one child only), an aunt and a missing pair, against a

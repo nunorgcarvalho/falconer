@@ -51,14 +51,50 @@ _BLOCK_BYTES = 1 << 27
 class Block:
     """What a block method's `impute_block` gets for one block of SNPs.
 
-    pos    slice into the run's sites
-    cols   (b,) SNP indices of the input
-    rows   (r,) genotype rows of the method's BlockPlan.rows
-    g      (r, b) float32 dosages of those rows, NaN = missing
-    mu     (b,) float64 expected dosage 2 p of the run's mean model"""
+    pos      slice into the run's sites: the block's own SNPs
+    cols     (b,) SNP indices of the input for those SNPs
+    rows     (r,) genotype rows of the method's BlockPlan.rows
+    g        (r, b_ext) float32 dosages of those rows, NaN = missing.  Without a halo it is
+             the block's own b SNPs; with `BlockPlan.halo` it also holds the halo SNPs on both
+             sides (clamped to the chromosome run), and `core` selects the block's own columns
+    mu       (b,) float64 expected dosage 2 p of the run's mean model, for the block's SNPs
+    ext      slice into the run's sites of the decoded columns of g (equal to `pos` without a halo)
+    ext_cols (b_ext,) SNP indices of the columns of g;  ext_mu (b_ext,) their 2 p
+    core     slice of g's columns that is the block's own SNPs
+    run      slice into the run's sites of the block's chromosome run (the whole run unless the
+             plan sets `split_chrom` and the run has `chrom`)
+    chrom    the chromosome label of the run (str), None when unknown
+    invalid  (b,) bool: SNPs without a usable frequency (the engine writes NaN there)
+    read     read(rows, sl) -> (len(rows), n) float32 dosages (NaN missing) of genotype rows at
+             the run's sites `sl` (a slice or index array into the sites): for whole-run work
+             such as inferring IBD
+    per_parent  True when the run wants per-parent values: return (par_sum, mother, father)
+             instead of par_sum alone, each (b, n_targets), NaN where not defined"""
 
-    def __init__(self, pos, cols, rows, g, mu):
+    def __init__(self, pos, cols, rows, g, mu, ext=None, ext_cols=None, ext_mu=None, run=None,
+                 chrom=None, invalid=None, read=None, per_parent=False):
         self.pos, self.cols, self.rows, self.g, self.mu = pos, cols, rows, g, mu
+        self.ext = pos if ext is None else ext
+        self.ext_cols = cols if ext_cols is None else ext_cols
+        self.ext_mu = mu if ext_mu is None else ext_mu
+        self.core = slice(pos.start - self.ext.start, pos.stop - self.ext.start)
+        self.run, self.chrom, self.read, self.per_parent = run, chrom, read, per_parent
+        self.invalid = np.zeros(len(cols), dtype=bool) if invalid is None else invalid
+
+
+def _block_ranges(m, w, runs):
+    """(a, b, c0, c1) for each block: SNPs a..b of the sites, in the run c0..c1."""
+    return [(a, min(a + w, c1), c0, c1) for c0, c1 in runs for a in range(c0, c1, w)]
+
+
+def _chrom_runs(chrom, sites):
+    """Spans (c0, c1) of consecutive sites on the same chromosome (str labels)."""
+    if chrom is None or sites.size == 0:
+        return [(0, int(sites.size))]
+    lab = np.asarray(chrom).astype(str)[sites]
+    brk = np.flatnonzero(lab[1:] != lab[:-1]) + 1
+    edges = np.r_[0, brk, lab.size]
+    return [(int(a), int(b)) for a, b in zip(edges[:-1], edges[1:])]
 
 
 def _proband_rows(targets, fam, n_rows):
@@ -108,16 +144,17 @@ def _build_plans(casc, ctx, probands, say):
     return items, assign, ms
 
 
-def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None):
+def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None, ibd=None):
     """The plan(s) of `method` for the probands `targets` (default: every genotyped node with
     a known parent), without genotypes: weights, theta, theta_perp and tau2 can be tabulated
     before a run.  Returns the LinearPlan (or BlockPlan) for a single method, a list of them
     (one per method that serves a proband, in cascade order) for a list or a cascade.
-    `mean` (a MeanModel) is only needed by methods that read it."""
+    `mean` (a MeanModel) is only needed by methods that read it; `ibd` only decides which
+    probands a method that needs IBD covers (snipar's sibships)."""
     n_rows = fam.n_rows if n_rows is None else int(n_rows)
     probands = _proband_rows(targets, fam, n_rows)
     casc = resolve(method)
-    ctx = Context(fam, probands, mean, n_rows, None, dict(options or {}))
+    ctx = Context(fam, probands, mean, n_rows, None, dict(options or {}), ibd)
     items, _, _ = _build_plans(casc, ctx, probands, lambda *a: None)
     plans = [p for _, _, p in items]
     if isinstance(casc, Cascade):
@@ -130,7 +167,7 @@ def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None):
 def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, freq_rows=None,
            sites=None, block_snps=None, out=None, dtype='float32', n_threads=1, log=None,
            ids=None, bim=None, ibd=None, phased=None, pcs=None, chrom=None, pos=None, cm=None,
-           kinship='expected'):
+           kinship='expected', per_parent=False):
     """Impute the parental sums of probands from their family (design 10.1).
 
     geno      genotypes as in falconer.grm.build: a falconer.geno.Bed, a (packed, n) tuple,
@@ -158,8 +195,15 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     log       callable taking one line
     ids, bim  DataFrames with FID/IID (one row per genotype row) and the source .bim, for the
               v1 files; taken from a Bed when not given
-    ibd, phased, pcs, chrom, pos, cm   inputs of block methods and the PC mean (FI-4/5)
+    ibd, phased, pcs, chrom, pos, cm   inputs of block methods and the PC mean.  `chrom`
+              (labels), `pos` (bp) and `cm` are (m,) arrays with one entry per SNP of geno
+              (indexed like `sites`); a Bed supplies chrom and pos from its .bim when they
+              are not given.  `ibd` and `phased` are the `snipar` method's inputs (see
+              methods/snipar.py)
     kinship   'expected' (recorded in the manifest; the realized mode comes with FI-6)
+    per_parent  ask block methods for per-parent values: `target_mother` / `target_father`
+              of the result (in memory, float32, never written to the fileset), NaN for the
+              targets whose method gives only the sum (linear methods, for now)
 
     Probands that no method covers get NaN and `source == ''`.  Returns a FamImputeResult."""
     t_start = time.time()
@@ -198,8 +242,13 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
                          'build it with n_rows=%d' % (probands[-1], fam.n_rows, src.n))
     n = int(probands.size)
     mu = make_mean_model(mean, freq, src, sites, freq_rows, nt)
-    ctx = Context(fam, probands, mu, src.n, sites, {'kinship': kinship}, ibd, phased, pcs,
-                  chrom, pos, cm, say)
+    if src.bim is not None:
+        if chrom is None and 'CHR' in src.bim:
+            chrom = src.bim['CHR'].to_numpy()
+        if pos is None and 'BP' in src.bim:
+            pos = src.bim['BP'].to_numpy()
+    ctx = Context(fam, probands, mu, src.n, sites, {'kinship': kinship, 'n_threads': nt}, ibd,
+                  phased, pcs, chrom, pos, cm, say)
     casc = resolve(method)
     items, assign, ms = _build_plans(casc, ctx, probands, say)
     timing = {'plan': time.time() - t0}
@@ -252,25 +301,48 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     else:
         # the decoded block, scipy's transposed copy of it, and about three (b, t) blocks
         w = int(min(8192, max(16, _BLOCK_BYTES // (4 * (2 * r_max + 3 * t_total + 1)))))
+        w = max([w] + [int(p.min_snps) for _, p, _ in blk])
     w = max(1, min(w, max(m, 1)))
-    n_blocks = (m + w - 1) // w
-    say('fam_impute: %d probands, %d targets, %d SNPs; %d block(s) of %d SNPs; %s'
+    split = any(p.split_chrom for _, p, _ in blk)
+    if split and ctx.chrom is None:
+        say('note: no chrom given, so the sites are treated as one chromosome')
+    ranges = _block_ranges(m, w, _chrom_runs(ctx.chrom, sites) if split else [(0, m)])
+    n_blocks = len(ranges)
+    say('fam_impute: %d probands, %d targets, %d SNPs; %d block(s) of up to %d SNPs; %s'
         % (n, t_total, m, n_blocks, w, ', '.join(mth.label for mth, _, _ in items) or 'no method'))
+    if per_parent and not blk:
+        say('note: per_parent asks block methods for it; none is in this run, so '
+            'target_mother / target_father are None')
+    Mo = Fa = None
+    if per_parent and blk:
+        Mo = np.full((t_total, m), np.nan, dtype=np.float32)
+        Fa = np.full((t_total, m), np.nan, dtype=np.float32)
+        if lin:
+            say('note: per_parent: the linear methods give only the sum; their targets are NaN')
+    chrom_lab = None if ctx.chrom is None else np.asarray(ctx.chrom).astype(str)
+
+    def read(rows, sl):
+        """float32 (len(rows), n_sites) dosages, NaN = missing, at the run's sites `sl`."""
+        rows = np.ascontiguousarray(rows, dtype=np.int64)
+        cols_r = sites[sl]
+        out = np.empty((cols_r.size, rows.size), dtype=np.float32)
+        if rows.size and cols_r.size:
+            src.decode(rows, cols_r, _fill.decode_luts(src, mu.mu_block(sl), 'nan'), out, nt)
+        return out.T
 
     # the pass
     sink = ParSumSink(m, t_total, dtype, None if out is None else str(out) + '.par_sum.npy')
     need2 = any(g[0].mode == 'renormalized' or any(p.count_filled for p in g[0].plans)
                 for g in groups)
-    buf = np.empty(w * r_max, dtype=np.float32) if r_max > 0 else None
-    buf2 = np.empty(w * r_max, dtype=np.float32) if need2 and r_max > 0 else None
+    r_lin = max([g[0].rows.size for g in groups] + [0])
+    buf = np.empty(w * r_lin, dtype=np.float32) if r_lin > 0 else None
+    buf2 = np.empty(w * r_lin, dtype=np.float32) if need2 and r_lin > 0 else None
     Yb = np.empty((w, max(t_total, 1)), dtype=np.float32)
-    lin_cols = (np.concatenate([g[1] for g in groups]) if groups
-                else np.zeros(0, dtype=np.int64))
     filled = {}
     t_dec = t_app = t_wr = 0.0
-    for a in range(0, m, w):
-        b = min(w, m - a)
-        sl = slice(a, a + b)
+    for a, b_end, c0, c1 in ranges:
+        b = b_end - a
+        sl = slice(a, b_end)
         cols = sites[sl]
         mub = mu.mu_block(sl)
         Y = Yb[:b, :t_total]
@@ -319,22 +391,38 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
                     filled[p.key] = filled.get(p.key, 0) + int(hit.sum())
         for mth, p, o in blk:
             r = p.rows.size
+            lo, hi = max(a - p.halo, c0), min(b_end + p.halo, c1)
+            esl = slice(lo, hi)
+            ecols = sites[esl]
             tb = time.time()
-            G = np.empty((b, r), dtype=np.float32)
+            G = np.empty((hi - lo, r), dtype=np.float32)
             if r:
-                src.decode(p.rows, cols, _fill.decode_luts(src, mub, 'nan'), G, nt)
+                src.decode(p.rows, ecols, _fill.decode_luts(src, mu.mu_block(esl), 'nan'), G, nt)
             t_dec += time.time() - tb
             tb = time.time()
-            res_b = np.asarray(mth.impute_block(p, Block(sl, cols, p.rows, G.T, mub)),
-                               dtype=np.float32)
+            blkobj = Block(sl, cols, p.rows, G.T, mub, ext=esl, ext_cols=ecols,
+                           ext_mu=mu.mu_block(esl), run=slice(c0, c1),
+                           chrom=None if chrom_lab is None else str(chrom_lab[sites[c0]]),
+                           invalid=mu.invalid[sl], read=read, per_parent=Mo is not None)
+            out_b = mth.impute_block(p, blkobj)
+            if isinstance(out_b, tuple):
+                res_b = np.asarray(out_b[0], dtype=np.float32)
+                if Mo is not None:
+                    Mo[o:o + p.n_targets, sl] = np.asarray(out_b[1], dtype=np.float32).T
+                    Fa[o:o + p.n_targets, sl] = np.asarray(out_b[2], dtype=np.float32).T
+            else:
+                res_b = np.asarray(out_b, dtype=np.float32)
             if res_b.shape != (b, p.n_targets):
                 raise ValueError('%s.impute_block returned shape %s, expected %s'
                                  % (mth.key, res_b.shape, (b, p.n_targets)))
             Y[:, o:o + p.n_targets] = res_b
             t_app += time.time() - tb
         inv = mu.invalid[sl]
-        if inv.any() and lin_cols.size:
-            Y[np.ix_(np.flatnonzero(inv), lin_cols)] = np.nan
+        if inv.any():
+            Y[np.flatnonzero(inv), :] = np.nan
+            if Mo is not None:
+                Mo[:, a + np.flatnonzero(inv)] = np.nan
+                Fa[:, a + np.flatnonzero(inv)] = np.nan
         tb = time.time()
         sink.write(a, Y)
         t_wr += time.time() - tb
@@ -357,7 +445,8 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         method=label, individuals=probands, sites=sites, target=target, target_par_sum=view,
         parent_status=status, mother_row=pp.mother_row, father_row=pp.father_row,
         source=source.astype(str), theta=theta, theta_perp=theta_perp, tau2=tau2,
-        target_ids=tid.astype(str), n_rows=src.n, options=options)
+        target_ids=tid.astype(str), n_rows=src.n, options=options,
+        target_mother=Mo, target_father=Fa)
     res.messages, res.timing, res.diagnostics = msgs, timing, diag
     if out is not None:
         write_v1(res, str(out), bim=bim, ids=ids, skip_array=True)

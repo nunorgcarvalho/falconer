@@ -167,7 +167,14 @@ class BlockPlan:
     n_targets   number of targets
     state       whatever `impute_block` needs
     scale       the stored scale, as LinearPlan.scale (impute_block returns the final values,
-                so this only documents the quantity)"""
+                so this only documents the quantity)
+    halo        SNPs of context the method needs on each side of a block (a phased haplotype
+                window): the engine decodes them too, clamped to the chromosome run, and the
+                method returns values for the block's own SNPs only (see `Block`)
+    split_chrom the engine ends a block at every change of chromosome (it needs `chrom`),
+                so a block lies in one chromosome and `Block.run` is that chromosome's span
+    min_snps    a floor on the default block size (a per-call overhead or a halo to
+                amortize); an explicit `block_snps` wins"""
     key: str
     rows: np.ndarray
     n_targets: int
@@ -182,6 +189,9 @@ class BlockPlan:
     state: object = None
     weights: str = None
     diagnostics: dict = field(default_factory=dict)
+    halo: int = 0
+    split_chrom: bool = False
+    min_snps: int = 0
     kind = 'block'
 
     def __post_init__(self):

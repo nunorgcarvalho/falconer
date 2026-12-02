@@ -16,8 +16,11 @@ FI-5 snipar):
     in any falconer form;
   * `MeanModel` (`_freq`): population ('pop', 'given') means; the expected-value fill
     (2 p, never p) is in `_fill`;
+  * the PC mean (task FI-4, `MeanModel.pc` / `PCMeanModel`, `_pcfreq`): an ancestry-specific
+    mean from a shrunk per-variant regression on PCs of unrelated individuals, with the shrunk
+    latent-parent ancestry model; the covariance stays pooled;
   * `read_v1`, `write_v1`: the `fam_impute.v1` fileset (`_sink`);
-  * methods so far: `observed`, `af_pop`, `uaf_pop`.
+  * methods so far: `observed`, `af_pop`, `uaf_pop`, `af_pc`, `uaf_pc`.
 
 Sex is int8 in popstatgensim's coding (0 female, 1 male, -1 unknown), shared with
 falconer.ped_impute; `sex_from_plink` and `sex_from_ukb` convert file codes."""
@@ -29,6 +32,7 @@ from ._result import (FamImputeResult, NodeImputeResult, STATUS_OBSERVED,  # noq
 from ._plan import (LinearPlan, BlockPlan, stack_plans, parent_moments, accuracy,  # noqa: F401
                     node_entries, assemble)
 from ._freq import MeanModel  # noqa: F401
+from ._pcfreq import PCMeanModel, ScoreModel, unrelated_rows  # noqa: F401
 from ._registry import (Method, Context, Coverage, Cascade, register, register_cascade,  # noqa: F401
                         resolve, GRAPH_TOKENS, RUN_TOKENS)
 from . import _registry

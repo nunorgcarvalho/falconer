@@ -108,7 +108,7 @@ class Context:
         if token == 'phased':
             return self.phased is not None
         if token == 'pcs':
-            return self.pcs is not None or getattr(self.mean, 'n_pcs', 0) > 0
+            return self.pcs is not None or getattr(self.mean, 'kind', None) == 'pc'
         if token == 'map':
             return self.pos is not None or self.cm is not None
         raise ValueError('unknown run token %r' % (token,))

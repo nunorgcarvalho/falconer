@@ -604,6 +604,14 @@ class PCMeanModel(MeanModel):
         return {'kind': 'pc', 'n_pcs': int(self.n_pcs), 'n_fit': int(self.fit_rows.size),
                 'missing': self.missing, 'shrink': self.shrink, 'epsilon': self.eps}
 
+    def pooled(self):
+        """The population mean of the same model: a uniform `MeanModel` ('pop') with the pooled
+        in-sample frequency of the fit set, 2 pbar per site.  A cascade run under this model
+        gives it to the methods that do not ask for ancestry-specific means (engine)."""
+        if getattr(self, '_pooled', None) is None:
+            self._pooled = MeanModel('pop', self.freq, self.n_obs)
+        return self._pooled
+
     def freq_block(self, design, pos):
         """(q, b) frequency of the alleles of q individuals with design rows `design` (q, K+1)
         at the sites `pos` (a slice or index array into the run's sites): clip(d . C, eps,

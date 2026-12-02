@@ -46,8 +46,15 @@ FamilyGraph (kinship: parent, child, full sib = 1; half sib, grandparent, aunt =
 
 Cascade.  `method=[...]` (or a key made with `register_cascade`) gives each proband the first
 listed method whose `covers()` includes it; `source` records which.  Probands nothing covers
-are NaN with `source == ''`.  `register_cascade('best', [...])` names a cascade; the `best`
-cascade itself is registered with the methods it lists (task FI-8).
+are NaN with `source == ''`.  `register_cascade('best', [...])` names a cascade; `best` itself
+is registered in methods/best.py (task FI-8).
+
+In a cascade, a block method's NaN SNPs (snipar without backup, at SNPs the IBD does not cover)
+are filled per SNP by the next method that covers the proband; `source` then reads
+'snipar+glaive' for the probands whose estimate mixes the two (see the engine).  Under a PC
+mean (`mean='pc'`) a member that does not ask for it (no 'pcs' token) uses the population mean
+of the same model: only uaf_pc, af_pc, glaive:mean=pc and snipar_pc use the ancestry-specific
+means.
 """
 import hashlib
 import importlib
@@ -68,6 +75,7 @@ _ANY_DEGREE = 40        # any_relative: kinship down to 2^-41
 
 _REGISTRY = {}          # key -> factory
 _CASCADES = {}          # key -> list of keys
+_CASCADE_OPTS = {}      # key -> dict of Cascade options
 _loaded = False
 
 
@@ -239,18 +247,23 @@ class Method:
       covers(fam, probands)  (p,) bool, from the graph alone; the default is the AND of the
                  graph tokens in `requires`.  A method with a rule tokens cannot express
                  overrides it (use `Coverage.of(fam, probands).token(name)` for the tokens)
+      unavailable(ctx)  a reason the method cannot run here (a missing optional package) or None;
+                 a cascade skips it with a note
       run_covers(fam, probands, ctx)  the same for this run (default: `covers`); override it
                  when the run's inputs matter, e.g. a method that needs IBD for some probands
       plan(ctx)      kind == 'linear': a LinearPlan for ctx.probands (all of them covered)
       prepare(ctx)   kind == 'block': a BlockPlan, once per run
       impute_block(plan, block)  kind == 'block': (b, n_targets) float32 for the block
                  (a `Block`: see _engine.Block), NaN where not imputed
+      fill_nan       a block method that leaves SNPs NaN (snipar without backup) sets this True: in
+                 a cascade the next method that covers the proband then fills those SNPs
       label          the key with its weights mode, e.g. 'lin_eq2[blup]'; used as `source`"""
     key = ''
     kind = 'linear'
     requires = frozenset()
     targets = frozenset({'par_sum'})
     params = {}
+    fill_nan = False
 
     def __init__(self, key=None, **params):
         if key is not None:
@@ -283,6 +296,12 @@ class Method:
         engine call it, not `covers`.  The default is `covers`."""
         return self.covers(fam, probands)
 
+    def unavailable(self, ctx):
+        """A reason (str) why this method cannot run here at all (an optional dependency that
+        is not installed), or None.  A single method then raises its own error; a cascade skips
+        the method and says why."""
+        return None
+
     def run_tokens_missing(self, ctx):
         """The run tokens `requires` names that the run does not supply."""
         return sorted(t for t in self.requires if t in RUN_TOKENS and not ctx.has(t))
@@ -300,23 +319,41 @@ class Method:
 @dataclass
 class Cascade:
     """A list of methods tried in order (design 5.8): each proband takes the first whose
-    covers() includes it.  `key` names it in results ('best' for the registered cascade)."""
+    covers() includes it.  `key` names it in results ('best' for the registered cascade).
+    `pcs_on_request`: the PC mean is built only when the run asks for it (`pcs=` or
+    `mean='pc'`); otherwise the members that need it (uaf_pc, af_pc) are skipped, as they are when
+    the run has no PC token.  Without it, a member that requires 'pcs' makes the engine fit
+    the PC mean itself."""
     methods: list
     key: str = ''
+    pcs_on_request: bool = False
 
     @property
     def label(self):
         return self.key or 'cascade(%s)' % '+'.join(m.label for m in self.methods)
 
-    def assign(self, fam, probands, ctx=None):
-        """(p,) int64: index of the first method covering each proband, -1 when none.  A
-        method whose run tokens the run lacks (ctx) never covers."""
-        out = np.full(len(probands), -1, dtype=np.int64)
+    def coverage(self, fam, probands, ctx=None, skip_unavailable=True):
+        """(K, p) bool: which methods cover which probands (a method whose run tokens the run
+        lacks never does, nor, with `skip_unavailable`, one that is `unavailable`)."""
+        out = np.zeros((len(self.methods), len(probands)), dtype=bool)
         for k, m in enumerate(self.methods):
             if ctx is not None and m.run_tokens_missing(ctx):
                 continue
-            c = np.asarray(m.run_covers(fam, probands, ctx), dtype=bool)
-            out[(out < 0) & c] = k
+            why = m.unavailable(ctx) if skip_unavailable and ctx is not None else None
+            if why:
+                ctx.say('%s is skipped: %s' % (m.label, why))
+                continue
+            out[k] = np.asarray(m.run_covers(fam, probands, ctx), dtype=bool)
+        return out
+
+    def assign(self, fam, probands, ctx=None, cov=None):
+        """(p,) int64: index of the first method covering each proband, -1 when none.  A
+        method whose run tokens the run lacks (ctx) never covers.  `cov` is a `coverage` the
+        caller already has."""
+        cov = self.coverage(fam, probands, ctx) if cov is None else cov
+        out = np.full(len(probands), -1, dtype=np.int64)
+        for k in range(cov.shape[0]):
+            out[(out < 0) & cov[k]] = k
         return out
 
 
@@ -351,11 +388,13 @@ def register(keys, factory=None, *, replace=False):
     return add if factory is None else add(factory)
 
 
-def register_cascade(key, keys, *, replace=False):
-    """Register a named cascade of method keys (tried in order)."""
+def register_cascade(key, keys, *, replace=False, pcs_on_request=False):
+    """Register a named cascade of method keys (tried in order).  `pcs_on_request`: see
+    `Cascade`."""
     if (key in _REGISTRY or key in _CASCADES) and not replace:
         raise ValueError('method key %r is already registered' % key)
     _CASCADES[key] = [str(k) for k in keys]
+    _CASCADE_OPTS[key] = {'pcs_on_request': bool(pcs_on_request)}
     _REGISTRY.pop(key, None)
 
 
@@ -394,6 +433,7 @@ def resolve(spec):
             raise ValueError('a cascade key takes no parameters: %r' % spec)
         c = resolve(_CASCADES[base])
         c.key = base
+        c.pcs_on_request = _CASCADE_OPTS.get(base, {}).get('pcs_on_request', False)
         return c
     if base not in _REGISTRY:
         raise KeyError('unknown method %r (registered: %s)' % (base, ', '.join(sorted(

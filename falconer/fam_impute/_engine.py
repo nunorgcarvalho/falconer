@@ -31,6 +31,7 @@ megabytes).  Measured, simulated: 30,000 couples, 60,000 parental rows, 3,000 SN
 genotypes: 2.3 s; peak 1.06 GB with the 360 MB store in memory.
 """
 import time
+from dataclasses import replace
 
 import numpy as np
 import scipy.sparse as sp
@@ -123,7 +124,16 @@ def _proband_rows(targets, fam, n_rows):
 
 def _build_plans(casc, ctx, probands, say):
     """Assign probands to the methods of a cascade and build their plans.
-    Returns (items, assign, methods) with items = [(method, positions, plan)]."""
+
+    Returns (items, assign, methods, aux, fb) with items = [(method, positions, plan)].
+
+    Two cascade rules live here.  (1) Under a PC mean a member without the 'pcs' token gets the
+    population mean of the same model (`PCMeanModel.pooled`) and its plan is marked `pooled`, so
+    `best` can mix ancestry-specific fallbacks with population-mean methods.  A single method
+    keeps the run's mean.  (2) A proband assigned to a block method that may leave SNPs NaN
+    (`Method.fill_nan`, snipar) also gets a *fallback* plan from the first later method that
+    covers it, in `aux` ([(method, positions, plan)]; `fb` (p,) is the index of that method, -1
+    for none): the engine fills the block method's NaN SNPs from it."""
     ms = casc.methods if isinstance(casc, Cascade) else [casc]
     single = not isinstance(casc, Cascade)
     if single:
@@ -131,20 +141,47 @@ def _build_plans(casc, ctx, probands, say):
         if miss:
             raise ValueError('%s needs %s, which this run does not supply'
                              % (ms[0].key, ', '.join(miss)))
-    assign = Cascade(ms).assign(ctx.fam, probands, ctx)
+    cas = Cascade(ms)
+    cov = cas.coverage(ctx.fam, probands, ctx, skip_unavailable=not single)
+    assign = cas.assign(ctx.fam, probands, cov=cov)
+    pc_run = (not single) and getattr(ctx.mean, 'kind', None) == 'pc'
+
+    def build(k, pos):
+        m = ms[k]
+        sub = ctx.sub(probands[pos])
+        pooled = pc_run and 'pcs' not in m.requires
+        if pooled:
+            sub = replace(sub, mean=ctx.mean.pooled())
+        p = m.plan(sub) if m.kind == 'linear' else m.prepare(sub)
+        if not np.array_equal(p.probands, sub.probands):
+            raise ValueError('%s returned a plan for other probands than it was given' % m.key)
+        if pooled:
+            p.pooled = True
+        return p
+
     items = []
     for k, m in enumerate(ms):
         sel = np.flatnonzero(assign == k)
         if not sel.size:
             say('%s: no probands' % m.label)
             continue
-        sub = ctx.sub(probands[sel])
-        p = m.plan(sub) if m.kind == 'linear' else m.prepare(sub)
-        if not np.array_equal(p.probands, sub.probands):
-            raise ValueError('%s returned a plan for other probands than it was given' % m.key)
+        p = build(k, sel)
         items.append((m, sel, p))
         say('%s: %d probands, %d targets' % (m.label, sel.size, p.n_targets))
-    return items, assign, ms
+    fb = np.full(probands.size, -1, dtype=np.int64)
+    for k, m in enumerate(ms[:-1]):
+        idx = (np.flatnonzero(assign == k) if m.kind == 'block' and m.fill_nan
+               else np.zeros(0, dtype=np.int64))
+        if idx.size:
+            later = cov[k + 1:, idx]
+            has = later.any(axis=0)
+            fb[idx[has]] = np.argmax(later, axis=0)[has] + k + 1
+    aux = []
+    for k in np.unique(fb[fb >= 0]):
+        pos = np.flatnonzero(fb == k)
+        aux.append((ms[int(k)], pos, build(int(k), pos)))
+        say('%s: %d probands as the fallback of a block method' % (ms[int(k)].label, pos.size))
+    return items, assign, ms, aux, fb
 
 
 def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None, ibd=None):
@@ -158,7 +195,7 @@ def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None, ibd
     probands = _proband_rows(targets, fam, n_rows)
     casc = resolve(method)
     ctx = Context(fam, probands, mean, n_rows, None, dict(options or {}), ibd)
-    items, _, _ = _build_plans(casc, ctx, probands, lambda *a: None)
+    items = _build_plans(casc, ctx, probands, lambda *a: None)[0]
     plans = [p for _, _, p in items]
     if isinstance(casc, Cascade):
         return plans
@@ -261,7 +298,8 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     n = int(probands.size)
     casc = resolve(method)
     if mean is None and freq is None and any(
-            'pcs' in m.requires for m in (casc.methods if isinstance(casc, Cascade) else [casc])):
+            'pcs' in m.requires for m in (casc.methods if isinstance(casc, Cascade) else [casc])
+    ) and not (isinstance(casc, Cascade) and casc.pcs_on_request and pcs is None):
         mean = 'pc'
     mu = make_mean_model(mean, freq, src, sites, freq_rows, nt, fam=fam, pcs=pcs,
                          options=mean_options, log=say)
@@ -272,7 +310,7 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             pos = src.bim['BP'].to_numpy()
     ctx = Context(fam, probands, mu, src.n, sites, {'kinship': kinship, 'n_threads': nt}, ibd,
                   phased, pcs, chrom, pos, cm, say)
-    items, assign, ms = _build_plans(casc, ctx, probands, say)
+    items, assign, ms, aux, fb = _build_plans(casc, ctx, probands, say)
     timing = {'plan': time.time() - t0}
     n_unc = int((assign < 0).sum())
     if n_unc:
@@ -280,21 +318,61 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     if mu.invalid.any():
         say('%d SNP(s) without a usable frequency: NaN' % int(mu.invalid.sum()))
 
-    # target layout: the plans' targets in order, then one all-NaN target for the uncovered
+    # target layout: the plans' targets in order, then one column per extra mixed (snipar,
+    # fallback) pair, then one all-NaN target for the uncovered.  The fallback plans' columns
+    # (`aux`) follow those, beyond the stored columns: they are computed but not stored
     offsets, off = [], 0
     for _, _, p in items:
         offsets.append(off)
         off += p.n_targets
-    null_t = off if n_unc else -1
-    t_total = off + (1 if n_unc else 0)
-    target = np.full(n, null_t, dtype=np.int64)
+    off_main = off
+    aux_rel, ao = [], 0
+    for _, _, p in aux:
+        aux_rel.append(ao)
+        ao += p.n_targets
+    target = np.full(n, -1, dtype=np.int64)
+    for (mth, sel, p), o in zip(items, offsets):
+        target[sel] = o + p.target
+    isblk = np.zeros(n, dtype=bool)
+    for mth, sel, p in items:
+        isblk[sel] |= p.kind == 'block'
+    fcol = np.full(n, -1, dtype=np.int64)       # the fallback's column, relative to the aux block
+    fidx = np.full(n, -1, dtype=np.int64)       # which aux plan
+    for j, ((mth, pos, p), a0) in enumerate(zip(aux, aux_rel)):
+        fcol[pos] = a0 + p.target
+        fidx[pos] = j
+    # a (block target, fallback target) pair is one rule: the first pair of a block target is
+    # filled in place, further pairs get a column of their own (probands of one family whose
+    # fallbacks differ)
+    ib = np.flatnonzero(isblk)
+    pair_of, rule_of_pair, n_extra = None, np.zeros(0, dtype=np.int64), 0
+    R_s = R_f = R_d = np.zeros(0, dtype=np.int64)
+    if aux and ib.size:
+        up, first_at, pair_of = np.unique(np.stack([target[ib], fcol[ib]], 1), axis=0,
+                                          return_index=True, return_inverse=True)
+        pair_of = pair_of.ravel()
+        first = np.r_[True, up[1:, 0] != up[:-1, 0]]
+        n_extra = int((~first).sum())
+        dest = np.where(first, up[:, 0], off_main + np.cumsum(~first) - 1)
+        target[ib] = dest[pair_of]
+        has = up[:, 1] >= 0
+        R_s, R_f, R_d = up[has, 0], up[has, 1], dest[has]
+        rule_of_pair = np.full(up.shape[0], -1, dtype=np.int64)
+        rule_of_pair[has] = np.arange(int(has.sum()))
+        rule_label = [aux[int(fidx[ib[i]])][0].label for i in first_at[has]]
+        rule_src = [None] * len(rule_label)              # the block method's label, set below
+        rule_first = ib[first_at[has]]
+    t_total = off_main + n_extra + (1 if n_unc else 0)
+    null_t = off_main + n_extra if n_unc else -1
+    if n_unc:
+        target[assign < 0] = null_t
+    t_cols = t_total + ao
     status = np.full((n, 2), -1, dtype=np.int8)
     source = np.full(n, '', dtype=object)
     theta, theta_perp, tau2 = (np.full(t_total, np.nan) for _ in range(3))
     tid = np.array(['uncovered'] * t_total, dtype=object)
     weights = set()
     for (mth, sel, p), o in zip(items, offsets):
-        target[sel] = o + p.target
         status[sel] = p.status
         source[sel] = p.source
         sl = slice(o, o + p.n_targets)
@@ -302,22 +380,32 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         tid[sl] = (p.target_ids if p.target_ids is not None
                    else ['%s:%d' % (p.key, i) for i in range(p.n_targets)])
         weights.add(p.weights)
+    for r in range(R_s.size):
+        rule_src[r] = source[rule_first[r]]
+        if R_d[r] != R_s[r]:
+            tid[R_d[r]] = '%s+%s' % (tid[R_s[r]], rule_label[r])
     pp = fam.parents_of(probands)
 
-    lin = [(mth, p, o) for (mth, _, p), o in zip(items, offsets) if p.kind == 'linear']
-    blk = [(mth, p, o) for (mth, _, p), o in zip(items, offsets) if p.kind == 'block']
-    groups = []                     # (Stacked, global target columns, filled-count spec)
+    run_items = ([(mth, p, o) for (mth, _, p), o in zip(items, offsets)]
+                 + [(mth, p, t_total + a0) for (mth, _, p), a0 in zip(aux, aux_rel)])
+    lin = [(mth, p, o) for mth, p, o in run_items if p.kind == 'linear']
+    blk = [(mth, p, o) for mth, p, o in run_items if p.kind == 'block']
+    groups = []                     # (Stacked, global target columns, mean model of the group)
     for mode in ('centered', 'renormalized'):
-        ps = [(p, o) for _, p, o in lin if p.mode == mode]
-        if ps:
-            stk = stack_plans([p for p, _ in ps])
-            tcols = np.concatenate([np.arange(o, o + p.n_targets) for p, o in ps])
-            groups.append((stk, tcols))
+        for pooled in (False, True):
+            ps = [(p, o) for _, p, o in lin
+                  if p.mode == mode and bool(getattr(p, 'pooled', False)) == pooled]
+            if ps:
+                stk = stack_plans([p for p, _ in ps])
+                tcols = np.concatenate([np.arange(o, o + p.n_targets) for p, o in ps])
+                groups.append((stk, tcols, mu.pooled() if pooled else mu))
     pcov = None
-    if any(p.pcov is not None for _, p, _ in lin):
-        # block-diagonal over the plans' targets (none for block methods, uncovered)
+    if any(getattr(p, 'pcov', None) is not None for _, p, _ in lin):        # incl. fallbacks
+        # block-diagonal over the plans' targets (none for block methods, extras, uncovered)
         blocks = [sp.csr_matrix(p.pcov) if getattr(p, 'pcov', None) is not None
                   else sp.csr_matrix((p.n_targets, p.n_targets)) for _, _, p in items]
+        if n_extra:
+            blocks.append(sp.csr_matrix((n_extra, n_extra)))
         if n_unc:
             blocks.append(sp.csr_matrix((1, 1)))
         pcov = sp.block_diag(blocks, format='csr')
@@ -328,7 +416,7 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         w = int(block_snps)
     else:
         # the decoded block, scipy's transposed copy of it, and about three (b, t) blocks
-        w = int(min(8192, max(16, _BLOCK_BYTES // (4 * (2 * r_max + 3 * t_total + 1)))))
+        w = int(min(8192, max(16, _BLOCK_BYTES // (4 * (2 * r_max + 3 * t_cols + 1)))))
         w = max([w] + [int(p.min_snps) for _, p, _ in blk])
     w = max(1, min(w, max(m, 1)))
     split = any(p.split_chrom for _, p, _ in blk)
@@ -338,11 +426,11 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     n_blocks = len(ranges)
     say('fam_impute: %d probands, %d targets, %d SNPs; %d block(s) of up to %d SNPs; %s'
         % (n, t_total, m, n_blocks, w, ', '.join(mth.label for mth, _, _ in items) or 'no method'))
-    if per_parent and not blk:
+    if per_parent and not any(p.kind == 'block' for _, _, p in items):
         say('note: per_parent asks block methods for it; none is in this run, so '
             'target_mother / target_father are None')
     Mo = Fa = None
-    if per_parent and blk:
+    if per_parent and any(p.kind == 'block' for _, _, p in items):
         Mo = np.full((t_total, m), np.nan, dtype=np.float32)
         Fa = np.full((t_total, m), np.nan, dtype=np.float32)
         if lin:
@@ -364,18 +452,19 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     gvacc = None if betas_m is None else _gv.GVAccumulator(betas_m, sites, mu, t_total)
     need2 = any(g[0].mode == 'renormalized' or any(p.count_filled for p in g[0].plans)
                 for g in groups)
+    fill_cnt = np.zeros(R_s.size, dtype=np.int64)         # SNP cells each rule filled
+    ext_s, ext_d = R_s[R_d != R_s], R_d[R_d != R_s]
     # the fused kernel (FI-10) applies a packed, uniform-mean group straight from the 2-bit
     # genotypes; the NumPy path below is its reference and the fallback
     fused = [None] * len(groups)
-    if _kernel.available(src, mu):
-        for gi, (stk, tcols) in enumerate(groups):
-            if stk.rows.size:
-                fused[gi] = _kernel.Fused(stk, tcols, stk.mode == 'centered'
-                                          and any(p.count_filled for p in stk.plans))
+    for gi, (stk, tcols, gm) in enumerate(groups):
+        if stk.rows.size and _kernel.available(src, gm):
+            fused[gi] = _kernel.Fused(stk, tcols, stk.mode == 'centered'
+                                      and any(p.count_filled for p in stk.plans))
     r_lin = max([g[0].rows.size for gi, g in enumerate(groups) if fused[gi] is None] + [0])
     buf = np.empty(w * r_lin, dtype=np.float32) if r_lin > 0 else None
     buf2 = np.empty(w * r_lin, dtype=np.float32) if need2 and r_lin > 0 else None
-    Yb = np.empty((w, max(t_total, 1)), dtype=np.float32)
+    Yb = np.empty((w, max(t_cols, 1)), dtype=np.float32)
     filled = {}
     t_dec = t_app = t_wr = 0.0
     for a, b_end, c0, c1 in ranges:
@@ -383,11 +472,11 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         sl = slice(a, b_end)
         cols = sites[sl]
         mub = mu.mu_block(sl)
-        Y = Yb[:b, :t_total]
+        Y = Yb[:b, :t_cols]
         Y.fill(np.nan)
-        for gi, (stk, tcols) in enumerate(groups):
+        for gi, (stk, tcols, gm) in enumerate(groups):
             r = stk.rows.size
-            if r == 0 and mu.uniform:
+            if r == 0 and gm.uniform:
                 Y[:, tcols] = (mub[:, None] * stk.scale[None, :]).astype(np.float32)
                 continue
             if fused[gi] is not None:
@@ -397,16 +486,16 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
                 continue
             D = buf[:b * r].reshape(b, r) if r else np.empty((b, 0), dtype=np.float32)
             ta = time.time()
-            if stk.mode == 'centered' and not mu.uniform:
+            if stk.mode == 'centered' and not gm.uniform:
                 tb = ta
-                Z = np.asarray(mu.apply_centered(src, stk, sl, cols, D, nt), dtype=np.float32)
+                Z = np.asarray(gm.apply_centered(src, stk, sl, cols, D, nt), dtype=np.float32)
             elif stk.mode == 'centered':
                 src.decode(stk.rows, cols, _fill.decode_luts(src, mub, 'centered'), D, nt)
                 tb = time.time()
                 Z = np.asarray((stk.W @ D.T).T)
                 Z += mub.astype(np.float32)[:, None]
                 Z *= stk.scale[None, :]
-            elif not mu.uniform:
+            elif not gm.uniform:
                 raise NotImplementedError("a 'renormalized' plan with a non-uniform mean model")
             else:
                 src.decode(stk.rows, cols, _fill.decode_luts(src, mub, 'raw'), D, nt)
@@ -450,7 +539,7 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             out_b = mth.impute_block(p, blkobj)
             if isinstance(out_b, tuple):
                 res_b = np.asarray(out_b[0], dtype=np.float32)
-                if Mo is not None:
+                if Mo is not None and o < t_total:
                     Mo[o:o + p.n_targets, sl] = np.asarray(out_b[1], dtype=np.float32).T
                     Fa[o:o + p.n_targets, sl] = np.asarray(out_b[2], dtype=np.float32).T
             else:
@@ -461,15 +550,24 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             Y[:, o:o + p.n_targets] = res_b
             t_app += time.time() - tb
         inv = mu.invalid[sl]
+        if R_s.size:
+            # a block method's NaN SNPs take the fallback's value (a later method of the
+            # cascade); the per-parent values stay NaN there (the fallback gives the sum only)
+            Ys, Yf = Y[:, R_s], Y[:, t_total + R_f]
+            nanm = np.isnan(Ys)
+            Y[:, R_d] = np.where(nanm, Yf, Ys)
+            fill_cnt += (nanm & ~np.isnan(Yf) & ~inv[:, None]).sum(axis=0)
+            if Mo is not None and ext_s.size:
+                Mo[ext_d, sl], Fa[ext_d, sl] = Mo[ext_s, sl], Fa[ext_s, sl]
         if inv.any():
             Y[np.flatnonzero(inv), :] = np.nan
             if Mo is not None:
                 Mo[:, a + np.flatnonzero(inv)] = np.nan
                 Fa[:, a + np.flatnonzero(inv)] = np.nan
         if gvacc is not None:
-            gvacc.update(a, Y)
+            gvacc.update(a, Y[:, :t_total])
         tb = time.time()
-        sink.write(a, Y)
+        sink.write(a, Y[:, :t_total])
         t_wr += time.time() - tb
     for fg in fused:
         if fg is not None and fg.filled is not None:
@@ -480,11 +578,44 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     view = sink.close()
     timing.update(decode=t_dec, apply=t_app, write=t_wr, total=time.time() - t_start)
 
+    # mixed probands: those whose block-method target had NaN SNPs filled by a fallback.  Their
+    # estimate belongs to neither method: `source` reads 'snipar+glaive', theta stays NaN (a block
+    # method has none) and pcov is NaN
+    cascade_fill = {}
+    if R_s.size:
+        mixed_rule = fill_cnt > 0
+        r_of = rule_of_pair[pair_of]                     # per block-assigned proband
+        hit = (r_of >= 0) & mixed_rule[np.maximum(r_of, 0)]
+        for i, r in zip(ib[hit], r_of[hit]):
+            source[i] = '%s+%s' % (source[i], rule_label[r])
+        # a block target none of whose fallback pairs filled anything: its probands share the
+        # original column again (the extra columns of the unmixed pairs stay unreferenced)
+        s_filled = {int(sv): False for sv in R_s}
+        for r in np.flatnonzero(mixed_rule):
+            s_filled[int(R_s[r])] = True
+        back = (r_of >= 0)
+        back[back] = [R_d[r] != R_s[r] and not s_filled[int(R_s[r])] for r in r_of[back]]
+        target[ib[back]] = R_s[r_of[back]]
+        for r in np.flatnonzero(mixed_rule):
+            key = '%s+%s' % (rule_src[r], rule_label[r])
+            d = cascade_fill.setdefault(key, {'cells': 0, 'targets': 0, 'probands': 0})
+            d['cells'] += int(fill_cnt[r])
+            d['targets'] += 1
+            d['probands'] += int((r_of == r).sum())
+        if pcov is not None and mixed_rule.any():
+            dd = np.unique(R_d[mixed_rule])
+            pcov = (pcov + sp.csr_matrix((np.full(dd.size, np.nan), (dd, dd)),
+                                         shape=pcov.shape)).tocsr()
+        for key, d in cascade_fill.items():
+            say('cascade fill %s: %d SNP cells filled over %d target(s), %d probands marked'
+                % (key, d['cells'], d['targets'], d['probands']))
+
     gv = gv_var = None
     if gvacc is not None:
         tscale = np.full(t_total, np.nan)
         for _, p, o in lin:
-            tscale[o:o + p.n_targets] = p.scale
+            if o < t_total:
+                tscale[o:o + p.n_targets] = p.scale
         gv_t, var_t, n_nan = gvacc.finish(tau2, tscale, null_t)
         gv, gv_var = gv_t[target], var_t[target]
         if n_unc:
@@ -499,11 +630,11 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     for lab in source[source != '']:
         n_by[lab] = n_by.get(lab, 0) + 1
     diag = {'n_probands': n_by, 'n_uncovered': n_unc, 'n_blocks': n_blocks,
-            'filled_cells': filled}
+            'filled_cells': filled, 'cascade_fill': cascade_fill}
     if gvacc is not None:
         diag['gv'] = {'k': gvacc.k, 'n_sites_used': int(gvacc.valid.sum()), 'vg': gvacc.vg.tolist(),
                       'mu_gv': gvacc.mu_gv.tolist(), 'streamed': True, 'store': bool(store),
-                      'gv_var_methods': [mth.label for mth, _, _ in lin]}
+                      'gv_var_methods': [mth.label for mth, _, o in lin if o < t_total]}
     for mth, _, p in items:
         if p.diagnostics:
             diag[mth.label] = p.diagnostics

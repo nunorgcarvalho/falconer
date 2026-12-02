@@ -460,7 +460,7 @@ def check_joint_psd(fs, *, tol=1e-9, max_size=4000):
 def write_ped(table, path, iids=None, *, sex=None):
     r"""Write pedigree tables (schema 'pedigrees', one pedigree) in snipar's layout: a
     space-separated file with the header `FID IID FATHER_ID MOTHER_ID`, a parent that is not
-    in the pedigree written `0`.  `FID` is the sibship (`fam<k>`, numbered in order of the
+    in the pedigree written `0`.  `FID` is the nuclear family (a couple and their children; `fam<k>`, numbered in order of the
     first child) for a person with a listed parent and the person's own id otherwise.  Latent
     people are rows too, named as in the table.  With `iids`, the sampled people of `iids`
     that are not in the table are added as founders (lone rows).  With `sex` (True), a fifth

@@ -165,3 +165,49 @@ def test_block_partition_roundtrip():
     assert q.row[q.mother[q.node_of_row[2]]] == 0 and q.row[q.father[q.node_of_row[2]]] == 1
     assert P.pair_type(3, 0) == 'u2v0a1'
     assert P.pair_type(2, 3) == 'u0v1a1'
+
+
+def test_random_pedigree_skeleton_is_exact_with_certain_first_degree_links():
+    """Families of a known pedigree (sampled parents for some), every first-degree pair
+    certain and every other related pair uncertain: the skeleton equals the truth."""
+    rng = np.random.default_rng(3)
+    rows, pairs, mom, dad, sexs, years = 0, [], {}, {}, [], []
+    fam_of = {}
+    for f in range(40):
+        has_m, has_f = rng.random(2) < 0.5
+        base = rows
+        members = []
+        if has_m:
+            members.append(('m', 1940.0))
+        if has_f:
+            members.append(('f', 1938.0))
+        k = int(rng.integers(1, 5))
+        members += [('c', 1965.0 + 2 * j) for j in range(k)]
+        ids = list(range(rows, rows + len(members)))
+        rows += len(members)
+        sexs += [0 if t == 'm' else 1 if t == 'f' else int(rng.integers(0, 2)) for t, _ in members]
+        years += [y for _, y in members]
+        kids = [i for i, (t, _) in zip(ids, members) if t == 'c']
+        par = [(i, t) for i, (t, _) in zip(ids, members) if t != 'c']
+        for c in kids:
+            for p, t in par:
+                pairs.append((c, p, one(PAR)))
+                (mom if t == 'm' else dad)[c] = p
+        for a in range(len(kids)):
+            for b in range(a + 1, len(kids)):
+                pairs.append((kids[a], kids[b], one(FS)))
+        fam_of.update({c: f for c in kids})
+        if len(par) == 2:
+            pairs.append((par[0][0], par[1][0], {'UN': 1.0}))
+    # one uncertain cousin-like pair between two families
+    pairs.append((2, rows - 1, {'u2v2a2': 0.3, 'UN': 0.7}))
+    L = Sk.build(_Res(rows, pairs), indiv(rows, sex=sexs, year=years))
+    sk = L.skeleton
+    for i in range(rows):
+        assert sk['mother_row'][i] == mom.get(i, -1)
+        assert sk['father_row'][i] == dad.get(i, -1)
+    assert len(L.conflicts['kind']) == 0
+    for i in range(rows):
+        sibs = [j for j in fam_of if fam_of[j] == fam_of.get(i, -2) and j != i]
+        mine = [j for j in range(rows) if sk['family'][j] == sk['family'][i] >= 0 and j != i]
+        assert sorted(mine) == sorted(sibs)

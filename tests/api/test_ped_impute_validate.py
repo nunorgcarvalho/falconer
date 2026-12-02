@@ -102,9 +102,92 @@ def test_segment_landscape():
         f.canvas.draw()
 
 
+def _two_layers(n=3000, seed=3):
+    """Layer-1-like posteriors that know the degree but spread it over its types, and
+    pedigree-like ones that also know the type, on true classes drawn from a few groups."""
+    from falconer.ped_impute import library as L
+    codes = Pa.type_space(L.load('segments', min_cm=3), 6)
+    deg = T.degree_array(codes)
+    rng = np.random.default_rng(seed)
+    pool = ['u1v0a1', 'u0v1a1', 'u1v1a2', 'u1v1a1', 'u2v0a1', 'u1v2a2', 'u2v2a2', 'deg4', 'UN']
+    Y = np.array([codes.index(rng.choice(pool)) for _ in range(n)])
+    P1 = np.full((n, len(codes)), 1e-4)
+    for q, y in enumerate(Y):
+        same = deg == deg[y]
+        P1[q, same] += 0.9 / same.sum()
+    P1 /= P1.sum(axis=1, keepdims=True)
+    P3 = P1.copy()
+    P3[np.arange(n), Y] += 2.0
+    P3 /= P3.sum(axis=1, keepdims=True)
+    return codes, Y, P1, P3
+
+
+def test_compare_layers_by_type():
+    codes, Y, P1, P3 = _two_layers()
+    c = V.compare_layers({'layer1': P1, 'layer3': P3}, Y, codes)
+    assert c['n'] == Y.size
+    bt = c['by_type']
+    assert {'PO', 'FS', 'HS', 'GP', 'AV', '1C', 'deg4', 'UN', 'all'} <= set(bt)
+    for g in ('PO', 'HS', 'GP', 'AV'):
+        a, b = bt[g]['layer1'], bt[g]['layer3']
+        assert b['log_type'] > a['log_type'] and b['log_within'] > a['log_within']
+        assert abs(a['log_degree'] - b['log_degree']) < 0.2      # the degree was known
+        assert b['top1_within'] == 1.0 and a['n_zero'] == b['n_zero'] == 0
+    # log P(type) = log P(degree) + log P(type | degree), per pair hence on average
+    for g, v in bt.items():
+        for L in ('layer1', 'layer3'):
+            x = v[L]
+            assert abs(x['log_type'] - x['log_degree'] - x['log_within']) < 1e-9
+    # a degree with one class (deg4) gains only through the degree
+    assert abs(bt['deg4']['layer1']['log_within']) < 1e-9
+    o = c['po_direction']
+    assert abs(o['layer1']['mean_p_direction'] - 0.5) < 1e-9
+    assert o['layer3']['right_direction'] == 1.0
+    assert c['overall']['layer3']['log_score'] > c['overall']['layer1']['log_score']
+    assert c['degree']['layer1']['n'] == Y.size
+
+
+def test_group_probs_and_mix():
+    codes, Y, P1, P3 = _two_layers(n=200)
+    G, labels = V.group_probs(P1, codes)
+    assert np.allclose(G.sum(axis=1), 1.0)
+    assert labels[:3] == ['TW', 'PO', 'FS'] and 'UN' in labels
+    po = [codes.index('u1v0a1'), codes.index('u0v1a1')]
+    assert np.allclose(G[:, labels.index('PO')], P1[:, po].sum(axis=1))
+    Z = np.zeros_like(P3)
+    Z[np.arange(Z.shape[0]), P3.argmax(axis=1)] = 1.0          # a posterior with zeros
+    M = V.mix(Z, P1, 1e-3)
+    assert np.allclose(M.sum(axis=1), 1.0) and (M > 0).all()
+    assert np.allclose(V.mix(Z, P1, 0.0), Z)
+
+
+def test_layer_figures():
+    import tempfile
+    codes, Y, P1, P3 = _two_layers(n=1500)
+    c = V.compare_layers({'layer1': P1, 'layer3': P3, 'layer3_floor': V.mix(P3, P1, 0.01)},
+                         Y, codes)
+    G1, gl = V.group_probs(P1, codes)
+    G3, _ = V.group_probs(P3, codes)
+    gy = np.array([gl.index(g) for g in V._group_of([codes[y] for y in Y], V.TYPE_GROUPS)])
+    rel = {'layer1': V.reliability_by_class(G1, gy, gl),
+           'layer3': V.reliability_by_class(G3, gy, gl),
+           'pooled_layer1': V.metrics(G1, gy, gl), 'pooled_layer3': V.metrics(G3, gy, gl)}
+    curves = {'s1': {'layer1': -0.5, 'layer3': {1.0: {'log_score': -0.3},
+                                                2.0: {'log_score': -0.35}}}}
+    gain = {'a/b/c': {g: (v['n'], v['layer1']['log_type'], v['layer3']['log_type'])
+                      for g, v in c['by_type'].items() if g != 'all'}}
+    out = tempfile.mkdtemp()
+    made = PL.save_layers(out, 't', rel=rel, cmp=c, curves=curves, gain=gain)
+    for name in ('reliability_layers', 'gain_by_type', 'temperature', 'gain'):
+        assert os.path.getsize(made[name]) > 5000, name
+
+
 if __name__ == '__main__':
     test_metrics_calibrated_and_overconfident()
     test_confusion_rows_and_columns()
     test_plots_on_a_fit()
     test_segment_landscape()
+    test_compare_layers_by_type()
+    test_group_probs_and_mix()
+    test_layer_figures()
     print('ok')

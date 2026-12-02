@@ -1,0 +1,746 @@
+#!/usr/bin/env python3
+"""falconer.fam_impute with pedImpute's hand-over (task FI-6): `FamilyGraph.from_structure`,
+the moment-table path for parental targets (`kinship='expected'` and `'realized'`), the
+pedigree-set mixtures, and lin's soft pair membership.
+
+Checks:
+  * parity: on simulated pedigrees, glaive (and BLUP lin) through
+    `FamilyGraph.from_pedigree` equal the same methods through
+    `FamilyGraph.from_structure(FamilyStructure.from_pedigree(...))`: weights, tau2, theta,
+    theta_perp, Var(T), P, status, solver, the degree classes of the decomposition, and the
+    imputed values of an engine run.  The pedigrees come from popstatgensim (needs
+    popstatgensim on the path, PYTHONPATH=<popstatgensim>/src) and from a local simulator;
+  * mixtures: on two-pedigree blocks, the moment-table predictor and its P equal an explicit
+    enumeration over the pedigrees (the best linear predictor of the mixture; the fixed-K
+    identity of design 8.2), the pedigree-set path gives W_mix = sum_k pi_k W_k, and the
+    per-SNP mixture variance equals its enumeration;
+  * realized mode: the closed forms w = e_i - K^-1 e_i / 2, tau2 = 1/2 - (K^-1)_ii / 4,
+    theta_perp = (K^-1)_ii - 1 = R^2 / (1 - R^2) against a direct solve; the Mendel-bound
+    repair; realized moments of a sibship with a genotyped parent and a descendant against a
+    hand-built solve; lin and glaive agree;
+  * soft membership of lin's degree classes from the pair table; the Schur-check repairs.
+Simulated data only.
+
+    python3 tests/api/test_fam_impute_structure.py        (or: pytest tests/api)
+"""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import numpy as np  # noqa: E402
+
+from falconer import fam_impute as fi  # noqa: E402
+from falconer.fam_impute import _structure  # noqa: E402
+from falconer.ped_impute.result import FamilyStructure, moment_tables  # noqa: E402
+from falconer.ped_impute import schema  # noqa: E402
+
+
+def raises(exc, f, *a, **k):
+    try:
+        f(*a, **k)
+    except exc:
+        return True
+    return False
+
+
+# ---- pedigrees ----------------------------------------------------------------------------------
+
+def psgs_cohort(seed, n=200, window=2):
+    """mother, father, sex of the nodes of a popstatgensim cohort (its last two generations)
+    and its ancestors within `window`, and each node's cohort row (-1 latent); None without
+    popstatgensim."""
+    try:
+        import popstatgensim as psg
+        from popstatgensim.cohort import famimpute as F
+    except ImportError:
+        print('     (popstatgensim not on the path: its pedigrees are skipped)')
+        return None
+    pop = psg.Population(genome=psg.GenomeMap.uniform(20, n_chrom=1, morgans=1.0),
+                         founders=psg.founders.Independent(n=n),
+                         mating=psg.Mating(offspring=psg.Offspring.poisson()), seed=seed)
+    pop.run(4)
+    a = F.family_arrays(pop.cohort(generations=[-2, -1]), window=window)
+    return a['mother'], a['father'], a['sex'], a['row']
+
+
+def local_pedigree(seed, n0=40, n_gen=5, p_new=0.3, mean_kids=2.2):
+    """A random multi-generation pedigree (couples at random within a generation, unrelated
+    newcomers, Poisson sibships, some remarriages).  Rows: the last two generations."""
+    rng = np.random.default_rng(seed)
+    mo, fa, sex, gen = [], [], [], []
+
+    def add(g, m=-1, f=-1):
+        mo.append(m)
+        fa.append(f)
+        gen.append(g)
+        sex.append(int(rng.integers(0, 2)))
+        return len(gen) - 1
+    layer = [add(0) for _ in range(n0)]
+    for g in range(1, n_gen):
+        pool = layer + [add(g - 1) for _ in range(int(p_new * len(layer)))]
+        fem = [x for x in pool if sex[x] == 0]
+        mal = [x for x in pool if sex[x] == 1]
+        rng.shuffle(fem)
+        rng.shuffle(mal)
+        k = min(len(fem), len(mal))
+        couples = set(zip(fem[:k], mal[:k]))
+        for _ in range(int(0.2 * k)):
+            couples.add((int(rng.choice(fem)), int(rng.choice(mal))))
+        nxt = []
+        for m_, f_ in sorted(couples):
+            for _ in range(rng.poisson(mean_kids)):
+                nxt.append(add(g, m_, f_))
+        layer = nxt
+    gen = np.array(gen)
+    row = np.full(gen.size, -1)
+    coh = np.flatnonzero(gen >= n_gen - 2)
+    row[coh] = np.arange(coh.size)
+    return np.array(mo), np.array(fa), np.array(sex, dtype=np.int8), row
+
+
+def genotype_subset(mo, fa, sex, row, seed, p_geno=0.7, p_mask=0.0):
+    """Keep a share of the rows genotyped (renumbered) and make a share of the genotyped nodes'
+    mothers unknown (-1: a phantom parent in glaive, a latent founder in the structure)."""
+    rng = np.random.default_rng(seed)
+    keep = (row >= 0) & (rng.random(row.size) < p_geno)
+    nodes = np.flatnonzero(keep)
+    r = np.full(row.size, -1)
+    r[nodes] = np.arange(nodes.size)
+    mo = mo.copy()
+    if p_mask:
+        mask = nodes[rng.random(nodes.size) < p_mask]
+        mo[mask] = -1
+    return mo, fa.copy(), sex.astype(np.int8), r, nodes
+
+
+def both_graphs(mo, fa, sex, row, nodes, **kw):
+    """(FamilyGraph.from_pedigree, FamilyGraph.from_structure(FamilyStructure.from_pedigree))."""
+    fam = fi.FamilyGraph.from_pedigree(mo, fa, row, sex, n_rows=nodes.size)
+    fs = FamilyStructure.from_pedigree({'mother': mo, 'father': fa, 'sex': sex}, nodes)
+    return fam, fi.FamilyGraph.from_structure(fs, **kw), fs
+
+
+def wmap(pl):
+    """{proband row: {genotype row: weight}}."""
+    out = {}
+    for k, r in enumerate(pl.probands.tolist()):
+        rr, w = pl.weights_of(pl.target[k])
+        out[r] = dict(zip(rr.tolist(), w.tolist()))
+    return out
+
+
+def max_w_diff(p1, p2):
+    a, b = wmap(p1), wmap(p2)
+    assert a.keys() == b.keys()
+    d = 0.0
+    for r in a:
+        for c in set(a[r]) | set(b[r]):
+            d = max(d, abs(a[r].get(c, 0.0) - b[r].get(c, 0.0)))
+    return d
+
+
+def per_proband(pl, name):
+    return np.asarray(getattr(pl, name))[pl.target]
+
+
+def check_same_plan(p1, p2, tol=1e-12, decomposition=True):
+    assert np.array_equal(p1.probands, p2.probands)
+    assert max_w_diff(p1, p2) <= tol
+    for f in ('tau2', 'theta', 'theta_perp', 'var_target'):
+        a, b = per_proband(p1, f), per_proband(p2, f)
+        assert np.allclose(a, b, atol=1e-10, rtol=0, equal_nan=True), f
+    assert np.array_equal(p1.status, p2.status)
+    if getattr(p1, 'pcov', None) is not None:
+        P1 = p1.pcov.toarray()[np.ix_(p1.target, p1.target)]
+        P2 = p2.pcov.toarray()[np.ix_(p2.target, p2.target)]
+        assert np.allclose(P1, P2, atol=1e-10, rtol=0)
+    if getattr(p1, 'tau2_self', None) is not None:
+        assert np.allclose(per_proband(p1, 'tau2_self'), per_proband(p2, 'tau2_self'), atol=1e-12)
+        assert np.array_equal(per_proband(p1, 'solver'), per_proband(p2, 'solver'))
+    if decomposition and getattr(p1, 'theta_perp_by', None) is not None:
+        # types through latent intermediaries are pedigree-only; degrees and the first-degree
+        # types are common to both
+        cols = [k for k, c in enumerate(fi.THETA_PERP_CLASSES)
+                if c.startswith('deg_') or c in ('FS', 'par', 'offspring')]
+        a = p1.theta_perp_by[p1.target][:, cols]
+        b = p2.theta_perp_by[p2.target][:, cols]
+        assert np.allclose(a, b, atol=1e-10, equal_nan=True)
+
+
+# ---- parity --------------------------------------------------------------------------------------
+
+def parity_cases():
+    out = []
+    ps = psgs_cohort(4)
+    if ps is not None:
+        out.append(('psgs', ps, 0.7, 0.0))
+        out.append(('psgs masked', psgs_cohort(9), 0.6, 0.15))
+    out.append(('local', local_pedigree(3), 0.7, 0.1))
+    out.append(('local consanguineous', local_pedigree(5, p_new=0.05), 0.8, 0.0))
+    return out
+
+
+def test_parity_known_pedigree():
+    """glaive and BLUP lin on the known pedigree = the same through from_structure."""
+    n_cases = 0
+    for label, (mo, fa, sex, row), p_geno, p_mask in parity_cases():
+        mo, fa, sex, row, nodes = genotype_subset(mo, fa, sex, row, 7, p_geno, p_mask)
+        fam, sg, fs = both_graphs(mo, fa, sex, row, nodes)
+        assert isinstance(sg, _structure.StructureGraph) and sg.n_rows == nodes.size
+        rows = np.flatnonzero(fam.row_node >= 0)
+        nd = fam.row_node[rows]
+        targets = rows[(fam.mother[nd] >= 0) | (fam.father[nd] >= 0)]
+        for key in ('glaive', 'glaive:degree=none', 'glaive:degree=1', 'glaive:degree=2',
+                    'glaive:max_component=6'):
+            p1 = fi.plan(fam, key, targets=targets)
+            p2 = fi.plan(sg, key, targets=targets)
+            check_same_plan(p1, p2)
+            assert p2.diagnostics['path'] == 'moments' and p2.diagnostics['kinship'] == 'expected'
+            assert sum(p2.diagnostics['repairs'].values()) == 0, (label, key)
+        assert 'neighborhood' in set(fi.plan(sg, 'glaive:max_component=6', targets=targets).solver)
+        # lin with BLUP weights (both parents in the pedigree; lin covers no phantom)
+        both = rows[(fam.mother[nd] >= 0) & (fam.father[nd] >= 0)]
+        for key in ('lin_FS', 'lin_eq1', 'lin_eq2', 'lin_leq3'):
+            p1 = fi.plan(fam, key, targets=both)
+            p2 = fi.plan(sg, key, targets=both)
+            check_same_plan(p1, p2)
+        for key in ('lin_eq2:weights=equal', 'lin_FS:weights=equal'):
+            check_same_plan(fi.plan(fam, key, targets=both), fi.plan(sg, key, targets=both))
+        n_cases += 1
+    assert n_cases >= 2
+
+
+def gene_drop(fam, p, rng):
+    """Dosages (N, m) of every node by gene dropping (founders at frequency p); a node's
+    unknown parent is a fresh founder."""
+    N, m = fam.n_nodes, p.size
+    H = np.zeros((N, 2, m))
+    for v in fam.order:
+        for side, par in enumerate((fam.mother[v], fam.father[v])):
+            if par < 0:
+                H[v, side] = rng.random(m) < p
+            else:
+                pick = rng.integers(0, 2, m)
+                H[v, side] = H[par, pick, np.arange(m)]
+    return H.sum(axis=1)
+
+
+def test_engine_parity_and_kinship_modes():
+    """An engine run on the structure graph imputes what the pedigree graph imputes; the
+    realized mode runs end to end and is recorded; bad kinship arguments are errors."""
+    mo, fa, sex, row = local_pedigree(11, n0=30, n_gen=4)
+    mo, fa, sex, row, nodes = genotype_subset(mo, fa, sex, row, 3, 0.75, 0.1)
+    fam, sg, fs = both_graphs(mo, fa, sex, row, nodes)
+    rng = np.random.default_rng(1)
+    p = rng.uniform(0.1, 0.9, 60)
+    X = gene_drop(fam, p, rng)
+    G = np.empty((nodes.size, p.size))
+    G[fam.row[fam.row >= 0]] = X[fam.row >= 0]
+    G[rng.random(G.shape) < 0.02] = np.nan
+    rows = np.arange(nodes.size)
+    nd = fam.row_node[rows]
+    targets = rows[(fam.mother[nd] >= 0) & (fam.father[nd] >= 0)]
+    for key in ('glaive', 'lin_leq2'):
+        r1 = fi.impute(G, fam, key, targets=targets)
+        r2 = fi.impute(G, sg, key, targets=targets)
+        assert np.array_equal(r1.individuals, r2.individuals)
+        a, b = np.asarray(r1.par_sum, float), np.asarray(r2.par_sum, float)
+        assert np.allclose(a, b, atol=1e-5, equal_nan=True)
+    # realized: the realized kinship of the rows from the genotypes (a GRM / 2)
+    Z = np.where(np.isnan(G), 2 * p, G)
+    Z = (Z - 2 * p) / np.sqrt(2 * p * (1 - p))
+    grm = Z @ Z.T / p.size
+    s2 = fi.FamilyGraph.from_structure(fs, realized=0.25 * (grm + grm.T))
+    r3 = fi.impute(G, s2, 'glaive', kinship='realized')
+    assert r3.options['kinship'] == 'realized'
+    assert np.isfinite(np.asarray(r3.par_sum, float)).mean() > 0.5
+    pr = fi.plan(s2, 'glaive', options={'kinship': 'realized'})
+    assert pr.diagnostics['kinship'] == 'realized' and np.all(pr.tau2 >= 0)
+    assert raises(ValueError, fi.impute, G, sg, 'glaive', kinship='realized')     # no table
+    assert raises(ValueError, fi.impute, G, fam, 'glaive', kinship='realized')    # no structure
+    assert raises(ValueError, fi.impute, G, sg, 'glaive', kinship='bogus')
+    assert raises(ValueError, fi.plan, fam, 'lin_eq2', options={'kinship': 'realized'})
+
+
+def test_structure_graph_queries():
+    """Kinship of latent slots from the tables; no single pedigree; skeleton fields."""
+    mo, fa, sex, row = local_pedigree(2, n0=20, n_gen=4)
+    mo, fa, sex, row, nodes = genotype_subset(mo, fa, sex, row, 5, 0.8)
+    fam, sg, fs = both_graphs(mo, fa, sex, row, nodes)
+    cr = fs.couple_relative
+    pp = sg.parents_of(np.arange(sg.n_rows))
+    for k in range(0, len(cr['couple_id']), 7):
+        c, r = int(cr['couple_id'][k]), int(cr['genotyped_row'][k])
+        kid = int(np.flatnonzero(fs.family == c)[0])
+        mnode = pp.mother[kid]
+        if not sg.genotyped[mnode]:
+            assert sg.kinship(mnode, sg.row_node[r]) == cr['phi_mother'][k]
+        assert sg.cross([c], [r])[0, 0] == cr['phi_mother'][k] + cr['phi_father'][k]
+    assert raises(ValueError, sg.a_inverse)
+    assert raises(ValueError, lambda: sg.henderson.kinship)
+    gen_rows = np.arange(sg.n_rows)
+    assert np.allclose(sg.kinship(gen_rows, gen_rows), fam.kinship(fam.row_node[gen_rows],
+                                                                   fam.row_node[gen_rows]))
+    for tok in ('par', 'FS', 'deg_eq2', 'deg_leq3', 'any_relative'):
+        a = fi.Coverage(fam, gen_rows).token(tok)
+        b = fi.Coverage(sg, gen_rows).token(tok)
+        assert np.array_equal(a, b), tok
+
+
+# ---- two-pedigree blocks: moment tables averaged over pedigrees ----------------------------------
+
+_KEYS = {'couples': ('couple_id',), 'proband_couple': ('row',),
+         'couple_relative': ('couple_id', 'genotyped_row'),
+         'couple_couple': ('couple_id1', 'couple_id2'), 'kinship_expected': ('row1', 'row2')}
+
+
+def average_tables(tabs, weights):
+    """The pi-weighted average of moment_tables of several pedigrees (same rows and couple ids);
+    a row missing from a pedigree's table is 0 there."""
+    out = {}
+    for name, keys in _KEYS.items():
+        acc = {}
+        cols = [c for c in tabs[0][name] if c not in keys]
+        for t, w in zip(tabs, weights):
+            for i in range(len(t[name][keys[0]])):
+                k = tuple(int(t[name][c][i]) for c in keys)
+                cur = acc.setdefault(k, {c: 0.0 for c in cols})
+                for c in cols:
+                    if t[name][c].dtype == bool or name == 'proband_couple':
+                        cur[c] = t[name][c][i]
+                    else:
+                        cur[c] += w * float(t[name][c][i])
+        ks = sorted(acc)
+        tab = {c: np.array([k[j] for k in ks], dtype=np.int64) for j, c in enumerate(keys)}
+        for c in cols:
+            tab[c] = np.array([acc[k][c] for k in ks])
+        out[name] = schema.validate_table(name, tab)
+    return out
+
+
+def pedigree_moments(m, f, row_node, cm, cf):
+    """(K, S, M) of one pedigree: relationship matrix of the rows, the cross covariance of each
+    couple's mean parent with the rows, and the couples' covariance (sigma^2 units)."""
+    rn = np.asarray(row_node)
+    row = np.full(len(m), -1)
+    row[rn] = np.arange(rn.size)
+    g = fi.FamilyGraph.from_pedigree(m, f, row)
+    K = 2 * g.kinship(rn[:, None], rn[None, :])
+    S = (g.kinship(np.asarray(cm)[:, None], rn[None, :])
+         + g.kinship(np.asarray(cf)[:, None], rn[None, :]))
+    a = np.asarray(cm)
+    b = np.asarray(cf)
+    M = 0.5 * (g.kinship(a[:, None], a[None, :]) + g.kinship(a[:, None], b[None, :])
+               + g.kinship(b[:, None], a[None, :]) + g.kinship(b[:, None], b[None, :]))
+    return K, S, M
+
+
+def po_block(pi_a=0.7):
+    """Rows 0 (i) and 1 (l), both female.  Pedigree A: l is i's mother; B: l is i's daughter.
+    Couple 0 is i's parents, couple 1 is l's parents.  K among the rows is the same."""
+    A = dict(m=[1, 3, -1, -1, -1], f=[2, 4, -1, -1, -1], cm=[1, 3], cf=[2, 4])
+    B = dict(m=[2, 0, -1, -1, -1], f=[3, 4, -1, -1, -1], cm=[2, 0], cf=[3, 4])
+    return [A, B], [pi_a, 1 - pi_a], dict(mother_row=[1, -1], father_row=[-1, -1])
+
+
+def hs_block(pi_a=0.6):
+    """Rows 0 and 1, each its own couple.  A: half sibs through their mother (node 2); B: first
+    cousins (their mothers are full sibs, children of nodes 6, 7).  K differs."""
+    A = dict(m=[2, 2, -1, -1, -1], f=[3, 4, -1, -1, -1], cm=[2, 2], cf=[3, 4])
+    B = dict(m=[2, 5, 6, -1, -1, 6, -1, -1], f=[3, 4, 7, -1, -1, 7, -1, -1], cm=[2, 5],
+             cf=[3, 4])
+    # in A the two couples share a mother node: give each couple its own couple id anyway
+    return [A, B], [pi_a, 1 - pi_a], dict(mother_row=[-1, -1], father_row=[-1, -1])
+
+
+def block_structure(peds, w, skel, **extra):
+    tabs = [moment_tables(p['m'], p['f'], [0, 1], p['cm'], p['cf'], row_couple=[0, 1])
+            for p in peds]
+    avg = average_tables(tabs, w)
+    return FamilyStructure(sex=np.zeros(2, np.int8), family=np.array([0, 1]),
+                           mother_row=np.array(skel['mother_row']),
+                           father_row=np.array(skel['father_row']), **avg, **extra).validate()
+
+
+def test_mixture_moments_against_enumeration():
+    """The moment-table predictor of a two-pedigree block is the best linear predictor of the
+    mixture, and its tau2 and P are the mixture's mean squared errors, by enumeration."""
+    for make in (po_block, hs_block):
+        peds, w, skel = make()
+        fs = block_structure(peds, w, skel)
+        sg = fi.FamilyGraph.from_structure(fs)
+        pl = _structure.structure_plan(sg, np.array([0, 1]), degree=None)
+        Wp = np.zeros((2, 2))
+        for t in range(pl.n_targets):
+            r, v = pl.weights_of(t)
+            Wp[t, r] = v
+        Wp = Wp[pl.target]                                   # by proband
+        P = pl.pcov.toarray()[np.ix_(pl.target, pl.target)]
+        mom = [pedigree_moments(p['m'], p['f'], [0, 1], p['cm'], p['cf']) for p in peds]
+        Kb = sum(wk * K for wk, (K, _, _) in zip(w, mom))
+        Sb = sum(wk * S for wk, (_, S, _) in zip(w, mom))
+        assert np.allclose(Wp, Sb @ np.linalg.inv(Kb))     # the BLP of the mixture
+        # P = sum_k pi_k E_k[(T - W g)(T - W g)'] by enumeration
+        Pe = sum(wk * (M - Wp @ S.T - S @ Wp.T + Wp @ K @ Wp.T) for wk, (K, S, M) in zip(w, mom))
+        assert np.allclose(P, Pe, atol=1e-12)
+        if make is po_block:
+            # K is the same in both pedigrees: design 8.2's fixed-K identity, target by target
+            K = mom[0][0]
+            assert np.allclose(mom[1][0], K)
+            Ki = np.linalg.inv(K)
+            for t in range(2):
+                lhs = sum(wk * (M[t, t] - S[t] @ Ki @ S[t] + (S[t] - Sb[t]) @ Ki @ (S[t] - Sb[t]))
+                          for wk, (_, S, M) in zip(w, mom))
+                Vb = sum(wk * M[t, t] for wk, (_, _, M) in zip(w, mom))
+                assert np.isclose(lhs, Vb - Sb[t] @ Ki @ Sb[t])
+                assert np.isclose(lhs, P[t, t])
+
+
+def sets_tables(peds, w, ids):
+    """The pedigree sets of a block: pedigrees and pedigree_weights tables by ids."""
+    rows = {k: [] for k in ('block', 'pedigree', 'iid', 'father', 'mother', 'sex', 'sampled')}
+    for k, p in enumerate(peds):
+        n = len(p['m'])
+        name = [ids[v] if v < len(ids) else '~lat%d' % v for v in range(n)]
+        fathers = set(p['f']) - {-1}
+        for v in range(n):
+            rows['block'].append(0)
+            rows['pedigree'].append(k)
+            rows['iid'].append(name[v])
+            rows['father'].append(name[p['f'][v]] if p['f'][v] >= 0 else '')
+            rows['mother'].append(name[p['m'][v]] if p['m'][v] >= 0 else '')
+            rows['sex'].append('male' if v in fathers else 'female')
+            rows['sampled'].append(v < len(ids))
+    wt = {'block': [0] * len(peds), 'pedigree': list(range(len(peds))),
+          'log_score': list(np.log(w)), 'p': list(w)}
+    return ({k: np.array(v) for k, v in rows.items()}, {k: np.array(v) for k, v in wt.items()})
+
+
+def test_pedigree_set_path_and_snp_variance():
+    """The pedigree sets as an ensemble: W_mix = sum_k pi_k W_k, the mixture's tau2 is at least
+    the moment path's (which is the best linear predictor), and the per-SNP mixture variance
+    equals its enumeration over the pedigrees."""
+    ids = np.array(['r0', 'r1'])
+    for make in (po_block, hs_block):
+        peds, w, skel = make()
+        ped, pw = sets_tables(peds, w, ids)
+        fs = block_structure(peds, w, skel, pedigrees=ped, pedigree_weights=pw)
+        sg = fi.FamilyGraph.from_structure(fs, iids=ids)
+        ens = sg.ensemble
+        assert ens is not None and ens.n_members == 2 and np.allclose(ens.weights, w)
+        pm = fi.plan(ens, 'glaive:degree=none', targets=[0, 1])
+        Wk = []
+        for g in ens.graphs:
+            pk = fi._gaussian.covariance_plan(g, np.array([0, 1]), degree=None)
+            Wd = np.zeros((2, 2))
+            for j in range(2):
+                r, v = pk.weights_of(pk.target[j])
+                Wd[j, r] = v
+            Wk.append(Wd)
+        Wmix = np.zeros((2, 2))
+        for j in range(2):
+            r, v = pm.weights_of(pm.target[j])
+            Wmix[j, r] = v
+        assert np.allclose(Wmix, sum(wk * W for wk, W in zip(w, Wk)))
+        ms = _structure.structure_plan(sg, np.array([0, 1]), degree=None)
+        assert np.all(pm.tau2[pm.target] >= ms.tau2[ms.target] - 1e-12)
+        # per-SNP mixture variance
+        rng = np.random.default_rng(4)
+        m = 25
+        f = rng.uniform(0.1, 0.9, m)
+        G = rng.binomial(2, f, size=(2, m)).astype(float)
+        G[0, 3] = np.nan
+        tb, var = _structure.mixture_variance(ens, np.array([0, 1]), G, freq=f, degree=None)
+        mu, s2 = 2 * f, 2 * f * (1 - f)
+        X = np.where(np.isnan(G), 0.0, G - mu)
+        hats, t2s = [], []
+        for g, W in zip(ens.graphs, Wk):
+            pk = fi._gaussian.covariance_plan(g, np.array([0, 1]), degree=None)
+            hats.append(mu + W @ X)
+            t2s.append(pk.tau2[pk.target])
+        tbar = sum(wk * h for wk, h in zip(w, hats))
+        want = (sum(wk * t2 for wk, t2 in zip(w, t2s))[:, None] * s2[None, :]
+                + sum(wk * (h - tbar) ** 2 for wk, h in zip(w, hats)))
+        assert np.allclose(tb, tbar) and np.allclose(var, want)
+
+
+# ---- realized mode -------------------------------------------------------------------------------
+
+def single_proband_family():
+    """Proband i (node 4) of a latent mother M (2) and father F (3); M's parents GM (0,
+    genotyped) and GF (1); M's sister A (5, genotyped); A's child C (7, genotyped) with an
+    outsider (6); M's child H (9, genotyped) with another man (8).  Rows: i, GM, A, C, H."""
+    mo = [-1, -1, 0, -1, 2, 0, -1, 5, -1, 2]
+    fa = [-1, -1, 1, -1, 3, 1, -1, 6, -1, 8]
+    nodes = np.array([4, 0, 5, 7, 9])
+    return np.array(mo), np.array(fa), nodes
+
+
+def structure_of(mo, fa, nodes, realized=None):
+    fs = FamilyStructure.from_pedigree({'mother': mo, 'father': fa}, nodes)
+    return fs, fi.FamilyGraph.from_structure(fs, realized=realized)
+
+
+def dense_w(pl, t, n):
+    r, v = pl.weights_of(t)
+    out = np.zeros(n)
+    out[r] = v
+    return out
+
+
+def test_realized_closed_forms():
+    """One proband with relatives that are neither descendants nor parents: realized and
+    expected plans match w = e_i - K^-1 e_i / 2, tau2 = 1/2 - (K^-1)_ii / 4 and
+    theta_perp = (K^-1)_ii - 1 = R^2 / (1 - R^2) from a direct solve."""
+    mo, fa, nodes = single_proband_family()
+    fs, sg = structure_of(mo, fa, nodes)
+    n = nodes.size
+    Kb = np.zeros((n, n))
+    ke = fs.kinship_expected
+    Kb[ke['row1'], ke['row2']] = 2 * ke['phi']
+    Kb = np.triu(Kb) + np.triu(Kb, 1).T
+    rng = np.random.default_rng(2)
+    for trial in range(6):
+        if trial == 0:
+            K, mode = Kb, 'expected'
+            g = sg
+        else:
+            E = np.triu(rng.normal(0, 0.04, (n, n)), 1)
+            E[1, 2] = E[2, 3] = 0.0              # GM-A, A-C: parent-offspring, exact
+            K = Kb + E + E.T
+            phi = 0.5 * K
+            a, b = np.triu_indices(n, 1)                    # no diagonal: expected (1/2)
+            g = structure_of(mo, fa, nodes,
+                             realized={'row1': a, 'row2': b, 'phi': phi[a, b]})[1]
+            mode = 'realized'
+        Ki = np.linalg.inv(K)
+        kii = Ki[0, 0]
+        assert kii <= 2
+        pl = fi.plan(g, 'glaive:degree=none', targets=[0], options={'kinship': mode})
+        t = pl.target[0]
+        e = np.eye(n)[0]
+        assert np.allclose(dense_w(pl, t, n), e - 0.5 * Ki[:, 0], atol=1e-12), trial
+        assert np.isclose(pl.tau2[t], 0.5 - 0.25 * kii)
+        assert np.isclose(pl.theta_perp[t], kii - 1)
+        R2 = K[0, 1:] @ np.linalg.solve(K[1:, 1:], K[1:, 0])
+        assert np.isclose(pl.theta_perp[t], R2 / (1 - R2))
+        assert pl.diagnostics['repairs']['mendel_bound'] == 0
+        # lin with BLUP weights and the degree cap that reaches every relative: the same
+        pn = fi.plan(g, 'lin_leq3', targets=[0], options={'kinship': mode})
+        assert np.allclose(dense_w(pn, pn.target[0], n), dense_w(pl, t, n), atol=1e-12)
+        assert np.isclose(pn.tau2[pn.target[0]], pl.tau2[t])
+
+
+def test_mendel_bound_repair():
+    """A realized aunt-niece kinship beyond Mendel's bound ((K^-1)_ii > 2) is shrunk toward the
+    expected value until the bound holds: at the bound w = (0, 1/sqrt(2)) and tau2 = 0."""
+    mo, fa, nodes = single_proband_family()
+    nodes = nodes[[0, 2]]                                    # i and the aunt
+    fs, _ = structure_of(mo, fa, nodes)
+    g = structure_of(mo, fa, nodes, realized={'row1': [0], 'row2': [1], 'phi': [0.4]})[1]
+    pl = fi.plan(g, 'glaive', targets=[0], options={'kinship': 'realized'})
+    t = pl.target[0]
+    assert np.allclose(dense_w(pl, t, 2), [0.0, 2 ** -0.5], atol=1e-8)
+    assert abs(pl.tau2[t]) < 1e-8 and np.isclose(pl.theta_perp[t], 1.0, atol=1e-7)
+    d = pl.diagnostics
+    assert d['repairs']['mendel_bound'] == 1 and d['repair_targets']['mendel_bound'] == ['c0']
+    assert np.isclose(d['realized_alpha_min'], (2 ** -0.5 - 0.25) / (0.8 - 0.25), atol=1e-8)
+    # within the bound: no repair
+    g2 = structure_of(mo, fa, nodes, realized={'row1': [0], 'row2': [1], 'phi': [0.3]})[1]
+    p2 = fi.plan(g2, 'glaive', targets=[0], options={'kinship': 'realized'})
+    c = 0.6
+    assert np.allclose(dense_w(p2, p2.target[0], 2), [1 - 0.5 / (1 - c * c), 0.5 * c / (1 - c * c)])
+    assert p2.diagnostics['repairs']['mendel_bound'] == 0
+
+
+def test_realized_sibship_parent_descendant():
+    """Realized moments of a couple with two genotyped children, a genotyped mother, a
+    grandchild (a descendant of one child only), an aunt and a missing pair, against a
+    hand-built solve; a descendant of every child keeps its expected covariance."""
+    # nodes: 0 GM, 1 GF (latent); 2 mother (genotyped), 3 father; 4 aunt (genotyped);
+    # 5, 6 children; 7 spouse of child 5; 8 grandchild (child of 5 and 7); 10 a child of 8
+    # (and 9)
+    mo = np.array([-1, -1, 0, -1, 0, 2, 2, -1, 5, -1, 8])
+    fa = np.array([-1, -1, 1, -1, 1, 3, 3, -1, 7, -1, 9])
+    nodes = np.array([5, 6, 2, 4, 8])                        # rows: c1, c2, mother, aunt, gc
+    fs, sg = structure_of(mo, fa, nodes)
+    n = nodes.size
+    pe = fi.plan(sg, 'glaive:degree=none', targets=[0, 1])
+    Kb = 2 * sg.kinship(np.arange(n)[:, None], np.arange(n)[None, :])
+    rng = np.random.default_rng(8)
+    E = np.triu(rng.normal(0, 0.04, (n, n)), 1)
+    E[0, 2] = E[1, 2] = E[0, 4] = 0.0                       # parent-offspring: exact
+    Kr = Kb + E + E.T
+    a, b = np.triu_indices(n, 1)
+    listed = ~((a == 0) & (b == 3))                          # c1-aunt not listed: expected
+    Kr[0, 3] = Kr[3, 0] = Kb[0, 3]
+    g = structure_of(mo, fa, nodes, realized={'row1': a[listed], 'row2': b[listed],
+                                              'phi': 0.5 * Kr[a, b][listed]})[1]
+    pl = fi.plan(g, 'glaive:degree=none', targets=[0, 1], options={'kinship': 'realized'})
+    cid = int(fs.family[0])
+    Sb = g.cross([cid], np.arange(n))[0]
+    # children 0, 1 and the mother 2 keep the expected 1/2; the aunt (3) averages both
+    # children; the grandchild (4) is a descendant of child 0 only: child 1's realized value
+    Sr = Sb.copy()
+    Sr[3] = 0.5 * (Kr[0, 3] + Kr[1, 3])
+    Sr[4] = Kr[1, 4]
+    assert np.allclose(Sb[[0, 1, 2]], 0.5)
+    w = np.linalg.solve(Kr, Sr)
+    t = pl.target[0]
+    assert pl.target[0] == pl.target[1] and pl.n_targets == 1
+    assert np.allclose(dense_w(pl, t, n), w, atol=1e-12)
+    assert np.isclose(pl.tau2[t], 0.5 - Sr @ w)
+    assert np.isclose(pl.tau2_self[t], 0.5 - 0.25 / Kr[0, 0])
+    d = pl.diagnostics
+    assert d['realized_missing_pairs'] == 1 and d['realized_descendants'] == 0
+    assert not np.allclose(dense_w(pe, pe.target[0], n), w)
+    # one genotyped child whose genotyped grandchild is a descendant of every child of the
+    # couple: it keeps its expected covariance
+    nodes2 = np.array([5, 10])
+    fs2, _ = structure_of(mo, fa, nodes2)
+    g2 = structure_of(mo, fa, nodes2, realized={'row1': [0], 'row2': [1], 'phi': [0.15]})[1]
+    p2 = fi.plan(g2, 'glaive', targets=[0], options={'kinship': 'realized'})
+    assert p2.diagnostics['realized_descendants'] == 1
+    Sb2 = g2.cross([int(fs2.family[0])], [0, 1])[0]
+    assert np.allclose(Sb2, [0.5, 0.125])
+    K2 = np.array([[1.0, 0.3], [0.3, 1.0]])
+    assert np.allclose(dense_w(p2, p2.target[0], 2), np.linalg.solve(K2, Sb2))
+
+
+def test_realized_trio_exact():
+    """Both parents genotyped: the realized mode imputes their mean exactly (tau2 = 0, no
+    repair), however the realized kinship of the relatives on their sides is perturbed."""
+    # nodes: 0, 1 grandparents (0 genotyped); 2 mother (of 0, 1), 3 father, 4 aunt; 5, 6 children
+    mo = np.array([-1, -1, 0, -1, 0, 2, 2])
+    fa = np.array([-1, -1, 1, -1, 1, 3, 3])
+    nodes = np.array([5, 6, 2, 3, 0, 4])
+    n = nodes.size
+    fs, sg = structure_of(mo, fa, nodes)
+    Kb = 2 * sg.kinship(np.arange(n)[:, None], np.arange(n)[None, :])
+    rng = np.random.default_rng(5)
+    for _ in range(5):
+        E = np.triu(rng.normal(0, 0.05, (n, n)), 1)
+        Kr = Kb + E + E.T
+        a, b = np.triu_indices(n, 1)
+        g = structure_of(mo, fa, nodes, realized={'row1': a, 'row2': b,
+                                                  'phi': 0.5 * Kr[a, b]})[1]
+        pl = fi.plan(g, 'glaive:degree=none', targets=[0, 1], options={'kinship': 'realized'})
+        t = pl.target[0]
+        assert np.allclose(dense_w(pl, t, n), [0, 0, 0.5, 0.5, 0, 0], atol=1e-12)
+        assert abs(pl.tau2[t]) < 1e-12 and pl.diagnostics['repairs']['mendel_bound'] == 0
+        pn = fi.plan(g, 'lin_leq2', targets=[0, 1], options={'kinship': 'realized'})
+        assert np.allclose(dense_w(pn, pn.target[0], n), [0, 0, 0.5, 0.5, 0, 0], atol=1e-12)
+
+
+# ---- soft membership -----------------------------------------------------------------------------
+
+def soft_structure(p_hs=0.6):
+    peds, w, skel = hs_block(p_hs)
+    ids = np.array(['r0', 'r1'])
+    pairs = {'id1': np.array(['r0', 'r0', 'r0']), 'id2': np.array(['r1', 'r1', 'r1']),
+             'type': np.array(['u1v1a1', 'u2v2a2', 'other']), 'orientation': np.array(['', '', '']),
+             'p': np.array([p_hs, 1 - p_hs, 0.0]), 'p_pairwise': np.array([p_hs, 1 - p_hs, 0.0])}
+    fs = block_structure(peds, w, skel, pairs=pairs)
+    return fs, ids
+
+
+def test_soft_membership_lin():
+    """lin's degree classes read the pair table's probabilities: equal weights are the
+    membership probabilities; BLUP sets take every relative with a positive probability."""
+    fs, ids = soft_structure(0.6)
+    sg = fi.FamilyGraph.from_structure(fs, iids=ids)
+    hard = fi.FamilyGraph.from_structure(fs)                 # no ids: no pair table
+    assert sg.pair_dist is not None and hard.pair_dist is None
+    for key, pw in (('lin_eq2', 0.6), ('lin_eq3', 0.4), ('lin_leq3', 1.0), ('lin_leq2', 0.6)):
+        pl = fi.plan(sg, key + ':weights=equal', targets=[0, 1])
+        assert pl.mode == 'renormalized' and pl.diagnostics['membership'] == 'soft'
+        for j, (me, other) in enumerate(((0, 1), (1, 0))):
+            wd = dict(zip(*[x.tolist() for x in pl.weights_of(pl.target[j])]))
+            assert wd == {me: 1.0, other: pw}, (key, wd)
+            w = np.array([1.0, pw]) / (1 + pw)
+            cid = int(fs.family[me])
+            s = sg.cross([cid], [me, other])[0]
+            K = 2 * sg.kinship(np.array([[me, me], [other, other]]),
+                               np.array([[me, other], [me, other]]))
+            v, _ = sg.couple_var([cid])
+            assert np.isclose(pl.tau2[pl.target[j]], v[0] - 2 * w @ s + w @ K @ w)
+    assert raises(ValueError, fi.plan, sg, 'lin_eq4:weights=equal', targets=[0, 1])
+    # BLUP: the expected kinship 0.6/8 + 0.4/16 = 0.1 has degree 2, so the hard lin_eq3 set has
+    # no relative; with the pair table the cousin probability brings it in
+    phi = 0.6 / 8 + 0.4 / 16
+    assert np.isclose(sg.kinship(0, 1), phi)
+    assert raises(ValueError, fi.plan, hard, 'lin_eq3', targets=[0, 1])
+    pl = fi.plan(sg, 'lin_eq3', targets=[0, 1])
+    K = np.array([[1, 2 * phi], [2 * phi, 1]])
+    for j in range(2):
+        s = sg.cross([int(fs.family[j])], [j, 1 - j])[0]
+        wd = dict(zip(*[x.tolist() for x in pl.weights_of(pl.target[j])]))
+        w = np.linalg.solve(K, s)
+        assert np.isclose(wd[j], w[0]) and np.isclose(wd[1 - j], w[1])
+    assert pl.diagnostics['membership'] == 'soft'
+
+
+def test_soft_relatives_parent_mass():
+    """The mass of the type 'is the proband's parent' never counts for equal weights."""
+    fs, ids = soft_structure(0.6)
+    pairs = {'id1': np.array(['r0', 'r0', 'r0']), 'id2': np.array(['r1', 'r1', 'r1']),
+             'type': np.array(['u1v0a1', 'u1v1a2', 'other']), 'orientation': np.array(['', '', '']),
+             'p': np.array([0.3, 0.7, 0.0]), 'p_pairwise': np.array([0.3, 0.7, 0.0])}
+    fs.pairs = pairs
+    sg = fi.FamilyGraph.from_structure(fs.validate(), iids=ids)
+    ip, rel, P = _structure.soft_relatives(sg, [0, 1], 'deg', 1, 1)
+    # from r0's view r1 is a parent with 0.3 (excluded) or a full sib with 0.7; from r1's view
+    # r0 is a child (0.3) or a full sib
+    assert rel.tolist() == [1, 0] and np.allclose(P, [0.7, 1.0])
+    ip, rel, P = _structure.soft_relatives(sg, [0, 1], 'deg', 1, 1, exclude_parent=False)
+    assert np.allclose(P, [1.0, 1.0])
+    ip, rel, P = _structure.soft_relatives(sg, [0, 1], 'FS', 0, 0)
+    assert np.allclose(P, [0.7, 0.7])
+
+
+# ---- the Schur check -----------------------------------------------------------------------------
+
+def three_sibs(phi_pairs):
+    """One couple with three genotyped children and the given expected kinship between them."""
+    (a, b, c) = phi_pairs
+    ke = {'row1': np.array([0, 0, 0, 1, 1, 2]), 'row2': np.array([0, 1, 2, 1, 2, 2]),
+          'phi': np.array([0.5, a, b, 0.5, c, 0.5])}
+    keep = (ke['phi'] != 0) | (ke['row1'] == ke['row2'])
+    ke = {k: v[keep] for k, v in ke.items()}
+    return FamilyStructure(
+        sex=np.zeros(3, np.int8), family=np.zeros(3, np.int64), mother_row=np.full(3, -1),
+        father_row=np.full(3, -1),
+        couples={'couple_id': np.array([0]), 'oriented': np.array([True]),
+                 'phi_mm': np.array([0.5]), 'phi_ff': np.array([0.5]), 'phi_mf': np.array([0.0])},
+        proband_couple={'row': np.arange(3), 'couple_id': np.zeros(3, np.int64)},
+        couple_relative={'couple_id': np.zeros(3, np.int64), 'genotyped_row': np.arange(3),
+                         'phi_mother': np.full(3, 0.25), 'phi_father': np.full(3, 0.25)},
+        couple_couple=None, kinship_expected=ke).validate()
+
+
+def test_schur_check_repairs():
+    """Expected mode: tables that are not jointly PSD are repaired and counted by cause; tables
+    of a pedigree never are."""
+    sg = fi.FamilyGraph.from_structure(three_sibs((0.05, 0.05, 0.05)))
+    pl = fi.plan(sg, 'glaive', targets=[0, 1, 2])
+    assert pl.diagnostics['repairs']['tau2_clipped'] == 1 and np.all(pl.tau2 >= 0)
+    sg = fi.FamilyGraph.from_structure(three_sibs((0.3, -0.3, 0.3)))
+    pl = fi.plan(sg, 'glaive', targets=[0, 1, 2])
+    assert pl.diagnostics['repairs']['indefinite'] == 1 and np.all(pl.tau2 >= 0)
+    sg = fi.FamilyGraph.from_structure(three_sibs((0.25, 0.25, 0.25)))
+    pl = fi.plan(sg, 'glaive', targets=[0, 1, 2])
+    assert sum(pl.diagnostics['repairs'].values()) == 0
+    assert np.isclose(pl.tau2[0], 0.5 / 4)                  # N = 3 sibs: Var(T) / (N + 1)
+
+
+if __name__ == '__main__':
+    n = 0
+    for name, f in list(globals().items()):
+        if name.startswith('test_') and callable(f):
+            f()
+            n += 1
+            print('ok  ', name)
+    print('%d tests passed' % n)

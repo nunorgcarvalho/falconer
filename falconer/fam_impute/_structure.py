@@ -26,7 +26,8 @@ For a couple target $t$ (the mean parent $T=\tfrac12(G_M+G_F)$ of a couple of
 connected component of genotyped rows linked by expected relationships of degree at most
 `degree`, as glaive), in $\sigma^2$ units,
 $$\bar K=2\bar\Phi_{OO},\qquad \bar s_\ell=\overline{\phi_{\ell M}}+\overline{\phi_{\ell F}},\qquad
-\bar M_{tt'}=\tfrac12\big(\overline{\phi_{MM'}}+\overline{\phi_{MF'}}+\overline{\phi_{FM'}}+\overline{\phi_{FF'}}\big),$$
+\bar M_{tt'}=\tfrac12\big(\overline{\phi_{MM'}}+\overline{\phi_{MF'}}
++\overline{\phi_{FM'}}+\overline{\phi_{FF'}}\big),$$
 $$\hat T=\mu_T+\bar s^\top\bar K^{-1}(g_O-\mu_O),\qquad P=\bar M-\bar S\bar K^{-1}\bar S^\top .$$
 This is the best linear predictor under pedigree uncertainty, with no loop over pedigrees,
 and its variance; $P$'s off-diagonal entries between couples of one group come from
@@ -46,14 +47,22 @@ pseudo-inverse), `tau2_clipped` ($\tau^2<0$ set to 0).
 realized kinship among genotyped rows (`from_structure(fs, realized=...)`; a pair that it
 does not list keeps its expected value, counted in `realized_missing_pairs`).  For a target
 with genotyped children $C$ and genotyped parents in $O$:
-  * $K=2\Phi^{\rm real}_{OO}$;
+  * $K=2\Phi^{\rm real}_{OO}$, except that a parent-offspring pair of the skeleton keeps its
+    expected kinship: a child carries exactly one allele of each parent at every locus, so
+    the realized value equals the expected one and an input that differs is estimation noise
+    (it would otherwise break the exactness of a genotyped parent, e.g. $\tau^2=0$ of a trio);
   * a child of the couple, or a genotyped parent, keeps its expected covariance
     ($\tfrac12$ when outbred);
   * any other $\ell$ that is not a descendant of a child $c\in C$ gets
     $s_\ell=\operatorname{mean}_c K^{\rm real}_{c\ell}$ over those children, by the identity
     $\phi_{M\ell}+\phi_{F\ell}=2\phi_{c\ell}$ of design 5.3.  "Not a descendant of $c$" is read
     off the tables: the identity holds in expectation, $\bar s_\ell=\bar K_{c\ell}$;
-  * a descendant of every child keeps its expected $\bar s_\ell$ (`realized_descendants`).
+  * a descendant of every child keeps its expected $\bar s_\ell$ (`realized_descendants`);
+  * a couple with **both parents genotyped** is observed exactly: $T=\tfrac12(g_M+g_F)$, so its
+    $s$, $\mathrm{Var}(T)$ and covariance with the other targets are read off the realized
+    $K$ rows of the two parents, and its BLUP is $\tfrac12(g_M+g_F)$ with $\tau^2=0$, as in
+    expected mode.  (Otherwise the realized values of relatives on the parents' sides would
+    contradict the parents' own realized kinship and break $\tau^2\ge0$.)
 
 For one proband with relatives that are neither its descendants nor its parents this gives
 $s=Ke_i-\tfrac12e_i$ and the closed forms
@@ -74,7 +83,8 @@ Soft pair membership for lin (design 5.3)
 With a pair table (`fs.pairs`, by ids: pass `iids`), `pair_dist` holds the probability of each
 type for each pair.  For a proband $i$ and the class of a lin key (degree exactly $K$, degrees
 $1..K$, or full sib), a relative's membership is
-$P_\ell=\Pr(\text{type of }\ell\text{ from }i\text{ is in the class, and }\ell\text{ is not }i\text{'s parent})$.
+$P_\ell=\Pr(\text{the type of }\ell\text{ from }i\text{ is in the class})$, without the mass of
+"$\ell$ is $i$'s parent" for equal weights.
 Equal weights: $\hat T=\sum_{\ell\in A}P_\ell g_\ell o_\ell/\sum_{\ell\in A}P_\ell o_\ell$ with
 $P_i=1$ (`soft_equal_plan`); BLUP weights: every relative with $P_\ell>0$ of any of the couple's
 genotyped children enters through the expected kinship (`soft_relatives`).
@@ -94,9 +104,8 @@ from scipy.sparse.csgraph import connected_components
 from ..ped_impute import types as _types
 from ..ped_impute.schema import OTHER
 from ._family import Components, FamilyGraph, Relatives
-from ._gaussian import (GaussianPlan, MAX_COMPONENT, THETA_PERP_CLASSES, _GroupKin,
-                        _children_nodes, _group_nodes, _group_phis, _groups, _moments, classify,
-                        targets_of)
+from ._gaussian import (GaussianPlan, MAX_COMPONENT, THETA_PERP_CLASSES, _children_nodes,
+                        _group_phis, _groups, classify, targets_of)
 from ._kinship import degree_of_kinship
 from ._plan import LinearPlan, accuracy, assemble, node_entries, parent_moments
 
@@ -206,6 +215,21 @@ class StructureGraph(FamilyGraph):
     def _attach(self, fs, phi_entries, realized, pair_dist, ensemble, couple_id, oriented, iids):
         a, b, v = phi_entries
         N = self.n_nodes
+        n = self.n_rows
+        cid, mm, ff, mf = _table(fs.couples, 'couple_id', 'phi_mm', 'phi_ff', 'phi_mf')
+        C = int(cid.max()) + 1 if cid.size else 0
+        self._cpos = np.full(max(C, 1), -1, dtype=np.int64)
+        self._cpos[cid] = np.arange(cid.size)
+        self._cmm, self._cff, self._cmf = (x.astype(np.float64) for x in (mm, ff, mf))
+        cc, rr, pm, pf = _table(fs.couple_relative, 'couple_id', 'genotyped_row', 'phi_mother',
+                                'phi_father')
+        self._cr = sp.csr_matrix((pm + pf, (self._cpos[cc], rr)), shape=(cid.size, n))
+        if fs.couple_couple is not None:
+            c1, c2, w1, w2, w3, w4 = _table(fs.couple_couple, 'couple_id1', 'couple_id2',
+                                            'phi_mm', 'phi_mf', 'phi_fm', 'phi_ff')
+            self._ccov = _SymLookup(max(C, 1), c1, c2, 0.5 * (w1 + w2 + w3 + w4))
+        else:
+            self._ccov = _SymLookup(max(C, 1), [], [], [])
         self.structure = fs
         self.iids = iids
         self._phi = _SymLookup(N, a, b, v)
@@ -289,6 +313,61 @@ class StructureGraph(FamilyGraph):
     def a_inverse(self):
         raise ValueError('a FamilyGraph from a FamilyStructure has no single pedigree (no '
                          'A^-1); use a pedigree form (fam.ensemble, or FamilyGraph.from_pedigree)')
+
+    # -- couple moments straight from the tables (slot semantics) -------------------------------
+    #
+    # A genotyped parent is both a person (a row) and a slot of her couple.  When the skeleton
+    # is certain the two agree; otherwise (pedImpute's p_skeleton < 1) the tables are averaged
+    # over pedigrees in which she is or is not that slot, so the couple's moments are read from
+    # `couples`, `couple_relative` and `couple_couple`, never through the slot node.
+
+    def table_couple(self, mother, father):
+        """FamilyStructure couple_id of the couples (mother, father) (nodes; -1 none)."""
+        mother = np.asarray(mother, dtype=np.int64).ravel()
+        father = np.asarray(father, dtype=np.int64).ravel()
+        cp = self.couples()
+        key = mother * self.n_nodes + father
+        ck = cp.mother * self.n_nodes + cp.father
+        pos = np.minimum(np.searchsorted(ck, key), max(ck.size - 1, 0))
+        hit = (ck[pos] == key) & (mother >= 0) & (father >= 0) if ck.size else \
+            np.zeros(key.size, bool)
+        return np.where(hit, self.couple_id[pos] if ck.size else -1, -1).astype(np.int64)
+
+    def cross(self, cids, rows):
+        r"""(len(cids), len(rows)) $\bar s=\overline{\phi_{M\ell}}+\overline{\phi_{F\ell}}$ of each
+        couple with each genotype row (`couple_relative`; 0 where not listed)."""
+        cids = np.asarray(cids, dtype=np.int64).ravel()
+        rows = np.asarray(rows, dtype=np.int64).ravel()
+        return self._cr[self._cpos[cids]][:, rows].toarray()
+
+    def cross_pairs(self, cids, rows):
+        """Elementwise $\bar s$ of couple cids[k] with genotype row rows[k]."""
+        cids = np.asarray(cids, dtype=np.int64).ravel()
+        rows = np.asarray(rows, dtype=np.int64).ravel()
+        if not cids.size:
+            return np.zeros(0)
+        return np.asarray(self._cr[self._cpos[cids], rows]).ravel()
+
+    def couple_var(self, cids):
+        r"""(Var(T), tau2_self) of the couples' mean parents from `couples`:
+        $V=\tfrac12(\phi_{MM}+\phi_{FF}+2\phi_{MF})$, $\tau^2_{\rm self}=V-V^2/(1+\phi_{MF})$."""
+        k = self._cpos[np.asarray(cids, dtype=np.int64).ravel()]
+        mm, ff, mf = self._cmm[k], self._cff[k], self._cmf[k]
+        v = 0.5 * (mm + ff + 2.0 * mf)
+        return v, v - v ** 2 / (1.0 + mf)
+
+    def couple_cov(self, cids):
+        r"""(t, t) covariance of the couples' mean parents, $\tfrac12$ the sum of the four
+        parent kinships (`couples` on the diagonal, `couple_couple` off it; 0 unlisted)."""
+        cids = np.asarray(cids, dtype=np.int64).ravel()
+        t = cids.size
+        a, b = np.meshgrid(cids, cids, indexing='ij')
+        M, _ = self._ccov.find(a, b)
+        v, _ = self.couple_var(cids)
+        M[np.arange(t), np.arange(t)] = v
+        same = (a == b) & ~np.eye(t, dtype=bool)
+        M[same] = np.broadcast_to(v[None, :], (t, t))[same]
+        return M
 
     def realized_rows(self, r1, r2, fallback):
         """Realized kinship of genotype-row pairs (arrays), `fallback` where not listed; also
@@ -567,37 +646,67 @@ def _attempt(K, S, M):
     return B, np.maximum(tau2, 0.0)
 
 
-def _solve_realized(Kb, Sb, Kr, Sr, M):
+def _exact_moments(K, S, M, exact):
+    r"""Moments of targets observed exactly (both parents genotyped, positions i and j of the
+    set): $T=\tfrac12(g_i+g_j)$, so $s=\tfrac12(K_{i\cdot}+K_{j\cdot})$,
+    $V=\tfrac14(K_{ii}+K_{jj}+2K_{ij})$ and $\mathrm{Cov}(T,T')=\tfrac12(s'_i+s'_j)$, on the K
+    used: the BLUP is then $\tfrac12(g_i+g_j)$ with $\tau^2=0$ and no covariance with the other
+    targets' errors, in either mode."""
+    if not exact:
+        return S, M
+    S = S.copy()
+    M = M.copy()
+    for k, i, j in exact:
+        S[k] = 0.5 * (K[i] + K[j])
+    for k, i, j in exact:
+        row = 0.5 * (S[:, i] + S[:, j])
+        M[k, :] = row
+        M[:, k] = row
+        M[k, k] = 0.25 * (K[i, i] + K[j, j] + 2.0 * K[i, j])
+    return S, M
+
+
+def _solve_realized(Kb, Sb, Kr, Sr, M, exact=()):
     """The realized solve with the Mendel-bound repair (module docstring): returns (B, tau2,
-    K, S, alpha, causes)."""
+    K, S, M, alpha, causes) with the moments used.  `exact`: (target, i, j) of the targets
+    whose two parents are genotyped at positions i and j (`_exact_moments`)."""
     t = Sb.shape[0]
     causes = {c: np.zeros(t, dtype=bool) for c in REPAIR_CAUSES}
     if not (np.isfinite(Kr).all() and np.isfinite(Sr).all()):
         causes['nonfinite'][:] = True
         Kr, Sr = Kb, Sb
     Kr = 0.5 * (Kr + Kr.T)
-    r = _attempt(Kr, Sr, M)
+
+    def at(a):
+        K = Kb + a * (Kr - Kb)
+        S, Ma = _exact_moments(K, Sb + a * (Sr - Sb), M, exact)
+        return K, S, Ma
+
+    K1, S1, M1 = at(1.0)
+    r = _attempt(K1, S1, M1)
     if r is not None:
-        return r[0], r[1], Kr, Sr, 1.0, causes
+        return r[0], r[1], K1, S1, M1, 1.0, causes
     causes['mendel_bound'][:] = True
-    lo, hi = 0.0, 1.0
-    best = _attempt(Kb, Sb, M)
+    K0, S0, M0 = at(0.0)
+    best = _attempt(K0, S0, M0)
     if best is None:
         # the expected moments themselves fail: their repaired solve
-        B, tau2, c2 = _solve_checked(Kb, Sb, M)
+        B, tau2, c2 = _solve_checked(K0, S0, M0)
         for c in c2:
             causes[c] |= c2[c]
-        return B, tau2, Kb, Sb, 0.0, causes
+        return B, tau2, K0, S0, M0, 0.0, causes
+    lo, hi = 0.0, 1.0
     for _ in range(_BISECT):
         mid = 0.5 * (lo + hi)
-        r = _attempt(Kb + mid * (Kr - Kb), Sb + mid * (Sr - Sb), M)
+        r = _attempt(*at(mid))
         if r is None:
             hi = mid
         else:
             lo, best = mid, r
         if hi - lo < 1e-12:
             break
-    return (best[0], best[1], Kb + lo * (Kr - Kb), Sb + lo * (Sr - Sb), lo, causes)
+    K, S, Ma = at(lo)
+    return best[0], best[1], K, S, Ma, lo, causes
 
 
 def _realize(fam, obs, Kb, Sb, kids, pars):
@@ -607,6 +716,13 @@ def _realize(fam, obs, Kb, Sb, kids, pars):
     rows = fam.row[obs]
     a, b = np.triu_indices(rows.size)
     vr, found = fam.realized_rows(rows[a], rows[b], 0.5 * Kb[a, b])
+    # parent-offspring pairs of the skeleton share exactly one allele at every locus: their
+    # realized kinship is the expected one, and any other input value is estimation noise
+    na, nb = obs[a], obs[b]
+    po = ((fam.mother[na] == nb) | (fam.father[na] == nb) | (fam.mother[nb] == na)
+          | (fam.father[nb] == na))
+    vr = np.where(po, 0.5 * Kb[a, b], vr)
+    found = found | po
     Kr = np.empty_like(Kb)
     Kr[a, b] = 2.0 * vr
     Kr[b, a] = 2.0 * vr
@@ -714,12 +830,12 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
     n_miss = n_desc = 0
     alpha_min = 1.0
 
-    Rs = [_group_nodes(obs, ts, tg) for obs, ts, _ in groups]
-    phis = _group_phis(fam, Rs)
+    cid_t = fam.couple_id[tg.couple]
+    phis = _group_phis(fam, [obs for obs, _, _ in groups])
     mom = []
     for g, (obs, ts, how) in enumerate(groups):
-        gk = _GroupKin(fam, obs, ts, tg, Rs[g], phis[g])
-        mom.append((gk,) + _moments(gk))
+        mom.append((obs, 2.0 * phis[g], fam.cross(cid_t[ts], fam.row[obs]),
+                    fam.couple_cov(cid_t[ts])))
     # expected mode: batched Cholesky by shape; failures (and realized mode) one group at a time
     solved = [None] * len(groups)
     if not realized:
@@ -744,8 +860,7 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
                     continue                    # the checked solve records the clip
                 solved[g] = (Bb[k], t2, mom[g][1], mom[g][2], None)
 
-    for g, ((obs, ts, how), (gk, K, S, M)) in enumerate(zip(groups, mom)):
-        obs_n = gk.R[gk.obs_pos]
+    for g, ((obs, ts, how), (obs_n, K, S, M)) in enumerate(zip(groups, mom)):
         Kc = K                                  # expected moments: classes and degrees
         if solved[g] is not None:
             B, t2, Ku, Su, causes = solved[g]
@@ -763,7 +878,9 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
             Kr, Sr, nm, nd = _realize(fam, obs_n, K, S, kids, pars)
             n_miss += nm
             n_desc += nd
-            B, t2, Ku, Su, alpha, causes = _solve_realized(K, S, Kr, Sr, M)
+            exact = [(k, int(pars[k][0]), int(pars[k][1])) for k in range(ts.size)
+                     if pars[k].size == 2]
+            B, t2, Ku, Su, M, alpha, causes = _solve_realized(K, S, Kr, Sr, M, exact)
             alpha_min = min(alpha_min, alpha)
         if causes is not None:
             for c in REPAIR_CAUSES:
@@ -847,7 +964,7 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
         classes=None if classes is None else classes.astype(str))
 
 
-# ---- lin: realized mode ----------------------------------------------------------------------------
+# ---- lin: realized mode --------------------------------------------------------------------------
 
 def realized_set_solve(fam, mother, father, indptr, nodes):
     """lin's BLUP solve in realized mode: for each target (couple `mother[t]`, `father[t]`,
@@ -856,7 +973,10 @@ def realized_set_solve(fam, mother, father, indptr, nodes):
     tau2 (T,), v_t, tau2_self, repairs cause -> target indices, diagnostics)."""
     _check_mode(fam, 'realized')
     T = indptr.size - 1
-    v_t, _, _ = parent_moments(fam, mother, father)
+    cid = fam.table_couple(mother, father)
+    v_t = np.full(T, np.nan)
+    ok = cid >= 0
+    v_t[ok] = fam.couple_var(cid[ok])[0]
     tau2_self = np.full(T, np.nan)
     tau2 = np.full(T, np.nan)
     w = np.zeros(nodes.size)
@@ -866,10 +986,10 @@ def realized_set_solve(fam, mother, father, indptr, nodes):
     n_miss = n_desc = 0
     for t in range(T):
         N = nodes[indptr[t]:indptr[t + 1]]
-        if not N.size or mother[t] < 0 or father[t] < 0:
+        if not N.size or cid[t] < 0:
             continue
         Kb = 2.0 * fam.kinship(N[:, None], N[None, :])
-        Sb = (fam.kinship(mother[t], N) + fam.kinship(father[t], N))[None, :]
+        Sb = fam.cross([cid[t]], fam.row[N])
         M = np.array([[v_t[t]]])
         c = couple_of.get((int(mother[t]), int(father[t])), -1)
         kids_all = (np.intersect1d(N, cp.children_of(c)) if c >= 0
@@ -881,9 +1001,11 @@ def realized_set_solve(fam, mother, father, indptr, nodes):
         Kr, Sr, nm, nd = _realize(fam, N, Kb, Sb, kids, pars)
         n_miss += nm
         n_desc += nd
-        B, t2, Ku, Su, _, causes = _solve_realized(Kb, Sb, Kr, Sr, M)
+        exact = [(0, int(pars[0][0]), int(pars[0][1]))] if pars[0].size == 2 else []
+        B, t2, Ku, Su, Mu, _, causes = _solve_realized(Kb, Sb, Kr, Sr, M, exact)
         w[indptr[t]:indptr[t + 1]] = B[0]
         tau2[t] = t2[0]
+        v_t[t] = Mu[0, 0]
         if kids_all.size:
             i = int(np.searchsorted(N, kids_all[0]))
             tau2_self[t] = v_t[t] - Su[0, i] ** 2 / Ku[i, i]
@@ -895,7 +1017,7 @@ def realized_set_solve(fam, mother, father, indptr, nodes):
                                               'realized_descendants': n_desc}
 
 
-# ---- lin: soft pair membership --------------------------------------------------------------------
+# ---- lin: soft pair membership -------------------------------------------------------------------
 
 def _class_mask(pd, kind, lo, hi, exclude_parent):
     if kind == 'FS':
@@ -953,7 +1075,15 @@ def soft_equal_plan(fam, probands, kind, lo, hi, label):
                          "every proband; give the probands covers() selects, or use a "
                          "cascade" % label)
     rows_u, W = assemble(p, tgt, rws, wts)
-    v_t, tau2_self, _ = parent_moments(fam, pp.mother, pp.father)
+    tab = getattr(fam, 'table_couple', None)
+    if tab is not None:
+        cid = tab(pp.mother, pp.father)
+        v_t, tau2_self = np.full(p, np.nan), np.full(p, np.nan)
+        if (cid >= 0).any():
+            v_t[cid >= 0], tau2_self[cid >= 0] = fam.couple_var(cid[cid >= 0])
+    else:
+        cid = None
+        v_t, tau2_self, _ = parent_moments(fam, pp.mother, pp.father)
     tau2 = np.full(p, np.nan)
     eff = np.zeros(p)
     ptr = np.concatenate([[0], np.cumsum(sizes)])
@@ -965,7 +1095,12 @@ def soft_equal_plan(fam, probands, kind, lo, hi, label):
         if pp.mother[k] < 0 or pp.father[k] < 0:
             continue
         nd = fam.row_node[r]
-        s = fam.kinship(pp.mother[k], nd) + fam.kinship(pp.father[k], nd)
+        if cid is not None:
+            if cid[k] < 0:
+                continue
+            s = fam.cross([cid[k]], r)[0]
+        else:
+            s = fam.kinship(pp.mother[k], nd) + fam.kinship(pp.father[k], nd)
         K = 2.0 * fam.kinship(nd[:, None], nd[None, :])
         tau2[k] = v_t[k] - 2.0 * w @ s + w @ K @ w
     theta, theta_perp = accuracy(tau2, v_t, tau2_self)
@@ -978,7 +1113,7 @@ def soft_equal_plan(fam, probands, kind, lo, hi, label):
         weights='equal', diagnostics={'weights': 'equal', 'membership': 'soft'})
 
 
-# ---- the pedigree-set path: members and the per-SNP mixture variance ------------------------------
+# ---- the pedigree-set path: members and the per-SNP mixture variance -----------------------------
 
 def member_plans(ens, probands, **kw):
     """Per-member plans of a FamilyEnsemble for `probands` (one target per proband): a list,

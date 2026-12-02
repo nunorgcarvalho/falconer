@@ -272,12 +272,23 @@ def _solve_sets(fam, mother, father, indptr, nodes, weights):
     repairs): repairs maps cause -> target indices."""
     T = indptr.size - 1
     sizes = np.diff(indptr)
-    v_t, tau2_self, _ = parent_moments(fam, mother, father)
-    ok = (mother >= 0) & (father >= 0)
+    tab = getattr(fam, 'table_couple', None)
+    if tab is not None:
+        # FamilyGraph.from_structure: the couple's moments from the tables (_structure)
+        cid = tab(mother, father)
+        ok = cid >= 0
+        v_t, tau2_self = np.full(T, np.nan), np.full(T, np.nan)
+        if ok.any():
+            v_t[ok], tau2_self[ok] = fam.couple_var(cid[ok])
+    else:
+        v_t, tau2_self, _ = parent_moments(fam, mother, father)
+        ok = (mother >= 0) & (father >= 0)
     tgt = np.repeat(np.arange(T), sizes)
     s = np.zeros(nodes.size)
     e = ok[tgt]
-    if e.any():
+    if e.any() and tab is not None:
+        s[e] = fam.cross_pairs(cid[tgt[e]], fam.row[nodes[e]])
+    elif e.any():
         s[e] = (fam.kinship(mother[tgt[e]], nodes[e]) + fam.kinship(father[tgt[e]], nodes[e]))
     w = np.zeros(nodes.size)
     if weights == 'equal':

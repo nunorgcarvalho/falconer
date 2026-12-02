@@ -404,12 +404,13 @@ def _calibration(sim, r):
 def test_posterior_is_calibrated_under_side_specific_and_joint_priors():
     """Families whose parents are drawn from the prior given to `block_posterior`: realized
     error of the parental sum over the reported posterior variance within 4% of 1 for every
-    family kind, unphased with backup and phased (haplotype labels in random order, case B
-    read from the shared haplotype); the pairs of a list agree (D = 0); V >= 0; the
+    family kind, unphased with backup, phased (haplotype labels in random order, case B read
+    from the shared haplotype) and with 3% missing calls (a one-parent family whose parent's
+    call is missing uses the prior of both sides); the pairs of a list agree (D = 0); V >= 0; the
     per-parent means are unbiased and better than the prior means; snipar's Hardy-Weinberg
     prior on the same data has a larger error."""
-    for seed, phased in ((11, False), (12, True)):
-        sim = sim_prior_families(seed)
+    for seed, phased, miss in ((11, False, 0.0), (12, True, 0.0), (21, False, 0.03)):
+        sim = sim_prior_families(seed, miss=miss)
         obs_m = np.zeros(sim['fams'].n, dtype=bool)
         kw = dict(core=None, PH=sim['PH'] if phased else None, use_backup=not phased,
                   obs_is_mother=obs_m, core_hap_read=False)
@@ -417,6 +418,16 @@ def test_posterior_is_calibrated_under_side_specific_and_joint_priors():
                                prior=sim['prior'], **kw)
         fin = np.isfinite(r.S)
         assert fin.mean() > 0.97
+        if miss:
+            # one-parent families where the parent's call is missing: the no-parent branch
+            # under the prior of both sides
+            par = sim['parent']
+            pm = np.zeros_like(fin)
+            pm[par >= 0] = sim['U'][par[par >= 0]] == NAN
+            S = (sim['GM'] + sim['GF']).astype(np.float64)
+            sel = pm & fin
+            assert sel.sum() > 1000
+            assert abs(((r.S - S)[sel] ** 2).mean() / r.V[sel].mean() - 1) < 0.15
         assert (r.V[fin] >= 0).all() and np.allclose(r.D[fin], 0)
         assert np.allclose((r.mother + r.father)[fin], r.S[fin])
         for kd, (real, rep, n) in _calibration(sim, r).items():

@@ -650,9 +650,14 @@ def _covariance(fam, tg, degree, max_relatives, idx=None):
             try:
                 B = np.linalg.solve(K, np.swapaxes(C, 1, 2)).swapaxes(1, 2)
                 bad = ~np.isfinite(B).all(axis=(1, 2))
-            except np.linalg.LinAlgError:
+            except np.linalg.LinAlgError:              # a singular K in the batch: one by one
                 B = np.empty_like(C)
-                bad = np.ones(len(js), dtype=bool)
+                bad = np.zeros(len(js), dtype=bool)
+                for q in range(len(js)):
+                    try:
+                        B[q] = np.linalg.solve(K[q], C[q].T).T
+                    except np.linalg.LinAlgError:
+                        bad[q] = True
             for q in np.flatnonzero(bad):
                 B[q], _ = _robust_solve(K[q], C[q])
                 n_rep += 1
@@ -696,36 +701,39 @@ def _precision(fam, tg):
         Z[np.arange(k), np.arange(k)] = sys_.variance(la)
         if k == 2:
             Z[0, 1] = Z[1, 0] = sys_.entry(la[:1], la[1:])[0]
-        Bt = BS[sp_].toarray()                                                 # (k, n_O)
+        Bt = BS[sp_]                                                           # (k, n_O) CSR
         kid = tg.kids[i]
         Dc = sub.D[sub.loc[kid]]
-        oc = opos(kid)
         s1 = float(np.sum(1.0 / Dc))
         Zi = np.linalg.inv(Z)
         a = np.full(k, 0.5)
         Lam = Zi - s1 * np.outer(a, a)
-        e = np.zeros(sys_.n_observed)
-        np.add.at(e, oc, 1.0 / Dc)
-        if gv:
-            e[opos(gv)] -= 0.5 * s1
-        H = Zi @ Bt - np.outer(a, e)
         wl, _ = np.linalg.eigh(Lam)
         if wl.min() <= 0:
             n_fall += 1
             continue
         Sig = np.linalg.inv(Lam)
-        Wt = Sig @ H
+        # the children's terms: a (x_c - x_given / 2) / D_c, as a sparse (k, n_O) map
+        ec = np.concatenate([opos(kid), opos(gv) if gv else np.zeros(0, np.int64)])
+        ev = np.concatenate([1.0 / Dc, [-0.5 * s1] if gv else []])
+        E = sp.csr_matrix((np.outer(a, ev).ravel(), (np.repeat(np.arange(k), ec.size),
+                                                     np.tile(ec, k))),
+                          shape=(k, sys_.n_observed))
+        H = sp.csr_matrix(Zi) @ Bt - E
+        Wt = sp.csr_matrix(Sig) @ H
+        cols = np.unique(Wt.tocoo().col)
+        Wd = Wt[:, cols].toarray()                                             # (k, support)
         ex = tg.excl[i]
-        ex_obs = opos(ex[sub.loc[ex] >= 0]) if ex.size else np.zeros(0, np.int64)
-        ex_obs = ex_obs[ex_obs >= 0]
-        if ex_obs.size and np.abs(Wt[:, ex_obs]).max() > _EXACT_TOL * max(1.0, np.abs(Wt).max()):
+        exn = sub.loc[ex] if ex.size else np.zeros(0, np.int64)
+        ex_obs = opos(ex[exn >= 0]) if ex.size else np.zeros(0, np.int64)
+        bad = np.isin(cols, ex_obs[ex_obs >= 0])
+        scale = max(1.0, np.abs(Wd).max(initial=0.0))
+        if bad.any() and np.abs(Wd[:, bad]).max() > _EXACT_TOL * scale:
             n_fall += 1
             continue
-        if ex_obs.size:
-            Wt[:, ex_obs] = 0.0
-        nz = np.flatnonzero((np.abs(Wt) > _W_EPS).any(axis=0))
+        nz = (~bad) & (np.abs(Wd) > _W_EPS).any(axis=0)
         A = 2.0 * fam.kinship(np.repeat(ms, k), np.tile(ms, k)).reshape(k, k)
-        out[i] = (obs_nodes[nz], Wt[:, nz], Sig, A)
+        out[i] = (obs_nodes[cols[nz]], Wd[:, nz], Sig, A)
     return out, n_fall
 
 

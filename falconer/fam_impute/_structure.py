@@ -15,9 +15,15 @@ first-degree skeleton, the pair table, the pedigree sets, and five second-moment
     Pairs the tables do not list have kinship 0.  So `kinship`, `relatives`, `components`
     and the degree tokens use the pedigree-expected kinship $\bar\Phi$, and lin and glaive's
     grouping run unchanged on it.  There is no single pedigree: `henderson` and `a_inverse`
-    raise.
+    raise;
+  * and whose **couple moments come from the tables themselves** (`table_couple`, `cross`,
+    `couple_var`, `couple_cov`): a genotyped parent is both a row and a slot of her couple,
+    and when the skeleton is uncertain the tables average over pedigrees in which she is or is
+    not that slot, so a couple's $\bar s$, $\mathrm{Var}(T)$ and cross-couple covariance are
+    never read through the slot node.  lin and glaive use these.
 
-Attributes: `structure` (the FamilyStructure), `couple_of_node`... see `StructureGraph`.
+The other attributes (`structure`, `iids`, `couple_id`, `oriented`, `realized`,
+`pair_dist`, `ensemble`) are listed in `StructureGraph`.
 
 The parental path (design 8.2, `structure_plan`, used by glaive)
 ----------------------------------------------------------------

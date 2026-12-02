@@ -467,6 +467,35 @@ def test_pedigree_set_path_and_snp_variance():
         assert np.allclose(tb, tbar) and np.allclose(var, want)
 
 
+def test_pedigree_sets_with_lone_rows():
+    """A row in no pedigree block is a lone component of the ensemble; with K the same in
+    every pedigree (the parent-or-child block) W_mix is the moment path's predictor."""
+    A = dict(m=[1, 3, -1, -1, -1, 6, -1, -1], f=[2, 4, -1, -1, -1, 7, -1, -1], cm=[1, 3, 6],
+             cf=[2, 4, 7])
+    B = dict(m=[2, 0, -1, -1, -1, 6, -1, -1], f=[3, 4, -1, -1, -1, 7, -1, -1], cm=[2, 0, 6],
+             cf=[3, 4, 7])
+    tabs = [moment_tables(p['m'], p['f'], [0, 1, 5], p['cm'], p['cf'], row_couple=[0, 1, 2])
+            for p in (A, B)]
+    ids = np.array(['r0', 'r1', 'r2'])
+    peds, w, _ = po_block(0.7)
+    ped, pw = sets_tables(peds, w, ids[:2])
+    fs = FamilyStructure(sex=np.zeros(3, np.int8), family=np.arange(3),
+                         mother_row=np.array([1, -1, -1]), father_row=np.full(3, -1),
+                         pedigrees=ped, pedigree_weights=pw,
+                         **average_tables(tabs, w)).validate()
+    sg = fi.FamilyGraph.from_structure(fs, iids=ids)
+    ens = sg.ensemble
+    assert ens.n_members == 3 and np.unique(ens.component).size == 2
+    assert ens.row_component[2] >= 0 and ens.row_component[2] != ens.row_component[0]
+    pm = fi.plan(ens, 'glaive:degree=none', targets=[0, 1])
+    ms = fi.plan(sg, 'glaive:degree=none', targets=[0, 1])
+    assert np.allclose(pm.tau2[pm.target], ms.tau2[ms.target])
+    assert max_w_diff(pm, ms) < 1e-12
+    tb, var = _structure.mixture_variance(ens, np.array([0, 1, 2]),
+                                          np.ones((3, 4)), freq=np.full(4, 0.5), degree=None)
+    assert np.allclose(var[2], 0.25 * 0.5)                 # a lone row: tau2 = 1/4, sigma^2 1/2
+
+
 # ---- realized mode -------------------------------------------------------------------------------
 
 def single_proband_family():

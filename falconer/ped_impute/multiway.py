@@ -78,6 +78,13 @@ mass (conservative: the discarded pedigrees are not scored).  A hypothesis the p
 search pruned beyond `search_delta` cannot be recovered; the check reports how often the truth
 is kept.  `infer_pedigrees` does this over the blocks and returns a `search.Layer3`.
 
+**For the phased haplotype scores (C3).**  A single relative's part of the phase evidence (is
+$j$'s sharing on one haplotype of $i$, as a sided relative's must be, or on both) is a term of
+the same kind: `Structure.side[(i, j)]` says whether $H$ makes $j$ sided from $i$, `side_loglik`
+is the sided model of one relative's indices on a chromosome (with `observations` or the raw
+`SegmentIndex.pair`), and a new term is a method of `BlockEvidence` added to `terms` and to
+TERMS, so that `rescore_block` and `infer_pedigrees` use it unchanged.
+
 Public names: MultiwayParams, Multiway, BlockEvidence, SibshipLibrary, Structure,
 sibship_psi, log_psi, side_loglik, estimate_switch_rate, rescore_block, side_probabilities,
 infer_pedigrees, DEFAULT_SEARCH_DELTA, PSI_FLOOR, PSI_DF.

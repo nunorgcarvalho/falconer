@@ -216,6 +216,10 @@ def stage_prepare(args):
                                                   enrich=args.enrich), seed=args.seed + 2)
     idx = np.asarray(sc.cohort.idx)
     inp, truth, chrom_cm = cohort_input(pop, idx, args.min_cm, args.switch_per_cm, args.seed + 3)
+    if args.no_ages:
+        ind_ = dict(inp.individuals, birth_year=np.full(idx.size, np.nan))
+        inp = S.PedInput(individuals=ind_, pair_summary=inp.pair_summary, profiles=inp.profiles,
+                         universe=inp.universe, segments=inp.segments).validate()
     if args.caller == 'hapibd':
         from popstatgensim.cohort import relatedness as R
         n_exact = len(inp.segments['id1'])
@@ -600,6 +604,7 @@ def main(argv=None):
     p.add_argument('--population', choices=['age_matched', 'random'], default='age_matched')
     p.add_argument('--age-r', type=float, default=0.85)
     p.add_argument('--n-sites', type=int, default=200000)
+    p.add_argument('--no-ages', action='store_true', help='drop the birth years (ablation)')
     p.add_argument('--caller', choices=['exact', 'hapibd'], default='exact',
                    help="segments: popstatgensim's exact ones, or real hap-IBD on the phased "
                         "genotypes")

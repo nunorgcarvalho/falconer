@@ -59,7 +59,7 @@ import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
 
 from ._kinship import degree_of_kinship
-from ._neighborhood import cap_groups, neighbor_pairs, pedigree_score, two_set_pcov
+from ._neighborhood import cap_groups, neighbor_pairs, pedigree_score, set_pairs, two_set_pcov
 from ._plan import LinearPlan, assemble, node_entries
 
 __all__ = ['GaussianPlan', 'covariance_plan', 'THETA_PERP_CLASSES', 'MAX_COMPONENT',
@@ -179,7 +179,9 @@ def _children_nodes(fam, tg, t):
         return np.array([tg.rep[t]], dtype=np.int64)
     cp = fam.couples()
     kids = cp.children_of(c)
-    return kids[fam.genotyped[kids]]
+    # fam.row at the children only: fam.genotyped builds an (N,) mask per call, which made
+    # the per-target loops quadratic in the cohort size
+    return kids[fam.row[kids] >= 0]
 
 
 def _groups(fam, tg, degree, max_component):
@@ -402,13 +404,29 @@ def _decompose(fam, gk, K, S_t, rep, slots, var_t, tau2_self, assumed):
 
 # ---- the plan --------------------------------------------------------------------------------------
 
-def _two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, structure):
+def _nb_pairs(fam, tg, degree, ts, uncapped):
+    """Positions (a, b) in `ts` of the neighborhood-target pairs that get a two-set entry:
+    from the uncapped sets (`uncapped`: target -> set, from `_groups`) when given, else by a
+    relatives search (`neighbor_pairs`)."""
+    kids = [_children_nodes(fam, tg, int(x)) for x in ts]
+    if uncapped is not None:
+        return set_pairs(fam.n_nodes, [uncapped[int(x)] for x in ts], kids)
+    kdeg = _NEIGHBORHOOD_DEGREE if degree is None else int(degree)
+    return neighbor_pairs(fam, kids, kdeg)
+
+
+def _uncapped_sets(groups):
+    """Target -> its uncapped neighborhood set, for the neighborhood groups of `_groups`."""
+    return {int(ts[0]): obs for obs, ts, how in groups if how == 'neighborhood'}
+
+
+def _two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, structure, uncapped=None):
     """Two-set P between the neighborhood targets `nb_t` (sets `nb_nodes`, weights `nb_w`)
     whose genotyped children are within the neighborhood degree: (rows, cols, values), rows
-    < cols, target indices."""
+    < cols, target indices.  `uncapped`: the targets' sets before the cap (`_uncapped_sets`),
+    which give the pairs without a second relatives search."""
     ts = np.asarray(nb_t, dtype=np.int64)
-    kdeg = _NEIGHBORHOOD_DEGREE if degree is None else int(degree)
-    a, b = neighbor_pairs(fam, [_children_nodes(fam, tg, int(x)) for x in ts], kdeg)
+    a, b = _nb_pairs(fam, tg, degree, ts, uncapped)
     v = two_set_pcov(fam, tg, ts, nb_nodes, nb_w, a, b, structure)
     return ts[a], ts[b], v
 
@@ -469,6 +487,7 @@ def covariance_plan(fam, probands, *, degree=3, max_component=MAX_COMPONENT, dec
     tg = targets_of(fam, probands)
     t = tg.n
     groups = _groups(fam, tg, degree, int(max_component))
+    uncapped = _uncapped_sets(groups)
     groups, n_capped = cap_groups(groups, tg.rep, pedigree_score(fam, tg), max_relatives)
     assumed = getattr(fam, 'assumed', None)
 
@@ -544,7 +563,8 @@ def covariance_plan(fam, probands, *, degree=3, max_component=MAX_COMPONENT, dec
                 nb_w.append(B[0])
     n_pairs = 0
     if pcov and len(nb_t) > 1:
-        r_, c_, v_ = _two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, structure=False)
+        r_, c_, v_ = _two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, structure=False,
+                              uncapped=uncapped)
         p_rows += [r_, c_]
         p_cols += [c_, r_]
         p_vals += [v_, v_]

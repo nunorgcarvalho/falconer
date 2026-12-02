@@ -21,7 +21,10 @@ $$P_{tt'}=M_{tt'}-w_t^\top s_{t'}^{(A_t)}-w_{t'}^\top s_t^{(A_{t'})}
 +w_t^\top K_{A_tA_{t'}}\,w_{t'} .$$
 With $A_t=A_{t'}$ it reduces to the single-set formula, and with $t=t'$ to $\tau^2_t$.  It is
 evaluated for the pairs whose genotyped children are within the degree cap of each other
-(`neighbor_pairs`), which keeps $P$ sparse; pairs further apart are taken as 0.
+(`neighbor_pairs`), which keeps $P$ sparse; pairs further apart are taken as 0.  The plans read
+these pairs off the uncapped sets that `_groups` already built (`set_pairs`: a child of one
+target in the other's set), so the relatives search, the costly step on a deep pedigree, runs
+once.
 
 The entries are computed as sparse products over all pairs at once:
   * on a `StructureGraph` (the moment tables, expected kinship), with $W$ the weights of the
@@ -42,8 +45,8 @@ The entries are computed as sparse products over all pairs at once:
 import numpy as np
 import scipy.sparse as sp
 
-__all__ = ['cap_groups', 'neighbor_pairs', 'two_set_pcov', 'pair_dot', 'pedigree_score',
-           'structure_score']
+__all__ = ['cap_groups', 'neighbor_pairs', 'set_pairs', 'two_set_pcov', 'pair_dot',
+           'pedigree_score', 'structure_score']
 
 _PAIR_CHUNK = 1 << 15
 
@@ -126,6 +129,31 @@ def neighbor_pairs(fam, kids, degree):
     key = np.unique(a * nt + b)
     return key // nt, key % nt
 
+
+
+def set_pairs(n_nodes, sets, kids):
+    """Pairs (a, b), a < b, of the targets one of whose genotyped children lies in the other's
+    uncapped neighborhood set (`sets[k]`, as `_groups` built it; `kids[k]` the target's
+    genotyped child nodes).  The sets hold every genotyped relative within the degree cap of a
+    child, so these are the pairs of `neighbor_pairs` without a second relatives search; they
+    also hold the target's genotyped parents and its other children, which adds a pair only
+    where a parent or child is listed at degree 0 (an MZ twin, or a parent in a highly inbred
+    line), where the two-set entry is just as exact."""
+    nt = len(sets)
+    if nt < 2:
+        return np.zeros(0, np.int64), np.zeros(0, np.int64)
+
+    def indicator(xs):
+        r = np.repeat(np.arange(nt, dtype=np.int64), [x.size for x in xs])
+        c = np.concatenate(xs).astype(np.int64)
+        return sp.csr_matrix((np.ones(r.size), (r, c)), shape=(nt, n_nodes))
+
+    X = (indicator(sets) @ indicator(kids).T).tocoo()
+    keep = X.row != X.col
+    a = np.minimum(X.row[keep], X.col[keep]).astype(np.int64)
+    b = np.maximum(X.row[keep], X.col[keep]).astype(np.int64)
+    key = np.unique(a * nt + b)
+    return key // nt, key % nt
 
 # ---- sparse pieces --------------------------------------------------------------------------------
 

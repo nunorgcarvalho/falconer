@@ -111,11 +111,11 @@ from scipy.sparse.csgraph import connected_components
 from ..ped_impute import types as _types
 from ..ped_impute.schema import OTHER
 from ._family import Components, FamilyGraph, Relatives
-from ._gaussian import (GaussianPlan, MAX_COMPONENT, THETA_PERP_CLASSES, _NEIGHBORHOOD_DEGREE,
-                        _children_nodes, _group_phis, _groups, _solver_diagnostics, _two_set,
-                        classify, targets_of)
+from ._gaussian import (GaussianPlan, MAX_COMPONENT, THETA_PERP_CLASSES, _children_nodes,
+                        _group_phis, _groups, _nb_pairs, _solver_diagnostics, _two_set,
+                        _uncapped_sets, classify, targets_of)
 from ._kinship import degree_of_kinship
-from ._neighborhood import cap_groups, neighbor_pairs, structure_score
+from ._neighborhood import cap_groups, structure_score
 from ._plan import LinearPlan, accuracy, assemble, node_entries, parent_moments
 
 __all__ = ['StructureGraph', 'from_structure', 'structure_plan', 'soft_equal_plan',
@@ -823,6 +823,7 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
         raise ValueError('a proband has no couple in the FamilyStructure (proband_couple): '
                          'it cannot be a parental target')
     groups = _groups(fam, tg, degree, int(max_component))
+    uncapped = _uncapped_sets(groups)
     groups, n_capped = cap_groups(groups, tg.rep, structure_score(fam, tg), max_relatives)
     realized = kinship == 'realized'
 
@@ -887,7 +888,7 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
             for tt in ts:
                 sl = tg.slots[tt]
                 sl = sl[(sl >= 0)]
-                sl = sl[fam.genotyped[sl]]
+                sl = sl[fam.row[sl] >= 0]
                 pars.append(np.searchsorted(obs_n, sl[np.isin(sl, obs_n)]))
             Kr, Sr, nm, nd = _realize(fam, obs_n, K, S, kids, pars)
             n_miss += nm
@@ -940,9 +941,10 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
     if pcov and len(nb_t) > 1:
         if realized:
             r_, c_, v_, n_skipped = _realized_two_set(fam, tg, degree, nb_t, nb_nodes, nb_w,
-                                                      rep_causes)
+                                                      rep_causes, uncapped)
         else:
-            r_, c_, v_ = _two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, structure=True)
+            r_, c_, v_ = _two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, structure=True,
+                                  uncapped=uncapped)
         p_rows += [r_, c_]
         p_cols += [c_, r_]
         p_vals += [v_, v_]
@@ -993,7 +995,7 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
         classes=None if classes is None else classes.astype(str))
 
 
-def _realized_two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, rep_causes):
+def _realized_two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, rep_causes, uncapped=None):
     r"""Realized-mode two-set P between neighborhood targets (`_neighborhood`), pair by pair
     on the union $U=A_t\cup A_{t'}$: the realized $K_{UU}$ and the realized-rule $s$ of both
     targets (`_realize`, each target's own genotyped children in its own set), then
@@ -1001,9 +1003,8 @@ def _realized_two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, rep_causes):
     target whose own solve was repaired is skipped (its weights are not those of the realized
     moments).  Returns (rows, cols, values, number skipped)."""
     ts = np.asarray(nb_t, dtype=np.int64)
-    kdeg = _NEIGHBORHOOD_DEGREE if degree is None else int(degree)
     kids = [_children_nodes(fam, tg, int(x)) for x in ts]
-    a, b = neighbor_pairs(fam, kids, kdeg)
+    a, b = _nb_pairs(fam, tg, degree, ts, uncapped)
     repaired = np.zeros(tg.n, dtype=bool)
     for c in REPAIR_CAUSES:
         repaired |= rep_causes[c]
@@ -1021,7 +1022,7 @@ def _realized_two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, rep_causes):
             kd.append(np.searchsorted(U, own))
             sl = tg.slots[ts[z]]
             sl = sl[(sl >= 0)]
-            sl = sl[fam.genotyped[sl] & np.isin(sl, nb_nodes[z])]
+            sl = sl[(fam.row[sl] >= 0) & np.isin(sl, nb_nodes[z])]
             pr.append(np.searchsorted(U, sl))
         Kr, Sr, _, _ = _realize(fam, U, Kb, Sb, kd, pr)
         Kr = 0.5 * (Kr + Kr.T)

@@ -209,6 +209,43 @@ def test_two_set_pcov_exact():
             assert check_against_brute(p2, B) > 0
 
 
+
+def test_set_pairs_match_relatives_search():
+    """The two-set pairs read off the uncapped sets (`set_pairs`, what the plans use) are those
+    of the relatives search (`neighbor_pairs`): pedigree and moment-table graphs, degree caps
+    2, 3 and none, with phantom parents and MZ twins."""
+    from falconer.fam_impute import _gaussian, _neighborhood
+
+    def both(fam, targets, degree):
+        tg = _gaussian.targets_of(fam, targets)
+        groups = _gaussian._groups(fam, tg, degree, 1)
+        sets = _gaussian._uncapped_sets(groups)
+        ts = np.array(sorted(sets), dtype=np.int64)
+        kids = [_gaussian._children_nodes(fam, tg, int(x)) for x in ts]
+        kdeg = 3 if degree is None else degree
+        a1, b1 = _neighborhood.neighbor_pairs(fam, kids, kdeg)
+        a2, b2 = _neighborhood.set_pairs(fam.n_nodes, [sets[int(x)] for x in ts], kids)
+        assert np.array_equal(a1, a2) and np.array_equal(b1, b2)
+        return a1.size
+
+    n = 0
+    fam = three_generation(7, n_fam=50)
+    assert fam.n_collapsed > 0
+    rows = np.flatnonzero(fam.row_node >= 0)
+    nd = fam.row_node[rows]
+    targets = rows[(fam.mother[nd] >= 0) | (fam.father[nd] >= 0)]
+    for degree in (2, 3, None):
+        n += both(fam, targets, degree)
+    mo, fa, sex, row = tst.local_pedigree(5)
+    mo, fa, sex, row, nodes = tst.genotype_subset(mo, fa, sex, row, 7, 0.7, 0.15)
+    pg, sg, fs = tst.both_graphs(mo, fa, sex, row, nodes)
+    rows = np.flatnonzero(pg.row_node >= 0)
+    nd = pg.row_node[rows]
+    targets = rows[(pg.mother[nd] >= 0) | (pg.father[nd] >= 0)]
+    for g in (pg, sg):
+        n += both(g, targets, 3)
+    assert n > 100
+
 # ---- the cap --------------------------------------------------------------------------------------
 
 def test_cap_keeps_highest_s():

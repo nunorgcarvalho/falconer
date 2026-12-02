@@ -244,6 +244,25 @@ def test_em_learns_sample_values():
     assert ll[-1] >= ll[0]
 
 
+def test_age_fit_corrects_for_the_recruitment_window():
+    """In a 30-year window parent-offspring pairs are at most 30 years apart, so a plain
+    average of their gaps is biased low; the window-conditional likelihood is not."""
+    rng = np.random.default_rng(12)
+    lib = L.load('king_kin')
+    probs = {'UN': 0.05, 'u1v0a1': 0.45, 'u0v1a1': 0.45, 'u1v1a2': 0.05}
+    inp, truth = _simulate(3000, rng, lib, probs, window=(1940.0, 1970.0))
+    assert np.isin(truth, ['u1v0a1', 'u0v1a1']).sum() > 1000
+    res = Pa.infer_pairs(inp, d_max=4, learn=('rates', 'ages', 'nuisance'))
+    ap = res.params.ages
+    po = np.isin(truth, ['u1v0a1', 'u0v1a1'])
+    gap = np.abs(res.data.b2 - res.data.b1)[po]
+    naive = gap.mean()
+    true_mid = 0.5 * (TRUE_AGES.mean_mother + TRUE_AGES.mean_father)
+    assert naive < true_mid - 3.0                     # the window's bias
+    assert abs(0.5 * (ap.mean_mother + ap.mean_father) - true_mid) < 1.0
+    assert abs(ap.mean_father - ap.mean_mother - 3.5) < 1.5
+
+
 def test_type_split_within_degree_two():
     res, truth, _, _ = _fitted()
     col = {c: q for q, c in enumerate(res.codes)}

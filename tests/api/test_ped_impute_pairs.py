@@ -358,6 +358,42 @@ def test_background_fit_recovers_parameters():
     assert np.isfinite(fit.loglik(st2)).all()
 
 
+def test_background_distant_components_are_overdispersed():
+    """The background's theory components take the library's deepest degree class's count
+    shape: a negative binomial with Var = lam (1 + phi), zero-truncated, and ERSA's mean
+    scaled as the class's fit.  Distant counts drawn with that overdispersion fit it better
+    than a Poisson."""
+    k = np.arange(1, 400, dtype=float)
+    for lam, phi in ((3.7, 0.25), (0.3, 0.25), (6.0, 0.0)):
+        p = np.exp(Pa._zt_count_logpmf(k, lam, phi))
+        assert abs(p.sum() - 1) < 1e-9
+        # untruncated moments: mean lam, variance lam (1 + phi)
+        p0 = (1 + phi) ** (-lam / phi) if phi else math.exp(-lam)
+        m1 = (p * k).sum() * (1 - p0)
+        m2 = (p * k * k).sum() * (1 - p0)
+        assert abs(m1 - lam) < 1e-6 and abs(m2 - m1 ** 2 - lam * (1 + phi)) < 1e-6
+    lib = L.load('segments', min_cm=3)
+    ratio, phi = Pa.distant_count_shape(lib, 6, 3.0)
+    assert 0.9 < ratio < 1.05 and 0.1 < phi < 0.4
+    st0 = {'ibd1': np.array([0.01]), 'ibd2': np.zeros(1), 'n_seg_merged': np.array([2.0])}
+    bg = Pa.Background.initial('segments', st0, lib, 3.0, 6)
+    assert bg.phi == phi and bg.to_dict()['phi'] == phi
+    for d, comps in bg.distant:
+        theory = {round(L.ersa_count(c, lib.genome_cm, 22, 3.0), 6)
+                  for c in P.degree_members(d) if 0 not in T.parse_code(c)[:2]}
+        assert all(round(c[0] / ratio, 6) in theory for c in comps)
+    rng = np.random.default_rng(3)
+    r = 3.0 / 0.25
+    n = rng.negative_binomial(r, r / (r + 3.0), size=20000).astype(float)
+    n = n[n >= 1]
+    nan = np.full(n.size, np.nan)
+    pois = bg._comp_logpdf(3.0, 1.0, 12.5, n, nan, np.ones(n.size, bool),
+                           np.zeros(n.size, bool), 0.0)
+    nb = bg._comp_logpdf(3.0, 1.0, 12.5, n, nan, np.ones(n.size, bool),
+                         np.zeros(n.size, bool), 0.25)
+    assert nb.mean() > pois.mean() + 0.01
+
+
 def test_segments_profile_with_background():
     """A tiny segments input: the background supplies 'UN', every row is scored."""
     lib = L.load('segments', min_cm=3)

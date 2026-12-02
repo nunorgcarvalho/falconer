@@ -50,40 +50,43 @@ only by degree make it approximate across blocks.  Repairs are counted per targe
 `nonfinite` (zero weights), `indefinite` and `singular` ($\bar K$ eigenvalues clipped, a
 pseudo-inverse), `tau2_clipped` ($\tau^2<0$ set to 0).
 
-`kinship='realized'` (review S2) uses realized values on **both** sides.  It needs the
-realized kinship among genotyped rows (`from_structure(fs, realized=...)`; a pair that it
-does not list keeps its expected value, counted in `realized_missing_pairs`).  For a target
-with genotyped children $C$ and genotyped parents in $O$:
-  * $K=2\Phi^{\rm real}_{OO}$, except that a parent-offspring pair of the skeleton keeps its
-    expected kinship: a child carries exactly one allele of each parent at every locus, so
-    the realized value equals the expected one and an input that differs is estimation noise
-    (it would otherwise break the exactness of a genotyped parent, e.g. $\tau^2=0$ of a trio);
-  * a child of the couple, or a genotyped parent, keeps its expected covariance
-    ($\tfrac12$ when outbred);
-  * any other $\ell$ that is not a descendant of a child $c\in C$ gets
-    $s_\ell=\operatorname{mean}_c K^{\rm real}_{c\ell}$ over those children, by the identity
-    $\phi_{M\ell}+\phi_{F\ell}=2\phi_{c\ell}$ of design 5.3.  "Not a descendant of $c$" is read
-    off the tables: the identity holds in expectation, $\bar s_\ell=\bar K_{c\ell}$;
-  * a descendant of every child keeps its expected $\bar s_\ell$ (`realized_descendants`);
-  * a couple with **both parents genotyped** is observed exactly: $T=\tfrac12(g_M+g_F)$, so its
-    $s$, $\mathrm{Var}(T)$ and covariance with the other targets are read off the realized
-    $K$ rows of the two parents, and its BLUP is $\tfrac12(g_M+g_F)$ with $\tau^2=0$, as in
-    expected mode.  (Otherwise the realized values of relatives on the parents' sides would
-    contradict the parents' own realized kinship and break $\tau^2\ge0$.)
+`kinship='realized'` (review S2, revised by task-20261201-232001) uses the realized kinship
+where the target's covariances stay known.  It needs the realized kinship among genotyped rows
+(`from_structure(fs, realized=...)`):
+  * $K$ is the expected $\bar K$, except that each pair of **genotyped full sibs** of the
+    skeleton (two children of one couple, a latent parent included) takes its realized value
+    $2\phi^{\rm real}$ (a sib pair that the input does not list keeps its expected value,
+    counted in `realized_missing_pairs`);
+  * $s$ (but see below), $\mathrm{Var}(T)$ and the covariances between targets keep their
+    expected values; a couple with **both parents genotyped** is observed exactly,
+    $T=\tfrac12(g_M+g_F)$, with its moments read off the $K$ used, so its BLUP is
+    $\tfrac12(g_M+g_F)$ with $\tau^2=0$, as in expected mode.
 
-For one proband with relatives that are neither its descendants nor its parents this gives
-$s=Ke_i-\tfrac12e_i$ and the closed forms
-$$w=e_i-\tfrac12K^{-1}e_i,\qquad \tau^2=\tfrac12-\tfrac14(K^{-1})_{ii},\qquad
-\theta^\perp=(K^{-1})_{ii}-1=\frac{R_i^2}{1-R_i^2},$$
-valid while $(K^{-1})_{ii}\le2$ (Mendel's bound: relatives explain at most half the proband's
-variance).  **Repair** (cause `mendel_bound`): a group whose realized moments fail (a $K$
-that is not positive definite, or $\tau^2_t<0$ for a target, which in the closed-form case is
-exactly $(K^{-1})_{ii}>2$) is shrunk toward its expected moments,
-$K(\alpha)=\bar K+\alpha(K^{\rm real}-\bar K)$ with the realized-rule $s(\alpha)$, at the largest
-$\alpha\in[0,1]$ that passes (bisection); `realized_alpha_min` reports the smallest $\alpha$
-used.  With a single relative this is the design's off-diagonal shrinkage; shrinking toward the
-expected moments instead of toward 0 keeps sibships valid (siblings' $s=\tfrac12$ is fixed, so
-zeroing their mutual kinship can itself break the bound).
+Why only sibs.  A child of the couple has $s_c=\mathrm{Cov}(T,g_c)=\tfrac12$ in every
+realization (it carries one allele of each parent), so the realized sharing within a
+sibship (the sharing of the sibs' Mendelian sampling terms) enters with known moments, and
+the realized-mode BLUP of a sibship is exact and calibrated.  For any other relative $\ell$,
+$s_\ell=\phi_{M\ell}+\phi_{F\ell}$ needs the parents' realized kinship, which the data do not
+give: a child's realized $K_{c\ell}=s_\ell+\mathrm{Cov}(m_c,g_\ell)$ also carries the child's own
+transmission, and $K^{-1}$ amplifies the error of any plug-in (the first design's rule
+$s_\ell=\operatorname{mean}_cK^{\rm real}_{c\ell}$ made realized mode worse than expected mode
+on the true pedigree; BEN-1 S5).  Mixing a relative's realized row of $K$ with its expected
+$s$ is no better.  Hence the realized deviations of other pairs are not used, except that a
+genotyped parent $P$'s realized sib kinship moves the target's covariance with that sib,
+$s_\ell=\tfrac12(K_{P\ell}+K_{P'\ell})$ (identified).  Known approximation: a realized sib
+deviation is not propagated to the sibs' descendants (a child of $P$ keeps its expected
+kinship with $P$'s sib), so the joint moments are only approximately consistent; the
+repairs below catch the failures.  A target without two genotyped full sibs in its set is
+solved exactly as in expected mode (`realized_descendants` is kept in the diagnostics and is
+always 0).
+
+For $N$ genotyped full sibs alone ($K=K^{\rm real}_{CC}$, $s=\tfrac12\mathbf1$),
+$$w=\tfrac12K^{-1}\mathbf1,\qquad\tau^2=\tfrac12-\tfrac14\,\mathbf1^\top K^{-1}\mathbf1,$$
+valid while $\mathbf1^\top K^{-1}\mathbf1\le2$ (Mendel's bound; for two sibs, a realized sharing
+$k\ge0$).  **Repair** (cause `mendel_bound`): a group whose realized moments fail (a $K$ that is
+not positive definite, or $\tau^2_t<0$ for a target) is shrunk toward its expected moments,
+$K(\alpha)=\bar K+\alpha(K^{\rm real}-\bar K)$, at the largest $\alpha\in[0,1]$ that passes
+(bisection); `realized_alpha_min` reports the smallest $\alpha$ used.
 
 **Conditioning guard** (cause `ill_conditioned`).  When $K^{\rm real}$ is not positive definite,
 $K(\alpha)$ turns singular at some $\alpha_s\le1$, and the largest $\alpha$ that passes the
@@ -140,7 +143,6 @@ REPAIR_CAUSES = ('nonfinite', 'indefinite', 'singular', 'tau2_clipped', 'mendel_
 _RTOL = 1e-9                # eigenvalues within RTOL * the largest are zero (as lin)
 _EPS_TAU2 = 1e-12           # tau2 down to -EPS counts as 0, not as a failure
 _SPREAD_RTOL = 1e-9         # the conditioning guard's relative tolerance
-_ID_TOL = 1e-9              # tolerance of the identity s_l = K_cl (non-descendants)
 _W_EPS = 1e-12              # weights at or below this are dropped from W (as glaive)
 _N_REL_EPS = 1e-8
 _BISECT = 60
@@ -767,40 +769,28 @@ def _solve_realized(Kb, Sb, Kr, Sr, M, exact=()):
 
 
 def _realize(fam, obs, Kb, Sb, kids, pars):
-    """Realized K and S of a conditioning set `obs` (nodes) for targets with genotyped children
-    `kids[k]` and genotyped parents `pars[k]` (positions in obs): (Kr, Sr, n_missing_pairs,
-    n_descendants)."""
+    """Realized K and S of a conditioning set `obs` (nodes) for targets with genotyped parents
+    `pars[k]` (positions in obs) (module docstring): the realized kinship of each pair of
+    genotyped full sibs of the skeleton, the expected moments elsewhere, except that a
+    genotyped parent's realized sib kinship also moves the target's covariance with that sib,
+    $s_\ell=\tfrac12(K_{P\ell}+K_{P'\ell})$.  `kids` is not needed.  Returns (Kr, Sr,
+    n_missing_pairs, 0)."""
     rows = fam.row[obs]
-    a, b = np.triu_indices(rows.size)
-    vr, found = fam.realized_rows(rows[a], rows[b], 0.5 * Kb[a, b])
-    # parent-offspring pairs of the skeleton share exactly one allele at every locus: their
-    # realized kinship is the expected one, and any other input value is estimation noise
+    a, b = np.triu_indices(rows.size, 1)
     na, nb = obs[a], obs[b]
-    po = ((fam.mother[na] == nb) | (fam.father[na] == nb) | (fam.mother[nb] == na)
-          | (fam.father[nb] == na))
-    vr = np.where(po, 0.5 * Kb[a, b], vr)
-    found = found | po
-    Kr = np.empty_like(Kb)
+    sib = ((fam.mother[na] >= 0) & (fam.mother[na] == fam.mother[nb])
+           & (fam.father[na] >= 0) & (fam.father[na] == fam.father[nb]))
+    a, b = a[sib], b[sib]
+    vr, found = fam.realized_rows(rows[a], rows[b], 0.5 * Kb[a, b])
+    Kr = Kb.copy()
     Kr[a, b] = 2.0 * vr
     Kr[b, a] = 2.0 * vr
-    n_miss = int((~found[a != b] & (Kb[a, b][a != b] != 0)).sum())
     Sr = Sb.copy()
-    n_desc = 0
-    o = rows.size
+    D = Kr - Kb
     for k in range(Sb.shape[0]):
-        fixed = np.zeros(o, dtype=bool)
-        fixed[kids[k]] = True
-        fixed[pars[k]] = True
-        oth = np.flatnonzero(~fixed)
-        if not oth.size:
-            continue
-        sb = Sb[k, oth]
-        D = np.abs(sb[None, :] - Kb[np.ix_(kids[k], oth)]) <= _ID_TOL * (1.0 + np.abs(sb))[None, :]
-        cnt = D.sum(axis=0)
-        ok = cnt > 0
-        Sr[k, oth[ok]] = (Kr[np.ix_(kids[k], oth)] * D).sum(axis=0)[ok] / cnt[ok]
-        n_desc += int((~ok).sum())
-    return Kr, Sr, n_miss, n_desc
+        for q in pars[k]:
+            Sr[k] += 0.5 * D[q]
+    return Kr, Sr, int((~found).sum()), 0
 
 
 def _decompose(fam, obs, Kc, K, s, rep, slots, var_t, tau2_self, assumed=None):
@@ -1045,7 +1035,7 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
 
 def _realized_two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, rep_causes, uncapped=None):
     r"""Realized-mode two-set P between neighborhood targets (`_neighborhood`), pair by pair
-    on the union $U=A_t\cup A_{t'}$: the realized $K_{UU}$ and the realized-rule $s$ of both
+    on the union $U=A_t\cup A_{t'}$: the realized $K_{UU}$ and the $s$ of both
     targets (`_realize`, each target's own genotyped children in its own set), then
     $P_{tt'}=M_{tt'}-w_t^\top s_{t'}-w_{t'}^\top s_t+w_t^\top K w_{t'}$.  A pair with a
     target whose own solve was repaired is skipped (its weights are not those of the realized

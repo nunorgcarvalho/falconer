@@ -576,9 +576,11 @@ def dense_w(pl, t, n):
 
 
 def test_realized_closed_forms():
-    """One proband with relatives that are neither descendants nor parents: realized and
-    expected plans match w = e_i - K^-1 e_i / 2, tau2 = 1/2 - (K^-1)_ii / 4 and
-    theta_perp = (K^-1)_ii - 1 = R^2 / (1 - R^2) from a direct solve."""
+    """Expected mode, one proband with relatives that are neither descendants nor parents:
+    w = e_i - K^-1 e_i / 2, tau2 = 1/2 - (K^-1)_ii / 4 and theta_perp = (K^-1)_ii - 1 =
+    R^2 / (1 - R^2).  Realized mode: without genotyped full sibs the plan is the expected one,
+    whatever the realized input; a sibship alone gives w = K^-1 1 / 2 and
+    tau2 = 1/2 - 1' K^-1 1 / 4 on its realized kinship."""
     mo, fa, nodes = single_proband_family()
     fs, sg = structure_of(mo, fa, nodes)
     n = nodes.size
@@ -586,102 +588,119 @@ def test_realized_closed_forms():
     ke = fs.kinship_expected
     Kb[ke['row1'], ke['row2']] = 2 * ke['phi']
     Kb = np.triu(Kb) + np.triu(Kb, 1).T
-    rng = np.random.default_rng(2)
-    for trial in range(6):
-        if trial == 0:
-            K, mode = Kb, 'expected'
-            g = sg
-        else:
-            E = np.triu(rng.normal(0, 0.04, (n, n)), 1)
-            E[1, 2] = E[2, 3] = 0.0              # GM-A, A-C: parent-offspring, exact
-            K = Kb + E + E.T
-            phi = 0.5 * K
-            a, b = np.triu_indices(n, 1)                    # no diagonal: expected (1/2)
-            g = structure_of(mo, fa, nodes,
-                             realized={'row1': a, 'row2': b, 'phi': phi[a, b]})[1]
-            mode = 'realized'
-        Ki = np.linalg.inv(K)
-        kii = Ki[0, 0]
-        assert kii <= 2
-        pl = fi.plan(g, 'glaive:degree=none', targets=[0], options={'kinship': mode})
-        t = pl.target[0]
-        e = np.eye(n)[0]
-        assert np.allclose(dense_w(pl, t, n), e - 0.5 * Ki[:, 0], atol=1e-12), trial
-        assert np.isclose(pl.tau2[t], 0.5 - 0.25 * kii)
-        assert np.isclose(pl.theta_perp[t], kii - 1)
-        R2 = K[0, 1:] @ np.linalg.solve(K[1:, 1:], K[1:, 0])
-        assert np.isclose(pl.theta_perp[t], R2 / (1 - R2))
-        assert pl.diagnostics['repairs']['mendel_bound'] == 0
-        # lin with BLUP weights and the degree cap that reaches every relative: the same
-        pn = fi.plan(g, 'lin_leq3', targets=[0], options={'kinship': mode})
-        assert np.allclose(dense_w(pn, pn.target[0], n), dense_w(pl, t, n), atol=1e-12)
-        assert np.isclose(pn.tau2[pn.target[0]], pl.tau2[t])
-
-
-def test_mendel_bound_repair():
-    """A realized aunt-niece kinship beyond Mendel's bound ((K^-1)_ii > 2) is shrunk toward the
-    expected value until the bound holds: at the bound w = (0, 1/sqrt(2)) and tau2 = 0."""
-    mo, fa, nodes = single_proband_family()
-    nodes = nodes[[0, 2]]                                    # i and the aunt
-    fs, _ = structure_of(mo, fa, nodes)
-    g = structure_of(mo, fa, nodes, realized={'row1': [0], 'row2': [1], 'phi': [0.4]})[1]
-    pl = fi.plan(g, 'glaive', targets=[0], options={'kinship': 'realized'})
+    Ki = np.linalg.inv(Kb)
+    kii = Ki[0, 0]
+    pl = fi.plan(sg, 'glaive:degree=none', targets=[0])
     t = pl.target[0]
-    assert np.allclose(dense_w(pl, t, 2), [0.0, 2 ** -0.5], atol=1e-8)
-    assert abs(pl.tau2[t]) < 1e-8 and np.isclose(pl.theta_perp[t], 1.0, atol=1e-7)
-    d = pl.diagnostics
-    assert d['repairs']['mendel_bound'] == 1 and d['repair_targets']['mendel_bound'] == ['c0']
-    assert np.isclose(d['realized_alpha_min'], (2 ** -0.5 - 0.25) / (0.8 - 0.25), atol=1e-8)
-    # within the bound: no repair
-    g2 = structure_of(mo, fa, nodes, realized={'row1': [0], 'row2': [1], 'phi': [0.3]})[1]
-    p2 = fi.plan(g2, 'glaive', targets=[0], options={'kinship': 'realized'})
-    c = 0.6
-    assert np.allclose(dense_w(p2, p2.target[0], 2), [1 - 0.5 / (1 - c * c), 0.5 * c / (1 - c * c)])
-    assert p2.diagnostics['repairs']['mendel_bound'] == 0
+    assert np.allclose(dense_w(pl, t, n), np.eye(n)[0] - 0.5 * Ki[:, 0], atol=1e-12)
+    assert np.isclose(pl.tau2[t], 0.5 - 0.25 * kii)
+    assert np.isclose(pl.theta_perp[t], kii - 1)
+    R2 = Kb[0, 1:] @ np.linalg.solve(Kb[1:, 1:], Kb[1:, 0])
+    assert np.isclose(pl.theta_perp[t], R2 / (1 - R2))
+    rng = np.random.default_rng(2)
+    a, b = np.triu_indices(n, 1)
+    for _ in range(5):
+        E = np.triu(rng.normal(0, 0.04, (n, n)), 1)
+        K = Kb + E + E.T
+        g = structure_of(mo, fa, nodes, realized={'row1': a, 'row2': b, 'phi': 0.5 * K[a, b]})[1]
+        pr = fi.plan(g, 'glaive:degree=none', targets=[0], options={'kinship': 'realized'})
+        assert np.allclose(dense_w(pr, pr.target[0], n), dense_w(pl, t, n), atol=1e-12)
+        assert np.isclose(pr.tau2[pr.target[0]], pl.tau2[t])
+        assert sum(pr.diagnostics['repairs'].values()) == 0
+        pn = fi.plan(g, 'lin_leq3', targets=[0], options={'kinship': 'realized'})
+        assert np.allclose(dense_w(pn, pn.target[0], n), dense_w(pl, t, n), atol=1e-12)
+    # three full sibs of latent parents
+    mo2, fa2, nodes2 = np.array([-1, -1, 0, 0, 0]), np.array([-1, -1, 1, 1, 1]), np.array([2, 3, 4])
+    K0 = 0.5 * (np.ones((3, 3)) + np.eye(3))
+    a, b = np.triu_indices(3, 1)
+    one = np.ones(3)
+    for _ in range(4):
+        E = np.triu(rng.normal(0, 0.1, (3, 3)), 1)
+        K = K0 + E + E.T
+        g = structure_of(mo2, fa2, nodes2, realized={'row1': a, 'row2': b, 'phi': 0.5 * K[a, b]})[1]
+        for key in ('lin_FS', 'glaive'):
+            pr = fi.plan(g, key, targets=[0, 1, 2], options={'kinship': 'realized'})
+            q = one @ np.linalg.solve(K, one)
+            assert q <= 2 and sum(pr.diagnostics['repairs'].values()) == 0
+            assert np.allclose(dense_w(pr, pr.target[0], 3), 0.5 * np.linalg.solve(K, one))
+            assert np.isclose(pr.tau2[pr.target[0]], 0.5 - 0.25 * q)
+
+
+def test_mendel_bound_repair(monkeypatch):
+    """Two full sibs with a realized sharing k = -0.2 (Mendel's bound needs k >= 0): the
+    repair shrinks k toward 1/2 until the bound holds (k = 0: w = (1/2, 1/2), tau2 = 0), then
+    the conditioning guard (w' K_bar w <= Var(T), here 3 w^2 <= 1/2) lowers alpha further to
+    k = sqrt(3/2) - 1.  Within both bounds (k = 0.3): no repair."""
+    from falconer.fam_impute import _structure as st
+    mo, fa, nodes = np.array([-1, -1, 0, 0]), np.array([-1, -1, 1, 1]), np.array([2, 3])
+    g = structure_of(mo, fa, nodes, realized={'row1': [0], 'row2': [1], 'phi': [-0.1]})[1]
+    opts = {'kinship': 'realized'}
+    monkeypatch.setattr(st, '_spread_ok', lambda *x: True)
+    pm = fi.plan(g, 'lin_FS', targets=[0, 1], options=opts)
+    monkeypatch.undo()
+    assert np.allclose(dense_w(pm, pm.target[0], 2), [0.5, 0.5], atol=1e-8)
+    assert abs(pm.tau2[pm.target[0]]) < 1e-8
+    assert pm.diagnostics['repairs']['mendel_bound'] == 1
+    for key in ('glaive', 'lin_FS'):
+        pl = fi.plan(g, key, targets=[0, 1], options=opts)
+        t = pl.target[0]
+        k = np.sqrt(1.5) - 1
+        w = 0.5 / (1 + k)
+        assert np.allclose(dense_w(pl, t, 2), [w, w], atol=1e-8)
+        assert np.isclose(pl.tau2[t], 0.5 - w, atol=1e-8)
+        d = pl.diagnostics
+        assert d['repairs']['mendel_bound'] == 1 and d['repairs']['ill_conditioned'] == 1
+        assert d['repair_targets']['ill_conditioned'] == ['c0']
+    assert np.isclose(fi.plan(g, 'glaive', targets=[0, 1], options=opts)
+                      .diagnostics['realized_alpha_min'], (0.5 - k) / 0.7, atol=1e-8)
+    g2 = structure_of(mo, fa, nodes, realized={'row1': [0], 'row2': [1], 'phi': [0.15]})[1]
+    p2 = fi.plan(g2, 'glaive', targets=[0, 1], options=opts)
+    assert np.allclose(dense_w(p2, p2.target[0], 2), [0.5 / 1.3, 0.5 / 1.3])
+    assert sum(p2.diagnostics['repairs'].values()) == 0
 
 
 def test_realized_conditioning_guard(monkeypatch):
-    """A noisy realized kinship that is not positive definite: the Mendel-bound repair alone
-    stops next to the alpha at which K(alpha) turns singular (tau2 = 0) and gives weights of
-    sum |w| about 90; the conditioning guard (w' K_bar w <= Var(T)) shrinks a little further,
-    records `ill_conditioned`, and the weights stay bounded.  On a Mendelian simulation of the
-    pedigree (unlinked loci) the guarded estimate beats the mean, the unguarded one is off by
-    hundreds of Var(T)."""
+    """A noisy realized sibship kinship that is not positive definite, in a set with other
+    relatives: the Mendel-bound repair alone stops next to the alpha at which K(alpha) turns
+    singular (tau2 = 0) and gives weights of sum |w| about 60; the conditioning guard
+    (w' K_bar w <= Var(T)) shrinks a little further, records `ill_conditioned`, and the
+    weights stay bounded.  On a Mendelian simulation of the pedigree (unlinked loci) the
+    guarded estimate beats the mean, the unguarded one is off by tens of Var(T)."""
     from falconer.fam_impute import _structure as st
-    # 0 GM (genotyped), 1 GF; 2 M, 3 F (latent); 4 aunt (M's sister); 5, 6 the sibship;
-    # 7 the aunt's spouse; 8 cousin; 9 a half sib (of M and 10)
-    mo = np.array([-1, -1, 0, -1, 0, 2, 2, -1, 4, 2, -1])
-    fa = np.array([-1, -1, 1, -1, 1, 3, 3, -1, 7, 10, -1])
-    nodes = np.array([5, 6, 0, 4, 8, 9])
+    # 0 GM (genotyped), 1 GF; 2 M, 3 F (latent); 4 aunt (M's sister); 5, 6, 11, 12 the
+    # sibship; 7 the aunt's spouse; 8 cousin; 9 a half sib (of M and 10)
+    mo = np.array([-1, -1, 0, -1, 0, 2, 2, -1, 4, 2, -1, 2, 2])
+    fa = np.array([-1, -1, 1, -1, 1, 3, 3, -1, 7, 10, -1, 3, 3])
+    nodes = np.array([5, 6, 11, 12, 0, 4, 8, 9])
     fs, sg = structure_of(mo, fa, nodes)
     n = nodes.size
     Kb = 2 * sg.kinship(np.arange(n)[:, None], np.arange(n)[None, :])
     a, b = np.triu_indices(n, 1)
-    E = np.triu(np.random.default_rng(102).normal(0, 0.12, (n, n)), 1)
+    E = np.triu(np.random.default_rng(93).normal(0, 0.2, (n, n)), 1)
     Kr = Kb + E + E.T
-    assert np.linalg.eigvalsh(Kr)[0] < 0
+    Ks = Kb.copy()
+    Ks[:4, :4] = Kr[:4, :4]                              # only the sibship's pairs are used
+    assert np.linalg.eigvalsh(Ks)[0] < 0
     g = structure_of(mo, fa, nodes, realized={'row1': a, 'row2': b, 'phi': 0.5 * Kr[a, b]})[1]
     opts = {'kinship': 'realized'}
-    pl = fi.plan(g, 'glaive:degree=none', targets=[0, 1], options=opts)
-    pn = fi.plan(g, 'lin_leq3', targets=[0, 1], options=opts)
+    targets = [0, 1, 2, 3]
+    pl = fi.plan(g, 'glaive:degree=none', targets=targets, options=opts)
+    pn = fi.plan(g, 'lin_leq3', targets=targets, options=opts)
     t = pl.target[0]
     w = dense_w(pl, t, n)
     V = pl.var_target[t]
     d = pl.diagnostics
     assert d['repairs']['mendel_bound'] == 1 and d['repairs']['ill_conditioned'] == 1
-    assert d['repair_targets']['ill_conditioned'] == ['c0']
-    assert np.abs(w).sum() < 2 and w @ Kb @ w <= V * (1 + 1e-9)
+    assert np.abs(w).sum() < 2 and w @ Kb @ w <= V + 1e-8
     assert 0 < pl.tau2[t] < V
     assert np.allclose(dense_w(pn, pn.target[0], n), w, atol=1e-10)    # lin: the same solve
     assert pn.diagnostics['repairs']['ill_conditioned'] == 1
-    # without the guard: the Mendel-bound repair alone
     monkeypatch.setattr(st, '_spread_ok', lambda *x: True)
-    pu = fi.plan(g, 'glaive:degree=none', targets=[0, 1], options=opts)
+    pu = fi.plan(g, 'glaive:degree=none', targets=targets, options=opts)
     monkeypatch.undo()
     wu = dense_w(pu, pu.target[0], n)
     assert np.abs(wu).sum() > 50 and abs(pu.tau2[pu.target[0]]) < 1e-8
     assert pu.diagnostics['realized_alpha_min'] > d['realized_alpha_min']
-    # a Mendelian simulation of the pedigree: unlinked loci at frequency 1/2
     rng = np.random.default_rng(7)
     m = 20000
     H = np.zeros((mo.size, 2, m), dtype=np.int8)
@@ -692,7 +711,7 @@ def test_realized_conditioning_guard(monkeypatch):
     Zs = (H.sum(1) - 1.0) / np.sqrt(0.5)
     T = 0.5 * (Zs[2] + Zs[3])
     sb = sg.cross([int(fs.family[0])], np.arange(n))[0]
-    for wt, lo, hi in ((w, 0.0, 0.5), (wu, 100.0, np.inf)):
+    for wt, lo, hi in ((w, 0.0, 0.5), (wu, 10.0, np.inf)):
         mse = np.mean((wt @ Zs[nodes] - T) ** 2)
         assert lo < mse < hi
         assert np.isclose(mse, V - 2 * wt @ sb + wt @ Kb @ wt, rtol=0.05)
@@ -761,59 +780,51 @@ def test_realized_sibships_calibrated():
         assert abs(mse / tau2 - 1) < 0.05
 
 
-def test_realized_sibship_parent_descendant():
-    """Realized moments of a couple with two genotyped children, a genotyped mother, a
-    grandchild (a descendant of one child only), an aunt and a missing pair, against a
-    hand-built solve; a descendant of every child keeps its expected covariance."""
+def test_realized_sibship_moments():
+    """Realized moments of a couple with two genotyped children, a genotyped mother, her
+    sister and a grandchild, against a hand-built solve: only pairs of full sibs take their
+    realized kinship, s stays expected except through the genotyped mother's realized sib
+    kinship, Var(T) stays expected; an unlisted sib pair keeps its expected value."""
     # nodes: 0 GM, 1 GF (latent); 2 mother (genotyped), 3 father; 4 aunt (genotyped);
-    # 5, 6 children; 7 spouse of child 5; 8 grandchild (child of 5 and 7); 10 a child of 8
-    # (and 9)
-    mo = np.array([-1, -1, 0, -1, 0, 2, 2, -1, 5, -1, 8])
-    fa = np.array([-1, -1, 1, -1, 1, 3, 3, -1, 7, -1, 9])
+    # 5, 6 children; 7 spouse of child 5; 8 grandchild (child of 5 and 7)
+    mo = np.array([-1, -1, 0, -1, 0, 2, 2, -1, 5])
+    fa = np.array([-1, -1, 1, -1, 1, 3, 3, -1, 7])
     nodes = np.array([5, 6, 2, 4, 8])                        # rows: c1, c2, mother, aunt, gc
     fs, sg = structure_of(mo, fa, nodes)
     n = nodes.size
     pe = fi.plan(sg, 'glaive:degree=none', targets=[0, 1])
     Kb = 2 * sg.kinship(np.arange(n)[:, None], np.arange(n)[None, :])
-    rng = np.random.default_rng(8)
-    E = np.triu(rng.normal(0, 0.04, (n, n)), 1)
-    E[0, 2] = E[1, 2] = E[0, 4] = 0.0                       # parent-offspring: exact
+    E = np.triu(np.random.default_rng(8).normal(0, 0.04, (n, n)), 1)
     Kr = Kb + E + E.T
     a, b = np.triu_indices(n, 1)
-    listed = ~((a == 0) & (b == 3))                          # c1-aunt not listed: expected
-    Kr[0, 3] = Kr[3, 0] = Kb[0, 3]
-    g = structure_of(mo, fa, nodes, realized={'row1': a[listed], 'row2': b[listed],
-                                              'phi': 0.5 * Kr[a, b][listed]})[1]
+    g = structure_of(mo, fa, nodes, realized={'row1': a, 'row2': b, 'phi': 0.5 * Kr[a, b]})[1]
     pl = fi.plan(g, 'glaive:degree=none', targets=[0, 1], options={'kinship': 'realized'})
     cid = int(fs.family[0])
     Sb = g.cross([cid], np.arange(n))[0]
-    # children 0, 1 and the mother 2 keep the expected 1/2; the aunt (3) averages both
-    # children; the grandchild (4) is a descendant of child 0 only: child 1's realized value
-    Sr = Sb.copy()
-    Sr[3] = 0.5 * (Kr[0, 3] + Kr[1, 3])
-    Sr[4] = Kr[1, 4]
-    assert np.allclose(Sb[[0, 1, 2]], 0.5)
-    w = np.linalg.solve(Kr, Sr)
+    # the two children (0, 1) and the mother and her sister (2, 3) are pairs of full sibs;
+    # the mother is genotyped, so her realized sib kinship also moves s of the aunt
+    K = Kb.copy()
+    for i, j in ((0, 1), (2, 3)):
+        K[i, j] = K[j, i] = Kr[i, j]
+    S = Sb.copy()
+    S[3] += 0.5 * (Kr[2, 3] - Kb[2, 3])
+    w = np.linalg.solve(K, S)
     t = pl.target[0]
     assert pl.target[0] == pl.target[1] and pl.n_targets == 1
     assert np.allclose(dense_w(pl, t, n), w, atol=1e-12)
-    assert np.isclose(pl.tau2[t], 0.5 - Sr @ w)
-    assert np.isclose(pl.tau2_self[t], 0.5 - 0.25 / Kr[0, 0])
+    assert np.isclose(pl.tau2[t], pe.var_target[pe.target[0]] - S @ w)
+    assert np.isclose(pl.var_target[t], pe.var_target[pe.target[0]])
     d = pl.diagnostics
-    assert d['realized_missing_pairs'] == 1 and d['realized_descendants'] == 0
+    assert d['realized_missing_pairs'] == 0 and d['realized_descendants'] == 0
+    assert sum(d['repairs'].values()) == 0
     assert not np.allclose(dense_w(pe, pe.target[0], n), w)
-    # one genotyped child whose genotyped grandchild is a descendant of every child of the
-    # couple: it keeps its expected covariance
-    nodes2 = np.array([5, 10])
-    fs2, _ = structure_of(mo, fa, nodes2)
-    g2 = structure_of(mo, fa, nodes2, realized={'row1': [0], 'row2': [1], 'phi': [0.15]})[1]
-    p2 = fi.plan(g2, 'glaive', targets=[0], options={'kinship': 'realized'})
-    assert p2.diagnostics['realized_descendants'] == 1
-    Sb2 = g2.cross([int(fs2.family[0])], [0, 1])[0]
-    assert np.allclose(Sb2, [0.5, 0.125])
-    K2 = np.array([[1.0, 0.3], [0.3, 1.0]])
-    assert np.allclose(dense_w(p2, p2.target[0], 2), np.linalg.solve(K2, Sb2))
-
+    # no sib pair listed: the expected plan
+    keep = ~(((a == 0) & (b == 1)) | ((a == 2) & (b == 3)))
+    g2 = structure_of(mo, fa, nodes, realized={'row1': a[keep], 'row2': b[keep],
+                                               'phi': 0.5 * Kr[a, b][keep]})[1]
+    p2 = fi.plan(g2, 'glaive:degree=none', targets=[0, 1], options={'kinship': 'realized'})
+    assert np.allclose(dense_w(p2, p2.target[0], n), dense_w(pe, pe.target[0], n), atol=1e-12)
+    assert p2.diagnostics['realized_missing_pairs'] == 2
 
 def test_realized_trio_exact():
     """Both parents genotyped: the realized mode imputes their mean exactly (tau2 = 0, no

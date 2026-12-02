@@ -258,7 +258,8 @@ class Ages:
             out[both] = self.log_density(code, b_j[both] - b_i[both], sex_i[both], sex_j[both],
                                          extra_var[both])
         yrs, hw = hist
-        lh = np.log(hw)
+        with np.errstate(divide='ignore'):
+            lh = np.log(hw)                       # empty years: -inf, dropped by logsumexp
         for miss_j in (True, False):
             k = (np.isfinite(b_i) & ~np.isfinite(b_j)) if miss_j else \
                 (~np.isfinite(b_i) & np.isfinite(b_j))

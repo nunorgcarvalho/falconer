@@ -14,8 +14,8 @@ Accuracy: $\theta=\theta^\perp=1$ and $\tau^2=0$. These describe the complete-da
 a SNP where a parent's call is missing, the cell carries that parent's prior uncertainty
 instead; the engine counts such target cells in `result.diagnostics['filled_cells']`.
 
-An MZ twin group used as a parent is one node, and its members share the weight
-([gaussian.md](gaussian.md#mz-twins)).
+An MZ twin group used as a parent is one node whose genotype is the mean of its called
+members' ([gaussian.md](gaussian.md#mz-twins)).
 
 **What it assumes.** Nothing beyond the fill rule below.
 

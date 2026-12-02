@@ -236,8 +236,8 @@ def stage_prepare(args):
                              'seed': args.seed, 'population': args.population}, f)
             print(d, name, json.dumps(dm['inputs'][name], default=float)[:2000], flush=True)
         meta['designs'][d] = dm
-        with open(os.path.join(args.out, 'prepare_%s.json' % '_'.join(args.designs)),
-                  'w') as f:
+        with open(os.path.join(args.out, 'prepare_%s_%s.json' % (
+                '_'.join(args.designs), '_'.join(args.inputs))), 'w') as f:
             json.dump(meta, f, indent=1, default=float)
 
 
@@ -412,7 +412,7 @@ def stage_report(args):
     for spec in args.runs:
         name, d = spec.split('=', 1) if '=' in spec else (os.path.basename(spec), spec)
         runs[name] = d
-    eps_grid = [0.0, 1e-4, 1e-3, 3e-3, 1e-2, 3e-2, 0.1]
+    eps_grid = [0.0, 1e-4, 1e-3, 1e-2, 3e-2, 0.1, 0.2, 0.3, 0.5]
     rep = {'runs': runs, 'cells': {}}
     # cells: (population label, design, input); runs named '<pop>_s<seed>'
     cells = {}

@@ -415,7 +415,7 @@ def stage_report(args):
     for spec in args.runs:
         name, d = spec.split('=', 1) if '=' in spec else (os.path.basename(spec), spec)
         runs[name] = d
-    eps_grid = [0.0, 1e-4, 1e-3, 1e-2, 3e-2, 0.1, 0.2, 0.3, 0.5]
+    eps_grid = [0.0, 1e-4, 1e-3, 1e-2, 3e-2, 0.1, 0.2, 0.3, 0.5, 0.7, 0.9]
     rep = {'runs': runs, 'cells': {}}
     # cells: (population label, design, input); runs named '<pop>_s<seed>'
     cells = {}
@@ -568,8 +568,55 @@ def summary_gain(rep):
     return out
 
 
+def headline(rep):
+    """One row per cell (population, design, input), seeds pooled: the clipped log score,
+    Brier score, top-1 accuracy and ECE of layer 1, layer 3 (T = 1) and layer 3 floored (the
+    held-out floor), and the change in mean log P(true type) for the second- and third-degree
+    types and the distant classes."""
+    rows = []
+    for key, cell in rep['cells'].items():
+        o = cell['pooled']['overall']
+        bt = cell['pooled']['by_type']
+
+        def d(g, L='layer3'):
+            return bt[g][L]['log_type'] - bt[g]['layer1']['log_type'] if g in bt else None
+        cfg = [s['configuration']['mean_p_true'] for s in cell['seeds'].values()
+               if s['configuration']['mean_p_true'] is not None]
+        ts = [t['best_T'] for t in cell['temperature'].values()]
+        es = [h['eps_chosen_T1'] for h in cell['held_out'].values()]
+        rows.append({'cell': key, 'n': cell['pooled']['n'],
+                     'log': [o[L]['log_score_clip'] for L in ('layer1', 'layer3', 'layer3_floor')],
+                     'brier': [o[L]['brier'] for L in ('layer1', 'layer3', 'layer3_floor')],
+                     'top1': [o[L]['top1'] for L in ('layer1', 'layer3')],
+                     'ece': [o[L]['ece_top1'] for L in ('layer1', 'layer3', 'layer3_floor')],
+                     'dlog': {g: d(g) for g in ('HS', 'GP', 'AV', 'DFC', '1C', 'HAV', 'GAV',
+                                                'GGP', 'deg4', 'deg5', 'deg6', 'UN')},
+                     'p_config': float(np.mean(cfg)) if cfg else None,
+                     'best_T': ts, 'eps': es})
+    return rows
+
+
 def md_report(rep):
-    L = ['# pedImpute B6: layer 1 against the pedigree layer', '']
+    L = ['# pedImpute B6: layer 1 against the pedigree layer', '',
+         'Headline (seeds pooled; log score clipped at %g; floored = layer 3 mixed with layer 1 '
+         'at the held-out floor):' % _FLOOR['p'], '',
+         '| cell | pairs | log L1 | L3 | floored | Brier L1 | L3 | floored | top-1 L1 | L3 | '
+         'ECE L1 | L3 | floored | P(true config) | best T per seed | floor chosen |',
+         '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+    for h in headline(rep):
+        L.append('| %s | %d | %s | %s | %s | %s | %s | %s | %s |' % (
+            h['cell'], h['n'], ' | '.join('%.4f' % x for x in h['log']),
+            ' | '.join('%.4f' % x for x in h['brier']), ' | '.join('%.4f' % x for x in h['top1']),
+            ' | '.join('%.4f' % x for x in h['ece']),
+            '%.3f' % h['p_config'] if h['p_config'] is not None else '-',
+            ', '.join('%g' % t for t in h['best_T']), ', '.join('%g' % e for e in h['eps'])))
+    L += ['', 'Change in mean log P(true type), layer 3 minus layer 1 (seeds pooled, T = 1):', '',
+          '| cell | ' + ' | '.join(next(iter(headline(rep)))['dlog']) + ' |',
+          '|---|' + '---|' * 12] if rep['cells'] else []
+    for h in headline(rep):
+        L.append('| %s | %s |' % (h['cell'], ' | '.join(
+            '%+.3f' % v if v is not None else '-' for v in h['dlog'].values())))
+    L.append('')
     for key, cell in rep['cells'].items():
         L += ['## %s' % key, '']
         L += ['| seed | rows | uncertain | log L1 | log L3 | Brier L1 | L3 | top-1 L1 | L3 | '

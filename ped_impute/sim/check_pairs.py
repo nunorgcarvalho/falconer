@@ -53,7 +53,7 @@ metrics = V.metrics  # noqa: E402
 def simulate(args):
     import popstatgensim as psg
     from popstatgensim.mating import Mating, Offspring, Partners
-    from popstatgensim.population import age_gap_stats, assign_birth_years
+    from popstatgensim.population import BirthYearModel, age_gap_stats, assign_birth_years
     t0 = time.time()
     pop = psg.Population(genome=psg.GenomeMap.human_like(2000),
                          founders=psg.founders.Independent(n=args.n), seed=args.seed,
@@ -61,7 +61,7 @@ def simulate(args):
                          mating=Mating(partners=Partners.preset('uk_1970'),
                                        offspring=Offspring.preset('uk_1970')))
     pop.run(args.generations)
-    by = assign_birth_years(pop, seed=args.seed + 1)
+    by = assign_birth_years(pop, BirthYearModel(method=args.birth_years), seed=args.seed + 1)
     info = {'n_individuals': int(pop.individuals.n), 'age_gap_stats': age_gap_stats(pop),
             'birth_year_model': by.model.to_dict(), 'factors': by.factors,
             'family_realized': family_stats(pop), 'gaps_by_generation': gaps_by_generation(pop),
@@ -204,6 +204,10 @@ def main(argv=None):
     ap.add_argument('--min-cm', type=float, default=3.0)
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--designs', nargs='+', default=['sparse_window', 'sparse_all_ages'])
+    ap.add_argument('--birth-years', choices=['joint', 'forward'], default='joint',
+                    help="popstatgensim's BirthYearModel method; 'forward' flattens the "
+                         "child-parent gap on the parent's year (slope about -0.39 against "
+                         "-0.58), which is the simulator's part of the window bias of ages")
     ap.add_argument('--no-figures', action='store_true', help='metrics tables only')
     ap.add_argument('--save-arrays', action='store_true',
                     help='also save posteriors and true classes (npz, simulated data only)')

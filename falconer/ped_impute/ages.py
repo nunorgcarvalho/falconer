@@ -23,7 +23,8 @@ Sexes along the path that are not known (everything but the two people's own) ar
 the number of fathers among $m$ unknown steps is Binomial$(m, 1/2)$, so $g_R$ is a finite
 mixture of normals.  Parent and child are at least `min_parent_age` apart (the normal is
 truncated there).  Twins differ by zero.  Double first cousins use the first-cousin form.  A
-degree class mixes its member types with weights $N_R$ (`priors.n_relatives`).  Each pair
+degree class mixes its member types with weights $N_R$ (`priors.n_relatives`), and each
+member's own density is available too (`pairs.member_log_weights` uses them).  Each pair
 adds the rounding variance of its two recorded years (`rounding_var`, 1/6 for two years of
 birth) and the people's `birth_year_sd`.
 
@@ -151,6 +152,19 @@ def gap_components(code, ap, sex_i=-1, sex_j=-1):
     return out
 
 
+def _member_or_type(code):
+    """The `types.RelType` of a code, or None for a code 'u{u}v{v}a{a}' outside the type
+    space (a member of a degree class, `priors.degree_members`); KeyError otherwise."""
+    try:
+        return T.get_type(code)
+    except KeyError:
+        try:
+            T.parse_code(code)
+        except ValueError:
+            raise KeyError('unknown relationship type %r' % (code,)) from None
+        return None
+
+
 def _merge(comps):
     """Merge components with equal (mean, var)."""
     d = {}
@@ -165,7 +179,9 @@ class Ages:
 
     `log_density(code, delta, sex_i, sex_j, extra_var)` is $\\log g_R(\\Delta)$ per pair,
     vectorized; NaN deltas are handled by `log_density_pairs` (with the cohort's birth-year
-    distribution).  Codes may be explicit, 'deg{d}' or labels; 'UN' and 'CX' raise.
+    distribution).  Codes may be explicit, 'deg{d}', labels, or a member 'u{u}v{v}a{a}' of a
+    degree class outside the type space (unknown sexes along its path, as in its class, so
+    that $N_d\\, g_d = \\sum_m N_m\\, g_m$ over `priors.degree_members(d)`); 'UN' and 'CX' raise.
     """
 
     def __init__(self, params=None, family=None):
@@ -182,9 +198,11 @@ class Ages:
         key = (code, sex_i, sex_j)
         if key in self._cache:
             return self._cache[key]
-        t = T.get_type(code)
         ap = self.params
-        if t.explicit:
+        t = _member_or_type(code)
+        if t is None:                     # a degree-class member outside the type space
+            comps = [(w, m, v, 0) for w, m, v in gap_components(code, ap, -1, -1)]
+        elif t.explicit:
             comps = [(w, m, v, self._po_sign(t)) for w, m, v in
                      gap_components(t.code, ap, sex_i, sex_j)]
         elif T.is_degree_class(t.code):
@@ -244,15 +262,18 @@ class Ages:
         ev = np.broadcast_to(np.asarray(extra_var, dtype=float), (n,))
         out = np.full(n, np.nan)
         ok = np.isfinite(delta)
-        t = T.get_type(code)
-        # only the sexes that matter for this type split the pairs
-        si_eff = si if (t.explicit and t.u == 0 and t.v > 0) else np.full(n, -1)
-        sj_eff = sj if (t.explicit and t.v == 0 and t.u > 0) else np.full(n, -1)
+        t = _member_or_type(code)
+        # only the sexes that matter for this type split the pairs (a degree-class member
+        # outside the type space has unknown sexes along its path, as in its class)
+        explicit = t is not None and t.explicit
+        si_eff = si if (explicit and t.u == 0 and t.v > 0) else np.full(n, -1)
+        sj_eff = sj if (explicit and t.v == 0 and t.u > 0) else np.full(n, -1)
+        key = code if t is None else t.code
         for a in _SEXES:
             for b in _SEXES:
                 k = ok & (si_eff == a) & (sj_eff == b)
                 if k.any():
-                    out[k] = self._logpdf_comps(self.components(t.code, a, b), delta[k], ev[k])
+                    out[k] = self._logpdf_comps(self.components(key, a, b), delta[k], ev[k])
         return out
 
     def log_density_pairs(self, code, b_i, b_j, sex_i, sex_j, extra_var, hist):

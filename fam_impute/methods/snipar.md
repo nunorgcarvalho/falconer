@@ -151,12 +151,12 @@ without the other's data. This holds for every per-family estimator (`lin_FS` wi
 included) and is not a posterior covariance, so it is not in `pcov`; its effect on RDR is
 below.
 
-**One bug of the core shows up here.** In the backup imputation of a family with no genotyped
-parent, the core adds $(g_{p1}+g_{p2})/2$ in C integer division, which floors it: the value is
-$2\sum\lfloor(g_{p1}+g_{p2})/2\rfloor\,\Pr(g_{p1},g_{p2}\mid\cdot)$, below the posterior mean. The
-recomputation reproduces it, and there $\bar V$ is the posterior mean squared error of that
-value (variance plus squared bias). It matters only with backup on (`snipar:backup=true`, and
-`snipar_pc`, where backup is the default) at SNPs without IBD information.
+**Backup in the core.** Earlier builds of the fork added $(g_{p1}+g_{p2})/2$ in C integer
+division in the backup imputation of a family with no genotyped parent, which floored the value
+below the posterior mean. This is fixed in the fork (pinned at commit `30dcacee`), so the core's
+backup value is the exact posterior mean and $\bar V$ is the plain posterior variance. It
+matters only with backup on (`snipar:backup=true`, and `snipar_pc`, where backup is the default)
+at SNPs without IBD information.
 
 **Checks.** On the tests' simulated families with true IBD (`test_pcov_matches_realized_errors`;
 unphased, phased, 3% missing calls), the mean realized squared error of the mean parent over

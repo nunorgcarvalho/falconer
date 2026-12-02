@@ -25,10 +25,17 @@ by degree, expected against observed counts, within-degree splits, the relatedne
 population summaries, per-pair posteriors, EM convergence, and ages across designs; see
 `falconer.ped_impute.plots`).  The metrics themselves are `falconer.ped_impute.validate`.
 
+Two populations: `--population random` (random mating, birth years assigned after the run,
+discrete generations whose cousins' birth-year gaps stay near 8 years whatever the distance)
+and `--population age_matched` (birth years drawn during the run with partners matched on age,
+overlapping generations; the realistic setting of D-0059).  `--class-weights both` also scores
+the degree classes with the library's equal member weights (`<design>_equal`).
+
 Needs popstatgensim on PYTHONPATH (the integration checkout).  Usage:
 
     python ped_impute/sim/check_pairs.py --out DIR [--n 100000] [--generations 6]
         [--fraction 0.05] [--min-cm 3] [--seed 1] [--designs sparse_window sparse_all_ages]
+        [--population random|age_matched] [--class-weights age|equal|both]
 """
 import argparse
 import json
@@ -53,18 +60,29 @@ metrics = V.metrics  # noqa: E402
 
 def simulate(args):
     import popstatgensim as psg
-    from popstatgensim.mating import Mating, Offspring, Partners
+    from popstatgensim.mating import Assortment, Mating, Offspring, Partners
     from popstatgensim.population import BirthYearModel, age_gap_stats, assign_birth_years
     t0 = time.time()
-    pop = psg.Population(genome=psg.GenomeMap.human_like(2000),
-                         founders=psg.founders.Independent(n=args.n), seed=args.seed,
-                         storage='mosaic',
-                         mating=Mating(partners=Partners.preset('uk_1970'),
-                                       offspring=Offspring.preset('uk_1970')))
-    pop.run(args.generations)
-    by = assign_birth_years(pop, BirthYearModel(method=args.birth_years), seed=args.seed + 1)
-    info = {'n_individuals': int(pop.individuals.n), 'age_gap_stats': age_gap_stats(pop),
-            'birth_year_model': by.model.to_dict(), 'factors': by.factors,
+    kw = dict(partners=Partners.preset('uk_1970'), offspring=Offspring.preset('uk_1970'))
+    if args.population == 'age_matched':
+        # birth years drawn during the run, partners matched on age (D-0059)
+        model = BirthYearModel.realistic_couples()
+        pop = psg.Population(genome=psg.GenomeMap.human_like(2000),
+                             founders=psg.founders.Independent(n=args.n), seed=args.seed,
+                             storage='mosaic', birth_years=model,
+                             mating=Mating(assortment=Assortment(r=args.age_r, on='age'), **kw))
+        pop.run(args.generations)
+        factors = None
+    else:
+        pop = psg.Population(genome=psg.GenomeMap.human_like(2000),
+                             founders=psg.founders.Independent(n=args.n), seed=args.seed,
+                             storage='mosaic', mating=Mating(**kw))
+        pop.run(args.generations)
+        by = assign_birth_years(pop, BirthYearModel(method=args.birth_years), seed=args.seed + 1)
+        model, factors = by.model, by.factors
+    info = {'population': args.population,
+            'n_individuals': int(pop.individuals.n), 'age_gap_stats': age_gap_stats(pop),
+            'birth_year_model': model.to_dict(), 'factors': factors,
             'family_realized': family_stats(pop), 'gaps_by_generation': gaps_by_generation(pop),
             'gap_on_parent_deviation': gap_regression(pop),
             'seconds_simulate': time.time() - t0}
@@ -209,6 +227,17 @@ def main(argv=None):
                     help="popstatgensim's BirthYearModel method; 'forward' flattens the "
                          "child-parent gap on the parent's year (slope about -0.39 against "
                          "-0.58), which is the simulator's part of the window bias of ages")
+    ap.add_argument('--population', choices=['random', 'age_matched'], default='random',
+                    help="'random': random mating, birth years assigned after the run "
+                         "(--birth-years); 'age_matched': birth years drawn during the run "
+                         "(BirthYearModel.realistic_couples) with partners matched on age "
+                         "(Assortment(--age-r, on='age')), overlapping generations (D-0059)")
+    ap.add_argument('--age-r', type=float, default=0.85,
+                    help="mates' age correlation for --population age_matched")
+    ap.add_argument('--class-weights', choices=['age', 'equal', 'both'], default='age',
+                    help="degree classes as age-weighted member mixtures (pairs.infer_pairs "
+                         "age_weighted_classes=True, the default), the library's equal "
+                         "weights, or both (the equal-weight results under '<design>_equal')")
     ap.add_argument('--no-figures', action='store_true', help='metrics tables only')
     ap.add_argument('--save-arrays', action='store_true',
                     help='also save posteriors and true classes (npz, simulated data only)')
@@ -225,38 +254,48 @@ def main(argv=None):
         idx = np.asarray(sc.cohort.idx)
         inp, truth = cohort_input(pop, idx, args.min_cm, seed=args.seed + 3)
         t1 = time.time()
-        res = Pa.infer_pairs(inp, verbose=True, n_iter=60)
-        t2 = time.time()
-        d_max = int(max(T.degree_array(res.codes)))
-        ev = evaluate(res, truth, d_max)
-        tcl = V.scored_truth(truth, d_max)
-        rep = {'n_sampled': int(idx.size), 'n_listed': int(res.data.n),
-               'seconds_evidence': t1 - t0, 'seconds_infer': t2 - t1,
-               'em_iterations': len(res.history) - 1,
-               'ages': dict(age_check(res, info), oracle=oracle_ages(res, truth, d_max)),
-               'eval': ev,
-               'params': res.params.to_dict()}
-        report['designs'][d] = rep
-        with open(os.path.join(args.out, 'result_%s.pkl' % d), 'wb') as f:
-            pickle.dump({'res': res, 'truth_class': V.scored_truth(truth, d_max), 'ev': ev}, f)
-        write_tables(args.out, d, ev, rep)
-        if not args.no_figures:
-            tdeg = np.array([('UN' if c in ('UN', 'CX') else str(T.get_type(c).degree))
-                             for c in tcl])
-            rep['figures'] = PL.save_all(os.path.join(args.out, 'figures'), d, ev=ev, res=res,
-                                         truth_class=tcl, truth_deg=tdeg)
-        print(d, json.dumps({k: v for k, v in rep.items() if k != 'params'})[:3000], flush=True)
-        if args.save_arrays:
-            np.savez_compressed(os.path.join(args.out, 'arrays_%s.npz' % d), post=res.post,
-                                codes=np.array(res.codes), truth_code=truth['code'],
-                                truth_degree=truth['degree'], truth_kinship=truth['kinship'],
-                                logprior=res.logprior)
+        weights = ['age', 'equal'] if args.class_weights == 'both' else [args.class_weights]
+        for wt in weights:
+            run_design(args, report, d if wt == 'age' else d + '_equal', inp, truth, idx, info,
+                       t0, t1, wt == 'age')
     if not args.no_figures and len(report['designs']) > 0:
         report['figures_ages'] = PL.save_all(os.path.join(args.out, 'figures'), 'all',
                                              designs=report['designs'])
     with open(os.path.join(args.out, 'report.json'), 'w') as f:
         json.dump(report, f, indent=1, default=float)
     print('wrote', os.path.join(args.out, 'report.json'))
+
+
+def run_design(args, report, d, inp, truth, idx, info, t0, t1, age_weighted):
+    """Infer, evaluate and write one design's results under the key d."""
+    res = Pa.infer_pairs(inp, verbose=True, n_iter=60, age_weighted_classes=age_weighted)
+    t2 = time.time()
+    d_max = int(max(T.degree_array(res.codes)))
+    ev = evaluate(res, truth, d_max)
+    tcl = V.scored_truth(truth, d_max)
+    rep = {'n_sampled': int(idx.size), 'n_listed': int(res.data.n),
+           'seconds_evidence': t1 - t0, 'seconds_infer': t2 - t1,
+           'em_iterations': len(res.history) - 1, 'age_weighted_classes': age_weighted,
+           'ages': dict(age_check(res, info), oracle=oracle_ages(res, truth, d_max)),
+           'eval': ev,
+           'params': res.params.to_dict()}
+    report['designs'][d] = rep
+    with open(os.path.join(args.out, 'result_%s.pkl' % d), 'wb') as f:
+        pickle.dump({'res': res, 'truth_class': V.scored_truth(truth, d_max), 'ev': ev}, f)
+    write_tables(args.out, d, ev, rep)
+    if not args.no_figures:
+        tdeg = np.array([('UN' if c in ('UN', 'CX') else str(T.get_type(c).degree))
+                         for c in tcl])
+        rep['figures'] = PL.save_all(os.path.join(args.out, 'figures'), d, ev=ev, res=res,
+                                     truth_class=tcl, truth_deg=tdeg)
+    print(d, json.dumps({k: v for k, v in rep.items() if k != 'params'})[:3000], flush=True)
+    with open(os.path.join(args.out, 'report.json'), 'w') as f:     # partial, per design
+        json.dump(report, f, indent=1, default=float)
+    if args.save_arrays:
+        np.savez_compressed(os.path.join(args.out, 'arrays_%s.npz' % d), post=res.post,
+                            codes=np.array(res.codes), truth_code=truth['code'],
+                            truth_degree=truth['degree'], truth_kinship=truth['kinship'],
+                            logprior=res.logprior)
 
 
 if __name__ == '__main__':

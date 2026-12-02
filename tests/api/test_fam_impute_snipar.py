@@ -664,7 +664,7 @@ def test_lazy_import_names_the_fork():
         else:
             raise AssertionError('no ImportError')
         assert 'snipar.imputation.arrays' in msg and 'github.com/nunorgcarvalho/snipar' in msg
-        assert "branch 'arrays'" in msg and '@7949e540ed3d09e72591d8d5cef9832529813af7' in msg
+        assert "branch 'arrays'" in msg and '@30dcacee5a4b51dec7b8f686daafd357ad0ddd06' in msg
         # through a run, before any work: the fork is needed as soon as a plan is made for it
         sim = simulate(1, n_chr=1, m_chr=20, n_sib2=3, n_sib3=0, n_po1=3, n_po2=0, n_trio=0,
                        n_single=0)

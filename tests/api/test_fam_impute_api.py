@@ -474,6 +474,34 @@ def test_renormalized_plan_exact_missingness():
         assert np.allclose(r.par_sum[:, 2], 1.6)
 
 
+def test_non_uniform_mean_model_hook():
+    """A mean model whose mean differs by individual plugs in through apply_centered (the
+    place FI-4's PC mean goes); here a dense reference computes T_hat = mu_T + W (g - mu)."""
+    d = trios(25, 14, seed=6)
+    g = graph(d)
+    G = with_missing(d['G'], 0.1, 2)
+    f = np.full(14, 0.4)
+    shift = np.linspace(-0.3, 0.3, G.shape[0])             # an individual-specific mean offset
+
+    class Shifted(fi.MeanModel):
+        uniform = False
+
+        def apply_centered(self, src, stk, pos, cols, buf, nt):
+            mu = 2 * self.freq[pos][None, :] + shift[stk.rows][:, None]       # (r, b)
+            X = G[np.ix_(stk.rows, cols)]
+            Z = np.where(np.isnan(X), 0.0, X - mu)                            # missing -> mean
+            return ((stk.W @ Z).T + 2 * self.freq[pos][:, None]) * stk.scale[None, :]
+
+    mm = Shifted('given', f)
+    r = fi.impute(G, g, 'uaf_pop', targets=d['kids'], mean=mm, block_snps=5)
+    X = G[d['kids']]
+    mu = 2 * f[None, :] + shift[d['kids']][:, None]
+    want = 4 * f[None, :] + np.where(np.isnan(X), 0.0, X - mu)
+    assert np.allclose(r.par_sum, want, atol=1e-5)
+    assert raises(ValueError, fi.impute, G, g, 'af_pop', mean=fi.MeanModel('given', f[:3]))
+    assert raises(NotImplementedError, fi.MeanModel('given', f).apply_centered, None, None, 0, 0, 0, 1)
+
+
 def test_block_method_dispatch():
     """The block-method interface (provisional, FI-5 extends it): the engine hands decoded
     NaN-missing blocks of the method's rows and takes (b, n_targets) back; a cascade mixes it

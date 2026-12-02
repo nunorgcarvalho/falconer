@@ -1,3 +1,47 @@
 """Methods of fam_impute.  Every module here (not starting with an underscore) is imported when
-the registry is first used and registers its methods with `falconer.fam_impute.register`, so
-a new method is a new file (see falconer/fam_impute/_registry.py)."""
+fam_impute is imported and registers its methods with `falconer.fam_impute.register`, so a new
+method is a new file and touches no shared one.
+
+Writing a linear method (tasks FI-2, FI-3a, FI-4: the engine does the rest)
+---------------------------------------------------------------------------
+    import numpy as np
+    from falconer.fam_impute import (Method, register, LinearPlan, assemble, node_entries,
+                                     parent_moments, accuracy)
+
+    @register(['my_a', 'my_b'])                     # keys; `key:name=value` carries parameters
+    class MyMethod(Method):
+        kind = 'linear'
+        requires = frozenset({'trio'})              # coverage tokens (see _registry.py)
+        targets = frozenset({'par_sum'})
+        params = {'weights': (str, 'blup')}         # optional: parameters the key may set
+
+        @property
+        def label(self):                            # `source` and the manifest name
+            return '%s[%s]' % (self.key, self.options['weights'])
+
+        def covers(self, fam, probands):            # optional: the default is the AND of the
+            ...                                     # graph tokens in `requires`
+
+        def plan(self, ctx):                        # once per run, for ctx.probands only
+            fam, probands = ctx.fam, ctx.probands   # every proband here is covered
+            pp = fam.parents_of(probands)           # status, couple, parent rows ...
+            ...                                     # one W row per target (a couple, a proband)
+            rows, W = assemble(n_targets, target_idx, genotype_rows, weights)
+            return LinearPlan(key=self.label, rows=rows, W=W, probands=probands,
+                              target=target_of_each_proband, theta=..., theta_perp=...,
+                              tau2=..., status=status, weights='blup')
+
+The plan is on the mean-parent scale T = (G_m + G_f) / 2 (0..2): the engine returns
+2 (mu_T + W (g - mu)) as the parental sum (`LinearPlan.scale`), with mu = 2 p from the run's
+mean model, so a missing genotype call is filled with 2 p (centered value 0) and W needs no
+special case for it.  Weights, theta, theta_perp and tau2 are in sigma^2 units; `parent_moments`
+and `accuracy` give Var(T) and the reference variance for them.  `mode='renormalized'` is the
+exact-missingness variant (equal weights: a mean over the called members).  Build the plan from
+the graph only: `fam_impute.plan(fam, 'my_a')` runs it without genotypes.
+
+Writing a block method (FI-5): `kind = 'block'`, `prepare(ctx)` returns a `BlockPlan` (rows,
+targets, status) and `impute_block(plan, block)` returns the (b, n_targets) values of the
+parental sum for the block, NaN where not imputed.  See `_engine.Block`.
+
+Examples: observed.py and freq.py in this directory.
+"""

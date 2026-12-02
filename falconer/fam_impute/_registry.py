@@ -49,9 +49,11 @@ listed method whose `covers()` includes it; `source` records which.  Probands no
 are NaN with `source == ''`.  `register_cascade('best', [...])` names a cascade; the `best`
 cascade itself is registered with the methods it lists (task FI-8).
 """
+import hashlib
 import importlib
 import pkgutil
-from dataclasses import dataclass, field
+import weakref
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -114,9 +116,7 @@ class Context:
 
     def sub(self, probands):
         """The context for a subset of the probands."""
-        return Context(self.fam, np.asarray(probands, dtype=np.int64), self.mean, self.n_rows,
-                       self.sites, self.options, self.ibd, self.phased, self.pcs, self.chrom,
-                       self.pos, self.cm, self.log)
+        return replace(self, probands=np.asarray(probands, dtype=np.int64))
 
     def say(self, *a):
         if self.log is not None:
@@ -130,12 +130,27 @@ class Coverage:
     cascade and its methods share the work.  `Coverage(fam, probands).token('trio')` is a (p,)
     bool array; a proband that is not in the graph has every token False except 'proband'."""
 
+    _shared = []            # [(weakref to fam, key, Coverage)]: the last few, newest first
+
     def __init__(self, fam, probands):
         self.fam = fam
         self.probands = np.asarray(probands, dtype=np.int64).reshape(-1)
         self._cache = {}
         self._pp = None
-        self._degrees = None
+
+    @classmethod
+    def of(cls, fam, probands):
+        """A shared Coverage of (fam, probands): `Method.covers` and the cascade reach the
+        same cached tokens through it, so each token is computed once per run."""
+        probands = np.ascontiguousarray(np.asarray(probands, dtype=np.int64).reshape(-1))
+        key = (probands.size, hashlib.blake2b(probands.tobytes(), digest_size=16).digest())
+        for ref, k, cov in cls._shared:
+            if k == key and ref() is fam:
+                return cov
+        cov = cls(fam, probands)
+        cls._shared[:] = [e for e in cls._shared if e[0]() is not None][:3]
+        cls._shared.insert(0, (weakref.ref(fam), key, cov))
+        return cov
 
     def _parents(self):
         if self._pp is None:
@@ -183,10 +198,10 @@ class Coverage:
             out = np.zeros(n, dtype=bool)
             ok = pp.couple >= 0
             if ok.any():
-                gen = self.fam.genotyped
-                nkids = np.array([gen[cp.children_of(c)].sum() for c in pp.couple[ok]])
-                own = gen[pp.node[ok]].astype(np.int64)
-                out[ok] = (nkids - own) > 0
+                kid_gen = self.fam.genotyped[cp.children]
+                per_couple = np.add.reduceat(kid_gen.astype(np.int64), cp.indptr[:-1])
+                own = self.fam.genotyped[pp.node[ok]].astype(np.int64)
+                out[ok] = (per_couple[pp.couple[ok]] - own) > 0
         elif name == 'any_relative':
             out = self._rel_counts(0, any_rel=True) > 0
         elif name.startswith('deg_eq') and name[6:].isdigit() and 1 <= int(name[6:]) <= _MAX_DEGREE:
@@ -224,8 +239,9 @@ class Method:
                  `self.options` holds them converted
 
     Methods
-      covers(fam, probands, coverage=None)  (p,) bool, from the graph alone; the default is
-                 the AND of the graph tokens in `requires`
+      covers(fam, probands)  (p,) bool, from the graph alone; the default is the AND of the
+                 graph tokens in `requires`.  A method with a rule tokens cannot express
+                 overrides it (use `Coverage.of(fam, probands).token(name)` for the tokens)
       plan(ctx)      kind == 'linear': a LinearPlan for ctx.probands (all of them covered)
       prepare(ctx)   kind == 'block': a BlockPlan, once per run
       impute_block(plan, block)  kind == 'block': (b, n_targets) float32 for the block
@@ -259,9 +275,8 @@ class Method:
     def label(self):
         return self.key
 
-    def covers(self, fam, probands, coverage=None):
-        cov = coverage if coverage is not None else Coverage(fam, probands)
-        return cov.all(self.requires)
+    def covers(self, fam, probands):
+        return Coverage.of(fam, probands).all(self.requires)
 
     def run_tokens_missing(self, ctx):
         """The run tokens `requires` names that the run does not supply."""
@@ -288,15 +303,14 @@ class Cascade:
     def label(self):
         return self.key or 'cascade(%s)' % '+'.join(m.label for m in self.methods)
 
-    def assign(self, fam, probands, ctx=None, coverage=None):
+    def assign(self, fam, probands, ctx=None):
         """(p,) int64: index of the first method covering each proband, -1 when none.  A
         method whose run tokens the run lacks (ctx) never covers."""
-        cov = coverage if coverage is not None else Coverage(fam, probands)
         out = np.full(len(probands), -1, dtype=np.int64)
         for k, m in enumerate(self.methods):
             if ctx is not None and m.run_tokens_missing(ctx):
                 continue
-            c = np.asarray(m.covers(fam, probands, cov), dtype=bool)
+            c = np.asarray(m.covers(fam, probands), dtype=bool)
             out[(out < 0) & c] = k
         return out
 

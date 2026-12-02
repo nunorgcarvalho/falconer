@@ -32,13 +32,22 @@ class MeanModel:
     n_pcs    number of PCs (0 for the uniform models)
     uniform  True when mu is the same for every individual
 
-    Hooks for non-uniform models (FI-4), used by the engine:
-      mu_block(pos)                  (b,) float64: for uniform models, mu_j = 2 p_j
-      centered_block(src, rows, cols, pos, out, nt)
-                                     fill `out` ((b, len(rows)) float32) with g - mu_(l, j)
-                                     for each individual and SNP, 0 at missing calls
-      target_mean(plan, pos)         (t, b) or (b,) mean of the target T per plan target
-    A uniform model needs only `mu_block`; the engine's centered decode does the rest."""
+    Uniform models need only `mu_block`: the engine's centered decode does the rest.  A model
+    whose mean depends on the individual (the PC mean, FI-4) sets `uniform = False` and
+    implements `apply_centered`, which the engine calls for every centered group of plans in
+    place of the uniform product:
+
+      apply_centered(src, stk, pos, cols, buf, nt) -> (b, t) float32
+          src   the falconer.grm._Geno genotype source;  stk  the `_plan.Stacked` group
+          (stk.rows, the float32 CSR stk.W, stk.scale, stk.plans: attributes a plan adds,
+          such as the design rows of its targets' means, are on the plans);  pos  slice
+          into the run's sites;  cols  (b,) SNP indices;  buf  a (b, len(stk.rows)) float32
+          scratch block;  nt  decode threads.  It returns the stored values
+          scale * (mu_T + W (g - mu)) for the block, missing calls filled with their mean.
+          It must not form an (n, m) array: a block of rows x SNPs is the limit (the
+          (W X) B trick of design 9.2).
+
+    Sites whose mean is unusable are `invalid` for every model."""
     kind = 'pop'
     uniform = True
     n_pcs = 0
@@ -59,6 +68,10 @@ class MeanModel:
     def invalid(self):
         """(m_s,) bool: sites without a usable frequency."""
         return ~self.valid
+
+    def apply_centered(self, src, stk, pos, cols, buf, nt):
+        raise NotImplementedError('%s is uniform: the engine applies it directly'
+                                  % type(self).__name__)
 
     def mu_block(self, pos):
         """(b,) float64 expected dosage 2 p at positions `pos` (a slice or index array);

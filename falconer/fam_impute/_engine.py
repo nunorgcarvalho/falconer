@@ -22,9 +22,12 @@ Determinism.  A SNP's value is a sum over the same non-zeros in the same order w
 block size, and decoding has no cross-thread reductions, so results are bit-identical across
 `block_snps` and `n_threads`.
 
-Memory.  The decoded block, `4 b r` bytes with r the rows read, and the output block, `4 b t`
-bytes, each about 128 MB by default (`block_snps` overrides the size).  The result holds the
-(m, t) store only.
+Memory.  A block of b SNPs holds the decoded rows (`4 b r` bytes, r the rows read; scipy makes
+one transposed copy for the product) and about three (b, t) float32 blocks of output; the
+default b keeps the sum near 128 MB (`block_snps` overrides it).  Besides blocks the run holds
+the (m, t) store (4 m t bytes, 2 m t as uint16, none as a file memmap) and the plans (sparse W,
+megabytes).  Measured, simulated: 30,000 couples, 60,000 parental rows, 3,000 SNPs, packed
+genotypes: 2.3 s; peak 1.06 GB with the 360 MB store in memory.
 """
 import time
 
@@ -36,7 +39,7 @@ from ..threads import available_cpus
 from . import _fill
 from ._freq import make_mean_model
 from ._plan import stack_plans
-from ._registry import Cascade, Context, Coverage, resolve
+from ._registry import Cascade, Context, resolve
 from ._result import FamImputeResult
 from ._sink import ParSumSink, write_v1
 
@@ -79,7 +82,7 @@ def _proband_rows(targets, fam, n_rows):
     return rows
 
 
-def _build_plans(casc, ctx, probands, cov, say):
+def _build_plans(casc, ctx, probands, say):
     """Assign probands to the methods of a cascade and build their plans.
     Returns (items, assign, methods) with items = [(method, positions, plan)]."""
     ms = casc.methods if isinstance(casc, Cascade) else [casc]
@@ -89,7 +92,7 @@ def _build_plans(casc, ctx, probands, cov, say):
         if miss:
             raise ValueError('%s needs %s, which this run does not supply'
                              % (ms[0].key, ', '.join(miss)))
-    assign = Cascade(ms).assign(ctx.fam, probands, ctx, cov)
+    assign = Cascade(ms).assign(ctx.fam, probands, ctx)
     items = []
     for k, m in enumerate(ms):
         sel = np.flatnonzero(assign == k)
@@ -115,7 +118,7 @@ def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None):
     probands = _proband_rows(targets, fam, n_rows)
     casc = resolve(method)
     ctx = Context(fam, probands, mean, n_rows, None, dict(options or {}))
-    items, _, _ = _build_plans(casc, ctx, probands, Coverage(fam, probands), lambda *a: None)
+    items, _, _ = _build_plans(casc, ctx, probands, lambda *a: None)
     plans = [p for _, _, p in items]
     if isinstance(casc, Cascade):
         return plans
@@ -144,8 +147,8 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
               a MeanModel
     freq_rows rows the in-sample frequencies are computed over (default: all rows of geno)
     sites     SNP indices to impute (default all); the result's `sites`
-    block_snps  SNPs per block (default: sized to about 128 MB of decoded float32); results
-              do not depend on it
+    block_snps  SNPs per block (default: sized to about 128 MB of working blocks, see the
+              module docstring); results do not depend on it
     out       a path prefix: the fam_impute.v1 fileset is written there (par_sum.npy block by
               block through a memmap) and the result's arrays are memory-mapped from it.  None:
               in memory
@@ -199,8 +202,7 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     ctx = Context(fam, probands, mu, src.n, sites, {'kinship': kinship}, ibd, phased, pcs,
                   chrom, pos, cm, say)
     casc = resolve(method)
-    cov = Coverage(fam, probands)
-    items, assign, ms = _build_plans(casc, ctx, probands, cov, say)
+    items, assign, ms = _build_plans(casc, ctx, probands, say)
     timing = {'plan': time.time() - t0}
     n_unc = int((assign < 0).sum())
     if n_unc:
@@ -249,7 +251,8 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     if block_snps:
         w = int(block_snps)
     else:
-        w = int(min(8192, max(64, _BLOCK_BYTES // (4 * max(r_max, t_total, 1)))))
+        # the decoded block, scipy's transposed copy of it, and about three (b, t) blocks
+        w = int(min(8192, max(16, _BLOCK_BYTES // (4 * (2 * r_max + 3 * t_total + 1)))))
     w = max(1, min(w, max(m, 1)))
     n_blocks = (m + w - 1) // w
     say('fam_impute: %d probands, %d targets, %d SNPs; %d block(s) of %d SNPs; %s'
@@ -280,12 +283,17 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
                 continue
             D = buf[:b * r].reshape(b, r)
             ta = time.time()
-            if stk.mode == 'centered':
+            if stk.mode == 'centered' and not mu.uniform:
+                tb = ta
+                Z = np.asarray(mu.apply_centered(src, stk, sl, cols, D, nt), dtype=np.float32)
+            elif stk.mode == 'centered':
                 src.decode(stk.rows, cols, _fill.decode_luts(src, mub, 'centered'), D, nt)
                 tb = time.time()
                 Z = np.asarray((stk.W @ D.T).T)
                 Z += mub.astype(np.float32)[:, None]
                 Z *= stk.scale[None, :]
+            elif not mu.uniform:
+                raise NotImplementedError("a 'renormalized' plan with a non-uniform mean model")
             else:
                 src.decode(stk.rows, cols, _fill.decode_luts(src, mub, 'raw'), D, nt)
                 O = buf2[:b * r].reshape(b, r)

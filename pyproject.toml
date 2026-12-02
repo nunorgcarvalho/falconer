@@ -27,7 +27,7 @@ test = ["pytest"]
 falconer = "falconer.cli:main"
 
 [tool.setuptools]
-packages = ["falconer", "falconer.ped_impute", "falconer.fam_impute", "fastldsc", "fastgreml", "fastprscs", "fasttwas"]
+packages = ["falconer", "falconer.ped_impute", "falconer.fam_impute", "falconer.fam_impute.methods", "fastldsc", "fastgreml", "fastprscs", "fasttwas"]
 
 [tool.setuptools.package-dir]
 falconer = "falconer"

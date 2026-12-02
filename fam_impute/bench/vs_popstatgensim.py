@@ -51,7 +51,7 @@ Usage (popstatgensim through PSGS_SRC, its src/ directory, unless installed):
 
     S=fam_impute/bench/vs_popstatgensim.py; W=$SCRATCH/fam_impute_bench
     python3 $S run --pop rm --variants base,miss_r05 --size small --work $W --threads 4
-    python3 $S suite --size small --work $W --threads 4    # every population and variant
+    python3 $S suite --size small --work $W --threads 4 --seeds 1,2,3   # all, 3 replicates
     python3 $S table --work $W                             # -> $W/table.csv, summary.txt
     python3 $S figures --work $W                           # -> $W/fig_*.png
 
@@ -74,7 +74,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 SIZES = {
     'tiny': dict(n_gen=400, m=400, n_chrom=2, n_causal=100, rdr_n=1000, n_nodes_test=50),
     'small': dict(n_gen=1800, m=2000, n_chrom=2, n_causal=500, rdr_n=3000, n_nodes_test=300),
-    'medium': dict(n_gen=16000, m=20000, n_chrom=1, n_causal=2000, rdr_n=4000, n_nodes_test=500),
+    'medium': dict(n_gen=16000, m=20000, n_chrom=1, n_causal=2000, rdr_n=8000, n_nodes_test=500),
 }
 FRACTIONS = (0.2, 0.35, 0.6)          # sampled share of generations G-2, G-1, G
 N_RANDOM_EFFECTS = 20
@@ -648,7 +648,7 @@ def accuracy_rows(pp, truth, uaf_see, emit):
         vu, vt = s['suu'][ok] / n_ - su ** 2, s['stt'][ok] / n_ - st_ ** 2
         c = s['sut'][ok] / n_ - su * st_
         with np.errstate(invalid='ignore', divide='ignore'):
-            r2 = c * c / (vu * vt)
+            r2 = np.where(vu > 1e-8 * vt, c * c / (vu * vt), np.nan)
         emit('all', 'r2_snp', float(np.nanmean(r2)))
         mb = truth.maf_bin[truth.vcols][ok]
         for k in range(len(MAF_BINS) - 1):
@@ -742,9 +742,12 @@ def rdr_rows(res, pp, truth, emit, cache, threads):
     emit('all', 'rdr_v_o_true', np.var(truth.g_dir[rows]))
     emit('all', 'rdr_v_p_true', np.var(truth.g_par[rows]))
     emit('all', 'rdr_c_op_true', 2 * np.cov(truth.g_dir[rows], truth.g_par[rows])[0, 1])
-    # the R_pp + 2 P correction (linear methods: P from pcov, else tau2 on shared targets)
+    # the R_pp + 2 P correction, for BLUP-weighted linear methods (P from pcov, else tau2 on
+    # shared targets): with BLUP errors orthogonal to the estimate, E[Z_p_hat Z_p_hat'] =
+    # E[Z_p Z_p'] - 4 P, i.e. R_pp = R_pp_hat + 2 P.  Not for equal weights (not a BLUP; and
+    # one target per proband, so P is diagonal, which Haseman-Elston does not use)
     tau2 = pp['tau2'][loc]
-    if np.isfinite(tau2).all():
+    if np.isfinite(tau2).all() and '[equal]' not in str(res.method):
         n = rows.size
         R = [Gm.columns(k, np.arange(n)).astype(np.float64) for k in range(3)]
         tg = pp['tgt'][loc]
@@ -1053,15 +1056,16 @@ def cmd_run(a):
 def cmd_suite(a):
     t0 = time.time()
     pops = [p for p, _ in SUITE] if a.pops == 'all' else a.pops.split(',')
-    for pop, variants in SUITE:
-        if pop not in pops:
-            continue
-        b = argparse.Namespace(**vars(a))
-        b.pop, b.variants = pop, ','.join(variants)
-        try:
-            cmd_run(b)
-        except Exception:                                        # noqa: BLE001
-            traceback.print_exc()
+    for seed in [int(x) for x in a.seeds.split(',')]:
+        for pop, variants in SUITE:
+            if pop not in pops:
+                continue
+            b = argparse.Namespace(**vars(a))
+            b.pop, b.variants, b.seed = pop, ','.join(variants), seed
+            try:
+                cmd_run(b)
+            except Exception:                                    # noqa: BLE001
+                traceback.print_exc()
     print('suite done in %.1f s' % (time.time() - t0))
 
 
@@ -1092,6 +1096,7 @@ def main(argv=None):
             p.add_argument('--variants', default='base')
         else:
             p.add_argument('--pops', default='all')
+            p.add_argument('--seeds', default='1', help='replicates, e.g. 1,2,3')
     for name in ('table', 'figures'):
         p = sub.add_parser(name)
         p.add_argument('--work', required=True)

@@ -146,6 +146,15 @@ def table(work):
                 for met in ('mse_rel', 'r2', 'slope'):
                     p = _piv(s5, 'method', 'variant', cls=cls, metric=met)
                     sec('S5 pedigree errors: %s, %s probands' % (met, cls), _order(p, ACC_METHODS))
+        if d.seed.nunique() > 1:
+            for met in ('anc_bias_snp', 'gv_deme_gap_rms_net', 'rdr_v_o_diff', 'rdr_v_p_diff',
+                        'rdr_c_op_diff', 'rdr_v_p_corr_diff', 'trio_direct_diff_on_beta',
+                        'trio_direct_diff_on_delta', 'r2'):
+                q = base[(base.cls == 'all') & (base.metric == met)]
+                if len(q):
+                    p = q.pivot_table(index='method', columns='scenario', values='value',
+                                      aggfunc='std')
+                    sec('SD over seeds (%d): %s' % (d.seed.nunique(), met), _order(p, ACC_METHODS))
         cost = _piv(base, 'method', 'scenario', cls='all', metric='seconds')
         sec('cost: seconds per call', _order(cost, ('setup', 'pc_model') + ACC_METHODS), '%.2f')
         err = d[d.metric == 'error']

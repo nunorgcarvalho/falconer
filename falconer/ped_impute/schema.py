@@ -215,7 +215,8 @@ SPECS = {s.name: s for s in [
         _c('id2', 'str', True), _c('hap2', 'int', note='-1 when unphased'),
         _c('chrom', 'str', True), _c('start_bp', 'int', True), _c('end_bp', 'int', True),
         _c('start_cm', 'float'), _c('end_cm', 'float'),
-        _c('ibd_type', 'int', True, note='1 or 2'),
+        _c('ibd_type', 'int', note='1 or 2; -1 (NA in files) only for a phased row (hap1, hap2 >= 0), '
+                                   'where two overlapping haplotype segments mean IBD2'),
         _c('p_ibd', 'float', note='1 when missing'),
     ), note='IBD segments, long'),
     TableSpec('side_evidence', (
@@ -350,8 +351,18 @@ def _check_content(name, t, strict_ids):
             if c in t and (np.nanmin(t[c], initial=0) < 0 or np.nanmax(t[c], initial=0) > 1):
                 raise SchemaError('pair_summary.%s: not in [0, 1]' % c)
     if name == 'segments':
-        if not np.isin(t['ibd_type'], (1, 2)).all():
-            raise SchemaError('segments.ibd_type must be 1 or 2')
+        phased = np.ones(n, dtype=bool)
+        for c in ('hap1', 'hap2'):
+            if c in t:
+                phased &= t[c] >= 0
+            else:
+                phased[:] = False
+        if 'ibd_type' in t:
+            if not (np.isin(t['ibd_type'], (1, 2)) | (phased & (t['ibd_type'] == -1))).all():
+                raise SchemaError('segments.ibd_type must be 1 or 2 (missing, NA, only for a '
+                                  'phased row: hap1 and hap2 >= 0)')
+        elif not phased.all():
+            raise SchemaError('segments: ibd_type is required for rows that are not phased')
         if (t['end_bp'] < t['start_bp']).any():
             raise SchemaError('segments: end_bp before start_bp')
         if 'end_cm' in t and 'start_cm' in t and (t['end_cm'] < t['start_cm']).any():
@@ -500,7 +511,11 @@ def write_table(name, table, path):
         f.write('\t'.join(c.name for c in cols) + '\n')
         data = [t[c.name].tolist() for c in cols]
         for i in range(n):
-            f.write('\t'.join(_fmt(c.kind, data[j][i]) for j, c in enumerate(cols)) + '\n')
+            f.write('\t'.join('NA' if c.name == 'ibd_type' and data[j][i] == -1
+                              else _fmt(c.kind, data[j][i]) for j, c in enumerate(cols)) + '\n')
+
+
+_INT_NA = ('hap1', 'hap2', 'ibd_type')     # integer columns whose -1 is written and read as NA
 
 
 def _parse(col, vals, name):
@@ -509,7 +524,9 @@ def _parse(col, vals, name):
             return np.array([math.nan if v in ('NA', 'NaN', 'nan', '') else float(v)
                              for v in vals], dtype=np.float64)
         if col.kind == 'int':
-            return np.array([int(v) for v in vals], dtype=np.int64)
+            na = -1 if col.name in _INT_NA else None      # a missing value reads as -1
+            return np.array([na if (na is not None and v in ('NA', '')) else int(v)
+                             for v in vals], dtype=np.int64)
         if col.kind == 'bool':
             m = {'True': True, 'true': True, '1': True, 'False': False, 'false': False, '0': False}
             return np.array([m[v] for v in vals], dtype=np.bool_)

@@ -111,6 +111,34 @@ def test_single_pedigree_equals_from_pedigree():
         assert chk['n_violations'] == 0 and chk['worst'] > -1e-9
 
 
+def test_single_pedigree_against_popstatgensim():
+    """The kinship table of a known pedigree's partition equals popstatgensim's pedigree
+    kinship (skipped without popstatgensim's population.pedigree on the path), including a
+    consanguineous pedigree."""
+    try:
+        from popstatgensim.population.pedigree import Pedigree
+    except ImportError:
+        print('     (popstatgensim with population.pedigree not on the path: skipped)')
+        return
+    import test_ped_impute_slots as TSl
+    for seed, p_new in ((5, 0.3), (6, 0.05)):
+        m, f, sex, gen = TSl.simulate(seed, n_gen=4, n0=30, p_new=p_new)
+        rng = np.random.default_rng(seed)
+        cand = np.flatnonzero(gen >= 2)
+        rows = rng.permutation(rng.choice(cand, int(0.7 * cand.size), replace=False))
+        P = Sl.Partition.from_parents(m, f, rows, sex=sex)
+        for i in range(rows.size):
+            P.orient(P.slot(i, 'M'))
+        av = O.average_moments(P, [(P, 1.0)], np.arange(rows.size))
+        K = Pedigree(m, f, gen, sex=sex).kinship_matrix(rows).toarray()
+        ke = av['tables']['kinship_expected']
+        G = np.zeros_like(K)
+        G[ke['row1'], ke['row2']] = ke['phi']
+        assert np.abs(np.triu(G) - np.triu(K)).max() < 1e-12
+        assert np.array_equal(np.sort(ke['row1'] * rows.size + ke['row2']),
+                              np.flatnonzero(np.triu(K + np.eye(rows.size)).ravel()))
+
+
 def _unrelated(n=3, sex=(1, 0, 1)):
     return Sl.Partition(n, np.array(sex, dtype=np.int8))
 

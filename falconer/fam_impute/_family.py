@@ -36,8 +36,8 @@ the table's rows, then parents absent from it sorted by id).  Couples are sorted
 (mother, father), children and component members by node index, components by their
 smallest node.  No set or dict iteration order reaches an output.
 
-Constructors (this task: from_parents, from_pedigree, from_table; from_pairs, from_ensemble
-and from_structure come with tasks FI-3a and FI-6):
+Constructors (this task: from_parents, from_pedigree, from_table; from_pairs and
+from_ensemble came with task FI-3a, from_structure with FI-6):
 
     FamilyGraph.from_parents(mother_row, father_row, family=None, sex=None, ...)
     FamilyGraph.from_pedigree(mother, father, row, sex=None, labels=None, ...)
@@ -531,6 +531,15 @@ class FamilyGraph:
         falconer.fam_impute._augment.from_pairs for the arguments and the wiring rules."""
         from ._augment import from_pairs
         return from_pairs(row1, row2, kind, p, kinship, **kw)
+
+    @staticmethod
+    def from_structure(fs, *, iids=None, realized=None):
+        """pedImpute's FamilyStructure (falconer.ped_impute.result): the skeleton graph, with
+        kinship from the moment tables (a StructureGraph), the pair table for lin's soft
+        membership, the pedigree sets as `.ensemble`, and optional realized kinship: see
+        falconer.fam_impute._structure.from_structure for the arguments."""
+        from ._structure import from_structure
+        return from_structure(fs, iids=iids, realized=realized)
 
     @staticmethod
     def from_ensemble(members, component=None):

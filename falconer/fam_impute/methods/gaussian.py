@@ -10,11 +10,19 @@
                                 on neighborhoods (default 2000)
     glaive:decompose=0          skip the theta_perp decomposition (it is on the plan:
                                 `fam_impute.plan(fam, 'glaive').theta_perp_by`)
+    glaive:form=precision       the precision form (task FI-3b, falconer.fam_impute._precision):
+                                the same BLUP on the whole pedigree component (degree none,
+                                which it implies) through Henderson's Q_LL, for pedigrees known
+                                as a whole; tau2 from the selected inverse, no decomposition.
+                                Expected kinship on a pedigree only: not on a FamilyEnsemble
+                                or a from_structure graph (moment tables have no A^-1)
 
 Coverage: a proband with at least one genotyped relative within the degree cap (any genotyped
 relative when degree is none), glaive's rule that a lone proband gets no glaive row; the
 cascade then falls through to uaf_pop, whose estimate is the same lone-proband BLUP.  On a
-`FamilyEnsemble` the plan is the mixture over its members (`_ensemble.mixture_plan`).
+`FamilyEnsemble` the plan is the mixture over its members (`_ensemble.mixture_plan`).  On a
+`FamilyGraph.from_structure` graph it is the moment-table path (`_structure.structure_plan`), in
+the run's kinship mode (`impute(..., kinship='expected'|'realized')`).
 
 Weights and accuracies are in sigma^2 units and do not depend on the mean model: the plan is
 on centered genotypes, and the engine adds the run's means (uniform, or a non-uniform model
@@ -24,7 +32,9 @@ import numpy as np
 
 from .._ensemble import FamilyEnsemble, mixture_plan
 from .._gaussian import MAX_COMPONENT, covariance_plan
+from .._precision import precision_plan
 from .._registry import Coverage, Method, register
+from .._structure import structure_plan
 
 
 def _degree(v):
@@ -45,6 +55,13 @@ def _bool(v):
     return bool(v)
 
 
+def _form(v):
+    v = str(v).strip().lower()
+    if v not in ('covariance', 'precision'):
+        raise ValueError("glaive: form must be 'covariance' or 'precision'")
+    return v
+
+
 def _mean(v):
     v = str(v).strip().lower()
     if v not in ('pop', 'pc'):
@@ -58,11 +75,17 @@ class Glaive(Method):
     requires = frozenset({'any_relative'})
     targets = frozenset({'par_sum'})
     params = {'degree': (_degree, 3), 'mean': (_mean, 'pop'),
-              'max_component': (int, MAX_COMPONENT), 'decompose': (_bool, True)}
+              'max_component': (int, MAX_COMPONENT), 'decompose': (_bool, True),
+              'form': (_form, 'covariance')}
 
     def __init__(self, key=None, **params):
         super().__init__(key, **params)
         self.options['degree'] = _degree(self.options['degree'])
+        if self.options['form'] == 'precision':
+            if 'degree' in params and self.options['degree'] is not None:
+                raise ValueError('glaive:form=precision conditions on the whole pedigree '
+                                 'component: it takes no degree cap')
+            self.options['degree'] = None
         if self.options['mean'] == 'pc':
             # the engine builds the PC mean (FI-4) when a method asks for the 'pcs' token
             self.requires = frozenset(self.requires | {'pcs'})
@@ -95,10 +118,28 @@ class Glaive(Method):
             raise ValueError("glaive uses the population mean; for the PC mean use "
                              "'glaive:mean=pc'")
         kw = dict(degree=self.options['degree'], max_component=self.options['max_component'])
+        mode = (ctx.options or {}).get('kinship', 'expected')
+        if self.options['form'] == 'precision':
+            # Henderson's A^-1 needs one pedigree known as a whole, in expected kinship
+            if isinstance(ctx.fam, FamilyEnsemble):
+                raise NotImplementedError('glaive:form=precision on a FamilyEnsemble')
+            if getattr(ctx.fam, 'moments', None) is not None:
+                raise NotImplementedError('glaive:form=precision needs a pedigree (from_pedigree, '
+                                          'from_parents, from_table): a from_structure graph '
+                                          'holds moment tables, which have no A^-1; use '
+                                          'glaive (the moment-table path)')
+            if mode != 'expected':
+                raise NotImplementedError("glaive:form=precision is in expected kinship only, "
+                                          "not kinship=%r" % mode)
+            return precision_plan(ctx.fam, ctx.probands, key=self.label)
         if isinstance(ctx.fam, FamilyEnsemble):
             if self.options['mean'] == 'pc':
                 raise NotImplementedError("glaive:mean=pc on a FamilyEnsemble (the mean parent "
                                           "differs between member pedigrees)")
             return mixture_plan(ctx.fam, ctx.probands, key=self.label, **kw)
+        if getattr(ctx.fam, 'moments', None) is not None or mode != 'expected':
+            # FamilyGraph.from_structure: the moment-table path, expected or realized (FI-6)
+            return structure_plan(ctx.fam, ctx.probands, key=self.label, kinship=mode,
+                                  decompose=self.options['decompose'], **kw)
         return covariance_plan(ctx.fam, ctx.probands, key=self.label,
                                decompose=self.options['decompose'], **kw)

@@ -18,7 +18,8 @@ weights mode.  Rules that make it a cascade and not just a list:
   other parent is imputed by the first covering of the two.
 * **snipar's NaN SNPs are filled per SNP by the next covering method** (typically glaive), so
   the parental sum is complete for RDR.  A proband with any filled SNP mixes two estimators:
-  its `source` reads `snipar+glaive`, and its theta and pcov are NaN.  The count of filled
+  its `source` reads `snipar+glaive`, its theta is NaN, and its pcov is the SNP average of
+  the two methods' posterior variances.  The count of filled
   SNP cells is in `result.diagnostics['cascade_fill']`.
 * **The `lin_*` entries after glaive** never fire when glaive covers everything they would
   (glaive's BLUP covers every proband with a genotyped relative within degree 3).  They are

@@ -265,6 +265,61 @@ def test_engine_parity_and_kinship_modes():
     assert raises(ValueError, fi.plan, fam, 'lin_eq2', options={'kinship': 'realized'})
 
 
+def test_fused_kernel_with_structure_graphs():
+    """Packed input with a uniform mean goes through the fused kernel (FI-10): from_structure
+    graphs, expected and realized, impute the same as the NumPy path and, in expected mode, as
+    the pedigree graph."""
+    from falconer.fam_impute import _kernel
+    from falconer.geno import Bed
+    assert _kernel._lib() is not None, 'the fused kernel did not compile'
+    mo, fa, sex, row = local_pedigree(13, n0=30, n_gen=4)
+    mo, fa, sex, row, nodes = genotype_subset(mo, fa, sex, row, 4, 0.8, 0.1)
+    fam, sg, fs = both_graphs(mo, fa, sex, row, nodes)
+    rng = np.random.default_rng(6)
+    p = rng.uniform(0.1, 0.9, 41)
+    X = gene_drop(fam, p, rng)
+    G = np.empty((nodes.size, p.size))
+    G[fam.row[fam.row >= 0]] = X[fam.row >= 0]
+    G[rng.random(G.shape) < 0.05] = np.nan
+    Z = np.where(np.isnan(G), 0.0, (G - 2 * p) / np.sqrt(2 * p * (1 - p)))
+    grm = Z @ Z.T / p.size
+    ke = fs.kinship_expected
+    off = ke['row1'] < ke['row2']
+    a, b = ke['row1'][off], ke['row2'][off]
+    s2 = fi.FamilyGraph.from_structure(fs, realized={'row1': a, 'row2': b,
+                                                     'phi': 0.5 * grm[a, b]})
+    geno = (Bed.from_dosage(G).packed, G.shape[0])
+    rows = np.arange(nodes.size)
+    nd = fam.row_node[rows]
+    targets = rows[(fam.mother[nd] >= 0) & (fam.father[nd] >= 0)]
+    calls = [0]
+    orig = _kernel.Fused.apply
+
+    def counted(this, *a_, **k_):
+        calls[0] += 1
+        return orig(this, *a_, **k_)
+    _kernel.Fused.apply = counted
+    try:
+        for graph, kin in ((sg, 'expected'), (s2, 'realized')):
+            for method in (['glaive', 'uaf_pop'], 'lin_leq2', 'lin_leq2:weights=equal'):
+                calls[0] = 0
+                r = fi.impute(geno, graph, method, freq=p, targets=targets, kinship=kin,
+                              block_snps=16)
+                assert calls[0] > 0, (kin, method)
+                with _kernel.use_fused(False):
+                    ref = fi.impute(geno, graph, method, freq=p, targets=targets, kinship=kin,
+                                    block_snps=16)
+                assert np.array_equal(np.asarray(r.target_par_sum),
+                                      np.asarray(ref.target_par_sum), equal_nan=True)
+                assert r.options['kinship'] == kin
+                if kin == 'expected':
+                    rp = fi.impute(geno, fam, method, freq=p, targets=targets, block_snps=16)
+                    assert np.allclose(np.asarray(r.par_sum, float), np.asarray(rp.par_sum, float),
+                                       atol=1e-5, equal_nan=True)
+    finally:
+        _kernel.Fused.apply = orig
+
+
 def test_structure_graph_queries():
     """Kinship of latent slots from the tables; no single pedigree; skeleton fields."""
     mo, fa, sex, row = local_pedigree(2, n0=20, n_gen=4)

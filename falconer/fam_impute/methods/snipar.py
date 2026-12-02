@@ -142,12 +142,21 @@ class _State:
 @register('snipar')
 class Snipar(Method):
     kind = 'block'
+    fill_nan = True                  # a cascade fills the SNPs snipar leaves NaN (no backup)
     requires = frozenset()
     targets = frozenset({'par_sum', 'parents'})
     params = {'backup': (_bool, False), 'phased': (_bool, True), 'half_window': (int, 50),
               'ibd_threshold': (float, 0.999), 'mate_freqs': (_array_only, None)}
 
     # ---- coverage ------------------------------------------------------------------------
+
+    def unavailable(self, ctx):
+        """The fork is not installed (a cascade, `best`, then skips snipar with this note)."""
+        try:
+            _import_fork()
+        except ImportError:
+            return 'the snipar fork (snipar.imputation.arrays) is not installed: ' + _INSTALL
+        return None
 
     def covers(self, fam, probands):
         """Graph coverage: a one-parent family, or sibs with no genotyped parent (IBD assumed)."""
@@ -213,6 +222,7 @@ class Snipar(Method):
         st.rows, st.iid, st.father, st.mother, st.fid = rows, iid.astype(str), father.astype(str), \
             mother.astype(str), fid.astype(str)
         st.n_targets, st.couple_ids = T, ucouple
+        st.kid_loc, st.kid_t, st.mo_row, st.fa_row = loc, kid_t, mo_row, fa_row
         st.target_of = {'c%d' % c: t for t, c in enumerate(ucouple)}
         st.obs_is_mother = mo_row >= 0
         st.options = dict(self.options)
@@ -228,7 +238,7 @@ class Snipar(Method):
             if np.ndim(ph) != 3 or np.shape(ph)[2] != 2:
                 raise ValueError('phased must have shape (n_rows, m, 2)')
             st.phased = ph if isinstance(ph, np.ndarray) else np.asarray(ph)
-        mf = self.options['mate_freqs']
+        mf = self.options.get('mate_freqs')
         st.mate = None if mf is None else np.asarray(mf, dtype=np.float64).reshape(-1)
         st.ibd_mode, st.segs = None, None
         if ctx.ibd is not None:
@@ -319,17 +329,25 @@ class Snipar(Method):
 
     # ---- one block ---------------------------------------------------------------------------
 
+    def _freq_arrays(self, plan, block):
+        """(freqs, mate_freqs) passed to the core for the block's SNPs (with the halo): `freqs`
+        (b_ext,) or (n_rows_of_plan, b_ext), `mate_freqs` None or the same shapes.  Here the
+        run's pooled frequency and the `mate_freqs` parameter; `SniparPC` overrides this."""
+        st = plan.state
+        freqs = np.where(np.isfinite(block.ext_mu), block.ext_mu / 2.0, 0.5)
+        mate = None if st.mate is None else st.mate[block.ext_cols]
+        return freqs, mate
+
     def impute_block(self, plan, block):
         st = plan.state
         arrays = _import_fork()
         opt = st.options
         g = np.asarray(block.g)                                  # (r, b_ext), NaN = missing
-        freqs = np.where(np.isfinite(block.ext_mu), block.ext_mu / 2.0, 0.5)
+        freqs, mate = self._freq_arrays(plan, block)
         pos = st.pos[block.ext_cols] if st.pos is not None else block.ext_cols + 1
         ph = None
         if st.phased is not None:
             ph = st.phased[plan.rows[:, None], block.ext_cols[None, :]]
-        mate = None if st.mate is None else st.mate[block.ext_cols]
         res = arrays.impute_arrays(
             g, st.iid, st.father, st.mother, self._ibd_for(plan, block, arrays), pos, phased=ph,
             freqs=freqs, fid=st.fid, threads=st.n_threads, use_backup=bool(opt['backup']),
@@ -368,3 +386,83 @@ class Snipar(Method):
         mo[:, st.fam_t] = np.where(single[:, None] & obs_m[:, None], own, h).T
         fa[:, st.fam_t] = np.where(single[:, None] & ~obs_m[:, None], own, h).T
         return out, mo, fa
+
+
+# ---- snipar_pc ------------------------------------------------------------------------------
+
+@register('snipar_pc')
+class SniparPC(Snipar):
+    """snipar's core on ancestry-specific frequencies (design 5.6; task FI-8).
+
+    The frequencies come from the PC mean (`PCMeanModel`, falconer.fam_impute._pcfreq; the
+    engine fits it when the run does not give one: `mean_options=`, `pcs=`, `mean=MeanModel.pc`):
+
+    * every row gets its own frequency, $f_i = $ `freq_block(design_i)` (the core uses the mean of
+      a family's genotyped children where it needs a family frequency);
+    * a one-parent family's missing parent gets the frequency at the latent mate's shrunk
+      ancestry score (the one-parent model of design 5.6 item 4), through the core's
+      `mate_freqs` (indexed by the genotyped parent's row), so the core's
+      $\\mathrm{clip}(2\\bar f_o - f_p)$ is not used;
+    * a family with no genotyped parent gets the latent parents' frequency at their shrunk
+      scores (the no-parent model, review S3): the children's frequencies are replaced by it,
+      so the core's mean over the children is that value ($\\tfrac12(f_m + f_f)$ at the two
+      latent parents' designs);
+    * backup is on by default (D-0048 decision 5): SNPs without IBD information get the
+      HWE($f$) posterior instead of NaN.  `snipar_pc:backup=false` leaves them NaN, for a
+      cascade to fill.
+
+    Coverage and everything else are `snipar`'s.  With a PC model that has no PCs (all
+    frequencies pooled) and backup off, the result equals `snipar`'s up to float rounding of the
+    fitted intercept.  A parent with several families of one-parent kind has one mate frequency
+    per SNP (the first family's); the `mate_freqs` parameter does not exist here."""
+    requires = frozenset({'pcs'})
+    params = {k: v for k, v in Snipar.params.items() if k != 'mate_freqs'}
+    params['backup'] = (_bool, True)
+
+    def prepare(self, ctx):
+        plan = super().prepare(ctx)
+        model = ctx.mean
+        if getattr(model, 'kind', None) != 'pc':
+            raise ValueError("snipar_pc needs the PC mean (mean='pc', or MeanModel.pc(...)); the "
+                             "run's mean is %r" % (getattr(model, 'kind', None),))
+        st, fam = plan.state, ctx.fam
+        cp = fam.couples()
+        nd = model.node_design()
+        mo_node, fa_node = cp.mother[st.couple_ids], cp.father[st.couple_ids]
+        st.pc = model
+        st.row_design = model.row_design(st.rows)
+        # families with no genotyped parent: the latent parents' designs
+        nop = (st.mo_row < 0) & (st.fa_row < 0)
+        st.nop_fam = np.flatnonzero(nop)
+        st.nop_Dm, st.nop_Df = nd[mo_node[nop]], nd[fa_node[nop]]
+        in_nop = nop[st.kid_t]
+        st.nop_kid_loc = st.kid_loc[in_nop]
+        st.nop_kid_row = np.searchsorted(st.nop_fam, st.kid_t[in_nop])
+        # one-parent families: the genotyped parent's local row and the latent mate's design
+        one = ~nop
+        par_row = np.where(st.mo_row >= 0, st.mo_row, st.fa_row)[one]
+        mate_node = np.where(st.mo_row >= 0, fa_node, mo_node)[one]
+        par_loc, first = np.unique(np.searchsorted(st.rows, par_row), return_index=True)
+        st.mate_loc, st.mate_D = par_loc, nd[mate_node[first]]
+        plan.diagnostics['n_pcs'] = int(model.n_pcs)
+        return plan
+
+    def _freq_arrays(self, plan, block):
+        st = plan.state
+        M = st.pc
+        ext = block.ext
+        F = M.freq_block(st.row_design, ext)                          # (n_rows, b_ext)
+        if st.nop_fam.size:
+            lat = 0.5 * (M.freq_block(st.nop_Dm, ext) + M.freq_block(st.nop_Df, ext))
+            F[st.nop_kid_loc] = lat[st.nop_kid_row]
+        mate = None
+        if st.mate_loc.size:
+            mate = np.full(F.shape, np.nan)
+            mate[st.mate_loc] = M.freq_block(st.mate_D, ext)
+        bad = ~M.valid[ext]
+        if bad.any():                                                  # as snipar: 0.5 at invalid SNPs
+            F[:, bad] = 0.5
+            if mate is not None:
+                mate[:, bad] = np.nan
+        F = np.where(np.isfinite(F), F, 0.5)
+        return np.ascontiguousarray(F), mate

@@ -249,7 +249,8 @@ def _top_degree(res):
 def fig_landscape(res, max_points=40000, seed=0, title=''):
     """The relatedness landscape of the listed pairs: segment-sharing statistics of each pair
     colored by its most probable degree.  Left: total IBD1 against the merged segment count
-    (log axes); right: the same with IBD2 against IBD1 where IBD2 is present.  Marker color is
+    (log axes); right: IBD1 against the mean merged segment length (long segments mean few
+    meioses).  Marker color is
     the most probable degree (viridis), gray for unrelated."""
     plt = _plt()
     D, dl, top = _top_degree(res)
@@ -272,13 +273,14 @@ def fig_landscape(res, max_points=40000, seed=0, title=''):
     axs[0].set_xlabel('IBD1 (fraction of genome)' if seg else 'KING kinship')
     axs[0].set_ylabel('merged segments (count)' if seg else 'IBS0')
     if seg:
-        axs[1].scatter(x[order], np.maximum(z[order], 1e-5), c=cols, s=4, alpha=0.6,
-                       linewidths=0)
+        gcm = float(getattr(res.library, 'genome_cm', 3500.0))
+        ln = gcm * x / np.where(y > 0, y, np.nan)           # mean merged segment length, cM
+        axs[1].scatter(x[order], ln[order], c=cols, s=4, alpha=0.6, linewidths=0)
         for ax in axs:
             ax.set_xscale('log')
             ax.set_yscale('log')
         axs[1].set_xlabel('IBD1 (fraction of genome)')
-        axs[1].set_ylabel('IBD2 (fraction; floor 1e-5)')
+        axs[1].set_ylabel('mean merged segment length (cM)')
     else:
         axs[1].hist(x, bins=80, color=OKABE['blue'])
         axs[1].set_yscale('log')
@@ -380,7 +382,7 @@ def fig_pairs(res, truth_class, top_k=6, title='', seed=0):
         edge = ['black' if res.codes[k] == tcode else 'none' for k in o] + ['none']
         ax.barh(range(len(vals)), vals, color=cols, edgecolor=edge, linewidth=1.6)
         for k, (v, l) in enumerate(zip(vals, labs)):
-            ax.text(min(v + 0.02, 0.98), k, '%.2f%s' % (v, ' *' if edge[k] == 'black' else ''),
+            ax.text(v + 0.02, k, '%.2f%s' % (v, ' *' if edge[k] == 'black' else ''),
                     va='center', fontsize=7)
         ax.set_yticks(range(len(vals)), labs, fontsize=7)
         ax.invert_yaxis()

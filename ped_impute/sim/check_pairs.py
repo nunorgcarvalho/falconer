@@ -33,6 +33,7 @@ Needs popstatgensim on PYTHONPATH (the integration checkout).  Usage:
 import argparse
 import json
 import os
+import pickle
 import sys
 import time
 
@@ -236,6 +237,8 @@ def main(argv=None):
                'eval': ev,
                'params': res.params.to_dict()}
         report['designs'][d] = rep
+        with open(os.path.join(args.out, 'result_%s.pkl' % d), 'wb') as f:
+            pickle.dump({'res': res, 'truth_class': V.scored_truth(truth, d_max), 'ev': ev}, f)
         write_tables(args.out, d, ev, rep)
         if not args.no_figures:
             tdeg = np.array([('UN' if c in ('UN', 'CX') else str(T.get_type(c).degree))

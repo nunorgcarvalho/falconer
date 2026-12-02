@@ -671,8 +671,9 @@ def two_deme_pattern(F, n_fit, M=1200, n_pro=2400, K=30, seed_pop=11):
     rf = np.random.default_rng(1000 + n_fit)
     d_fit = rf.integers(0, 2, n_fit)
     G_fit = rf.binomial(2, pd[d_fit]).astype(float)
-    G = np.vstack([G_fit, g]).astype(np.float32)
-    n = G.shape[0]
+    Gd = np.vstack([G_fit, g]).astype(np.float32)
+    n = Gd.shape[0]
+    G = (Bed.from_dosage(Gd).packed, n)         # packed: falconer.pca uses its C kernel
     pro = np.arange(n_fit, n)
     mask = np.zeros(n, bool)
     mask[pro] = True

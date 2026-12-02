@@ -431,7 +431,7 @@ def test_mean_models_and_errors():
     r = fi.impute(G0, g, 'observed', targets=d['kids'])
     assert np.allclose(r.par_sum[:, 0], 4.0)
     # errors
-    assert raises(NotImplementedError, fi.impute, G, g, 'uaf_pop', mean='pc')
+    assert raises(ValueError, fi.impute, G, g, 'uaf_pop', mean='pc')       # uaf_pop refuses a PC mean (FI-4)
     assert raises(ValueError, fi.impute, G, g, 'uaf_pop', freq=f[:5])
     assert raises(ValueError, fi.impute, G, g, 'uaf_pop', mean='pop', freq=f)
     assert raises(ValueError, fi.impute, G, g, 'uaf_pop', sites=[0, 99])

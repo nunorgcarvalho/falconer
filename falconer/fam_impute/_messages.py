@@ -40,7 +40,10 @@ comes from `fam.kinship`, so the same path serves a pedigree (`from_pedigree`, `
 `from_table`), a pair-table graph (`from_pairs`, whose latent nodes are pedigree nodes) and
 pedImpute's moment tables (`from_structure`: latent slot to row from `couple_relative`, within a
 couple from `couples`, across couples from `couple_couple`).  Moment tables are used in expected
-kinship; the descendants excluded are those of the skeleton.
+kinship.  Descendants are found in the graph and, since a skeleton does not link a descendant
+reached through a latent node, also by kinship: $\ell$ descends from the child $c$ of $(M,F)$
+iff $2\phi_{\ell c}-\phi_{\ell M}-\phi_{\ell F}>0$ (`_sets`; with tables averaged over pedigrees,
+a relative who descends from a child in any of them is left out).
 
 The precision form (`form='precision'`, a pedigree known as a whole, design 2.4).  glaive's
 precision system gives the posterior of the latent sides given every genotyped node of the
@@ -71,6 +74,15 @@ true likelihood.  A related couple has a joint $2\times2$ message; the Hardy-Wei
 their prior correlation and an inbred parent's excess homozygosity (design 2.4: a small
 approximation; dividing by $A$ keeps a couple with no eligible relative exactly at snipar's
 prior).  A monomorphic SNP ($\sigma^2=0$) gets the Hardy-Weinberg point mass.
+
+Missing calls (`missing='exact'`, the default).  A relative whose call is missing at a SNP
+carries no information there: the message at that SNP is the one from the called members of
+the conditioning set, re-solved from the kept kinship block (`MessagePlan.kin`) once per
+pattern of missing calls in the block.  So a missing aunt leaves her child informative, and a
+family whose relatives are all missing gets Hardy-Weinberg.  `missing='fill'` uses glaive's
+centered convention instead (the call is the mean $\mu$, the message keeps its precision); the
+precision form, which keeps no kinship block, always fills.  An MZ group is missing only when
+none of its members is called.
 
 Ensembles (`FamilyEnsemble`, design 8.3).  Targets are couples of the MAP graph, where snipar
 runs.  Each member $k$ gives the message of the parents, in that member, of the MAP couple's
@@ -109,6 +121,8 @@ _EXACT_TOL = 1e-8               # precision form: largest weight left on exclude
 _SIG_FLOOR = 1e-10              # floor of the eigenvalues of Sigma (sigma^2 units)
 _EIG_RTOL = 1e-10               # K eigenvalues below this times the largest are dropped
 _VAR_EPS = 1e-12                # sigma^2 at or below this: a monomorphic SNP
+_J_ZERO = 1e-12                 # likelihood-precision eigenvalues this close to 0 are 0 (rounding)
+_DESC_TOL = 1e-9                # 2 phi(l, c) - phi(l, M) - phi(l, F) above this: l descends from c
 _K3 = np.arange(3.0)
 
 
@@ -205,8 +219,19 @@ class MessagePlan:
     obs_col     (t, 2) position in `nodes` of a SIDE_OBSERVED side's node, -1 elsewhere
     n_relatives (t,) eligible relatives with a weight above 1e-8
     solver      (t,) str 'covariance', 'precision' or 'precision_fallback'
+    missing     'exact': a relative whose call is missing at a SNP is left out of the message
+                there (the conditioning set without her, from `kin`); 'fill': her call is the
+                mean $\mu$ (glaive's centered convention), which keeps the message's full
+                precision.  The precision form fills (it has no kinship block)
+    kin         list over targets of the (k + n_O, k + n_O) block $2\Phi$ of the message sides
+                and the conditioning set (None without one), for 'exact'
+    obs_cols    list over targets of the positions in `nodes` of the conditioning set, in the
+                order of `kin`
     kappa       the default tempering of `message` and `priors`
-    diagnostics dict of counts"""
+    diagnostics dict of counts
+
+    `means`, `message` and `priors` take a block's dosages and an optional `targets` subset
+    (indices), to bound memory: `priors` returns 9 floats per target and SNP."""
     key: str
     couples: np.ndarray
     slots: np.ndarray
@@ -225,12 +250,20 @@ class MessagePlan:
     obs_col: np.ndarray
     n_relatives: np.ndarray
     solver: np.ndarray
+    missing: str = 'exact'
+    kin: list = None
+    obs_cols: list = None
     kappa: float = KAPPA
     diagnostics: dict = field(default_factory=dict)
 
     @property
     def n_targets(self):
         return int(self.couples.size)
+
+    def _sel(self, targets):
+        if targets is None:
+            return np.arange(self.n_targets)
+        return np.asarray(targets, dtype=np.int64).reshape(-1)
 
     def node_dosages(self, g):
         """(n, b) dosage of each node: the mean of its called genotype rows (an MZ group's
@@ -247,79 +280,131 @@ class MessagePlan:
         with np.errstate(invalid='ignore', divide='ignore'):
             return np.where(c > 0, s / np.maximum(c, 1.0), np.nan)
 
-    def means(self, g, mu):
-        """(t, b, 2) relatives-only mean genotype of each side (genotype units, 0..2), NaN for
-        sides without a message.  g: (len(rows), b) dosages (NaN missing, filled with mu as
-        the engine does); mu: (b,) expected dosage 2 p."""
+    def _cells(self, g, mu, ts):
+        """Centered means (len(ts), b, 2) of the message sides, and the cells whose missing
+        calls change the message: a list of (position in ts, SNP columns, G, J), each 2 x 2."""
+        b = mu.size
+        dm = np.zeros((ts.size, b, 2))
+        patches = []
+        if not self.nodes.size:
+            return dm, patches
+        x = self.node_dosages(g) - mu[None, :]
+        miss = np.isnan(x)
+        x0 = np.where(miss, 0.0, x)
+        r = np.stack([2 * ts, 2 * ts + 1], axis=1).ravel()
+        dm[:] = np.asarray(self.W[r] @ x0).reshape(ts.size, 2, b).transpose(0, 2, 1)
+        if self.missing != 'exact' or self.kin is None or not miss.any():
+            return dm, patches
+        for j, t in enumerate(ts.tolist()):
+            P = self.kin[t]
+            oc = self.obs_cols[t]
+            if P is None or not oc.size:
+                continue
+            mm = miss[oc]
+            aff = np.flatnonzero(mm.any(axis=0))
+            if not aff.size:
+                continue
+            ms = np.flatnonzero(self.side[t] == SIDE_MESSAGE)
+            k = ms.size
+            pats, inv = np.unique(mm[:, aff].T, axis=0, return_inverse=True)
+            inv = inv.ravel()
+            for q in range(pats.shape[0]):
+                cols = aff[inv == q]
+                called = np.flatnonzero(~pats[q])
+                A = P[:k, :k]
+                if called.size:
+                    C = P[:k, k + called]
+                    K = P[np.ix_(k + called, k + called)]
+                    try:
+                        B = np.linalg.solve(K, C.T).T
+                    except np.linalg.LinAlgError:
+                        B, _ = _robust_solve(K, C)
+                    Sig = A - B @ C.T
+                    d = B @ x0[oc[called]][:, cols]
+                else:
+                    Sig = A.copy()
+                    d = np.zeros((k, cols.size))
+                _, G2, J2, _, _ = _finish(A[None], Sig[None])
+                Gf = np.zeros((2, 2))
+                Jf = np.zeros((2, 2))
+                ix = np.ix_(ms, ms)
+                Gf[ix], Jf[ix] = G2[0], J2[0]
+                dm[j][np.ix_(cols, ms)] = d.T
+                patches.append((j, cols, Gf, Jf))
+        return dm, patches
+
+    def means(self, g, mu, targets=None):
+        """(len(targets), b, 2) relatives-only mean genotype of each side (genotype units,
+        0..2), NaN for sides without a message.  g: (len(rows), b) dosages, NaN missing (see
+        `missing`); mu: (b,) expected dosage 2 p; targets: indices (default all)."""
         mu = np.asarray(mu, dtype=np.float64).reshape(-1)
-        dm = self._centered_means(g, mu)
+        ts = self._sel(targets)
+        dm, _ = self._cells(g, mu, ts)
         m = mu[None, :, None] + dm
-        m[self.side != SIDE_MESSAGE] = np.nan
+        ti, si = np.nonzero(self.side[ts] != SIDE_MESSAGE)
+        m[ti, :, si] = np.nan
         return m
 
-    def _centered_means(self, g, mu):
-        t = self.n_targets
-        b = mu.size
-        if not self.nodes.size:
-            return np.zeros((t, b, 2))
-        x = self.node_dosages(g) - mu[None, :]
-        x = np.where(np.isnan(x), 0.0, x)
-        return np.asarray(self.W @ x).reshape(t, 2, b).transpose(0, 2, 1)
-
-    def message(self, g, mu, kappa=None):
-        r"""The tempered Gaussian message in genotype units: (eta (t, b, 2), lam (t, b, 2, 2)),
-        $\log\lambda(k)=\eta^\top k-\tfrac12k^\top\Lambda k$; zero for sides without a message and
-        at monomorphic SNPs."""
+    def message(self, g, mu, kappa=None, targets=None):
+        r"""The tempered Gaussian message in genotype units: (eta (t, b, 2), lam (t, b, 2, 2))
+        for `targets` (default all), $\log\lambda(k)=\eta^\top k-\tfrac12k^\top\Lambda k$; zero
+        for sides without a message and at monomorphic SNPs."""
         kappa = self.kappa if kappa is None else float(kappa)
         mu = np.asarray(mu, dtype=np.float64).reshape(-1)
+        ts = self._sel(targets)
         p = 0.5 * mu
         s2 = 2.0 * p * (1.0 - p)
         ok = s2 > _VAR_EPS
         inv = np.where(ok, kappa / np.where(ok, s2, 1.0), 0.0)            # (b,)
-        dm = self._centered_means(g, mu)                                  # (t, b, 2)
-        Jmu = self.J.sum(axis=2)                                          # (t, 2): J 1
-        eta = (np.einsum('tij,tbj->tbi', self.G, dm) + Jmu[:, None, :] * mu[None, :, None])
-        eta = eta * inv[None, :, None]
-        lam = self.J[:, None, :, :] * inv[None, :, None, None]
+        dm, patches = self._cells(g, mu, ts)                              # (t, b, 2)
+        G, J = self.G[ts], self.J[ts]
+        eta = (np.einsum('tij,tbj->tbi', G, dm) + J.sum(axis=2)[:, None, :] * mu[None, :, None])
+        lam = np.repeat(J[:, None, :, :], mu.size, axis=1)
+        for j, cols, Gf, Jf in patches:
+            eta[j, cols] = dm[j, cols] @ Gf.T + Jf.sum(axis=1)[None, :] * mu[cols, None]
+            lam[j, cols] = Jf
+        eta *= inv[None, :, None]
+        lam *= inv[None, :, None, None]
         return eta, lam
 
-    def _base(self, g, mu):
-        """(t, b, 2, 3) per-side log base: Hardy-Weinberg, or a point mass at the called
-        genotype of a SIDE_OBSERVED side."""
-        mu = np.asarray(mu, dtype=np.float64).reshape(-1)
+    def _base(self, g, mu, ts):
+        """(len(ts), b, 2, 3) per-side log base: Hardy-Weinberg, or a point mass at the
+        called genotype of a SIDE_OBSERVED side."""
         lh = _log(hwe(0.5 * mu))                                          # (b, 3)
-        base = np.broadcast_to(lh[None, :, None, :],
-                               (self.n_targets, mu.size, 2, 3)).copy()
-        ti, si = np.nonzero(self.side == SIDE_OBSERVED)
+        base = np.broadcast_to(lh[None, :, None, :], (ts.size, mu.size, 2, 3)).copy()
+        ti, si = np.nonzero(self.side[ts] == SIDE_OBSERVED)
         if ti.size:
-            dos = self.node_dosages(g)[self.obs_col[ti, si]]               # (k, b)
+            dos = self.node_dosages(g)[self.obs_col[ts[ti], si]]          # (k, b)
             k = np.rint(dos)
             okc = ~np.isnan(k)
             pm = np.where(_K3[None, None, :] == np.where(okc, k, -1)[:, :, None], 0.0, -np.inf)
             base[ti, :, si, :] = np.where(okc[:, :, None], pm, base[ti, :, si, :])
         return base
 
-    def priors(self, g, mu, kappa=None):
-        """The relatives' priors of a block (`Priors`): g (len(rows), b) dosages (NaN
-        missing), mu (b,) the expected dosage 2 p of the run's mean model."""
+    def priors(self, g, mu, kappa=None, targets=None):
+        """The relatives' priors of a block (`Priors`) for `targets` (default all): g
+        (len(rows), b) dosages (NaN missing), mu (b,) the expected dosage 2 p of the run's
+        mean model."""
         mu = np.asarray(mu, dtype=np.float64).reshape(-1)
-        t, b = self.n_targets, mu.size
-        eta, lam = self.message(g, mu, kappa)
-        base = self._base(g, mu)
+        ts = self._sel(targets)
+        t, b = ts.size, mu.size
+        eta, lam = self.message(g, mu, kappa, ts)
+        base = self._base(g, mu, ts)
+        kind = self.kind[ts]
         pair = np.full((t, b, 3, 3), np.nan)
         single = np.full((t, b, 3), np.nan)
         free = np.full(t, -1, dtype=np.int64)
-        ip = np.flatnonzero(self.kind == 'pair')
+        ip = np.flatnonzero(kind == 'pair')
         if ip.size:
             pair[ip] = tilt_pair(eta[ip], lam[ip], base=base[ip])
-        isg = np.flatnonzero(self.kind == 'single')
+        isg = np.flatnonzero(kind == 'single')
         if isg.size:
-            f = np.where(self.side[isg, 0] == SIDE_GIVEN, 1, 0)
+            f = np.where(self.side[ts[isg], 0] == SIDE_GIVEN, 1, 0)
             free[isg] = f
             ar = np.arange(isg.size)
             single[isg] = tilt_single(eta[isg][ar, :, f], lam[isg][ar, :, f, f],
                                       base=base[isg][ar, :, f, :])
-        return Priors(pair=pair, single=single, free_side=free, kind=self.kind.copy())
+        return Priors(pair=pair, single=single, free_side=free, kind=kind.copy())
 
 
 @dataclass
@@ -345,25 +430,34 @@ class MixtureMessagePlan:
     def n_targets(self):
         return int(self.couples.size)
 
-    def priors(self, g, mu, kappa=None):
-        """The mixture of the members' priors (`Priors`); g (len(rows), b), mu (b,)."""
+    def priors(self, g, mu, kappa=None, targets=None):
+        """The mixture of the members' priors (`Priors`) for `targets` (default all); g
+        (len(rows), b), mu (b,)."""
         mu = np.asarray(mu, dtype=np.float64).reshape(-1)
         g = np.asarray(g, dtype=np.float64)
-        t, b = self.n_targets, mu.size
+        ts = (np.arange(self.n_targets) if targets is None
+              else np.asarray(targets, dtype=np.int64).reshape(-1))
+        at = np.full(self.n_targets, -1, dtype=np.int64)
+        at[ts] = np.arange(ts.size)
+        t, b = ts.size, mu.size
         pair = np.zeros((t, b, 3, 3))
         single = np.zeros((t, b, 3))
         free = np.full(t, -1, dtype=np.int64)
         for plan, w, tgt in self.members:
-            pos = np.searchsorted(self.rows, plan.rows)
-            pr = plan.priors(g[pos], mu, kappa)
-            ip = plan.kind == 'pair'
-            pair[tgt[ip]] += w * pr.pair[ip]
-            isg = plan.kind == 'single'
-            single[tgt[isg]] += w * pr.single[isg]
-            free[tgt[isg]] = pr.free_side[isg]
-        pair[self.kind != 'pair'] = np.nan
-        single[self.kind != 'single'] = np.nan
-        return Priors(pair=pair, single=single, free_side=free, kind=self.kind.copy())
+            sel = np.flatnonzero(at[tgt] >= 0)
+            if not sel.size:
+                continue
+            pr = plan.priors(g[np.searchsorted(self.rows, plan.rows)], mu, kappa, sel)
+            dest = at[tgt[sel]]
+            ip = pr.kind == 'pair'
+            pair[dest[ip]] += w * pr.pair[ip]
+            isg = pr.kind == 'single'
+            single[dest[isg]] += w * pr.single[isg]
+            free[dest[isg]] = pr.free_side[isg]
+        kind = self.kind[ts]
+        pair[kind != 'pair'] = np.nan
+        single[kind != 'single'] = np.nan
+        return Priors(pair=pair, single=single, free_side=free, kind=kind.copy())
 
 
 # ---- targets -----------------------------------------------------------------------------------
@@ -429,14 +523,16 @@ def _couple_targets(fam, couples):
 
 # ---- solves ------------------------------------------------------------------------------------
 
-def _psd_clip(M, floor=0.0):
-    """Symmetric (..., k, k) with eigenvalues clipped below at `floor`; also whether any was."""
+def _psd_clip(M, floor=0.0, zero=0.0):
+    """Symmetric (..., k, k) with eigenvalues clipped below at `floor` and those within `zero`
+    of 0 set to 0 (rounding); also whether any was clipped below `floor - zero`."""
     M = 0.5 * (M + np.swapaxes(M, -1, -2))
     w, V = np.linalg.eigh(M)
-    bad = w < floor
-    if not bad.any():
+    bad = w < floor - zero
+    fix = (w < floor) | (np.abs(w) <= zero)
+    if not fix.any():
         return M, np.zeros(M.shape[:-2], dtype=bool)
-    w = np.maximum(w, floor)
+    w = np.where(np.abs(w) <= zero, 0.0, np.maximum(w, floor))
     return np.einsum('...ij,...j,...kj->...ik', V, w, V), bad.any(axis=-1)
 
 
@@ -454,17 +550,21 @@ def _finish(A, Sig):
     """(Sigma clipped, G, J, clipped flags) for stacks of (k, k) A and Sigma."""
     Sig, c1 = _psd_clip(Sig, _SIG_FLOOR)
     G = np.linalg.inv(Sig)
-    J, c2 = _psd_clip(G - np.linalg.inv(A), 0.0)
+    J, c2 = _psd_clip(G - np.linalg.inv(A), 0.0, _J_ZERO)
     return Sig, 0.5 * (G + np.swapaxes(G, -1, -2)), J, c1, c2
 
 
 # ---- the covariance form -------------------------------------------------------------------------
 
 def _sets(fam, tg, degree, max_relatives, idx=None):
-    """Conditioning sets (sorted genotyped nodes) of targets `idx` (default all): eligible
+    r"""Conditioning sets (sorted genotyped nodes) of targets `idx` (default all): eligible
     relatives within `degree` of a latent side (the pedigree component when None), plus the
-    genotyped nodes of SIDE_GIVEN and SIDE_OBSERVED sides; capped at `max_relatives` (the
-    given and observed nodes always kept, then the highest kinship to the latent sides)."""
+    genotyped nodes of SIDE_GIVEN and SIDE_OBSERVED sides, without the excluded nodes and
+    without any node $\ell$ that descends from a genotyped child $c$ by the kinship test
+    $2\phi_{\ell c}-\phi_{\ell M}-\phi_{\ell F}=\mathrm{Cov}(g_\ell,e_c)/\sigma^2>0$ ($e_c$ the
+    child's Mendelian sampling term, independent of every non-descendant of $c$); capped at
+    `max_relatives` (the given and observed nodes always kept, then the highest kinship to the
+    latent sides).  Returns (sets, number capped, number dropped by the kinship test)."""
     idx = np.arange(tg.slots.shape[0]) if idx is None else np.asarray(idx, dtype=np.int64)
     gen = fam.genotyped
     msg = tg.side[idx] == SIDE_MESSAGE
@@ -484,6 +584,7 @@ def _sets(fam, tg, degree, max_relatives, idx=None):
         for k, v in enumerate(lat.tolist()):
             rel_of[v] = rel.of(k)[0]
     sets, keep_always = [], []
+    n_desc = 0
     for i in idx.tolist():
         ms = [int(tg.slots[i, s]) for s in (0, 1) if tg.side[i, s] == SIDE_MESSAGE]
         fixed = np.array([int(tg.slots[i, s]) for s in (0, 1)
@@ -492,6 +593,15 @@ def _sets(fam, tg, degree, max_relatives, idx=None):
         o = np.unique(np.concatenate(parts)) if parts else np.zeros(0, np.int64)
         o = np.setdiff1d(o, tg.excl[i], assume_unique=True)
         o = np.setdiff1d(o, np.asarray(ms, dtype=np.int64), assume_unique=False)
+        kd = tg.kids[i]
+        if ms and o.size and kd is not None and kd.size and (tg.slots[i] >= 0).all():
+            # descendants the graph does not link (moment tables: through a latent node)
+            oo, kk = np.repeat(o, kd.size), np.tile(kd, o.size)
+            dev = (2.0 * fam.kinship(oo, kk) - fam.kinship(np.full(oo.size, tg.slots[i, 0]), oo)
+                   - fam.kinship(np.full(oo.size, tg.slots[i, 1]), oo))
+            desc = (dev.reshape(o.size, kd.size) > _DESC_TOL).any(axis=1)
+            n_desc += int(desc.sum())
+            o = o[~desc]
         sets.append(o if ms else np.zeros(0, np.int64))
         keep_always.append(fixed)
     n_capped = 0
@@ -509,14 +619,15 @@ def _sets(fam, tg, degree, max_relatives, idx=None):
             fx = np.isin(o, keep_always[j])
             order = np.lexsort((o, -sc, ~fx))
             sets[j] = np.sort(o[order[:cap]])
-    return sets, n_capped
+    return sets, n_capped, n_desc
 
 
 def _covariance(fam, tg, degree, max_relatives, idx=None):
     """Messages of targets `idx` (default all) in the covariance form: a list of per-target
-    (obs nodes, B (k, n), Sigma (k, k), A (k, k), message sides) and counts."""
+    (obs nodes, B (k, n), Sigma (k, k), A (k, k), the 2 Phi block of [sides, obs]) and
+    counts."""
     idx = np.arange(tg.slots.shape[0]) if idx is None else np.asarray(idx, dtype=np.int64)
-    sets, n_capped = _sets(fam, tg, degree, max_relatives, idx)
+    sets, n_capped, n_desc = _sets(fam, tg, degree, max_relatives, idx)
     Rs, ks = [], []
     for j, i in enumerate(idx.tolist()):
         ms = np.array([int(tg.slots[i, s]) for s in (0, 1) if tg.side[i, s] == SIDE_MESSAGE],
@@ -550,8 +661,9 @@ def _covariance(fam, tg, degree, max_relatives, idx=None):
             B = np.zeros((len(js), k, 0))
             Sig = A.copy()
         for q, j in enumerate(js):
-            out[j] = (Rs[j][k:], B[q], Sig[q], A[q])
-    return out, {'n_sets_capped': n_capped, 'n_solve_repairs': n_rep}
+            out[j] = (Rs[j][k:], B[q], Sig[q], A[q], P[q])
+    return out, {'n_sets_capped': n_capped, 'n_solve_repairs': n_rep,
+                 'n_descendants_by_kinship': n_desc}
 
 
 # ---- the precision form ------------------------------------------------------------------------
@@ -619,7 +731,7 @@ def _precision(fam, tg):
 
 # ---- assembly ----------------------------------------------------------------------------------
 
-def _assemble(fam, tg, res, solver, key, kappa, couples, diag):
+def _assemble(fam, tg, res, solver, key, kappa, couples, diag, missing):
     t = tg.slots.shape[0]
     side = tg.side
     sigma = np.zeros((t, 2, 2))
@@ -629,6 +741,7 @@ def _assemble(fam, tg, res, solver, key, kappa, couples, diag):
     r2 = np.full((t, 2), np.nan)
     n_rel = np.zeros(t)
     et, en, ew = [], [], []
+    all_obs = []
     n_sig, n_j = 0, 0
     # batch _finish by k
     for k in (1, 2):
@@ -646,6 +759,7 @@ def _assemble(fam, tg, res, solver, key, kappa, couples, diag):
             sigma[i][ix], prior[i][ix], G[i][ix], J[i][ix] = Sg[q], A[q], Gk[q], Jk[q]
             r2[i, ms] = 1.0 - np.diag(Sg[q]) / np.diag(A[q])
             obs, B = res[i][0], res[i][1]
+            all_obs.append(obs)
             for r, s in enumerate(ms):
                 keep = np.abs(B[r]) > _W_EPS
                 et.append(np.full(int(keep.sum()), 2 * i + s))
@@ -655,7 +769,9 @@ def _assemble(fam, tg, res, solver, key, kappa, couples, diag):
     ti, si = np.nonzero(side == SIDE_OBSERVED)
     cat = (lambda xs, dt: np.concatenate(xs).astype(dt) if xs else np.zeros(0, dtype=dt))
     et, en, ew = cat(et, np.int64), cat(en, np.int64), cat(ew, np.float64)
-    nodes = np.unique(np.concatenate([en, tg.slots[ti, si]]))
+    exact = missing == 'exact'
+    nodes = np.unique(np.concatenate([en, tg.slots[ti, si]]
+                                     + (all_obs if exact else [])).astype(np.int64))
     W = sp.csr_matrix((ew, (et, np.searchsorted(nodes, en))), shape=(2 * t, nodes.size))
     W.sum_duplicates()
     W.sort_indices()
@@ -668,6 +784,13 @@ def _assemble(fam, tg, res, solver, key, kappa, couples, diag):
     rows = np.unique(mrows)
     node_indptr = np.concatenate([[0], np.cumsum(cnt)]).astype(np.int64)
     node_pos = np.searchsorted(rows, mrows)
+    kin = [None] * t
+    obs_cols = [np.zeros(0, np.int64)] * t
+    if exact:
+        for i in range(t):
+            if res[i] is not None and len(res[i]) > 4 and res[i][0].size:
+                kin[i] = res[i][4]
+                obs_cols[i] = np.searchsorted(nodes, res[i][0])
     kind = _kind(side)
     diag = dict(diag)
     diag.update({'n_targets': t, 'kind': {k: int(np.sum(kind == k))
@@ -680,10 +803,11 @@ def _assemble(fam, tg, res, solver, key, kappa, couples, diag):
                        side=side, kind=kind, rows=rows, nodes=nodes, node_indptr=node_indptr,
                        node_pos=node_pos, W=W, sigma=sigma, prior_cov=prior, G=G, J=J, r2=r2,
                        obs_col=obs_col, n_relatives=n_rel, solver=solver.astype(str),
-                       kappa=float(kappa), diagnostics=diag)
+                       missing=missing, kin=kin, obs_cols=obs_cols, kappa=float(kappa),
+                       diagnostics=diag)
 
 
-def _plan_targets(fam, tg, couples, form, degree, max_relatives, kappa):
+def _plan_targets(fam, tg, couples, form, degree, max_relatives, kappa, missing):
     t = tg.slots.shape[0]
     solver = np.full(t, 'covariance', dtype=object)
     diag = {'form': form, 'degree': None if degree is None else int(degree),
@@ -703,10 +827,10 @@ def _plan_targets(fam, tg, couples, form, degree, max_relatives, kappa):
     else:
         res, d2 = _covariance(fam, tg, degree, max_relatives)
         diag.update(d2)
-    return _assemble(fam, tg, res, solver, 'messages[%s]' % form, kappa, couples, diag)
+    return _assemble(fam, tg, res, solver, 'messages[%s]' % form, kappa, couples, diag, missing)
 
 
-def _ensemble_plan(ens, couples, degree, max_relatives, kappa):
+def _ensemble_plan(ens, couples, degree, max_relatives, kappa, missing):
     mp = ens.map
     tg0 = _couple_targets(mp, couples)
     t = tg0.slots.shape[0]
@@ -744,8 +868,10 @@ def _ensemble_plan(ens, couples, degree, max_relatives, kappa):
             excl.append(_closure(ch, kn) if kn.size else np.zeros(0, np.int64))
             n_none += int(np.sum(side[j] == SIDE_NONE))
         # a GIVEN side whose row is missing from the member stays NONE; keep the MAP's kind
-        tgk = _Targets(slots=slots, side=side, kids=[None] * tk.size, excl=excl)
-        pk = _plan_targets(g, tgk, couples[tk], 'covariance', degree, max_relatives, kappa)
+        kids_k = [g.row_node[kid_rows[i]][g.row_node[kid_rows[i]] >= 0] for i in tk.tolist()]
+        tgk = _Targets(slots=slots, side=side, kids=kids_k, excl=excl)
+        pk = _plan_targets(g, tgk, couples[tk], 'covariance', degree, max_relatives, kappa,
+                           missing)
         pk.kind = _kind(np.where(tg0.side[tk] == SIDE_GIVEN, SIDE_GIVEN, side))
         members.append((pk, float(ens.weights[k]), tk))
         rows_all.append(pk.rows)
@@ -760,7 +886,7 @@ def _ensemble_plan(ens, couples, degree, max_relatives, kappa):
 
 
 def message_plan(fam, couples, *, form='covariance', degree=3, max_relatives=MAX_RELATIVES,
-                 kappa=KAPPA, kinship='expected'):
+                 kappa=KAPPA, missing='exact', kinship='expected'):
     r"""The relatives-only messages of `couples` (indices into `fam.couples()`; the MAP graph's
     for a FamilyEnsemble): a `MessagePlan` (a `MixtureMessagePlan` for an ensemble).  See the
     module docstring.
@@ -773,7 +899,12 @@ def message_plan(fam, couples, *, form='covariance', degree=3, max_relatives=MAX
     max_relatives  cap on a conditioning set, keeping a genotyped parent and the relatives of
                    highest kinship with the latent parents (default 200; None: no cap)
     kappa          default tempering of the message (`KAPPA` = 0.8)
+    missing        'exact' (default): a relative's missing call removes her from the message
+                   at that SNP (covariance form); 'fill': the call is the mean (glaive's
+                   centered convention).  The precision form fills
     kinship        'expected' only (the messages use expected kinship in every input)"""
+    if missing not in ('exact', 'fill'):
+        raise ValueError("missing must be 'exact' or 'fill'")
     if form not in FORMS:
         raise ValueError('form must be one of %s' % (FORMS,))
     if kinship != 'expected':
@@ -786,11 +917,11 @@ def message_plan(fam, couples, *, form='covariance', degree=3, max_relatives=MAX
     if isinstance(fam, FamilyEnsemble):
         if form == 'precision':
             raise NotImplementedError("form='precision' on a FamilyEnsemble")
-        return _ensemble_plan(fam, couples, degree, max_relatives, kappa)
+        return _ensemble_plan(fam, couples, degree, max_relatives, kappa, missing)
     if form == 'precision':
         if getattr(fam, 'moments', None) is not None:
             raise NotImplementedError("form='precision' needs a pedigree: a from_structure "
                                       "graph holds moment tables, which have no A^-1")
         degree, max_relatives = None, None
     tg = _couple_targets(fam, couples)
-    return _plan_targets(fam, tg, couples, form, degree, max_relatives, kappa)
+    return _plan_targets(fam, tg, couples, form, degree, max_relatives, kappa, missing)

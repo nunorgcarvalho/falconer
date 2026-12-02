@@ -33,7 +33,8 @@ With `h` the fork's `imputed_par_gts` (per-parent scale, 0..2), `g_p` the genoty
                                               branch returns the mean parent, not the missing one)
 S is the parental sum on 0..4, A1 counted (Falconer's dosages go in, no flip).  NaN where the
 core does not impute (no IBD at the SNP and no backup).  `theta`, `theta_perp` and `tau2` are
-NaN: a nonlinear estimator has no closed form.
+NaN: a nonlinear estimator has no closed form; `pcov` holds each target's posterior variance
+averaged over SNPs (parameter `pcov`).
 
 Per-parent values (`per_parent=True`): the genotyped parent's own call (the mean parent where
 her call is missing), and `h` for the other; with no genotyped parent both are `h`.
@@ -58,6 +59,9 @@ Parameters (`snipar:backup=true,phased=false,half_window=30`):
   half_window   haplotype IBD window (default 50); the engine decodes this many SNPs of
                 context on each side of a block, so results do not depend on `block_snps`
   ibd_threshold the core's haplotype-IBD threshold (default 0.999)
+  pcov          each target's posterior variance in the result's `pcov` (default True; the
+                SNP average of the per-cell variance, `_snipar_pcov`, explainer "Posterior
+                variance"); false skips the recomputation it needs
   mate_freqs    array, not a string: (m,) frequency of the missing parent in one-parent
                 families, one entry per SNP of geno (NaN falls back to the core's default
                 formula, which for pooled frequencies is the pooled frequency itself)

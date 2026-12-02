@@ -112,17 +112,27 @@ def histogram(scores):
     return np.array(h), int(ok.sum()), int((~ok).sum())
 
 
+def _group(code):
+    """Class of a degree-2 raw type for the term-alone check: half-siblings, a relative through
+    one ancestor line who is older (`older`: grandparent, aunt or uncle of the first person) or
+    younger (`younger`: grandchild, niece or nephew)."""
+    u, v, a = T.parse_code(code)
+    return 'HS' if u == v else ('older' if u > v else 'younger')
+
+
 def check(lib, test, rho):
     """Held-out mean log density per type and the accuracy of the term alone on the degree-2
-    types (from the sibling's view, equal prior over the degree's types)."""
+    types (from the first person's view, equal prior over the degree's types): `exact` the
+    type, `group` half-sibling against older against younger relative (what the scores can
+    tell: grandparent from aunt or uncle needs the sibship and segment-count evidence)."""
     out = {'logpdf': {}, 'degree2': {}}
     deg2 = lib.by_degree.get(2, [])
+    grp = np.array([_group(k) for k in deg2])
     for c, s in test.items():
         ok = np.isfinite(s).all(axis=1)
         if not ok.any():
             continue
-        lp = [lib.logpdf(c, a, b, rho) for a, b in s[ok]]
-        out['logpdf'][c] = float(np.mean(lp))
+        out['logpdf'][c] = float(np.mean([lib.logpdf(c, a, b, rho) for a, b in s[ok]]))
     for c in deg2:
         if c not in test:
             continue
@@ -131,10 +141,17 @@ def check(lib, test, rho):
         if not s.size:
             continue
         L = np.array([[lib.logpdf(k, a, b, rho) for k in deg2] for a, b in s])
+        # the group's posterior: summed over the group's types (equal prior)
+        P = np.exp(L - L.max(axis=1, keepdims=True))
+        P /= P.sum(axis=1, keepdims=True)
+        G3 = {g: P[:, grp == g].sum(axis=1) for g in ('HS', 'older', 'younger')}
         top = np.array(deg2)[L.argmax(axis=1)]
-        out['degree2'][c] = {'n': int(s.shape[0]), 'accuracy': float(np.mean(top == c)),
-                             'confused_with': {k: float(np.mean(top == k)) for k in deg2
-                                               if k != c and np.mean(top == k) > 0.005}}
+        want = _group(c)
+        out['degree2'][c] = {
+            'n': int(s.shape[0]), 'accuracy_exact': float(np.mean(top == c)),
+            'accuracy_group': float(np.mean(np.argmax([G3[g] for g in G3], axis=0)
+                                            == list(G3).index(want))),
+            'mean_p_group': float(G3[want].mean())}
     return out
 
 
@@ -190,8 +207,9 @@ def main():
         for r in args.rho:
             ck = check(lib, te[(t, r)], r)
             lib_d['check']['%g' % r] = ck
-            log('t=%g rho=%g degree-2 accuracy of the term alone: %s' % (t, r, '  '.join(
-                '%s %.3f' % (c, v['accuracy']) for c, v in ck['degree2'].items())))
+            log('t=%g rho=%g degree 2, term alone (exact type / group): %s' % (t, r, '  '.join(
+                '%s %.2f/%.2f' % (c, v['accuracy_exact'], v['accuracy_group'])
+                for c, v in ck['degree2'].items())))
         if args.explore:
             continue
         path = os.path.join(args.out, 'hapscore_t%g.json' % t)

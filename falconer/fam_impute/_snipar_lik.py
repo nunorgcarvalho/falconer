@@ -165,7 +165,7 @@ def moments1(lik, prior):
     return mu, np.maximum(s2 / Zs - mu * mu, 0.0), ok
 
 
-# ---- the pair posteriors, one per branch of the core ----------------------------------------------
+# ---- the pair posteriors, one per branch of the core ---------------------------------------------
 
 def sib_pair(state, g1, g2, prior):
     r"""No genotyped parent, unphased pair (g1, g2) in IBD state `state` (a self pair: g1 = g2,
@@ -226,7 +226,7 @@ def par_backup(gp, gk, prior):
     return moments1(lambda c: np.prod(_TRANS[gp, c, gk], axis=-2), prior)
 
 
-# ---- priors ---------------------------------------------------------------------------------------
+# ---- priors --------------------------------------------------------------------------------------
 
 class ParentPrior:
     r"""The prior over a nuclear family's two latent parents, per family and core SNP of a block.
@@ -343,7 +343,7 @@ class _HWEGroup:
         return self.pdb[..., a] * self.pdb[..., c]
 
 
-# ---- the branches ----------------------------------------------------------------------------------
+# ---- the branches --------------------------------------------------------------------------------
 
 def _sib_branch(gI, gJ, in0, in1, in2, selfs, gk, mk, use_backup, phased, wpair, wback):
     """No-parent imputation of S: (S, V, D, EM) each (F, b), NaN = none; EM = E[G_M].
@@ -426,7 +426,7 @@ def _par_branch(gp, gI, gJ, in0, in1, in2, selfs, gk, mk, use_backup, phased, wm
         sflags, pflags, ph, I, J = phased
         ph = np.clip(ph, 0, 1)
         pcons = pflags.sum(2) == 1                                     # (F, k, b)
-        po_off = (pflags[:, :, 1] | pflags[:, :, 3])                    # child hap shared with the parent
+        po_off = pflags[:, :, 1] | pflags[:, :, 3]          # the child's hap shared with the parent
         if in1.shape[1]:
             scons = sflags.sum(2) == 1
             sh1 = sflags[:, :, 2] | sflags[:, :, 3]

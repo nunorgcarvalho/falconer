@@ -67,6 +67,9 @@ __all__ = ['LDL', 'SelectedInverse', 'selected_inverse', 'PrecisionSystem', 'pre
 MAX_BATCH = 4000                # latent nodes per factorization batch (a bigger component: its own)
 _RHS_BYTES = 1 << 27            # budget of a dense block of right-hand sides
 _BLOCK_BYTES = 1 << 27          # budget of the per-block working arrays of impute_nodes
+_DENSE_TAIL_MIN = 64           # a trailing clique at least this long is inverted densely ...
+_DENSE_TAIL_MAX = 4000         # ... up to this many columns (k^2 doubles)
+_PAIR_BUDGET = 1 << 22         # Z entries read per vectorized step of Takahashi's recurrence
 _ZERO_TOL = 1e-10               # SuperLU entries outside the symbolic pattern must be this small
 _W_EPS = 1e-12                  # weights at or below this are dropped from W (as _gaussian)
 _N_REL_EPS = 1e-8               # a relative counts as used above this weight (as _gaussian)
@@ -122,57 +125,102 @@ def _tree_depth(parent):
     return np.asarray(depth, dtype=np.int64)
 
 
+def _dense_tail(cnt, n):
+    """Length of the trailing clique of the pattern: the last k columns whose strictly lower
+    patterns are complete (column n - 1 - i holds i entries)."""
+    k = 0
+    while k < n and k < _DENSE_TAIL_MAX and cnt[n - 1 - k] == k:
+        k += 1
+    return k if k >= _DENSE_TAIL_MIN else 0
+
+
 def _takahashi(parent, indptr, indices, lval, d):
     """Entries of $Z = (L D L^\\top)^{-1}$ on the pattern (indptr, indices) of the unit lower
-    factor L (strictly lower values `lval`) and its diagonal: (z, zdiag).  One vectorized step
-    per depth of the elimination tree, roots first (module docstring)."""
+    factor L (strictly lower values `lval`) and its diagonal: (z, zdiag).
+
+    The trailing clique (the root block of a looped pedigree, which a fill-reducing order puts
+    last), when it has at least `_DENSE_TAIL_MIN` columns, is inverted densely:
+    $Z_{22} = L_{22}^{-\\top} D_2^{-1} L_{22}^{-1}$ depends on the trailing block of L only, and
+    entries read from it are then plain indexing.  The other columns take one vectorized step
+    per depth of the elimination tree, roots first, in chunks of at most `_PAIR_BUDGET` reads
+    (module docstring)."""
     n = d.size
     nnz = indices.size
     cnt = np.diff(indptr)
-    keys = np.repeat(np.arange(n, dtype=np.int64), cnt) * n + indices
+    col_of = np.repeat(np.arange(n, dtype=np.int64), cnt)
+    keys = col_of * n + indices
     z = np.zeros(nnz)
     zd = np.zeros(n)
     if n == 0:
         return z, zd
-    depth = _tree_depth(parent)
+    k_t = _dense_tail(cnt, n)
+    n0 = n - k_t
+    Zt = None
+    if k_t:
+        from scipy.linalg import solve_triangular
+        tail = col_of >= n0
+        L22 = np.eye(k_t)
+        L22[indices[tail] - n0, col_of[tail] - n0] = lval[tail]
+        Li = solve_triangular(L22, np.eye(k_t), lower=True, unit_diagonal=True)
+        Zt = Li.T @ (Li / d[n0:, None])
+        Zt = 0.5 * (Zt + Zt.T)
+        z[tail] = Zt[indices[tail] - n0, col_of[tail] - n0]
+        zd[n0:] = np.diag(Zt)
+    depth = _tree_depth(parent)[:n0]
     order = np.argsort(depth, kind='stable')
     bounds = np.flatnonzero(np.diff(depth[order])) + 1
-    for cols in np.split(order, bounds):
-        s = cnt[cols]
-        st = indptr[cols]
-        if s.sum():
-            s2 = s * s
-            tot = int(s2.sum())
-            cj = np.repeat(np.arange(cols.size), s2)
-            w = np.arange(tot, dtype=np.int64) - np.repeat(np.cumsum(s2) - s2, s2)
-            sj = s[cj]
-            ea = st[cj] + w // sj                       # entry (a, j): a = indices[ea]
-            eb = st[cj] + w % sj                        # entry (b, j)
-            a, b = indices[ea], indices[eb]
-            same = a == b
-            zab = np.empty(tot)
-            zab[same] = zd[a[same]]
-            lo = np.minimum(a[~same], b[~same])
-            hi = np.maximum(a[~same], b[~same])
+    for level in np.split(order, bounds) if n0 else []:
+        s_l = cnt[level]
+        # chunks of one level (its columns are independent) bound the working arrays
+        cum = np.cumsum(s_l * s_l)
+        brk = np.flatnonzero(np.diff(cum // _PAIR_BUDGET)) + 1
+        for cols in np.split(level, brk):
+            _takahashi_columns(cols, cnt, indptr, indices, lval, d, keys, z, zd, n, n0, Zt)
+    return z, zd
+
+
+def _takahashi_columns(cols, cnt, indptr, indices, lval, d, keys, z, zd, n, n0, Zt):
+    """One step of `_takahashi`: columns `cols`, whose ancestors are done."""
+    nnz = indices.size
+    s = cnt[cols]
+    st = indptr[cols]
+    if s.sum():
+        s2 = s * s
+        tot = int(s2.sum())
+        cj = np.repeat(np.arange(cols.size), s2)
+        w = np.arange(tot, dtype=np.int64) - np.repeat(np.cumsum(s2) - s2, s2)
+        sj = s[cj]
+        ea = st[cj] + w // sj                           # entry (a, j): a = indices[ea]
+        eb = st[cj] + w % sj                            # entry (b, j)
+        a, b = indices[ea], indices[eb]
+        zab = np.empty(tot)
+        dense = (a >= n0) & (b >= n0) if Zt is not None else np.zeros(tot, dtype=bool)
+        if dense.any():
+            zab[dense] = Zt[a[dense] - n0, b[dense] - n0]
+        same = (a == b) & ~dense
+        zab[same] = zd[a[same]]
+        rest = ~(dense | same)
+        if rest.any():
+            lo = np.minimum(a[rest], b[rest])
+            hi = np.maximum(a[rest], b[rest])
             k = lo * n + hi
             pos = np.searchsorted(keys, k)
             if np.any(pos >= nnz) or np.any(keys[np.minimum(pos, nnz - 1)] != k):
                 raise RuntimeError('the factor pattern is not closed (a bug: report it)')
-            zab[~same] = z[pos]
-            prod = zab * lval[eb]
-            # ea is non-decreasing, each (column, a) a run of s_j products
-            starts = np.flatnonzero(np.concatenate([[True], ea[1:] != ea[:-1]]))
-            z[ea[starts]] = -np.add.reduceat(prod, starts)
-        # diagonal: Z_jj = 1/d_j - l' Z_{S_j, j}
-        zjj = 1.0 / d[cols]
-        has = s > 0
-        if has.any():
-            sh = s[has]
-            off = np.cumsum(sh) - sh
-            ent = np.repeat(st[has] - off, sh) + np.arange(int(sh.sum()), dtype=np.int64)
-            zjj[has] -= np.add.reduceat(lval[ent] * z[ent], off)
-        zd[cols] = zjj
-    return z, zd
+            zab[rest] = z[pos]
+        prod = zab * lval[eb]
+        # ea is non-decreasing, each (column, a) a run of s_j products
+        starts = np.flatnonzero(np.concatenate([[True], ea[1:] != ea[:-1]]))
+        z[ea[starts]] = -np.add.reduceat(prod, starts)
+    # diagonal: Z_jj = 1/d_j - l' Z_{S_j, j}
+    zjj = 1.0 / d[cols]
+    has = s > 0
+    if has.any():
+        sh = s[has]
+        off = np.cumsum(sh) - sh
+        ent = np.repeat(st[has] - off, sh) + np.arange(int(sh.sum()), dtype=np.int64)
+        zjj[has] -= np.add.reduceat(lval[ent] * z[ent], off)
+    zd[cols] = zjj
 
 
 class SelectedInverse:

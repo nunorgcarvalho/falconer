@@ -131,6 +131,18 @@ def test_selected_inverse_dense():
         b = np.random.default_rng(0).normal(size=(lat.size, 3))
         assert np.allclose(f.solve(b), Z @ b, atol=1e-10)
     assert random_pedigree(1).inbreeding.max() > 0
+    # a looped population pedigree whose root block is a clique: inverted densely
+    fam = random_pedigree(3, n_gen=6, n_per_gen=300)
+    lat = np.flatnonzero(fam.latent)
+    sub = _precision._restrict(fam, lat)
+    sys_ = _precision.PrecisionSystem(sub.mother, sub.father, sub.D, sub.observed,
+                                      max_batch=10 ** 6)
+    f = sys_.factors[0]
+    assert _precision._dense_tail(np.diff(f.indptr), f.n) >= _precision._DENSE_TAIL_MIN
+    QLL = _precision._precision_matrix(sub.mother, sub.father, sub.D)[sys_.lat][:, sys_.lat]
+    Z = np.linalg.inv(QLL.toarray())
+    S = f.sinv.tocsr().tocoo()
+    assert np.allclose(S.data, Z[S.row, S.col], atol=1e-12, rtol=1e-10)
     # an empty matrix
     e = _precision.LDL(sp.csc_matrix((0, 0)))
     assert e.sinv.diag().size == 0 and e.solve(np.zeros((0, 2))).shape == (0, 2)

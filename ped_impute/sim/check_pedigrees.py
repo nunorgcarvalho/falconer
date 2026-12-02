@@ -270,7 +270,10 @@ def _block_config(br, M):
                 c = T.reverse(c)
             if c == 'CX':
                 representable = False
-            t = T.get_type(c) if c not in ('', 'UN', 'CX') else None
+            # caches written before validate.scored_truth returned objects may hold a
+            # degree class truncated to 'de' (a block whose other pairs were all 'UN' or
+            # 'CX'); every degree class is 'distant' here
+            t = T.get_type(c) if c not in ('', 'UN', 'CX', 'de') else None
             if t is not None and t.explicit and t.degree is not None and t.degree <= 3:
                 want[(a, b)] = c
     p = 0.0

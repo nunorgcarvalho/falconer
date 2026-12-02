@@ -1,0 +1,297 @@
+"""Result records of fam_impute (design section 4): `FamImputeResult` (parents of probands)
+and `NodeImputeResult` (arbitrary pedigree nodes), both derived from falconer.results.Result.
+
+Scales: a parental sum on 0..4 and a parent or node on 0..2, counting allele A1; NaN = not
+imputed.  Variances (tau2, pcov) are in sigma^2 = 2 p (1 - p) units.
+
+Targets.  Values are stored once per target: a couple-level method (BLUP lin, glaive, snipar,
+observed) has one target per couple, shared by full sibs; equal-weight lin_* has one target
+per proband (review M1).  `target` maps each proband to its target row, and the proband-level
+arrays (`par_sum`, `mother`, `father`) are views materialized on first access by indexing
+the target-level arrays with it.
+
+Parent status codes: STATUS_OBSERVED (0, a genotyped parent, passed through exactly),
+STATUS_IMPUTED (1), STATUS_NONE (-1, no parent and nothing imputed).
+"""
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from ..results import Result
+
+__all__ = ['FamImputeResult', 'NodeImputeResult', 'STATUS_OBSERVED', 'STATUS_IMPUTED',
+           'STATUS_NONE']
+
+STATUS_OBSERVED, STATUS_IMPUTED, STATUS_NONE = 0, 1, -1
+
+
+def _rows_1d(x, name, n=None, dtype=np.int64):
+    a = np.ascontiguousarray(np.asarray(x, dtype=dtype).ravel())
+    if n is not None and a.size != n:
+        raise ValueError('%s must have %d entries, got %d' % (name, n, a.size))
+    return a
+
+
+def _check_2d(x, name, rows, m):
+    if x is not None and (np.ndim(x) != 2 or x.shape[0] != rows or (m is not None and x.shape[1] != m)):
+        raise ValueError('%s must have shape (%d, %s), got %s' % (name, rows, m, np.shape(x)))
+
+
+@dataclass
+class FamImputeResult(Result):
+    """Imputed parents of probands (design section 4.1).
+
+    method          method key with its weights mode (e.g. 'lin_eq2[blup]'), or 'best'
+    individuals     (n_o,) int64 genotype rows of the probands, sorted
+    sites           (m,) int64 SNP indices of the input
+    target          (n_o,) int64 target row of each proband
+    target_par_sum  (t, m) float32 E[G_m + G_f] per target, 0..4, NaN = not imputed
+    target_mother, target_father
+                    (t, m) float32 per-parent values per target, 0..2 (per_parent=True),
+                    else None; when both parents are latent and the method gives only the
+                    mean, mother = father = par_sum / 2.  Unoriented couples hold
+                    parent_a / parent_b here
+    parent_status   (n_o, 2) int8 [mother, father]: STATUS_OBSERVED / _IMPUTED / _NONE
+    mother_row, father_row
+                    (n_o,) int64 genotype row of an observed parent, else -1
+    source          (n_o,) str method key that imputed the proband (a cascade), '' if none
+    theta, theta_perp, tau2
+                    (t,) float per target: accuracy, identifying accuracy and posterior
+                    variance of the mean parent T (sigma^2 units); NaN for block methods
+    oriented        (n_o,) bool, False where the data cannot tell which parent is the mother
+                    (pedImpute's unoriented couples); None = all oriented
+    pcov            block-diagonal posterior covariance over targets (scipy CSR, sigma^2
+                    units), on request, else None
+    n_obs_alleles   (n_o, m) float16 snipar's observed parental alleles, on request
+    gv, gv_var      (n_o, k) imputed parental genetic values and their error variances
+                    (section 7), when betas are given
+    n_rows          size of the genotype row space the rows refer to (for rdr_args)
+    options         the run's settings: mean model, weights mode, kinship mode, ...
+    messages, timing, diagnostics   as every Result (diagnostics: per-method counts,
+                    coverage by configuration, snipar per-SNP statistics)
+
+    Views: par_sum, mother, father ((n_o, m), materialized on first access), g_par(),
+    frame(fam), rdr_args().  table(): 'coverage' (share of probands imputed; per source
+    with the source as label), 'theta', 'theta_perp' and 'tau2' (means over the targets
+    probands point at); se NaN."""
+    method: str
+    individuals: np.ndarray
+    sites: np.ndarray
+    target: np.ndarray
+    target_par_sum: np.ndarray = field(repr=False)
+    parent_status: np.ndarray = field(repr=False)
+    mother_row: np.ndarray = field(repr=False)
+    father_row: np.ndarray = field(repr=False)
+    source: np.ndarray = field(repr=False)
+    theta: np.ndarray = field(repr=False)
+    theta_perp: np.ndarray = field(repr=False)
+    tau2: np.ndarray = field(repr=False)
+    target_mother: np.ndarray = field(default=None, repr=False)
+    target_father: np.ndarray = field(default=None, repr=False)
+    oriented: np.ndarray = field(default=None, repr=False)
+    pcov: object = field(default=None, repr=False)
+    n_obs_alleles: np.ndarray = field(default=None, repr=False)
+    gv: np.ndarray = field(default=None, repr=False)
+    gv_var: np.ndarray = field(default=None, repr=False)
+    n_rows: int = None
+    options: dict = field(default_factory=dict)
+    _views: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    _dict_exclude = ('individuals', 'sites', 'target', 'target_par_sum', 'target_mother',
+                     'target_father', 'parent_status', 'mother_row', 'father_row', 'source',
+                     'theta', 'theta_perp', 'tau2', 'oriented', 'pcov', 'n_obs_alleles', 'gv',
+                     'gv_var', '_views')
+
+    def __post_init__(self):
+        self.individuals = _rows_1d(self.individuals, 'individuals')
+        n = self.individuals.size
+        if np.any(np.diff(self.individuals) <= 0):
+            raise ValueError('individuals must be sorted and distinct')
+        self.sites = _rows_1d(self.sites, 'sites')
+        m = self.sites.size
+        self.target = _rows_1d(self.target, 'target', n)
+        t = int(np.shape(self.target_par_sum)[0]) if np.ndim(self.target_par_sum) == 2 else -1
+        _check_2d(self.target_par_sum, 'target_par_sum', t, m)
+        if n and (self.target.min() < 0 or self.target.max() >= t):
+            raise ValueError('target must index the rows of target_par_sum')
+        for name in ('target_mother', 'target_father'):
+            _check_2d(getattr(self, name), name, t, m)
+        self.parent_status = np.asarray(self.parent_status, dtype=np.int8)
+        if self.parent_status.shape != (n, 2):
+            raise ValueError('parent_status must have shape (%d, 2)' % n)
+        self.mother_row = _rows_1d(self.mother_row, 'mother_row', n)
+        self.father_row = _rows_1d(self.father_row, 'father_row', n)
+        self.source = np.asarray(self.source).astype(str).ravel()
+        if self.source.size != n:
+            raise ValueError('source must have %d entries' % n)
+        for name in ('theta', 'theta_perp', 'tau2'):
+            setattr(self, name, _rows_1d(getattr(self, name), name, t, np.float64))
+        if self.oriented is not None:
+            self.oriented = _rows_1d(self.oriented, 'oriented', n, bool)
+        for name in ('n_obs_alleles',):
+            _check_2d(getattr(self, name), name, n, m)
+        for name in ('gv', 'gv_var'):
+            _check_2d(getattr(self, name), name, n, None)
+
+    # -- sizes and views ------------------------------------------------------------------
+
+    @property
+    def n(self):
+        """Number of probands."""
+        return int(self.individuals.size)
+
+    @property
+    def m(self):
+        return int(self.sites.size)
+
+    @property
+    def n_targets(self):
+        return int(self.target_par_sum.shape[0])
+
+    def _view(self, name):
+        src = getattr(self, 'target_' + name)
+        if src is None:
+            return None
+        if name not in self._views:
+            self._views[name] = src[self.target]
+        return self._views[name]
+
+    @property
+    def par_sum(self):
+        """(n_o, m) float32 imputed parental sums of the probands (0..4, NaN = not imputed)."""
+        return self._view('par_sum')
+
+    @property
+    def mother(self):
+        """(n_o, m) float32 imputed mothers (0..2), or None without per-parent output."""
+        return self._view('mother')
+
+    @property
+    def father(self):
+        """(n_o, m) float32 imputed fathers (0..2), or None without per-parent output."""
+        return self._view('father')
+
+    def g_par(self):
+        """par_sum as float64: the return value of psgs's impute_parental callable."""
+        return np.asarray(self.par_sum, dtype=np.float64)
+
+    # -- estimates ------------------------------------------------------------------------
+
+    def _params(self):
+        covered = self.source != ''
+        yield 'coverage', None, (), float(covered.mean()) if self.n else float('nan'), None
+        for s in np.unique(self.source[covered]):
+            yield 'coverage', str(s), (), float((self.source == s).mean()), None
+        tgt = np.unique(self.target[covered])
+        for name in ('theta', 'theta_perp', 'tau2'):
+            v = getattr(self, name)[tgt]
+            v = v[np.isfinite(v)]
+            yield name, None, (), float(v.mean()) if v.size else float('nan'), None
+
+    # -- tables and hand-offs -------------------------------------------------------------
+
+    def frame(self, fam=None):
+        """pandas DataFrame, one row per proband: FID IID (from fam, a DataFrame as
+        falconer.geno.read_fam returns with one row per genotype row), row, target,
+        source, mother_row, father_row, status_mother, status_father, oriented, theta,
+        theta_perp, tau2 (of the proband's target)."""
+        import pandas as pd
+        cols = {}
+        if fam is not None:
+            for c in ('FID', 'IID'):
+                cols[c] = np.asarray(fam[c])[self.individuals]
+        cols['row'] = self.individuals
+        cols['target'] = self.target
+        cols['source'] = self.source
+        cols['mother_row'] = self.mother_row
+        cols['father_row'] = self.father_row
+        cols['status_mother'] = self.parent_status[:, 0]
+        cols['status_father'] = self.parent_status[:, 1]
+        cols['oriented'] = (np.ones(self.n, dtype=bool) if self.oriented is None
+                            else self.oriented)
+        for name in ('theta', 'theta_perp', 'tau2'):
+            cols[name] = getattr(self, name)[self.target]
+        return pd.DataFrame(cols)
+
+    def rdr_args(self):
+        """Keyword arguments for falconer.grm.rdr on the in-memory result:
+        {'parental_sum': (n_rows, m) float32 with the probands' rows filled and NaN
+        elsewhere, 'rows': the probands some method imputed}.  The genotypes passed to
+        grm.rdr must hold n_rows rows and the result's SNPs (`sites`), in that order.
+        (Task FI-13 replaces the dense matrix with the target form.)"""
+        if self.n_rows is None:
+            raise ValueError('rdr_args needs n_rows (the number of genotype rows)')
+        ps = np.full((self.n_rows, self.m), np.nan, dtype=np.float32)
+        ps[self.individuals] = self.par_sum
+        return {'parental_sum': ps, 'rows': self.individuals[self.source != '']}
+
+
+@dataclass
+class NodeImputeResult(Result):
+    """Imputed genotypes of pedigree nodes (design section 4.2): latent nodes, or genotyped
+    ones masked for validation.
+
+    method       method key
+    nodes        (t,) int64 FamilyGraph node indices imputed
+    sites        (m,) int64 SNP indices of the input
+    dosage       (t, m) float32 E[G_v] on 0..2 (A1 counted), NaN = not imputed
+    tau2, theta  (t,) posterior variance (sigma^2 units) and accuracy 1 - tau2 / Var(G_v)
+    rows         (t,) int64 genotype row of a masked genotyped node, -1 for a latent one;
+                 None when not recorded
+    pcov         block-diagonal posterior covariance over the nodes (CSR), on request
+    gv, gv_var   (t, k) genetic values of the nodes and their error variances, on request
+    options      the run's settings
+
+    table(): 'theta' and 'tau2', means over the nodes; se NaN."""
+    method: str
+    nodes: np.ndarray
+    sites: np.ndarray
+    dosage: np.ndarray = field(repr=False)
+    tau2: np.ndarray = field(repr=False)
+    theta: np.ndarray = field(repr=False)
+    rows: np.ndarray = field(default=None, repr=False)
+    pcov: object = field(default=None, repr=False)
+    gv: np.ndarray = field(default=None, repr=False)
+    gv_var: np.ndarray = field(default=None, repr=False)
+    options: dict = field(default_factory=dict)
+
+    _dict_exclude = ('nodes', 'sites', 'dosage', 'tau2', 'theta', 'rows', 'pcov', 'gv', 'gv_var')
+
+    def __post_init__(self):
+        self.nodes = _rows_1d(self.nodes, 'nodes')
+        t = self.nodes.size
+        self.sites = _rows_1d(self.sites, 'sites')
+        _check_2d(self.dosage, 'dosage', t, self.sites.size)
+        self.tau2 = _rows_1d(self.tau2, 'tau2', t, np.float64)
+        self.theta = _rows_1d(self.theta, 'theta', t, np.float64)
+        if self.rows is not None:
+            self.rows = _rows_1d(self.rows, 'rows', t)
+        for name in ('gv', 'gv_var'):
+            _check_2d(getattr(self, name), name, t, None)
+
+    @property
+    def n(self):
+        return int(self.nodes.size)
+
+    @property
+    def m(self):
+        return int(self.sites.size)
+
+    def _params(self):
+        for name in ('theta', 'tau2'):
+            v = getattr(self, name)
+            v = v[np.isfinite(v)]
+            yield name, None, (), float(v.mean()) if v.size else float('nan'), None
+
+    def frame(self, labels=None):
+        """pandas DataFrame, one row per node: [label (from labels, e.g. FamilyGraph.labels)],
+        node, row, theta, tau2."""
+        import pandas as pd
+        cols = {}
+        if labels is not None:
+            cols['label'] = np.asarray(labels)[self.nodes]
+        cols['node'] = self.nodes
+        cols['row'] = self.rows if self.rows is not None else np.full(self.n, -1, np.int64)
+        cols['theta'] = self.theta
+        cols['tau2'] = self.tau2
+        return pd.DataFrame(cols)

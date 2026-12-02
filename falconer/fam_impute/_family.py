@@ -650,7 +650,9 @@ class FamilyGraph:
     def relatives(self, nodes, max_degree, min_degree=1, genotyped_only=False):
         """Relatives of each node in `nodes` with degree in [min_degree, max_degree] (the
         neighborhood within degree K); see `Relatives`.  genotyped_only: list only genotyped
-        nodes.  The query node itself is listed only when min_degree is 0."""
+        nodes.  The query node itself is listed only when min_degree is 0.  Cost: each query
+        node's kinship row over the graph; in a deep pedigree (everyone sharing founders)
+        those rows are dense, so trim it to a generation window above the cohort first."""
         nodes = _int_array(nodes, 'nodes')
         if np.any((nodes < 0) | (nodes >= self.n_nodes)):
             raise ValueError('nodes out of range')

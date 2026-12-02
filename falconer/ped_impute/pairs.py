@@ -20,10 +20,13 @@ to implied relationships.
 
 Background ('UN') for segment profiles.  The library has no density for unrelated pairs that
 share segments by distant relatedness (S3 section 4.4).  `Background` supplies one, in the
-ERSA form: the number of merged segments of a listed background pair is zero-truncated Poisson
-with mean parameter $\\lambda$, the total length exceeds $n\\,t_{\\min}$ by a gamma
-$\\Gamma(\\kappa n, \\theta)$, and IBD2 is a half-normal at zero; its parameters are learned in
-the sample and its listing probability is absorbed into $r_{UN}$.  For `king_seg` (no counts)
+ERSA form (Huff et al. 2011): a mixture of theory components for the degrees just beyond
+d_max (the merged segment count zero-truncated Poisson with ERSA's mean, the length beyond
+the threshold exponential with mean 100/m cM for m meioses) and one free component for
+older sharing (count zero-truncated Poisson with parameter $\\lambda$, length beyond
+$n\\,t_{\\min}$ a gamma $\\Gamma(\\kappa n, \\theta)$), with IBD2 a half-normal at zero.  The
+weights and the free component are learned in the sample; the listing probability is absorbed
+into the weights and $r_{UN}$.  For `king_seg` (no counts)
 the background is a gamma on IBD1.  `king_kin` has its own 'UN' density in the library.
 
 One profile at a time.  A pair table may carry several profiles (KING's `king_kin` and
@@ -35,7 +38,7 @@ Public names: PairData, Background, PairResult, infer_pairs, type_space, loglik_
 prior_matrix, absent_logp, truth_class.
 """
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy import special, stats
@@ -186,12 +189,20 @@ class Background:
     for profiles whose library has none (see the module notes).
 
     kind        'count' (segments: count, length, IBD2) or 'gamma' (king_seg: IBD1, IBD2)
-    lam         zero-truncated Poisson parameter of the merged segment count
-    shape_mult  gamma shape per segment of the length beyond the threshold (count), or the
-                gamma shape of IBD1 (gamma)
+    lam         zero-truncated Poisson parameter of the free component's merged segment count
+    shape_mult  gamma shape per segment of the free component's length beyond the threshold
+                (count), or the gamma shape of IBD1 (gamma)
     scale       gamma scale (cM for count; IBD1 units for gamma)
     ibd2_sd     half-normal scale of IBD2
     min_cm      the threshold t_min; genome_cm the map length
+    distant     (count only) theory components for the degrees just beyond d_max, as
+                ((degree, ((lam, scale_cm, weight), ...)), ...): each an equal mixture over
+                the degree's collateral member types (identical members merged) of an ERSA
+                count
+                (`library.ersa_count`) and an exponential length beyond the threshold with
+                mean 100 / m cM (m meioses)
+    weights     mixture weights of the distant degrees and, last, the free component (among
+                listed background pairs, so each absorbs its own listing probability)
     """
     kind: str
     lam: float = 1.2
@@ -200,56 +211,88 @@ class Background:
     ibd2_sd: float = 0.002
     min_cm: float = 0.0
     genome_cm: float = 3560.0
+    distant: tuple = ()
+    weights: tuple = (1.0,)
 
     def to_dict(self):
         return {'kind': self.kind, 'lam': self.lam, 'shape_mult': self.shape_mult,
-                'scale': self.scale, 'ibd2_sd': self.ibd2_sd}
+                'scale': self.scale, 'ibd2_sd': self.ibd2_sd,
+                'distant_degrees': [d for d, _ in self.distant],
+                'weights': [float(w) for w in self.weights]}
 
-    def loglik(self, stats_):
-        """Log density per pair, in the units of the library's densities."""
-        ibd1 = np.asarray(stats_.get('ibd1'), float)
-        n = ibd1.size
-        out = np.zeros(n)
-        if 'ibd2' in stats_:
-            x2 = np.asarray(stats_['ibd2'], float)
-            ok = np.isfinite(x2)
-            out[ok] += math.log(2.0) + stats.norm.logpdf(np.maximum(x2[ok], 0.0), 0.0,
-                                                         self.ibd2_sd)
-        if self.kind == 'gamma':
-            ok = np.isfinite(ibd1)
-            out[ok] += stats.gamma.logpdf(np.maximum(ibd1[ok], 1e-12), self.shape_mult,
-                                          scale=self.scale)
-            return out
+    # -- count model components -------------------------------------------------------
+
+    def _comp_logpdf(self, lam, shape_mult, scale, nn, ibd1, has_n, has_l):
+        """log of P(n | n >= 1) Gamma(L - n t; shape_mult n, scale) in ibd1 units, with the
+        count or the length marginalized where absent."""
         g = self.genome_cm
-        lam = max(self.lam, 1e-6)
+        lam = max(lam, 1e-9)
         lz = math.log(-math.expm1(-lam))
-        nn = np.asarray(stats_.get('n_seg_merged', np.full(n, np.nan)), float)
-        has_n, has_l = np.isfinite(nn), np.isfinite(ibd1)
+        out = np.zeros(nn.size)
         both = has_n & has_l
         if both.any():
             k = np.maximum(np.rint(nn[both]), 1.0)
             ex = g * ibd1[both] - k * self.min_cm
             lp = k * math.log(lam) - lam - special.gammaln(k + 1) - lz
-            lg = np.where(ex > 0, stats.gamma.logpdf(np.maximum(ex, 1e-9), self.shape_mult * k,
-                                                     scale=self.scale) + math.log(g), -50.0)
-            out[both] += lp + lg
+            lg = np.where(ex > 0, stats.gamma.logpdf(np.maximum(ex, 1e-9), shape_mult * k,
+                                                     scale=scale) + math.log(g), -50.0)
+            out[both] = lp + lg
         only_l = has_l & ~has_n
         if only_l.any():
             ks = np.arange(1, 40, dtype=float)
             lp = ks * math.log(lam) - lam - special.gammaln(ks + 1) - lz
             ex = g * ibd1[only_l][:, None] - ks[None, :] * self.min_cm
             lg = np.where(ex > 0, stats.gamma.logpdf(np.maximum(ex, 1e-9),
-                                                     self.shape_mult * ks[None, :],
-                                                     scale=self.scale) + math.log(g), -np.inf)
-            out[only_l] += special.logsumexp(lp[None, :] + lg, axis=1)
+                                                     shape_mult * ks[None, :],
+                                                     scale=scale) + math.log(g), -np.inf)
+            out[only_l] = special.logsumexp(lp[None, :] + lg, axis=1)
         only_n = has_n & ~has_l
         if only_n.any():
             k = np.maximum(np.rint(nn[only_n]), 1.0)
-            out[only_n] += k * math.log(lam) - lam - special.gammaln(k + 1) - lz
+            out[only_n] = k * math.log(lam) - lam - special.gammaln(k + 1) - lz
         return out
 
+    def _components(self, stats_):
+        """(C, n) log densities of the count model's components (distant degrees, then the
+        free one), without weights and IBD2."""
+        ibd1 = np.asarray(stats_.get('ibd1'), float)
+        nn = np.asarray(stats_.get('n_seg_merged', np.full(ibd1.size, np.nan)), float)
+        has_n, has_l = np.isfinite(nn), np.isfinite(ibd1)
+        rows = []
+        for _, mem in self.distant:
+            sub = [math.log(wm) + self._comp_logpdf(lam, 1.0, sc, nn, ibd1, has_n, has_l)
+                   for lam, sc, wm in mem]
+            rows.append(special.logsumexp(np.array(sub), axis=0))
+        rows.append(self._comp_logpdf(self.lam, self.shape_mult, self.scale, nn, ibd1,
+                                      has_n, has_l))
+        return np.array(rows)
+
+    def _ibd2_logpdf(self, stats_, n):
+        out = np.zeros(n)
+        if 'ibd2' in stats_:
+            x2 = np.asarray(stats_['ibd2'], float)
+            ok = np.isfinite(x2)
+            out[ok] = math.log(2.0) + stats.norm.logpdf(np.maximum(x2[ok], 0.0), 0.0,
+                                                        self.ibd2_sd)
+        return out
+
+    def loglik(self, stats_):
+        """Log density per pair, in the units of the library's densities."""
+        ibd1 = np.asarray(stats_.get('ibd1'), float)
+        n = ibd1.size
+        out = self._ibd2_logpdf(stats_, n)
+        if self.kind == 'gamma':
+            ok = np.isfinite(ibd1)
+            out[ok] += stats.gamma.logpdf(np.maximum(ibd1[ok], 1e-12), self.shape_mult,
+                                          scale=self.scale)
+            return out
+        lw = np.log(np.maximum(np.asarray(self.weights, float), 1e-300))
+        return out + special.logsumexp(self._components(stats_) + lw[:, None], axis=0)
+
     def fit(self, stats_, w):
-        """Weighted M-step (weights w per pair); returns a new Background."""
+        """Weighted M step (weights w per pair: the posterior of 'UN'); returns a new
+        Background.  For the count model one EM step inside the mixture: responsibilities of
+        the components, new weights, and the free component's moments."""
         w = np.asarray(w, float)
         ibd1 = np.asarray(stats_['ibd1'], float)
         ok = np.isfinite(ibd1) & (w > 0)
@@ -263,36 +306,71 @@ class Background:
         if self.kind == 'gamma':
             m = np.average(ibd1[ok], weights=w[ok])
             v = np.average((ibd1[ok] - m) ** 2, weights=w[ok])
-            return Background('gamma', shape_mult=m * m / max(v, 1e-12),
-                              scale=max(v, 1e-12) / m, ibd2_sd=ibd2_sd,
-                              min_cm=self.min_cm, genome_cm=self.genome_cm)
+            return replace(self, shape_mult=m * m / max(v, 1e-12), scale=max(v, 1e-12) / m,
+                           ibd2_sd=ibd2_sd)
         nn = np.asarray(stats_['n_seg_merged'], float)
         ok &= np.isfinite(nn) & (nn >= 1)
         if w[ok].sum() < 5:
             return self
-        ww, k = w[ok], np.rint(nn[ok])
-        mbar = float(np.average(k, weights=ww))
+        sub = {k: np.asarray(v, float)[ok] for k, v in stats_.items() if k in ('ibd1',
+                                                                               'n_seg_merged')}
+        lw = np.log(np.maximum(np.asarray(self.weights, float), 1e-300))
+        lc = self._components(sub) + lw[:, None]
+        r = np.exp(lc - special.logsumexp(lc, axis=0, keepdims=True))
+        ww = w[ok]
+        cw = (r * ww[None, :]).sum(axis=1)
+        weights = tuple(float(x) for x in np.maximum(cw / cw.sum(), 1e-6))
+        wf = ww * r[-1]
+        out = replace(self, weights=weights, ibd2_sd=ibd2_sd)
+        if wf.sum() < 5:
+            return out
+        k = np.rint(sub['n_seg_merged'])
+        mbar = float(np.average(k, weights=wf))
         lam = _zt_poisson_lambda(mbar)
-        ex = np.maximum(self.genome_cm * ibd1[ok] - k * self.min_cm, 1e-6)
-        kt = float((ww * ex).sum() / (ww * k).sum())
-        kt2 = float(np.average((ex - kt * k) ** 2 / k, weights=ww))
+        ex = np.maximum(self.genome_cm * sub['ibd1'] - k * self.min_cm, 1e-6)
+        kt = float((wf * ex).sum() / (wf * k).sum())
+        kt2 = float(np.average((ex - kt * k) ** 2 / k, weights=wf))
         theta = max(kt2 / kt, 1e-3)
-        return Background('count', lam=lam, shape_mult=kt / theta, scale=theta,
-                          ibd2_sd=ibd2_sd, min_cm=self.min_cm, genome_cm=self.genome_cm)
+        return replace(out, lam=lam, shape_mult=kt / theta, scale=theta)
 
     @classmethod
-    def initial(cls, kind, stats_, lib, min_cm, d_max):
-        """A starting value from the pairs sharing least (total IBD below the mean of degree
-        d_max + 2)."""
-        bg = cls('count' if kind == 'segments' else 'gamma', min_cm=float(min_cm or 0.0),
-                 genome_cm=lib.genome_cm)
+    def initial(cls, kind, stats_, lib, min_cm, d_max, n_distant=6):
+        """A starting value.  Count model: theory components for degrees d_max + 1 to
+        d_max + n_distant and a free component started from the pairs sharing least (total
+        IBD below the mean of degree d_max + 2), equal weights."""
+        min_cm = float(min_cm or 0.0)
         ibd1 = np.asarray(stats_['ibd1'], float)
         low = np.isfinite(ibd1) & (ibd1 < 2.0 ** (1 - (d_max + 2)))
+        if kind != 'segments':
+            bg = cls('gamma', shape_mult=1.0, scale=2.0 ** (1 - (d_max + 2)), min_cm=min_cm,
+                     genome_cm=lib.genome_cm)
+            return bg.fit(stats_, low.astype(float)) if low.sum() >= 20 else bg
+        distant = []
+        for d in range(d_max + 1, d_max + 1 + int(n_distant)):
+            mem = {}
+            for c in P.degree_members(d):
+                u, v, a = T.parse_code(c)
+                if u == 0 or v == 0:
+                    continue                         # collateral members, as the library
+                key = (round(float(Lb.ersa_count(c, lib.genome_cm, lib.n_chrom, min_cm)), 9),
+                       100.0 / (u + v))
+                mem[key] = mem.get(key, 0) + 1
+            tot = sum(mem.values())
+            distant.append((d, tuple((lam, sc, cnt / tot) for (lam, sc), cnt in mem.items())))
+        k = len(distant) + 1
+        bg = cls('count', min_cm=min_cm, genome_cm=lib.genome_cm, distant=tuple(distant),
+                 weights=tuple([1.0 / k] * k))
         if low.sum() >= 20:
-            bg = bg.fit(stats_, low.astype(float))
-        elif kind == 'gamma':
-            bg = cls('gamma', shape_mult=1.0, scale=2.0 ** (1 - (d_max + 2)),
-                     min_cm=bg.min_cm, genome_cm=bg.genome_cm)
+            nn = np.asarray(stats_['n_seg_merged'], float)
+            ok = low & np.isfinite(nn) & (nn >= 1)
+            if ok.sum() >= 20:
+                kk = np.rint(nn[ok])
+                ex = np.maximum(lib.genome_cm * ibd1[ok] - kk * min_cm, 1e-6)
+                kt = float(ex.sum() / kk.sum())
+                kt2 = float(np.mean((ex - kt * kk) ** 2 / kk))
+                theta = max(kt2 / kt, 1e-3)
+                bg = replace(bg, lam=_zt_poisson_lambda(float(kk.mean())),
+                             shape_mult=kt / theta, scale=theta)
         return bg
 
 

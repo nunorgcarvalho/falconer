@@ -111,9 +111,9 @@ def test_library_term_prefers_the_type_the_scores_say():
     # both scores near 1: half-siblings; younger near 1 and older low: grandparent or aunt,
     # oriented; both low: neither
     assert lib.term(HS, 1.0, 1.0, rho) > 0.5 and lib.term(GP, 1.0, 1.0, rho) < -2
-    assert lib.term(GP, 1.0, 0.62, rho) > 0.5 and lib.term(HS, 1.0, 0.62, rho) < -2
+    assert lib.term(GP, 1.0, 0.82, rho) > 0.5 and lib.term(HS, 1.0, 0.82, rho) < -2
     # orientation: the same scores read from the grandparent's side prefer the reversed code
-    assert lib.term('u0v2a1', 0.62, 1.0, rho) > 0.5 and lib.term(GP, 0.62, 1.0, rho) < -2
+    assert lib.term('u0v2a1', 0.82, 1.0, rho) > 0.5 and lib.term(GP, 0.82, 1.0, rho) < -2
     # the mixture reference: a term never exceeds log of the number of types of the degree
     assert lib.term(HS, 1.0, 1.0, rho) <= math.log(len(lib.by_degree[2])) + 1e-9
     assert lib.term('u2v2a4', 0.9, 0.9, rho) == 0.0       # not in the library
@@ -128,15 +128,15 @@ def test_library_term_prefers_the_type_the_scores_say():
 
 def _hs_or_gp_case(hy):
     """Person 0 and a second-degree relative 1 sharing 10 chromosomes: 0's sharing on one
-    haplotype throughout; 1's on one haplotype (hy = 'one': half-sibling) or alternating along
-    the chromosomes (hy = 'mix': 1 is an older relative, as a grandparent)."""
+    haplotype throughout; 1's on one haplotype (hy = 'one': half-sibling) or moving between two haplotypes along
+    the chromosomes (82/18) (hy = 'mix': 1 is an older relative, as a grandparent)."""
     seg = []
     for c in range(1, 11):
         if hy == 'one':
             seg.append((0, 1, 0, 0, c, 0.0, 100.0))
         else:
-            seg.append((0, 1, 0, 0, c, 0.0, 50.0))
-            seg.append((0, 1, 0, 1, c, 50.0, 100.0))
+            seg.append((0, 1, 0, 0, c, 0.0, 82.0))
+            seg.append((0, 1, 0, 1, c, 82.0, 100.0))
     return make_case([1, 0], [1990, NAN], [(0, 1, SECOND)], seg)
 
 

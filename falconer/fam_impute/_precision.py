@@ -46,6 +46,18 @@ right-hand side per wanted column, $Z_{:,S} = Q_{LL}^{-1} E_S$, batch by batch
 $B_S = -Z_{S,:} Q_{LO}$: non-zero only on the observed boundary of each node's latent
 component (its Markov blanket), so $W$ is sparse.
 
+Node targets at scale (task F4).  In a large looped pedigree (a closed population over many
+generations) $Q_{LL}$ is one latent component whose fill-reducing order ends in a dense root
+separator of thousands of columns; Takahashi's recurrences then cost of order $k^3$ for a
+separator of $k$ columns, and per-SNP solves over the whole factor cost its stored entries
+per SNP.  For a few nodes in such a batch, `node_plan` instead takes one solve per node,
+$Z_{:,v} = Q_{LL}^{-1} e_v$, which gives $\\tau^2_v = Z_{vv}$, $P$ among the nodes and the
+weights $B_v = -Z_{v,:} Q_{LO}$ on the batch's observed boundary; the mean of an SNP block is
+then the product $B\\, x_O$ (`PrecisionSystem.target_columns`).  More nodes take $\\tau^2$ and
+$P$ from those solves and the mean from solves per SNP block.  The choice is per batch, by
+the least work over the SNPs (`node_plan`, solver 'auto'); all give the same values to
+rounding.
+
 Public names: `LDL`, `SelectedInverse`, `selected_inverse`, `PrecisionSystem`,
 `precision_plan` (the parental plan, a `GaussianPlan` with solver 'precision'),
 `NodePlan`, `node_plan` and `impute_nodes` (arbitrary pedigree nodes, design section 6).
@@ -74,6 +86,12 @@ _ZERO_TOL = 1e-10               # SuperLU entries outside the symbolic pattern m
 _W_EPS = 1e-12                  # weights at or below this are dropped from W (as _gaussian)
 _N_REL_EPS = 1e-8               # a relative counts as used above this weight (as _gaussian)
 _NODE_COVARIANCE_MAX = 2000     # observed nodes per component for impute_nodes(form='covariance')
+_READ_COST = 100                # a read of Takahashi's recurrence, in factor entries of a solve
+_W_DENSE = 0.25                 # impute_nodes applies W densely above this density ...
+_W_DENSE_BYTES = 1 << 30        # ... up to this size
+_W_MAX_ENTRIES = 1 << 26        # node_plan(solver='auto') keeps weights up to this many entries
+_N_SNPS_DEFAULT = 10000         # SNPs node_plan(solver='auto') plans for when not told
+_NODE_SOLVERS = ('auto', 'weights', 'columns', 'takahashi')
 
 
 # ---- symbolic factorization and Takahashi's recurrences ---------------------------------------
@@ -285,7 +303,8 @@ class LDL:
     n, perm    size, and position perm[i] of index i in the factored order
     solve(b)   $A^{-1} b$ for (n,) or (n, k) b
     sinv       the `SelectedInverse` (computed on first use)
-    nnz        stored entries of the strictly lower pattern of L"""
+    nnz        stored entries of the strictly lower pattern of L
+    lu_nnz     entries SuperLU stores for L and U (the work of one solve)"""
 
     def __init__(self, A):
         A = sp.csc_matrix(A, dtype=np.float64)
@@ -298,6 +317,7 @@ class LDL:
             self.parent = self.indices = self.lval = np.zeros(0, dtype=np.int64)
             self.indptr = np.zeros(1, dtype=np.int64)
             self.d = np.zeros(0)
+            self.lu_nnz = 0
             return
         lu = None
         for spec in ('MMD_AT_PLUS_A', 'NATURAL'):
@@ -310,6 +330,7 @@ class LDL:
             raise RuntimeError('SuperLU pivoted off the diagonal of a symmetric positive '
                                'definite matrix; cannot form L D L\'')
         self.lu = lu
+        self.lu_nnz = int(lu.nnz)
         self.perm = np.asarray(lu.perm_c, dtype=np.int64)
         ip = np.argsort(self.perm)
         B = A[ip][:, ip]
@@ -344,6 +365,17 @@ class LDL:
         if self.n == 0:
             return np.zeros_like(b)
         return self.lu.solve(np.asfortranarray(b))
+
+    @property
+    def takahashi_work(self):
+        """Work of `sinv` in factor entries of one solve: $k^3/3$ for a dense trailing
+        clique of k columns, `_READ_COST` per pair read $\\sum_j |\\mathcal S_j|^2$ of the other
+        columns (the dense root separator of a looped pedigree makes this of order $k^3$
+        even beyond the clique `_dense_tail` inverts)."""
+        cnt = np.diff(self.indptr)
+        k_t = _dense_tail(cnt, self.n)
+        rest = cnt[:self.n - k_t].astype(np.float64)
+        return float(k_t) ** 3 / 3.0 + _READ_COST * float(rest @ rest)
 
     @property
     def sinv(self):
@@ -466,6 +498,82 @@ class PrecisionSystem:
         if self.n_latent == 0:
             return np.zeros((0,) + xO.shape[1:])
         return self.solve(-(self.QLO @ xO))
+
+    def mean_at(self, xO, la):
+        """The posterior mean at latent positions `la` only, (len(la), k): `mean` solved on
+        the batches holding `la` and no others."""
+        xO = np.asarray(xO, dtype=np.float64)
+        la = np.asarray(la, dtype=np.int64)
+        out = np.empty((la.size,) + xO.shape[1:])
+        for k in np.unique(self.batch[la]):
+            bb, f = self.batches[k], self.factors[k]
+            s = self.batch[la] == k
+            out[s] = f.solve(-(self.QLO[bb] @ xO))[self.bpos[la[s]]]
+        return out
+
+    def batch_cost(self, k):
+        """(stored entries of the factor of batch k plus its rows of $Q_{LO}$, observed nodes
+        those rows touch, work of the selected inverse): the work of one right-hand side of
+        `mean`, the width of a latent node's weights, and `LDL.takahashi_work`."""
+        bb = self.batches[k]
+        Qb = self.QLO[bb]
+        n_obs = int(np.unique(Qb.indices).size)
+        f = self.factors[k]
+        return f.lu_nnz + int(Qb.nnz), n_obs, f.takahashi_work
+
+    def target_columns(self, la, weights=True, cov=True):
+        """Weights and posterior covariance of latent positions `la` (distinct), from
+        one solve per position, $Z_{:,v} = Q_{LL}^{-1} e_v$, never storing $Z_{:,la}$:
+        returns (B, Z, z) with B = $-Z_{la,:} Q_{LO}$ (CSR, len(la) x n_O, exact zeros not
+        stored; None unless `weights`), Z = $Z_{la,la}$ (CSR, exact zeros not stored; 0
+        across components; None unless `cov`) and z its diagonal.  The cost is one solve per
+        position and memory of order len(la) times the observed boundary of its batch,
+        whatever the batch size."""
+        la = np.asarray(la, dtype=np.int64)
+        nO = self.n_observed
+        wr, wc, wv, zr, zc, zv = [], [], [], [], [], []
+        z = np.empty(la.size)
+        for k in np.unique(self.batch[la]):
+            bb, f = self.batches[k], self.factors[k]
+            sel = np.flatnonzero(self.batch[la] == k)
+            if weights:
+                Qb = self.QLO[bb].tocsc()
+                ob = np.flatnonzero(np.diff(Qb.indptr))          # observed nodes it touches
+                QbT = Qb[:, ob].T.tocsr()                        # (n_ob, n_b)
+            else:
+                ob = np.zeros(0, dtype=np.int64)
+            tb = self.bpos[la[sel]]
+            chunk = int(max(1, min(sel.size, _RHS_BYTES // (8 * max(bb.size, ob.size)))))
+            for s0 in range(0, sel.size, chunk):
+                ch = sel[s0:s0 + chunk]
+                E = np.zeros((bb.size, ch.size))
+                E[self.bpos[la[ch]], np.arange(ch.size)] = 1.0
+                X = f.solve(E)                                   # Z_{b, ch}
+                if weights:
+                    Wc = -np.asarray(QbT @ X).T                  # (ch, n_ob)
+                    r, c = np.nonzero(Wc)
+                    wr.append(ch[r])
+                    wc.append(ob[c])
+                    wv.append(Wc[r, c])
+                z[ch] = X[self.bpos[la[ch]], np.arange(ch.size)]
+                if cov:
+                    Zc = X[tb]                                   # (sel, ch)
+                    r, c = np.nonzero(Zc)
+                    zr.append(sel[r])
+                    zc.append(ch[c])
+                    zv.append(Zc[r, c])
+        cat = (lambda xs, dt: np.concatenate(xs).astype(dt) if xs else np.zeros(0, dtype=dt))
+        B = None
+        if weights:
+            B = sp.csr_matrix((cat(wv, np.float64), (cat(wr, np.int64), cat(wc, np.int64))),
+                              shape=(la.size, nO))
+            B.sort_indices()
+        Z = None
+        if cov:
+            Z = sp.csr_matrix((cat(zv, np.float64), (cat(zr, np.int64), cat(zc, np.int64))),
+                              shape=(la.size, la.size))
+            Z.sort_indices()
+        return B, Z, z
 
     def variance(self, la):
         la = np.asarray(la, dtype=np.int64)
@@ -686,10 +794,14 @@ class NodePlan:
                components), or None
     form       'precision' or 'covariance'
     obs_nodes  (n_O,) graph nodes conditioned on
-    W          (t, n_O) CSR weights on obs_nodes (covariance form; None for the precision
-               form, which solves per block)
+    W          (t, n_O) CSR weights on obs_nodes: every node in the covariance form; in the
+               precision form the nodes with solver 'weights' of `node_plan`
+               (`PrecisionSystem.target_columns`), the rows of `solve` empty (None if no such
+               node)
     system, tpos  the PrecisionSystem and each node's position in its latent set
                (precision form)
+    solve      (k,) the nodes (positions in `nodes`) whose mean is solved per SNP block
+               (precision form: solvers 'columns' and 'takahashi' of `node_plan`)
     diagnostics"""
     nodes: np.ndarray
     rows: np.ndarray
@@ -702,6 +814,7 @@ class NodePlan:
     W: object = None
     system: object = None
     tpos: np.ndarray = None
+    solve: np.ndarray = None
     diagnostics: dict = field(default_factory=dict)
 
     @property
@@ -729,14 +842,56 @@ def _node_args(fam, nodes, mask):
     return nodes, np.unique(masked).astype(np.int64)
 
 
-def node_plan(fam, nodes, *, mask=None, pcov=False, form='precision', max_batch=MAX_BATCH):
+def _node_solvers(sys_, tpos, solver, pcov, n_snps):
+    """(t,) solver code of each node target (0 'weights', 1 'columns', 2 'takahashi'), per
+    factorization batch (`node_plan`)."""
+    how = np.empty(tpos.size, dtype=np.int8)
+    tb = sys_.batch[tpos]
+    m = float(_N_SNPS_DEFAULT if n_snps is None else max(int(n_snps), 1))
+    for k in np.unique(tb):
+        s = tb == k
+        if solver != 'auto':
+            how[s] = _NODE_SOLVERS.index(solver) - 1
+            continue
+        nk = float(s.sum())
+        solve_w, n_ob, sinv_w = sys_.batch_cost(k)
+        cost = [nk * solve_w + m * nk * n_ob if nk * n_ob <= _W_MAX_ENTRIES else np.inf,
+                nk * solve_w + m * solve_w,
+                sinv_w + (nk * solve_w if pcov else 0.0) + m * solve_w]
+        how[s] = int(np.argmin(cost))
+    return how
+
+
+def node_plan(fam, nodes, *, mask=None, pcov=False, form='precision', max_batch=MAX_BATCH,
+              solver='auto', n_snps=None):
     """The `NodePlan` of graph `nodes` (latent, or genotyped: those are masked, their
     genotypes not used).  `mask`: more genotyped nodes to hold out (node indices or an (N,)
     bool mask).  form 'precision' (default; any size, linear in the pedigree) or
     'covariance' (dense per pedigree component: the oracle, for components of at most 2000
-    observed nodes)."""
+    observed nodes).
+
+    solver (precision form), per factorization batch:
+      'weights'    one solve per node gives its column of $Z$, hence $\\tau^2$, P and the
+                   weights $B = -Z_{v,:} Q_{LO}$, applied per SNP block as a product;
+      'columns'    $\\tau^2$ and P from one solve per node, the mean from triangular solves
+                   over the whole batch per SNP block;
+      'takahashi'  $\\tau^2$ from the selected inverse (Takahashi's recurrences), P (when
+                   `pcov`) from one solve per node, the mean from solves per SNP block;
+      'auto'       (default) the least work for `n_snps` SNPs (default 10,000), counting
+                   one solve as the factor's stored entries, a weight as one, and the
+                   selected inverse as `LDL.takahashi_work`: per batch of k nodes, 'weights'
+                   k solves + per SNP k times the observed nodes the batch's rows of
+                   $Q_{LO}$ touch (only up to `_W_MAX_ENTRIES` weights); 'columns' k solves
+                   + one solve per SNP; 'takahashi' the selected inverse (+ k solves for
+                   P) + one solve per SNP.
+    Few nodes in a large looped pedigree take 'weights', more take 'columns': there the
+    selected inverse is dominated by the dense root separator, of order $k^3$ for a separator
+    of k columns, and a solve per SNP runs over the whole factor.  Many nodes in small
+    families take 'takahashi'.  All give the same values to rounding."""
     if form not in ('precision', 'covariance'):
         raise ValueError("form must be 'precision' or 'covariance'")
+    if solver not in _NODE_SOLVERS:
+        raise ValueError('solver must be one of %s' % ', '.join(map(repr, _NODE_SOLVERS)))
     nodes, masked = _node_args(fam, nodes, mask)
     t = nodes.size
     hend = fam.henderson
@@ -750,20 +905,49 @@ def node_plan(fam, nodes, *, mask=None, pcov=False, form='precision', max_batch=
                             pcov=sp.csr_matrix((0, 0)) if pcov else None)
         sys_ = PrecisionSystem(sub.mother, sub.father, sub.D, sub.observed, max_batch)
         tpos = sys_.lat_pos[sub.loc[nodes]]
-        tau2 = np.maximum(sys_.variance(tpos), 0.0)
-        pc = None
+        how = _node_solvers(sys_, tpos, solver, pcov, n_snps)   # 0 weights, 1 columns, 2 takahashi
+        tau2 = np.empty(t)
+        Wc, pc = None, sp.csr_matrix((t, t))
+
+        def place(Z, at):
+            Zc = Z.tocoo()
+            return sp.csr_matrix((Zc.data, (at[Zc.row], at[Zc.col])), shape=(t, t))
+
+        for code in (0, 1):
+            at = np.flatnonzero(how == code)
+            if not at.size:
+                continue
+            B, Z, z = sys_.target_columns(tpos[at], weights=code == 0, cov=pcov)
+            tau2[at] = z
+            if code == 0:
+                cnt = np.zeros(t, dtype=np.int64)
+                cnt[at] = np.diff(B.indptr)
+                Wc = sp.csr_matrix((B.data, B.indices, np.concatenate([[0], np.cumsum(cnt)])),
+                                   shape=(t, sys_.n_observed))
+            if pcov:
+                pc = pc + place(Z, at)
+        at = np.flatnonzero(how == 2)
+        if at.size:
+            tau2[at] = sys_.variance(tpos[at])
+            if pcov:
+                X = sys_.inverse_columns(tpos[at])
+                pc = pc + place(sp.csr_matrix(X[tpos[at]]), at)
+        tau2 = np.maximum(tau2, 0.0)
         if pcov:
-            X = sys_.inverse_columns(tpos)
-            pc = sp.csr_matrix(X[tpos])
             pc = 0.5 * (pc + pc.T)
             pc.sort_indices()
+        else:
+            pc = None
         diag = {'form': form, 'n_latent': sys_.n_latent, 'n_observed': sys_.n_observed,
                 'n_masked': int(masked.size), 'n_batches': len(sys_.batches),
-                'factor_nnz': sys_.factor_nnz}
+                'factor_nnz': sys_.factor_nnz,
+                'node_solver': {nm: int(np.sum(how == c))
+                                for c, nm in enumerate(_NODE_SOLVERS[1:])}}
+        solve = np.flatnonzero(how > 0)
         theta = 1.0 - tau2 / var
         return NodePlan(nodes=nodes, rows=rows, var=var, tau2=tau2, theta=theta, form=form,
-                        obs_nodes=sub.nodes[sys_.obs], pcov=pc, system=sys_, tpos=tpos,
-                        diagnostics=diag)
+                        obs_nodes=sub.nodes[sys_.obs], pcov=pc, W=Wc, system=sys_, tpos=tpos,
+                        solve=solve, diagnostics=diag)
     # covariance form: dense per pedigree component
     comp = fam.components()
     lab = comp.label[nodes]
@@ -834,7 +1018,7 @@ def _check_method(method):
 
 def impute_nodes(geno, fam, nodes, method='glaive', *, mask=None, freq=None, mean=None,
                  freq_rows=None, sites=None, block_snps=None, pcov=False, form='precision',
-                 n_threads=1, log=None, max_batch=MAX_BATCH):
+                 n_threads=1, log=None, max_batch=MAX_BATCH, solver='auto'):
     """Impute the genotypes of pedigree nodes (design section 6): parents, grandparents,
     unsampled sibs, a missing parent's sibling, or genotyped nodes held out for validation.
 
@@ -848,8 +1032,10 @@ def impute_nodes(geno, fam, nodes, method='glaive', *, mask=None, freq=None, mea
     freq, mean, freq_rows, sites, block_snps, n_threads, log   as `impute` (uniform mean
               models only)
     pcov      also return the posterior covariance among the nodes (CSR)
-    form      'precision' (default: Q_LL factored once, triangular solves per SNP block)
+    form      'precision' (default: Q_LL factored once; per factorization batch, weights
+              from one solve per node, or triangular solves per SNP block: `node_plan`)
               or 'covariance' (dense per component; the oracle)
+    solver    'auto', 'weights', 'columns' or 'takahashi' (precision form; `node_plan`)
 
     Missing calls of the observed nodes are centered to 0 (filled with 2 p).  Returns a
     `NodeImputeResult`: dosage E[G_v] on 0..2 (NaN at SNPs without a usable frequency),
@@ -883,7 +1069,8 @@ def impute_nodes(geno, fam, nodes, method='glaive', *, mask=None, freq=None, mea
         raise ValueError('sites out of range [0, %d)' % m_all)
     m = int(sites.size)
     t0 = time.time()
-    pl = node_plan(fam, nodes, mask=mask, pcov=pcov, form=form, max_batch=max_batch)
+    pl = node_plan(fam, nodes, mask=mask, pcov=pcov, form=form, max_batch=max_batch,
+                   solver=solver, n_snps=m)
     mu = make_mean_model(mean, freq, src, sites, freq_rows, nt)
     if not mu.uniform:
         raise NotImplementedError('impute_nodes takes a uniform mean model (pop or given)')
@@ -893,7 +1080,17 @@ def impute_nodes(geno, fam, nodes, method='glaive', *, mask=None, freq=None, mea
     idx, rr, ww = node_entries(fam, pl.obs_nodes, np.ones(pl.obs_nodes.size))
     rows_u, Avg = assemble(pl.obs_nodes.size, idx, rr, ww)
     r = rows_u.size
-    nL = pl.system.n_latent if pl.system is not None else 0
+    # nodes with weights (a dense W where it is dense), and nodes solved per block
+    solve = pl.solve if pl.solve is not None else np.zeros(0, dtype=np.int64)
+    by_w = np.setdiff1d(np.arange(t), solve) if pl.W is not None else np.zeros(0, np.int64)
+    Wa = pl.W[by_w] if by_w.size else None
+    if Wa is not None and Wa.nnz > _W_DENSE * by_w.size * Wa.shape[1] \
+            and 8 * by_w.size * Wa.shape[1] <= _W_DENSE_BYTES:
+        Wa = Wa.toarray()
+    nL = 0
+    if solve.size:
+        sysb = pl.system.batch[pl.tpos[solve]]
+        nL = int(sum(pl.system.batches[k].size for k in np.unique(sysb)))
     if block_snps:
         w = int(block_snps)
     else:
@@ -901,11 +1098,12 @@ def impute_nodes(geno, fam, nodes, method='glaive', *, mask=None, freq=None, mea
                                                          + t + 1)))))
     w = max(1, min(w, max(m, 1)))
     say('impute_nodes: %d nodes (%d masked), %d observed nodes, %d SNPs; form %s; blocks of '
-        'up to %d SNPs' % (t, int(np.sum(pl.rows >= 0)), pl.obs_nodes.size, m, pl.form, w))
+        'up to %d SNPs; %d nodes by weights, %d by solves per SNP block'
+        % (t, int(np.sum(pl.rows >= 0)), pl.obs_nodes.size, m, pl.form, w, by_w.size,
+           solve.size))
     dosage = np.empty((t, m), dtype=np.float32)
     buf = np.empty(w * max(r, 1), dtype=np.float32)
     t_dec = t_app = 0.0
-    WT = None if pl.W is None else pl.W
     for a in range(0, m, w):
         b_end = min(a + w, m)
         b = b_end - a
@@ -920,12 +1118,11 @@ def impute_nodes(geno, fam, nodes, method='glaive', *, mask=None, freq=None, mea
         else:
             xO = np.zeros((pl.obs_nodes.size, b))
         tb = time.time()
-        if not t:
-            est = np.zeros((0, b))
-        elif pl.form == 'precision':
-            est = pl.system.mean(xO)[pl.tpos]
-        else:
-            est = np.asarray(WT @ xO)
+        est = np.zeros((t, b))
+        if Wa is not None:
+            est[by_w] = Wa @ xO
+        if solve.size:
+            est[solve] = pl.system.mean_at(xO, pl.tpos[solve])
         dosage[:, sl] = (est + mub[None, :]).astype(np.float32)
         inv = mu.invalid[sl]
         if inv.any():

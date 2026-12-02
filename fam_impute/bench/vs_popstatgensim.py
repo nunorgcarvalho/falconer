@@ -534,7 +534,9 @@ def per_proband(res, truth):
                 c = mb == b
                 cov_in[b] += inside[:, c].sum()
                 cov_n[b] += fin[okt][:, c].sum()
-    return dict(rows=rows, sel=sel, tgt=tgt, tau2=tau2,
+    pdiag = (np.asarray(res.pcov.diagonal(), dtype=np.float64)[tgt] if res.pcov is not None
+             else np.full(tgt.size, np.nan))
+    return dict(rows=rows, sel=sel, tgt=tgt, tau2=tau2, pdiag=pdiag,
                 theta=np.asarray(res.theta, dtype=np.float64)[tgt],
                 theta_perp=np.asarray(res.theta_perp, dtype=np.float64)[tgt],
                 acc=acc, snp=snp, cov_in=cov_in, cov_n=cov_n,
@@ -604,6 +606,16 @@ def accuracy_rows(pp, truth, uaf_see, emit):
                 emit(name, 'tau2_realized', st2['mse'])
                 mt = float(np.mean(ta[fin]))
                 emit(name, 'tau2_ratio', st2['mse'] / mt if mt > 1e-9 else np.nan)
+        # the posterior variance in pcov (snipar's and mixed targets' included) against the
+        # realized error variance (over the cells imputed: a NaN cell counts 1/2 in P)
+        pdg = pp['pdiag'][idx]
+        fin = np.isfinite(pdg)
+        if fin.any():
+            st3 = _pooled(acc, idx[fin])
+            mp = float(np.mean(pdg[fin]))
+            emit(name, 'pcov_reported', mp)
+            emit(name, 'pcov_realized', st3['mse'])
+            emit(name, 'pcov_ratio', st3['mse'] / mp if mp > 1e-9 else np.nan)
         if uaf_see is not None:
             rows = pp['rows'][idx]
             us = uaf_see[rows]
@@ -749,15 +761,17 @@ def rdr_rows(res, pp, truth, emit, cache, threads):
     emit('all', 'rdr_v_o_true', np.var(truth.g_dir[rows]))
     emit('all', 'rdr_v_p_true', np.var(truth.g_par[rows]))
     emit('all', 'rdr_c_op_true', 2 * np.cov(truth.g_dir[rows], truth.g_par[rows])[0, 1])
-    # the R_pp + 2 P correction, for BLUP-weighted linear methods (P from pcov, else tau2 on
-    # shared targets): with BLUP errors orthogonal to the estimate, E[Z_p_hat Z_p_hat'] =
-    # E[Z_p Z_p'] - 4 P, i.e. R_pp = R_pp_hat + 2 P.  Not for equal weights (not a BLUP; and
-    # one target per proband, so P is diagonal, which Haseman-Elston does not use)
+    # the R_pp + 2 P correction, for posterior-mean estimates (BLUP plans, snipar and the
+    # cascades built of them; P from pcov, else tau2 on shared targets): with errors orthogonal
+    # to the estimate, E[Z_p_hat Z_p_hat'] = E[Z_p Z_p'] - 4 P, i.e. R_pp = R_pp_hat + 2 P.  Not
+    # for equal weights (not a BLUP; and one target per proband, so P is diagonal, which
+    # Haseman-Elston does not use)
     tau2 = pp['tau2'][loc]
-    if np.isfinite(tau2).all() and '[equal]' not in str(res.method):
+    tg = pp['tgt'][loc]
+    have_p = res.pcov is not None and np.isfinite(res.pcov.diagonal()[tg]).all()
+    if (have_p or np.isfinite(tau2).all()) and '[equal]' not in str(res.method):
         n = rows.size
         R = [Gm.columns(k, np.arange(n)).astype(np.float64) for k in range(3)]
-        tg = pp['tgt'][loc]
         if res.pcov is not None:
             P = np.asarray(res.pcov[tg][:, tg].todense(), dtype=np.float64)
             pc = 'pcov'

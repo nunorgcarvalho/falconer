@@ -618,7 +618,8 @@ class PairResult:
     codes       list of the scored codes (columns)
     data        the PairData scored
     post        (n, K) posterior probabilities
-    loglik      (n, K) log likelihoods; logprior (n, K) normalized log prior
+    loglik      (n, K) log likelihoods (a degree class's is its members' mixture with the
+                pair's own age weights, `loglik_matrix`); logprior (n, K) normalized log prior
     params      the learned / default / user `learn.SampleParams`
     history     list of dicts per EM iteration (marginal log likelihood, rates, ...)
     library     the Library used

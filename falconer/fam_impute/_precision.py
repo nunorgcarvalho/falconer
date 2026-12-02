@@ -876,9 +876,10 @@ def impute_nodes(geno, fam, nodes, method='glaive', *, mask=None, freq=None, mea
         else:
             xO = np.zeros((pl.obs_nodes.size, b))
         tb = time.time()
-        if pl.form == 'precision':
-            xL = pl.system.mean(xO)
-            est = xL[pl.tpos] if t else np.zeros((0, b))
+        if not t:
+            est = np.zeros((0, b))
+        elif pl.form == 'precision':
+            est = pl.system.mean(xO)[pl.tpos]
         else:
             est = np.asarray(WT @ xO)
         dosage[:, sl] = (est + mub[None, :]).astype(np.float32)

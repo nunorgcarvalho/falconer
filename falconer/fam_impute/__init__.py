@@ -27,6 +27,12 @@ decomposition by relationship class, block-diagonal P: a `GaussianPlan`);
 `FamilyGraph.from_ensemble` (weighted alternative pedigrees, `FamilyEnsemble`, mixed by
 glaive).
 
+Gaussian engine, precision form and node targets (task FI-3b): `glaive:form=precision`
+(`_precision.precision_plan`: Henderson's Q_LL factored once, the same BLUP as the covariance
+form on the whole pedigree component, tau2 from a selected inverse by Takahashi's recurrences,
+`selected_inverse`); `impute_nodes` (any pedigree node, latent or masked, ->
+`NodeImputeResult`) and `node_plan` (its tau2 and theta without genotypes).
+
 Sex is int8 in popstatgensim's coding (0 female, 1 male, -1 unknown), shared with
 falconer.ped_impute; `sex_from_plink` and `sex_from_ukb` convert file codes."""
 from ._family import FamilyGraph, Couples, Components, Relatives, ProbandParents  # noqa: F401
@@ -44,6 +50,8 @@ from ._sink import read_v1, write_v1, FixedPointView, encode_u16, decode_u16  # 
 from ._engine import impute, plan, Block  # noqa: F401
 from ._gaussian import GaussianPlan, covariance_plan, THETA_PERP_CLASSES  # noqa: F401
 from ._ensemble import FamilyEnsemble  # noqa: F401
+from ._precision import (impute_nodes, node_plan, NodePlan, precision_plan,  # noqa: F401
+                         selected_inverse, PrecisionSystem)
 from . import _fill  # noqa: F401
 # Import the method modules now (they register themselves), THEN bind `methods`: importing the
 # subpackage `methods` sets the attribute `fam_impute.methods` to the module, and the registry

@@ -10,6 +10,10 @@
                                 on neighborhoods (default 2000)
     glaive:decompose=0          skip the theta_perp decomposition (it is on the plan:
                                 `fam_impute.plan(fam, 'glaive').theta_perp_by`)
+    glaive:form=precision       the precision form (task FI-3b, falconer.fam_impute._precision):
+                                the same BLUP on the whole pedigree component (degree none,
+                                which it implies) through Henderson's Q_LL, for pedigrees known
+                                as a whole; tau2 from the selected inverse, no decomposition
 
 Coverage: a proband with at least one genotyped relative within the degree cap (any genotyped
 relative when degree is none), glaive's rule that a lone proband gets no glaive row; the
@@ -45,6 +49,13 @@ def _bool(v):
     return bool(v)
 
 
+def _form(v):
+    v = str(v).strip().lower()
+    if v not in ('covariance', 'precision'):
+        raise ValueError("glaive: form must be 'covariance' or 'precision'")
+    return v
+
+
 def _mean(v):
     v = str(v).strip().lower()
     if v not in ('pop', 'pc'):
@@ -58,11 +69,17 @@ class Glaive(Method):
     requires = frozenset({'any_relative'})
     targets = frozenset({'par_sum'})
     params = {'degree': (_degree, 3), 'mean': (_mean, 'pop'),
-              'max_component': (int, MAX_COMPONENT), 'decompose': (_bool, True)}
+              'max_component': (int, MAX_COMPONENT), 'decompose': (_bool, True),
+              'form': (_form, 'covariance')}
 
     def __init__(self, key=None, **params):
         super().__init__(key, **params)
         self.options['degree'] = _degree(self.options['degree'])
+        if self.options['form'] == 'precision':
+            if 'degree' in params and self.options['degree'] is not None:
+                raise ValueError('glaive:form=precision conditions on the whole pedigree '
+                                 'component: it takes no degree cap')
+            self.options['degree'] = None
 
     @property
     def label(self):
@@ -92,6 +109,11 @@ class Glaive(Method):
             raise ValueError("glaive uses the population mean; for the PC mean use "
                              "'glaive:mean=pc'")
         kw = dict(degree=self.options['degree'], max_component=self.options['max_component'])
+        if self.options['form'] == 'precision':
+            from .._precision import precision_plan
+            if isinstance(ctx.fam, FamilyEnsemble):
+                raise NotImplementedError('glaive:form=precision on a FamilyEnsemble')
+            return precision_plan(ctx.fam, ctx.probands, key=self.label)
         if isinstance(ctx.fam, FamilyEnsemble):
             return mixture_plan(ctx.fam, ctx.probands, key=self.label, **kw)
         return covariance_plan(ctx.fam, ctx.probands, key=self.label,

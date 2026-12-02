@@ -1001,7 +1001,7 @@ def realized_set_solve(fam, mother, father, indptr, nodes):
         kids_all = (np.intersect1d(N, cp.children_of(c)) if c >= 0
                     else np.zeros(0, dtype=np.int64))
         kids = [np.searchsorted(N, kids_all)]
-        par = np.array([x for x in (mother[t], father[t]) if fam.genotyped[x] and x in N],
+        par = np.array([x for x in (mother[t], father[t]) if fam.row[x] >= 0 and x in N],
                        dtype=np.int64)
         pars = [np.searchsorted(N, par)]
         Kr, Sr, nm, nd = _realize(fam, N, Kb, Sb, kids, pars)

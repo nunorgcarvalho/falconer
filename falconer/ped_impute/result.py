@@ -6,15 +6,16 @@
 pair table, the pedigree sets and the five second-moment tables of section 7.1, indexed by
 rows of the genotype source, with sex as an int8 array (0 female, 1 male, -1 unknown).
 
-This is the skeleton (task A1): the records, their validation and `pair_probs`.  The methods
-that need the pedigree layer (`map_pedigree`, `expected_kinship`, `to_ped`, `for_fam_impute`)
-raise NotImplementedError until their tasks land.  `FamilyStructure.from_pedigree` builds the
-hand-over from a known pedigree (simulated truth) without inference, and `moment_tables`
-computes the five second-moment tables of one pedigree.
+The records, their validation, `pair_probs` (task A1) and the methods of the pedigree layer
+(task B4: `map_pedigree`, `expected_kinship`, `to_ped`, `for_fam_impute`, built from the
+tables `outputs.assemble` fills).  `FamilyStructure.from_pedigree` builds the hand-over from a
+known pedigree (simulated truth) without inference, and `moment_tables` computes the five
+second-moment tables of one pedigree.
 """
 from dataclasses import dataclass, field
 
 import numpy as np
+import scipy.sparse as sp
 
 from ..results import Result
 from . import schema, slots, types
@@ -39,6 +40,11 @@ class FamilyStructure:
     pedigrees, pedigree_weights, blocks    the pedigree sets (schema tables), or None
     couples, proband_couple, couple_relative, couple_couple, kinship_expected
                  the second-moment tables of section 7.1 (schema tables), or None
+    twin_of      int64 (n,), as the skeleton table: the lowest row of the twin group for its
+                 other members, the second member for the lowest row, -1 for none; or None
+                 (no twins).  A twin group is one node of the moment tables: its members
+                 have identical rows in every table and kinship $\tfrac12(1+F)$ with each
+                 other.
     """
     sex: np.ndarray
     family: np.ndarray
@@ -53,6 +59,7 @@ class FamilyStructure:
     couple_relative: object = None
     couple_couple: object = None
     kinship_expected: object = None
+    twin_of: object = None
 
     @property
     def n(self):
@@ -132,7 +139,9 @@ class FamilyStructure:
         schema.sex_int8_to_names(self.sex)      # raises on any other code
         sk = schema.validate_table('skeleton', {
             'family': self.family, 'mother_row': self.mother_row,
-            'father_row': self.father_row, 'twin_of': np.full(self.n, -1, dtype=np.int64),
+            'father_row': self.father_row,
+            'twin_of': (np.full(self.n, -1, dtype=np.int64) if self.twin_of is None
+                        else self.twin_of),
             'p_skeleton': np.ones(self.n)})
         if len(sk['family']) != self.n:
             raise schema.SchemaError('FamilyStructure: arrays of different lengths')
@@ -184,7 +193,7 @@ def _pedigree_arrays(pedigree):
 
 
 def moment_tables(mother, father, row_node, couple_mother, couple_father, *, row_couple=None,
-                  couple_oriented=None):
+                  couple_oriented=None, validate=True):
     r"""The five second-moment tables of design section 7.1 for ONE pedigree, with exact
     pedigree kinship $\phi$ (`slots.kinship_matrix`).  Averaging them over a pedigree
     posterior (task B4) gives the hand-over; `FamilyStructure.from_pedigree` uses one.
@@ -201,7 +210,8 @@ def moment_tables(mother, father, row_node, couple_mother, couple_father, *, row
     genotyped parent is a relative of her own couple, with her self-kinship), 'couple_couple'
     (pairs couple_id1 < couple_id2 with any nonzero kinship between their parents) and
     'kinship_expected' (every row with itself, and pairs row1 < row2 of nonzero kinship;
-    pairs not listed have kinship 0).
+    pairs not listed have kinship 0).  `validate=False` returns the raw dicts of arrays
+    (the pedigree average of `outputs` validates once, at the end).
     """
     m, f = slots._as_parents(mother, father)
     rn = np.asarray(row_node, dtype=np.int64).ravel()
@@ -259,6 +269,8 @@ def moment_tables(mother, father, row_node, couple_mother, couple_father, *, row
     o = np.lexsort((r2, r1))
     r1, r2 = r1[o], r2[o]
     out['kinship_expected'] = {'row1': r1, 'row2': r2, 'phi': at(Phi[pr][:, pr], r1, r2)}
+    if not validate:
+        return out
     return {name: schema.validate_table(name, t) for name, t in out.items()}
 
 
@@ -275,6 +287,11 @@ class PedImputeResult(Result):
     iids              str array (n,): the sampled people's ids, by row
     sex               int8 array (n,) in fam_impute's coding, or None
     params            every prior and nuisance value with its provenance (a dict)
+    moments           {name: table} of the five second-moment tables of section 7.1 (by row),
+                      averaged over the pedigree posterior, or None
+    latent            {'block', 'iid', 'p'} arrays: the probability that each latent person
+                      exists (is listed by the kept pedigrees), or None
+    `outputs.assemble` builds the record from the three layers.
 
     `messages`, `timing` and `diagnostics` are those of `falconer.results.Result`.
     """
@@ -287,9 +304,11 @@ class PedImputeResult(Result):
     iids: object = None
     sex: object = None
     params: dict = field(default_factory=dict)
+    moments: dict = None
+    latent: dict = None
 
     _dict_exclude = ('pairs', 'skeleton', 'pedigrees', 'pedigree_weights', 'blocks',
-                     'components', 'iids', 'sex')
+                     'components', 'iids', 'sex', 'moments', 'latent')
 
     def validate(self):
         """Validate every table present (normalizing it in place) and the links between them;
@@ -310,6 +329,11 @@ class PedImputeResult(Result):
             if self.sex.dtype != np.int8 or len(self.sex) != n:
                 raise schema.SchemaError('sex must be an int8 array over the sampled people')
             schema.sex_int8_to_names(self.sex)
+        if self.moments is not None:
+            for name in _MOMENT_TABLES:
+                if name not in self.moments and name != 'couple_couple':
+                    raise schema.SchemaError('moments lacks the table %r' % name)
+            self.moments = {k: schema.validate_table(k, v) for k, v in self.moments.items()}
         if self.pedigree_weights is not None:
             if self.pedigrees is None:
                 raise schema.SchemaError('pedigree_weights without pedigrees')
@@ -344,14 +368,98 @@ class PedImputeResult(Result):
             out[ty] = out.get(ty, 0.0) + p
         return out
 
-    def map_pedigree(self):
-        raise NotImplementedError('needs the pedigree layer (design task B4)')
+    def _rows_of(self, ids):
+        """Rows of the given ids (a scalar or a sequence)."""
+        if self.iids is None:
+            raise ValueError('the result has no iids')
+        ids = np.atleast_1d(np.asarray(ids)).astype(str)
+        order = np.argsort(self.iids, kind='stable')
+        pos = np.minimum(np.searchsorted(self.iids[order], ids), len(order) - 1)
+        if (self.iids[order][pos] != ids).any():
+            raise KeyError('unknown id')
+        return order[pos]
 
-    def expected_kinship(self, *args, **kwargs):
-        raise NotImplementedError('needs the pedigree layer (design task B4)')
+    def map_pedigree(self, block=None):
+        """The most probable pedigree of each block (or of one block): the rows of
+        `pedigrees` with the largest weight per block (ties: the first), with `pedigree`
+        renumbered 0.  None when there are no pedigree sets."""
+        if self.pedigrees is None:
+            return None
+        w = self.pedigree_weights
+        best = {}
+        for b, k, p in zip(w['block'].tolist(), w['pedigree'].tolist(), w['p'].tolist()):
+            if block is None or b == block:
+                if b not in best or p > best[b][1]:
+                    best[b] = (k, p)
+        ped = self.pedigrees
+        keep = np.zeros(len(ped['iid']), dtype=bool)
+        for b, (k, _) in best.items():
+            keep |= (ped['block'] == b) & (ped['pedigree'] == k)
+        out = {c: v[keep] for c, v in ped.items()}
+        out['pedigree'] = np.zeros(int(keep.sum()), dtype=np.int64)
+        return schema.validate_table('pedigrees', out)
 
-    def to_ped(self, path):
-        raise NotImplementedError('needs the pedigree layer (design task B4)')
+    def expected_kinship(self, i=None, j=None):
+        r"""The pedigree-expected kinship $\bar\phi$ among the sampled people, from the
+        table `kinship_expected` (pairs not listed are 0).  `expected_kinship()` returns the
+        symmetric sparse (n, n) matrix over rows; `expected_kinship(i, j)` the value for ids
+        (scalars or equal-length sequences; `i == j` gives the self-kinship)."""
+        if self.moments is None:
+            raise ValueError('the result has no moment tables')
+        k = self.moments['kinship_expected']
+        n = len(self.iids)
+        a, b, v = k['row1'], k['row2'], k['phi']
+        off = a != b
+        M = sp.coo_matrix((np.concatenate([v, v[off]]),
+                           (np.concatenate([a, b[off]]), np.concatenate([b, a[off]]))),
+                          shape=(n, n)).tocsr()
+        if i is None and j is None:
+            return M
+        ri, rj = self._rows_of(i), self._rows_of(j)
+        out = np.asarray(M[ri, rj]).ravel()
+        return float(out[0]) if np.ndim(i) == 0 and np.ndim(j) == 0 else out
+
+    def to_ped(self, path, *, sex=False, latent=True):
+        """Write the most probable pedigrees (`map_pedigree`) in snipar's layout, `FID IID
+        FATHER_ID MOTHER_ID` (space separated; a missing parent is 0).  Rows in no pedigree
+        set (lone people) are written as founders; latent people are rows named `~<iid>.<slot>`.
+        `sex=True` adds a `SEX` column in PLINK's coding.  `latent=False` writes only the
+        sampled people (their latent parents stay named in the parent columns, with no row of
+        their own).  Returns the path."""
+        from .outputs import write_ped
+        ped = self.map_pedigree()
+        if ped is None:
+            ped = {'iid': np.array([], dtype=str), 'father': np.array([], dtype=str),
+                   'mother': np.array([], dtype=str), 'sex': np.array([], dtype=str),
+                   'sampled': np.array([], dtype=bool)}
+        if not latent:
+            ped = {c: v[ped['sampled']] for c, v in ped.items()}
+        sx = None
+        if sex and self.sex is not None:
+            ped = dict(ped)
+            lone = np.setdiff1d(self.iids, ped['iid'])
+            s_of = dict(zip(self.iids.tolist(),
+                            schema.sex_int8_to_names(self.sex).tolist()))
+            ped['iid'] = np.concatenate([ped['iid'], lone])
+            ped['father'] = np.concatenate([ped['father'], np.full(lone.size, '')])
+            ped['mother'] = np.concatenate([ped['mother'], np.full(lone.size, '')])
+            ped['sex'] = np.concatenate([ped['sex'], np.array([s_of[i] for i in lone.tolist()],
+                                                              dtype=str)])
+            sx = True
+        return write_ped(ped, path, None if sx else self.iids, sex=sx)
 
     def for_fam_impute(self):
-        raise NotImplementedError('needs the pedigree layer (design task B4)')
+        """The hand-over of section 7.1 as a `FamilyStructure` by genotype row: the skeleton
+        arrays, the pair table, the pedigree sets and the five moment tables (ids of the rows:
+        `self.iids`, which the pair table and the pedigree sets use)."""
+        if self.moments is None:
+            raise ValueError('the result has no moment tables (build it with outputs.assemble)')
+        n = len(self.skeleton['family'])
+        sex = self.sex if self.sex is not None else np.full(n, schema.SEX_UNKNOWN, np.int8)
+        sk = self.skeleton
+        tw = sk['twin_of'] if (np.asarray(sk['twin_of']) >= 0).any() else None
+        return FamilyStructure(
+            sex=sex, family=sk['family'], mother_row=sk['mother_row'],
+            father_row=sk['father_row'], pairs=self.pairs, pedigrees=self.pedigrees,
+            pedigree_weights=self.pedigree_weights, blocks=self.blocks, twin_of=tw,
+            **self.moments).validate()

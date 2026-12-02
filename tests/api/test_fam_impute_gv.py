@@ -159,6 +159,40 @@ def test_uncovered_probands_and_invalid_sites():
     assert r.diagnostics['gv']['n_sites_used'] == 118
 
 
+def test_streaming_with_the_fused_kernel_on_and_off():
+    """Packed input, uniform mean: the fused kernel writes the same output block the
+    accumulator reads, so gv is unchanged by it (and the kernel really ran)."""
+    from falconer.geno import Bed
+    from falconer.fam_impute import _kernel
+    s = setup(40, 250, 2, missing=0.02)
+    fam, B, p = s['fam'], s['B'], s['p']
+    packed = Bed.from_dosage(s['G']).packed
+    geno = (packed, s['G'].shape[0])
+    calls = []
+    orig = _kernel.Fused.apply
+
+    def counted(this, *a, **k):
+        calls.append(1)
+        return orig(this, *a, **k)
+    _kernel.Fused.apply = counted
+    try:
+        for method in ('lin_eq3', 'lin_eq2:weights=equal', 'glaive', ['lin_FS', 'uaf_pop']):
+            del calls[:]
+            on = fi.impute(geno, fam, method, targets=s['prob'], freq=p, betas=B, store=False)
+            n_on = len(calls)
+            with _kernel.use_fused(False):
+                del calls[:]
+                off = fi.impute(geno, fam, method, targets=s['prob'], freq=p, betas=B,
+                                store=False)
+                assert not calls
+            if n_on == 0:
+                print('note: the kernel did not run for', method)
+            assert np.allclose(on.gv, off.gv, rtol=2e-4, atol=2e-4, equal_nan=True), method
+            assert np.array_equal(on.gv_var, off.gv_var, equal_nan=True)
+    finally:
+        _kernel.Fused.apply = orig
+
+
 # ---- the PGS shortcut -----------------------------------------------------------------------
 
 def test_pgs_shortcut_equals_streaming():

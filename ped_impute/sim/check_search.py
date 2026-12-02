@@ -299,6 +299,7 @@ def main(argv=None):
     ap.add_argument('--check-blocks', type=int, default=300)
     ap.add_argument('--max-combos', type=int, default=20000)
     ap.add_argument('--truth', action='store_true')
+    ap.add_argument('--dump', action='store_true', help='write per-row posteriors (npz)')
     ap.add_argument('--n', type=int, default=100000)
     ap.add_argument('--generations', type=int, default=6)
     ap.add_argument('--fraction', type=float, default=0.05)
@@ -377,6 +378,18 @@ def main(argv=None):
                                           if k != 'blocks'}), flush=True)
         if d in truth:
             rep['gain'] = compare_layers(res, post3, np.flatnonzero(searched), truth[d])
+            if args.dump:               # per-row arrays for diagnosis (simulated data only)
+                srows = np.flatnonzero(searched)
+                blk = np.full(post3.shape[0], -1)
+                resid = np.zeros(post3.shape[0])
+                for br in brs:
+                    for r in br.pair_post:
+                        blk[r] = br.block
+                        resid[r] = br.residual
+                np.savez_compressed(os.path.join(args.out, 'rows_%s.npz' % d), rows=srows,
+                                    truth=truth[d][srows].astype(str), post1=res.post[srows],
+                                    post3=post3[srows], block=blk[srows], residual=resid[srows],
+                                    codes=np.array(res.codes))
             print(d, 'gain', json.dumps(rep['gain']), flush=True)
         report['designs'][d] = rep
         with open(os.path.join(args.out, 'report.json'), 'w') as f:

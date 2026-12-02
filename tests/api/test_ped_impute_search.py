@@ -165,6 +165,22 @@ def test_relatives_on_opposite_sides():
     assert side[0] and side[1] and side[0] != side[1]
 
 
+def test_implied_type_is_refined():
+    # 0 is a first cousin of 1 and of 2 (certain), and 1 and 2 are half siblings (less
+    # certain, so decided last).  After the two cousin pairs, 1 and 2 share grandparents and
+    # are implied first cousins; their parents must still be able to merge
+    res, L2, b = case([1, 0, 1], [1960, 1958, 1957],
+                      [(0, 1, '1C'), (0, 2, '1C'),
+                       (1, 2, {'ibd1': 0.4, 'ibd2': 0.0016, 'n_seg_merged': 36})])
+    M = Se._Model(L2, res, b, Se._block_rows(L2, res)[b])
+    assert M.unc[-1]['key'] == (1, 2)
+    br = Se.search_block(L2, res, b, delta=np.inf, beam=None)
+    assert p_of(res, br.pair_post, 1, 2, HS) > 0.9
+    en = Se.enumerate_block(L2, res, b)
+    assert {h.partition.canonical_key() for h in en.hypotheses} == \
+        {h.partition.canonical_key() for h in br.hypotheses}
+
+
 def test_search_equals_enumeration():
     cases = [
         ([1, 0], [1980, 1950], [(0, 1, SECOND)], 0.0),

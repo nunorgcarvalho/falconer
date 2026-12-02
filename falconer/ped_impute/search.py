@@ -45,7 +45,9 @@ against an independent enumeration.
 The search (section 3.3).  A state is a partition after the first $s$ uncertain pairs (in the
 order) are decided.  Expanding it decides pair $s$:
 
-* if the state already implies a relationship for the pair, it is *implied* (no choice);
+* if the state already implies a relationship for the pair, it either keeps it (*implied*,
+  no generator; the final type must be this one) or a generator refines it to another
+  candidate type (first cousins become half siblings when their parents merge);
 * otherwise, *distant* (no identification: the pair's final type must not be one of its
   candidates), or a candidate type $R$ in each of its variants (`Partition.generators`).
   The candidates are the explicit types holding $1 - \varepsilon_{\text{cand}}$ of the pair's
@@ -613,20 +615,32 @@ class _Search:
         st.score = st.E + st.G + st.A
         return st
 
+    def _term(self, t, cur):
+        """(most, log of the total) that undecided pair t can still gain when its current
+        type is `cur`: from distant, `maxterm` and `massterm`; from an implied type, what a
+        candidate refining it gains over the evidence it already has."""
+        d = self.M.unc[t]
+        if cur == _UN:
+            return d['maxterm'], d['massterm']
+        have = self.M.delta(d['key'], cur)
+        g = [d['est'][c] - have for c in d['cand'] if c != cur]
+        gm = [d['est_mass'][c] - have for c in d['cand'] if c != cur]
+        return max([0.0] + g), float(np.logaddexp(0.0, special.logsumexp(gm))) if gm else 0.0
+
     def finish(self, st):
-        """Bound and mass of a state: its score plus, for every uncertain pair still
-        unrelated, the most it can gain (undecided: the best candidate's layer-1 log odds, or
-        any type's evidence by implication; decided distant: the evidence of a type outside
-        its candidates) and the log of the total it can gain."""
+        """Bound and mass of a state: its score plus, for every uncertain pair, the most it
+        can gain (undecided: `_term`; decided distant and still unrelated: with
+        `implied_gain`, the evidence of a type outside its candidates) and the log of the
+        total it can gain."""
         M = self.M
         bmax = bm = 0.0
         for t, d in enumerate(M.unc):
-            if M.mapped(st.rel.get(d['key'], _UN)) != _UN:
-                continue
+            cur = M.mapped(st.rel.get(d['key'], _UN))
             if t >= st.depth:
-                bmax += d['maxterm']
-                bm += d['massterm']
-            elif st.decided[t][0] == 'd':
+                a, b = self._term(t, cur)
+                bmax += a
+                bm += b
+            elif cur == _UN and st.decided[t][0] == 'd':
                 bmax += d['dmax']
                 bm += d['dmass']
         st.bound = st.score + bmax
@@ -709,23 +723,24 @@ class _Search:
 
     def expand(self, st):
         """Children of a state (deciding uncertain pair st.depth): (states, pending): the
-        implied or distant child, and one `_Pending` per candidate type."""
+        child that keeps the pair's type (implied, or distant when unrelated) and one
+        `_Pending` per candidate type that a generator can still give it (an implied type
+        can be refined: first cousins become half siblings when their parents merge)."""
         M = self.M
         t = st.depth
         d = M.unc[t]
         cur = M.mapped(st.rel.get(d['key'], _UN))
-        if cur != _UN:                             # implied: no choice
-            return [self.finish(_State(P=st.P, depth=t + 1, rel=st.rel, E=st.E, G=st.G,
-                                       ages=st.ages, n_groups=st.n_groups,
-                                       decided=st.decided + (('i', cur),), key=st.key,
-                                       masks=st.masks, score=st.score, n_gen=st.n_gen))], []
-        dist = self.finish(_State(P=st.P, depth=t + 1, rel=st.rel, E=st.E, G=st.G,
+        dec = ('d', None) if cur == _UN else ('i', cur)
+        keep = self.finish(_State(P=st.P, depth=t + 1, rel=st.rel, E=st.E, G=st.G,
                                   ages=st.ages, n_groups=st.n_groups,
-                                  decided=st.decided + (('d', None),), key=st.key,
+                                  decided=st.decided + (dec,), key=st.key,
                                   masks=st.masks, score=st.score, n_gen=st.n_gen))
-        pend = [_Pending(st, c, st.bound - d['maxterm'] + d['est'][c],
-                         st.mass - d['massterm'] + d['est_mass'][c]) for c in d['cand']]
-        return [dist], pend
+        mx, ms = self._term(t, cur)
+        have = 0.0 if cur == _UN else M.delta(d['key'], cur)
+        pend = [_Pending(st, c, st.bound - mx + d['est'][c] - have,
+                         st.mass - ms + d['est_mass'][c] - have)
+                for c in d['cand'] if c != cur and cur != _CX]
+        return [keep], pend
 
     def expand_all(self, st):
         """Every child state of st (no laziness)."""
@@ -1100,10 +1115,10 @@ def _replay(M, H, types, roots):
         ht = types[key]
         cur = st.pair_type(key[0], key[1], M.d_max) \
             if st.relationship(*key)[0] != _CX else _CX
-        if cur != _UN:
-            if ht != cur:
-                return None
+        if cur != _UN and ht == cur:
             decided.append(('i', cur))
+        elif cur != _UN and (ht not in M.cand_set[t] or cur == _CX):
+            return None
         elif ht in M.cand_set[t]:
             var = [v for v in st.generators(key[0], key[1], ht)
                    if all(H.same(s, u) for s, u in v)]

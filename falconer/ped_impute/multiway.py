@@ -1,0 +1,781 @@
+r"""Segment-level multi-way evidence for pedImpute's pedigrees (design sections 2.5 and 3.6;
+task C2).
+
+Layer 3 scores a pedigree hypothesis $H$ of a block by a product of pairwise likelihoods.
+Pairs cannot see *where* on the genome, and on which haplotype, two relatives share with a
+third person, and that is what tells a relative's side of the family and an aunt from a
+grandparent.  This module adds three set-level terms to the score of each hypothesis.  All
+three are read off $H$'s partition (`slots.Partition`) with the segments of the block's people
+(`segments.SegmentIndex`), and all are ratios against a reference that does not depend on $H$,
+so hypotheses are compared on the same data.
+
+**Sides (phased segments).**  For a focal person $i$, a relative $j$ is *sided* under $H$ when
+every route from $i$ to their most recent common ancestors leaves $i$ through the same parent
+(half-siblings, grandparents, aunts and uncles, cousins, a sampled parent; not full siblings,
+descendants, nieces and nephews, double first cousins).  A sided relative shares with $i$ on
+that parent's haplotype only.  Phasing gives each of $i$'s segments a haplotype index that is
+arbitrary per chromosome and flipped by switch errors, so one relative alone says nothing
+about sides, but two relatives say whether they are on the same haplotype.  Along each
+chromosome a hidden state $z(x) \in \{0, 1\}$ (which index is the first side's haplotype) flips
+at switch errors, a Poisson process of rate $\rho$ per cM, so between observations $d$ cM apart
+it stays with probability $(1 + e^{-2\rho d})/2$.  A segment of relative $j$ at $x$ reports
+index $o = z(x) \oplus g_j$ with probability $1 - \delta$ (only the parts of $j$'s segments
+that no other candidate relative shares are observations: a relative's descendant shares
+inside the relative's own sharing, and those copies would agree whatever the pedigree) ($g_j \in \{0, 1\}$ the side of $j$
+under $H$).  The term is
+
+$$\log P(o_{\text{all sided}} \mid g) - \sum_j \log P(o_j),$$
+
+the forward algorithm over all of $i$'s sided relatives' segments together, minus each
+relative's own: the cross-relative information only.  It depends on the grouping alone, not
+on which parent is which, so mirror images of unoriented couples score the same.  Every
+hypothesis of a block is scored on the same relatives of $i$: those that some kept hypothesis
+makes sided.  A hypothesis that leaves one of them unrelated (or beyond the types it
+represents) does not say which side its sharing is on, and such a relative takes the side that
+fits best (a profile over its side); one related to $i$ through both parents is independent of
+the others' phase.  So the term never rewards relating: a distant relative through one parent
+has its sharing on one haplotype too, and a hypothesis that calls it close gains nothing for
+that; the term only costs hypotheses whose sides the phase contradicts.  (Summing a free
+relative's side with probability one half each was tried: it charges every hypothesis
+$\log 2$ per relative it leaves unrelated, which in simulated blocks moved mass to pedigrees
+that over-relate distant relatives through one parent.)  The
+single-relative part ($j$'s segments all on one haplotype of $i$ or not) is PONDEROSA's
+haplotype score, task C3, which can use `side_loglik`.
+
+**Overlap test (Bonsai; phased or not).**  Two relatives $j$, $k$ on the same side of $i$
+whose lines are disjoint (no most recent common ancestor of $(i, j)$ is an ancestor of, or the
+same as, one of $(i, k)$: for example through $i$'s maternal grandmother and maternal
+grandfather) can never share with $i$ at the same place, since at every locus $i$'s haplotype
+from that parent came through one line only.  An overlap of their sharing longer than
+`overlap_tol_cm` under such an $H$ costs $\log \varepsilon_{\text{ov}}$ (caller error and
+sharing through other lines).  With phase, two relatives that share with $i$ at one place on
+$i$'s two different haplotypes are on different sides, and an $H$ that puts them on one side
+(with nested lines) costs the same.  The term is conservative: nothing is credited when no overlap
+is seen.
+
+**Sibships (CREST, DRUID).**  For a relative $X$ of a full sibship $S$ of $k \ge 2$ members of
+the skeleton, with the same type $R$ to every member, the statistic (`sibship_psi`)
+
+$$\psi = \frac{\sum_{s < s'} |C_s \cap C_{s'}|}{\sum_{s < s'} |C_s|\,|C_{s'}|}$$
+
+($C_s$ the union of $X$'s segments with $s$, lengths as fractions of the genome) is the
+inverse of how much of the sibship's parental genomes $X$'s sharing covers: about 1 for a
+grandparent, half-sibling or niece, 1.5 for an aunt or uncle (IBD2 with the parent on a quarter
+of the genome), 2 for every third-degree relative.  The term is
+$\log f_{R,k}(\psi) - \log \bar f_{d(R),k}(\psi)$ with $f_{R,k}$ the sibship library's density
+of $\log \psi$, a Student-t with `PSI_DF` degrees of freedom and the location and scale fitted
+by simulation (`library_data/multiway_t*.json`) and $\bar f_{d,k}$ the equal mixture of
+the library's types of degree $d$: it refines the type within a degree and never moves the
+degree, which the pairs decide.  Types the library lacks, and degrees outside 2 and 3, score
+0 (the mixture).  Sibships are those of the block's skeleton (fixed, so every hypothesis is
+scored on the same groups); $k$ above the library's largest uses the largest (conservative).
+
+**How the terms enter.**  The search (`search.search_block`) runs on the pairwise score with a
+wider `search_delta`; each kept hypothesis gets the terms added to its log score; hypotheses
+within `delta` of the new best are kept and renormalized (`rescore_block`).  The block's
+residual is carried over with the largest term of a kept hypothesis added to the discarded
+mass (conservative: the discarded pedigrees are not scored).  A hypothesis the pairwise
+search pruned beyond `search_delta` cannot be recovered; the check reports how often the truth
+is kept.  `infer_pedigrees` does this over the blocks and returns a `search.Layer3`.
+
+**For the phased haplotype scores (C3).**  A single relative's part of the phase evidence (is
+$j$'s sharing on one haplotype of $i$, as a sided relative's must be, or on both) is a term of
+the same kind: `Structure.side[(i, j)]` says whether $H$ makes $j$ sided from $i$, `side_loglik`
+is the sided model of one relative's indices on a chromosome (with `observations` or the raw
+`SegmentIndex.pair`), and a new term is a method of `BlockEvidence` added to `terms` and to
+TERMS, so that `rescore_block` and `infer_pedigrees` use it unchanged.
+
+Public names: MultiwayParams, Multiway, BlockEvidence, SibshipLibrary, Structure,
+sibship_psi, log_psi, side_loglik, estimate_switch_rate, rescore_block, side_probabilities,
+infer_pedigrees, DEFAULT_SEARCH_DELTA, PSI_FLOOR, PSI_DF.
+"""
+import math
+import os
+import json
+import time
+from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
+
+import numpy as np
+from scipy import special, stats
+
+from . import search as Se
+from . import segments as G
+from . import slots as Sl
+from . import types as T
+
+__all__ = ['MultiwayParams', 'Multiway', 'BlockEvidence', 'SibshipLibrary', 'Structure',
+           'sibship_psi', 'log_psi', 'side_loglik', 'estimate_switch_rate', 'rescore_block',
+           'side_probabilities', 'infer_pedigrees', 'DEFAULT_SEARCH_DELTA', 'PSI_FLOOR',
+           'PSI_DF', 'TERMS']
+
+DEFAULT_SEARCH_DELTA = math.log(1e6)
+PSI_FLOOR = 0.1             # psi is scored on log(max(psi, PSI_FLOOR))
+PSI_DF = 8                  # degrees of freedom of the Student-t of log psi
+MIN_PIECE_CM = 2.0          # shortest exclusive piece of a segment used as a phase observation
+MAX_FREE = 10               # free relatives summed over in the side term (the most observed)
+TERMS = ('side', 'overlap', 'sibship')
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'library_data')
+_UN, _CX = T.UNRELATED, T.COMPLEX
+
+
+@dataclass(frozen=True)
+class MultiwayParams:
+    """Settings of the multi-way terms (module notes).
+
+    terms            which terms to add (subset of TERMS)
+    seg_error        $\\delta$: probability that a segment reports the wrong haplotype index
+                     (also covers sharing through another line)
+    switch_per_cm    $\\rho$: switch errors per cM of the phasing (0: exact phase;
+                     `estimate_switch_rate` reads it from parent-offspring pairs)
+    min_side_cm      segments shorter than this are left out of the side and overlap terms
+                     (background sharing through distant lines is mostly short)
+    overlap_tol_cm   overlaps up to this long are not counted (caller boundary error)
+    overlap_eps      $\\varepsilon_{\\text{ov}}$: probability of an overlap that the pedigree
+                     forbids
+    sib_degrees      degrees (to the sibship) at which the sibship term applies
+    psi_sd_floor     added in quadrature to the library's scale of log psi
+    """
+    terms: tuple = TERMS
+    seg_error: float = 0.01
+    switch_per_cm: float = 0.0
+    min_side_cm: float = 5.0
+    overlap_tol_cm: float = 1.0
+    overlap_eps: float = 0.01
+    sib_degrees: tuple = (2, 3)
+    psi_sd_floor: float = 0.01
+
+
+# ---- the sibship statistic and its library -----------------------------------------------------
+
+def log_psi(psi):
+    """The scale psi is scored on: log(max(psi, PSI_FLOOR))."""
+    return np.log(np.maximum(psi, PSI_FLOOR))
+
+
+def sibship_psi(covs, genome_cm):
+    """(psi, mean pairwise fraction) of a relative's sharing with the members of a sibship
+    (module notes).  `covs` are the coverages (disjoint interval sets, `SegmentIndex.coverage`)
+    of the relative with each member; psi is NaN when no two members share with it."""
+    m = np.array([G.length(c) for c in covs]) / genome_cm
+    num = den = 0.0
+    for a in range(len(covs)):
+        if m[a] <= 0:
+            continue
+        for b in range(a + 1, len(covs)):
+            if m[b] <= 0:
+                continue
+            num += G.length(G.intersect(covs[a], covs[b])) / genome_cm
+            den += m[a] * m[b]
+    psi = num / den if den > 0 else float('nan')
+    return psi, float(m.mean()) if m.size else 0.0
+
+
+class SibshipLibrary:
+    """The fitted normals of psi per raw type (from a sibling's view) and sibship size."""
+
+    def __init__(self, d):
+        self.d = d
+        self.min_cm = float(d['min_cm'])
+        self.k_max = int(d['k_max'])
+        self.genome_cm = float(d['genome_cm'])
+        self.df = float(d.get('df', PSI_DF))
+        self.types = {c: {int(k): (v['log_mean'], v['log_sd']) for k, v in e.items()}
+                      for c, e in d['types'].items()}
+        self.by_degree = {}
+        for c in self.types:
+            self.by_degree.setdefault(T.degree(c) if c in T.TYPES else
+                                      _raw_degree(c), []).append(c)
+
+    @classmethod
+    def load(cls, min_cm=None, path=None):
+        """The shipped library at threshold `min_cm` (the nearest one at or below it), or a
+        file."""
+        if path is None:
+            have = sorted(float(f[len('multiway_t'):-5]) for f in os.listdir(DATA_DIR)
+                          if f.startswith('multiway_t') and f.endswith('.json'))
+            if not have:
+                raise FileNotFoundError('no multiway library in %s' % DATA_DIR)
+            t = 0.0 if min_cm is None else float(min_cm)
+            below = [h for h in have if h <= t + 1e-9]
+            t = below[-1] if below else have[0]
+            path = os.path.join(DATA_DIR, 'multiway_t%g.json' % t)
+        with open(path) as f:
+            return cls(json.load(f))
+
+    def logpdf(self, code, k, psi, sd_floor=0.0):
+        """log density of log psi under the type (a Student-t with `df` degrees of freedom,
+        the library's location and scale), or None when the library lacks the type."""
+        e = self.types.get(code)
+        if e is None:
+            return None
+        k = min(int(k), self.k_max)
+        if k not in e:
+            return None
+        mu, sd = e[k]
+        sd = math.hypot(sd, sd_floor)
+        return float(stats.t.logpdf((float(log_psi(psi)) - mu) / sd, self.df) - math.log(sd))
+
+    def term(self, code, k, psi, sd_floor=0.0):
+        """log f_R(psi) - log of the equal mixture over the library's types of R's degree
+        (0 when the library lacks R)."""
+        lr = self.logpdf(code, k, psi, sd_floor)
+        if lr is None:
+            return 0.0
+        d = _raw_degree(code)
+        mix = [self.logpdf(c, k, psi, sd_floor) for c in self.by_degree.get(d, [])]
+        mix = [x for x in mix if x is not None]
+        return float(lr - (special.logsumexp(mix) - math.log(len(mix))))
+
+
+def _subtract(a, b):
+    """Interval set a minus interval set b (both sorted and disjoint)."""
+    out_c, out_s, out_e = [], [], []
+    j = 0
+    cb, sb, eb = b
+    for c, s0, e0 in zip(*a):
+        cur = s0
+        while j < cb.size and (cb[j] < c or (cb[j] == c and eb[j] <= cur)):
+            j += 1
+        k = j
+        while k < cb.size and cb[k] == c and sb[k] < e0:
+            if sb[k] > cur:
+                out_c.append(c), out_s.append(cur), out_e.append(sb[k])
+            cur = max(cur, eb[k])
+            k += 1
+        if cur < e0:
+            out_c.append(c), out_s.append(cur), out_e.append(e0)
+    return (np.array(out_c, np.int64), np.array(out_s), np.array(out_e))
+
+
+def _raw_degree(code):
+    u, v, a = T.parse_code(code)
+    return T.degree_of_kinship(a * 0.5 ** (u + v + 1))
+
+
+# ---- the side model ----------------------------------------------------------------------------
+
+def side_loglik(pos, obs, seg_error, switch_per_cm):
+    """log P(observations) on one chromosome under the side model (module notes): `pos` the
+    sorted positions (cM), `obs` the reported indices already XOR-ed with each relative's
+    side.  Forward algorithm over the two hidden states, uniform at the start."""
+    if len(pos) == 0:
+        return 0.0
+    e = float(seg_error)
+    le, l1 = math.log(e), math.log1p(-e)
+    # log alpha for z = 0, 1
+    a0 = math.log(0.5) + (l1 if obs[0] == 0 else le)
+    a1 = math.log(0.5) + (l1 if obs[0] == 1 else le)
+    for q in range(1, len(pos)):
+        d = pos[q] - pos[q - 1]
+        if switch_per_cm > 0:
+            st = 0.5 * (1.0 + math.exp(-2.0 * switch_per_cm * d))
+            ls, lf = math.log(st), math.log1p(-st) if st < 1 else -np.inf
+            b0 = np.logaddexp(a0 + ls, a1 + lf)
+            b1 = np.logaddexp(a1 + ls, a0 + lf)
+        else:
+            b0, b1 = a0, a1
+        o = obs[q]
+        a0 = b0 + (l1 if o == 0 else le)
+        a1 = b1 + (l1 if o == 1 else le)
+    return float(np.logaddexp(a0, a1))
+
+
+def estimate_switch_rate(index, pairs, min_cm=5.0):
+    """Switch errors per cM from (child, parent) id pairs: on each chromosome the child's
+    segments with a parent all lie on one haplotype, so every change of the child's index
+    between consecutive segments of length >= min_cm is a switch error (two for a switch
+    inside a gap, counted once: a lower bound).  Returns (rate, changes, cM spanned)."""
+    ch = span = 0.0
+    for c, p in pairs:
+        s = index.pair(c, p)
+        if not s.n:
+            continue
+        ok = s.length_cm >= min_cm
+        cc, st, en, h = s.chrom[ok], s.start[ok], s.end[ok], s.hap_x[ok]
+        for x in np.unique(cc):
+            k = cc == x
+            if k.sum() < 1:
+                continue
+            ch += int((np.diff(h[k]) != 0).sum())
+            span += float(en[k].max() - st[k].min())
+    return (ch / span if span > 0 else 0.0), int(ch), span
+
+
+# ---- what a hypothesis says ----------------------------------------------------------------------
+
+class Structure:
+    """Relations of the block's people under one hypothesis (a `slots.Partition`).
+
+    rel     {(a, b): raw code from a's view} for every related ordered pair (a != b)
+    side    {(a, b): parent class of a through which b connects, or -1 (not sided)}
+    mrca    {(a, b): frozenset of most recent common ancestor classes}
+    mother, father   (n,) parent classes of each person
+    anc     memoized ancestor sets of classes
+    """
+
+    def __init__(self, P):
+        q = P.quotient()
+        self.q = q
+        ty = Se._Typer(q)
+        self._ty = ty
+        node = q.node_of_row.tolist()
+        n = len(node)
+        self.n = n
+        self.mother = q.mother[q.node_of_row]
+        self.father = q.father[q.node_of_row]
+        self.rel, self.side, self.mrca = {}, {}, {}
+        for a in range(n):
+            for b in range(a + 1, n):
+                code = ty.relationship(node[a], node[b])
+                if code in (_UN, _CX):
+                    continue
+                self.rel[(a, b)] = code
+                u, v, aa = T.parse_code(code)
+                self.rel[(b, a)] = T.type_code(v, u, aa)
+                Ra, Rb = ty.routes(node[a]), ty.routes(node[b])
+                common = set(Ra) & set(Rb)
+                mrca = frozenset(c for c in common
+                                 if not any(c in ty.routes(o) for o in common if o != c))
+                self.mrca[(a, b)] = self.mrca[(b, a)] = mrca
+                for x, y, R in ((a, b, Ra), (b, a, Rb)):
+                    first = {r[0] if r else '' for c in mrca for r in R[c]}
+                    if len(first) == 1 and '' not in first:
+                        f0 = first.pop()
+                        self.side[(x, y)] = int(q.mother[node[x]] if f0 == 'm'
+                                                else q.father[node[x]])
+                    else:
+                        self.side[(x, y)] = -1
+
+    def is_ancestor_or_self(self, x, y):
+        """Is class y an ancestor of class x, or x itself?"""
+        return y in self._ty.routes(x)
+
+    def nested(self, a, b, c):
+        """Can the lines from a to b and from a to c meet (some MRCA of (a, b) is an ancestor
+        of, or the same as, some MRCA of (a, c), or the reverse)?"""
+        for x in self.mrca[(a, b)]:
+            for y in self.mrca[(a, c)]:
+                if self.is_ancestor_or_self(x, y) or self.is_ancestor_or_self(y, x):
+                    return True
+        return False
+
+
+def sibships(P):
+    """Full sibships (lists of block people, size >= 2) of a partition: people with the same
+    mother class and father class."""
+    q = P.quotient()
+    node = q.node_of_row
+    groups = {}
+    for a in range(node.size):
+        m, f = int(q.mother[node[a]]), int(q.father[node[a]])
+        if m >= 0 and f >= 0:
+            groups.setdefault((m, f), []).append(a)
+    return [g for g in groups.values() if len(g) >= 2]
+
+
+# ---- evidence of one block -----------------------------------------------------------------------
+
+class Multiway:
+    """Segment evidence of a cohort for the multi-way terms.
+
+    index    `segments.SegmentIndex` of the cohort's segments
+    iids     (n,) person id of every row of the individuals table (as in `PedInput`)
+    params   `MultiwayParams`
+    library  `SibshipLibrary` (default: the shipped one at the segments' threshold `min_cm`)
+    min_cm   the segments' detection threshold, for the library (default 0)
+    genome_cm   total map length (default the library's)
+    """
+
+    def __init__(self, index, iids, params=None, *, library=None, min_cm=None, genome_cm=None):
+        self.index = index
+        self.iids = np.asarray(iids).astype(str)
+        self.params = params or MultiwayParams()
+        if 'sibship' in self.params.terms and library is None:
+            library = SibshipLibrary.load(min_cm)
+        self.library = library
+        self.genome_cm = float(genome_cm) if genome_cm else (
+            library.genome_cm if library is not None else None)
+
+    @property
+    def phased(self):
+        return self.index.phased
+
+    def block(self, L2, b):
+        """`BlockEvidence` of block b of a `skeleton.Layer2`."""
+        P0, reps = L2.block_partition(b)
+        return BlockEvidence(self, P0, self.iids[reps])
+
+
+class BlockEvidence:
+    """The multi-way terms of the hypotheses of one block (module notes).
+
+    mw    the cohort's `Multiway`;  P0  the block's skeleton partition;  ids  the block
+    people's ids (in the partition's order)
+    """
+
+    def __init__(self, mw, P0, ids):
+        self.mw = mw
+        self.p = mw.params
+        self.ids = [str(x) for x in ids]
+        self.n = len(self.ids)
+        self.sibs = sibships(P0)
+        self._obs = {}          # (a, b) -> (chrom, pos, hap of a) of segments >= min_side_cm
+        self._marg = {}         # (a, b) -> {chrom: log marginal}
+        self._joint = {}        # (a, fixed sides, free relatives) -> term
+        self._cand = None       # focal -> candidate relatives of the side term (`prepare`)
+        self._ovl = {}          # (a, b, c) -> overlap above tolerance?
+        self._sib = {}          # (sibship, x, code) -> term
+        self._psi = {}          # (sibship, x) -> (psi, k)
+        self._cov = {}
+
+    # -- data ---------------------------------------------------------------------------------
+
+    def _cov_long(self, a, b):
+        k = (min(a, b), max(a, b))
+        iv = self._cov.get(k)
+        if iv is None:
+            s = self.mw.index.pair(self.ids[a], self.ids[b])
+            ok = s.length_cm >= self.p.min_side_cm
+            iv = G.union(s.chrom[ok], s.start[ok], s.end[ok])
+            self._cov[k] = iv
+        return iv
+
+    def _segs_long(self, a, b):
+        """(chrom, start, end, haplotype of a) of the segments of (a, b) at least min_side_cm
+        long."""
+        s = self.mw.index.pair(self.ids[a], self.ids[b])
+        ok = s.length_cm >= self.p.min_side_cm
+        return s.chrom[ok], s.start[ok], s.end[ok], s.hap_x[ok]
+
+    def observations(self, a, b):
+        """(chrom, midpoint, haplotype of a) of the phase observations of relative b of focal
+        person a, sorted: the parts of their segments (at least min_side_cm long) that no
+        other candidate relative of a (`prepare`) shares, at least MIN_PIECE_CM long.  A
+        relative's descendant shares with a only inside the relative's own sharing, so these
+        are physically distinct pieces of a's genome, whose haplotype indices agree by chance
+        alone when the relatives are on unrelated sides; where two relatives overlap, the
+        overlap term reads it."""
+        k = (a, b)
+        o = self._obs.get(k)
+        if o is None:
+            c, st, en, h = self._segs_long(a, b)
+            others = [x for x in (self._cand or {}).get(a, []) if x != b]
+            if others and c.size:
+                oc = G.union(*[np.concatenate(v) for v in zip(*[
+                    (self._segs_long(a, x)[:3]) for x in others])])
+                pc, ps, pe, ph = [], [], [], []
+                for q in range(c.size):
+                    one = (c[q:q + 1], st[q:q + 1], en[q:q + 1])
+                    rest = _subtract(one, oc)
+                    for cc, s0, e0 in zip(*rest):
+                        if e0 - s0 >= MIN_PIECE_CM:
+                            pc.append(cc), ps.append(s0), pe.append(e0), ph.append(h[q])
+                c = np.array(pc, np.int64)
+                mid = 0.5 * (np.array(ps) + np.array(pe))
+                h = np.array(ph, np.int64)
+            else:
+                mid = 0.5 * (st + en)
+            order = np.lexsort((mid, c))
+            o = (c[order], mid[order], h[order])
+            self._obs[k] = o
+        return o
+
+    def _marginal(self, a, b):
+        m = self._marg.get((a, b))
+        if m is None:
+            c, x, h = self.observations(a, b)
+            m = {}
+            for ch in np.unique(c).tolist():
+                k = c == ch
+                m[ch] = side_loglik(x[k], h[k], self.p.seg_error, self.p.switch_per_cm)
+            self._marg[(a, b)] = m
+        return m
+
+    # -- terms --------------------------------------------------------------------------------
+
+    def prepare(self, structures):
+        """Fix each focal person's candidate relatives for the side term: every relative that
+        some hypothesis (`structures`, one per kept hypothesis) makes sided, with segments
+        long enough to observe.  Hypotheses are then scored on the same relatives (module
+        notes); `rescore_block` calls it."""
+        cand = {}
+        for st in structures:
+            for (a, b), s in st.side.items():
+                if s >= 0:
+                    cand.setdefault(a, set()).add(b)
+        self._cand = {a: sorted(b for b in v if self._segs_long(a, b)[0].size)
+                      for a, v in cand.items()}
+        self._obs, self._marg, self._joint = {}, {}, {}
+
+    def side_term(self, st):
+        """Sum over focal people of the side term (module notes).  Each focal person's
+        candidate relatives (`prepare`; without it, those sided under this hypothesis) are
+        sided under the hypothesis (their side fixed), related through both parents (left
+        out: independent of the phase of the others), or unrelated under it (free: the side
+        that fits best)."""
+        if not self.mw.phased:
+            return 0.0
+        tot = 0.0
+        for a in range(self.n):
+            mo = int(st.mother[a])
+            if self._cand is not None:
+                R = self._cand.get(a, [])
+            else:
+                R = [b for b in range(self.n) if b != a and st.side.get((a, b), -1) >= 0
+                     and self._segs_long(a, b)[0].size]
+            fixed, free = [], []
+            for b in R:
+                s_ = st.side.get((a, b), -1)
+                if s_ >= 0:
+                    fixed.append((b, 0 if s_ == mo else 1))
+                elif (a, b) not in st.rel:
+                    free.append(b)
+            if len(fixed) + len(free) < 2:
+                continue
+            if len(free) > MAX_FREE:
+                free = sorted(free, key=lambda b: -self.observations(a, b)[0].size)[:MAX_FREE]
+                free.sort()
+            if fixed and fixed[0][1] == 1:
+                fixed = [(b, 1 - x) for b, x in fixed]
+            key = (a, tuple(fixed), tuple(free))
+            v = self._joint.get(key)
+            if v is None:
+                v = self._side_term(a, fixed, free)
+                self._joint[key] = v
+            tot += v
+        return tot
+
+    def _side_term(self, a, fixed, free):
+        rel = [b for b, _ in fixed] + list(free)
+        nf = len(free)
+        # groupings: fixed sides, every assignment of the free relatives
+        Gm = np.zeros((2 ** nf, len(rel)), dtype=np.int64)
+        for q, (b, g) in enumerate(fixed):
+            Gm[:, q] = g
+        if nf:
+            bits = (np.arange(2 ** nf)[:, None] >> np.arange(nf)[None, :]) & 1
+            Gm[:, len(fixed):] = bits
+        obs = [self.observations(a, b) for b in rel]
+        c = np.concatenate([o[0] for o in obs])
+        x = np.concatenate([o[1] for o in obs])
+        h = np.concatenate([o[2] for o in obs])
+        who = np.concatenate([np.full(o[0].size, q, np.int64) for q, o in enumerate(obs)])
+        e = float(self.p.seg_error)
+        le, l1 = math.log(e), math.log1p(-e)
+        rho = float(self.p.switch_per_cm)
+        tot = np.zeros(Gm.shape[0])
+        marg = 0.0
+        for ch in np.unique(c).tolist():
+            k = np.flatnonzero(c == ch)
+            present = np.unique(who[k])
+            if present.size < 2:
+                continue
+            k = k[np.argsort(x[k], kind='stable')]
+            a0 = a1 = None
+            prev = None
+            for q in k.tolist():
+                o = h[q] ^ Gm[:, who[q]]             # the index the hidden state must take
+                e0 = np.where(o == 0, l1, le)
+                e1 = np.where(o == 1, l1, le)
+                if a0 is None:
+                    a0, a1 = math.log(0.5) + e0, math.log(0.5) + e1
+                else:
+                    if rho > 0:
+                        st_ = 0.5 * (1.0 + math.exp(-2.0 * rho * (x[q] - prev)))
+                        ls, lf = math.log(st_), (math.log1p(-st_) if st_ < 1 else -np.inf)
+                        a0, a1 = np.logaddexp(a0 + ls, a1 + lf), np.logaddexp(a1 + ls, a0 + lf)
+                    a0, a1 = a0 + e0, a1 + e1
+                prev = x[q]
+            tot += np.logaddexp(a0, a1)
+            marg += sum(self._marginal(a, rel[j])[ch] for j in present.tolist())
+        return float(tot.max() - marg)
+
+    def overlap_term(self, st):
+        """log eps for every (focal, relative, relative) triple whose relatives are on the same
+        side with disjoint lines and overlap by more than the tolerance."""
+        tot = 0.0
+        le = math.log(self.p.overlap_eps)
+        for a in range(self.n):
+            rel = [b for b in range(self.n) if b != a and st.side.get((a, b), -1) >= 0]
+            for i in range(len(rel)):
+                for j in range(i + 1, len(rel)):
+                    b, c = rel[i], rel[j]
+                    if st.side[(a, b)] != st.side[(a, c)]:
+                        continue
+                    if not st.nested(a, b, c):
+                        if self._overlaps(a, b, c):
+                            tot += le
+                    elif self.mw.phased and self._overlaps_other_hap(a, b, c):
+                        tot += le
+        return tot
+
+    def _overlaps_other_hap(self, a, b, c):
+        """Do b and c share with a at one place on a's two different haplotypes (phased)?
+        Then they are on different sides of a."""
+        k = (a, min(b, c), max(b, c), 'h')
+        v = self._ovl.get(k)
+        if v is None:
+            v = False
+            sb, sc = self._segs_long(a, b), self._segs_long(a, c)
+            for hb in (0, 1):
+                mb, mc = sb[3] == hb, sc[3] == 1 - hb
+                iv = G.intersect(G.union(sb[0][mb], sb[1][mb], sb[2][mb]),
+                                 G.union(sc[0][mc], sc[1][mc], sc[2][mc]))
+                if iv[0].size and (iv[2] - iv[1]).max() > self.p.overlap_tol_cm:
+                    v = True
+            self._ovl[k] = v
+        return v
+
+    def _overlaps(self, a, b, c):
+        k = (a, min(b, c), max(b, c))
+        v = self._ovl.get(k)
+        if v is None:
+            iv = G.intersect(self._cov_long(a, b), self._cov_long(a, c))
+            v = bool(iv[0].size and (iv[2] - iv[1]).max() > self.p.overlap_tol_cm)
+            self._ovl[k] = v
+        return v
+
+    def sibship_term(self, st):
+        """Sum over (relative, skeleton sibship) groups of the sibship term."""
+        lib = self.mw.library
+        if lib is None:
+            return 0.0
+        tot = 0.0
+        for gi, S in enumerate(self.sibs):
+            Sset = set(S)
+            for x in range(self.n):
+                if x in Sset:
+                    continue
+                codes = {st.rel.get((s, x)) for s in S}
+                if len(codes) != 1:
+                    continue
+                code = codes.pop()
+                if code is None or code in (_UN, _CX) or _raw_degree(code) not in \
+                        self.p.sib_degrees:
+                    continue
+                key = (gi, x, code)
+                v = self._sib.get(key)
+                if v is None:
+                    pk = self._psi.get((gi, x))
+                    if pk is None:
+                        covs = [self.mw.index.coverage(self.ids[x], self.ids[s]) for s in S]
+                        pk = (sibship_psi(covs, self.mw.genome_cm)[0], len(S))
+                        self._psi[(gi, x)] = pk
+                    psi, k = pk
+                    v = 0.0 if not np.isfinite(psi) else lib.term(code, k, psi,
+                                                                  self.p.psi_sd_floor)
+                    self._sib[key] = v
+                tot += v
+        return tot
+
+    def terms(self, P, st=None):
+        """{term: value} for hypothesis P (a `slots.Partition` on the block's people) and the
+        `Structure` used."""
+        st = st or Structure(P)
+        out = {}
+        if 'side' in self.p.terms:
+            out['side'] = self.side_term(st)
+        if 'overlap' in self.p.terms:
+            out['overlap'] = self.overlap_term(st)
+        if 'sibship' in self.p.terms:
+            out['sibship'] = self.sibship_term(st)
+        return out, st
+
+
+# ---- re-weighting the hypotheses of a block ------------------------------------------------------
+
+def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, temperature=1.0,
+                  eps_cand=Se.DEFAULT_EPS_CAND, weights=None, structures=None):
+    """A `search.BlockResult` with every kept hypothesis of `br` (a search result, typically
+    with a wide delta) re-scored by the multi-way terms of `ev` (a `BlockEvidence`; None adds
+    nothing) and kept within `delta` of the new best.  `weights` {term: factor} scales the
+    terms (default 1).  Each hypothesis gets attributes `multiway` (the terms) and
+    `log_score_pairwise`; stats gain 'multiway_seconds'.  `rows`, `temperature`, `eps_cand`
+    must be those of the search.  `structures` {id(partition): Structure} reuses structures
+    already read from the hypotheses' partitions."""
+    t0 = time.perf_counter()
+    if rows is None:
+        rows = Se._block_rows(L2, res).get(br.block, [])
+    M = Se._Model(L2, res, br.block, rows, temperature=temperature, eps_cand=eps_cand)
+    w = weights or {}
+    states, terms = [], []
+    sts = [(structures or {}).get(id(h.partition)) or Structure(h.partition)
+           for h in br.hypotheses]
+    if ev is not None:
+        ev.prepare(sts)
+    for h, st in zip(br.hypotheses, sts):
+        tv = ev.terms(h.partition, st)[0] if ev is not None else {}
+        x = sum(w.get(k, 1.0) * v for k, v in tv.items())
+        rel = {k: c for k, c in st.rel.items() if k[0] < k[1]}
+        s = SimpleNamespace(P=h.partition, rel=rel, E=h.evidence, G=h.structure, A=h.ages,
+                            n_gen=h.generators, score=h.log_score + x)
+        states.append(s)
+        terms.append((tv, x, h.log_score))
+    # the discarded mass: its pairwise bound, times the largest factor of a kept hypothesis
+    r = min(max(br.residual, 0.0), 1.0)
+    if r > 0 and br.hypotheses:
+        lse_kept = float(special.logsumexp([h.log_score for h in br.hypotheses]))
+        lse_out = lse_kept + (math.log(r) - math.log1p(-r) if r < 1 else 50.0)
+        lse_out += max(t[1] for t in terms)
+    else:
+        lse_out = -np.inf
+    out = Se._assemble(M, states, lse_out, br.approximate, dict(br.stats), delta)
+    by_key = {id(s.P): t for s, t in zip(states, terms)}
+    for h in out.hypotheses:
+        tv, x, ls = by_key[id(h.partition)]
+        h.multiway = tv
+        h.log_score_pairwise = ls
+    out.stats['multiway_seconds'] = time.perf_counter() - t0
+    return out
+
+
+def side_probabilities(br, a, b, c, structures=None):
+    """(P(b and c on the same side of a), P(on different sides), P(not both sided)) over the
+    kept hypotheses of a `search.BlockResult` (block people a, b, c; kept mass, not
+    multiplied by 1 - residual)."""
+    out = np.zeros(3)
+    for h in br.hypotheses:
+        st = (structures or {}).get(id(h.partition)) or Structure(h.partition)
+        s1, s2 = st.side.get((a, b), -1), st.side.get((a, c), -1)
+        out[(0 if s1 == s2 else 1) if (s1 >= 0 and s2 >= 0) else 2] += h.p
+    return out
+
+
+def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
+                    search_delta=DEFAULT_SEARCH_DELTA, weights=None, max_people=None,
+                    verbose=False, **search_kw):
+    """Layer 3 with the multi-way terms: `search.search_block` with `search_delta` on every
+    block (as `search.infer_pedigrees`), then `rescore_block` with `delta`.  `mw` is a
+    `Multiway` (None: the pairwise layer 3 at `search_delta`, trimmed to `delta`).  Other
+    keyword arguments go to `search_block`.  Returns a `search.Layer3` whose params record
+    the multi-way settings."""
+    rows_by = Se._block_rows(L2, res)
+    if blocks is None:
+        blocks = [b.block for b in L2.blocks if b.uncertain.size or rows_by.get(b.block)]
+    post = res.post.copy()
+    searched = np.zeros(post.shape[0], dtype=bool)
+    out = {}
+    T_ = search_kw.get('temperature', 1.0)
+    ec = search_kw.get('eps_cand', Se.DEFAULT_EPS_CAND)
+    for b in blocks:
+        if max_people is not None and L2.blocks[b].reps.size > max_people:
+            continue
+        rows = rows_by.get(b, [])
+        br = Se.search_block(L2, res, b, rows=rows, delta=search_delta, **search_kw)
+        ev = mw.block(L2, b) if mw is not None else None
+        br = rescore_block(L2, res, br, ev, rows=rows, delta=delta, temperature=T_,
+                           eps_cand=ec, weights=weights)
+        out[b] = br
+        for r, p in br.pair_post.items():
+            post[r] = p
+            searched[r] = True
+        if verbose:
+            print('block %d: %d people, %d kept, residual %.2g, %.2fs + %.2fs' % (
+                b, br.stats['n_people'], br.n_pedigrees, br.residual, br.stats['seconds'],
+                br.stats['multiway_seconds']), flush=True)
+    params = {'delta': delta, 'search_delta': search_delta, 'max_people': max_people,
+              'multiway': None if mw is None else dict(vars(mw.params), phased=mw.phased),
+              **search_kw}
+    return Se.Layer3(blocks=out, post=post, searched=searched, params=params, _res=res,
+                     _L2=L2)

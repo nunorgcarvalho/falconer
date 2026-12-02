@@ -1,0 +1,340 @@
+r"""IBD segments for pedImpute's segment-level evidence (design sections 2.3 and 3.6).
+
+The layers 1 to 3 score pairs by their summaries (`pair_summary`).  Segment-level evidence
+needs the segments themselves: where on the genome each pair shares, and, for phased input,
+on which haplotype of each person.  This module holds them and the geometry the multi-way
+terms (`multiway`) and the phased haplotype scores need.
+
+`SegmentIndex(table)` indexes a `segments` table (schema section 6.1; for example from the
+hap-IBD adapter) by unordered pair of people.  `pair(x, y)` returns the pair's segments seen
+from x: chromosome, start and end in cM, and the haplotype of x and of y (0 or 1; -1 when
+unphased).  `coverage(x, y)` is the union of the pair's segments over both haplotypes, as
+sorted disjoint intervals.
+
+Interval sets are tuples `(chrom, start, end)` of arrays, sorted by chromosome and start, and
+disjoint once passed through `union`.  `union`, `intersect`, `length` work on them.
+
+`summarize_pairs` derives the `segments` profile's pair statistics (ibd1, ibd2, n_seg_merged)
+from haplotype segments, as popstatgensim's `pair_ibd_summary` does from exact ones, so that
+segment input (hap-IBD) runs layers 1 to 3.
+
+Phase.  A phased caller's haplotype index is arbitrary on each chromosome of each person
+(statistical phasing knows no parent of origin) and switch errors flip it along the
+chromosome.  popstatgensim's exact segments carry the true parent of origin (0 maternal, 1
+paternal), which would be side evidence no real data have.  `randomize_phase` turns them into
+what a phased caller would report: an independent flip per person and chromosome, and
+optionally switch errors at a rate per cM, which split the segments they fall in.
+
+Public names: SegmentIndex, PairSegments, union, intersect, length, summarize_pairs,
+randomize_phase.
+"""
+from dataclasses import dataclass
+
+import numpy as np
+
+__all__ = ['SegmentIndex', 'PairSegments', 'union', 'intersect', 'length', 'summarize_pairs',
+           'randomize_phase']
+
+
+# ---- interval sets -----------------------------------------------------------------------------
+
+def _empty():
+    return (np.zeros(0, np.int64), np.zeros(0), np.zeros(0))
+
+
+def union(chrom, start, end):
+    """The union of intervals as sorted disjoint intervals `(chrom, start, end)` (touching
+    intervals are merged)."""
+    chrom = np.asarray(chrom, np.int64)
+    start = np.asarray(start, float)
+    end = np.asarray(end, float)
+    if chrom.size == 0:
+        return _empty()
+    o = np.lexsort((start, chrom))
+    c, s, e = chrom[o], start[o], end[o]
+    # running maximum of the end within each chromosome
+    out_c, out_s, out_e = [], [], []
+    cc, cs, ce = c[0], s[0], e[0]
+    for k in range(1, c.size):
+        if c[k] == cc and s[k] <= ce:
+            if e[k] > ce:
+                ce = e[k]
+        else:
+            out_c.append(cc), out_s.append(cs), out_e.append(ce)
+            cc, cs, ce = c[k], s[k], e[k]
+    out_c.append(cc), out_s.append(cs), out_e.append(ce)
+    return (np.array(out_c, np.int64), np.array(out_s), np.array(out_e))
+
+
+def length(iv):
+    """Total length of a set of disjoint intervals."""
+    return float(np.sum(iv[2] - iv[1])) if iv[0].size else 0.0
+
+
+def intersect(a, b):
+    """The intersection of two sets of disjoint sorted intervals, as such a set."""
+    ca, sa, ea = a
+    cb, sb, eb = b
+    i = j = 0
+    out_c, out_s, out_e = [], [], []
+    while i < ca.size and j < cb.size:
+        if ca[i] < cb[j] or (ca[i] == cb[j] and ea[i] <= sb[j]):
+            i += 1
+            continue
+        if cb[j] < ca[i] or (ca[i] == cb[j] and eb[j] <= sa[i]):
+            j += 1
+            continue
+        lo, hi = max(sa[i], sb[j]), min(ea[i], eb[j])
+        if hi > lo:
+            out_c.append(ca[i]), out_s.append(lo), out_e.append(hi)
+        if ea[i] < eb[j]:
+            i += 1
+        else:
+            j += 1
+    if not out_c:
+        return _empty()
+    return (np.array(out_c, np.int64), np.array(out_s), np.array(out_e))
+
+
+# ---- the index ---------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PairSegments:
+    """The segments of one pair seen from its first person x: `chrom` (int codes of
+    `SegmentIndex.chroms`), `start`, `end` (cM), `hap_x`, `hap_y` (0 or 1, -1 unphased),
+    sorted by chromosome and start."""
+    chrom: np.ndarray
+    start: np.ndarray
+    end: np.ndarray
+    hap_x: np.ndarray
+    hap_y: np.ndarray
+
+    @property
+    def n(self):
+        return int(self.chrom.size)
+
+    @property
+    def length_cm(self):
+        return self.end - self.start
+
+
+_NONE = PairSegments(np.zeros(0, np.int64), np.zeros(0), np.zeros(0), np.zeros(0, np.int64),
+                     np.zeros(0, np.int64))
+
+
+class SegmentIndex:
+    """IBD segments indexed by unordered pair of people (module notes).
+
+    table    a `segments` table (dict of arrays: id1, hap1, id2, hap2, chrom, start_cm,
+             end_cm; schema section 6.1), or a `PedInput` with one
+    min_cm   keep segments of at least this length (default: all)
+
+    Attributes: `ids` (sorted person ids with a segment), `chroms` (chromosome names; codes
+    index this array), `phased` (every segment has both haplotype indices), `n` (segments).
+    """
+
+    def __init__(self, table, *, min_cm=None):
+        if hasattr(table, 'segments'):
+            table = table.segments
+        if table is None:
+            raise ValueError('no segments table')
+        for c in ('start_cm', 'end_cm'):
+            if c not in table or np.isnan(np.asarray(table[c], float)).any():
+                raise ValueError('segment-level evidence needs start_cm and end_cm for every '
+                                 'segment (give the adapter a genetic map)')
+        id1 = np.asarray(table['id1']).astype(str)
+        id2 = np.asarray(table['id2']).astype(str)
+        s = np.asarray(table['start_cm'], float)
+        e = np.asarray(table['end_cm'], float)
+        n = id1.size
+        h1 = np.asarray(table['hap1'], np.int64) if 'hap1' in table else np.full(n, -1)
+        h2 = np.asarray(table['hap2'], np.int64) if 'hap2' in table else np.full(n, -1)
+        ty = np.asarray(table['ibd_type'], np.int64) if 'ibd_type' in table else np.ones(n, np.int64)
+        keep = np.ones(n, bool) if min_cm is None else (e - s) >= float(min_cm)
+        keep &= id1 != id2
+        id1, id2, s, e, h1, h2, ty = (x[keep] for x in (id1, id2, s, e, h1, h2, ty))
+        self.chroms, ch = np.unique(np.asarray(table['chrom']).astype(str)[keep],
+                                    return_inverse=True)
+        ch = ch.ravel().astype(np.int64)
+        self.ids, inv = np.unique(np.r_[id1, id2], return_inverse=True)
+        a, b = inv[:id1.size], inv[id1.size:]
+        sw = a > b
+        a, b = np.where(sw, b, a), np.where(sw, a, b)
+        h1, h2 = np.where(sw, h2, h1), np.where(sw, h1, h2)
+        key = a * np.int64(self.ids.size) + b
+        o = np.lexsort((s, ch, key))
+        self._key, self._a, self._b = key[o], a[o], b[o]
+        self._c, self._s, self._e, self._h1, self._h2 = ch[o], s[o], e[o], h1[o], h2[o]
+        self._t = ty[o]
+        self._pos = {x: q for q, x in enumerate(self.ids.tolist())}
+        self.phased = bool(n and (self._h1 >= 0).all() and (self._h2 >= 0).all())
+        self._cov = {}
+
+    @property
+    def n(self):
+        return int(self._key.size)
+
+    def _slice(self, x, y):
+        p, q = self._pos.get(x), self._pos.get(y)
+        if p is None or q is None or p == q:
+            return None
+        k = min(p, q) * np.int64(self.ids.size) + max(p, q)
+        lo = np.searchsorted(self._key, k, 'left')
+        hi = np.searchsorted(self._key, k, 'right')
+        return (lo, hi, p > q) if hi > lo else None
+
+    def has(self, x, y):
+        """Do x and y share any segment?"""
+        return self._slice(str(x), str(y)) is not None
+
+    def pair(self, x, y):
+        """`PairSegments` of (x, y) from x's view (empty when they share none)."""
+        sl = self._slice(str(x), str(y))
+        if sl is None:
+            return _NONE
+        lo, hi, sw = sl
+        h1, h2 = self._h1[lo:hi], self._h2[lo:hi]
+        return PairSegments(self._c[lo:hi], self._s[lo:hi], self._e[lo:hi],
+                            h2 if sw else h1, h1 if sw else h2)
+
+    def coverage(self, x, y):
+        """Union of the pair's segments (both haplotypes) as disjoint intervals (cached)."""
+        x, y = str(x), str(y)
+        k = (x, y) if x < y else (y, x)
+        iv = self._cov.get(k)
+        if iv is None:
+            p = self.pair(x, y)
+            iv = union(p.chrom, p.start, p.end)
+            self._cov[k] = iv
+        return iv
+
+
+# ---- pair summaries ----------------------------------------------------------------------------
+
+def summarize_pairs(table, genome_cm, *, merge_gap_cm=1.0, min_cm=None, profile='segments'):
+    """The `segments` profile's pair statistics from a `segments` table: per pair with a
+    segment, `ibd1` and `ibd2` (fractions of `genome_cm`) and `n_seg_merged` (IBD regions of
+    either state after merging gaps under `merge_gap_cm`), as popstatgensim's
+    `pair_ibd_summary`.  IBD2 is where two haplotype segments of the pair overlap on different
+    haplotypes of both people (phased), or where segments with `ibd_type` 2 lie (unphased).
+    Returns a `pair_summary` table (dict of arrays, canonical pairs) with `profile` filled."""
+    idx = SegmentIndex(table, min_cm=min_cm)
+    out = {'id1': [], 'id2': [], 'ibd1': [], 'ibd2': [], 'n_seg_merged': []}
+    keys, first = np.unique(idx._key, return_index=True)
+    ends = np.r_[first[1:], idx._key.size]
+    for k, lo, hi in zip(keys.tolist(), first.tolist(), ends.tolist()):
+        c, s, e = idx._c[lo:hi], idx._s[lo:hi], idx._e[lo:hi]
+        cov = union(c, s, e)
+        if idx.phased:
+            h1, h2 = idx._h1[lo:hi], idx._h2[lo:hi]
+            two = []
+            for p in range(c.size):
+                for q in range(p + 1, c.size):
+                    if c[q] != c[p] or s[q] >= e[p]:
+                        break
+                    if h1[p] != h1[q] and h2[p] != h2[q]:
+                        a2, b2 = max(s[p], s[q]), min(e[p], e[q])
+                        if b2 > a2:
+                            two.append((c[p], a2, b2))
+            iv2 = union(*map(np.array, zip(*two))) if two else _empty()
+        else:
+            m2 = idx._t[lo:hi] == 2
+            iv2 = union(c[m2], s[m2], e[m2])
+        l_all, l2 = length(cov), length(iv2)
+        # merged regions: gaps under merge_gap_cm joined
+        cc, cs, ce = cov
+        if cc.size:
+            new = np.ones(cc.size, bool)
+            new[1:] = (cc[1:] != cc[:-1]) | ((cs[1:] - ce[:-1]) >= merge_gap_cm)
+            nm = int(new.sum())
+        else:
+            nm = 0
+        a, b = divmod(k, idx.ids.size)
+        out['id1'].append(idx.ids[a])
+        out['id2'].append(idx.ids[b])
+        out['ibd1'].append((l_all - l2) / genome_cm)
+        out['ibd2'].append(l2 / genome_cm)
+        out['n_seg_merged'].append(nm)
+    t = {k: np.array(v) for k, v in out.items()}
+    t['id1'] = t['id1'].astype(str)
+    t['id2'] = t['id2'].astype(str)
+    t['n_seg_merged'] = t['n_seg_merged'].astype(np.int64)
+    t['profile'] = np.full(t['id1'].size, profile)
+    return t
+
+
+# ---- phase as a statistical phaser reports it ----------------------------------------------------
+
+def randomize_phase(table, *, seed=0, switch_per_cm=0.0, chrom_cm=None, min_cm=0.0):
+    """A copy of a phased `segments` table whose haplotype indices are what a statistical
+    phaser would give (module notes): each person's index is flipped independently on each
+    chromosome, and with `switch_per_cm` > 0 switch errors fall on each person's chromosomes
+    as a Poisson process (`chrom_cm`: {chrom: length in cM}, needed then); a segment is split at
+    every switch of either person, each piece takes the indices in force there, and pieces
+    shorter than `min_cm` are dropped.  bp positions of split pieces are interpolated linearly
+    in cM.  Simulated data only: it is how exact segments are made realistic."""
+    rng = np.random.default_rng(seed)
+    id1 = np.asarray(table['id1']).astype(str)
+    id2 = np.asarray(table['id2']).astype(str)
+    chrom = np.asarray(table['chrom']).astype(str)
+    h1 = np.asarray(table['hap1'], np.int64)
+    h2 = np.asarray(table['hap2'], np.int64)
+    if (h1 < 0).any() or (h2 < 0).any():
+        raise ValueError('randomize_phase needs phased segments')
+    s = np.asarray(table['start_cm'], float)
+    e = np.asarray(table['end_cm'], float)
+    sb = np.asarray(table['start_bp'], np.int64) if 'start_bp' in table else None
+    eb = np.asarray(table['end_bp'], np.int64) if 'end_bp' in table else None
+    people = np.unique(np.r_[id1, id2])
+    chroms = np.unique(chrom)
+    flip = rng.integers(0, 2, size=(people.size, chroms.size))
+    pi1 = np.searchsorted(people, id1)
+    pi2 = np.searchsorted(people, id2)
+    ci = np.searchsorted(chroms, chrom)
+    sw = {}
+    if switch_per_cm > 0:
+        if chrom_cm is None:
+            raise ValueError('switch errors need chrom_cm')
+        for p in range(people.size):
+            for c, name in enumerate(chroms.tolist()):
+                L = float(chrom_cm[name])
+                k = rng.poisson(switch_per_cm * L)
+                if k:
+                    sw[(p, c)] = np.sort(rng.uniform(0.0, L, k))
+    rows = {k: [] for k in ('id1', 'hap1', 'id2', 'hap2', 'chrom', 'start_cm', 'end_cm',
+                            'start_bp', 'end_bp')}
+    for r in range(id1.size):
+        p1, p2, c = int(pi1[r]), int(pi2[r]), int(ci[r])
+        x1 = sw.get((p1, c), np.zeros(0))
+        x2 = sw.get((p2, c), np.zeros(0))
+        cuts = np.unique(np.r_[x1, x2])
+        cuts = cuts[(cuts > s[r]) & (cuts < e[r])]
+        bounds = np.r_[s[r], cuts, e[r]]
+        for q in range(bounds.size - 1):
+            a, b = bounds[q], bounds[q + 1]
+            if b - a < min_cm:
+                continue
+            mid = 0.5 * (a + b)
+            f1 = (flip[p1, c] + np.searchsorted(x1, mid)) % 2
+            f2 = (flip[p2, c] + np.searchsorted(x2, mid)) % 2
+            rows['id1'].append(id1[r]), rows['id2'].append(id2[r])
+            rows['hap1'].append(int(h1[r] ^ f1)), rows['hap2'].append(int(h2[r] ^ f2))
+            rows['chrom'].append(chrom[r]), rows['start_cm'].append(a), rows['end_cm'].append(b)
+            if sb is not None:
+                w = (e[r] - s[r]) or 1.0
+                rows['start_bp'].append(int(sb[r] + (eb[r] - sb[r]) * (a - s[r]) / w))
+                rows['end_bp'].append(int(sb[r] + (eb[r] - sb[r]) * (b - s[r]) / w))
+    out = {'id1': np.array(rows['id1'], dtype=str), 'hap1': np.array(rows['hap1'], np.int64),
+           'id2': np.array(rows['id2'], dtype=str), 'hap2': np.array(rows['hap2'], np.int64),
+           'chrom': np.array(rows['chrom'], dtype=str),
+           'start_cm': np.array(rows['start_cm']), 'end_cm': np.array(rows['end_cm'])}
+    if sb is not None:
+        out['start_bp'] = np.array(rows['start_bp'], np.int64)
+        out['end_bp'] = np.array(rows['end_bp'], np.int64)
+    else:
+        out['start_bp'] = np.round(out['start_cm'] * 1e6).astype(np.int64)
+        out['end_bp'] = np.round(out['end_cm'] * 1e6).astype(np.int64)
+    n = out['id1'].size
+    out['ibd_type'] = np.ones(n, np.int64)
+    out['p_ibd'] = np.ones(n)
+    return out

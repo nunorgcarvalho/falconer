@@ -637,9 +637,9 @@ def test_degree_cap_and_neighborhoods():
     # neighborhoods (max_component tiny): tau2 equals a direct solve on each neighborhood
     nb = fi.plan(fam, 'glaive:max_component=1')
     assert (nb.solver == 'neighborhood').all()
-    assert nb.diagnostics['pcov_offdiag_omitted']
-    P = nb.pcov.tocoo()
-    assert np.all(P.row == P.col) and np.allclose(P.data, nb.tau2[P.row])
+    # P: tau2 on the diagonal, two-set entries between neighbors (task FI-7)
+    assert nb.diagnostics['pcov_two_set_pairs'] > 0
+    assert np.allclose(nb.pcov.diagonal(), nb.tau2)
     cp = fam.couples()
     for t in range(0, nb.n_targets, 5):
         a, b = nb.slots[t]

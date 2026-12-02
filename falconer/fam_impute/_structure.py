@@ -39,8 +39,9 @@ This is the best linear predictor under pedigree uncertainty, with no loop over 
 and its variance; $P$'s off-diagonal entries between couples of one group come from
 `couple_couple`.  On the tables of one known pedigree (`FamilyStructure.from_pedigree`) it is
 exactly glaive on that pedigree (the parity test).  Groups larger than `max_component`
-genotyped rows are solved per target on its neighborhood, as glaive (task FI-7 adds the cap
-and the two-set cross covariance).
+genotyped rows are solved per target on its neighborhood, as glaive: the capped-neighborhood
+solve of design 8.6 (`max_relatives`, keeping the highest $\bar s$), with $P$ between two
+neighborhood targets by the two-conditioning-set formula (`_neighborhood`, task FI-7).
 
 `kinship='expected'` (the default) uses the tables as they are.  The Schur check stays on:
 the joint matrix is PSD within a block by construction (pedImpute 7.2), but relatives known
@@ -110,9 +111,11 @@ from scipy.sparse.csgraph import connected_components
 from ..ped_impute import types as _types
 from ..ped_impute.schema import OTHER
 from ._family import Components, FamilyGraph, Relatives
-from ._gaussian import (GaussianPlan, MAX_COMPONENT, THETA_PERP_CLASSES, _children_nodes,
-                        _group_phis, _groups, classify, targets_of)
+from ._gaussian import (GaussianPlan, MAX_COMPONENT, THETA_PERP_CLASSES, _NEIGHBORHOOD_DEGREE,
+                        _children_nodes, _group_phis, _groups, _solver_diagnostics, _two_set,
+                        classify, targets_of)
 from ._kinship import degree_of_kinship
+from ._neighborhood import cap_groups, neighbor_pairs, structure_score
 from ._plan import LinearPlan, accuracy, assemble, node_entries, parent_moments
 
 __all__ = ['StructureGraph', 'from_structure', 'structure_plan', 'soft_equal_plan',
@@ -805,10 +808,11 @@ def _check_mode(fam, kinship):
 
 
 def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component=MAX_COMPONENT,
-                   decompose=True, pcov=True, key='glaive'):
+                   decompose=True, pcov=True, key='glaive', max_relatives=None):
     """The moment-table plan (a GaussianPlan) of `probands` (sorted distinct genotype rows) on
     a StructureGraph: see the module docstring.  The arguments are those of
-    `_gaussian.covariance_plan`, plus `kinship` ('expected' or 'realized')."""
+    `_gaussian.covariance_plan` (`max_relatives` caps the neighborhood sets), plus `kinship`
+    ('expected' or 'realized')."""
     _check_mode(fam, kinship)
     if not isinstance(fam, StructureGraph):
         raise ValueError('structure_plan needs FamilyGraph.from_structure(...)')
@@ -819,6 +823,7 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
         raise ValueError('a proband has no couple in the FamilyStructure (proband_couple): '
                          'it cannot be a parental target')
     groups = _groups(fam, tg, degree, int(max_component))
+    groups, n_capped = cap_groups(groups, tg.rep, structure_score(fam, tg), max_relatives)
     realized = kinship == 'realized'
 
     tau2 = np.empty(t)
@@ -835,6 +840,7 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
     eff_n = np.zeros(t)
     n_miss = n_desc = 0
     alpha_min = 1.0
+    nb_t, nb_nodes, nb_w = [], [], []
 
     cid_t = fam.couple_id[tg.couple]
     phis = _group_phis(fam, [obs for obs, _, _ in groups])
@@ -874,7 +880,9 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
             B, t2, causes = _solve_checked(K, S, M)
             Ku, Su = K, S
         else:
-            kids = [np.searchsorted(obs_n, _children_nodes(fam, tg, tt)) for tt in ts]
+            # the couple's genotyped children in the set (a capped set may lack some)
+            kids = [np.searchsorted(obs_n, np.intersect1d(_children_nodes(fam, tg, tt), obs_n))
+                    for tt in ts]
             pars = []
             for tt in ts:
                 sl = tg.slots[tt]
@@ -925,6 +933,20 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
                 p_rows.append(ts)
                 p_cols.append(ts)
                 p_vals.append(np.diag(P))
+                nb_t.append(int(ts[0]))
+                nb_nodes.append(obs_n)
+                nb_w.append(B[0])
+    n_pairs = n_skipped = 0
+    if pcov and len(nb_t) > 1:
+        if realized:
+            r_, c_, v_, n_skipped = _realized_two_set(fam, tg, degree, nb_t, nb_nodes, nb_w,
+                                                      rep_causes)
+        else:
+            r_, c_, v_ = _two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, structure=True)
+        p_rows += [r_, c_]
+        p_cols += [c_, r_]
+        p_vals += [v_, v_]
+        n_pairs = r_.size
 
     if ent_t:
         et, en, ew = np.concatenate(ent_t), np.concatenate(ent_n), np.concatenate(ent_w)
@@ -959,8 +981,9 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
     if realized:
         diag.update(realized_missing_pairs=n_miss, realized_descendants=n_desc,
                     realized_alpha_min=float(alpha_min))
-    if n_nb:
-        diag['pcov_offdiag_omitted'] = True
+        if n_skipped:
+            diag['pcov_offdiag_skipped_repaired'] = int(n_skipped)
+    diag.update(_solver_diagnostics(groups, max_relatives, n_capped, n_pairs))
     return GaussianPlan(
         key=key, rows=rows_u, W=W, probands=probands, target=tg.target, theta=theta,
         theta_perp=theta_perp, tau2=tau2, status=status, var_target=var_t,
@@ -968,6 +991,48 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
         diagnostics=diag, slots=tg.slots, rep=tg.rep, rep_row=rep_row, group=group,
         solver=solver.astype(str), tau2_self=tau2_self, theta_perp_by=by,
         classes=None if classes is None else classes.astype(str))
+
+
+def _realized_two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, rep_causes):
+    r"""Realized-mode two-set P between neighborhood targets (`_neighborhood`), pair by pair
+    on the union $U=A_t\cup A_{t'}$: the realized $K_{UU}$ and the realized-rule $s$ of both
+    targets (`_realize`, each target's own genotyped children in its own set), then
+    $P_{tt'}=M_{tt'}-w_t^\top s_{t'}-w_{t'}^\top s_t+w_t^\top K w_{t'}$.  A pair with a
+    target whose own solve was repaired is skipped (its weights are not those of the realized
+    moments).  Returns (rows, cols, values, number skipped)."""
+    ts = np.asarray(nb_t, dtype=np.int64)
+    kdeg = _NEIGHBORHOOD_DEGREE if degree is None else int(degree)
+    kids = [_children_nodes(fam, tg, int(x)) for x in ts]
+    a, b = neighbor_pairs(fam, kids, kdeg)
+    repaired = np.zeros(tg.n, dtype=bool)
+    for c in REPAIR_CAUSES:
+        repaired |= rep_causes[c]
+    cid = fam.couple_id[tg.couple[ts]]
+    keep = ~(repaired[ts[a]] | repaired[ts[b]])
+    vals = np.empty(int(keep.sum()))
+    for j, (x, y) in enumerate(zip(a[keep], b[keep])):
+        U = np.union1d(nb_nodes[x], nb_nodes[y])
+        Kb = 2.0 * fam.kinship(U[:, None], U[None, :])
+        Sb = fam.cross(cid[[x, y]], fam.row[U])
+        M = fam.couple_cov(cid[[x, y]])
+        kd, pr = [], []
+        for z in (x, y):
+            own = np.intersect1d(kids[z], nb_nodes[z])
+            kd.append(np.searchsorted(U, own))
+            sl = tg.slots[ts[z]]
+            sl = sl[(sl >= 0)]
+            sl = sl[fam.genotyped[sl] & np.isin(sl, nb_nodes[z])]
+            pr.append(np.searchsorted(U, sl))
+        Kr, Sr, _, _ = _realize(fam, U, Kb, Sb, kd, pr)
+        Kr = 0.5 * (Kr + Kr.T)
+        exact = [(k, int(pr[k][0]), int(pr[k][1])) for k in range(2) if pr[k].size == 2]
+        Sr, M = _exact_moments(Kr, Sr, M, exact)
+        wx = np.zeros(U.size)
+        wy = np.zeros(U.size)
+        wx[np.searchsorted(U, nb_nodes[x])] = nb_w[x]
+        wy[np.searchsorted(U, nb_nodes[y])] = nb_w[y]
+        vals[j] = M[0, 1] - wx @ Sr[1] - wy @ Sr[0] + wx @ Kr @ wy
+    return ts[a[keep]], ts[b[keep]], vals, int((~keep).sum())
 
 
 # ---- lin: realized mode --------------------------------------------------------------------------

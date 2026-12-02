@@ -1,4 +1,4 @@
-"""Check of pedImpute's layer 1 (task A5) on simulated cohorts from popstatgensim.
+"""Validation harness for pedImpute's layer 1 (tasks A5 and A6) on simulated cohorts from popstatgensim.
 
 One population (random mating with popstatgensim's UK presets for partners and offspring,
 birth years from the default `BirthYearModel`), sampled by two designs, `sparse_window` and
@@ -19,6 +19,12 @@ profile (pairs with at least one segment are listed), the true types from the pe
 * the learned rates, enrichments, nuisance and background values with provenance;
 * the family-model values realized in the population (k, kappa, eta).
 
+One command writes, per design, under OUT: `report.json` (all numbers), `metrics_<design>.md`
+and `degree_<design>.csv` (the metrics tables), and `figures/` (reliability by degree, confusion
+by degree, expected against observed counts, within-degree splits, the relatedness landscape,
+population summaries, per-pair posteriors, EM convergence, and ages across designs; see
+`falconer.ped_impute.plots`).  The metrics themselves are `falconer.ped_impute.validate`.
+
 Needs popstatgensim on PYTHONPATH (the integration checkout).  Usage:
 
     python ped_impute/sim/check_pairs.py --out DIR [--n 100000] [--generations 6]
@@ -38,12 +44,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from falconer.ped_impute import pairs as Pa          # noqa: E402
 from falconer.ped_impute import schema as S          # noqa: E402
 from falconer.ped_impute import types as T           # noqa: E402
-
-THIRD = {'1C': ['u2v2a2'], 'HAV': ['u2v1a1', 'u1v2a1'], 'GAV': ['u3v1a2', 'u1v3a2'],
-         'GGP': ['u3v0a1', 'u0v3a1']}
-SECOND = {'HS': ['u1v1a1'], 'GP': ['u2v0a1', 'u0v2a1'], 'AV': ['u2v1a2', 'u1v2a2'],
-          'DFC': ['u2v2a4']}
-
+from falconer.ped_impute import validate as V        # noqa: E402
+from falconer.ped_impute.validate import (THIRD, SECOND, evaluate, oracle_ages,   # noqa: E402,F401
+                                          truth_classes)
+from falconer.ped_impute import plots as PL          # noqa: E402
+metrics = V.metrics  # noqa: E402
 
 def simulate(args):
     import popstatgensim as psg
@@ -157,115 +162,6 @@ def gap_regression(pop):
     return {'slope': float(slope), 'sd_parent_deviation': float(dev.std())}
 
 
-def _metrics(P, Y, labels):
-    """P (n, K) probabilities, Y (n,) true column index."""
-    n, K = P.shape
-    py = np.clip(P[np.arange(n), Y], 1e-300, 1)
-    onehot = np.zeros_like(P)
-    onehot[np.arange(n), Y] = 1
-    brier = float(((P - onehot) ** 2).sum(axis=1).mean())
-    top = P.argmax(axis=1)
-    # reliability over every (pair, class) probability
-    bins = np.array([0, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99,
-                     1.0 + 1e-12])
-    pf, yf = P.ravel(), onehot.ravel()
-    b = np.digitize(pf, bins) - 1
-    rel = []
-    ece = 0.0
-    for q in range(bins.size - 1):
-        m = b == q
-        if m.any():
-            rel.append({'bin': [float(bins[q]), float(min(bins[q + 1], 1.0))],
-                        'n': int(m.sum()), 'mean_p': float(pf[m].mean()),
-                        'freq': float(yf[m].mean())})
-            ece += m.sum() * abs(pf[m].mean() - yf[m].mean())
-    # ECE over the top-1 probabilities (the usual definition)
-    conf = P.max(axis=1)
-    acc = (top == Y).astype(float)
-    bt = np.digitize(conf, np.linspace(0, 1, 11)[1:-1])
-    ece_top = sum((bt == q).sum() * abs(conf[bt == q].mean() - acc[bt == q].mean())
-                  for q in range(10) if (bt == q).any()) / n
-    counts = {labels[q]: {'expected': float(P[:, q].sum()), 'observed': int((Y == q).sum())}
-              for q in range(K) if P[:, q].sum() > 0.5 or (Y == q).any()}
-    return {'n': int(n), 'log_score': float(np.log(py).mean()), 'brier': brier,
-            'top1': float(acc.mean()), 'ece_top1': float(ece_top),
-            'ece_all': float(ece / pf.size), 'reliability': rel, 'counts': counts}
-
-
-def truth_classes(truth, d_max):
-    """The scored class of each listed pair's true type."""
-    return np.array([Pa.truth_class(c, d, d_max) for c, d in zip(truth['code'],
-                                                                  truth['degree'])])
-
-
-def oracle_ages(res, truth, d_max):
-    """The age parameters `learn` would fit from the true parent-offspring and full-sibling
-    pairs of the cohort (the same likelihood and prior): what the age fit can reach when the
-    pair types are known, so a gap from the realized values that remains here is the
-    simulator's, not the inference's."""
-    from dataclasses import replace
-    from falconer.ped_impute import ages as A, learn as Le
-    tc = truth_classes(truth, d_max)
-    col = {c: q for q, c in enumerate(res.codes)}
-    gamma = np.zeros((tc.size, len(res.codes)))
-    for c in ('u1v0a1', 'u0v1a1', 'u1v1a2'):
-        if c in col:
-            gamma[tc == c, col[c]] = 1.0
-    sp = replace(res.params, ages=A.AgeParams.default(), provenance={})
-    sp, n_po, n_fs = Le._update_ages(sp, res.data, res.codes, gamma, set())
-    ap = sp.ages
-    return {'mother_mean': ap.mean_mother, 'father_mean': ap.mean_father,
-            'parent_sd': float(np.hypot(ap.sd_interval, ap.sd_spacing)),
-            'sibling_sd': float(np.sqrt(2.0) * ap.sd_spacing), 'n_po': n_po, 'n_fs': n_fs}
-
-
-def evaluate(res, truth, d_max):
-    codes = res.codes
-    col = {c: q for q, c in enumerate(codes)}
-    tc = truth_classes(truth, d_max)
-    # complex relationships: by their pedigree kinship (distant ones are background)
-    cx = tc == 'CX'
-    kin = np.asarray(truth['kinship'])
-    for q in np.flatnonzero(cx):
-        d = T.degree_of_kinship(kin[q])
-        if d is None or d > d_max:
-            tc[q] = 'UN'
-        elif d >= 4:
-            tc[q] = T.degree_class(d)
-    keep = np.array([c in col for c in tc])
-    out = {'n_pairs': int(tc.size), 'n_close_complex_excluded': int((~keep).sum())}
-    Pm = res.post[keep]
-    Y = np.array([col[c] for c in tc[keep]])
-    labels = [T.label(c) for c in codes]
-    out['type'] = _metrics(Pm, Y, labels)
-    D, dl = res.degree_probs()
-    deg = T.degree_array(codes)
-    ydeg = np.array([dl.index('UN') if deg[y] < 0 else dl.index(str(deg[y])) for y in Y])
-    out['degree'] = _metrics(D[keep], ydeg, dl)
-    # related only (true degree <= 3): the within-degree problem
-    rel = np.array([deg[y] in (1, 2, 3) for y in Y])
-    if rel.any():
-        out['type_close'] = _metrics(Pm[rel], Y[rel], labels)
-    # splits within degrees 2 and 3: posterior mass vs truth, over pairs with P(degree) mass
-    for name, groups, d in (('third_degree_split', THIRD, 3), ('second_degree_split', SECOND, 2)):
-        dmass = res.post[:, deg == d].sum()
-        tot_true = sum(int(np.isin(tc, v).sum()) for v in groups.values())
-        out[name] = {g: {'posterior': float(res.post[:, [col[c] for c in v if c in col]].sum()
-                                            / max(dmass, 1e-12)),
-                         'truth': float(np.isin(tc, v).sum() / max(tot_true, 1)),
-                         'n_true': int(np.isin(tc, v).sum())}
-                     for g, v in groups.items()}
-        # the split the prior alone gives (ages and the demographic model, no genetics)
-        lp = np.exp(res.logprior)
-        w = lp[:, deg == d].sum(axis=1, keepdims=True)
-        prior_share = (lp / np.maximum(w, 1e-300)) * res.post[:, deg == d].sum(axis=1,
-                                                                              keepdims=True)
-        for g, v in groups.items():
-            out[name][g]['prior'] = float(prior_share[:, [col[c] for c in v if c in col]].sum()
-                                          / max(dmass, 1e-12))
-    return out
-
-
 def age_check(res, info):
     ap = res.params.ages
     st = info['age_gap_stats']
@@ -278,6 +174,27 @@ def age_check(res, info):
                            if k.startswith('ages.')}}
 
 
+def write_tables(out, design, ev, rep):
+    """The metrics table (markdown and CSV) and the per-degree table of one design."""
+    def fmt(v):
+        return '%.4g' % v if isinstance(v, float) else str(v)
+
+    def md(rows, cols):
+        lines = ['| ' + ' | '.join(cols) + ' |', '|' + '---|' * len(cols)]
+        lines += ['| ' + ' | '.join(fmt(r[c]) for c in cols) + ' |' for r in rows]
+        return '\n'.join(lines)
+
+    mt, dt = V.metrics_table(ev), V.degree_table(ev)
+    with open(os.path.join(out, 'metrics_%s.md' % design), 'w') as f:
+        f.write('# %s: %d sampled, %d listed pairs\n\n' % (design, rep['n_sampled'],
+                                                           rep['n_listed']))
+        f.write(md(mt, list(mt[0])) + '\n\n## By degree\n\n' + md(dt, list(dt[0])) + '\n')
+    with open(os.path.join(out, 'degree_%s.csv' % design), 'w') as f:
+        f.write(','.join(dt[0]) + '\n')
+        for r in dt:
+            f.write(','.join(str(r[c]) for c in dt[0]) + '\n')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--out', required=True)
@@ -287,6 +204,7 @@ def main(argv=None):
     ap.add_argument('--min-cm', type=float, default=3.0)
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--designs', nargs='+', default=['sparse_window', 'sparse_all_ages'])
+    ap.add_argument('--no-figures', action='store_true', help='metrics tables only')
     ap.add_argument('--save-arrays', action='store_true',
                     help='also save posteriors and true classes (npz, simulated data only)')
     args = ap.parse_args(argv)
@@ -306,6 +224,7 @@ def main(argv=None):
         t2 = time.time()
         d_max = int(max(T.degree_array(res.codes)))
         ev = evaluate(res, truth, d_max)
+        tcl = V.scored_truth(truth, d_max)
         rep = {'n_sampled': int(idx.size), 'n_listed': int(res.data.n),
                'seconds_evidence': t1 - t0, 'seconds_infer': t2 - t1,
                'em_iterations': len(res.history) - 1,
@@ -313,12 +232,21 @@ def main(argv=None):
                'eval': ev,
                'params': res.params.to_dict()}
         report['designs'][d] = rep
+        write_tables(args.out, d, ev, rep)
+        if not args.no_figures:
+            tdeg = np.array([('UN' if c in ('UN', 'CX') else str(T.get_type(c).degree))
+                             for c in tcl])
+            rep['figures'] = PL.save_all(os.path.join(args.out, 'figures'), d, ev=ev, res=res,
+                                         truth_class=tcl, truth_deg=tdeg)
         print(d, json.dumps({k: v for k, v in rep.items() if k != 'params'})[:3000], flush=True)
         if args.save_arrays:
             np.savez_compressed(os.path.join(args.out, 'arrays_%s.npz' % d), post=res.post,
                                 codes=np.array(res.codes), truth_code=truth['code'],
                                 truth_degree=truth['degree'], truth_kinship=truth['kinship'],
                                 logprior=res.logprior)
+    if not args.no_figures and len(report['designs']) > 0:
+        report['figures_ages'] = PL.save_all(os.path.join(args.out, 'figures'), 'all',
+                                             designs=report['designs'])
     with open(os.path.join(args.out, 'report.json'), 'w') as f:
         json.dump(report, f, indent=1, default=float)
     print('wrote', os.path.join(args.out, 'report.json'))

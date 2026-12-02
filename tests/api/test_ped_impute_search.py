@@ -90,6 +90,7 @@ def p_of(res, post, i, j, code):
 
 
 PAR, FS, HS, GP, AV = 'u1v0a1', 'u1v1a2', 'u1v1a1', 'u2v0a1', 'u2v1a2'
+N_FOUR = 14          # pedigrees of the four-person case (enumeration)
 
 
 # ---- one pair: layer 3 reproduces layer 1 ---------------------------------------------------
@@ -171,8 +172,7 @@ def test_search_equals_enumeration():
         ([1, 0, 1], [1990, 1960, 1962], [(0, 1, SECOND), (0, 2, SECOND)], 0.0),
         ([-1, -1, -1], [1990, 1960, 1962], [(0, 1, SECOND), (0, 2, SECOND)], 0.0),
         ([1, 0, 1, 0], [1990, 1992, 1965, 1975],
-         [(0, 1, FS), (0, 2, SECOND), (1, 2, SECOND), (0, 3, THIRD), (1, 3, THIRD),
-          (2, 3, SECOND)], 1e-3),
+         [(0, 1, FS), (0, 2, SECOND), (1, 2, SECOND), (2, 3, 'u1v2a2')], 1e-3),
     ]
     for sex, year, pairs, eps in cases:
         res, L2, b = case(sex, year, pairs)
@@ -197,11 +197,12 @@ def test_enumeration_counts_on_three_and_four_people():
     assert len(en.hypotheses) == 179
     res, L2, b = case([1, 0, 1], [1990, 1960, 1962], [(0, 1, SECOND), (0, 2, SECOND)])
     assert len(Se.enumerate_block(L2, res, b, eps_cand=0.0).hypotheses) == 179
-    # four people (a fixed full-sib pair): candidates holding 1 - 1e-3 of the mass
+    # four people (a fixed full-sib pair, an aunt or uncle of both, and that person's
+    # niece or nephew): candidates holding 1 - 1e-3 of the mass, closed over degrees
     res, L2, b = case([1, 0, 1, 0], [1990, 1992, 1965, 1975],
-                      [(0, 1, FS), (0, 2, SECOND), (1, 2, SECOND), (0, 3, THIRD), (1, 3, THIRD),
-                       (2, 3, SECOND)])
-    assert len(Se.enumerate_block(L2, res, b).hypotheses) == 17
+                      [(0, 1, FS), (0, 2, SECOND), (1, 2, SECOND), (2, 3, 'u1v2a2')])
+    n = len(Se.enumerate_block(L2, res, b).hypotheses)
+    assert n == N_FOUR, n
 
 
 # ---- pieces -----------------------------------------------------------------------------

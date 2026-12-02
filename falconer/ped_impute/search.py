@@ -47,21 +47,29 @@ order) are decided.  Expanding it decides pair $s$:
 
 * if the state already implies a relationship for the pair, it is *implied* (no choice);
 * otherwise, *distant* (no identification: the pair's final type must not be one of its
-  candidates), or a candidate type $R$ (the explicit types holding $1 - \varepsilon_{\text{cand}}$
-  of the pair's layer-1 mass) in each of its variants (`Partition.generators`); a variant is
+  candidates), or a candidate type $R$ in each of its variants (`Partition.generators`).
+  The candidates are the explicit types holding $1 - \varepsilon_{\text{cand}}$ of the pair's
+  layer-1 mass, closed over degrees (every type of a candidate's degree with mass above
+  `CAND_FLOOR`): a type outside them can only arrive by implication after a distant choice,
+  which the bound cannot foresee, and the likely alternatives are within a degree.  A variant is
   rejected when it breaks sex, cycle or age rules, does not produce type $R$, changes a
   decided pair, or creates a complex relationship.
 
-Children are deduplicated by `Partition.canonical_key` per depth.  States are expanded best
-first by an optimistic bound, the score plus, for every undecided pair, the best layer-1 log
-odds of a candidate against distant ($\max(0, \cdot)$).  The search stops when the best bound
-left falls below the best complete score less `delta` (default $\log 1000$); at most `beam`
-states are expanded per depth (default 2000) and at most `max_expand` in all.  Complete states
-within `delta` of the best are kept and normalized.  Each discarded state's mass is bounded by
-its score plus, per undecided pair, the log of the layer-1 mass of all its options over the
-distant mass, and the block's **residual** is the bounded discarded mass over the total (the
-bound uses layer-1 terms for the undecided pairs, so it is an estimate, not a guarantee).  A
-block that hits a limit is flagged approximate.
+Children are deduplicated by `Partition.canonical_key` per depth.  Expansion is lazy: a
+candidate type enters the queue with an estimated bound and its children (every variant on
+every relevant mirror image) are built only when it comes out.  States are expanded best
+first by an optimistic bound: the score plus, for every undecided pair still unrelated, the
+most it can gain, the larger of the best layer-1 log odds of a candidate against distant (the
+pair's own generator) and the best evidence of a candidate (the type arriving by implication
+from another pair's generator, with no prior of its own), $\max(0, \cdot)$; `implied_gain`
+also credits the evidence of a type outside the candidates.  The search stops when the best bound left falls below the best complete
+score less `delta` (default $\log 1000$); at most `beam` states are expanded per depth
+(default 2000) and at most `max_expand` in all.  Complete states within `delta` of the best
+are kept and normalized.  Each discarded state's mass is bounded the same way with sums in
+place of maxima, and the block's **residual** is the bounded discarded mass over the total.
+The bound leaves out the joint ages, the pairs that are not uncertain and types that arrive by
+implication, so the residual is an estimate, not a guarantee (`check_search.py` measures it
+against exhaustive search).  A block that hits a limit is flagged approximate.
 
 Public names: Layer3, BlockResult, Hypothesis, infer_pedigrees, search_block,
 enumerate_block, DEFAULT_DELTA, DEFAULT_BEAM, DEFAULT_EPS_CAND.
@@ -88,6 +96,7 @@ DEFAULT_DELTA = math.log(1000.0)
 DEFAULT_BEAM = 2000
 DEFAULT_EPS_CAND = 1e-3
 DEFAULT_MAX_EXPAND = 200000
+CAND_FLOOR = 1e-8           # candidate types of a candidate's degree need this layer-1 mass
 MAX_IMAGE_GROUPS = 6        # a state is expanded from at most 2**6 of its mirror images
 _UN, _CX = T.UNRELATED, T.COMPLEX
 
@@ -183,16 +192,72 @@ class _Typer:
         return T.type_code(u, v, a)
 
 
+def _relabel_rows(L):
+    """Each row of an (I, N) label array renumbered by first appearance (the labels of
+    `slots._rgs_key`, row by row)."""
+    I, N = L.shape
+    C = int(L.max()) + 1
+    key = (np.arange(I, dtype=np.int64)[:, None] * C + L).ravel()
+    uk, first, inv = np.unique(key, return_index=True, return_inverse=True)
+    row_u = uk // C
+    order = np.argsort(first, kind='stable')         # row by row, by first position
+    rank = np.empty(uk.size, dtype=np.int64)
+    rank[order] = np.arange(uk.size)
+    start = np.searchsorted(np.sort(row_u), np.arange(I))
+    return (rank - start[row_u])[inv.ravel()].reshape(I, N)
+
+
+def _image_labels(P, flips):
+    """(I, N) slot labels of the mirror images of P that swap the parents of the classes
+    where flips (I, C) is True (`Partition._image`, all at once)."""
+    q, Ly = P.quotient(), P._L
+    I = flips.shape[0]
+    m = np.where(flips, q.father[None, :], q.mother[None, :])
+    f = np.where(flips, q.mother[None, :], q.father[None, :])
+    C = np.empty((I, P.n, P.S), dtype=np.int64)
+    C[:, :, 0] = q.node_of_row[None, :]
+    rows = np.arange(I)[:, None]
+    for k in Ly.inner_k:
+        x = C[:, :, k]
+        C[:, :, 2 * k + 1] = m[rows, x]
+        C[:, :, 2 * k + 2] = f[rows, x]
+    return C.reshape(I, -1)
+
+
 def _mirror_info(P):
-    """(flip masks of the unoriented groups whose swap changes P, group index per class)."""
+    """(flip masks of the unoriented groups whose swap changes P, group index per class);
+    the masks are those of `Partition.mirror_groups`."""
     q = P.quotient()
-    masks = P.mirror_groups()
+    masks = {}
+    for c in P.couples():
+        if not c.oriented:
+            mk = masks.setdefault(c.group, np.zeros(q.n_classes, dtype=bool))
+            mk[list(c.children)] = True
+    cand = [mk for g, mk in sorted(masks.items())]
+    if cand:
+        lab = _relabel_rows(_image_labels(P, np.array(cand)))
+        base = q.cls[None, :]
+        cand = [mk for mk, r in zip(cand, lab) if (r != base[0]).any()]
     group = np.full(q.n_classes, -1, dtype=np.int64)
-    for g, mk in enumerate(masks):
+    for g, mk in enumerate(cand):
         ch = np.flatnonzero(mk)
         group[q.mother[ch]] = g
         group[q.father[ch]] = g
-    return masks, group
+    return cand, group
+
+
+def _canonical_key(P, masks):
+    """`Partition.canonical_key` with the mirror groups already computed (all 2**k images at
+    once up to `slots.MAX_EXACT_GROUPS` groups, its greedy minimum beyond)."""
+    if len(masks) > Sl.MAX_EXACT_GROUPS:
+        return P.canonical_key()
+    q = P.quotient()
+    if not masks:
+        return q.cls.astype('>i4').tobytes()
+    bits = np.array(list(itertools.product((0, 1), repeat=len(masks))), dtype=np.int64)
+    flips = (bits @ np.array(masks, dtype=np.int64)) % 2 == 1
+    lab = _relabel_rows(_image_labels(P, flips)).astype('>i4')
+    return min(r.tobytes() for r in lab)
 
 
 def _images(P, masks, people=None, max_groups=None):
@@ -222,30 +287,9 @@ def _images(P, masks, people=None, max_groups=None):
     return out, cut
 
 
-def _canonical_key(P, masks):
-    """`Partition.canonical_key` with the mirror groups already computed."""
-    q = P.quotient()
-    flip = np.zeros(q.n_classes, dtype=bool)
-    if len(masks) <= Sl.MAX_EXACT_GROUPS:
-        best = None
-        for bits in itertools.product((False, True), repeat=len(masks)):
-            fl = np.zeros(q.n_classes, dtype=bool)
-            for b, mk in zip(bits, masks):
-                if b:
-                    fl ^= mk
-            k = Sl._rgs_key(P._image(fl))
-            if best is None or k < best:
-                best = k
-        return best
-    cur = Sl._rgs_key(P._image(flip))
-    improved = True
-    while improved:
-        improved = False
-        for mk in masks:
-            k = Sl._rgs_key(P._image(flip ^ mk))
-            if k < cur:
-                cur, flip, improved = k, flip ^ mk, True
-    return cur
+def _exact_key(P):
+    """Bytes identifying P exactly (its classes numbered by first slot)."""
+    return P.quotient().cls.astype('>i4').tobytes()
 
 
 # ---- the scoring model of one block --------------------------------------------------------
@@ -254,6 +298,7 @@ class _Model:
     """Everything the score of a hypothesis of one block needs (module notes)."""
 
     def __init__(self, L2, res, b, rows, *, temperature=1.0, eps_cand=DEFAULT_EPS_CAND,
+                 implied_gain=False,
                  depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP, birth_year_sd=None):
         self.block = b
         self.res = res
@@ -323,6 +368,7 @@ class _Model:
                 continue
             unc.append((key, r))
         self.eps_cand = float(eps_cand)
+        self.implied_gain = bool(implied_gain)
         info = []
         for key, r in unc:
             post = res.post[r] if not self.flip[key] else res.post[r][self.rev_idx]
@@ -337,13 +383,44 @@ class _Model:
                 t = T.get_type(c)
                 if t.explicit and 1 <= t.degree <= 3 and post[k] > 0:
                     cand.append(c)
+            # closed over degrees: every type of a candidate's degree with some mass, since a
+            # type outside the candidates can only arrive by implication, after a distant
+            # choice that the bound cannot foresee
+            degs_c = {T.get_type(c).degree for c in cand}
+            for k, c in enumerate(codes):
+                t = T.get_type(c)
+                if (c not in cand and t.explicit and t.degree in degs_c
+                        and post[k] > CAND_FLOOR):
+                    cand.append(c)
             pc = np.array([post[self.col[c]] for c in cand])
             top = max(pD, float(pc.max(initial=0.0)))
             lpD = math.log(max(pD, 1e-300))
-            maxterm = max(0.0, float(np.log(np.maximum(pc, 1e-300)).max(initial=-np.inf)) - lpD)
-            massterm = float(math.log(max(pD + pc.sum(), 1e-300)) - lpD)
+            # evidence-only gain of a type outside the candidates, which the pair can only
+            # receive by implication (it then carries no prior of its own)
+            gain_nc = np.array([self.ell[key][k] - self.ellD[key] for k, c in enumerate(codes)
+                                if c != _UN and T.get_type(c).degree not in (None, 0)
+                                and c not in cand])
+            choose = float(np.log(np.maximum(pc, 1e-300)).max(initial=-np.inf)) - lpD
+            # a candidate can also arrive by implication from another pair's generator, with
+            # its evidence and no prior of its own
+            ev_c = np.array([self.ell[key][self.col[c]] - self.ellD[key] for c in cand])
+            lo_c = np.log(np.maximum(pc, 1e-300)) - lpD
+            est = {c: max(float(lo_c[k]), float(ev_c[k])) for k, c in enumerate(cand)}
+            est_mass = {c: float(np.logaddexp(lo_c[k], ev_c[k])) for k, c in enumerate(cand)}
+            maxterm = max(0.0, choose, float(ev_c.max(initial=0.0)))
+            massterm = float(np.logaddexp(math.log(max(pD + pc.sum(), 1e-300)) - lpD,
+                                          special.logsumexp(ev_c) if ev_c.size else -np.inf))
+            dmax = dmass = 0.0
+            if self.implied_gain:
+                maxterm = max(maxterm, float(gain_nc.max(initial=0.0)))
+                massterm = float(np.logaddexp(massterm, special.logsumexp(gain_nc)
+                                              if gain_nc.size else -np.inf))
+                dmax = max(0.0, float(gain_nc.max(initial=0.0)))
+                dmass = float(np.logaddexp(0.0, special.logsumexp(gain_nc) if gain_nc.size
+                                           else -np.inf))
             info.append({'key': key, 'row': int(r), 'cand': cand, 'top': top,
-                         'maxterm': maxterm, 'massterm': massterm})
+                         'maxterm': maxterm, 'massterm': massterm, 'dmax': dmax,
+                         'dmass': dmass, 'est': est, 'est_mass': est_mass})
         info.sort(key=lambda d: (-d['top'], d['row']))
         self.unc = info
         self.unc_index = {d['key']: t for t, d in enumerate(info)}
@@ -437,13 +514,14 @@ class _State:
     P: object
     depth: int
     rel: dict            # (a, b) -> raw code, for every related pair of people (a < b)
-    E: float             # evidence relative to the all-distant baseline
+    E: float             # evidence relative to the skeleton's
     G: float             # generator priors
     ages: dict           # frozenset(people) -> (log density summed over images, k groups)
     n_groups: int        # mirror groups whose swap changes the partition
     decided: tuple       # per decided uncertain pair: ('x' | 'i' | 'd', code)
     key: bytes
     masks: list = None   # flip masks of the mirror groups (`_mirror_info`)
+    images: list = None  # (pair, mirror images) used to expand it, cached
     score: float = 0.0
     bound: float = 0.0
     mass: float = 0.0
@@ -453,6 +531,25 @@ class _State:
     def A(self):
         return sum(v[0] for v in self.ages.values()) + \
             (self.n_groups - sum(v[1] for v in self.ages.values())) * math.log(2.0)
+
+
+@dataclass
+class _Pending:
+    """A candidate type for the next pair of a state, not yet applied (lazy expansion):
+    its children are built when it is popped.  bound and mass are estimates from the
+    parent's, with the pair's term replaced by that of this type."""
+    parent: object
+    code: str
+    bound: float
+    mass: float
+
+    @property
+    def depth(self):
+        return self.parent.depth
+
+    @property
+    def score(self):
+        return self.parent.score
 
 
 def _components(rel, people):
@@ -481,12 +578,18 @@ class _Search:
     def __init__(self, model):
         self.M = model
         self.image_cut = False
+        self.ccache = {}            # exact key -> (canonical key, masks, group)
+        self.seen = None            # per depth: canonical keys already queued (search_block)
+        self.n_dup = 0
 
     def root(self):
-        """The skeleton's state, scored from scratch."""
+        """The skeleton's state, scored from scratch; evidence is kept relative to it."""
         M = self.M
         st = self.full_state(M.P0, depth=0, decided=(), G=0.0, n_gen=0)
         M.root_cx = {k for k, c in st.rel.items() if c == _CX}
+        M.E0 = st.E
+        st.E = 0.0
+        st.score = st.G + st.A
         return st
 
     def full_state(self, P, *, depth, decided, G, n_gen):
@@ -511,13 +614,21 @@ class _Search:
         return st
 
     def finish(self, st):
-        """Bound and mass of a state from its undecided pairs."""
+        """Bound and mass of a state: its score plus, for every uncertain pair still
+        unrelated, the most it can gain (undecided: the best candidate's layer-1 log odds, or
+        any type's evidence by implication; decided distant: the evidence of a type outside
+        its candidates) and the log of the total it can gain."""
         M = self.M
         bmax = bm = 0.0
-        for t in range(st.depth, len(M.unc)):
-            if M.mapped(st.rel.get(M.unc[t]['key'], _UN)) == _UN:
-                bmax += M.unc[t]['maxterm']
-                bm += M.unc[t]['massterm']
+        for t, d in enumerate(M.unc):
+            if M.mapped(st.rel.get(d['key'], _UN)) != _UN:
+                continue
+            if t >= st.depth:
+                bmax += d['maxterm']
+                bm += d['massterm']
+            elif st.decided[t][0] == 'd':
+                bmax += d['dmax']
+                bm += d['dmass']
         st.bound = st.score + bmax
         st.mass = st.score + bm
         return st
@@ -529,9 +640,10 @@ class _Search:
             return code not in self.M.cand_set[t]
         return code == c
 
-    def child(self, st, base, P2, t, code, prior):
+    def child(self, st, base, P2, t, code, prior, mirror=None):
         """The state after applying a generator for uncertain pair t to `base` (st's
-        partition or one of its mirror images), or None."""
+        partition or one of its mirror images), or None.  `mirror` = (canonical key, masks,
+        group) of P2 when known."""
         M = self.M
         q0, q = base.quotient(), P2.quotient()
         C0 = q0.n_classes
@@ -579,7 +691,11 @@ class _Search:
                         return None
         if key_t not in done:
             return None
-        masks, group = _mirror_info(P2)
+        if mirror is None:
+            masks, group = _mirror_info(P2)
+            ckey = _canonical_key(P2, masks)
+        else:
+            ckey, masks, group = mirror
         new_comps = _components(rel, aff_people)
         ages = {c: v for c, v in st.ages.items()
                 if not any(c & nc for nc in new_comps)}
@@ -587,42 +703,74 @@ class _Search:
             ages[comp] = M.age_component(q, comp, group)
         nst = _State(P=P2, depth=t + 1, rel=rel, E=E, G=st.G + prior, ages=ages,
                      n_groups=len(masks), decided=st.decided + (('x', code),),
-                     key=_canonical_key(P2, masks), masks=masks, n_gen=st.n_gen + 1)
+                     key=ckey, masks=masks, n_gen=st.n_gen + 1)
         nst.score = nst.E + nst.G + nst.A
         return self.finish(nst)
 
     def expand(self, st):
-        """Children of a state (deciding uncertain pair st.depth)."""
+        """Children of a state (deciding uncertain pair st.depth): (states, pending): the
+        implied or distant child, and one `_Pending` per candidate type."""
         M = self.M
         t = st.depth
-        key = M.unc[t]['key']
-        cur = M.mapped(st.rel.get(key, _UN))
+        d = M.unc[t]
+        cur = M.mapped(st.rel.get(d['key'], _UN))
         if cur != _UN:                             # implied: no choice
             return [self.finish(_State(P=st.P, depth=t + 1, rel=st.rel, E=st.E, G=st.G,
                                        ages=st.ages, n_groups=st.n_groups,
                                        decided=st.decided + (('i', cur),), key=st.key,
-                                       masks=st.masks, score=st.score, n_gen=st.n_gen))]
-        out = [self.finish(_State(P=st.P, depth=t + 1, rel=st.rel, E=st.E, G=st.G,
+                                       masks=st.masks, score=st.score, n_gen=st.n_gen))], []
+        dist = self.finish(_State(P=st.P, depth=t + 1, rel=st.rel, E=st.E, G=st.G,
                                   ages=st.ages, n_groups=st.n_groups,
                                   decided=st.decided + (('d', None),), key=st.key,
-                                  masks=st.masks, score=st.score, n_gen=st.n_gen))]
-        a, b = key
+                                  masks=st.masks, score=st.score, n_gen=st.n_gen))
+        pend = [_Pending(st, c, st.bound - d['maxterm'] + d['est'][c],
+                         st.mass - d['massterm'] + d['est_mass'][c]) for c in d['cand']]
+        return [dist], pend
+
+    def expand_all(self, st):
+        """Every child state of st (no laziness)."""
+        states, pend = self.expand(st)
+        for p in pend:
+            states += self.expand_code(st, p.code)
+        return states
+
+    def expand_code(self, st, code):
+        """The children of st that give its next pair the candidate type `code`."""
+        M = self.M
+        t = st.depth
+        a, b = M.unc[t]['key']
         # a generator is applied to every mirror image that differs on the two people's
         # slots: a sex constraint can make the images lead to different pedigrees
-        images, cut = _images(st.P, st.masks, (a, b), MAX_IMAGE_GROUPS)
-        self.image_cut |= cut
-        seen = set()
-        for code in M.unc[t]['cand']:
-            prior = M.gen_prior(t, code)
-            for base in images:
-                for v in base.generators(a, b, code):
-                    P2 = base.with_identified(v)
-                    if P2 is None:
-                        continue
-                    c = self.child(st, base, P2, t, code, prior)
-                    if c is not None and c.key not in seen:
-                        seen.add(c.key)
-                        out.append(c)
+        if st.images is None:
+            images, cut = _images(st.P, st.masks, (a, b), MAX_IMAGE_GROUPS)
+            self.image_cut |= cut
+            st.images = images
+        images = st.images
+        out = []
+        exact, seen = set(), set()
+        later = self.seen[t + 1] if self.seen is not None else set()
+        prior = M.gen_prior(t, code)
+        for base in images:
+            for v in base.generators(a, b, code):
+                P2 = base.with_identified(v)
+                if P2 is None:
+                    continue
+                ek = _exact_key(P2)
+                if ek in exact:
+                    continue
+                exact.add(ek)
+                mi = self.ccache.get(ek)
+                if mi is None:
+                    masks, group = _mirror_info(P2)
+                    mi = (_canonical_key(P2, masks), masks, group)
+                    self.ccache[ek] = mi
+                if mi[0] in seen or mi[0] in later:
+                    self.n_dup += 1
+                    continue
+                c = self.child(st, base, P2, t, code, prior, mirror=mi)
+                if c is not None:
+                    seen.add(c.key)
+                    out.append(c)
         return out
 
 
@@ -742,8 +890,8 @@ def _block_rows(L2, res):
 
 def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEAM,
                  eps_cand=DEFAULT_EPS_CAND, temperature=1.0, max_expand=DEFAULT_MAX_EXPAND,
-                 time_limit=None, birth_year_sd=None, depth=Sl.DEFAULT_DEPTH,
-                 min_gap=Sl.DEFAULT_MIN_GAP):
+                 time_limit=None, birth_year_sd=None, implied_gain=False,
+                 depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP):
     """Best-first search of block b (module notes).  Returns a `BlockResult`.
 
     rows        the layer-1 rows inside the block (default: found from L2)
@@ -754,21 +902,25 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
                 (0: every explicit type with positive mass)
     temperature T of section 2.5 (default 1)
     max_expand, time_limit   overall limits (the block is then flagged approximate)
+    implied_gain  a looser bound that also credits every uncertain pair with the evidence of a
+                type outside its candidates (reachable only by implication); slower, and
+                rarely needed since candidates are closed over degrees
     """
     t0 = time.perf_counter()
     if rows is None:
         rows = _block_rows(L2, res).get(b, [])
     M = _Model(L2, res, b, rows, temperature=temperature, eps_cand=eps_cand, depth=depth,
-                 min_gap=min_gap, birth_year_sd=birth_year_sd)
+               min_gap=min_gap, birth_year_sd=birth_year_sd, implied_gain=implied_gain)
     S_ = _Search(M)
     root = S_.finish(S_.root())
     U = len(M.unc)
-    stats = {'n_people': M.n, 'n_uncertain': U, 'expanded': 0, 'generated': 1,
+    stats = {'n_people': M.n, 'n_uncertain': U, 'expanded': 0, 'applied': 0, 'generated': 1,
              'deduplicated': 0, 'complete': 0, 'pruned_beam': 0}
     heap = [(-root.bound, 0, root)]
     counter = itertools.count(1)
     seen = [set() for _ in range(U + 1)]
     seen[0].add(root.key)
+    S_.seen = seen
     expanded = [0] * (U + 1)
     completes = []
     best = -np.inf
@@ -784,6 +936,16 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
             left.append(st)
             stopped = True
             break
+        if isinstance(st, _Pending):            # build the children of one candidate type
+            stats['applied'] += 1
+            for c in S_.expand_code(st.parent, st.code):
+                stats['generated'] += 1
+                if c.key in seen[c.depth]:
+                    stats['deduplicated'] += 1
+                    continue
+                seen[c.depth].add(c.key)
+                heapq.heappush(heap, (-c.bound, next(counter), c))
+            continue
         if st.depth == U:
             completes.append(st)
             best = max(best, st.score)
@@ -803,24 +965,30 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
             break
         expanded[st.depth] += 1
         stats['expanded'] += 1
-        for c in S_.expand(st):
+        states, pend = S_.expand(st)
+        for c in states:
             stats['generated'] += 1
             if c.key in seen[c.depth]:
                 stats['deduplicated'] += 1
                 continue
             seen[c.depth].add(c.key)
             heapq.heappush(heap, (-c.bound, next(counter), c))
+        for p in pend:
+            heapq.heappush(heap, (-p.bound, next(counter), p))
     if stopped:
         out_mass.extend(s.mass for _, _, s in heap)
         left.extend(s for _, _, s in heap)
     if not completes:                     # complete the best state left with distant choices
         st = max(left, key=lambda s: s.score) if left else root
+        if isinstance(st, _Pending):
+            st = st.parent
         while st.depth < U:
-            st = S_.expand(st)[0]         # the implied or the distant child
+            st = S_.expand(st)[0][0]      # the implied or the distant child
         completes.append(st)
         approximate = True
     stats['complete'] = len(completes)
     stats['image_cut'] = S_.image_cut
+    stats['deduplicated'] += S_.n_dup
     approximate |= S_.image_cut
     lse = float(special.logsumexp(out_mass)) if out_mass else -np.inf
     stats['seconds'] = time.perf_counter() - t0
@@ -857,6 +1025,7 @@ def enumerate_block(L2, res, b, *, rows=None, eps_cand=DEFAULT_EPS_CAND, tempera
         raise ValueError('%d combinations (max_combos %d)' % (total, max_combos))
     root_types = _types_of(M, M.P0)
     root_cx = {k for k, c in root_types.items() if c == _CX}
+    E0 = sum(M.delta(k, c) for k, c in root_types.items() if c != _UN)
     found = {}
     for R in roots:
         for combo in itertools.product(*opts):
@@ -886,7 +1055,7 @@ def enumerate_block(L2, res, b, *, rows=None, eps_cand=DEFAULT_EPS_CAND, tempera
             continue
         P, types, G, ngen, masks, group = v
         q = P.quotient()
-        E = sum(M.delta(k, c) for k, c in types.items() if c != _UN)
+        E = sum(M.delta(k, c) for k, c in types.items() if c != _UN) - E0
         rel_raw = {k: P.relationship(*k)[0] for k in _all_pairs(M.n)}
         rel_raw = {k: c for k, c in rel_raw.items() if c != _UN}
         ages = {comp: M.age_component(q, comp, group)

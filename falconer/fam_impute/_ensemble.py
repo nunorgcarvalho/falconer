@@ -265,9 +265,9 @@ def mixture_plan(ens, probands, *, key='glaive', **kw):
     pc_m = sp.csr_matrix((np.concatenate(p_v), (np.concatenate(p_r), np.concatenate(p_c))),
                          shape=(p, p))
     pc_m.sort_indices()
-    w_abs = np.abs(W.toarray()) if W.shape[1] < 2048 else None
-    n_rel = (np.count_nonzero(w_abs > 1e-8, axis=1).astype(float) if w_abs is not None
-             else np.diff(W.indptr).astype(float))
+    used = np.abs(W.data) > 1e-8
+    n_rel = np.bincount(np.repeat(np.arange(p), np.diff(W.indptr))[used],
+                        minlength=p).astype(float)
     return GaussianPlan(
         key=key, rows=rows_u, W=W, probands=probands, target=np.arange(p), theta=theta,
         theta_perp=theta_perp, tau2=tau2, status=status, var_target=var_t,

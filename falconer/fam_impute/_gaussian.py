@@ -382,13 +382,17 @@ def _decompose(fam, gk, K, S_t, rep, slots, var_t, tau2_self, assumed):
             if ty is None:
                 classes.add('deg%d' % d)
     out = np.zeros(len(THETA_PERP_CLASSES))
+    done = {}                       # classes often share a node set (FS = deg_eq1 = ...)
     for c, js in members.items():
         if not js:
             continue
-        idx = np.array([i] + js)
-        s = S_t[idx]
-        sks = float(s @ np.linalg.solve(K[np.ix_(idx, idx)], s))
-        out[_CAT[c]] = min(max(1.0 - (var_t - sks) / tau2_self, 0.0), 1.0)
+        key = tuple(sorted(js))
+        if key not in done:
+            idx = np.array([i] + list(key))
+            s = S_t[idx]
+            sks = float(s @ np.linalg.solve(K[np.ix_(idx, idx)], s))
+            done[key] = min(max(1.0 - (var_t - sks) / tau2_self, 0.0), 1.0)
+        out[_CAT[c]] = done[key]
     return out, ';'.join(sorted(classes))
 
 

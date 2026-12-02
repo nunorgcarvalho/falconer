@@ -366,7 +366,7 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             if r == 0 and mu.uniform:
                 Y[:, tcols] = (mub[:, None] * stk.scale[None, :]).astype(np.float32)
                 continue
-            D = buf[:b * r].reshape(b, r)
+            D = buf[:b * r].reshape(b, r) if r else np.empty((b, 0), dtype=np.float32)
             ta = time.time()
             if stk.mode == 'centered' and not mu.uniform:
                 tb = ta

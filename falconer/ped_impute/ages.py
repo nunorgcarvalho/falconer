@@ -35,7 +35,8 @@ Recruitment and estimation.  For type posteriors with known ages the recruitment
 When age parameters are estimated from sampled pairs, it does not: a 30-year window keeps
 only parent-offspring pairs less than 30 years apart.  `Ages.log_density_window` gives the
 density of $\\Delta$ given $b_i$ and that $b_j$ lies in the recruitment window, which
-`learn` maximizes.
+`learn` maximizes; it reads a parent-offspring pair from the parent's side, since the
+child's year given the parent's does not depend on the cohort's distribution of birth years.
 
 Public names: AgeParams, Ages, gap_components.
 """

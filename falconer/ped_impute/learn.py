@@ -17,7 +17,12 @@ with a stated pseudo-count, and never touching a value the user set:
 * **age parameters** from pairs whose posterior for parent-offspring or full sibling exceeds
   0.99: the density of $b_j$ given $b_i$ and the recruitment window (`ages.Ages.
   log_density_window`; a window keeps only close parent-offspring pairs, which would bias a
-  plain average), maximized over $(\\mu_f, \\mu_m, \\log\\sigma_G, \\log\\sigma_S)$ with a normal
+  plain average).  A parent-offspring pair is read from the parent's side, so $b_i$ is the
+  parent's year: the child's year given the parent's follows the model whatever the cohort's
+  distribution of birth years, while the parent's given the child's also depends on how the
+  parents' years are spread (in a pedigree of generations they cluster, and conditioning on
+  the child biased the means by several years at a 30-year window).  Full siblings are
+  symmetric and use the approximation of a flat density of couple centers.  Maximized over $(\\mu_f, \\mu_m, \\log\\sigma_G, \\log\\sigma_S)$ with a normal
   prior at the defaults (SD 3 years for the means, 0.3 for the log SDs, at the default
   `age_pseudo` = 10; its precision scales with `age_pseudo`).
 * **nuisance parameters** of the library (`LEARNABLE`), one at a time by bounded 1-D
@@ -187,22 +192,25 @@ def _update_rates(sp, codes, S0, gamma, fixed, learn_rates, learn_enrich, c_r=1.
 
 
 def _age_pairs(pd, codes, gamma, thr=0.99):
-    """Confident parent-offspring and full-sibling rows with both years: (rows, code)."""
+    """Confident parent-offspring and full-sibling rows with both years, as
+    [(rows, code, flip)]: parent-offspring rows are read from the parent's side ('u0v1a1',
+    with id2's values first where id2 is the parent, flip True)."""
     idx = {c: q for q, c in enumerate(codes)}
     both = np.isfinite(pd.b1) & np.isfinite(pd.b2)
     out = []
-    for c in ('u1v0a1', 'u0v1a1', 'u1v1a2'):
+    for c, as_code, flip in (('u1v0a1', 'u0v1a1', True), ('u0v1a1', 'u0v1a1', False),
+                             ('u1v1a2', 'u1v1a2', False)):
         if c in idx:
             r = np.flatnonzero(both & (gamma[:, idx[c]] > thr))
             if r.size:
-                out.append((r, c))
+                out.append((r, as_code, flip))
     return out
 
 
 def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
     sel = _age_pairs(pd, codes, gamma)
-    n_po = sum(r.size for r, c in sel if c != 'u1v1a2')
-    n_fs = sum(r.size for r, c in sel if c == 'u1v1a2')
+    n_po = sum(r.size for r, c, _ in sel if c != 'u1v1a2')
+    n_fs = sum(r.size for r, c, _ in sel if c == 'u1v1a2')
     if n_po + n_fs == 0:
         return sp, 0, 0
     d0 = A.AgeParams.default(min_parent_age=sp.ages.min_parent_age,
@@ -229,9 +237,11 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
         ap = unpack(x)
         ag = A.Ages(ap, sp.family)
         tot = 0.0
-        for rows, c in sel:
-            v = ag.log_density_window(c, pd.b1[rows], pd.b2[rows], pd.sex1[rows], pd.sex2[rows],
-                                      pd.extra_var[rows], pd.window)
+        for rows, c, flip in sel:
+            b1, b2, s1, s2 = pd.b1[rows], pd.b2[rows], pd.sex1[rows], pd.sex2[rows]
+            if flip:
+                b1, b2, s1, s2 = b2, b1, s2, s1
+            v = ag.log_density_window(c, b1, b2, s1, s2, pd.extra_var[rows], pd.window)
             v = np.where(np.isfinite(v), v, -50.0)
             tot += v.sum()
         z = (np.where(free_mask, x, x0) - prior_mu) / prior_sd
@@ -243,7 +253,7 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
     sp.ages = unpack(res.x)
     for k in free:
         if k in ('mean_mother', 'mean_father'):
-            n = sum(r.size for r, c in sel if c != 'u1v1a2')
+            n = n_po
         elif k == 'sd_spacing':
             n = n_fs
         else:

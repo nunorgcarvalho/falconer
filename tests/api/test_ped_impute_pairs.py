@@ -134,10 +134,13 @@ TRUE_AGES = A.AgeParams(29.0, 32.5, 4.0, 3.2)
 WINDOW = (1925.0, 2000.0)
 
 
-def _simulate(n_pairs, rng, lib, probs, ages=TRUE_AGES, window=WINDOW, ibs0_scale=None):
+def _simulate(n_pairs, rng, lib, probs, ages=TRUE_AGES, window=WINDOW, ibs0_scale=None,
+              parent_years=None):
     """Pairs of independent people: type drawn from `probs` (code -> probability), birth
     years from the model inside the window (rejection), KING kinship and IBS0 from the
-    library's normal density of the type."""
+    library's normal density of the type.  With `parent_years` = (mean, sd) the parent of a
+    parent-offspring pair is born at that normal and the child from the model after it (a
+    cohort whose parents cluster in time, as in a pedigree of generations)."""
     ag = A.Ages(ages)
     codes = list(probs)
     p = np.array([probs[c] for c in codes])
@@ -162,7 +165,10 @@ def _simulate(n_pairs, rng, lib, probs, ages=TRUE_AGES, window=WINDOW, ibs0_scal
                     continue
                 break
             bj = bi + d
-            if not (window[0] <= bj <= window[1]):
+            if parent_years is not None and c in ('u1v0a1', 'u0v1a1'):
+                par = rng.normal(*parent_years)
+                bi, bj = (par - d, par) if c == 'u1v0a1' else (par, par + d)
+            if not (window[0] <= bi <= window[1] and window[0] <= bj <= window[1]):
                 continue                                   # not recruited
         st, mu, cov = lib.cov(c, nu)[0], lib.mean(c, nu), lib.cov(c, nu)[1]
         x = rng.multivariate_normal([mu[s] for s in st], cov)
@@ -250,8 +256,8 @@ def test_age_fit_corrects_for_the_recruitment_window():
     rng = np.random.default_rng(12)
     lib = L.load('king_kin')
     probs = {'UN': 0.05, 'u1v0a1': 0.45, 'u0v1a1': 0.45, 'u1v1a2': 0.05}
-    inp, truth = _simulate(3000, rng, lib, probs, window=(1940.0, 1970.0))
-    assert np.isin(truth, ['u1v0a1', 'u0v1a1']).sum() > 1000
+    inp, truth = _simulate(8000, rng, lib, probs, window=(1940.0, 1970.0))
+    assert np.isin(truth, ['u1v0a1', 'u0v1a1']).sum() > 2500
     res = Pa.infer_pairs(inp, d_max=4, learn=('rates', 'ages', 'nuisance'))
     ap = res.params.ages
     po = np.isin(truth, ['u1v0a1', 'u0v1a1'])
@@ -261,6 +267,23 @@ def test_age_fit_corrects_for_the_recruitment_window():
     assert naive < true_mid - 3.0                     # the window's bias
     assert abs(0.5 * (ap.mean_mother + ap.mean_father) - true_mid) < 1.0
     assert abs(ap.mean_father - ap.mean_mother - 3.5) < 1.5
+
+
+def test_age_fit_conditions_on_the_parent():
+    """When the parents' birth years cluster (a generation born just before the window), the
+    child's birth year given the parent's follows the model but the parent's given the
+    child's does not; the fit conditions on the parent, so the means are still recovered."""
+    rng = np.random.default_rng(21)
+    lib = L.load('king_kin')
+    probs = {'UN': 0.05, 'u1v0a1': 0.45, 'u0v1a1': 0.45, 'u1v1a2': 0.05}
+    inp, truth = _simulate(8000, rng, lib, probs, window=(1940.0, 1970.0),
+                           parent_years=(1930.0, 6.0))
+    res = Pa.infer_pairs(inp, d_max=4, learn=('rates', 'ages', 'nuisance'))
+    ap = res.params.ages
+    true_mid = 0.5 * (TRUE_AGES.mean_mother + TRUE_AGES.mean_father)
+    assert abs(0.5 * (ap.mean_mother + ap.mean_father) - true_mid) < 0.75, ap
+    assert abs(math.hypot(ap.sd_interval, ap.sd_spacing) -
+               math.hypot(TRUE_AGES.sd_interval, TRUE_AGES.sd_spacing)) < 1.0, ap
 
 
 def test_type_split_within_degree_two():

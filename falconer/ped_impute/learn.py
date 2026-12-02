@@ -28,6 +28,11 @@ with a stated pseudo-count, and never touching a value the user set:
 * **nuisance parameters** of the library (`LEARNABLE`), one at a time by bounded 1-D
   maximization of the expected complete log likelihood plus a weak normal prior at the
   default; `ratio_fm` is never learned (1 in simulation, set about 1.6 for real data).
+  The half-normal scale of IBD2 at zero is bounded below by 5e-4 (about 2 cM): on exact
+  segments nearly every $k_2 = 0$ pair has IBD2 exactly 0 and the scale would collapse, and
+  IBD2 from background sharing is the job of the density's background part
+  (`library.zero_logpdf`), whose weight and mean (`ibd2_zero_eps`, `ibd2_zero_bg_cm`) are
+  fixed.
 * **background** ('UN' for segment profiles): weighted moments (`pairs.Background.fit`).
 
 Provenance of every value: 'default', 'learned (n)' with n the effective number of pairs
@@ -49,8 +54,8 @@ __all__ = ['SampleParams', 'LEARNABLE', 'fit']
 
 # nuisance parameters learned per library: name -> (transform, prior sd on that scale, bounds)
 LEARNABLE = {
-    'segments': {'ibd2_zero_sd': ('log', 2.0, (1e-5, 0.05))},
-    'king_seg': {'ibd2_zero_sd': ('log', 2.0, (1e-5, 0.05)),
+    'segments': {'ibd2_zero_sd': ('log', 2.0, (5e-4, 0.05))},
+    'king_seg': {'ibd2_zero_sd': ('log', 2.0, (5e-4, 0.05)),
                  'ibd2_scale': ('log', 0.5, (0.3, 3.0))},
     'king_kin': {'kinship_bias': ('id', 0.02, (-0.05, 0.05)),
                  'ibs0_scale': ('log', 0.5, (0.01, 0.5)),

@@ -21,6 +21,13 @@ Densities.  With $k = (k_0, k_1, k_2)$ the identity coefficients and $\\phi$ the
   statistics, $t \\sim \\mathcal N(\\mu_R, \\Sigma_R)$.  A statistic R predicts to be zero
   (IBD2 when $k_2 = 0$; IBS0 of parent and offspring) is a half-normal at zero,
   $f(x) = 2\\,\\varphi(x / s) / s$ for $x \\ge 0$, with its scale $s$ a nuisance parameter.
+  For IBD2 the half-normal is contaminated by background sharing:
+  $f(x) = (1 - \\varepsilon)\\, 2\\varphi(x / s) / s + \\varepsilon\\, e^{-x/\\mu} / \\mu$, with
+  $\\mu$ the mean length of a background stretch as a fraction of the genome.  A pair of a
+  $k_2 = 0$ type shares IBD2 where it also shares through another path (a child whose parents
+  are distant relatives shares IBD2 with each parent on their common segments), and a pure
+  half-normal, whose scale the EM shrinks toward zero on exact segments, would rule such a
+  pair out by thousands of log units.
 * degree classes 'deg4' to 'deg6' in `segments` (the ERSA form): an equal mixture over the
   class's member types (collateral types of that degree, `members`) of components in which
   the merged segment count $n$ is Poisson (negative binomial when the simulated counts are
@@ -58,6 +65,9 @@ the absent-pair term for pairs with no row is the inference layer's (A5's) to ap
 Nuisance parameters (`Library.nuisance`, defaults in the file; pass overrides to `loglik`):
 
     ibd2_zero_sd     segments, king_seg   half-normal scale of IBD2 for k2 = 0 types
+    ibd2_zero_eps    segments, king_seg   weight of the background part of that density
+                                          (default ZERO_EPS, not in the files)
+    ibd2_zero_bg_cm  segments, king_seg   its mean IBD2 length in cM (default ZERO_BG_CM)
     ratio_fm         segments             female-to-male map-length ratio; 1 in simulation,
                                           about 1.6 for real data (design section 4.3):
                                           widens segment counts to the mixture over the
@@ -76,7 +86,7 @@ interference (Haldane); no genotyping error, no phasing, no linkage disequilibri
 KING training data; `segments` is fitted on exact segments, not on a real caller's.
 
 Public names: Library, load, available, theory_k, theory_mean, ersa_count, count_var_factor,
-fit_profile, pit, canonical, FORMAT.
+fit_profile, pit, canonical, zero_logpdf, FORMAT, ZERO_EPS, ZERO_BG_CM.
 """
 import json
 import math
@@ -89,7 +99,8 @@ from scipy import special, stats
 from . import types as T
 
 __all__ = ['Library', 'load', 'available', 'theory_k', 'theory_mean', 'ersa_count',
-           'count_var_factor', 'fit_profile', 'pit', 'canonical', 'FORMAT', 'DATA_DIR']
+           'count_var_factor', 'fit_profile', 'pit', 'canonical', 'zero_logpdf', 'FORMAT',
+           'DATA_DIR', 'ZERO_EPS', 'ZERO_BG_CM']
 
 FORMAT = 'falconer.ped_impute.library/1'
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'library_data')
@@ -103,6 +114,10 @@ PROFILE_STATS = {
 COUNT_STATS = ('n_seg_merged',)
 
 _LOG2 = math.log(2.0)
+
+# background part of the density of IBD2 for k2 = 0 types (see the module notes)
+ZERO_EPS = 0.01
+ZERO_BG_CM = 15.0
 
 
 # ---- theory -------------------------------------------------------------------------------
@@ -269,6 +284,19 @@ def _halfnormal_logpdf(x, s):
     return _LOG2 + stats.norm.logpdf(x, 0.0, s)
 
 
+def zero_logpdf(x, sd, eps=0.0, mean=None):
+    """$\\log[(1 - \\varepsilon)\\, 2\\varphi(x / s) / s + \\varepsilon\\, e^{-x/\\mu} / \\mu]$
+    for $x \\ge 0$ (negative values count as 0): the half-normal at zero of a statistic a type
+    predicts to be zero, contaminated by an exponential with mean `mean` ($\\mu$) of weight
+    `eps`.  `eps` 0 is the plain half-normal."""
+    x = np.maximum(np.asarray(x, dtype=float), 0.0)
+    hn = _halfnormal_logpdf(x, sd)
+    if not eps:
+        return hn
+    ex = math.log(eps / mean) - x / mean
+    return np.logaddexp(math.log1p(-eps) + hn, ex)
+
+
 def _mvn_logpdf(x, mean, cov):
     """Row-wise log density of N(mean, cov) at x (n, k)."""
     k = mean.size
@@ -298,6 +326,9 @@ class Library:
         self.profile = d['profile']
         self.stats = tuple(d['stats'])
         self.nuisance = dict(d['nuisance'])
+        if 'ibd2_zero_sd' in self.nuisance:
+            self.nuisance.setdefault('ibd2_zero_eps', ZERO_EPS)
+            self.nuisance.setdefault('ibd2_zero_bg_cm', ZERO_BG_CM)
         self.sd_floor = dict(d.get('sd_floor', {}))
         self.provenance = d['provenance']
         self.checks = d.get('checks', {})
@@ -382,7 +413,10 @@ class Library:
         st, mu, _ = self._gauss(e, nu)
         out = dict(zip(st, mu.tolist()))
         for s in e.get('zero', ()):
-            out[s] = math.sqrt(2.0 / math.pi) * self._zero_sd(s, nu)
+            eps, mu = self._zero_bg(s, nu)
+            out[s] = (1.0 - eps) * math.sqrt(2.0 / math.pi) * self._zero_sd(s, nu)
+            if eps:
+                out[s] += eps * mu
         cm = e.get('count_model')
         if cm:
             comps = cm['components']
@@ -399,6 +433,13 @@ class Library:
 
     def _zero_sd(self, s, nu):
         return nu['ibs0_floor_sd'] if s == 'ibs0' else nu['ibd2_zero_sd']
+
+    def _zero_bg(self, s, nu):
+        """(eps, mean) of the background part of a zero statistic's density (IBD2 only)."""
+        if s != 'ibd2':
+            return 0.0, None
+        return (nu.get('ibd2_zero_eps', 0.0),
+                nu.get('ibd2_zero_bg_cm', ZERO_BG_CM) / self.genome_cm)
 
     # -- listing -----------------------------------------------------------------------------
 
@@ -560,7 +601,8 @@ class Library:
         for s in e.get('zero', ()):
             q = idx[s]
             m = obs[:, q]
-            out[m] += _halfnormal_logpdf(X[m, q], self._zero_sd(s, nu))
+            eps, mu = self._zero_bg(s, nu)
+            out[m] += zero_logpdf(X[m, q], self._zero_sd(s, nu), eps, mu)
         st, mu, cov = self._gauss(e, nu)
         if st:
             cols = np.array([idx[s] for s in st])

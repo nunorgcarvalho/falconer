@@ -25,7 +25,8 @@ d_max (the merged segment count zero-truncated negative binomial with ERSA's mea
 scaled and overdispersed as the library's deepest degree class, see `distant_count_shape`;
 the length beyond the threshold exponential with mean 100/m cM for m meioses) and one free
 component for older sharing (count zero-truncated Poisson with parameter $\\lambda$, length beyond
-$n\\,t_{\\min}$ a gamma $\\Gamma(\\kappa n, \\theta)$), with IBD2 a half-normal at zero.  The
+$n\\,t_{\\min}$ a gamma $\\Gamma(\\kappa n, \\theta)$), with IBD2 as for the library's $k_2 = 0$
+types (a half-normal at zero contaminated by background stretches).  The
 weights and the free component are learned in the sample; the listing probability is absorbed
 into the weights and $r_{UN}$.  For `king_seg` (no counts)
 the background is a gamma on IBD1.  `king_kin` has its own 'UN' density in the library.
@@ -54,6 +55,7 @@ __all__ = ['PairData', 'Background', 'PairResult', 'infer_pairs', 'type_space',
            'distant_count_shape']
 
 D_MAX_DEFAULT = {'segments': 6, 'king_seg': 4, 'king_kin': 4}
+IBD2_SD_FLOOR = 5e-4         # smallest learned half-normal scale of IBD2 at zero
 _PRIORITY = ('segments', 'king_seg', 'king_kin')
 
 
@@ -275,12 +277,15 @@ class Background:
         return np.array(rows)
 
     def _ibd2_logpdf(self, stats_, n):
+        """IBD2 as for the library's k2 = 0 types: a half-normal at zero contaminated by
+        background stretches (`library.zero_logpdf`, weight `library.ZERO_EPS`, mean
+        `library.ZERO_BG_CM` cM)."""
         out = np.zeros(n)
         if 'ibd2' in stats_:
             x2 = np.asarray(stats_['ibd2'], float)
             ok = np.isfinite(x2)
-            out[ok] = math.log(2.0) + stats.norm.logpdf(np.maximum(x2[ok], 0.0), 0.0,
-                                                        self.ibd2_sd)
+            out[ok] = Lb.zero_logpdf(x2[ok], self.ibd2_sd, Lb.ZERO_EPS,
+                                     Lb.ZERO_BG_CM / self.genome_cm)
         return out
 
     def loglik(self, stats_):
@@ -309,7 +314,14 @@ class Background:
         o2 = ok & np.isfinite(x2)
         ibd2_sd = self.ibd2_sd
         if w[o2].sum() >= 5:
-            ibd2_sd = max(math.sqrt(np.average(np.maximum(x2[o2], 0) ** 2, weights=w[o2])), 1e-5)
+            # scale of the half-normal part: weighted by its responsibility against the
+            # background part of the density, floored as the library's (`learn.LEARNABLE`)
+            x = np.maximum(x2[o2], 0.0)
+            hn = Lb.zero_logpdf(x, self.ibd2_sd)
+            tot = Lb.zero_logpdf(x, self.ibd2_sd, Lb.ZERO_EPS, Lb.ZERO_BG_CM / self.genome_cm)
+            rw = w[o2] * np.exp(math.log1p(-Lb.ZERO_EPS) + hn - tot)
+            if rw.sum() >= 5:
+                ibd2_sd = max(math.sqrt(np.average(x ** 2, weights=rw)), IBD2_SD_FLOOR)
         if self.kind == 'gamma':
             m = np.average(ibd1[ok], weights=w[ok])
             v = np.average((ibd1[ok] - m) ** 2, weights=w[ok])

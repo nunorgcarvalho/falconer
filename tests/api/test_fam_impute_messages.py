@@ -241,7 +241,7 @@ def test_forms_agree_on_random_pedigrees():
     assert n_rel_couple > 0 and n_single > 0
 
 
-# ---- eligibility ----------------------------------------------------------------------------------
+# ---- eligibility ---------------------------------------------------------------------------------
 
 def test_genotyped_grandchild_does_not_change_the_message():
     def grandkids(add, ix):
@@ -290,7 +290,7 @@ def test_grandchild_through_a_latent_cousin():
     assert np.allclose(r.sigma, pre.sigma)
 
 
-# ---- Hardy-Weinberg and the tilt ------------------------------------------------------------------
+# ---- Hardy-Weinberg and the tilt -----------------------------------------------------------------
 
 def test_no_relatives_gives_hardy_weinberg():
     fam, ix = canon(['K0', 'K1', 'K2'], n_kids=3)
@@ -430,7 +430,7 @@ def test_missing_calls_leave_the_relative_out():
     assert np.allclose(a.single[sub], b.single, equal_nan=True)
 
 
-# ---- MZ, one-parent families ----------------------------------------------------------------------
+# ---- MZ, one-parent families ---------------------------------------------------------------------
 
 def test_mz_groups_are_one_node():
     def twin(add, ix):
@@ -483,7 +483,7 @@ def test_one_parent_family_conditions_on_the_genotyped_parent():
         assert pr.free_side[0] == 1 and np.allclose(pr.single[0].sum(-1), 1)
 
 
-# ---- other family inputs --------------------------------------------------------------------------
+# ---- other family inputs -------------------------------------------------------------------------
 
 def _structure(fam, mo, fa, sex, nodes):
     fs = FamilyStructure.from_pedigree({'mother': mo, 'father': fa, 'sex': sex}, nodes)

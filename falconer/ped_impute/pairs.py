@@ -548,8 +548,8 @@ def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, libra
         True learns everything not set by the user ('rates', 'enrich', 'ages', 'nuisance',
         'background'); a sequence learns those; False uses the defaults (and user values).
     params : dict, optional
-        User-set sample-level values, overriding `inp.params` (see `learn.SampleParams.
-        from_user`): {'ages': {...}, 'family': {...}, 'rates': {...}, 'enrich': {...},
+        User-set sample-level values, overriding `inp.params` (see `learn.SampleParams`;
+        each is kept and marked 'user'): {'ages': {...}, 'family': {...}, 'rates': {...}, 'enrich': {...},
         'nuisance': {...}, 'background': {...}}.
     library : Library, optional
         Default `library.load(profile)`.

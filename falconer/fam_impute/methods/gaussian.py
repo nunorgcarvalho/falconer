@@ -14,7 +14,9 @@
 Coverage: a proband with at least one genotyped relative within the degree cap (any genotyped
 relative when degree is none), glaive's rule that a lone proband gets no glaive row; the
 cascade then falls through to uaf_pop, whose estimate is the same lone-proband BLUP.  On a
-`FamilyEnsemble` the plan is the mixture over its members (`_ensemble.mixture_plan`).
+`FamilyEnsemble` the plan is the mixture over its members (`_ensemble.mixture_plan`).  On a
+`FamilyGraph.from_structure` graph it is the moment-table path (`_structure.structure_plan`), in
+the run's kinship mode (`impute(..., kinship='expected'|'realized')`).
 
 Weights and accuracies are in sigma^2 units and do not depend on the mean model: the plan is
 on centered genotypes, and the engine adds the run's means (uniform, or a non-uniform model
@@ -25,6 +27,7 @@ import numpy as np
 from .._ensemble import FamilyEnsemble, mixture_plan
 from .._gaussian import MAX_COMPONENT, covariance_plan
 from .._registry import Coverage, Method, register
+from .._structure import structure_plan
 
 
 def _degree(v):
@@ -94,5 +97,10 @@ class Glaive(Method):
         kw = dict(degree=self.options['degree'], max_component=self.options['max_component'])
         if isinstance(ctx.fam, FamilyEnsemble):
             return mixture_plan(ctx.fam, ctx.probands, key=self.label, **kw)
+        mode = (ctx.options or {}).get('kinship', 'expected')
+        if getattr(ctx.fam, 'moments', None) is not None or mode != 'expected':
+            # FamilyGraph.from_structure: the moment-table path, expected or realized (FI-6)
+            return structure_plan(ctx.fam, ctx.probands, key=self.label, kinship=mode,
+                                  decompose=self.options['decompose'], **kw)
         return covariance_plan(ctx.fam, ctx.probands, key=self.label,
                                decompose=self.options['decompose'], **kw)

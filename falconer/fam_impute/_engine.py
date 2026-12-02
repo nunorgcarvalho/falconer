@@ -200,7 +200,9 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
               (indexed like `sites`); a Bed supplies chrom and pos from its .bim when they
               are not given.  `ibd` and `phased` are the `snipar` method's inputs (see
               methods/snipar.py)
-    kinship   'expected' (recorded in the manifest; the realized mode comes with FI-6)
+    kinship   'expected' (pedigree-expected kinship) or 'realized' (realized kinship on both
+              sides, for glaive and BLUP lin on FamilyGraph.from_structure(fs, realized=...);
+              design 8.2); recorded in the manifest
     per_parent  ask block methods for per-parent values: `target_mother` / `target_father`
               of the result (in memory, float32, never written to the fileset), NaN for the
               targets whose method gives only the sum (linear methods, for now)
@@ -215,8 +217,8 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         if log is not None:
             log(line)
 
-    if kinship != 'expected':
-        raise NotImplementedError("kinship='realized' comes with task FI-6")
+    if kinship not in ('expected', 'realized'):
+        raise ValueError("kinship must be 'expected' or 'realized', got %r" % (kinship,))
     lib = _grm._lib()
     src = _grm._Geno(geno, lib)
     nt = int(n_threads) if n_threads else available_cpus()

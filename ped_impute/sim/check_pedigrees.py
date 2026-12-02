@@ -294,6 +294,13 @@ def stage_search(args):
     with open(path, 'rb') as f:
         c = pickle.load(f)
     res, L2, tcl = c['res'], c['L2'], c['truth_class']
+    if not getattr(res.data, 'ages_known', True):
+        # Nobody has a birth year.  search.py's joint age term still draws missing years from
+        # the cohort histogram, which is then a placeholder at one year (a fix is filed); a
+        # flat 200-year histogram makes that term nearly uninformative in the meantime.
+        from dataclasses import replace
+        yrs = np.arange(0.0, 201.0)
+        res.data = replace(res.data, hist=(yrs, np.full(yrs.size, 1.0 / yrs.size)))
     rows = Se._block_rows(L2, res)
     blocks = [b.block for b in L2.blocks if b.uncertain.size or rows.get(b.block)]
     size = {b: int(L2.blocks[b].reps.size) for b in blocks}
@@ -462,7 +469,7 @@ def stage_report(args):
                           'log_score_eps_chosen_T1': tt[name]['floor_at_T1'][e_star]}
         cell['held_out'] = held
         # gain by type at T = 1 (every block), per seed and pooled
-        P1s, P3s, P3f, Ys, codes = [], [], [], [], None
+        P1s, P3s, P3f, P3w, Ys, codes = [], [], [], [], [], None
         for name, z in zs.items():
             codes, keep, Y = _Y(z)
             ok = keep & ~np.isnan(z['post3'][0, :, 0])
@@ -470,6 +477,7 @@ def stage_report(args):
             P3s.append(z['post3'][0][ok])
             e = held.get(name, {}).get('eps_chosen_T1', 0.0)
             P3f.append(V.mix(z['post3'][0][ok], z['post1'][ok], e))
+            P3w.append(V.within_degree(z['post3'][0][ok], z['post1'][ok], codes))
             Ys.append(Y[ok])
             cmp_s = V.compare_layers({'layer1': z['post1'][ok], 'layer3': z['post3'][0][ok]},
                                      Y[ok], codes, floor=args.floor)
@@ -493,9 +501,9 @@ def stage_report(args):
                     'p_true_over_0.5': float(np.mean([b['p_true'] > 0.5 for b in cfg]))
                     if cfg else None,
                     'by_size': config_by_size(cfg)}}
-        P1, P3, Pf, Y = (np.concatenate(x) for x in (P1s, P3s, P3f, Ys))
-        cell['pooled'] = V.compare_layers({'layer1': P1, 'layer3': P3, 'layer3_floor': Pf},
-                                          Y, codes, floor=args.floor)
+        P1, P3, Pf, Pw, Y = (np.concatenate(x) for x in (P1s, P3s, P3f, P3w, Ys))
+        cell['pooled'] = V.compare_layers({'layer1': P1, 'layer3': P3, 'layer3_floor': Pf,
+                                           'layer3_within': Pw}, Y, codes, floor=args.floor)
         G1, gl = V.group_probs(P1, codes)
         G3, _ = V.group_probs(P3, codes)
         gy = np.array([gl.index(g) if g in gl else gl.index('UN')
@@ -585,10 +593,13 @@ def headline(rep):
         ts = [t['best_T'] for t in cell['temperature'].values()]
         es = [h['eps_chosen_T1'] for h in cell['held_out'].values()]
         rows.append({'cell': key, 'n': cell['pooled']['n'],
-                     'log': [o[L]['log_score_clip'] for L in ('layer1', 'layer3', 'layer3_floor')],
-                     'brier': [o[L]['brier'] for L in ('layer1', 'layer3', 'layer3_floor')],
+                     'log': [o[L]['log_score_clip'] for L in ('layer1', 'layer3', 'layer3_floor',
+                                                              'layer3_within')],
+                     'brier': [o[L]['brier'] for L in ('layer1', 'layer3', 'layer3_floor',
+                                                      'layer3_within')],
                      'top1': [o[L]['top1'] for L in ('layer1', 'layer3')],
-                     'ece': [o[L]['ece_top1'] for L in ('layer1', 'layer3', 'layer3_floor')],
+                     'ece': [o[L]['ece_top1'] for L in ('layer1', 'layer3', 'layer3_floor',
+                                                        'layer3_within')],
                      'dlog': {g: d(g) for g in ('HS', 'GP', 'AV', 'DFC', '1C', 'HAV', 'GAV',
                                                 'GGP', 'deg4', 'deg5', 'deg6', 'UN')},
                      'p_config': float(np.mean(cfg)) if cfg else None,
@@ -599,10 +610,12 @@ def headline(rep):
 def md_report(rep):
     L = ['# pedImpute B6: layer 1 against the pedigree layer', '',
          'Headline (seeds pooled; log score clipped at %g; floored = layer 3 mixed with layer 1 '
-         'at the held-out floor):' % _FLOOR['p'], '',
-         '| cell | pairs | log L1 | L3 | floored | Brier L1 | L3 | floored | top-1 L1 | L3 | '
-         'ECE L1 | L3 | floored | P(true config) | best T per seed | floor chosen |',
-         '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+         'at the held-out floor; within = the degree from layer 1, its split into types from '
+         'layer 3):' % _FLOOR['p'], '',
+         '| cell | pairs | log L1 | L3 | floored | within | Brier L1 | L3 | floored | within | '
+         'top-1 L1 | L3 | ECE L1 | L3 | floored | within | P(true config) | best T per seed | '
+         'floor chosen |',
+         '|' + '---|' * 19]
     for h in headline(rep):
         L.append('| %s | %d | %s | %s | %s | %s | %s | %s | %s |' % (
             h['cell'], h['n'], ' | '.join('%.4f' % x for x in h['log']),
@@ -644,12 +657,13 @@ def md_report(rep):
         L += ['', 'By true type (seeds pooled, T = 1): n; mean log P(true type) L1 -> L3; mean '
               'log P(type | degree) L1 -> L3; top-1 within the degree L1 -> L3; pairs with '
               'P(true type) < 1e-12 L1 / L3.', '',
-              '| type | n | log P(type) L1 | L3 | L3 floored | log P(type given degree) L1 | L3 | '
-              'top-1 within L1 | L3 | zero L1 | L3 |', '|---|---|---|---|---|---|---|---|---|---|---|']
+              '| type | n | log P(type) L1 | L3 | L3 floored | L3 within | log P(type given degree) '
+              'L1 | L3 | top-1 within L1 | L3 | zero L1 | L3 |', '|' + '---|' * 12]
         for g, v in cell['pooled']['by_type'].items():
-            a, b, f = v['layer1'], v['layer3'], v['layer3_floor']
-            L.append('| %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %d | %d |' % (
-                g, v['n'], a['log_type'], b['log_type'], f['log_type'], a['log_within'],
+            a, b, f, w = v['layer1'], v['layer3'], v['layer3_floor'], v['layer3_within']
+            L.append('| %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %d | %d |'
+                     % (g, v['n'], a['log_type'], b['log_type'], f['log_type'], w['log_type'],
+                        a['log_within'],
                 b['log_within'], a['top1_within'], b['top1_within'], a['n_zero'], b['n_zero']))
         po = cell['pooled'].get('po_direction')
         if po:

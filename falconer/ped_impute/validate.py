@@ -24,7 +24,8 @@ a degree.  Metrics reported:
   $(1 - \\varepsilon) P + \\varepsilon Q$.
 
 Public names: evaluate, metrics, reliability_by_class, confusion, metrics_table,
-degree_table, truth_classes, oracle_ages, compare_layers, group_probs, mix, TYPE_GROUPS.
+degree_table, truth_classes, oracle_ages, compare_layers, group_probs, mix, within_degree,
+TYPE_GROUPS.
 """
 import numpy as np
 
@@ -33,7 +34,7 @@ from . import types as T
 
 __all__ = ['evaluate', 'metrics', 'reliability_by_class', 'confusion', 'metrics_table',
            'degree_table', 'truth_classes', 'scored_truth', 'oracle_ages', 'THIRD', 'SECOND',
-           'compare_layers', 'group_probs', 'mix', 'TYPE_GROUPS']
+           'compare_layers', 'group_probs', 'mix', 'within_degree', 'TYPE_GROUPS']
 
 THIRD = {'1C': ['u2v2a2'], 'HAV': ['u2v1a1', 'u1v2a1'], 'GAV': ['u3v1a2', 'u1v3a2'],
          'GGP': ['u3v0a1', 'u0v3a1']}
@@ -248,6 +249,25 @@ def mix(P, Q, eps):
     one): a pedigree posterior P mixed with the layer-1 posterior Q so that no type the
     pairwise evidence supports has probability 0."""
     return (1.0 - eps) * np.asarray(P) + eps * np.asarray(Q)
+
+
+def within_degree(P_type, P_degree, codes):
+    """The posterior that takes each pair's degree from `P_degree` and the split of a degree
+    into its types from `P_type`: $P(R) = P_{\\text{degree}}(d(R))\\,
+    P_{\\text{type}}(R \\mid d(R))$, with 'UN' a degree of its own.  Where `P_type` gives a
+    degree no mass, the split of `P_degree` is kept.  With `P_type` the pedigree layer and
+    `P_degree` layer 1 it isolates what the pedigree layer adds by resolving types within a
+    degree."""
+    P_type, P_degree = np.asarray(P_type, float), np.asarray(P_degree, float)
+    deg = T.degree_array(codes)
+    out = np.empty_like(P_type)
+    for d in np.unique(deg):
+        k = deg == d
+        st, sd = P_type[:, k].sum(axis=1), P_degree[:, k].sum(axis=1)
+        split = np.where(st[:, None] > 0, P_type[:, k] / np.maximum(st, 1e-300)[:, None],
+                         P_degree[:, k] / np.maximum(sd, 1e-300)[:, None])
+        out[:, k] = sd[:, None] * split
+    return out
 
 
 def group_probs(P, codes, groups=None):

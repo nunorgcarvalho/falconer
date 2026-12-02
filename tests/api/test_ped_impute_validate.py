@@ -159,6 +159,14 @@ def test_group_probs_and_mix():
     M = V.mix(Z, P1, 1e-3)
     assert np.allclose(M.sum(axis=1), 1.0) and (M > 0).all()
     assert np.allclose(V.mix(Z, P1, 0.0), Z)
+    W = V.within_degree(P3, P1, codes)
+    deg = T.degree_array(codes)
+    assert np.allclose(W.sum(axis=1), 1.0)
+    for d in np.unique(deg):                 # the degree from P1, the split from P3
+        k = deg == d
+        assert np.allclose(W[:, k].sum(axis=1), P1[:, k].sum(axis=1))
+        assert np.allclose(W[:, k] / W[:, k].sum(axis=1, keepdims=True),
+                           P3[:, k] / P3[:, k].sum(axis=1, keepdims=True))
 
 
 def test_layer_figures():

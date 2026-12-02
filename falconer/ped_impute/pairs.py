@@ -102,6 +102,9 @@ class PairData:
     window          (lo, hi): the recruitment window of birth years (observed range, with
                     half a year on each side for years of birth)
     n_people        number of people in the universe (or individuals)
+    ages_known      False when nobody in the cohort has a birth year: there is no $h$ to
+                    average over, and the age factor of the prior is left out (constant
+                    across types) rather than evaluated at a placeholder
     """
     id1: np.ndarray
     id2: np.ndarray
@@ -119,6 +122,7 @@ class PairData:
     hist: tuple
     window: tuple
     n_people: int
+    ages_known: bool = True
 
     @property
     def n(self):
@@ -168,13 +172,13 @@ class PairData:
             hist = (grid, cnt / cnt.sum())
             window = (lo - 0.5, hi + 0.5)
         else:
-            hist = (np.array([0.0]), np.array([1.0]))
+            hist = (np.array([0.0]), np.array([1.0]))     # placeholder; ages_known False
             window = (-np.inf, np.inf)
         n_people = len(inp.universe['iid']) if inp.universe is not None else len(iid)
         return cls(id1=id1, id2=id2, row1=row1, row2=row2, stats=st, b1=by[row1], b2=by[row2],
                    sex1=sex[row1], sex2=sex[row2], extra_var=bsd[row1] ** 2 + bsd[row2] ** 2,
                    key=profile, profile=ep, kind=kind, hist=hist, window=window,
-                   n_people=n_people)
+                   n_people=n_people, ages_known=bool(yrs.size))
 
     def subset(self, rows):
         """A PairData of some rows."""
@@ -183,7 +187,8 @@ class PairData:
                                                   'sex1', 'sex2', 'extra_var')}
         return PairData(stats={s: v[rows] for s, v in self.stats.items()}, key=self.key,
                         profile=self.profile, kind=self.kind, hist=self.hist,
-                        window=self.window, n_people=self.n_people, **kw)
+                        window=self.window, n_people=self.n_people,
+                        ages_known=self.ages_known, **kw)
 
 
 def type_space(lib, d_max):
@@ -534,8 +539,9 @@ def member_log_weights(pd, code, lib, ages):
     unk = np.full(pd.n, -1, dtype=np.int8)
     acc = [[] for _ in range(M)]
     for m, cols in mm:
-        s = math.log(P.n_relatives(m, ages.family)) - math.log(len(cols)) + \
-            ages.log_density_pairs(m, pd.b1, pd.b2, unk, unk, pd.extra_var, pd.hist)
+        s = np.full(pd.n, math.log(P.n_relatives(m, ages.family)) - math.log(len(cols)))
+        if pd.ages_known:                # else the members' expected counts alone
+            s = s + ages.log_density_pairs(m, pd.b1, pd.b2, unk, unk, pd.extra_var, pd.hist)
         s = np.where(np.isfinite(s), s, -np.inf)
         for k in cols:
             acc[k].append(s)
@@ -570,13 +576,17 @@ def mix_class_columns(L, pd, codes, lib, ages, member_ll):
 
 def prior_matrix(pd, codes, ages):
     """(n, K) $\\log N_R + \\log g_R(\\Delta)$ per row and code ('UN': 0), with missing ages
-    averaged over the cohort's birth years."""
+    averaged over the cohort's birth years.  When nobody in the cohort has a birth year
+    (`PairData.ages_known` False) there is no distribution to average over and the age factor
+    is left out: $\\log N_R$ alone."""
     out = np.zeros((pd.n, len(codes)))
     for q, c in enumerate(codes):
         if c == T.UNRELATED:
             continue
-        lg = ages.log_density_pairs(c, pd.b1, pd.b2, pd.sex1, pd.sex2, pd.extra_var, pd.hist)
-        out[:, q] = math.log(P.n_relatives(c, ages.family)) + lg
+        out[:, q] = math.log(P.n_relatives(c, ages.family))
+        if pd.ages_known:
+            out[:, q] += ages.log_density_pairs(c, pd.b1, pd.b2, pd.sex1, pd.sex2,
+                                                pd.extra_var, pd.hist)
     return out
 
 

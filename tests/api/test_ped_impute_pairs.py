@@ -298,6 +298,29 @@ def test_type_split_within_degree_two():
         assert abs(exp - obs) < 4 * math.sqrt(obs) + 0.1 * obs, (c, exp, obs)
 
 
+def test_cohort_without_birth_years_has_no_age_factor():
+    """With no birth year in the cohort the age factor is left out (not evaluated at a
+    placeholder gap of 0, which ruled out parent-offspring): the prior is
+    $\\log r_d + \\log e_R + \\log N_R$ normalized, and parent-offspring pairs are found."""
+    _, truth, inp0, lib = _fitted()
+    ind = {k: v for k, v in inp0.individuals.items() if k != 'birth_year'}
+    inp = S.PedInput(individuals=ind, pair_summary=inp0.pair_summary,
+                     profiles=inp0.profiles).validate()
+    res = Pa.infer_pairs(inp, d_max=4)
+    assert not res.data.ages_known
+    sp = res.params
+    ref = np.array([math.log(sp.rates[Le.group_of(c)]) + math.log(sp.enrich.get(c, 1.0))
+                    + (0.0 if c == T.UNRELATED else math.log(P.n_relatives(c, sp.family)))
+                    for c in res.codes])
+    ref = ref - np.log(np.exp(ref - ref.max()).sum()) - ref.max()
+    assert np.allclose(res.logprior, ref[None, :])
+    q = [res.codes.index(c) for c in ('u1v0a1', 'u0v1a1')]
+    po = np.isin(truth, ['u1v0a1', 'u0v1a1'])
+    assert po.sum() > 50 and res.post[po][:, q].sum(axis=1).mean() > 0.95
+    # the two orientations are equally likely without ages
+    assert np.allclose(res.post[po][:, q[0]], res.post[po][:, q[1]], atol=0.02)
+
+
 def test_user_values_are_kept():
     rng = np.random.default_rng(3)
     lib = L.load('king_kin')

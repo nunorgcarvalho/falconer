@@ -110,8 +110,8 @@ using $(K^{-1})_{ii}=1/(1-R_i^2)$, with $R_i^2$ the squared multiple correlation
 genotype with its relatives' genotypes. In words, $\theta^\perp$ is the odds that the relatives
 predict the proband. The rows of Table A1 are special cases. Validity requires
 $(K^{-1})_{ii}\le2$, Mendel's bound: relatives can explain at most half of the proband's genotype
-variance. With a pedigree this always holds; it matters for realized kinship
-([pedimpute_input.md](pedimpute_input.md)).
+variance. With a pedigree this always holds. Realized mode uses realized kinship only between
+genotyped full sibs, with its own bound and repairs ([pedimpute_input.md](pedimpute_input.md)).
 
 ## Soft membership from pair probabilities
 
@@ -136,6 +136,8 @@ first target ids in `repair_targets`):
 - `tau2_clipped`: $s^\top w>\mathrm{Var}(T)$ after repair; $\tau^2$ set to 0.
 
 With pedImpute input the counts should be zero, so a nonzero count is a bug report.
+In realized mode the counts also include `mendel_bound` and `ill_conditioned`, the repairs of
+noisy realized moments ([pedimpute_input.md](pedimpute_input.md#realized-kinship-kinshiprealized)).
 
 ## `lin_*` in `best`
 

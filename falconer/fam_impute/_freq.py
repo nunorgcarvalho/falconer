@@ -7,8 +7,9 @@
 
 Both are *uniform*: mu does not depend on the individual, so the engine decodes genotypes
 centered by mu_j and a missing call (centered value 0) is filled with 2 p, never p
-(falconer.fam_impute._fill).  A model that is not uniform (the PC mean of task FI-4) sets
-`uniform = False` and implements the two hooks documented on `MeanModel`.
+(falconer.fam_impute._fill).  A model that is not uniform (the PC mean, `MeanModel.pc`, in
+_pcfreq.py) sets `uniform = False` and implements `apply_centered`, documented on
+`MeanModel`.
 
 Sites without a usable frequency (nobody called, or a given frequency that is NaN or outside
 [0, 1]) are `invalid`: the engine returns NaN for them.  Monomorphic sites (p = 0 or 1) are
@@ -93,6 +94,16 @@ class MeanModel:
         return cls('pop', freq, nobs)
 
     @classmethod
+    def pc(cls, geno, sites, fam, **options):
+        """The ancestry-specific mean of the PC model (design 5.6; falconer.fam_impute.
+        _pcfreq): a per-variant regression on PCs of the unrelated individuals, shrunk, with
+        the latent parents' scores from the shrunk ancestry model.  `geno` is a genotype
+        source in any falconer form, `fam` the FamilyGraph; options as
+        `PCMeanModel.fit` (pcs, n_pcs, max_pcs, unrelated, missing, shrink, ...)."""
+        from ._pcfreq import PCMeanModel
+        return PCMeanModel.fit(geno, sites, fam, **options)
+
+    @classmethod
     def given(cls, freq, sites, n_snps):
         """External frequencies, `freq` holding one entry per SNP of the genotype input
         (n_snps); the requested `sites` are picked from it."""
@@ -103,12 +114,16 @@ class MeanModel:
         return cls('given', f[np.asarray(sites, dtype=np.int64)])
 
 
-def make_mean_model(mean, freq, src, sites, freq_rows=None, n_threads=1):
+def make_mean_model(mean, freq, src, sites, freq_rows=None, n_threads=1, *, fam=None, pcs=None,
+                    options=None, log=None):
     """The MeanModel of a run: `mean` is None (-> 'given' when freq is passed, else 'pop'),
-    'pop', 'given' or a MeanModel instance."""
+    'pop', 'given', 'pc' (the PC model, which needs `fam`, takes the given `pcs` and `options`
+    of MeanModel.pc) or a MeanModel instance."""
     if isinstance(mean, MeanModel):
         if mean.m != len(sites):
             raise ValueError('the mean model has %d sites, the run %d' % (mean.m, len(sites)))
+        if fam is not None and getattr(mean, 'kind', None) == 'pc':
+            mean.check_graph(fam)
         return mean
     if mean is None:
         mean = 'given' if freq is not None else 'pop'
@@ -121,5 +136,10 @@ def make_mean_model(mean, freq, src, sites, freq_rows=None, n_threads=1):
             raise ValueError("mean='given' needs freq")
         return MeanModel.given(freq, sites, src.m)
     if mean == 'pc':
-        raise NotImplementedError("mean='pc' (ancestry-specific means) comes with task FI-4")
+        if freq is not None:
+            raise ValueError("freq is given: it cannot be combined with mean='pc'")
+        if fam is None:
+            raise ValueError("mean='pc' needs the family graph")
+        return MeanModel.pc(src, sites, fam, pcs=pcs, n_threads=n_threads, log=log,
+                            **dict(options or {}))
     raise ValueError("mean must be 'pop', 'given' or a MeanModel, got %r" % (mean,))

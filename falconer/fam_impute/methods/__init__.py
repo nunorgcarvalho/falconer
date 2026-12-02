@@ -49,5 +49,13 @@ each side (clamped to the chromosome run, which `split_chrom` makes the block li
 `read(rows, sl)` for whole-run reads.  A method whose coverage depends on the run's inputs
 overrides `run_covers(fam, probands, ctx)`.
 
-Examples: observed.py and freq.py in this directory.
+Under the PC mean (`MeanModel.pc`, `_pcfreq.py`) no linear method needs to change: the mean of a
+target is the mean of its probands' parents, taken from the graph, and mu_l of every genotype
+row from the model.  A method whose targets are not the parents of its probands (or that wants
+other parents' ancestry, as uaf_pc does) sets `plan.mean_design = (D_mother, D_father)`, two
+(n_targets, K+1) design arrays (`PCMeanModel.parent_design`, `lone_design`).  A method that
+needs the PC mean lists the run token 'pcs' in `requires`; the engine then builds it when the
+run's mean is not set.  See freq_pc.py.
+
+Examples: observed.py, freq.py and freq_pc.py in this directory.
 """

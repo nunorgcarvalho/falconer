@@ -63,6 +63,9 @@ class Glaive(Method):
     def __init__(self, key=None, **params):
         super().__init__(key, **params)
         self.options['degree'] = _degree(self.options['degree'])
+        if self.options['mean'] == 'pc':
+            # the engine builds the PC mean (FI-4) when a method asks for the 'pcs' token
+            self.requires = frozenset(self.requires | {'pcs'})
 
     @property
     def label(self):
@@ -84,7 +87,7 @@ class Glaive(Method):
         return out
 
     def plan(self, ctx):
-        pcm = getattr(ctx.mean, 'n_pcs', 0) > 0 if ctx.mean is not None else None
+        pcm = getattr(ctx.mean, 'kind', None) == 'pc' if ctx.mean is not None else None
         if self.options['mean'] == 'pc' and pcm is False:
             raise ValueError("glaive:mean=pc needs the run's PC mean model (impute(..., "
                              "mean='pc'), task FI-4)")
@@ -93,6 +96,9 @@ class Glaive(Method):
                              "'glaive:mean=pc'")
         kw = dict(degree=self.options['degree'], max_component=self.options['max_component'])
         if isinstance(ctx.fam, FamilyEnsemble):
+            if self.options['mean'] == 'pc':
+                raise NotImplementedError("glaive:mean=pc on a FamilyEnsemble (the mean parent "
+                                          "differs between member pedigrees)")
             return mixture_plan(ctx.fam, ctx.probands, key=self.label, **kw)
         return covariance_plan(ctx.fam, ctx.probands, key=self.label,
                                decompose=self.options['decompose'], **kw)

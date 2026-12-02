@@ -170,7 +170,7 @@ def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None, ibd
 def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, freq_rows=None,
            sites=None, block_snps=None, out=None, dtype='float32', n_threads=1, log=None,
            ids=None, bim=None, ibd=None, phased=None, pcs=None, chrom=None, pos=None, cm=None,
-           kinship='expected', per_parent=False, betas=None, store=True):
+           kinship='expected', per_parent=False, betas=None, store=True, mean_options=None):
     """Impute the parental sums of probands from their family (design 10.1).
 
     geno      genotypes as in falconer.grm.build: a falconer.geno.Bed, a (packed, n) tuple,
@@ -183,8 +183,9 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     targets   the probands: None or 'parents' (every genotyped node with a known parent),
               genotype rows, or a boolean mask over the rows
     freq      (m,) external frequencies of A1, one per SNP of geno (mean='given')
-    mean      None (given if freq else 'pop'), 'pop' (in-sample over `freq_rows`), 'given', or
-              a MeanModel
+    mean      None (given if freq else 'pop'; 'pc' when a method requires the 'pcs' token, e.g.
+              uaf_pc), 'pop' (in-sample over `freq_rows`), 'given', 'pc' (the PC mean: see
+              falconer.fam_impute._pcfreq), or a MeanModel (e.g. MeanModel.pc(...))
     freq_rows rows the in-sample frequencies are computed over (default: all rows of geno)
     sites     SNP indices to impute (default all); the result's `sites`
     block_snps  SNPs per block (default: sized to about 128 MB of working blocks, see the
@@ -198,7 +199,8 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     log       callable taking one line
     ids, bim  DataFrames with FID/IID (one row per genotype row) and the source .bim, for the
               v1 files; taken from a Bed when not given
-    ibd, phased, pcs, chrom, pos, cm   inputs of block methods and the PC mean.  `chrom`
+    ibd, phased, pcs, chrom, pos, cm   inputs of block methods and the PC mean (`pcs`: one row
+              per genotype row, the PC mean's given scores).  `chrom`
               (labels), `pos` (bp) and `cm` are (m,) arrays with one entry per SNP of geno
               (indexed like `sites`); a Bed supplies chrom and pos from its .bim when they
               are not given.  `ibd` and `phased` are the `snipar` method's inputs (see
@@ -213,6 +215,8 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
               methods (design section 7, `_gv`)
     store     False: do not keep the imputed values, only the genetic values (needs betas); the
               result's `par_sum` is then a NaN placeholder and no fileset is written
+    mean_options  dict of options of the PC mean (n_pcs, max_pcs, unrelated, missing, shrink,
+              ...: MeanModel.pc) when it is built here
 
     Probands that no method covers get NaN and `source == ''`.  Returns a FamImputeResult."""
     t_start = time.time()
@@ -255,7 +259,12 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         raise ValueError('proband rows up to %d are outside the family graph (%d genotype rows): '
                          'build it with n_rows=%d' % (probands[-1], fam.n_rows, src.n))
     n = int(probands.size)
-    mu = make_mean_model(mean, freq, src, sites, freq_rows, nt)
+    casc = resolve(method)
+    if mean is None and freq is None and any(
+            'pcs' in m.requires for m in (casc.methods if isinstance(casc, Cascade) else [casc])):
+        mean = 'pc'
+    mu = make_mean_model(mean, freq, src, sites, freq_rows, nt, fam=fam, pcs=pcs,
+                         options=mean_options, log=say)
     if src.bim is not None:
         if chrom is None and 'CHR' in src.bim:
             chrom = src.bim['CHR'].to_numpy()
@@ -263,7 +272,6 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             pos = src.bim['BP'].to_numpy()
     ctx = Context(fam, probands, mu, src.n, sites, {'kinship': kinship, 'n_threads': nt}, ibd,
                   phased, pcs, chrom, pos, cm, say)
-    casc = resolve(method)
     items, assign, ms = _build_plans(casc, ctx, probands, say)
     timing = {'plan': time.time() - t0}
     n_unc = int((assign < 0).sum())
@@ -379,7 +387,7 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         Y.fill(np.nan)
         for gi, (stk, tcols) in enumerate(groups):
             r = stk.rows.size
-            if r == 0:
+            if r == 0 and mu.uniform:
                 Y[:, tcols] = (mub[:, None] * stk.scale[None, :]).astype(np.float32)
                 continue
             if fused[gi] is not None:
@@ -387,7 +395,7 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
                 fused[gi].apply(src, cols, mub, Y, nt)
                 t_app += time.time() - ta
                 continue
-            D = buf[:b * r].reshape(b, r)
+            D = buf[:b * r].reshape(b, r) if r else np.empty((b, 0), dtype=np.float32)
             ta = time.time()
             if stk.mode == 'centered' and not mu.uniform:
                 tb = ta

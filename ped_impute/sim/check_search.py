@@ -66,7 +66,7 @@ def _run_check(b):
     out = {'block': b, 'n_people': de.stats['n_people'], 'n_uncertain': de.stats['n_uncertain'],
            'residual': de.residual, 'exhaustive_approximate': ex.approximate,
            'n_default': de.n_pedigrees, 'n_exhaustive': ex.n_pedigrees}
-    out['dev_default_exhaustive'] = max((float(np.abs(de.pair_post[k] - ex.pair_post[k]).max())
+    out['dev_default_exhaustive'] = max((float(np.abs(de.pair_post_kept[k] - ex.pair_post_kept[k]).max())
                                          for k in ex.pair_post), default=0.0)
     try:
         en = Se.enumerate_block(L2, res, b, rows=r, max_combos=_G['max_combos'])
@@ -81,10 +81,10 @@ def _run_check(b):
                 'max_dscore': max((abs((ka[k] - lse_a) - (kc[k] - lse_c)) for k in ka
                                    if k in kc), default=0.0),
                 'dev_exhaustive_enumeration': max(
-                    (float(np.abs(ex.pair_post[k] - en.pair_post[k]).max())
+                    (float(np.abs(ex.pair_post_kept[k] - en.pair_post_kept[k]).max())
                      for k in en.pair_post), default=0.0),
                 'dev_default_enumeration': max(
-                    (float(np.abs(de.pair_post[k] - en.pair_post[k]).max())
+                    (float(np.abs(de.pair_post_kept[k] - en.pair_post_kept[k]).max())
                      for k in en.pair_post), default=0.0)})
     return out
 

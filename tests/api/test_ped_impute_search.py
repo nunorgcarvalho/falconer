@@ -199,10 +199,10 @@ def test_search_equals_enumeration():
         assert set(a) == set(c), (len(a), len(c))
         assert max(abs(a[k] - c[k]) for k in a) < 1e-8
         for r in en.pair_post:
-            assert np.allclose(ex.pair_post[r], en.pair_post[r], atol=1e-10)
+            assert np.allclose(ex.pair_post_kept[r], en.pair_post_kept[r], atol=1e-10)
         # the default search keeps what matters: its marginals are within the residual
         de = Se.search_block(L2, res, b, eps_cand=eps)
-        dev = max(np.abs(de.pair_post[r] - en.pair_post[r]).max() for r in en.pair_post)
+        dev = max(np.abs(de.pair_post_kept[r] - en.pair_post_kept[r]).max() for r in en.pair_post)
         assert dev <= de.residual + 1e-9
 
 

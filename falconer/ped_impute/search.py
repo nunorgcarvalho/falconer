@@ -821,7 +821,11 @@ class BlockResult:
     residual    estimated mass outside the kept pedigrees (fraction of the total)
     approximate True when a limit (beam, max_expand, time) was hit
     pair_post   {layer-1 row: (K,) probabilities over `PairResult.codes`, in the row's
-                orientation} for every listed pair inside the block
+                orientation} for every listed pair inside the block: the marginal over the
+                kept pedigrees, with the residual mass r described by the layer-1 posterior,
+                $(1 - r)\,P_{\text{kept}} + r\,P_{\text{layer 1}}$ (a block whose search
+                ran out falls back toward layer 1, and no type has probability 0)
+    pair_post_kept   the same over the kept pedigrees only
     unlisted    {(a, b): {code: p}} for pairs with no row that some kept pedigree relates
     stats       search counts: n_people, n_uncertain, expanded, generated, deduplicated,
                 complete, kept, pruned_beam, seconds
@@ -834,6 +838,7 @@ class BlockResult:
     pair_post: dict
     unlisted: dict
     stats: dict
+    pair_post_kept: dict = None
 
     @property
     def n_pedigrees(self):
@@ -880,14 +885,16 @@ def _assemble(M, completes, residual_lse, approximate, stats, delta):
             if k not in M.rows_of:
                 d = unl.setdefault(k, {})
                 d[m] = d.get(m, 0.0) + p
-    pair_post = {}
+    kept_post, pair_post = {}, {}
     for key, rs in M.rows_of.items():
         for r in rs:
-            pair_post[r] = acc[key] if M.first_lower[r] else acc[key][M.rev_idx]
+            kp = acc[key] if M.first_lower[r] else acc[key][M.rev_idx]
+            kept_post[r] = kp
+            pair_post[r] = (1.0 - residual) * kp + residual * M.res.post[r]
     stats = dict(stats, kept=len(kept))
     return BlockResult(block=M.block, reps=M.reps, hypotheses=hyps, residual=residual,
                        approximate=approximate, pair_post=pair_post, unlisted=unl,
-                       stats=stats)
+                       stats=stats, pair_post_kept=kept_post)
 
 
 def _block_rows(L2, res):

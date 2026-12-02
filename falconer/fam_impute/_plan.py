@@ -261,8 +261,9 @@ def node_entries(fam, nodes, weight):
     """Weight entries of graph nodes on genotype rows: for each position i of `nodes` (a
     node index, or -1 for none, which gets no entry), its genotype rows with `weight[i]`
     split equally among them (an MZ group is one node with several rows: its genotype is
-    their mean; a missing member call is filled with mu, not dropped).  A latent node has no
-    rows and no entry.  Returns (index into `nodes`, genotype rows, weights)."""
+    the mean of its *called* members; the equal split is right when all are called and the
+    engine corrects it per SNP otherwise, see `attach_mz`).  A latent node has no rows and no
+    entry.  Returns (index into `nodes`, genotype rows, weights)."""
     nodes = np.asarray(nodes, dtype=np.int64).reshape(-1)
     weight = np.broadcast_to(np.asarray(weight, dtype=np.float64), nodes.shape)
     ok = nodes >= 0
@@ -300,13 +301,18 @@ class Stacked:
     scale    (t,) float32 per-target stored scale
     mode     'centered' or 'renormalized'
     offset   (K + 1,) first stacked target of each plan
-    plans    the plans, in stacking order"""
+    plans    the plans, in stacking order
+    W0, mz   set by `attach_mz` (None until then): W0 is W without the entries of MZ groups
+             and `mz` an `MZGroups` (None when no target holds a whole MZ group); W itself
+             stays the all-called linear form, which the non-uniform mean models apply"""
     rows: np.ndarray
     W: sp.csr_matrix
     scale: np.ndarray
     mode: str
     offset: np.ndarray
     plans: list
+    W0: object = None
+    mz: object = None
 
 
 def stack_plans(plans):
@@ -331,3 +337,124 @@ def stack_plans(plans):
     W = sp.csr_matrix(W, dtype=np.float32)
     return Stacked(rows=union, W=W, scale=np.concatenate(scale).astype(np.float32), mode=mode,
                    offset=np.array(offset, dtype=np.int64), plans=plans)
+
+
+# ---- MZ groups: the mean of the called members ----------------------------------------------
+
+@dataclass
+class MZGroups:
+    """The MZ groups held by a stacked group's targets.  A twin group is one node whose
+    genotype is the mean of its *called* members' genotypes (the mean model's 2p when none is
+    called); `node_entries` splits the node's weight w over its member rows, which is right
+    when all are called, so the engine applies each held group separately: target t's value is
+    (the sum over non-group entries, in W's order) plus, for each of its groups in order, the
+    group's weight times the mean of the called members' values (nothing when none is called).
+
+    target   (G,) stacked target of each group, sorted (then by node)
+    weight   (G,) float32 the group's whole weight (the sum of its members' entries)
+    members  (G, kmax) int64 columns of W (indices into the stacked `rows`), -1 padded
+    k        (G,) int64 number of members
+    rank     list over q of the (distinct-target) group indices that are the q-th group of
+             their target, so a vectorized pass keeps each target's order of additions
+    tptr     (t + 1,) first group of each target"""
+    target: np.ndarray
+    weight: np.ndarray
+    members: np.ndarray
+    k: np.ndarray
+    rank: list
+    tptr: np.ndarray
+
+
+def attach_mz(stk, fam):
+    """Set `stk.W0` and `stk.mz` for the MZ groups of the graph `fam` (see `MZGroups`).
+
+    A group counts for a target when W holds all of its members' rows there with one weight
+    (what `node_entries` writes); a partial or unequal set of entries is left in W0 as it is.
+    Without such a group W0 is W, so non-MZ runs are untouched."""
+    W = stk.W.tocsr()
+    stk.W0, stk.mz = W, None
+    cnt = np.diff(fam.member_indptr)
+    if not (cnt > 1).any() or not stk.rows.size or not W.nnz:
+        return stk
+    node_of_row = np.full(fam.n_rows, -1, dtype=np.int64)
+    for v in np.flatnonzero(cnt > 1):
+        node_of_row[fam.member_rows[fam.member_indptr[v]:fam.member_indptr[v + 1]]] = v
+    colnode = node_of_row[stk.rows]
+    t = W.shape[0]
+    e_row = np.repeat(np.arange(t, dtype=np.int64), np.diff(W.indptr))
+    e_node = colnode[W.indices]
+    pos = np.flatnonzero(e_node >= 0)
+    if not pos.size:
+        return stk
+    order = pos[np.lexsort((W.indices[pos], e_node[pos], e_row[pos]))]
+    key_r, key_n = e_row[order], e_node[order]
+    new = np.ones(order.size, dtype=bool)
+    new[1:] = (key_r[1:] != key_r[:-1]) | (key_n[1:] != key_n[:-1])
+    starts = np.flatnonzero(new)
+    ends = np.append(starts[1:], order.size)
+    kk = cnt[key_n[starts]]
+    data = W.data
+    g_r, g_w, g_mem = [], [], []
+    drop = np.zeros(W.nnz, dtype=bool)
+    for s0, e0, k0 in zip(starts, ends, kk):
+        ent = order[s0:e0]
+        if e0 - s0 != k0 or not np.all(data[ent] == data[ent[0]]):
+            continue
+        drop[ent] = True
+        g_r.append(key_r[s0])
+        g_w.append(float(data[ent].astype(np.float64).sum()))
+        g_mem.append(W.indices[ent])
+    if not g_r:
+        return stk
+    G = len(g_r)
+    members = np.full((G, max(len(x) for x in g_mem)), -1, dtype=np.int64)
+    for i, x in enumerate(g_mem):
+        members[i, :x.size] = x
+    g_r = np.asarray(g_r, dtype=np.int64)
+    tptr = np.concatenate([[0], np.cumsum(np.bincount(g_r, minlength=t))])
+    within = np.arange(G) - tptr[g_r]
+    rank = [np.flatnonzero(within == q) for q in range(int(within.max()) + 1)]
+    stk.mz = MZGroups(target=g_r, weight=np.asarray(g_w, dtype=np.float32), members=members,
+                      k=np.array([x.size for x in g_mem], dtype=np.int64), rank=rank, tptr=tptr)
+    keep = ~drop
+    indptr = np.concatenate([[0], np.cumsum(np.bincount(e_row[keep], minlength=t))])
+    stk.W0 = sp.csr_matrix((W.data[keep], W.indices[keep], indptr), shape=W.shape)
+    return stk
+
+
+def mz_add(mz, Z, D, O, cnt=None):
+    """Add the MZ groups' terms to Z, the (b, t) float32 product of W0 with the block.
+
+    D (b, r) float32 values of the stacked rows (centered, or raw dosages; a missing call is
+    0 in both); O (b, r) float32, 1 where called.  The term of a group is weight * (sum of
+    its called members' values / number called), 0 when none is called, added to its target
+    in the group order.  With `cnt` (the (b, t) called weight of the renormalized form) the
+    weight of each group with a called member is added there too."""
+    f0 = np.float32(0.0)
+    for gi in mz.rank:
+        tg = mz.target[gi]
+        b = D.shape[0]
+        s = np.zeros((b, gi.size), dtype=np.float32)
+        n = np.zeros((b, gi.size), dtype=np.float32)
+        kg = mz.k[gi]
+        for j in range(int(kg.max())):
+            sel = np.flatnonzero(kg > j)
+            cj = mz.members[gi[sel], j]
+            s[:, sel] += D[:, cj]
+            n[:, sel] += O[:, cj]
+        w = mz.weight[gi][None, :]
+        with np.errstate(divide='ignore', invalid='ignore'):
+            term = np.where(n > 0, w * (s / n), f0).astype(np.float32)
+        Z[:, tg] += term
+        if cnt is not None:
+            cnt[:, tg] += np.where(n > 0, w, f0).astype(np.float32)
+    return Z
+
+
+def mz_all_missing(mz, M):
+    """(b, G) bool: every member of the group is missing; M (b, r) is 1 where missing."""
+    out = np.zeros((M.shape[0], mz.target.size), dtype=np.int64)
+    for j in range(mz.members.shape[1]):
+        ok = mz.k > j
+        out[:, ok] += (M[:, mz.members[ok, j]] > 0)
+    return out == mz.k[None, :]

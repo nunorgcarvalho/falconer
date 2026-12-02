@@ -107,6 +107,28 @@ def test_bit_for_bit_with_numpy():
                         assert (r.source == ref.source).all()
 
 
+def test_mz_groups_kernel_equals_numpy():
+    """MZ groups average their called members only (design 5.4); the kernel's group terms equal
+    the NumPy path bit for bit, in both modes, with the `filled_cells` count (a group is filled
+    only when no member is called)."""
+    from falconer.fam_impute import _plan
+    fam, G, p = fixture(0.3, seed=7)
+    assert (np.diff(fam.member_indptr) > 1).any(), 'the fixture has no MZ group'
+    # the plans of the run hold whole MZ groups
+    pl = fi.plan(fam, 'glaive')
+    stk = _plan.attach_mz(_plan.stack_plans([pl]), fam)
+    assert stk.mz is not None and stk.mz.target.size > 0
+    bed = Bed.from_dosage(G)
+    for method in (CENTERED, LIN_BLUP, LIN_EQUAL, MIXED, 'observed'):
+        with _kernel.use_fused(False):
+            ref = fi.impute(bed, fam, method, freq=p, block_snps=M, n_threads=1)
+        for w, nt in ((1, 1), (9, 2), (M, 3)):
+            with Counter() as c:
+                r = fi.impute(bed, fam, method, freq=p, block_snps=w, n_threads=nt)
+            assert c.n > 0 and same(r, ref), (method, w, nt)
+            assert r.diagnostics['filled_cells'] == ref.diagnostics['filled_cells']
+
+
 def test_in_sample_frequencies_and_sites():
     """mean='pop' (in-sample frequencies), a sites subset and an invalid frequency."""
     fam, G, p = fixture(0.15, seed=3)

@@ -1,10 +1,23 @@
 """fam_impute: imputation of non-genotyped relatives' genotypes in families (design:
 notes/fam_impute/fam_impute_design.md).
 
-So far (task FI-1a) the data structures: `FamilyGraph` (the family input, with MZ groups
-collapsed and int8 sex), kinship, Meuwissen-Luo inbreeding and Henderson's A^-1 on the
-pedigree DAG (`_kinship`), and the result records `FamImputeResult` and `NodeImputeResult`.
-The methods, the engine and `impute()` come with the later tasks.
+Data structures (task FI-1a): `FamilyGraph` (the family input, MZ groups collapsed, int8 sex),
+kinship, Meuwissen-Luo inbreeding and Henderson's A^-1 on the pedigree DAG (`_kinship`), and
+the result records `FamImputeResult` and `NodeImputeResult`.
+
+Machinery (task FI-1b), for the method authors (FI-2 lin, FI-3a glaive, FI-4 PC frequencies,
+FI-5 snipar):
+  * `Method`, `register`, `register_cascade`, `methods`: the registry (`_registry`): a method
+    is a class in falconer/fam_impute/methods/<name>.py, registered under its keys, declaring
+    coverage by tokens (`requires`) and, for a linear method, building a `LinearPlan`;
+  * `LinearPlan`, `stack_plans`, `parent_moments`, `node_entries`, `assemble`: the sparse
+    weight matrix and accuracies a linear method returns (`_plan`);
+  * `impute`, `plan`: the streaming engine and the plan-only entry (`_engine`), over genotypes
+    in any falconer form;
+  * `MeanModel` (`_freq`): population ('pop', 'given') means; the expected-value fill
+    (2 p, never p) is in `_fill`;
+  * `read_v1`, `write_v1`: the `fam_impute.v1` fileset (`_sink`);
+  * methods so far: `observed`, `af_pop`, `uaf_pop`.
 
 Sex is int8 in popstatgensim's coding (0 female, 1 male, -1 unknown), shared with
 falconer.ped_impute; `sex_from_plink` and `sex_from_ukb` convert file codes."""
@@ -13,5 +26,19 @@ from ._kinship import (inbreeding, kinship, kinship_matrix, a_inverse,  # noqa: 
                        degree_of_kinship)
 from ._result import (FamImputeResult, NodeImputeResult, STATUS_OBSERVED,  # noqa: F401
                       STATUS_IMPUTED, STATUS_NONE)
+from ._plan import (LinearPlan, BlockPlan, stack_plans, parent_moments, accuracy,  # noqa: F401
+                    node_entries, assemble)
+from ._freq import MeanModel  # noqa: F401
+from ._registry import (Method, Context, Coverage, Cascade, register, register_cascade,  # noqa: F401
+                        resolve, GRAPH_TOKENS, RUN_TOKENS)
+from . import _registry
+from ._sink import read_v1, write_v1, FixedPointView, encode_u16, decode_u16  # noqa: F401
+from ._engine import impute, plan, Block  # noqa: F401
+from . import _fill  # noqa: F401
+# Import the method modules now (they register themselves), THEN bind `methods`: importing the
+# subpackage `methods` sets the attribute `fam_impute.methods` to the module, and the registry
+# listing `methods()` (design 10.1) must be the name that survives.
+_registry._load_builtin()
+methods = _registry.methods
 from ..ped_impute.schema import (SEX_FEMALE, SEX_MALE, SEX_UNKNOWN,  # noqa: F401
                                  sex_from_plink, sex_from_ukb)

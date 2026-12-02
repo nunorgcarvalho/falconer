@@ -58,6 +58,7 @@ class FamImputeResult(Result):
     theta, theta_perp, tau2
                     (t,) float per target: accuracy, identifying accuracy and posterior
                     variance of the mean parent T (sigma^2 units); NaN for block methods
+    target_ids      (t,) str name of each target (e.g. the couple), or None
     oriented        (n_o,) bool, False where the data cannot tell which parent is the mother
                     (pedImpute's unoriented couples); None = all oriented
     pcov            block-diagonal posterior covariance over targets (scipy CSR, sigma^2
@@ -89,6 +90,7 @@ class FamImputeResult(Result):
     target_mother: np.ndarray = field(default=None, repr=False)
     target_father: np.ndarray = field(default=None, repr=False)
     oriented: np.ndarray = field(default=None, repr=False)
+    target_ids: np.ndarray = field(default=None, repr=False)
     pcov: object = field(default=None, repr=False)
     n_obs_alleles: np.ndarray = field(default=None, repr=False)
     gv: np.ndarray = field(default=None, repr=False)
@@ -99,7 +101,7 @@ class FamImputeResult(Result):
 
     _dict_exclude = ('individuals', 'sites', 'target', 'target_par_sum', 'target_mother',
                      'target_father', 'parent_status', 'mother_row', 'father_row', 'source',
-                     'theta', 'theta_perp', 'tau2', 'oriented', 'pcov', 'n_obs_alleles', 'gv',
+                     'theta', 'theta_perp', 'tau2', 'oriented', 'target_ids', 'pcov', 'n_obs_alleles', 'gv',
                      'gv_var', '_views')
 
     def __post_init__(self):
@@ -128,6 +130,10 @@ class FamImputeResult(Result):
             setattr(self, name, _rows_1d(getattr(self, name), name, t, np.float64))
         if self.oriented is not None:
             self.oriented = _rows_1d(self.oriented, 'oriented', n, bool)
+        if self.target_ids is not None:
+            self.target_ids = np.asarray(self.target_ids).astype(str).reshape(-1)
+            if self.target_ids.size != t:
+                raise ValueError('target_ids must have %d entries' % t)
         for name in ('n_obs_alleles',):
             _check_2d(getattr(self, name), name, n, m)
         for name in ('gv', 'gv_var'):

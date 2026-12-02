@@ -126,13 +126,25 @@ def pair_posterior(T, code, f, ratio=None):
     whatever f.  f is kept inside (0, 1): at f = 0 or 1 the core's closed forms give their
     limits, which this reproduces, where the enumeration at the bound would call the data
     impossible; except the core's ratio formulas (`ratio`, by code), which give NaN there."""
+    f = np.asarray(f, dtype=np.float64)
+    if f.ndim and f.size == f.shape[-1] and np.ndim(code) == f.ndim and f.size > 1:
+        # one frequency per SNP (the pooled case): tabulate every code over the SNPs, then gather
+        nc = T.shape[1]
+        fv = f.reshape(-1)
+        mu_t, var_t, ok_t = _posterior(T, np.arange(nc)[:, None], fv[None, :], ratio)
+        j = np.broadcast_to(np.arange(fv.size), np.shape(code))
+        return mu_t[code, j], var_t[code, j], ok_t[code, j]
+    return _posterior(T, code, f, ratio)
+
+
+def _posterior(T, code, f, ratio):
     B, A1, A2 = _evaluate(T, code, np.clip(f, 1e-6, 1 - 1e-6))
     ok = B > 0
     if ratio is not None:
         edge = (f <= 0) | (f >= 1)
         if np.any(edge):
             B0 = _evaluate(T, code, f)[0]
-            ok &= ~(edge & ratio[code] & ~(B0 > 0))
+            ok = ok & ~(edge & ratio[code] & ~(B0 > 0))
     Bs = np.where(B > 0, B, 1.0)
     mu = A1 / Bs
     return mu, np.maximum(A2 / Bs - mu * mu, 0.0), ok
@@ -263,7 +275,7 @@ def _possible(child, parent):
 def _sib_branch(gI, gJ, in0, in1, in2, selfs, f32, fdbl, gk, mk, use_backup, phased):
     """No-parent (offspring-only) imputation of S = 2h: (S, V, D), each (F, b), NaN = none.
     `selfs` is a list of (mask, g) of IBD2 self pairs; `phased` (flags, ph1, ph2) or None."""
-    F, b = f32.shape
+    F, b = gk.shape[0], gk.shape[2]
     S = np.full((F, b), np.nan)
     V = np.full((F, b), np.nan)
     D = np.zeros((F, b))
@@ -343,7 +355,7 @@ def _par_branch(gp, gI, gJ, in0, in1, in2, selfs, fm32, fdbl, gk, mk, use_backup
     """One-parent imputation of the missing parent M where the parent's call is present:
     (M, V, D), (F, b), NaN = none.  `selfs` list of (mask, g, kid index array or int);
     `phased` (sib flags (F,P,4,b), po flags (F,k,4,b), ph (F,k,b,2), I, J) or None."""
-    F, b = fm32.shape
+    F, b = gk.shape[0], gk.shape[2]
     M = np.full((F, b), np.nan)
     V = np.full((F, b), np.nan)
     D = np.zeros((F, b))
@@ -478,7 +490,8 @@ def block_posterior(fams, G, freqs, ibd, pos, *, core=None, PH=None, mate=None,
         gk = Gc[kids]                                            # (F, k, b)
         mk = gk == NAN_INT
         g0 = np.where(mk, 0, gk)
-        fk = freqs[core][None, :].repeat(Fk, 0) if freqs.ndim == 1 else freqs[kids][:, :, core].mean(1)
+        # one row (broadcast over the families) when the frequency is one per SNP
+        fk = freqs[core][None, :] if freqs.ndim == 1 else freqs[kids][:, :, core].mean(1)
         fk32 = fk.astype(np.float32).astype(np.float64)
         st = st_all[gr['pid']] if I.size else np.zeros((Fk, 0, b), dtype=np.int8)
         gI, gJ = g0[:, I], g0[:, J]
@@ -513,7 +526,7 @@ def block_posterior(fams, G, freqs, ibd, pos, *, core=None, PH=None, mate=None,
             fm = np.full(fk.shape, np.nan)
         else:
             mate = np.asarray(mate, dtype=np.float64)
-            fm = (mate[core][None, :].repeat(Fk, 0) if mate.ndim == 1 else mate[prow][:, core])
+            fm = mate[core][None, :] if mate.ndim == 1 else mate[prow][:, core]
         fp = freqs[core][None, :] if freqs.ndim == 1 else freqs[prow][:, core]
         fm = np.where(np.isfinite(fm), fm, 2 * fk - fp)
         fm = np.clip(fm, 0.0, 1.0)

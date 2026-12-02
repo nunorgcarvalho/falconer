@@ -19,14 +19,26 @@ about sides, but two relatives say whether they are on the same haplotype.  Alon
 chromosome a hidden state $z(x) \in \{0, 1\}$ (which index is the first side's haplotype) flips
 at switch errors, a Poisson process of rate $\rho$ per cM, so between observations $d$ cM apart
 it stays with probability $(1 + e^{-2\rho d})/2$.  A segment of relative $j$ at $x$ reports
-index $o = z(x) \oplus g_j$ with probability $1 - \delta$ ($g_j \in \{0, 1\}$ the side of $j$
+index $o = z(x) \oplus g_j$ with probability $1 - \delta$ (only the parts of $j$'s segments
+that no other candidate relative shares are observations: a relative's descendant shares
+inside the relative's own sharing, and those copies would agree whatever the pedigree) ($g_j \in \{0, 1\}$ the side of $j$
 under $H$).  The term is
 
 $$\log P(o_{\text{all sided}} \mid g) - \sum_j \log P(o_j),$$
 
 the forward algorithm over all of $i$'s sided relatives' segments together, minus each
 relative's own: the cross-relative information only.  It depends on the grouping alone, not
-on which parent is which, so mirror images of unoriented couples score the same.  The
+on which parent is which, so mirror images of unoriented couples score the same.  Every
+hypothesis of a block is scored on the same relatives of $i$: those that some kept hypothesis
+makes sided.  A hypothesis that leaves one of them unrelated (or beyond the types it
+represents) does not say which side its sharing is on, and such a relative takes the side that
+fits best (a profile over its side); one related to $i$ through both parents is independent of
+the others' phase.  So the term never rewards relating: a distant relative through one parent
+has its sharing on one haplotype too, and a hypothesis that calls it close gains nothing for
+that; the term only costs hypotheses whose sides the phase contradicts.  (Summing a free
+relative's side with probability one half each was tried: it charges every hypothesis
+$\log 2$ per relative it leaves unrelated, which in simulated blocks moved mass to pedigrees
+that over-relate distant relatives through one parent.)  The
 single-relative part ($j$'s segments all on one haplotype of $i$ or not) is PONDEROSA's
 haplotype score, task C3, which can use `side_loglik`.
 
@@ -36,7 +48,9 @@ same as, one of $(i, k)$: for example through $i$'s maternal grandmother and mat
 grandfather) can never share with $i$ at the same place, since at every locus $i$'s haplotype
 from that parent came through one line only.  An overlap of their sharing longer than
 `overlap_tol_cm` under such an $H$ costs $\log \varepsilon_{\text{ov}}$ (caller error and
-sharing through other lines).  The term is conservative: nothing is credited when no overlap
+sharing through other lines).  With phase, two relatives that share with $i$ at one place on
+$i$'s two different haplotypes are on different sides, and an $H$ that puts them on one side
+(with nested lines) costs the same.  The term is conservative: nothing is credited when no overlap
 is seen.
 
 **Sibships (CREST, DRUID).**  For a relative $X$ of a full sibship $S$ of $k \ge 2$ members of
@@ -91,6 +105,8 @@ __all__ = ['MultiwayParams', 'Multiway', 'BlockEvidence', 'SibshipLibrary', 'Str
 DEFAULT_SEARCH_DELTA = math.log(1e6)
 PSI_FLOOR = 0.1             # psi is scored on log(max(psi, PSI_FLOOR))
 PSI_DF = 8                  # degrees of freedom of the Student-t of log psi
+MIN_PIECE_CM = 2.0          # shortest exclusive piece of a segment used as a phase observation
+MAX_FREE = 10               # free relatives summed over in the side term (the most observed)
 TERMS = ('side', 'overlap', 'sibship')
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'library_data')
 _UN, _CX = T.UNRELATED, T.COMPLEX
@@ -205,6 +221,26 @@ class SibshipLibrary:
         return float(lr - (special.logsumexp(mix) - math.log(len(mix))))
 
 
+def _subtract(a, b):
+    """Interval set a minus interval set b (both sorted and disjoint)."""
+    out_c, out_s, out_e = [], [], []
+    j = 0
+    cb, sb, eb = b
+    for c, s0, e0 in zip(*a):
+        cur = s0
+        while j < cb.size and (cb[j] < c or (cb[j] == c and eb[j] <= cur)):
+            j += 1
+        k = j
+        while k < cb.size and cb[k] == c and sb[k] < e0:
+            if sb[k] > cur:
+                out_c.append(c), out_s.append(cur), out_e.append(sb[k])
+            cur = max(cur, eb[k])
+            k += 1
+        if cur < e0:
+            out_c.append(c), out_s.append(cur), out_e.append(e0)
+    return (np.array(out_c, np.int64), np.array(out_s), np.array(out_e))
+
+
 def _raw_degree(code):
     u, v, a = T.parse_code(code)
     return T.degree_of_kinship(a * 0.5 ** (u + v + 1))
@@ -288,7 +324,8 @@ class Structure:
                 if code in (_UN, _CX):
                     continue
                 self.rel[(a, b)] = code
-                self.rel[(b, a)] = T.reverse(code)
+                u, v, aa = T.parse_code(code)
+                self.rel[(b, a)] = T.type_code(v, u, aa)
                 Ra, Rb = ty.routes(node[a]), ty.routes(node[b])
                 common = set(Ra) & set(Rb)
                 mrca = frozenset(c for c in common
@@ -378,7 +415,8 @@ class BlockEvidence:
         self.sibs = sibships(P0)
         self._obs = {}          # (a, b) -> (chrom, pos, hap of a) of segments >= min_side_cm
         self._marg = {}         # (a, b) -> {chrom: log marginal}
-        self._joint = {}        # (a, grouping) -> term
+        self._joint = {}        # (a, fixed sides, free relatives) -> term
+        self._cand = None       # focal -> candidate relatives of the side term (`prepare`)
         self._ovl = {}          # (a, b, c) -> overlap above tolerance?
         self._sib = {}          # (sibship, x, code) -> term
         self._psi = {}          # (sibship, x) -> (psi, k)
@@ -396,16 +434,43 @@ class BlockEvidence:
             self._cov[k] = iv
         return iv
 
+    def _segs_long(self, a, b):
+        """(chrom, start, end, haplotype of a) of the segments of (a, b) at least min_side_cm
+        long."""
+        s = self.mw.index.pair(self.ids[a], self.ids[b])
+        ok = s.length_cm >= self.p.min_side_cm
+        return s.chrom[ok], s.start[ok], s.end[ok], s.hap_x[ok]
+
     def observations(self, a, b):
-        """(chrom, midpoint, haplotype of a) of the segments of (a, b) at least min_side_cm
-        long, sorted."""
+        """(chrom, midpoint, haplotype of a) of the phase observations of relative b of focal
+        person a, sorted: the parts of their segments (at least min_side_cm long) that no
+        other candidate relative of a (`prepare`) shares, at least MIN_PIECE_CM long.  A
+        relative's descendant shares with a only inside the relative's own sharing, so these
+        are physically distinct pieces of a's genome, whose haplotype indices agree by chance
+        alone when the relatives are on unrelated sides; where two relatives overlap, the
+        overlap term reads it."""
         k = (a, b)
         o = self._obs.get(k)
         if o is None:
-            s = self.mw.index.pair(self.ids[a], self.ids[b])
-            ok = s.length_cm >= self.p.min_side_cm
-            mid = 0.5 * (s.start[ok] + s.end[ok])
-            o = (s.chrom[ok], mid, s.hap_x[ok])
+            c, st, en, h = self._segs_long(a, b)
+            others = [x for x in (self._cand or {}).get(a, []) if x != b]
+            if others and c.size:
+                oc = G.union(*[np.concatenate(v) for v in zip(*[
+                    (self._segs_long(a, x)[:3]) for x in others])])
+                pc, ps, pe, ph = [], [], [], []
+                for q in range(c.size):
+                    one = (c[q:q + 1], st[q:q + 1], en[q:q + 1])
+                    rest = _subtract(one, oc)
+                    for cc, s0, e0 in zip(*rest):
+                        if e0 - s0 >= MIN_PIECE_CM:
+                            pc.append(cc), ps.append(s0), pe.append(e0), ph.append(h[q])
+                c = np.array(pc, np.int64)
+                mid = 0.5 * (np.array(ps) + np.array(pe))
+                h = np.array(ph, np.int64)
+            else:
+                mid = 0.5 * (st + en)
+            order = np.lexsort((mid, c))
+            o = (c[order], mid[order], h[order])
             self._obs[k] = o
         return o
 
@@ -422,46 +487,102 @@ class BlockEvidence:
 
     # -- terms --------------------------------------------------------------------------------
 
+    def prepare(self, structures):
+        """Fix each focal person's candidate relatives for the side term: every relative that
+        some hypothesis (`structures`, one per kept hypothesis) makes sided, with segments
+        long enough to observe.  Hypotheses are then scored on the same relatives (module
+        notes); `rescore_block` calls it."""
+        cand = {}
+        for st in structures:
+            for (a, b), s in st.side.items():
+                if s >= 0:
+                    cand.setdefault(a, set()).add(b)
+        self._cand = {a: sorted(b for b in v if self._segs_long(a, b)[0].size)
+                      for a, v in cand.items()}
+        self._obs, self._marg, self._joint = {}, {}, {}
+
     def side_term(self, st):
-        """Sum over focal people of the side term (module notes)."""
+        """Sum over focal people of the side term (module notes).  Each focal person's
+        candidate relatives (`prepare`; without it, those sided under this hypothesis) are
+        sided under the hypothesis (their side fixed), related through both parents (left
+        out: independent of the phase of the others), or unrelated under it (free: the side
+        that fits best)."""
         if not self.mw.phased:
             return 0.0
         tot = 0.0
         for a in range(self.n):
             mo = int(st.mother[a])
-            rel = [(b, st.side[(a, b)]) for b in range(self.n) if b != a
-                   and st.side.get((a, b), -1) >= 0 and self.observations(a, b)[0].size]
-            if len(rel) < 2:
+            if self._cand is not None:
+                R = self._cand.get(a, [])
+            else:
+                R = [b for b in range(self.n) if b != a and st.side.get((a, b), -1) >= 0
+                     and self._segs_long(a, b)[0].size]
+            fixed, free = [], []
+            for b in R:
+                s_ = st.side.get((a, b), -1)
+                if s_ >= 0:
+                    fixed.append((b, 0 if s_ == mo else 1))
+                elif (a, b) not in st.rel:
+                    free.append(b)
+            if len(fixed) + len(free) < 2:
                 continue
-            g = sorted((b, 0 if s == mo else 1) for b, s in rel)
-            if g[0][1] == 1:
-                g = [(b, 1 - x) for b, x in g]
-            key = (a, tuple(g))
+            if len(free) > MAX_FREE:
+                free = sorted(free, key=lambda b: -self.observations(a, b)[0].size)[:MAX_FREE]
+                free.sort()
+            if fixed and fixed[0][1] == 1:
+                fixed = [(b, 1 - x) for b, x in fixed]
+            key = (a, tuple(fixed), tuple(free))
             v = self._joint.get(key)
             if v is None:
-                v = self._side_term(a, g)
+                v = self._side_term(a, fixed, free)
                 self._joint[key] = v
             tot += v
         return tot
 
-    def _side_term(self, a, g):
-        cs, xs, os_, bs = [], [], [], []
-        for b, side in g:
-            c, x, h = self.observations(a, b)
-            cs.append(c), xs.append(x), os_.append(h ^ side), bs.append(b)
-        c = np.concatenate(cs)
-        x = np.concatenate(xs)
-        o = np.concatenate(os_)
-        out = 0.0
+    def _side_term(self, a, fixed, free):
+        rel = [b for b, _ in fixed] + list(free)
+        nf = len(free)
+        # groupings: fixed sides, every assignment of the free relatives
+        Gm = np.zeros((2 ** nf, len(rel)), dtype=np.int64)
+        for q, (b, g) in enumerate(fixed):
+            Gm[:, q] = g
+        if nf:
+            bits = (np.arange(2 ** nf)[:, None] >> np.arange(nf)[None, :]) & 1
+            Gm[:, len(fixed):] = bits
+        obs = [self.observations(a, b) for b in rel]
+        c = np.concatenate([o[0] for o in obs])
+        x = np.concatenate([o[1] for o in obs])
+        h = np.concatenate([o[2] for o in obs])
+        who = np.concatenate([np.full(o[0].size, q, np.int64) for q, o in enumerate(obs)])
+        e = float(self.p.seg_error)
+        le, l1 = math.log(e), math.log1p(-e)
+        rho = float(self.p.switch_per_cm)
+        tot = np.zeros(Gm.shape[0])
+        marg = 0.0
         for ch in np.unique(c).tolist():
             k = np.flatnonzero(c == ch)
-            who = [b for b, cc in zip(bs, cs) if (cc == ch).any()]
-            if len(who) < 2:
+            present = np.unique(who[k])
+            if present.size < 2:
                 continue
             k = k[np.argsort(x[k], kind='stable')]
-            out += side_loglik(x[k], o[k], self.p.seg_error, self.p.switch_per_cm)
-            out -= sum(self._marginal(a, b)[ch] for b in who)
-        return out
+            a0 = a1 = None
+            prev = None
+            for q in k.tolist():
+                o = h[q] ^ Gm[:, who[q]]             # the index the hidden state must take
+                e0 = np.where(o == 0, l1, le)
+                e1 = np.where(o == 1, l1, le)
+                if a0 is None:
+                    a0, a1 = math.log(0.5) + e0, math.log(0.5) + e1
+                else:
+                    if rho > 0:
+                        st_ = 0.5 * (1.0 + math.exp(-2.0 * rho * (x[q] - prev)))
+                        ls, lf = math.log(st_), (math.log1p(-st_) if st_ < 1 else -np.inf)
+                        a0, a1 = np.logaddexp(a0 + ls, a1 + lf), np.logaddexp(a1 + ls, a0 + lf)
+                    a0, a1 = a0 + e0, a1 + e1
+                prev = x[q]
+            tot += np.logaddexp(a0, a1)
+            marg += sum(self._marginal(a, rel[j])[ch] for j in present.tolist())
+        return float(tot.max() - marg)
 
     def overlap_term(self, st):
         """log eps for every (focal, relative, relative) triple whose relatives are on the same
@@ -473,11 +594,31 @@ class BlockEvidence:
             for i in range(len(rel)):
                 for j in range(i + 1, len(rel)):
                     b, c = rel[i], rel[j]
-                    if st.side[(a, b)] != st.side[(a, c)] or st.nested(a, b, c):
+                    if st.side[(a, b)] != st.side[(a, c)]:
                         continue
-                    if self._overlaps(a, b, c):
+                    if not st.nested(a, b, c):
+                        if self._overlaps(a, b, c):
+                            tot += le
+                    elif self.mw.phased and self._overlaps_other_hap(a, b, c):
                         tot += le
         return tot
+
+    def _overlaps_other_hap(self, a, b, c):
+        """Do b and c share with a at one place on a's two different haplotypes (phased)?
+        Then they are on different sides of a."""
+        k = (a, min(b, c), max(b, c), 'h')
+        v = self._ovl.get(k)
+        if v is None:
+            v = False
+            sb, sc = self._segs_long(a, b), self._segs_long(a, c)
+            for hb in (0, 1):
+                mb, mc = sb[3] == hb, sc[3] == 1 - hb
+                iv = G.intersect(G.union(sb[0][mb], sb[1][mb], sb[2][mb]),
+                                 G.union(sc[0][mc], sc[1][mc], sc[2][mc]))
+                if iv[0].size and (iv[2] - iv[1]).max() > self.p.overlap_tol_cm:
+                    v = True
+            self._ovl[k] = v
+        return v
 
     def _overlaps(self, a, b, c):
         k = (a, min(b, c), max(b, c))
@@ -552,8 +693,11 @@ def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, tempera
     M = Se._Model(L2, res, br.block, rows, temperature=temperature, eps_cand=eps_cand)
     w = weights or {}
     states, terms = [], []
-    for h in br.hypotheses:
-        st = (structures or {}).get(id(h.partition)) or Structure(h.partition)
+    sts = [(structures or {}).get(id(h.partition)) or Structure(h.partition)
+           for h in br.hypotheses]
+    if ev is not None:
+        ev.prepare(sts)
+    for h, st in zip(br.hypotheses, sts):
         tv = ev.terms(h.partition, st)[0] if ev is not None else {}
         x = sum(w.get(k, 1.0) * v for k, v in tv.items())
         rel = {k: c for k, c in st.rel.items() if k[0] < k[1]}

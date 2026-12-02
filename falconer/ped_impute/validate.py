@@ -94,8 +94,9 @@ def truth_classes(truth, d_max):
 def scored_truth(truth, d_max):
     """`truth_classes` with complex ('CX') pairs assigned by their pedigree kinship: degree
     4 to `d_max` to that degree class, anything more distant to 'UN', and a close complex
-    pair left as 'CX' (not scored)."""
-    tc = truth_classes(truth, d_max)
+    pair left as 'CX' (not scored).  An object array, so that a class longer than the
+    codes of a small input is not truncated."""
+    tc = truth_classes(truth, d_max).astype(object)
     kin = np.asarray(truth['kinship'])
     for q in np.flatnonzero(tc == 'CX'):
         d = T.degree_of_kinship(kin[q])

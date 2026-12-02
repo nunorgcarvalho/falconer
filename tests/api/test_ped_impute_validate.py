@@ -182,6 +182,13 @@ def test_layer_figures():
         assert os.path.getsize(made[name]) > 5000, name
 
 
+def test_scored_truth_keeps_long_classes():
+    # a complex pair scored by its kinship into a degree class, among short codes only
+    t = {'code': np.array(['CX', 'UN']), 'degree': np.array([-1, -1]),
+         'kinship': np.array([2.0 ** -5, 0.0])}
+    assert V.scored_truth(t, 6).tolist() == ['deg4', 'UN']
+
+
 if __name__ == '__main__':
     test_metrics_calibrated_and_overconfident()
     test_confusion_rows_and_columns()
@@ -190,4 +197,5 @@ if __name__ == '__main__':
     test_compare_layers_by_type()
     test_group_probs_and_mix()
     test_layer_figures()
+    test_scored_truth_keeps_long_classes()
     print('ok')

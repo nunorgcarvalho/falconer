@@ -249,7 +249,7 @@ def figures(work, size=None):
         fig, axs = plt.subplots(1, 3, figsize=(9.5, 3.2), sharey=True)
         for ax, m in zip(axs, ms):
             for i, w in enumerate(('blup', 'equal')):
-                q = sl[sl.method == '%s[%s]' % (m, w)].set_index('cls')['value']
+                q = sl[sl.method == '%s[%s]' % (m, w)].groupby('cls')['value'].mean()
                 cols = [c for c in CLASSES if c in q.index and np.isfinite(q[c])]
                 ax.plot(range(len(cols)), q[cols].values, 'o', color=C[i], ms=6,
                         label='%s weights' % w)
@@ -259,7 +259,8 @@ def figures(work, size=None):
             _style(ax)
         axs[0].set_ylabel('slope of truth on estimate (1 = calibrated)')
         axs[0].legend(loc='lower left')
-        fig.suptitle('S1: calibration of lin by family configuration', fontsize=10, weight='bold')
+        fig.suptitle('S1: calibration of lin by family configuration', fontsize=10, weight='bold',
+                     y=1.04)
         save(fig, 'lin_slope_by_class')
 
     # 4. ancestry bias (S2): pooled vs PC frequencies
@@ -283,7 +284,8 @@ def figures(work, size=None):
                           'S2x': 'S2x: F = 0.05, migration'}[sc])
             _style(ax)
         axs[0].set_ylabel('ancestry bias of the parental sum\n(share of the true deme difference)')
-        axs[0].legend(loc='lower left')
+        h, l = axs[0].get_legend_handles_labels()
+        fig.legend(h, l, loc='lower center', ncol=2, bbox_to_anchor=(0.5, -0.18))
         save(fig, 'ancestry_bias')
 
     # 5. RDR: method minus oracle, with and without the P correction
@@ -336,8 +338,12 @@ def figures(work, size=None):
                               'fs_po': 'sibs recorded as parent-offspring',
                               'cousin': 'spurious cousin link'}[k], fontsize=9)
                 _style(ax)
-            axs[0].set_ylabel('MSE / Var(T), affected probands')
-            axs[0].legend(loc='upper left')
+            for ax in axs:
+                ax.set_yscale('log')
+                ax.axhline(0.5, color=INK2, lw=1, ls='--')
+            axs[0].set_ylabel('MSE / Var(T), affected probands (log)\n(dashed: lone proband, 0.5)')
+            h, l = axs[0].get_legend_handles_labels()
+            fig.legend(h, l, loc='lower center', ncol=2, bbox_to_anchor=(0.5, -0.18))
             save(fig, 'pedigree_errors')
 
     # 7. cost
@@ -360,9 +366,10 @@ def figures(work, size=None):
     if len(cv):
         fig, ax = plt.subplots(figsize=(4.6, 3.4))
         for i, m in enumerate(('glaive', 'lin_leq3[blup]', 'uaf_pop')):
-            q = cv[cv.method == m].sort_values('cls')
+            q = cv[cv.method == m].groupby('cls')['value'].mean().sort_index()
             if len(q):
-                ax.plot([float(s[4:]) for s in q.cls], q.value, '-o', color=C[i], lw=2, ms=5, label=m)
+                ax.plot([float(s[4:]) for s in q.index], q.values, '-o', color=C[i], lw=2, ms=5,
+                        label=m)
         ax.axhline(0.95, color=INK2, lw=1, ls='--')
         ax.set_xlabel('minor allele frequency bin (lower edge)')
         ax.set_ylabel(r'share of errors within $\pm1.96\sqrt{\tau^2}$')

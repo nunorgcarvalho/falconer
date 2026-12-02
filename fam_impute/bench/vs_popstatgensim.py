@@ -943,7 +943,7 @@ def run_variant(sim, pop_key, variant, size, seed, threads, methods, log):
                                             _fmt(_pooled(pp['acc'], np.flatnonzero(pp['acc']['n'] > 0)))))
         del res, pp
     # arbitrary nodes: latent grandparents and masked genotyped sibs (base of rm only)
-    if variant == 'base' and pop_key == 'rm':
+    if variant == 'base' and pop_key == 'rm' and SIZES[size]['n_nodes_test'] > 0:
         node_rows(sim, packed, n, size, seed, threads, emitter, log)
     return rows_out
 
@@ -1098,6 +1098,7 @@ def main(argv=None):
         p.add_argument('--m', type=int, default=None, help='SNPs (overrides the size)')
         p.add_argument('--force', action='store_true')
         p.add_argument('--tag', default='', help='suffix of the rows file (partial method sets)')
+        p.add_argument('--no-nodes', action='store_true', help='skip the impute_nodes test')
         if name == 'run':
             p.add_argument('--pop', required=True, choices=sorted(POPS))
             p.add_argument('--variants', default='base')
@@ -1110,6 +1111,8 @@ def main(argv=None):
         if name == 'figures':
             p.add_argument('--size', default=None)
     a = ap.parse_args(argv)
+    if getattr(a, 'no_nodes', False):
+        SIZES[a.size] = dict(SIZES[a.size], n_nodes_test=0)
     if getattr(a, 'm', None) and a.cmd in ('run', 'suite'):
         SIZES[a.size] = dict(SIZES[a.size], m=a.m)
     if a.cmd == 'run':

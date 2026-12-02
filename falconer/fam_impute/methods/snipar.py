@@ -64,6 +64,10 @@ The frequencies are the run's mean model (pooled, in-sample or `freq=`).  The re
 diagnostics[<label>] holds the core's per-SNP statistics (`ratio_ibd0` is approximate with more
 than one thread; the imputed values are deterministic).
 
+`snipar_pc` (end of this module) is the same core on PC frequencies (task FI-8).  In a cascade
+(`best`) the SNPs this method leaves NaN are filled by the next method that covers the proband
+(`fill_nan`; see the engine and `best`).
+
 Limitations.  A genotyped parent who is an MZ group is represented by her smallest row.  A
 parent with children by several partners is one row in several families (mate_freqs is one
 value per SNP).  The per-SNP `n_obs_alleles` is not returned.

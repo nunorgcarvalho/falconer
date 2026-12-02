@@ -362,6 +362,36 @@ def test_best_uses_the_pc_mean_only_when_asked_and_only_for_the_fallbacks():
     assert not np.allclose(np.asarray(r.par_sum)[lone], np.asarray(up.par_sum)[lone], atol=1e-3)
 
 
+@needs_fork
+def test_best_packed_input_with_the_pc_mean_uses_the_kernel_for_the_pooled_group():
+    """Packed genotypes, PC mean present: the population-mean methods (glaive here, for the
+    mixed probands) run through the fused kernel, uaf_pc through the PC hook, and the values equal
+    the dense run's."""
+    from falconer import fam_impute as fi_
+    from falconer.fam_impute import _kernel
+    from falconer.geno import Bed
+    sim, graph = fixture(seed=14, m=100)
+    segs = holey_segments(sim)
+    pcs = np.random.default_rng(7).normal(size=(sim['G'].shape[0], 2))
+    kw = dict(freq=None, pcs=pcs, mean_options=dict(n_pcs=2), block_snps=40)
+    dense = run(sim, graph, 'best', segs, **kw)
+    calls = []
+    real = _kernel.Fused.apply
+
+    def spy(self, *a, **k):
+        calls.append(self.mode)
+        return real(self, *a, **k)
+
+    packed = Bed.from_dosage(sim['G'])
+    with mock.patch.object(_kernel.Fused, 'apply', spy):
+        r = fi_.impute(packed, graph, 'best', targets=sim['kids'], pos=sim['pos'],
+                       chrom=sim['chrom'], cm=sim['cm'], ibd=ts.seg_arrays(segs), **kw)
+    assert len(calls) > 0 and set(calls) <= {'centered'}
+    assert np.array_equal(r.source, dense.source)
+    assert np.allclose(np.asarray(r.par_sum, dtype=np.float64),
+                       np.asarray(dense.par_sum, dtype=np.float64), atol=1e-4)
+
+
 def test_best_is_registered_with_h2ests_order():
     keys = {m['key']: m for m in fi.methods()}
     assert keys['best']['kind'] == 'cascade'

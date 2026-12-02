@@ -22,7 +22,11 @@ FI-5 snipar):
   * `read_v1`, `write_v1`: the `fam_impute.v1` fileset (`_sink`);
   * methods so far: `observed`, `af_pop`, `uaf_pop`, `af_pc`, `uaf_pc`, and `snipar` (task
     FI-5: block method on the snipar fork's `snipar.imputation.arrays`; needs the fork, see
-    methods/snipar.py).
+    methods/snipar.py,
+    `snipar_pc` (FI-8: the same core on PC frequencies, the one-parent mate's through the fork's
+    `mate_freqs`, backup on) and the `best` cascade (FI-8, methods/best.py: h2est's order; in a
+    cascade a block method's NaN SNPs are filled per SNP by the next covering method and the
+    probands marked 'snipar+glaive').
 
 Gaussian engine, covariance form (task FI-3a): `glaive` (methods/gaussian.py) on
 `_gaussian.covariance_plan` (per-group conditional-Gaussian solves, theta, theta_perp and its

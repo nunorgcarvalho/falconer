@@ -242,8 +242,14 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             stk = stack_plans([p for p, _ in ps])
             tcols = np.concatenate([np.arange(o, o + p.n_targets) for p, o in ps])
             groups.append((stk, tcols))
+    pcov = None
     if any(p.pcov is not None for _, p, _ in lin):
-        say('note: pcov is not assembled in this version')
+        # block-diagonal over the plans' targets (none for block methods, uncovered)
+        blocks = [sp.csr_matrix(p.pcov) if getattr(p, 'pcov', None) is not None
+                  else sp.csr_matrix((p.n_targets, p.n_targets)) for _, _, p in items]
+        if n_unc:
+            blocks.append(sp.csr_matrix((1, 1)))
+        pcov = sp.block_diag(blocks, format='csr')
 
     # block size
     r_max = max([g[0].rows.size for g in groups] + [p.rows.size for _, p, _ in blk] + [1])
@@ -357,7 +363,7 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         method=label, individuals=probands, sites=sites, target=target, target_par_sum=view,
         parent_status=status, mother_row=pp.mother_row, father_row=pp.father_row,
         source=source.astype(str), theta=theta, theta_perp=theta_perp, tau2=tau2,
-        target_ids=tid.astype(str), n_rows=src.n, options=options)
+        target_ids=tid.astype(str), pcov=pcov, n_rows=src.n, options=options)
     res.messages, res.timing, res.diagnostics = msgs, timing, diag
     if out is not None:
         write_v1(res, str(out), bim=bim, ids=ids, skip_array=True)

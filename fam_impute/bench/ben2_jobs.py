@@ -72,7 +72,7 @@ def lines(group, work):
         for pop in ('bn05', 'mig05', 'bn05_sparse', 'mig05_sparse'):
             for s in (1, 2, 3):
                 out.append('python3 %s run --pop %s --size medium --seed %d --work %s/pc '
-                           '--threads 4 --draws 20 --reml-draws 6 --reml-timeout 600'
+                           '--threads 4 --draws 20 --reml-draws 6 --reml-timeout 90'
                            % (P, pop, s, work))
     else:
         raise SystemExit('unknown group %r' % group)

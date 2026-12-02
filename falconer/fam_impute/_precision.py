@@ -114,16 +114,12 @@ def _symbolic(B):
 
 def _tree_depth(parent):
     """Depth of each node of a forest whose parents have larger indices (0 at a root)."""
-    n = parent.size
-    depth = np.zeros(n, dtype=np.int64)
     par = parent.tolist()
-    dl = [0] * n
-    for j in range(n - 1, -1, -1):
-        p = par[j]
-        if p >= 0:
-            dl[j] = dl[p] + 1
-    depth[:] = dl
-    return depth
+    depth = [0] * len(par)
+    for j in range(len(par) - 1, -1, -1):
+        if par[j] >= 0:
+            depth[j] = depth[par[j]] + 1
+    return np.asarray(depth, dtype=np.int64)
 
 
 def _takahashi(parent, indptr, indices, lval, d):

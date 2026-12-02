@@ -28,6 +28,7 @@ import numpy as np
 
 from .._ensemble import FamilyEnsemble, mixture_plan
 from .._gaussian import MAX_COMPONENT, covariance_plan
+from .._precision import precision_plan
 from .._registry import Coverage, Method, register
 
 
@@ -110,7 +111,6 @@ class Glaive(Method):
                              "'glaive:mean=pc'")
         kw = dict(degree=self.options['degree'], max_component=self.options['max_component'])
         if self.options['form'] == 'precision':
-            from .._precision import precision_plan
             if isinstance(ctx.fam, FamilyEnsemble):
                 raise NotImplementedError('glaive:form=precision on a FamilyEnsemble')
             return precision_plan(ctx.fam, ctx.probands, key=self.label)

@@ -418,6 +418,13 @@ def test_degree_class_is_an_age_weighted_mixture_of_members():
     L1 = Pa.loglik_matrix(pd, codes, lib, None, bg, ages=ag)
     S0 = Pa.prior_matrix(pd, codes, ag)
     assert np.allclose(L0[:, 3], L1[:, 3])
+    # the switch off gives the library's equal weights
+    sp = Le.SampleParams(rates={}, enrich={}, ages=ag.params, family=fm,
+                         nuisance=dict(lib.nuisance), background=bg)
+    Loff, Lm = Le._loglik(pd, codes, lib, sp, ag, age_weighted=False)
+    assert not Lm and np.allclose(Loff, np.where(np.isfinite(L0), L0, -1e6))
+    Lon, Lm = Le._loglik(pd, codes, lib, sp, ag)
+    assert sorted(Lm) == [0, 1, 2] and np.allclose(Lon, np.where(np.isfinite(L1), L1, -1e6))
     for q, c in enumerate(codes[:3]):
         mem, Lm = lib.member_loglik(pd.stats, c)
         unk = np.full(n, -1, dtype=np.int8)

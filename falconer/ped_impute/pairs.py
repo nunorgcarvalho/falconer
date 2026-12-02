@@ -689,7 +689,7 @@ def _library_rule(rule):
 
 
 def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, library=None,
-                n_iter=30, tol=1e-6, verbose=False):
+                n_iter=30, tol=1e-6, verbose=False, age_weighted_classes=True):
     """Layer-1 pair posteriors with the sample's parameters learned by EM.
 
     Parameters
@@ -710,6 +710,10 @@ def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, libra
         'nuisance': {...}, 'background': {...}}.
     library : Library, optional
         Default `library.load(profile)`.
+    age_weighted_classes : bool
+        Score each degree class as the mixture of its member types weighted by their expected
+        counts and the pair's birth-year gap (default; see the module notes); False uses the
+        library's equal weights over members, independent of the gap.
 
     Returns
     -------
@@ -727,6 +731,7 @@ def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, libra
     if params:
         user.update(params)
     sp, post, L, lp, hist = Le.fit(pd, lib, codes, user=user, learn=learn, n_iter=n_iter,
-                                   tol=tol, d_max=d_max, verbose=verbose)
+                                   tol=tol, d_max=d_max, verbose=verbose,
+                                   age_weighted_classes=age_weighted_classes)
     return PairResult(codes=codes, data=pd, post=post, loglik=L, logprior=lp, params=sp,
                       history=hist, library=lib)

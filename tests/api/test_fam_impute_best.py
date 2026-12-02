@@ -392,6 +392,45 @@ def test_best_packed_input_with_the_pc_mean_uses_the_kernel_for_the_pooled_group
                        np.asarray(dense.par_sum, dtype=np.float64), atol=1e-4)
 
 
+def test_best_on_structure_graphs_expected_and_realized():
+    """`best` on a pedImpute-style `from_structure` graph: glaive and the lin methods go through
+    the structure plans, expected kinship equals the pedigree graph's run, realized kinship runs
+    end to end (every proband covered), with and without the PC mean."""
+    import test_fam_impute_structure as tst
+    mo, fa, sex, row = tst.local_pedigree(11, n0=30, n_gen=4)
+    mo, fa, sex, row, nodes = tst.genotype_subset(mo, fa, sex, row, 3, 0.75, 0.1)
+    fam, sg, fs = tst.both_graphs(mo, fa, sex, row, nodes)
+    rng = np.random.default_rng(1)
+    p = rng.uniform(0.1, 0.9, 60)
+    X = tst.gene_drop(fam, p, rng)
+    G = np.empty((nodes.size, p.size))
+    G[fam.row[fam.row >= 0]] = X[fam.row >= 0]
+    G[rng.random(G.shape) < 0.02] = np.nan
+    rows = np.arange(nodes.size)
+    nd = fam.row_node[rows]
+    targets = rows[(fam.mother[nd] >= 0) & (fam.father[nd] >= 0)]
+    r1 = fi.impute(G, fam, 'best', targets=targets, freq=p, block_snps=25)
+    r2 = fi.impute(G, sg, 'best', targets=targets, freq=p, block_snps=25)
+    assert (r1.source != '').all() and (r2.source != '').all()
+    assert np.array_equal(r1.source, r2.source)
+    assert np.allclose(np.asarray(r1.par_sum, float), np.asarray(r2.par_sum, float), atol=1e-5)
+    assert np.isfinite(np.asarray(r2.par_sum, float)).all()
+    Z = np.where(np.isnan(G), 2 * p, G)
+    Z = (Z - 2 * p) / np.sqrt(2 * p * (1 - p))
+    grm = Z @ Z.T / p.size
+    s2 = fi.FamilyGraph.from_structure(fs, realized=0.25 * (grm + grm.T))
+    r3 = fi.impute(G, s2, 'best', targets=targets, freq=p, kinship='realized', block_snps=25)
+    assert r3.options['kinship'] == 'realized' and (r3.source != '').all()
+    assert np.isfinite(np.asarray(r3.par_sum, float)).all()
+    # with the PC mean: the lone probands use uaf_pc, the relatives-based ones the pooled mean
+    pcs = np.random.default_rng(2).normal(size=(nodes.size, 2))
+    r4 = fi.impute(G, s2, 'best', targets=targets, pcs=pcs,
+                   mean_options=dict(n_pcs=2, unrelated=rows[::2]),
+                   kinship='realized', block_snps=25)
+    assert r4.options['mean_model']['kind'] == 'pc' and (r4.source != '').all()
+    assert np.isfinite(np.asarray(r4.par_sum, float)).all()
+
+
 def test_best_is_registered_with_h2ests_order():
     keys = {m['key']: m for m in fi.methods()}
     assert keys['best']['kind'] == 'cascade'

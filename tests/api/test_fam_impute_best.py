@@ -131,6 +131,9 @@ def test_best_full_coverage_and_mixed_probands_marked():
         assert abs(Pd[tgt[i]] - want) < 1e-9, (Pd[tgt[i]], want)
     lin_t = tgt[(best.source == 'glaive') | (best.source == 'uaf_pop')]
     assert lin_t.size == 0 or not np.isnan(Pd[lin_t]).any()
+    # a BLUP plan without its own pcov (uaf_pop) carries its tau2
+    u = tgt[best.source == 'uaf_pop']
+    assert u.size and np.allclose(Pd[u], best.tau2[u]) and (Pd[u] > 0).all()
     # and the unmixed snipar probands carry snipar's own variance
     pure = (base == 'snipar')
     assert np.allclose(Pd[tgt[pure]], Psn[snp.target[pure]])

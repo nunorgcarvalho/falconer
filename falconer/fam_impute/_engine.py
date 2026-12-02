@@ -200,7 +200,8 @@ def _plan_pdiag(p):
 def _assemble_pcov(items, offsets, aux, aux_rel, n_extra, n_unc, R_s, R_f, R_d, fill_cnt):
     r"""The result's pcov over its target columns, after the pass.
 
-    Block-diagonal over the plans: a linear plan's pcov (zeros without one), a block plan's
+    Block-diagonal over the plans: a linear plan's pcov (without one: its tau2 on the diagonal
+    for a BLUP plan, zeros for equal weights), a block plan's
     accumulated variances on the diagonal (NaN without them), with its optional off-diagonal
     sums.  A block target whose NaN SNPs a cascade's fallback filled (rule r: source column s,
     fallback column f, destination d) mixes the two estimators SNP by SNP, so its variance is
@@ -222,6 +223,10 @@ def _assemble_pcov(items, offsets, aux, aux_rel, n_extra, n_unc, R_s, R_f, R_d, 
             blocks.append(B.tocsr())
         elif getattr(p, 'pcov', None) is not None:
             blocks.append(sp.csr_matrix(p.pcov))
+        elif getattr(p, 'weights', None) != 'equal' and np.isfinite(p.tau2).all():
+            # a BLUP plan without a pcov (lin_*, uaf_*): its tau2 is its posterior variance;
+            # off-diagonal entries unknown (0)
+            blocks.append(sp.diags(np.asarray(p.tau2, dtype=np.float64), format='csr'))
         else:
             blocks.append(sp.csr_matrix((p.n_targets, p.n_targets)))
     if n_extra:

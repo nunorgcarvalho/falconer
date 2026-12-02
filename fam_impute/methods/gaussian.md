@@ -106,15 +106,24 @@ for 10,000 targets. Such cohorts belong on the neighborhood path ([dense_cohorts
 ## MZ twins
 
 A twin group is **one node** in both forms and in `lin_*`: its kinship is that of one person, and
-its genotype is the average over the group's rows (each row gets an equal share of the node's
-weight). Without the collapse, the twins would be read as full sibs (kinship $\tfrac14$ instead of
-$\tfrac12$) and every relative of the pair would be mis-weighted. The result equals the same
-pedigree with one twin removed when both twins are called.
+its genotype is the mean of the group's *called* members' genotypes at each SNP (the mean model's
+$2p$ only when none is called). Without the collapse, the twins would be read as full sibs
+(kinship $\tfrac14$ instead of $\tfrac12$) and every relative of the pair would be mis-weighted.
+The result equals the same pedigree with one twin removed when both twins are called, and also
+when one twin is missing (it then equals the pedigree with only the called twin).
 
-**Missing calls of a twin.** The code fills a missing twin's call with $\mu$ before averaging, so
-with one twin called the node's genotype is $\tfrac12(g_{\rm called}+\mu)$. The design (section 5.4)
-and `FamilyGraph`'s docstring say "the mean of the group's *called* genotypes", which would be
-$g_{\rm called}$. This is a known discrepancy, reported for a decision rather than fixed here.
+**How the engine applies it.** A plan's weights split the node's weight $w$ equally over its
+rows, which is right when all members are called. At a SNP the engine instead adds the group's
+whole weight $w$ times the mean of its called members' values, or nothing (centered mode: the fill
+$2p$) when none is called, and drops the group's entries from the plain sum
+(`_plan.attach_mz`, `mz_add`; the fused C kernel does the same per SNP, bit for bit equal to the
+NumPy path). In renormalized (equal-weight) mode a group with at least one called member adds $w$
+to the called weight, one with none adds nothing. The `filled_cells` count treats a group as
+filled only when no member is called. Non-MZ plans are untouched.
+
+**Limit.** A mean model that applies the weights itself (`MeanModel.apply_centered`, the
+`mean='pc'` model) still uses the equal split with a $\mu$ fill for a missing twin, so with one
+twin missing its node is $\tfrac12(g_{\rm called}+\mu)$ there.
 
 ## Augmented pedigrees from pair types
 

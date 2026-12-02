@@ -28,7 +28,8 @@ weights modes use different sets:
 - **With BLUP weights** a couple has one target. The couple's genotyped children always enter,
   since dropping the most informative relatives never helps, so `eqK` and `leqK` name the
   *further* relatives. `lin_leqK` with BLUP weights is glaive with a degree cap.
-- An MZ twin group is one node, one column of $K_{AA}$ ([gaussian.md](gaussian.md#mz-twins)).
+- An MZ twin group is one node, one column of $K_{AA}$; its genotype is the mean of its called
+  members' ([gaussian.md](gaussian.md#mz-twins)).
 
 **Coverage** follows h2est's tokens. BLUP: the key's token (`FS`: another genotyped child of the
 couple; `deg_eqK`; `deg_leqK`) holds for the proband, and both parents are defined in the graph

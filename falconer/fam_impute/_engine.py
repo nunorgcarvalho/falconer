@@ -42,7 +42,7 @@ from . import _fill
 from . import _gv
 from . import _kernel
 from ._freq import make_mean_model
-from ._plan import stack_plans
+from ._plan import attach_mz, mz_add, mz_all_missing, stack_plans
 from ._registry import Cascade, Context, resolve
 from ._result import FamImputeResult
 from ._sink import ParSumSink, write_v1
@@ -398,7 +398,7 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             ps = [(p, o) for _, p, o in lin
                   if p.mode == mode and bool(getattr(p, 'pooled', False)) == pooled]
             if ps:
-                stk = stack_plans([p for p, _ in ps])
+                stk = attach_mz(stack_plans([p for p, _ in ps]), fam)
                 tcols = np.concatenate([np.arange(o, o + p.n_targets) for p, o in ps])
                 groups.append((stk, tcols, mu.pooled() if pooled else mu))
     pcov = None
@@ -453,7 +453,7 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             if store else _gv.NullSink(m, t_total))
     gvacc = None if betas_m is None else _gv.GVAccumulator(betas_m, sites, mu, t_total)
     need2 = any(g[0].mode == 'renormalized' or any(p.count_filled for p in g[0].plans)
-                for g in groups)
+                or g[0].mz is not None for g in groups)
     fill_cnt = np.zeros(R_s.size, dtype=np.int64)         # SNP cells each rule filled
     ext_s, ext_d = R_s[R_d != R_s], R_d[R_d != R_s]
     # the fused kernel (FI-10) applies a packed, uniform-mean group straight from the 2-bit
@@ -494,7 +494,12 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             elif stk.mode == 'centered':
                 src.decode(stk.rows, cols, _fill.decode_luts(src, mub, 'centered'), D, nt)
                 tb = time.time()
-                Z = np.asarray((stk.W @ D.T).T)
+                Z = np.asarray((stk.W0 @ D.T).T)
+                if stk.mz is not None:
+                    O = buf2[:b * r].reshape(b, r)
+                    src.decode(stk.rows, cols, _fill.decode_luts(src, mub, 'missing'), O, nt)
+                    np.subtract(1.0, O, out=O)          # 1 where called
+                    mz_add(stk.mz, Z, D, O)
                 Z += mub.astype(np.float32)[:, None]
                 Z *= stk.scale[None, :]
             elif not gm.uniform:
@@ -505,8 +510,10 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
                 src.decode(stk.rows, cols, _fill.decode_luts(src, mub, 'missing'), O, nt)
                 np.subtract(1.0, O, out=O)              # 1 where called
                 tb = time.time()
-                num = np.asarray((stk.W @ D.T).T)
-                cnt = np.asarray((stk.W @ O.T).T)
+                num = np.asarray((stk.W0 @ D.T).T)
+                cnt = np.asarray((stk.W0 @ O.T).T)
+                if stk.mz is not None:
+                    mz_add(stk.mz, num, D, O, cnt)
                 with np.errstate(divide='ignore', invalid='ignore'):
                     Z = np.where(cnt > 0, num / cnt, mub.astype(np.float32)[:, None])
                 Z *= stk.scale[None, :]
@@ -516,12 +523,17 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             for k, p in enumerate(stk.plans):
                 if p.count_filled and stk.mode == 'centered':
                     o0, o1 = stk.offset[k], stk.offset[k + 1]
-                    Wp = stk.W[o0:o1]
+                    Wp = stk.W0[o0:o1]
                     Wp = sp.csr_matrix((np.ones_like(Wp.data), Wp.indices, Wp.indptr),
                                        shape=Wp.shape)
                     M = buf2[:b * r].reshape(b, r)
                     src.decode(stk.rows, cols, _fill.decode_luts(src, mub, 'missing'), M, nt)
                     hit = np.asarray((Wp @ M.T)) > 0
+                    if stk.mz is not None:      # a group is filled only when no member is called
+                        gs = np.flatnonzero((stk.mz.target >= o0) & (stk.mz.target < o1))
+                        if gs.size:
+                            am = mz_all_missing(stk.mz, M)
+                            np.logical_or.at(hit, stk.mz.target[gs] - o0, am[:, gs].T)
                     filled[p.key] = filled.get(p.key, 0) + int(hit.sum())
         for mth, p, o in blk:
             r = p.rows.size

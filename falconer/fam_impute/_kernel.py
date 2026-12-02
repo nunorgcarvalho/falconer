@@ -33,13 +33,15 @@ def _lib():
     lib = _build.load(_SRC, openmp=True)
     if lib is not None and not getattr(lib, '_fsg_ready', False):
         p, i64, ci = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int
-        # packed, bps, cols, b, indptr, nzrow, data, t, lut, mu, scale, tcols, Y, ldy, filled, nt
-        lib.fsg_fi_apply_centered.argtypes = [p, i64, p, i64, p, p, p, i64, p, p, p, p, p, i64,
-                                              p, ci]
+        # packed, bps, cols, b, indptr, nzrow, data, t, gptr, gmptr, gmem, gw, lut, mu, scale,
+        # tcols, Y, ldy, filled, nt
+        lib.fsg_fi_apply_centered.argtypes = [p, i64, p, i64, p, p, p, i64, p, p, p, p, p, p, p,
+                                              p, p, i64, p, ci]
         lib.fsg_fi_apply_centered.restype = None
-        # packed, bps, cols, b, indptr, nzrow, data, t, mu, scale, tcols, Y, ldy, nt
-        lib.fsg_fi_apply_renormalized.argtypes = [p, i64, p, i64, p, p, p, i64, p, p, p, p, i64,
-                                                  ci]
+        # packed, bps, cols, b, indptr, nzrow, data, t, gptr, gmptr, gmem, gw, mu, scale, tcols,
+        # Y, ldy, nt
+        lib.fsg_fi_apply_renormalized.argtypes = [p, i64, p, i64, p, p, p, i64, p, p, p, p, p, p,
+                                                  p, p, i64, ci]
         lib.fsg_fi_apply_renormalized.restype = None
         lib._fsg_ready = True
     return lib
@@ -73,7 +75,7 @@ class Fused:
 
     def __init__(self, stk, tcols, count_filled=False):
         self.lib = _lib()
-        W = stk.W
+        W = stk.W0 if stk.W0 is not None else stk.W     # without the MZ groups' entries
         self.mode = stk.mode
         self.rows = stk.rows
         self.plans, self.offset = stk.plans, stk.offset
@@ -83,6 +85,21 @@ class Fused:
         self.data = np.ascontiguousarray(W.data, dtype=np.float32)
         self.scale = np.ascontiguousarray(stk.scale, dtype=np.float32)
         self.tcols = np.ascontiguousarray(tcols, dtype=np.int64)
+        # MZ groups: per target the groups (gptr), per group its member genotype rows (gmptr,
+        # gmem) and whole weight (gw); empty when the stack holds none
+        mz = stk.mz
+        if mz is None:
+            self.gptr = np.zeros(self.t + 1, dtype=np.int64)
+            self.gmptr = np.zeros(1, dtype=np.int64)
+            self.gmem = np.zeros(1, dtype=np.int64)
+            self.gw = np.zeros(1, dtype=np.float32)
+        else:
+            self.gptr = np.ascontiguousarray(mz.tptr, dtype=np.int64)
+            self.gmptr = np.concatenate([[0], np.cumsum(mz.k)]).astype(np.int64)
+            self.gmem = np.ascontiguousarray(np.concatenate(
+                [stk.rows[mz.members[g, :mz.k[g]]] for g in range(mz.target.size)]),
+                dtype=np.int64)
+            self.gw = np.ascontiguousarray(mz.weight, dtype=np.float32)
         self.filled = np.zeros(self.t, dtype=np.int64) if count_filled else None
 
     def apply(self, src, cols, mub, Y, nt):
@@ -92,7 +109,9 @@ class Fused:
         if Y.strides[1] != 4:
             raise ValueError('the output block must be C-contiguous along the targets')
         common = (_build.ptr(src.packed), src.bps, _build.ptr(cols), len(cols),
-                  _build.ptr(self.indptr), _build.ptr(self.nzrow), _build.ptr(self.data), self.t)
+                  _build.ptr(self.indptr), _build.ptr(self.nzrow), _build.ptr(self.data), self.t,
+                  _build.ptr(self.gptr), _build.ptr(self.gmptr), _build.ptr(self.gmem),
+                  _build.ptr(self.gw))
         if self.mode == 'centered':
             lut = np.ascontiguousarray(_fill.decode_luts(src, mub, 'centered'), dtype=np.float32)
             self.lib.fsg_fi_apply_centered(

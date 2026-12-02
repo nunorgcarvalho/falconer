@@ -25,6 +25,8 @@ if ROOT not in sys.path:
 import numpy as np  # noqa: E402
 
 from falconer import fam_impute as fi  # noqa: E402
+from falconer.fam_impute import _kernel  # noqa: E402
+from falconer.geno import Bed  # noqa: E402
 from falconer.fam_impute.methods import lin as linmod  # noqa: E402
 
 F = fi.FamilyGraph.from_pedigree
@@ -195,6 +197,8 @@ def unrelated_K(n, c):
 
 
 def test_table_a1_closed_forms_from_the_solver():
+    # The closed forms are tabulated in fam_impute/methods/linear.md, section "Closed forms (the
+    # design's Table A1)".
     # n unrelated degree-d relatives (the table's third row), also n = 2, 3
     for n in (1, 2, 3):
         for d in (2, 3, 4):
@@ -232,6 +236,8 @@ def test_table_a1_closed_forms_from_the_solver():
 def test_table_a1_from_pedigrees():
     """The same rows through the graph: plan weights, theta, theta_perp, tau2 (BLUP) and the
     equal-weight MSE and r^2."""
+    # The closed forms are tabulated in fam_impute/methods/linear.md, section "Closed forms (the
+    # design's Table A1)".
     # full sibs: lin_FS with N = 2..4 in total
     for N in (2, 3, 4):
         g = design_fs(N)
@@ -329,6 +335,8 @@ def test_theta_perp_identity():
 # ---- Table A1 by Mendelian simulation ---------------------------------------------------------------
 
 def test_mendelian_simulation_of_table_a1():
+    # The closed forms are tabulated in fam_impute/methods/linear.md, section "Closed forms (the
+    # design's Table A1)".
     rng = np.random.default_rng(20261201)
     p, m = 0.3, 120000
     pv = np.full(m, p)
@@ -541,6 +549,40 @@ def test_mz_twins_are_one_node():
     r = fi.impute(X, gm, 'lin_FS', targets=[0, 1, 2], freq=np.full(10, .4))
     want = 2 * (0.8 + (1 / 3) * ((X[0] + X[1]) / 2 - 0.8) + (1 / 3) * (X[2] - 0.8))
     assert np.allclose(r.par_sum[0], want, atol=1e-5) and np.allclose(r.par_sum[1], want, atol=1e-5)
+
+
+def test_mz_group_averages_only_called_members():
+    """An MZ group's genotype is the mean of its CALLED members' genotypes, and the mean model's
+    2p when none is called (design 5.4; fam_impute/methods/gaussian.md, "MZ twins")."""
+    gm = F([-1, -1, 0, 0, 0], [-1, -1, 1, 1, 1], [-1, -1, 0, 1, 2], mz=[[2, 3]])
+    p, nan = 0.4, np.nan
+    mu = 2 * p
+    # columns: both twins called; twin 2 missing; twin 1 missing; both missing (sib called or
+    # not); every call missing
+    X = np.array([[2., nan, 1., nan, 0., nan, 1.],
+                  [0., 1., nan, nan, nan, nan, 2.],
+                  [1., 2., 0., 1., nan, nan, 0.]])
+    called = ~np.isnan(X[:2])
+    node = np.where(called.any(axis=0), np.nansum(X[:2], axis=0) / np.maximum(called.sum(axis=0), 1), mu)
+    sib = np.where(np.isnan(X[2]), mu, X[2])
+    # BLUP: weights 1/3 each on the twin node and the sib (and 1/3 on the mean 2p)
+    want_blup = 2 * (mu + (node - mu) / 3 + (sib - mu) / 3)
+    # equal weights: the mean over the called nodes; the twin node is called when any twin is
+    nodes_called = np.stack([called.any(axis=0), ~np.isnan(X[2])])
+    vals = np.stack([np.where(called.any(axis=0), node, 0.0), np.where(np.isnan(X[2]), 0.0, X[2])])
+    n_c = nodes_called.sum(axis=0)
+    want_eq = 2 * np.where(n_c > 0, vals.sum(axis=0) / np.maximum(n_c, 1), mu)
+    # the two cases of the task: one twin missing gives the called twin's genotype
+    assert node[1] == 1.0 and node[2] == 1.0 and node[4] == 0.0       # the called twin's genotype
+    assert np.isclose(node[3], mu) and np.isclose(node[5], mu)       # none called: 2p
+    freq = np.full(X.shape[1], p)
+    for key, want in (('lin_FS', want_blup), ('lin_FS:weights=equal', want_eq)):
+        for fused in (False, True):
+            with _kernel.use_fused(fused):
+                r = fi.impute(Bed.from_dosage(X) if fused else X, gm, key, targets=[0, 1, 2],
+                              freq=freq)
+            for i in range(3):
+                assert np.allclose(r.par_sum[i], want, atol=1e-5), (key, fused, i)
 
 
 # ---- repairs by cause -------------------------------------------------------------------------------------

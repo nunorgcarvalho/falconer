@@ -692,6 +692,143 @@ def test_plan_without_genotypes_and_the_fileset():
         assert np.array_equal(back.source, res.source)
 
 
+# ---- the posterior covariance (task F5) -----------------------------------------------------
+
+def test_pair_tables_give_the_closed_forms():
+    """The enumerated pair posteriors reproduce the closed forms of the explainer: no parent,
+    IBD0 S = g1 + g2 exactly; IBD2 g + 2f with variance 2f(1-f); IBD1 (1, 1): 1 + 2f with
+    variance 2f(1-f) (the unobserved allele and the shared allele's identity); one parent and
+    one child at IBD2 (the child with itself): E[M] = f + P(the child's other allele is 1)."""
+    from falconer.fam_impute._snipar_pcov import pair_tables, pair_posterior
+    T = pair_tables()
+    f = np.linspace(0.05, 0.95, 7)
+    for g1 in range(3):
+        for g2 in range(3):
+            mu, v, ok = pair_posterior(T[('sib', 0)], np.full(f.size, g1 * 3 + g2), f)
+            assert ok.all() and np.allclose(mu, g1 + g2) and np.allclose(v, 0)
+        mu, v, ok = pair_posterior(T[('sib', 2)], np.full(f.size, g1 * 4), f)
+        assert np.allclose(mu, g1 + 2 * f) and np.allclose(v, 2 * f * (1 - f))
+    mu, v, ok = pair_posterior(T[('sib', 2)], np.full(f.size, 1), f)        # (0, 1) at IBD2
+    assert not ok.any()
+    mu, v, ok = pair_posterior(T[('sib', 1)], np.full(f.size, 4), f)        # (1, 1) at IBD1
+    assert np.allclose(mu, 1 + 2 * f) and np.allclose(v, 2 * f * (1 - f))
+    mu, v, ok = pair_posterior(T[('sib', 1)], np.full(f.size, 2), f)        # (0, 2) impossible
+    assert not ok.any()
+    # gp = 1, child 1 (IBD2 with itself): the missing parent transmitted 1 with probability f
+    mu, v, ok = pair_posterior(T[('par', 2)], np.full(f.size, 9 + 4), f)
+    assert np.allclose(mu, 2 * f)
+    # gp = 0, two children 0, 0 at IBD1: f / (2 - f), the core's formula
+    mu, v, ok = pair_posterior(T[('par', 1)], np.full(f.size, 0), f)
+    assert np.allclose(mu, f / (2 - f))
+
+
+@needs_fork
+def test_posterior_reproduces_the_core():
+    """The recomputation of `_snipar_pcov` equals the core's imputed values in every cell:
+    unphased and phased, with missing calls, with backup (and IBD removed on some pairs),
+    with mate frequencies."""
+    from falconer.fam_impute._snipar_pcov import SniparFamilies, block_posterior
+    for seed, phased, miss, backup, mate in ((2, False, 0.03, False, False),
+                                             (2, True, 0.03, False, True),
+                                             (3, False, 0.0, True, False),
+                                             (3, True, 0.02, True, True)):
+        sim = simulate(seed)
+        n, m = sim['G'].shape
+        rng = np.random.default_rng(seed + 40)
+        mask = rng.random((n, m)) < miss if miss else None
+        keep, iid, father, mother, fid, U, P = _fork_arrays(sim, mask=mask)
+        segs = [x for x in sim['segs'] if not backup or rng.random() > 0.3]
+        c = list(zip(*segs))
+        ibd = sarr.ibd_dict_from_segments(['g%d' % a for a in c[0]], ['g%d' % b for b in c[1]],
+                                          np.array(c[3]), np.array(c[4]), np.array(c[5]))
+        mf = np.clip(sim['freq'] + rng.normal(0, 0.05, m), 0.01, 0.99) if mate else None
+        res = sarr.impute_arrays(U, iid, father, mother, ibd, sim['pos'],
+                                 phased=P if phased else None, freqs=sim['freq'], fid=fid,
+                                 threads=1, use_backup=backup, mate_freqs=mf)
+        fams = SniparFamilies(res['offspring'], res['parent'], iid)
+        h, V, D = block_posterior(fams, U, sim['freq'], ibd, sim['pos'],
+                                  PH=P if phased else None, mate=mf, use_backup=backup)
+        hc = res['imputed_par_gts']
+        assert np.array_equal(np.isnan(h), np.isnan(hc))
+        assert np.allclose(h, hc, atol=1e-6, equal_nan=True), (seed, phased, backup)
+        fin = np.isfinite(h)
+        assert (V[fin] >= 0).all() and np.isfinite(V[fin]).all()
+        if not backup:
+            assert np.allclose(D, 0)            # true IBD: the pairs of a list agree
+
+
+def _realized_and_reported(sim, res):
+    """(realized, reported) per covered family: the mean over SNPs of the squared error of the
+    mean parent in sigma^2 units (a NaN SNP counted at the mean, as RDR does) and pcov's
+    diagonal."""
+    p = sim['freq']
+    s2 = 2 * p * (1 - p)
+    P = res.pcov.diagonal()
+    err, rep = [], []
+    for f, krows in enumerate(sim['fam_kids']):
+        k = np.searchsorted(res.individuals, krows[0])
+        if res.source[k] == '':
+            continue
+        t = res.target[k]
+        if sim['fam_kind'][f] in ('po1', 'po2'):
+            S = sim['G'][sim['fam_parent_row'][f]] + sim['truth_mother'][f]
+        else:
+            S = 2 * sim['truth_mother'][f]
+        Sh = np.asarray(res.target_par_sum[t], dtype=np.float64)
+        Sh = np.where(np.isfinite(Sh), Sh, 4 * p)
+        err.append(np.mean(((Sh - S) / 2) ** 2 / s2))
+        rep.append(P[t])
+    return np.array(err), np.array(rep)
+
+
+@needs_fork
+def test_pcov_matches_realized_errors():
+    """pcov's diagonal for snipar targets against the realized error variance of the mean
+    parent (sigma^2 units), per family: the means agree within 3%, family by family the two
+    correlate above 0.9, and no cell is left unreproduced."""
+    for seed, phased, miss in ((1, False, 0.0), (2, True, 0.03), (5, False, 0.03)):
+        sim = simulate(seed)
+        n, m = sim['G'].shape
+        mask = (np.random.default_rng(seed + 9).random((n, m)) < miss) if miss else None
+        res = run_wrapper(sim, phased=phased, mask=mask, block_snps=170)
+        d = res.diagnostics['snipar']['pcov']
+        assert d['mismatch_cells'] == 0 and d['spread_mean'] == 0
+        err, rep = _realized_and_reported(sim, res)
+        assert err.size == 190
+        assert abs(err.mean() / rep.mean() - 1) < 0.03, (err.mean(), rep.mean())
+        assert np.corrcoef(err, rep)[0, 1] > 0.9
+        # the one-parent families are imputed better than the two-sib families
+        kinds = np.array([k for k in sim['fam_kind'] if k in ('sib2', 'sib3', 'po1', 'po2')])
+        assert rep[kinds == 'po2'].mean() < rep[kinds == 'sib2'].mean()
+        # independent of the block size
+        res2 = run_wrapper(sim, phased=phased, mask=mask, block_snps=97)
+        assert np.allclose(res2.pcov.diagonal(), res.pcov.diagonal())
+
+
+@needs_fork
+def test_pcov_off_and_nan_cells():
+    """`snipar:pcov=false` skips the variance (no pcov); a SNP snipar leaves NaN (IBD removed)
+    counts at the prior variance 1/2 of the mean parent."""
+    sim = simulate(1)
+    res = run_wrapper(sim, 'snipar:pcov=false')
+    assert res.pcov is None and 'pcov' not in res.diagnostics['snipar']
+    segs = [x for x in sim['segs'] if x[5] != 1]                 # no IBD1 segments
+    full = run_wrapper(sim)
+    holey = run_wrapper(sim, ibd=seg_arrays(segs))
+    cov = np.unique(holey.target[holey.source != ''])           # the snipar targets
+    S = np.asarray(holey.target_par_sum, dtype=np.float64)[cov]
+    hole = np.isnan(S).any(axis=1)
+    assert hole.sum() > 50
+    assert np.array_equal(cov, np.unique(full.target[full.source != '']))
+    P0, P1 = full.pcov.diagonal()[cov], holey.pcov.diagonal()[cov]
+    assert (P1[hole] > P0[hole]).all()
+    assert (P1 >= P0 - 1e-12).all()
+    # each changed cell costs at most the prior 1/2 (per SNP of the average)
+    S0 = np.asarray(full.target_par_sum, dtype=np.float64)[cov]
+    changed = ~np.isclose(S, S0, atol=1e-6)               # NaN in S counts as changed
+    assert np.all(P1 - P0 <= 0.5 * changed.sum(axis=1) / S.shape[1] + 1e-12)
+
+
 def raises(exc, f, *a, **k):
     try:
         f(*a, **k)

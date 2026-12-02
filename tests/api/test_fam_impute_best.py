@@ -115,12 +115,25 @@ def test_best_full_coverage_and_mixed_probands_marked():
                     for t in np.unique(tgt[ok][has_nan[ok]]))
     assert cf['cells'] == fam_cells and cf['targets'] == np.unique(tgt[mixed]).size
     assert n_cells >= cf['cells']
-    # accuracies of a mixed proband describe neither estimator: theta NaN, pcov NaN
+    # accuracies of a mixed proband describe neither estimator: theta NaN; its posterior
+    # variance is the SNP average of snipar's (where snipar imputed) and glaive's (the filled
+    # SNPs): P = (v + c * P_glaive) / n, with v / n = P_snipar - c / (2 n) (snipar alone counts
+    # its NaN cells at the prior 1/2)
     assert np.isnan(best.theta[tgt[mixed]]).all() and np.isnan(best.tau2[tgt[mixed]]).all()
     P = best.pcov.tocsr()
-    assert np.isnan(P.diagonal()[tgt[mixed]]).all()
+    Pd = P.diagonal()
+    assert np.isfinite(Pd[tgt[mixed]]).all()
+    Psn, Pgl = snp.pcov.diagonal(), gla.pcov.diagonal()
+    nv = snp.m                                     # every SNP is valid (frequencies 0.05..0.95)
+    for i in np.flatnonzero(mixed):
+        c = int(nan_sn[i].sum())
+        want = Psn[snp.target[i]] - 0.5 * c / nv + c / nv * Pgl[gla.target[i]]
+        assert abs(Pd[tgt[i]] - want) < 1e-9, (Pd[tgt[i]], want)
     lin_t = tgt[(best.source == 'glaive') | (best.source == 'uaf_pop')]
-    assert lin_t.size == 0 or not np.isnan(P.diagonal()[lin_t]).any()
+    assert lin_t.size == 0 or not np.isnan(Pd[lin_t]).any()
+    # and the unmixed snipar probands carry snipar's own variance
+    pure = (base == 'snipar')
+    assert np.allclose(Pd[tgt[pure]], Psn[snp.target[pure]])
     # status: both parents are marked as in the plain method's result
     assert (best.parent_status[kind == 'trio'] == 0).all()
 

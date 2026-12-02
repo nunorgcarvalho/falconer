@@ -7,7 +7,10 @@
     glaive:mean=pc              the same weights on the PC mean of task FI-4 (the run's
                                 `mean=` model; the former glaive_PC); label 'glaive[pc]'
     glaive:max_component=N      groups larger than N genotyped nodes are solved per target
-                                on neighborhoods (default 2000)
+                                on neighborhoods (default 2000): the dense-cohort path of
+                                design 8.6, with the two-set P between neighbors
+    glaive:max_relatives=N      cap on a neighborhood's conditioning set, keeping the members
+                                of highest s (default 200; none: no cap)
     glaive:decompose=0          skip the theta_perp decomposition (it is on the plan:
                                 `fam_impute.plan(fam, 'glaive').theta_perp_by`)
     glaive:form=precision       the precision form (task FI-3b, falconer.fam_impute._precision):
@@ -31,7 +34,7 @@ through `MeanModel.apply_centered`, which reads the plan's `slots` and `rep_row`
 import numpy as np
 
 from .._ensemble import FamilyEnsemble, mixture_plan
-from .._gaussian import MAX_COMPONENT, covariance_plan
+from .._gaussian import MAX_COMPONENT, MAX_RELATIVES, covariance_plan
 from .._precision import precision_plan
 from .._registry import Coverage, Method, register
 from .._structure import structure_plan
@@ -62,6 +65,18 @@ def _form(v):
     return v
 
 
+def _cap(v):
+    if v is None:
+        return None
+    s = str(v).strip().lower()
+    if s in ('none', 'inf', ''):
+        return None
+    d = int(s)
+    if d < 1:
+        raise ValueError('max_relatives must be a positive integer or none')
+    return d
+
+
 def _mean(v):
     v = str(v).strip().lower()
     if v not in ('pop', 'pc'):
@@ -76,7 +91,8 @@ class Glaive(Method):
     targets = frozenset({'par_sum'})
     params = {'degree': (_degree, 3), 'mean': (_mean, 'pop'),
               'max_component': (int, MAX_COMPONENT), 'decompose': (_bool, True),
-              'form': (_form, 'covariance')}
+              'form': (_form, 'covariance'),
+              'max_relatives': (_cap, MAX_RELATIVES)}
 
     def __init__(self, key=None, **params):
         super().__init__(key, **params)
@@ -86,6 +102,7 @@ class Glaive(Method):
                 raise ValueError('glaive:form=precision conditions on the whole pedigree '
                                  'component: it takes no degree cap')
             self.options['degree'] = None
+        self.options['max_relatives'] = _cap(self.options['max_relatives'])
         if self.options['mean'] == 'pc':
             # the engine builds the PC mean (FI-4) when a method asks for the 'pcs' token
             self.requires = frozenset(self.requires | {'pcs'})
@@ -117,7 +134,8 @@ class Glaive(Method):
         if self.options['mean'] == 'pop' and pcm:
             raise ValueError("glaive uses the population mean; for the PC mean use "
                              "'glaive:mean=pc'")
-        kw = dict(degree=self.options['degree'], max_component=self.options['max_component'])
+        kw = dict(degree=self.options['degree'], max_component=self.options['max_component'],
+                  max_relatives=self.options['max_relatives'])
         mode = (ctx.options or {}).get('kinship', 'expected')
         if self.options['form'] == 'precision':
             # Henderson's A^-1 needs one pedigree known as a whole, in expected kinship

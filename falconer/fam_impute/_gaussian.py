@@ -32,8 +32,10 @@ Groups (what is solved jointly).
 A component with more than `max_component` genotyped nodes is not solved jointly: each of
 its targets conditions on its own neighborhood (the couple's genotyped children and
 parents, and the genotyped relatives within degree K of any child; K = 3 when degree is
-None).  Those targets get tau2 exactly and no off-diagonal P (the two-conditioning-set
-covariance is task FI-7); `solver` records which way each target went.
+None), capped at `max_relatives` members of highest s (`_neighborhood`, task FI-7).  Those
+targets get tau2 exactly, and P between two of them whose children are within degree K of
+each other by the two-conditioning-set formula (`_neighborhood.two_set_pcov`); `solver`
+records which way each target went.
 
 The theta_perp decomposition (glaive's sidecar).  For the representative child i of a
 target, every other observed node o is given a degree (from 2 phi_oi) and, when the
@@ -57,15 +59,17 @@ import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
 
 from ._kinship import degree_of_kinship
+from ._neighborhood import cap_groups, neighbor_pairs, pedigree_score, set_pairs, two_set_pcov
 from ._plan import LinearPlan, assemble, node_entries
 
 __all__ = ['GaussianPlan', 'covariance_plan', 'THETA_PERP_CLASSES', 'MAX_COMPONENT',
-           'classify', 'targets_of', 'Targets']
+           'MAX_RELATIVES', 'classify', 'targets_of', 'Targets']
 
 THETA_PERP_CLASSES = ('FS', 'par', 'offspring', 'avuncular', 'grandparent', 'half_sib',
                       'first_cousin', 'deg_eq1', 'deg_eq2', 'deg_eq3', 'deg_eq4',
                       'deg_leq1', 'deg_leq2', 'deg_leq3', 'deg_leq4')
 MAX_COMPONENT = 2000            # genotyped nodes above which a component is not solved jointly
+MAX_RELATIVES = 200             # default cap on a neighborhood's conditioning set (glaive)
 _NEIGHBORHOOD_DEGREE = 3        # neighborhoods of oversized components when degree is None
 _MAX_CLASS_DEGREE = 4
 _W_EPS = 1e-12                  # weights at or below this are dropped from W
@@ -87,7 +91,7 @@ class GaussianPlan(LinearPlan):
     rep_row        (t,) int64 its genotype row
     group          (t,) int64 group (jointly solved set) of each target
     solver         (t,) str 'component' (solved jointly with its group; exact P block) or
-                   'neighborhood' (its own conditioning set; P diagonal only)
+                   'neighborhood' (its own conditioning set; two-set P with its neighbors)
     tau2_self      (t,) the posterior variance from the representative child alone
     theta_perp_by  (t, len(categories)) theta_perp per relationship class, or None
     classes        (t,) str classes that contributed, ';'-joined, or None
@@ -175,7 +179,9 @@ def _children_nodes(fam, tg, t):
         return np.array([tg.rep[t]], dtype=np.int64)
     cp = fam.couples()
     kids = cp.children_of(c)
-    return kids[fam.genotyped[kids]]
+    # fam.row at the children only: fam.genotyped builds an (N,) mask per call, which made
+    # the per-target loops quadratic in the cohort size
+    return kids[fam.row[kids] >= 0]
 
 
 def _groups(fam, tg, degree, max_component):
@@ -398,6 +404,45 @@ def _decompose(fam, gk, K, S_t, rep, slots, var_t, tau2_self, assumed):
 
 # ---- the plan --------------------------------------------------------------------------------------
 
+def _nb_pairs(fam, tg, degree, ts, uncapped):
+    """Positions (a, b) in `ts` of the neighborhood-target pairs that get a two-set entry:
+    from the uncapped sets (`uncapped`: target -> set, from `_groups`) when given, else by a
+    relatives search (`neighbor_pairs`)."""
+    kids = [_children_nodes(fam, tg, int(x)) for x in ts]
+    if uncapped is not None:
+        return set_pairs(fam.n_nodes, [uncapped[int(x)] for x in ts], kids)
+    kdeg = _NEIGHBORHOOD_DEGREE if degree is None else int(degree)
+    return neighbor_pairs(fam, kids, kdeg)
+
+
+def _uncapped_sets(groups):
+    """Target -> its uncapped neighborhood set, for the neighborhood groups of `_groups`."""
+    return {int(ts[0]): obs for obs, ts, how in groups if how == 'neighborhood'}
+
+
+def _two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, structure, uncapped=None):
+    """Two-set P between the neighborhood targets `nb_t` (sets `nb_nodes`, weights `nb_w`)
+    whose genotyped children are within the neighborhood degree: (rows, cols, values), rows
+    < cols, target indices.  `uncapped`: the targets' sets before the cap (`_uncapped_sets`),
+    which give the pairs without a second relatives search."""
+    ts = np.asarray(nb_t, dtype=np.int64)
+    a, b = _nb_pairs(fam, tg, degree, ts, uncapped)
+    v = two_set_pcov(fam, tg, ts, nb_nodes, nb_w, a, b, structure)
+    return ts[a], ts[b], v
+
+
+def _solver_diagnostics(groups, max_relatives, n_capped, n_pairs):
+    """The per-component solver choice (design 8.6): how many groups were solved jointly,
+    how many targets on their own neighborhood sets, the cap, and the two-set pairs."""
+    n_comp = sum(1 for g in groups if g[2] == 'component')
+    nb = [g[0].size for g in groups if g[2] == 'neighborhood']
+    return {'solvers': {'component': n_comp, 'neighborhood': len(nb)},
+            'max_relatives': None if max_relatives is None else int(max_relatives),
+            'n_sets_capped': int(n_capped),
+            'max_neighborhood_obs': int(max(nb, default=0)),
+            'pcov_two_set_pairs': int(n_pairs)}
+
+
 def _group_nodes(obs, ts, tg):
     """Sorted real nodes of a group: its observed nodes and its targets' known parents."""
     slots = tg.slots[ts]
@@ -427,7 +472,7 @@ def _group_phis(fam, Rs):
 
 
 def covariance_plan(fam, probands, *, degree=3, max_component=MAX_COMPONENT, decompose=True,
-                    pcov=True, key='glaive'):
+                    pcov=True, key='glaive', max_relatives=None):
     """The covariance-form Gaussian plan (a `GaussianPlan`) for `probands` (sorted distinct
     genotype rows in `fam`): see the module docstring.
 
@@ -435,11 +480,15 @@ def covariance_plan(fam, probands, *, degree=3, max_component=MAX_COMPONENT, dec
                    pedigree's connected components
     max_component  groups with more genotyped nodes than this go to per-target neighborhoods
     decompose      compute the theta_perp decomposition (`theta_perp_by`, `classes`)
-    pcov           return the block-diagonal posterior covariance P over targets"""
+    pcov           return the posterior covariance P over targets (exact blocks of the
+                   components; two-set entries between neighborhood targets)
+    max_relatives  cap on the size of a neighborhood set (None: no cap)"""
     probands = np.asarray(probands, dtype=np.int64).reshape(-1)
     tg = targets_of(fam, probands)
     t = tg.n
     groups = _groups(fam, tg, degree, int(max_component))
+    uncapped = _uncapped_sets(groups)
+    groups, n_capped = cap_groups(groups, tg.rep, pedigree_score(fam, tg), max_relatives)
     assumed = getattr(fam, 'assumed', None)
 
     tau2 = np.empty(t)
@@ -453,6 +502,7 @@ def covariance_plan(fam, probands, *, degree=3, max_component=MAX_COMPONENT, dec
     p_rows, p_cols, p_vals = [], [], []
     n_rel = np.zeros(t)
     eff_n = np.zeros(t)
+    nb_t, nb_nodes, nb_w = [], [], []
 
     # moments of every group, then batched solves by (n_obs, n_targets)
     Rs = [_group_nodes(obs, ts, tg) for obs, ts, _ in groups]
@@ -508,6 +558,17 @@ def covariance_plan(fam, probands, *, degree=3, max_component=MAX_COMPONENT, dec
                 p_rows.append(ts)
                 p_cols.append(ts)
                 p_vals.append(np.diag(P))
+                nb_t.append(int(ts[0]))
+                nb_nodes.append(obs_n)
+                nb_w.append(B[0])
+    n_pairs = 0
+    if pcov and len(nb_t) > 1:
+        r_, c_, v_ = _two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, structure=False,
+                              uncapped=uncapped)
+        p_rows += [r_, c_]
+        p_cols += [c_, r_]
+        p_vals += [v_, v_]
+        n_pairs = r_.size
 
     # W on genotype rows: an MZ node's weight is split among its rows
     if ent_t:
@@ -538,8 +599,7 @@ def covariance_plan(fam, probands, *, degree=3, max_component=MAX_COMPONENT, dec
             'n_targets_neighborhood': n_nb,
             'n_targets_phantom_parent': int(np.sum(tg.slots < 0, axis=1).astype(bool).sum()),
             'degree': None if degree is None else int(degree)}
-    if n_nb:
-        diag['pcov_offdiag_omitted'] = True
+    diag.update(_solver_diagnostics(groups, max_relatives, n_capped, n_pairs))
     return GaussianPlan(
         key=key, rows=rows_u, W=W, probands=probands, target=tg.target, theta=theta,
         theta_perp=theta_perp, tau2=tau2, status=status, var_target=var_t,

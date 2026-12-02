@@ -205,8 +205,11 @@ def write_v1(result, prefix, bim=None, ids=None, manifest=None, skip_array=False
         'kinship': result.options.get('kinship', 'expected'), 'scale': 'par_sum_0_4',
         'dtype': dtype, 'counted_allele': 'A1', 'n_snps': int(result.m), 'n_targets': int(t),
         'n_probands': int(result.n), 'source_bim_sha1': bim_sha1(full_bim),
+        # run settings that do not change the values (block size, threads) stay out, so the
+        # same inputs give byte-identical filesets
         'options': {k: v for k, v in result.options.items()
-                    if k not in ('mean_model', 'weights', 'kinship', 'dtype')},
+                    if k not in ('mean_model', 'weights', 'kinship', 'dtype', 'block_snps',
+                                 'n_threads')},
     }
     if dtype == 'uint16':
         man['fixed_point_scale'] = FIXED_SCALE

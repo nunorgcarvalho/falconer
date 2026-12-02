@@ -52,7 +52,6 @@ cascade itself is registered with the methods it lists (task FI-8).
 import hashlib
 import importlib
 import pkgutil
-import weakref
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -130,8 +129,6 @@ class Coverage:
     cascade and its methods share the work.  `Coverage(fam, probands).token('trio')` is a (p,)
     bool array; a proband that is not in the graph has every token False except 'proband'."""
 
-    _shared = []            # [(weakref to fam, key, Coverage)]: the last few, newest first
-
     def __init__(self, fam, probands):
         self.fam = fam
         self.probands = np.asarray(probands, dtype=np.int64).reshape(-1)
@@ -140,17 +137,17 @@ class Coverage:
 
     @classmethod
     def of(cls, fam, probands):
-        """A shared Coverage of (fam, probands): `Method.covers` and the cascade reach the
-        same cached tokens through it, so each token is computed once per run."""
+        """A shared Coverage of (fam, probands), kept on the graph (the last four): `Method.
+        covers` and the cascade reach the same cached tokens through it, so each token is
+        computed once per run."""
         probands = np.ascontiguousarray(np.asarray(probands, dtype=np.int64).reshape(-1))
         key = (probands.size, hashlib.blake2b(probands.tobytes(), digest_size=16).digest())
-        for ref, k, cov in cls._shared:
-            if k == key and ref() is fam:
-                return cov
-        cov = cls(fam, probands)
-        cls._shared[:] = [e for e in cls._shared if e[0]() is not None][:3]
-        cls._shared.insert(0, (weakref.ref(fam), key, cov))
-        return cov
+        store = fam.__dict__.setdefault('_coverage_cache', {})
+        if key not in store:
+            if len(store) >= 4:
+                store.pop(next(iter(store)))
+            store[key] = cls(fam, probands)
+        return store[key]
 
     def _parents(self):
         if self._pp is None:

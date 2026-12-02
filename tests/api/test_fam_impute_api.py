@@ -437,7 +437,12 @@ def test_mean_models_and_errors():
     assert raises(ValueError, fi.impute, G, g, 'uaf_pop', sites=[0, 99])
     assert raises(ValueError, fi.impute, G, g, 'uaf_pop', targets=[0, 999])
     assert raises(ValueError, fi.impute, G, g, 'uaf_pop', dtype='float16')
-    assert raises(ValueError, fi.impute, G[:-1], g, 'uaf_pop')                       # rows mismatch
+    assert raises(ValueError, fi.impute, G[:-1], g, 'uaf_pop')                       # graph larger
+    # a graph over fewer rows than geno: fine for probands inside it, an error beyond it
+    small = fi.FamilyGraph.from_pedigree([-1, -1, 0], [-1, -1, 1], [0, 1, 2])
+    r = fi.impute(G, small, 'uaf_pop', targets=[2])
+    assert r.n_rows == G.shape[0] and r.individuals.tolist() == [2]
+    assert raises(ValueError, fi.impute, G, small, 'uaf_pop', targets=[5])
     assert raises(NotImplementedError, fi.impute, G, g, 'uaf_pop', kinship='realized')
 
 
@@ -623,6 +628,14 @@ def test_v1_round_trip():
             assert open(prefix + '.probands.tsv').read() == open(p2 + '.probands.tsv').read()
             assert open(prefix + '.bim').read() == open(p2 + '.bim').read()
             assert json.load(open(p2 + '.json')) == man
+        # byte-identical filesets across block sizes and thread counts
+        for suffix in ('par_sum.npy', 'probands.tsv', 'targets.tsv', 'bim', 'json'):
+            other = os.path.join(tmp, 'other')
+            if suffix == 'par_sum.npy':
+                fi.impute(bed, g, ['observed', 'uaf_pop'], targets=kids, dtype='uint16', out=other,
+                          block_snps=7, n_threads=2)
+            a = open(os.path.join(tmp, 'sub', 'run_uint16.' + suffix), 'rb').read()
+            assert a == open('%s.%s' % (other, suffix), 'rb').read(), suffix
         # the probands table: header, parents as IIDs, '0' for a missing parent, NA source
         import pandas as pd
         pr = pd.read_csv(os.path.join(tmp, 'sub', 'run_float32.probands.tsv'), sep='\t',

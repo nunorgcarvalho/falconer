@@ -179,10 +179,6 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     if fam.n_rows > src.n:
         raise ValueError('the family graph has %d genotype rows, geno only %d'
                          % (fam.n_rows, src.n))
-    if fam.n_rows < src.n:
-        # rows beyond the graph belong to no node: probands there are 'not in the graph'
-        raise ValueError('geno has %d rows but the family graph %d: build the graph with '
-                         'n_rows=%d' % (src.n, fam.n_rows, src.n))
     m_all = src.m
     sites = (np.arange(m_all, dtype=np.int64) if sites is None
              else np.ascontiguousarray(np.asarray(sites, dtype=np.int64).reshape(-1)))
@@ -197,6 +193,9 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     # probands, the mean model, the plans
     t0 = time.time()
     probands = _proband_rows(targets, fam, src.n)
+    if probands.size and probands[-1] >= fam.n_rows:
+        raise ValueError('proband rows up to %d are outside the family graph (%d genotype rows): '
+                         'build it with n_rows=%d' % (probands[-1], fam.n_rows, src.n))
     n = int(probands.size)
     mu = make_mean_model(mean, freq, src, sites, freq_rows, nt)
     ctx = Context(fam, probands, mu, src.n, sites, {'kinship': kinship}, ibd, phased, pcs,

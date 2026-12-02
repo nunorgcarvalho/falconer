@@ -301,7 +301,6 @@ def _sib_branch(gI, gJ, in0, in1, in2, selfs, f32, fdbl, gk, mk, use_backup, pha
             pr = _hwe(fdbl)                                # (3, F, b)
             called = ~mk                                   # (F, k, b)
             num = np.zeros((F, b))
-            s0 = np.zeros((F, b))
             s1 = np.zeros((F, b))
             s2 = np.zeros((F, b))
             g0 = np.where(called, gk, 0)
@@ -309,16 +308,14 @@ def _sib_branch(gI, gJ, in0, in1, in2, selfs, f32, fdbl, gk, mk, use_backup, pha
                 for c in range(3):
                     lik = pr[a] * pr[c] * np.prod(np.where(called, _TRANS[a, c][g0], 1.0), axis=1)
                     num += lik
-                    # the core adds (gp1 + gp2) / 2 in C integer division (a floor): its value
-                    # is not the posterior mean, so V is its posterior mean squared error
-                    s0 += 2 * ((a + c) // 2) * lik
+                    # the core's backup is the exact posterior mean (the integer-division
+                    # floor was fixed in the fork at 30dcacee), so V is the posterior variance
                     s1 += (a + c) * lik
                     s2 += (a + c) ** 2 * lik
             anyc = called.any(1)
             with np.errstate(invalid='ignore', divide='ignore'):
-                m = s0 / num
-                e = s1 / num
-                v = np.maximum(s2 / num - e * e, 0.0) + (e - m) ** 2
+                m = s1 / num
+                v = np.maximum(s2 / num - m * m, 0.0)
             ok = sel & anyc & (num > 0) & (m >= 0) & (m <= 4)
             S[ok], V[ok] = m[ok], v[ok]
             done |= sel

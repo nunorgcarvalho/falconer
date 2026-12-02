@@ -1,0 +1,1860 @@
+{
+ "format": "falconer.ped_impute.library/1",
+ "name": "king_kin",
+ "profile": {
+  "tool": "king",
+  "mode": "kinship",
+  "min_cm": null,
+  "min_mb": null,
+  "map": "",
+  "inclusion_rule": ""
+ },
+ "stats": [
+  "kinship",
+  "ibs0"
+ ],
+ "nuisance": {
+  "kinship_bias": -0.000803906,
+  "ibs0_scale": 0.0738525,
+  "noise_scale": 1.0,
+  "ibs0_floor_sd": 0.001
+ },
+ "sd_floor": {
+  "ibd1": 0.005,
+  "ibd2": 0.005,
+  "n_seg_merged": 1.0,
+  "kinship": 0.001,
+  "ibs0": 0.0005
+ },
+ "provenance": {
+  "generator": "ped_impute/sim/make_library.py",
+  "falconer_commit": "df9e466",
+  "popstatgensim_commit": "ed67322",
+  "falconer_commit_simulation": "6c837cf-dirty",
+  "popstatgensim_version": "0.2.0b0",
+  "created": "2026-12-01",
+  "map": "popstatgensim GenomeMap.human_like: 22 autosomes, sex-averaged, Haldane",
+  "genome_cm": 3560.0,
+  "n_chrom": 22,
+  "n_sites": 200000,
+  "seed": 1,
+  "design": "designed pedigree (4-generation tree with a half-sib branch, and a double-first-cousin family), 104 sampled roles per copy",
+  "copies_train": 400,
+  "copies_test": 200,
+  "members": {
+   "deg4": [
+    "u3v2a2",
+    "u2v2a1",
+    "u4v1a2",
+    "u3v1a1"
+   ],
+   "deg5": [
+    "u3v3a2",
+    "u4v2a2",
+    "u3v2a1",
+    "u4v1a1"
+   ],
+   "deg6": [
+    "u4v3a2",
+    "u3v3a1",
+    "u4v2a1"
+   ]
+  },
+  "limitations": [
+   "IBD counted since the founders of disjoint simulated pedigrees: no background IBD, so no UN density for segment profiles (A5 learns the background in the sample)",
+   "one sex-averaged map, Haldane (no crossover interference); real data widen segment counts through the ratio_fm nuisance parameter (design section 4.3)",
+   "KING training data: independent sites (no LD), no genotyping error or missing calls, allele frequencies Uniform(0.05, 0.95)",
+   "segments profiles are fitted on exact segments, not on a real caller",
+   "degree classes are equal mixtures of collateral member types",
+   "twins (TW) are theory only"
+  ],
+  "kind": "real KING output",
+  "king": "KING 2.3.2 - (c) 2010-2023 Wei-Min Chen",
+  "king_copies_train": 150,
+  "king_copies_test": 100,
+  "king_batch_copies": 10,
+  "n_snp": 200000
+ },
+ "types": {
+  "u1v0a1": {
+   "code": "u1v0a1",
+   "label": "PAR",
+   "degree": 1,
+   "k": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "members": null,
+   "n_fit": 20700,
+   "n_listed": 20700,
+   "p_listed": 0.999976,
+   "sim": {
+    "mean": {
+     "kinship": 0.249627,
+     "ibs0": 0.0
+    },
+    "sd": {
+     "kinship": 0.000845213,
+     "ibs0": 0.0
+    }
+   },
+   "theory": {
+    "kinship": 0.25,
+    "ibs0": 0.0
+   },
+   "gauss": {
+    "stats": [
+     "kinship"
+    ],
+    "mean": [
+     0.25
+    ],
+    "mean_source": [
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      7.70372e-34
+     ]
+    ],
+    "cov_noise": [
+     [
+      8.53329e-07
+     ]
+    ]
+   },
+   "zero": [
+    "ibs0"
+   ],
+   "degenerate": [
+    "kinship"
+   ],
+   "count_model": null
+  },
+  "u1v1a2": {
+   "code": "u1v1a2",
+   "label": "FS",
+   "degree": 1,
+   "k": [
+    0.25,
+    0.5,
+    0.25
+   ],
+   "members": null,
+   "n_fit": 5400,
+   "n_listed": 5400,
+   "p_listed": 0.999907,
+   "sim": {
+    "mean": {
+     "kinship": 0.249419,
+     "ibs0": 0.0185065
+    },
+    "sd": {
+     "kinship": 0.0195478,
+     "ibs0": 0.0032582
+    }
+   },
+   "theory": {
+    "kinship": 0.249799,
+    "ibs0": 0.0184631
+   },
+   "gauss": {
+    "stats": [
+     "kinship",
+     "ibs0"
+    ],
+    "mean": [
+     0.249799,
+     0.0184631
+    ],
+    "mean_source": [
+     "theory",
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      0.000367942,
+      -5.45356e-05
+     ],
+     [
+      -5.45356e-05,
+      1.02421e-05
+     ]
+    ],
+    "cov_noise": [
+     [
+      1.43198e-05,
+      -1.96725e-06
+     ],
+     [
+      -1.96725e-06,
+      3.75642e-07
+     ]
+    ]
+   },
+   "zero": [],
+   "degenerate": [],
+   "count_model": null
+  },
+  "u1v1a1": {
+   "code": "u1v1a1",
+   "label": "HS",
+   "degree": 2,
+   "k": [
+    0.5,
+    0.5,
+    0.0
+   ],
+   "members": null,
+   "n_fit": 900,
+   "n_listed": 900,
+   "p_listed": 0.999445,
+   "sim": {
+    "mean": {
+     "kinship": 0.123578,
+     "ibs0": 0.0371604
+    },
+    "sd": {
+     "kinship": 0.0140602,
+     "ibs0": 0.00414769
+    }
+   },
+   "theory": {
+    "kinship": 0.124598,
+    "ibs0": 0.0369262
+   },
+   "gauss": {
+    "stats": [
+     "kinship",
+     "ibs0"
+    ],
+    "mean": [
+     0.124598,
+     0.0369262
+    ],
+    "mean_source": [
+     "theory",
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      0.000189927,
+      -5.61064e-05
+     ],
+     [
+      -5.61064e-05,
+      1.65744e-05
+     ]
+    ],
+    "cov_noise": [
+     [
+      8.80136e-06,
+      -2.28521e-06
+     ],
+     [
+      -2.28521e-06,
+      6.83783e-07
+     ]
+    ]
+   },
+   "zero": [],
+   "degenerate": [],
+   "count_model": null
+  },
+  "u2v0a1": {
+   "code": "u2v0a1",
+   "label": "GP",
+   "degree": 2,
+   "k": [
+    0.5,
+    0.5,
+    0.0
+   ],
+   "members": null,
+   "n_fit": 19200,
+   "n_listed": 19200,
+   "p_listed": 0.999974,
+   "sim": {
+    "mean": {
+     "kinship": 0.12442,
+     "ibs0": 0.0369282
+    },
+    "sd": {
+     "kinship": 0.018184,
+     "ibs0": 0.00536021
+    }
+   },
+   "theory": {
+    "kinship": 0.124598,
+    "ibs0": 0.0369262
+   },
+   "gauss": {
+    "stats": [
+     "kinship",
+     "ibs0"
+    ],
+    "mean": [
+     0.124598,
+     0.0369262
+    ],
+    "mean_source": [
+     "theory",
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      0.000315704,
+      -9.32622e-05
+     ],
+     [
+      -9.32622e-05,
+      2.75506e-05
+     ]
+    ],
+    "cov_noise": [
+     [
+      1.49839e-05,
+      -4.04267e-06
+     ],
+     [
+      -4.04267e-06,
+      1.1813e-06
+     ]
+    ]
+   },
+   "zero": [],
+   "degenerate": [],
+   "count_model": null
+  },
+  "u2v1a2": {
+   "code": "u2v1a2",
+   "label": "AV",
+   "degree": 2,
+   "k": [
+    0.5,
+    0.5,
+    0.0
+   ],
+   "members": null,
+   "n_fit": 10500,
+   "n_listed": 10500,
+   "p_listed": 0.999952,
+   "sim": {
+    "mean": {
+     "kinship": 0.124153,
+     "ibs0": 0.0370078
+    },
+    "sd": {
+     "kinship": 0.0129009,
+     "ibs0": 0.00379826
+    }
+   },
+   "theory": {
+    "kinship": 0.124598,
+    "ibs0": 0.0369262
+   },
+   "gauss": {
+    "stats": [
+     "kinship",
+     "ibs0"
+    ],
+    "mean": [
+     0.124598,
+     0.0369262
+    ],
+    "mean_source": [
+     "theory",
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      0.000158795,
+      -4.69096e-05
+     ],
+     [
+      -4.69096e-05,
+      1.38576e-05
+     ]
+    ],
+    "cov_noise": [
+     [
+      7.83711e-06,
+      -1.96242e-06
+     ],
+     [
+      -1.96242e-06,
+      5.75833e-07
+     ]
+    ]
+   },
+   "zero": [],
+   "degenerate": [],
+   "count_model": null
+  },
+  "u2v2a4": {
+   "code": "u2v2a4",
+   "label": "DFC",
+   "degree": 2,
+   "k": [
+    0.5625,
+    0.375,
+    0.0625
+   ],
+   "members": null,
+   "n_fit": 600,
+   "n_listed": 600,
+   "p_listed": 0.999168,
+   "sim": {
+    "mean": {
+     "kinship": 0.125159,
+     "ibs0": 0.0413618
+    },
+    "sd": {
+     "kinship": 0.0160253,
+     "ibs0": 0.00369171
+    }
+   },
+   "theory": {
+    "kinship": 0.124548,
+    "ibs0": 0.041542
+   },
+   "gauss": {
+    "stats": [
+     "kinship",
+     "ibs0"
+    ],
+    "mean": [
+     0.124548,
+     0.041542
+    ],
+    "mean_source": [
+     "theory",
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      0.000252019,
+      -5.54664e-05
+     ],
+     [
+      -5.54664e-05,
+      1.32472e-05
+     ]
+    ],
+    "cov_noise": [
+     [
+      5.1654e-06,
+      -1.10987e-06
+     ],
+     [
+      -1.10987e-06,
+      4.13944e-07
+     ]
+    ]
+   },
+   "zero": [],
+   "degenerate": [],
+   "count_model": null
+  },
+  "u2v2a2": {
+   "code": "u2v2a2",
+   "label": "1C",
+   "degree": 3,
+   "k": [
+    0.75,
+    0.25,
+    0.0
+   ],
+   "members": null,
+   "n_fit": 9000,
+   "n_listed": 9000,
+   "p_listed": 0.999944,
+   "sim": {
+    "mean": {
+     "kinship": 0.0616325,
+     "ibs0": 0.0554453
+    },
+    "sd": {
+     "kinship": 0.01104,
+     "ibs0": 0.0032412
+    }
+   },
+   "theory": {
+    "kinship": 0.0618971,
+    "ibs0": 0.0553894
+   },
+   "gauss": {
+    "stats": [
+     "kinship",
+     "ibs0"
+    ],
+    "mean": [
+     0.0618971,
+     0.0553894
+    ],
+    "mean_source": [
+     "theory",
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      0.00011498,
+      -3.39661e-05
+     ],
+     [
+      -3.39661e-05,
+      1.00339e-05
+     ]
+    ],
+    "cov_noise": [
+     [
+      6.97214e-06,
+      -1.64352e-06
+     ],
+     [
+      -1.64352e-06,
+      4.74578e-07
+     ]
+    ]
+   },
+   "zero": [],
+   "degenerate": [],
+   "count_model": null
+  },
+  "u2v1a1": {
+   "code": "u2v1a1",
+   "label": "HAV",
+   "degree": 3,
+   "k": [
+    0.75,
+    0.25,
+    0.0
+   ],
+   "members": null,
+   "n_fit": 2700,
+   "n_listed": 2700,
+   "p_listed": 0.999815,
+   "sim": {
+    "mean": {
+     "kinship": 0.0615967,
+     "ibs0": 0.0554381
+    },
+    "sd": {
+     "kinship": 0.0127031,
+     "ibs0": 0.0037376
+    }
+   },
+   "theory": {
+    "kinship": 0.0618971,
+    "ibs0": 0.0553894
+   },
+   "gauss": {
+    "stats": [
+     "kinship",
+     "ibs0"
+    ],
+    "mean": [
+     0.0618971,
+     0.0553894
+    ],
+    "mean_source": [
+     "theory",
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      0.00015324,
+      -4.52687e-05
+     ],
+     [
+      -4.52687e-05,
+      1.33728e-05
+     ]
+    ],
+    "cov_noise": [
+     [
+      8.21834e-06,
+      -2.03282e-06
+     ],
+     [
+      -2.03282e-06,
+      5.9921e-07
+     ]
+    ]
+   },
+   "zero": [],
+   "degenerate": [],
+   "count_model": null
+  },
+  "u3v1a2": {
+   "code": "u3v1a2",
+   "label": "GAV",
+   "degree": 3,
+   "k": [
+    0.75,
+    0.25,
+    0.0
+   ],
+   "members": null,
+   "n_fit": 9000,
+   "n_listed": 9000,
+   "p_listed": 0.999944,
+   "sim": {
+    "mean": {
+     "kinship": 0.0615896,
+     "ibs0": 0.0554596
+    },
+    "sd": {
+     "kinship": 0.0124962,
+     "ibs0": 0.00367885
+    }
+   },
+   "theory": {
+    "kinship": 0.0618971,
+    "ibs0": 0.0553894
+   },
+   "gauss": {
+    "stats": [
+     "kinship",
+     "ibs0"
+    ],
+    "mean": [
+     0.0618971,
+     0.0553894
+    ],
+    "mean_source": [
+     "theory",
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      0.00014902,
+      -4.40221e-05
+     ],
+     [
+      -4.40221e-05,
+      1.30046e-05
+     ]
+    ],
+    "cov_noise": [
+     [
+      7.22839e-06,
+      -1.77823e-06
+     ],
+     [
+      -1.77823e-06,
+      5.34341e-07
+     ]
+    ]
+   },
+   "zero": [],
+   "degenerate": [],
+   "count_model": null
+  },
+  "u3v0a1": {
+   "code": "u3v0a1",
+   "label": "GGP",
+   "degree": 3,
+   "k": [
+    0.75,
+    0.25,
+    0.0
+   ],
+   "members": null,
+   "n_fit": 14400,
+   "n_listed": 14400,
+   "p_listed": 0.999965,
+   "sim": {
+    "mean": {
+     "kinship": 0.0617188,
+     "ibs0": 0.0554188
+    },
+    "sd": {
+     "kinship": 0.0146279,
+     "ibs0": 0.00431181
+    }
+   },
+   "theory": {
+    "kinship": 0.0618971,
+    "ibs0": 0.0553894
+   },
+   "gauss": {
+    "stats": [
+     "kinship",
+     "ibs0"
+    ],
+    "mean": [
+     0.0618971,
+     0.0553894
+    ],
+    "mean_source": [
+     "theory",
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      0.00020304,
+      -5.99801e-05
+     ],
+     [
+      -5.99801e-05,
+      1.77187e-05
+     ]
+    ],
+    "cov_noise": [
+     [
+      1.09659e-05,
+      -2.90226e-06
+     ],
+     [
+      -2.90226e-06,
+      8.73846e-07
+     ]
+    ]
+   },
+   "zero": [],
+   "degenerate": [],
+   "count_model": null
+  },
+  "deg4": {
+   "code": "deg4",
+   "label": "deg4",
+   "degree": 4,
+   "k": [
+    0.875,
+    0.125,
+    0.0
+   ],
+   "members": [
+    "u3v2a2",
+    "u2v2a1",
+    "u4v1a2",
+    "u3v1a1"
+   ],
+   "n_fit": 32400,
+   "n_listed": 32400,
+   "p_listed": 0.999996,
+   "sim": {
+    "mean": {
+     "kinship": 0.0303364,
+     "ibs0": 0.0646697
+    },
+    "sd": {
+     "kinship": 0.00922579,
+     "ibs0": 0.00271903
+    }
+   },
+   "theory": {
+    "kinship": 0.0305466,
+    "ibs0": 0.0646209
+   },
+   "gauss": {
+    "stats": [
+     "kinship",
+     "ibs0"
+    ],
+    "mean": [
+     0.0305466,
+     0.0646209
+    ],
+    "mean_source": [
+     "theory",
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      7.94498e-05,
+      -2.34703e-05
+     ],
+     [
+      -2.34703e-05,
+      6.93335e-06
+     ]
+    ],
+    "cov_noise": [
+     [
+      5.70957e-06,
+      -1.419e-06
+     ],
+     [
+      -1.419e-06,
+      4.62142e-07
+     ]
+    ]
+   },
+   "zero": [],
+   "degenerate": [],
+   "count_model": null
+  },
+  "deg5": {
+   "code": "deg5",
+   "label": "deg5",
+   "degree": 5,
+   "k": [
+    0.9375,
+    0.0625,
+    0.0
+   ],
+   "members": [
+    "u3v3a2",
+    "u4v2a2",
+    "u3v2a1",
+    "u4v1a1"
+   ],
+   "n_fit": 49200,
+   "n_listed": 49200,
+   "p_listed": 0.999997,
+   "sim": {
+    "mean": {
+     "kinship": 0.0147206,
+     "ibs0": 0.0692749
+    },
+    "sd": {
+     "kinship": 0.00645482,
+     "ibs0": 0.00189361
+    }
+   },
+   "theory": {
+    "kinship": 0.0148713,
+    "ibs0": 0.0692367
+   },
+   "gauss": {
+    "stats": [
+     "kinship",
+     "ibs0"
+    ],
+    "mean": [
+     0.0148713,
+     0.0692367
+    ],
+    "mean_source": [
+     "theory",
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      3.67937e-05,
+      -1.08692e-05
+     ],
+     [
+      -1.08692e-05,
+      3.21088e-06
+     ]
+    ],
+    "cov_noise": [
+     [
+      4.89374e-06,
+      -1.14047e-06
+     ],
+     [
+      -1.14047e-06,
+      3.76341e-07
+     ]
+    ]
+   },
+   "zero": [],
+   "degenerate": [],
+   "count_model": null
+  },
+  "deg6": {
+   "code": "deg6",
+   "label": "deg6",
+   "degree": 6,
+   "k": [
+    0.96875,
+    0.03125,
+    0.0
+   ],
+   "members": [
+    "u4v3a2",
+    "u3v3a1",
+    "u4v2a1"
+   ],
+   "n_fit": 50400,
+   "n_listed": 50400,
+   "p_listed": 0.999997,
+   "sim": {
+    "mean": {
+     "kinship": 0.00692555,
+     "ibs0": 0.0715716
+    },
+    "sd": {
+     "kinship": 0.00469905,
+     "ibs0": 0.00136327
+    }
+   },
+   "theory": {
+    "kinship": 0.00703372,
+    "ibs0": 0.0715446
+   },
+   "gauss": {
+    "stats": [
+     "kinship",
+     "ibs0"
+    ],
+    "mean": [
+     0.00703372,
+     0.0715446
+    ],
+    "mean_source": [
+     "theory",
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      1.74123e-05,
+      -5.14375e-06
+     ],
+     [
+      -5.14375e-06,
+      1.51952e-06
+     ]
+    ],
+    "cov_noise": [
+     [
+      4.68048e-06,
+      -1.04522e-06
+     ],
+     [
+      -1.04522e-06,
+      3.39731e-07
+     ]
+    ]
+   },
+   "zero": [],
+   "degenerate": [],
+   "count_model": null
+  },
+  "UN": {
+   "code": "UN",
+   "label": "UN",
+   "degree": null,
+   "k": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "members": null,
+   "n_fit": 19995,
+   "n_listed": 19995,
+   "p_listed": 1.0,
+   "sim": {
+    "mean": {
+     "kinship": -0.000803906,
+     "ibs0": 0.0738525
+    },
+    "sd": {
+     "kinship": 0.00213816,
+     "ibs0": 0.000579494
+    }
+   },
+   "theory": {
+    "kinship": -0.000803906,
+    "ibs0": 0.0738525
+   },
+   "gauss": {
+    "stats": [
+     "kinship",
+     "ibs0"
+    ],
+    "mean": [
+     -0.000803906,
+     0.0738525
+    ],
+    "mean_source": [
+     "theory",
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0
+     ]
+    ],
+    "cov_noise": [
+     [
+      4.57195e-06,
+      -1.01624e-06
+     ],
+     [
+      -1.01624e-06,
+      3.3583e-07
+     ]
+    ]
+   },
+   "zero": [],
+   "degenerate": [],
+   "count_model": null
+  },
+  "u0v0a1": {
+   "code": "u0v0a1",
+   "label": "TW",
+   "degree": 0,
+   "k": [
+    0.0,
+    0.0,
+    1.0
+   ],
+   "members": null,
+   "n_fit": 0,
+   "n_listed": 0,
+   "p_listed": 1.0,
+   "sim": null,
+   "source": "theory only",
+   "theory": {
+    "kinship": 0.5,
+    "ibs0": 0.0
+   },
+   "gauss": {
+    "stats": [
+     "kinship"
+    ],
+    "mean": [
+     0.5
+    ],
+    "mean_source": [
+     "theory"
+    ],
+    "cov_realized": [
+     [
+      0.0
+     ]
+    ],
+    "cov_noise": [
+     [
+      0.0
+     ]
+    ]
+   },
+   "zero": [
+    "ibs0"
+   ],
+   "degenerate": [
+    "kinship"
+   ],
+   "count_model": null
+  }
+ },
+ "checks": {
+  "heldout_nuisance": {
+   "kinship_bias": -0.000852895,
+   "ibs0_scale": 0.0740463
+  },
+  "theory": {
+   "u1v0a1": {
+    "kinship": {
+     "theory": 0.25,
+     "library": 0.25,
+     "heldout_mean": 0.249626,
+     "heldout_sd": 0.000855379,
+     "se": 7.28147e-06,
+     "n": 13800,
+     "diff_over_sd": null,
+     "diff": -0.000373812,
+     "floor_governed": true,
+     "library_minus_theory": 0.0
+    },
+    "ibs0": {
+     "theory": 0.0,
+     "library": 0.000797885,
+     "heldout_mean": 0.0,
+     "heldout_sd": 0.0,
+     "se": 0.0,
+     "n": 13800,
+     "diff_over_sd": null,
+     "diff": 0.0,
+     "floor_governed": true,
+     "library_minus_theory": 0.000797885
+    }
+   },
+   "u1v1a2": {
+    "kinship": {
+     "theory": 0.249787,
+     "library": 0.249787,
+     "heldout_mean": 0.250006,
+     "heldout_sd": 0.0198245,
+     "se": 0.000330409,
+     "n": 3600,
+     "diff_over_sd": 0.0110526,
+     "diff": 0.000219113,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    },
+    "ibs0": {
+     "theory": 0.0185116,
+     "library": 0.0185116,
+     "heldout_mean": 0.0184762,
+     "heldout_sd": 0.00330606,
+     "se": 5.51011e-05,
+     "n": 3600,
+     "diff_over_sd": -0.0106876,
+     "diff": -3.53338e-05,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    }
+   },
+   "u1v1a1": {
+    "kinship": {
+     "theory": 0.124574,
+     "library": 0.124574,
+     "heldout_mean": 0.123605,
+     "heldout_sd": 0.0140735,
+     "se": 0.000574549,
+     "n": 600,
+     "diff_over_sd": -0.068809,
+     "diff": -0.000968386,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    },
+    "ibs0": {
+     "theory": 0.0370232,
+     "library": 0.0370232,
+     "heldout_mean": 0.03728,
+     "heldout_sd": 0.00415669,
+     "se": 0.000169696,
+     "n": 600,
+     "diff_over_sd": 0.0617877,
+     "diff": 0.000256832,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    }
+   },
+   "u2v0a1": {
+    "kinship": {
+     "theory": 0.124574,
+     "library": 0.124574,
+     "heldout_mean": 0.124429,
+     "heldout_sd": 0.0180343,
+     "se": 0.000159403,
+     "n": 12800,
+     "diff_over_sd": -0.00802146,
+     "diff": -0.000144662,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    },
+    "ibs0": {
+     "theory": 0.0370232,
+     "library": 0.0370232,
+     "heldout_mean": 0.0370194,
+     "heldout_sd": 0.00532708,
+     "se": 4.70852e-05,
+     "n": 12800,
+     "diff_over_sd": -0.000714861,
+     "diff": -3.80812e-06,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    }
+   },
+   "u2v1a2": {
+    "kinship": {
+     "theory": 0.124574,
+     "library": 0.124574,
+     "heldout_mean": 0.124478,
+     "heldout_sd": 0.0128459,
+     "se": 0.000153538,
+     "n": 7000,
+     "diff_over_sd": -0.00746062,
+     "diff": -9.58382e-05,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    },
+    "ibs0": {
+     "theory": 0.0370232,
+     "library": 0.0370232,
+     "heldout_mean": 0.0370039,
+     "heldout_sd": 0.00379296,
+     "se": 4.53345e-05,
+     "n": 7000,
+     "diff_over_sd": -0.00507228,
+     "diff": -1.92389e-05,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    }
+   },
+   "u2v2a4": {
+    "kinship": {
+     "theory": 0.12452,
+     "library": 0.12452,
+     "heldout_mean": 0.124831,
+     "heldout_sd": 0.0149926,
+     "se": 0.000749631,
+     "n": 400,
+     "diff_over_sd": 0.0206938,
+     "diff": 0.000310253,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    },
+    "ibs0": {
+     "theory": 0.0416511,
+     "library": 0.0416511,
+     "heldout_mean": 0.041639,
+     "heldout_sd": 0.00349237,
+     "se": 0.000174618,
+     "n": 400,
+     "diff_over_sd": -0.00345423,
+     "diff": -1.20634e-05,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    }
+   },
+   "u2v2a2": {
+    "kinship": {
+     "theory": 0.0618603,
+     "library": 0.0618603,
+     "heldout_mean": 0.061989,
+     "heldout_sd": 0.0111426,
+     "se": 0.00014385,
+     "n": 6000,
+     "diff_over_sd": 0.0115507,
+     "diff": 0.000128705,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    },
+    "ibs0": {
+     "theory": 0.0555348,
+     "library": 0.0555348,
+     "heldout_mean": 0.0554734,
+     "heldout_sd": 0.00328989,
+     "se": 4.24723e-05,
+     "n": 6000,
+     "diff_over_sd": -0.0186484,
+     "diff": -6.13513e-05,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    }
+   },
+   "u2v1a1": {
+    "kinship": {
+     "theory": 0.0618603,
+     "library": 0.0618603,
+     "heldout_mean": 0.0611803,
+     "heldout_sd": 0.0127713,
+     "se": 0.000301021,
+     "n": 1800,
+     "diff_over_sd": -0.0532486,
+     "diff": -0.000680051,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    },
+    "ibs0": {
+     "theory": 0.0555348,
+     "library": 0.0555348,
+     "heldout_mean": 0.0557266,
+     "heldout_sd": 0.0037532,
+     "se": 8.84637e-05,
+     "n": 1800,
+     "diff_over_sd": 0.0511043,
+     "diff": 0.000191804,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    }
+   },
+   "u3v1a2": {
+    "kinship": {
+     "theory": 0.0618603,
+     "library": 0.0618603,
+     "heldout_mean": 0.0619173,
+     "heldout_sd": 0.0122451,
+     "se": 0.000158084,
+     "n": 6000,
+     "diff_over_sd": 0.00465664,
+     "diff": 5.70212e-05,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    },
+    "ibs0": {
+     "theory": 0.0555348,
+     "library": 0.0555348,
+     "heldout_mean": 0.0555007,
+     "heldout_sd": 0.00361421,
+     "se": 4.66592e-05,
+     "n": 6000,
+     "diff_over_sd": -0.00942611,
+     "diff": -3.40679e-05,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    }
+   },
+   "u3v0a1": {
+    "kinship": {
+     "theory": 0.0618603,
+     "library": 0.0618603,
+     "heldout_mean": 0.0618305,
+     "heldout_sd": 0.0145547,
+     "se": 0.000148548,
+     "n": 9600,
+     "diff_over_sd": -0.00205014,
+     "diff": -2.98392e-05,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    },
+    "ibs0": {
+     "theory": 0.0555348,
+     "library": 0.0555348,
+     "heldout_mean": 0.055525,
+     "heldout_sd": 0.0042989,
+     "se": 4.38755e-05,
+     "n": 9600,
+     "diff_over_sd": -0.00227073,
+     "diff": -9.76167e-06,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    }
+   },
+   "deg4": {
+    "kinship": {
+     "theory": 0.0305037,
+     "library": 0.0305037,
+     "heldout_mean": 0.0303386,
+     "heldout_sd": 0.00915958,
+     "se": 8.5034e-05,
+     "n": 21600,
+     "diff_over_sd": -0.0180234,
+     "diff": -0.000165087,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    },
+    "ibs0": {
+     "theory": 0.0647905,
+     "library": 0.0647905,
+     "heldout_mean": 0.0648302,
+     "heldout_sd": 0.00269249,
+     "se": 2.4996e-05,
+     "n": 21600,
+     "diff_over_sd": 0.0147328,
+     "diff": 3.96679e-05,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    }
+   },
+   "deg5": {
+    "kinship": {
+     "theory": 0.0148254,
+     "library": 0.0148254,
+     "heldout_mean": 0.0147768,
+     "heldout_sd": 0.00651511,
+     "se": 3.7873e-05,
+     "n": 32800,
+     "diff_over_sd": -0.00746331,
+     "diff": -4.86242e-05,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    },
+    "ibs0": {
+     "theory": 0.0694184,
+     "library": 0.0694184,
+     "heldout_mean": 0.0694285,
+     "heldout_sd": 0.00191022,
+     "se": 1.11043e-05,
+     "n": 32800,
+     "diff_over_sd": 0.00526488,
+     "diff": 1.00571e-05,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    }
+   },
+   "deg6": {
+    "kinship": {
+     "theory": 0.00698626,
+     "library": 0.00698626,
+     "heldout_mean": 0.0068966,
+     "heldout_sd": 0.00468188,
+     "se": 2.97987e-05,
+     "n": 33600,
+     "diff_over_sd": -0.0191499,
+     "diff": -8.96573e-05,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    },
+    "ibs0": {
+     "theory": 0.0717324,
+     "library": 0.0717324,
+     "heldout_mean": 0.0717517,
+     "heldout_sd": 0.00136095,
+     "se": 8.66204e-06,
+     "n": 33600,
+     "diff_over_sd": 0.0142058,
+     "diff": 1.93335e-05,
+     "floor_governed": false,
+     "library_minus_theory": 0.0
+    }
+   }
+  },
+  "pit": {
+   "u1v0a1": {},
+   "u1v1a2": {
+    "kinship": {
+     "n": 3600,
+     "ks_d": 0.0133021,
+     "ks_p": 0.542699,
+     "deciles": [
+      368,
+      345,
+      357,
+      354,
+      351,
+      370,
+      342,
+      382,
+      356,
+      375
+     ]
+    },
+    "ibs0": {
+     "n": 3600,
+     "ks_d": 0.0100416,
+     "ks_p": 0.857264,
+     "deciles": [
+      356,
+      371,
+      374,
+      353,
+      348,
+      344,
+      367,
+      371,
+      368,
+      348
+     ]
+    }
+   },
+   "u1v1a1": {
+    "kinship": {
+     "n": 600,
+     "ks_d": 0.0583906,
+     "ks_p": 0.0321046,
+     "deciles": [
+      64,
+      64,
+      66,
+      81,
+      51,
+      57,
+      48,
+      57,
+      50,
+      62
+     ]
+    },
+    "ibs0": {
+     "n": 600,
+     "ks_d": 0.0392944,
+     "ks_p": 0.304401,
+     "deciles": [
+      65,
+      64,
+      62,
+      67,
+      59,
+      58,
+      63,
+      64,
+      55,
+      43
+     ]
+    }
+   },
+   "u2v0a1": {
+    "kinship": {
+     "n": 12800,
+     "ks_d": 0.0125116,
+     "ks_p": 0.0360547,
+     "deciles": [
+      1285,
+      1269,
+      1242,
+      1330,
+      1310,
+      1344,
+      1273,
+      1197,
+      1316,
+      1234
+     ]
+    },
+    "ibs0": {
+     "n": 12800,
+     "ks_d": 0.052975,
+     "ks_p": 1.16379e-31,
+     "deciles": [
+      1639,
+      1455,
+      1341,
+      1327,
+      1271,
+      1257,
+      1289,
+      1188,
+      1093,
+      940
+     ]
+    }
+   },
+   "u2v1a2": {
+    "kinship": {
+     "n": 7000,
+     "ks_d": 0.00817773,
+     "ks_p": 0.734105,
+     "deciles": [
+      717,
+      702,
+      700,
+      699,
+      663,
+      690,
+      703,
+      738,
+      726,
+      662
+     ]
+    },
+    "ibs0": {
+     "n": 7000,
+     "ks_d": 0.0641604,
+     "ks_p": 1.70273e-25,
+     "deciles": [
+      867,
+      834,
+      798,
+      717,
+      684,
+      687,
+      632,
+      642,
+      620,
+      519
+     ]
+    }
+   },
+   "u2v2a4": {
+    "kinship": {
+     "n": 400,
+     "ks_d": 0.0318168,
+     "ks_p": 0.800581,
+     "deciles": [
+      33,
+      39,
+      41,
+      52,
+      32,
+      42,
+      45,
+      46,
+      26,
+      44
+     ]
+    },
+    "ibs0": {
+     "n": 400,
+     "ks_d": 0.0367211,
+     "ks_p": 0.639686,
+     "deciles": [
+      40,
+      37,
+      36,
+      44,
+      35,
+      39,
+      43,
+      51,
+      39,
+      36
+     ]
+    }
+   },
+   "u2v2a2": {
+    "kinship": {
+     "n": 6000,
+     "ks_d": 0.00937991,
+     "ks_p": 0.663073,
+     "deciles": [
+      606,
+      614,
+      609,
+      590,
+      591,
+      585,
+      612,
+      585,
+      560,
+      648
+     ]
+    },
+    "ibs0": {
+     "n": 6000,
+     "ks_d": 0.0271962,
+     "ks_p": 0.000274174,
+     "deciles": [
+      721,
+      601,
+      590,
+      615,
+      623,
+      597,
+      573,
+      571,
+      575,
+      534
+     ]
+    }
+   },
+   "u2v1a1": {
+    "kinship": {
+     "n": 1800,
+     "ks_d": 0.0485262,
+     "ks_p": 0.000401679,
+     "deciles": [
+      188,
+      204,
+      188,
+      208,
+      178,
+      176,
+      180,
+      148,
+      158,
+      172
+     ]
+    },
+    "ibs0": {
+     "n": 1800,
+     "ks_d": 0.0139401,
+     "ks_p": 0.870449,
+     "deciles": [
+      197,
+      177,
+      183,
+      169,
+      177,
+      178,
+      183,
+      175,
+      184,
+      177
+     ]
+    }
+   },
+   "u3v1a2": {
+    "kinship": {
+     "n": 6000,
+     "ks_d": 0.0192366,
+     "ks_p": 0.0232732,
+     "deciles": [
+      538,
+      608,
+      641,
+      657,
+      635,
+      622,
+      588,
+      503,
+      590,
+      618
+     ]
+    },
+    "ibs0": {
+     "n": 6000,
+     "ks_d": 0.0223404,
+     "ks_p": 0.00493549,
+     "deciles": [
+      677,
+      586,
+      617,
+      597,
+      622,
+      620,
+      552,
+      612,
+      608,
+      509
+     ]
+    }
+   },
+   "u3v0a1": {
+    "kinship": {
+     "n": 9600,
+     "ks_d": 0.0189227,
+     "ks_p": 0.0020401,
+     "deciles": [
+      890,
+      1068,
+      1003,
+      1020,
+      976,
+      903,
+      980,
+      860,
+      927,
+      973
+     ]
+    },
+    "ibs0": {
+     "n": 9600,
+     "ks_d": 0.020075,
+     "ks_p": 0.000860082,
+     "deciles": [
+      1045,
+      1046,
+      907,
+      948,
+      988,
+      968,
+      982,
+      942,
+      936,
+      838
+     ]
+    }
+   },
+   "deg4": {
+    "kinship": {
+     "n": 4800,
+     "ks_d": 0.0378895,
+     "ks_p": 2.00923e-06,
+     "deciles": [
+      448,
+      554,
+      545,
+      520,
+      483,
+      438,
+      461,
+      427,
+      432,
+      492
+     ]
+    },
+    "ibs0": {
+     "n": 4800,
+     "ks_d": 0.0156551,
+     "ks_p": 0.188072,
+     "deciles": [
+      547,
+      475,
+      443,
+      483,
+      470,
+      479,
+      479,
+      509,
+      450,
+      465
+     ]
+    }
+   },
+   "deg5": {
+    "kinship": {
+     "n": 19200,
+     "ks_d": 0.0419731,
+     "ks_p": 7.89317e-30,
+     "deciles": [
+      1825,
+      2138,
+      2291,
+      2084,
+      2022,
+      1691,
+      1765,
+      1635,
+      1663,
+      2086
+     ]
+    },
+    "ibs0": {
+     "n": 19200,
+     "ks_d": 0.00870408,
+     "ks_p": 0.108386,
+     "deciles": [
+      2068,
+      1870,
+      1845,
+      1919,
+      1894,
+      1921,
+      1954,
+      1975,
+      1984,
+      1770
+     ]
+    }
+   },
+   "deg6": {
+    "kinship": {
+     "n": 14400,
+     "ks_d": 0.0484025,
+     "ks_p": 9.31409e-30,
+     "deciles": [
+      1196,
+      1767,
+      1735,
+      1560,
+      1504,
+      1450,
+      1327,
+      1153,
+      1229,
+      1479
+     ]
+    },
+    "ibs0": {
+     "n": 14400,
+     "ks_d": 0.00790942,
+     "ks_p": 0.326851,
+     "deciles": [
+      1542,
+      1402,
+      1387,
+      1395,
+      1469,
+      1470,
+      1413,
+      1445,
+      1461,
+      1416
+     ]
+    }
+   },
+   "UN": {
+    "kinship": {
+     "n": 20000,
+     "ks_d": 0.015062,
+     "ks_p": 0.000226724,
+     "deciles": [
+      2142,
+      1806,
+      2114,
+      2030,
+      1822,
+      1879,
+      2117,
+      2097,
+      1952,
+      2041
+     ]
+    },
+    "ibs0": {
+     "n": 20000,
+     "ks_d": 0.0133849,
+     "ks_p": 0.00153044,
+     "deciles": [
+      2002,
+      1974,
+      1984,
+      2032,
+      2022,
+      1842,
+      1987,
+      2131,
+      2037,
+      1989
+     ]
+    }
+   }
+  }
+ }
+}

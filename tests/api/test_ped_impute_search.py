@@ -38,7 +38,7 @@ def _lib():
     return _LIB['lib']
 
 
-def make_input(sex, year, pairs, n_extra=40, seed=0):
+def make_input(sex, year, pairs, n_extra=40, seed=0, cohort_years=True):
     """A PedInput: the people of the case, then n_extra unrelated people with birth years
     (the cohort's distribution h), and the listed pairs with statistics at the library's
     means of a type, or as given."""
@@ -47,6 +47,8 @@ def make_input(sex, year, pairs, n_extra=40, seed=0):
     ids = np.array(['p%02d' % i for i in range(n + n_extra)])
     sex = list(sex) + rng.integers(0, 2, n_extra).tolist()
     year = list(year) + rng.integers(1930, 2000, n_extra).astype(float).tolist()
+    if not cohort_years:                          # nobody in the cohort has a birth year
+        year = [NAN] * len(year)
     st = {'ibd1': [], 'ibd2': [], 'n_seg_merged': []}
     a, b = [], []
     for i, j, c in pairs:
@@ -66,9 +68,9 @@ def make_input(sex, year, pairs, n_extra=40, seed=0):
                       universe={'iid': ids}).validate()
 
 
-def case(sex, year, pairs):
+def case(sex, year, pairs, **kw):
     """(layer-1 result, layer 2, block id of person 0)."""
-    inp = make_input(sex, year, pairs)
+    inp = make_input(sex, year, pairs, **kw)
     res = Pa.infer_pairs(inp, learn=False)
     L2 = Sk.build(res, inp.individuals)
     return res, L2, int(L2.block_of[0])
@@ -123,6 +125,26 @@ def test_trio_orients_parent_offspring_without_ages():
     for j in (1, 2):
         assert p_of(res, br.pair_post, 0, j, PAR) > 0.999
     assert br.hypotheses[0].types == {(0, 1): PAR, (0, 2): PAR}
+
+
+def test_cohort_without_birth_years_has_no_age_term():
+    # the trio, in a cohort where nobody has a birth year: layer 3 orients parent-offspring from
+    # the relatives alone, and every hypothesis's age term is the mirror-image multiplicity only
+    # (the placeholder cohort distribution would otherwise pin the missing years together)
+    res, L2, b = case([1, 0, 1], [NAN] * 3, [(0, 1, PAR), (0, 2, PAR)], cohort_years=False)
+    assert not res.data.ages_known
+    br = Se.search_block(L2, res, b)
+    for j in (1, 2):
+        assert p_of(res, br.pair_post, 0, j, PAR) > 0.999
+    assert br.hypotheses[0].types == {(0, 1): PAR, (0, 2): PAR}
+    for h in br.hypotheses:
+        k = math.log2(math.exp(h.ages))
+        assert abs(k - round(k)) < 1e-9 and round(k) >= 0, h.ages      # log of 2**k, no density
+    # and with years in the cohort, the scores of the same case differ only through the ages
+    res2, L22, b2 = case([1, 0, 1], [NAN] * 3, [(0, 1, PAR), (0, 2, PAR)])
+    assert res2.data.ages_known
+    br2 = Se.search_block(L22, res2, b2)
+    assert br2.hypotheses[0].types == br.hypotheses[0].types
 
 
 def test_second_degree_resolved_by_sampled_parent():

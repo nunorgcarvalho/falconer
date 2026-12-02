@@ -501,7 +501,14 @@ class _Model:
 
     def age_component(self, q, persons, group):
         """(log density summed over images, number of mirror groups that mattered) of one
-        family (a set of people of the block)."""
+        family (a set of people of the block).  With no birth year anywhere in the cohort
+        (`PairData.ages_known` False) there is no cohort distribution to integrate the missing
+        years over, and the age term is the same for every hypothesis: it is left out (only
+        the multiplicity of the mirror images stays, from the caller).  A person without a
+        year in a cohort that has some is integrated over the cohort's distribution
+        (`ages.joint_log_density`), not pinned."""
+        if not self.res.data.ages_known:
+            return 0.0, 0
         persons = sorted(persons)
         nodes = q.node_of_row[persons]
         return A.joint_log_density(q.mother, q.father, q.sex, nodes, self.year[persons],

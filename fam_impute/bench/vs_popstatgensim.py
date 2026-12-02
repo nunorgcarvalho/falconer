@@ -92,10 +92,11 @@ POPS = {
     'mig05': dict(scenario='S2x', gens=5, demes=2, fst=0.05, mig=0.2),
     'am3': dict(scenario='S3a', gens=8, am=0.3),
     'am6': dict(scenario='S3b', gens=8, am=0.6),
-    # BEN-2: a dense cohort (most of three generations genotyped, dispersed sibship sizes up to
+    # BEN-2: a dense cohort (all of the last generation, half its parents' and a tenth of its
+    # grandparents' generation genotyped, dispersed sibship sizes up to
     # 9), for FI-7's capped neighborhoods; and biobank-like sparse sampling under structure,
     # where most probands have no genotyped relative (4x the population, 3%, 6%, 12% sampled)
-    'dense': dict(scenario='S6', gens=5, fractions=(0.8, 0.9, 1.0), offspring='dispersed'),
+    'dense': dict(scenario='S6', gens=5, fractions=(0.1, 0.5, 1.0), offspring='dispersed'),
     'bn05_sparse': dict(scenario='S2b-sparse', gens=5, demes=2, fst=0.05, mig=0.0,
                         fractions=(0.03, 0.06, 0.12), n_mult=4),
     'mig05_sparse': dict(scenario='S2x-sparse', gens=5, demes=2, fst=0.05, mig=0.2,
@@ -149,10 +150,13 @@ METHODS = ([('observed', 'observed', {}), ('af_pop', 'af_pop', {}), ('uaf_pop', 
               ('best[pc]', 'best', {'ibd': 'true', 'pc': True}),
               ('best_pc', BEST_PC, {'ibd': 'true', 'pc': True})]
            + [('glaive[cap%d]' % k, 'glaive:max_relatives=%d' % k, {}) for k in CAPS]
-           + [('glaive[nocap]', 'glaive:max_relatives=none', {})])
+           + [('glaive[nocap]', 'glaive:max_relatives=none', {}),
+              ('glaive[deg4]', 'glaive:degree=4', {}),
+              ('glaive[deg4,nocap]', 'glaive:degree=4,max_relatives=none', {})])
 # run only when named in --methods: snipar's IBD HMM costs minutes even at the small size; the
 # neighborhood caps are for the dense cohort
-OPT_IN = ('snipar[infer]',) + tuple('glaive[cap%d]' % k for k in CAPS) + ('glaive[nocap]',)
+OPT_IN = (('snipar[infer]',) + tuple('glaive[cap%d]' % k for k in CAPS)
+          + ('glaive[nocap]', 'glaive[deg4]', 'glaive[deg4,nocap]'))
 # pedigree-error variants: the methods that read the graph's relationships
 S5_METHODS = ('uaf_pop', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq2[blup]', 'lin_leq3[blup]',
               'lin_leq3[equal]', 'glaive', 'snipar', 'best')
@@ -1013,6 +1017,13 @@ def run_variant(sim, pop_key, variant, size, seed, threads, methods, log):
             except Exception as e:                               # noqa: BLE001
                 log('%-22s downstream ERROR %r' % (lab, e))
                 log(traceback.format_exc(limit=3))
+        # glaive's solver choice (FI-7): neighborhood sizes and how many sets the cap cut
+        for dk, dv in (res.diagnostics or {}).items():
+            if isinstance(dv, dict) and 'max_neighborhood_obs' in dv:
+                for kk in ('max_neighborhood_obs', 'n_sets_capped', 'n_targets_neighborhood',
+                           'max_group_obs', 'pcov_two_set_pairs'):
+                    if kk in dv:
+                        emit('diag:' + str(dk), kk, dv[kk])
         src = dict(zip(*np.unique(np.asarray(res.source).astype(str), return_counts=True)))
         if lab.startswith('best'):
             for s_, c_ in src.items():

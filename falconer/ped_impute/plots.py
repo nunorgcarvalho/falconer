@@ -215,14 +215,16 @@ def fig_ages(designs, title=''):
 
 
 def fig_em(history, title=''):
-    """EM convergence: marginal log likelihood per iteration (left, change from the first
-    iteration) and the per-degree rates relative to their final value (right)."""
+    """EM convergence: marginal log likelihood per iteration (left, from iteration 3,
+    relative to its final value) and the per-degree rates relative to their final value
+    (right)."""
     plt = _plt()
     fig, axs = plt.subplots(1, 2, figsize=(9, 3.4))
     ll = np.array([h['loglik'] for h in history])
-    axs[0].plot(np.arange(len(ll)), ll - ll[0], color=OKABE['blue'], marker='o', ms=3)
+    k0 = min(3, len(ll) - 1)                       # the first steps dwarf the rest
+    axs[0].plot(np.arange(k0, len(ll)), ll[k0:] - ll[-1], color=OKABE['blue'], marker='o', ms=3)
     axs[0].set_xlabel('iteration')
-    axs[0].set_ylabel('log likelihood minus first iteration')
+    axs[0].set_ylabel('log likelihood minus its final value')
     axs[0].set_title('marginal log likelihood', fontsize=9)
     groups = [g for g in history[-1]['rates']]
     for g in groups:

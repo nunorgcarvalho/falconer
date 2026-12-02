@@ -13,18 +13,19 @@ One pass over SNP blocks per run.  For each block:
   4. write the (b, t) block to the sink: an in-memory array, or the `fam_impute.v1` store
      (a .npy memmap, optionally uint16 fixed point).
 
-The result is a `FamImputeResult`.  The NumPy path here is written so that the fused C kernel
-of task FI-10 can replace steps 1-2 for centered plans: it takes the same arguments (packed
-genotypes, the union rows, the stacked CSR W, the per-SNP table) and must return the same
-(b, t) block.
+The result is a `FamImputeResult`.  Steps 1-2 run through the fused C kernel (`_kernel`,
+`_famimpute.c`) for packed genotypes with a uniform mean, centered and renormalized plans alike:
+it reads the 2-bit codes in place and never builds the decoded block.  The NumPy path here is
+the reference and the fallback (dense input, a non-uniform mean model, no compiler,
+`FSG_NO_KERNEL=1`); the kernel returns the same (b, t) block bit for bit.
 
 Determinism.  A SNP's value is a sum over the same non-zeros in the same order whatever the
 block size, and decoding has no cross-thread reductions, so results are bit-identical across
 `block_snps` and `n_threads`.
 
-Memory.  A block of b SNPs holds the decoded rows (`4 b r` bytes, r the rows read; scipy makes
-one transposed copy for the product) and about three (b, t) float32 blocks of output; the
-default b keeps the sum near 128 MB (`block_snps` overrides it).  Besides blocks the run holds
+Memory.  On the NumPy path a block of b SNPs holds the decoded rows (`4 b r` bytes, r the rows
+read; scipy makes one transposed copy for the product) and about three (b, t) float32 blocks of
+output; the default b keeps the sum near 128 MB (the fused kernel holds only the output blocks) (`block_snps` overrides it).  Besides blocks the run holds
 the (m, t) store (4 m t bytes, 2 m t as uint16, none as a file memmap) and the plans (sparse W,
 megabytes).  Measured, simulated: 30,000 couples, 60,000 parental rows, 3,000 SNPs, packed
 genotypes: 2.3 s; peak 1.06 GB with the 360 MB store in memory.

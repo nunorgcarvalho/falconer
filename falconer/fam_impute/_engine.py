@@ -37,6 +37,7 @@ import scipy.sparse as sp
 from .. import grm as _grm
 from ..threads import available_cpus
 from . import _fill
+from . import _kernel
 from ._freq import make_mean_model
 from ._plan import stack_plans
 from ._registry import Cascade, Context, resolve
@@ -340,7 +341,15 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     sink = ParSumSink(m, t_total, dtype, None if out is None else str(out) + '.par_sum.npy')
     need2 = any(g[0].mode == 'renormalized' or any(p.count_filled for p in g[0].plans)
                 for g in groups)
-    r_lin = max([g[0].rows.size for g in groups] + [0])
+    # the fused kernel (FI-10) applies a packed, uniform-mean group straight from the 2-bit
+    # genotypes; the NumPy path below is its reference and the fallback
+    fused = [None] * len(groups)
+    if _kernel.available(src, mu):
+        for gi, (stk, tcols) in enumerate(groups):
+            if stk.rows.size:
+                fused[gi] = _kernel.Fused(stk, tcols, stk.mode == 'centered'
+                                          and any(p.count_filled for p in stk.plans))
+    r_lin = max([g[0].rows.size for gi, g in enumerate(groups) if fused[gi] is None] + [0])
     buf = np.empty(w * r_lin, dtype=np.float32) if r_lin > 0 else None
     buf2 = np.empty(w * r_lin, dtype=np.float32) if need2 and r_lin > 0 else None
     Yb = np.empty((w, max(t_total, 1)), dtype=np.float32)
@@ -353,10 +362,15 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         mub = mu.mu_block(sl)
         Y = Yb[:b, :t_total]
         Y.fill(np.nan)
-        for stk, tcols in groups:
+        for gi, (stk, tcols) in enumerate(groups):
             r = stk.rows.size
             if r == 0:
                 Y[:, tcols] = (mub[:, None] * stk.scale[None, :]).astype(np.float32)
+                continue
+            if fused[gi] is not None:
+                ta = time.time()
+                fused[gi].apply(src, cols, mub, Y, nt)
+                t_app += time.time() - ta
                 continue
             D = buf[:b * r].reshape(b, r)
             ta = time.time()
@@ -432,6 +446,12 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         tb = time.time()
         sink.write(a, Y)
         t_wr += time.time() - tb
+    for fg in fused:
+        if fg is not None and fg.filled is not None:
+            for k, p in enumerate(fg.plans):
+                if p.count_filled and n_blocks:
+                    o0, o1 = fg.offset[k], fg.offset[k + 1]
+                    filled[p.key] = filled.get(p.key, 0) + int(fg.filled[o0:o1].sum())
     view = sink.close()
     timing.update(decode=t_dec, apply=t_app, write=t_wr, total=time.time() - t_start)
 

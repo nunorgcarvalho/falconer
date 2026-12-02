@@ -76,6 +76,7 @@ import numpy as np
 
 from .._plan import LinearPlan, accuracy, assemble, node_entries, parent_moments
 from .._registry import Coverage, Method, register
+from .._structure import realized_set_solve, soft_equal_plan, soft_relatives
 
 __all__ = ['Lin', 'blup_solve', 'REPAIR_CAUSES']
 
@@ -174,6 +175,25 @@ def _parse_key(key):
     return _Class('deg', 1, k), frozenset({'deg_leq%d' % k})
 
 
+def _soft(fam, cls, weights):
+    """True when lin reads the pair table's soft membership (FamilyGraph.from_structure with
+    a pair table): degree classes in both modes, full sibs with equal weights."""
+    return (getattr(fam, 'pair_dist', None) is not None
+            and (cls.kind == 'deg' or weights == 'equal'))
+
+
+def _soft_counts(fam, probands, cls, exclude_parent):
+    """(p,) number of soft members of the class besides the proband and its genotyped
+    parents."""
+    pp = fam.parents_of(probands)
+    indptr, rel, _ = soft_relatives(fam, probands, cls.kind, cls.lo, cls.hi, exclude_parent)
+    owner = np.repeat(np.arange(probands.size), np.diff(indptr))
+    ok = (rel != probands[owner])
+    if exclude_parent:
+        ok &= (rel != pp.mother_row[owner]) & (rel != pp.father_row[owner])
+    return np.bincount(owner[ok], minlength=probands.size)
+
+
 def _equal_sets(fam, probands, cls):
     """Equal-weight sets: per proband the sorted distinct nodes of the proband and its
     genotyped relatives of the class, its genotyped parents excluded.  Returns (pp, indptr,
@@ -226,7 +246,16 @@ def _blup_sets(fam, couples, cls):
         tgt.append(np.flatnonzero(g))
         nod.append(parents[g])
     if cls.kind == 'deg' and kid_n.size:
-        owner2, rel = _relatives_entries(fam, kid_n, cls.lo, cls.hi)
+        if getattr(fam, 'pair_dist', None) is not None:
+            # soft membership: every relative of any child with a positive probability of
+            # the class enters (through the expected kinship)
+            ip, rrow, _ = soft_relatives(fam, fam.row[kid_n], 'deg', cls.lo, cls.hi, False)
+            owner2 = np.repeat(np.arange(kid_n.size), np.diff(ip))
+            rel = fam.row_node[rrow]
+            ok = rel >= 0
+            owner2, rel = owner2[ok], rel[ok]
+        else:
+            owner2, rel = _relatives_entries(fam, kid_n, cls.lo, cls.hi)
         tgt.append(kid_t[owner2])
         nod.append(rel)
     return _csr_from_coo(T, np.concatenate(tgt), np.concatenate(nod), fam.n_nodes)
@@ -243,12 +272,23 @@ def _solve_sets(fam, mother, father, indptr, nodes, weights):
     repairs): repairs maps cause -> target indices."""
     T = indptr.size - 1
     sizes = np.diff(indptr)
-    v_t, tau2_self, _ = parent_moments(fam, mother, father)
-    ok = (mother >= 0) & (father >= 0)
+    tab = getattr(fam, 'table_couple', None)
+    if tab is not None:
+        # FamilyGraph.from_structure: the couple's moments from the tables (_structure)
+        cid = tab(mother, father)
+        ok = cid >= 0
+        v_t, tau2_self = np.full(T, np.nan), np.full(T, np.nan)
+        if ok.any():
+            v_t[ok], tau2_self[ok] = fam.couple_var(cid[ok])
+    else:
+        v_t, tau2_self, _ = parent_moments(fam, mother, father)
+        ok = (mother >= 0) & (father >= 0)
     tgt = np.repeat(np.arange(T), sizes)
     s = np.zeros(nodes.size)
     e = ok[tgt]
-    if e.any():
+    if e.any() and tab is not None:
+        s[e] = fam.cross_pairs(cid[tgt[e]], fam.row[nodes[e]])
+    elif e.any():
         s[e] = (fam.kinship(mother[tgt[e]], nodes[e]) + fam.kinship(father[tgt[e]], nodes[e]))
     w = np.zeros(nodes.size)
     if weights == 'equal':
@@ -317,6 +357,11 @@ class Lin(Method):
         class besides the proband's own parents (the parent is excluded, so a lone genotyped
         parent does not cover a proband)."""
         probands = np.asarray(probands, dtype=np.int64).reshape(-1)
+        if _soft(fam, self._cls, self.weights):
+            cnt = _soft_counts(fam, probands, self._cls, self.weights == 'equal')
+            if self.weights == 'equal':
+                return cnt > 0
+            return (cnt > 0) & (fam.parents_of(probands).couple >= 0)
         if self.weights == 'blup':
             pp = fam.parents_of(probands)
             return Coverage.of(fam, probands).all(self.requires) & (pp.couple >= 0)
@@ -326,8 +371,11 @@ class Lin(Method):
     def plan(self, ctx):
         fam, probands = ctx.fam, ctx.probands
         if self.weights == 'equal':
+            if _soft(fam, self._cls, 'equal'):
+                return soft_equal_plan(fam, probands, self._cls.kind, self._cls.lo,
+                                       self._cls.hi, self.label)
             return self._plan_equal(fam, probands)
-        return self._plan_blup(fam, probands)
+        return self._plan_blup(fam, probands, (ctx.options or {}).get('kinship', 'expected'))
 
     # -- equal weights: one target per proband ------------------------------------------------
 
@@ -355,7 +403,7 @@ class Lin(Method):
 
     # -- BLUP weights: one target per couple --------------------------------------------------
 
-    def _plan_blup(self, fam, probands):
+    def _plan_blup(self, fam, probands, kinship='expected'):
         pp = fam.parents_of(probands)
         if probands.size and (np.any(pp.node < 0) or np.any(pp.couple < 0)):
             raise ValueError("%s needs every proband in the graph with both parents defined "
@@ -366,18 +414,28 @@ class Lin(Method):
         target = target.ravel()
         T = uc.size
         indptr, nodes = _blup_sets(fam, uc, self._cls)
-        w, tau2, v_t, tau2_self, repairs = _solve_sets(fam, cp.mother[uc], cp.father[uc],
-                                                       indptr, nodes, 'blup')
+        extra = {}
+        if kinship == 'realized':
+            w, tau2, v_t, tau2_self, repairs, extra = realized_set_solve(
+                fam, cp.mother[uc], cp.father[uc], indptr, nodes)
+        elif kinship == 'expected':
+            w, tau2, v_t, tau2_self, repairs = _solve_sets(fam, cp.mother[uc], cp.father[uc],
+                                                           indptr, nodes, 'blup')
+        else:
+            raise ValueError("kinship must be 'expected' or 'realized', got %r" % (kinship,))
         tgt = np.repeat(np.arange(T, dtype=np.int64), np.diff(indptr))
         i_n, rows, wts = node_entries(fam, nodes, w)
         big = np.abs(wts) > _PRUNE
         rows_u, W = assemble(T, tgt[i_n][big], rows[big], wts[big])
         theta, theta_perp = accuracy(tau2, v_t, tau2_self)
         tids = np.array(['c%d' % c for c in uc])
-        diag = {'weights': 'blup',
-                'repairs': {c: int(repairs[c].size) for c in REPAIR_CAUSES},
-                'repair_targets': {c: tids[repairs[c][:_REPAIR_IDS]].tolist()
-                                   for c in REPAIR_CAUSES if repairs[c].size}}
+        diag = {'weights': 'blup', 'kinship': kinship,
+                'repairs': {c: int(v.size) for c, v in repairs.items()},
+                'repair_targets': {c: tids[v[:_REPAIR_IDS]].tolist()
+                                   for c, v in repairs.items() if v.size}}
+        diag.update(extra)
+        if getattr(fam, 'pair_dist', None) is not None and self._cls.kind == 'deg':
+            diag['membership'] = 'soft'
         return LinearPlan(
             key=self.label, rows=rows_u, W=W, probands=probands, target=target, theta=theta,
             theta_perp=theta_perp, tau2=tau2, var_target=v_t, status=pp.status.copy(),

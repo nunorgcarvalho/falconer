@@ -17,7 +17,8 @@ FI-5 snipar):
   * `MeanModel` (`_freq`): population ('pop', 'given') means; the expected-value fill
     (2 p, never p) is in `_fill`;
   * `read_v1`, `write_v1`: the `fam_impute.v1` fileset (`_sink`);
-  * methods so far: `observed`, `af_pop`, `uaf_pop`.
+  * methods so far: `observed`, `af_pop`, `uaf_pop`, and `snipar` (task FI-5: block method on the
+    snipar fork's `snipar.imputation.arrays`; needs the fork, see methods/snipar.py).
 
 Sex is int8 in popstatgensim's coding (0 female, 1 male, -1 unknown), shared with
 falconer.ped_impute; `sex_from_plink` and `sex_from_ukb` convert file codes."""

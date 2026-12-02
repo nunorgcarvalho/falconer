@@ -22,6 +22,11 @@ dependencies = ["numpy", "scipy", "pandas"]
 # h5py: PRS-CS reference panels; threadpoolctl: scoped BLAS thread limits (falconer.threads)
 full = ["h5py", "threadpoolctl"]
 test = ["pytest"]
+# pgenlib: the PLINK 2 .pgen output of `falconer fam-impute --pgen`
+pgen = ["pgenlib"]
+# snipar: the `snipar` methods of `falconer fam-impute`.  Pinned to the head of the fork's
+# `arrays` branch (nunorgcarvalho/snipar), which the methods are built against.
+snipar = ["snipar @ git+https://github.com/nunorgcarvalho/snipar@7949e540ed3d09e72591d8d5cef9832529813af7"]
 
 [project.scripts]
 falconer = "falconer.cli:main"
@@ -37,4 +42,6 @@ fastprscs = "prscs/fastprscs"
 fasttwas = "twas/fasttwas"
 
 [tool.setuptools.package-data]
-"*" = ["*.c", "*.h"]
+"*" = ["*.c", "*.h"]            # includes fam_impute/_famimpute.c, like _gwas.c and _grm.c
+# pedImpute's fitted likelihood library (loaded at run time)
+"falconer.ped_impute" = ["library_data/*.json"]

@@ -29,6 +29,7 @@ bin/falconer <command> [arguments]        # or: python3 -m falconer <command> ..
 | `falconer pops` | PoPS gene prioritisation from MAGMA gene results and a gene x feature matrix (one or many traits, leave-one-chromosome-out) | `pops.py` | `pops/` |
 | `falconer gwas` | linear association of individual genotypes with one or many traits: population sample, within sibships, trios (direct and parental effects) | PLINK `--glm` (linear); popstatgensim's native GWAS | `gwas/` |
 | `falconer pca` | principal components of individual genotypes: exact, or randomized block Krylov | PLINK 2 `--pca`, FastPCA; popstatgensim's native PCA | `pca/` |
+| `falconer fam-impute` | imputation of non-genotyped parents' (and relatives') genotypes from genotyped family members: best-method selection, glaive, linear, snipar and allele-frequency methods; `fam_impute.v1` fileset or PLINK 2 `.pgen` output | snipar's `impute`; popstatgensim's native parental imputation | `fam_impute/` |
 
 `falconer/` is the Python package: the shared core every command imports (usable directly:
 `from falconer import susie, coloc, reml`) and the command dispatcher.  `finemap/rpkg` is an
@@ -82,6 +83,7 @@ several of them needed the same building blocks.  Those now exist once:
 | `gwas.py`, `_gwas.c` | per-SNP least squares on packed genotypes without decoding them to a matrix (population, sib_difference, trio), many traits per pass; in memory as `falconer.gwas.assoc` | `falconer gwas` |
 | `grm.py`, `_grm.c` | genetic relationship matrices from packed or dense genotypes: decoded through a per-SNP table into float32 blocks, BLAS products in tiles of the packed lower triangle, classes of SNPs and leave-one-chromosome-out in one pass; in memory as `falconer.grm.build`, which returns the GRMSet `falconer.greml` and `falconer.he` fit; `grm.rdr` (RDR's R_oo, R_pp, R_op in one pass, parents as rows, genotypes or imputed sums) and `grm.dgrm` (DGREML's DGRM at a cost that does not grow with the number of chromosomes; see `docs/dgrm.md`) | `falconer grm` |
 | `pca.py`, `_pca.c` | the standardized genotype matrix as an operator (Z V, Z'U from packed genotypes through nibble look-up tables) and principal components, exact or randomized block Krylov; in memory as `falconer.pca.pca` | `falconer pca` |
+| `fam_impute/` (`_famimpute.c`), `ped_impute/` | family-based imputation of parental genotypes: the family graph, kinship and Henderson A^-1, the method registry and engine, the `fam_impute.v1` and `.pgen` sinks; pedImpute's pedigree types, KING adapter and fitted likelihood library (`library_data/*.json`) | `falconer fam-impute` |
 | `threads.py`, `build.py`, `_vec.h` | BLAS pinning before forking workers; compile-on-first-use loader for C kernels; vector helpers | all Python tools |
 
 Consequences worth knowing:

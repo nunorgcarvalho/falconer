@@ -15,6 +15,7 @@
     falconer pops ...       gene prioritisation from MAGMA results and gene features (PoPS)
     falconer gwas ...       linear association of individual genotypes: population, sibships, trios
     falconer pca ...        principal components of individual genotypes, exact or randomized
+    falconer fam-impute ... imputation of non-genotyped parents' (and relatives') genotypes in families
 
 Everything after the subcommand is passed to that tool unchanged (`falconer ldsc --help`).
 This module imports nothing heavy: several tools pin the number of BLAS threads before
@@ -54,6 +55,9 @@ COMMANDS = {
                                  'sample, within sibships (sib_difference), trios (direct and parental effects)'),
     'pca': ('pca/pca.py', [], 'principal components of individual genotypes (eigenvectors of the GRM): exact, '
                               'or randomized block Krylov'),
+    'fam-impute': ('fam_impute/fam_impute.py', [], 'impute the genotypes of non-genotyped parents (and other '
+                                                   'relatives) from genotyped family members: best, glaive, lin, '
+                                                   'snipar, allele-frequency methods; fam_impute.v1 / .pgen output'),
 }
 
 
@@ -73,6 +77,8 @@ def main(argv=None):
         print('falconer ' + VERSION)
         return 0
     cmd = argv[0]
+    if cmd not in COMMANDS and cmd.replace('_', '-') in COMMANDS:
+        cmd = cmd.replace('_', '-')              # fam_impute = fam-impute
     if cmd not in COMMANDS:
         sys.stderr.write("falconer: unknown command '%s'\n\n" % cmd)
         usage(sys.stderr)

@@ -10,9 +10,10 @@ this module calls `snipar.imputation.arrays.impute_arrays` on each.
 Install.  The module that the method needs, `snipar.imputation.arrays`, exists only in the fork,
 https://github.com/nunorgcarvalho/snipar, branch `arrays`; upstream snipar does not have it:
 
-    pip install "snipar @ git+https://github.com/nunorgcarvalho/snipar@arrays"
+    pip install "snipar @ git+https://github.com/nunorgcarvalho/snipar@7949e540ed3d09e72591d8d5cef9832529813af7"
 
-(the Falconer extra `snipar` will point there, task FI-11).  The import is lazy, at the start
+(the Falconer extra `snipar` is the same pinned install; the commit is the head of the fork's
+`arrays` branch, with `mate_freqs`).  The import is lazy, at the start
 of a run that uses the method, and checks for that module specifically.
 
 Coverage (per proband, from the family graph, both parents known):
@@ -80,7 +81,10 @@ import numpy as np
 from .._registry import Method, register
 
 _FORK = 'https://github.com/nunorgcarvalho/snipar'
-_INSTALL = 'pip install "snipar @ git+%s@arrays"' % _FORK
+# pinned to a commit of the fork's `arrays` branch (head at the time of FI-11, with mate_freqs), so
+# installs are reproducible; the same pin is the `snipar` extra in pyproject.toml
+_FORK_COMMIT = '7949e540ed3d09e72591d8d5cef9832529813af7'
+_INSTALL = 'pip install "snipar @ git+%s@%s"' % (_FORK, _FORK_COMMIT)
 _SIB, _ONE = 1, 2                                  # family kinds of `_classify`
 _DIAG = ('ratio_ibd0', 'mendelian_error_ratio', 'estimated_genotyping_error',
          'sib_ratio_backup', 'parent_ratio_backup')

@@ -53,7 +53,7 @@ and `snipar_pc` use it.
    noise alone would produce, so a variant whose PCs explain no more than that is pooled. The
    shrunk frequency is still linear in the design row: $\tilde p_{\ell j}=d_\ell^\top C_j$ with
    $C_j=\lambda_jB_j+(1-\lambda_j)\bar p_je_0$.
-4. **$K$ by cross-validation.** With `n_pcs=None`, $K\in\{0,\dots,\texttt{max\_pcs}\}$ minimizes the
+4. **$K$ by cross-validation.** With `n_pcs=None`, $K$ from 0 up to `max_pcs` is the one that minimizes the
    held-out squared error of the shrunk predictions on projected held-out unrelateds, weighted by
    $1/(\bar p(1-\bar p))$. $K=0$ is the pooled mean.
 5. **The covariance stays pooled.** Only the mean is ancestry-specific. $W$ is built from the
@@ -85,8 +85,8 @@ PCA SNPs). With given `pcs=` the scale is unknown and $s^2$ is taken as about 0.
 
 ### `af_pc` and `uaf_pc`
 
-$$\texttt{af\_pc}:\ \hat T=\mu_T,\qquad
-  \texttt{uaf\_pc}:\ \hat T=\mu_T+\tfrac12(g_i-\mu_i),$$
+`af_pc` and `uaf_pc` are
+$$\hat T=\mu_T\qquad\text{and}\qquad \hat T=\mu_T+\tfrac12(g_i-\mu_i)$$
 with $\mu_i=2f_i$ the proband's own expected dosage and $\mu_T=2f_{\rm lat}$, where $f_{\rm lat}$ is
 the frequency at the ancestry of a latent parent of **the proband alone** (the no-parent model
 with $n=1$). Both are strictly lone-proband methods: a genotyped parent's genotype and score are

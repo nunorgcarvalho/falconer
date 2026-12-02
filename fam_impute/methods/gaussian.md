@@ -55,7 +55,7 @@ beyond the proband.
 **The $\theta^\perp$ decomposition** (glaive's sidecar). For the representative child $i$, every other
 observed node gets a degree and, when the pedigree makes it certain, a type: FS, par, offspring,
 avuncular, grandparent, half_sib, first_cousin. The $\theta^\perp$ of a class is that of the BLUP from
-$\{i\}$ plus the class's nodes, clipped to $[0,1]$, plus degree classes `deg_eqK`/`deg_leqK` up to 4.
+the child $i$ plus the class's nodes, clipped to $[0,1]$, plus degree classes `deg_eqK`/`deg_leqK` up to 4.
 `plan.theta_perp_by` holds it; `plan.classes` names the classes that contributed. Only the
 covariance form computes it.
 

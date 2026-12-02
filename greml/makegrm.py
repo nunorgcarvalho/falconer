@@ -9,6 +9,7 @@ files `falconer greml`, GCTA and MPH read.
                [--missing mean|pairwise] [--read-freq geno.afreq] [--format gcta|mph]
                [--threads 8]
   falconer grm --bfile geno --out out/rdr --rdr [--keep ...] [--extract ...] [--maf ...]
+               [--parental-sum fam_impute_prefix]
   falconer grm --bfile geno --out out/am  --dgrm [between_chroms|genome_wide] [--keep ...]
 
 K = Z Z' / D, Z the genotypes (copies of the .bim A1) centred at 2p and scaled by
@@ -26,9 +27,14 @@ optional header line starting with SNP; SNPs not listed are not used), or --maf-
 RDR (--rdr; relatedness disequilibrium regression, Young et al. 2018): the three matrices
 R_oo, R_pp, R_op of the offspring in the fileset whose father and mother (the .fam PAT and MAT
 columns, within the same FID) are also in it, from one pass: <out>.o / .p / .op.grm.*.  Parents
-need not be kept (--keep / --remove choose the offspring).  Imputed or other parental dosages
-go through the Python API (falconer.grm.rdr, which takes aligned dense parental genotypes or
-parental sums).  Only --missing mean; --partition, --maf-bins, --loco, --alpha, --read-freq
+need not be kept (--keep / --remove choose the offspring).  --parental-sum PREFIX takes the
+parental sums of a fam_impute.v1 fileset instead (falconer fam-impute --out PREFIX): the
+probands are aligned to the .fam by FID and IID, the SNPs to the .bim by ID (a SNP the fileset
+lacks is left out; swapped A1 and A2 use 4 - s; other allele disagreements are refused), and
+the targets, shared by full sibs, are expanded to offspring block by block.  The offspring are
+the probands the fileset imputed (--keep / --remove choose among them).  Other imputed or
+parental dosages go through the Python API (falconer.grm.rdr, which takes aligned dense
+parental genotypes or parental sums).  Only --missing mean; --partition, --maf-bins, --loco, --alpha, --read-freq
 do not apply.
 
 DGRM (--dgrm; DGREML's disequilibrium relationship matrix, Zhang et al. 2025): the GRM and the
@@ -82,6 +88,8 @@ def build_parser():
     add('--block-snps', type=int, default=None, help='SNPs decoded at a time (default: about 128 MB)')
     add('--mmap', action='store_true', help='memory-map the .bed instead of reading it')
     add('--rdr', action='store_true', help="RDR's R_oo, R_pp, R_op for the offspring with both parents (.fam PAT/MAT) in the fileset")
+    add('--parental-sum', default=None, metavar='PREFIX',
+        help='--rdr: parental sums from a fam_impute.v1 fileset (falconer fam-impute --out PREFIX) instead of the .fam parents')
     add('--dgrm', nargs='?', const='between_chroms', default=None, choices=['between_chroms', 'genome_wide'],
         help="DGREML's GRM and DGRM (default method between_chroms)")
     add('--dgrm-chrom-per-snp', action='store_true', help='--dgrm: every SNP its own chromosome (independent sites)')
@@ -129,6 +137,8 @@ def main(argv=None):
                               ('--double', a.double), ('--read-freq', a.rdr and a.read_freq)) if v]
         if bad:
             raise SystemExit('%s: not used with %s' % (', '.join(bad), '--rdr' if a.rdr else '--dgrm'))
+    if a.parental_sum and not a.rdr:
+        raise SystemExit('--parental-sum needs --rdr')
     if a.dgrm_chrom_per_snp and not a.dgrm:
         raise SystemExit('--dgrm-chrom-per-snp needs --dgrm')
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -250,8 +260,29 @@ def _family_matrices(a, bed, rows, snp, freq, log, t0, logf):
     cols = np.flatnonzero(snp)
     if len(cols) == 0:
         raise SystemExit('no SNPs left')
+    inp = None
+    if a.rdr and a.parental_sum:
+        from falconer.fam_impute import rdr_inputs
+        try:
+            inp = rdr_inputs(a.parental_sum, fam, bim, snp=snp)
+        except ValueError as e:
+            raise SystemExit('--parental-sum: %s' % e)
+        if inp['use'].sum() < len(cols):
+            log('--parental-sum: %d of the %d SNPs are not in %s and are left out'
+                % (len(cols) - inp['use'].sum(), len(cols), a.parental_sum))
+        cols = np.flatnonzero(inp['use'])
     sub = bed if len(cols) == bed.m else (np.ascontiguousarray(bed.packed[cols]), bed.n)
-    if a.rdr:
+    if inp is not None:
+        off = np.intersect1d(rows, inp['rows'])
+        log('--rdr: %d of the %d individuals used are probands imputed in %s'
+            % (len(off), len(rows), a.parental_sum))
+        if len(off) == 0:
+            raise SystemExit('--rdr: no individual used is a proband imputed in %s' % a.parental_sum)
+        S = grm.rdr(sub, parental_sum=inp['parental_sum'], rows=off, block_snps=a.block_snps,
+                    log=log, ids=list(fam['IID'].astype(str).to_numpy()[off]), n_threads=a.threads)
+        out_rows = off
+        snp_freq = S.freq
+    elif a.rdr:
         fid, iid = fam['FID'].astype(str).to_numpy(), fam['IID'].astype(str).to_numpy()
         pos = {(f, i): k for k, (f, i) in enumerate(zip(fid, iid))}
         par = {}

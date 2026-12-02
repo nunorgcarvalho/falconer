@@ -691,11 +691,99 @@ def _is_index(v):
             and np.ndim(v) == 1 and np.asarray(v).dtype.kind in 'iu')
 
 
+class _TargetSum(object):
+    """Parental sums stored once per target (a column shared by full sibs), expanded to
+    offspring rows block by block: the `parental_sum=(values_mt, target_of)` form of `rdr`.
+
+    values_mt  (m, t) SNP-major target values on the 0-4 scale, NaN = not imputed: a float
+               array (a memmap allowed), a uint16 fixed-point array (value * 65534 / 4,
+               65535 = not imputed; fam_impute's compact storage), or an object with `shape`
+               and `block(cols)` that returns the (len(cols), t) float32 block
+    target_of  (n,) column of each row of geno, -1 for a row with no target
+    Same interface as the dense `_Geno` (`called`, `decode`); `packed` is None."""
+    packed = None
+    _U16_SCALE = 65534.0 / 4.0
+    _U16_MISSING = 65535
+
+    def __init__(self, values_mt, target_of):
+        self.v = values_mt
+        self.tof = np.asarray(target_of)
+        if self.tof.ndim != 1 or self.tof.dtype.kind not in 'iu':
+            raise ValueError('parental_sum: target_of must be an (n,) integer array')
+        self.tof = self.tof.astype(np.int64, copy=False)
+        shape = getattr(values_mt, 'shape', None)
+        if shape is None or len(shape) != 2:
+            raise ValueError('parental_sum: values_mt must be an (m, t) array')
+        self.n, self.m, self.t = len(self.tof), int(shape[0]), int(shape[1])
+        if self.tof.size and self.tof.max() >= self.t:
+            raise ValueError('parental_sum: target_of has a column beyond the %d target(s)' % self.t)
+        if not hasattr(values_mt, 'block') and np.asarray(values_mt[:0]).dtype.kind not in 'fu':
+            raise ValueError('parental_sum: values_mt must be float or uint16 fixed point')
+
+    def _block(self, cols, targets=None):
+        """float32 (len(cols), len(targets)) values (all targets when None), NaN = missing."""
+        cols = np.asarray(cols)
+        if hasattr(self.v, 'block'):
+            b = self.v.block(cols)
+        else:
+            if cols.size and np.array_equal(cols, np.arange(cols[0], cols[0] + cols.size)):
+                b = self.v[cols[0]:cols[0] + cols.size]
+            else:
+                b = self.v[cols]
+            b = np.asarray(b)
+            if b.dtype == np.uint16:
+                f = (b.astype(np.float64) / self._U16_SCALE).astype(np.float32)
+                f[b == self._U16_MISSING] = np.nan
+                b = f
+        return b if targets is None else b[:, targets]
+
+    def _tcol(self, rows):
+        tc = self.tof if rows is None else self.tof[rows]
+        if tc.size and tc.min() < 0:
+            raise ValueError('parental_sum: an offspring used has no target (target_of < 0)')
+        return tc
+
+    def called(self, rows, cols, nt):
+        """(sum of the called dosages, number of calls) of SNPs cols over rows, each target
+        counted once per offspring row that uses it."""
+        tc = self._tcol(rows)
+        use, inv = np.unique(tc, return_inverse=True)
+        w = np.bincount(inv, minlength=len(use)).astype(np.float64)
+        cols = np.asarray(cols, dtype=np.int64)
+        s, nobs = np.empty(len(cols)), np.empty(len(cols), dtype=np.int64)
+        step = max(1, _BLOCK_BYTES // (8 * max(len(use), 1)))
+        for a in range(0, len(cols), step):
+            X = np.asarray(self._block(cols[a:a + step], use), dtype=np.float64)
+            ok = X >= 0
+            s[a:a + step] = np.where(ok, X, 0.0) @ w
+            nobs[a:a + step] = np.rint(ok @ w).astype(np.int64)
+        return s, nobs
+
+    def decode(self, rows, cols, lut, out, nt):
+        """out[k, :] = (value - lut[k, 0]) * lut[k, 1] of each offspring row at SNP cols[k]
+        (lut[k, 2] where missing), float32 (p, n)."""
+        tc = self._tcol(rows)
+        X = np.asarray(self._block(np.asarray(cols, dtype=np.int64), tc), dtype=np.float64)
+        miss = ~(X >= 0)
+        Z = (X - lut[:, 0:1]) * lut[:, 1:2]
+        Z[miss] = np.broadcast_to(lut[:, 2:3], miss.shape)[miss]
+        out[...] = Z
+        return out
+
+
 def _parent_sources(mother, father, parental_sum, n, m, lib):
-    """('index', mo, fa) | ('pair', msrc, fsrc) | ('sum', psrc)."""
+    """('index', mo, fa) | ('pair', msrc, fsrc) | ('sum', psrc) | ('target', tsrc)."""
     if parental_sum is not None:
         if mother is not None or father is not None:
             raise ValueError('give mother and father, or parental_sum, not both')
+        if (isinstance(parental_sum, tuple) and len(parental_sum) == 2
+                and np.ndim(parental_sum[1]) == 1):          # (values_mt, target_of)
+            s = _TargetSum(*parental_sum)
+            if (s.n, s.m) != (n, m):
+                raise ValueError('parental_sum=(values_mt, target_of): target_of must have one '
+                                 'entry per row of geno (%d) and values_mt one row per SNP (%d); '
+                                 'got %d and %d' % (n, m, s.n, s.m))
+            return ('target', s)
         s = _Geno(parental_sum, lib)
         if s.packed is not None:
             raise ValueError('parental_sum must be a dense (n, m) matrix of summed dosages (0-4)')
@@ -760,7 +848,15 @@ def rdr(geno, mother=None, father=None, *, parental_sum=None, rows=None, freq=No
               on the 0-4 scale (non-integer allowed, e.g. fam_impute's / snipar's imputed
               parental sums; NaN = missing), aligned with geno's rows; standardized as above,
               (g - 4 p_par) / sqrt(2 p_par (1 - p_par)), exactly as popstatgensim's
-              rdr_grms standardizes mother + father
+              rdr_grms standardizes mother + father.  Alternatively a pair
+              (values_mt, target_of) that stores each target once: values_mt is the (m, t)
+              SNP-major array of target sums (float32 with NaN missing, a memmap allowed; or
+              uint16 fixed point, value * 65534 / 4 with 65535 missing; or an object with
+              `shape` and `block(cols)` returning the (len(cols), t) float32 block), and
+              target_of the (n,) target column of each row of geno (-1: none; every offspring
+              used needs one).  Full sibs sharing a target are expanded block by block, never
+              held duplicated; the result equals the dense form of the expanded matrix.
+              `FamImputeResult.rdr_args()` and `falconer.fam_impute.rdr_inputs` build it
     rows      offspring to use (indices or a boolean mask; default all, or with parent
               indices all with both parents known)
     freq      (m,) external frequencies of the counted allele, used for both p_o and p_par
@@ -819,7 +915,7 @@ def rdr(geno, mother=None, father=None, *, parental_sum=None, rows=None, freq=No
         if freq is None:
             s, nobs = src.called(orows, allc, nt)
             p_o = s / (2.0 * nobs)
-            if par[0] == 'sum':
+            if par[0] in ('sum', 'target'):
                 s, nobs = par[1].called(orows, allc, nt)
                 p_p = s / (4.0 * nobs)
             else:
@@ -861,7 +957,8 @@ def rdr(geno, mother=None, father=None, *, parental_sum=None, rows=None, freq=No
     npk = n * (n + 1) // 2
     say('RDR GRMs: %d offspring, %d SNPs (%s parents); %.2f GB of triangles'
         % (n, M, {'index': 'parent rows of geno', 'pair': 'aligned parental genotypes',
-                  'sum': 'aligned parental sums'}[par[0]], 3 * npk * np.dtype(acc_t).itemsize / 1e9))
+                  'sum': 'aligned parental sums',
+                  'target': 'parental sums by target'}[par[0]], 3 * npk * np.dtype(acc_t).itemsize / 1e9))
     acc = [np.zeros(npk, dtype=acc_t) for _ in range(3)]
     idx = np.flatnonzero(use)
     w = int(block_snps) if block_snps else int(min(8192, max(64, _BLOCK_BYTES // (4 * n))))

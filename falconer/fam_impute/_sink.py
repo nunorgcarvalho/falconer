@@ -27,6 +27,8 @@ Dtypes.
 
 `write_v1(result, prefix)` writes the fileset of an in-memory result, `read_v1(prefix)`
 reads one back as a `FamImputeResult` whose `target_par_sum` is memory-mapped.
+`rdr_inputs(prefix, fam, bim)` aligns a fileset to a genotype fileset's individuals and SNPs
+and returns the arguments of `falconer.grm.rdr` (`falconer grm --rdr --parental-sum`).
 """
 import hashlib
 import json
@@ -37,7 +39,7 @@ import numpy as np
 from ._result import FamImputeResult
 
 __all__ = ['FORMAT', 'FIXED_SCALE', 'MISSING_U16', 'encode_u16', 'decode_u16', 'FixedPointView',
-           'ParSumSink', 'write_v1', 'read_v1', 'bim_sha1']
+           'ParSumSink', 'write_v1', 'read_v1', 'bim_sha1', 'V1Sums', 'rdr_inputs']
 
 FORMAT = 'fam_impute.v1'
 FIXED_SCALE = 65534.0 / 4.0         # 16383.5
@@ -299,3 +301,83 @@ def read_v1(prefix, fam=None, mmap=True):
                      mean_model=man.get('mean_model'), kinship=man.get('kinship')))
     res.diagnostics = {'bim': bim, 'source_bim_sha1': man.get('source_bim_sha1')}
     return res
+
+
+# ---- the RDR hookup (task FI-13) -----------------------------------------------------------------
+
+class V1Sums:
+    """The (m_used, t) SNP-major target sums of a `fam_impute.v1` fileset, restricted to the SNPs
+    a reader uses and in its order, with the alleles swapped relative to the reader's .bim
+    flipped to $4 - s$.  It has the interface `falconer.grm.rdr` reads for
+    `parental_sum=(values_mt, target_of)`: `shape` and `block(cols)`, which gives the
+    (len(cols), t) float32 block (NaN = not imputed) without reading anything else.
+
+    stored  the fileset's (m, t) par_sum array (float32, or uint16 fixed point), memmap allowed
+    site    row of `stored` of each used SNP
+    flip    bool per used SNP: A1 and A2 swapped between the fileset and the reader"""
+
+    def __init__(self, stored, site, flip):
+        self.stored = stored
+        self.site = np.asarray(site, dtype=np.int64)
+        self.flip = np.asarray(flip, dtype=bool)
+        self.shape = (len(self.site), stored.shape[1])
+
+    def block(self, cols):
+        cols = np.asarray(cols, dtype=np.int64)
+        rows = self.site[cols]
+        if rows.size and np.array_equal(rows, np.arange(rows[0], rows[0] + rows.size)):
+            raw = np.asarray(self.stored[rows[0]:rows[0] + rows.size])
+        else:
+            raw = np.asarray(self.stored[rows])
+        out = decode_u16(raw) if raw.dtype == np.uint16 else np.array(raw, dtype=np.float32)
+        f = self.flip[cols]
+        if f.any():
+            out[f] = 4.0 - out[f]
+        return out
+
+
+def rdr_inputs(prefix, fam, bim, snp=None, mmap=True):
+    """Align a `fam_impute.v1` fileset to the individuals and SNPs of a genotype fileset, as
+    arguments for `falconer.grm.rdr` (design 10.3, the reader's three steps).
+
+    prefix  the fileset
+    fam     DataFrame with FID and IID, one row per genotype row (Bed.fam); the probands are
+            aligned to it by (FID, IID), an error when one is missing
+    bim     DataFrame of the genotype fileset's SNPs (SNP, A1, A2 columns), one row per SNP
+    snp     optional bool mask over the rows of `bim`: the SNPs wanted (default all)
+
+    SNPs are matched by ID.  A SNP the fileset lacks is dropped; A1 and A2 swapped gives
+    $4 - s$; any other disagreement of alleles raises ValueError.
+
+    Returns a dict with
+      parental_sum  (V1Sums, target_of): the SNPs used in the order of `use`, and the (n,)
+                    target column of every genotype row (-1 for rows that are not probands)
+      rows          the probands some method imputed (genotype rows)
+      use           bool mask over `bim` of the SNPs used: pass the genotypes restricted to
+                    these SNPs (`np.flatnonzero(use)`) to grm.rdr
+      result        the FamImputeResult read (target_par_sum memory-mapped)"""
+    res = read_v1(prefix, fam=fam, mmap=mmap)
+    fb = res.diagnostics['bim']
+    if fb['SNP'].duplicated().any():
+        raise ValueError('%s.bim: a SNP appears more than once' % prefix)
+    want = np.ones(len(bim), dtype=bool) if snp is None else np.asarray(snp, dtype=bool)
+    where = {k: i for i, k in enumerate(fb['SNP'])}
+    site = np.array([where.get(k, -1) for k in bim['SNP']], dtype=np.int64)
+    use = want & (site >= 0)
+    if not use.any():
+        raise ValueError('no SNP of the genotypes is in the fam_impute fileset %s' % prefix)
+    a1, a2 = bim['A1'].astype(str).to_numpy(), bim['A2'].astype(str).to_numpy()
+    f1, f2 = fb['A1'].to_numpy()[np.maximum(site, 0)], fb['A2'].to_numpy()[np.maximum(site, 0)]
+    same = (a1 == f1) & (a2 == f2)
+    swap = (a1 == f2) & (a2 == f1) & ~same
+    bad = use & ~same & ~swap
+    if bad.any():
+        raise ValueError('%d SNP(s) have alleles in the genotypes that disagree with the '
+                         'fam_impute fileset %s (first: %s)'
+                         % (bad.sum(), prefix, bim['SNP'].iloc[np.flatnonzero(bad)[0]]))
+    stored = np.load(str(prefix) + '.par_sum.npy', mmap_mode='r' if mmap else None)
+    sums = V1Sums(stored, site[use], swap[use])
+    target_of = np.full(len(fam), -1, dtype=np.int64)
+    target_of[res.individuals] = res.target
+    return {'parental_sum': (sums, target_of), 'rows': res.individuals[res.source != ''],
+            'use': use, 'result': res}

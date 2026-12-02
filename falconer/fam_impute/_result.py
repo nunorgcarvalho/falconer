@@ -219,17 +219,28 @@ class FamImputeResult(Result):
             cols[name] = getattr(self, name)[self.target]
         return pd.DataFrame(cols)
 
-    def rdr_args(self):
+    def rdr_args(self, dense=False):
         """Keyword arguments for falconer.grm.rdr on the in-memory result:
-        {'parental_sum': (n_rows, m) float32 with the probands' rows filled and NaN
-        elsewhere, 'rows': the probands some method imputed}.  The genotypes passed to
-        grm.rdr must hold n_rows rows and the result's SNPs (`sites`), in that order.
-        (Task FI-13 replaces the dense matrix with the target form.)"""
+        {'parental_sum': (values_mt, target_of), 'rows': the probands some method imputed}.
+        values_mt is the (m, t) SNP-major target array (uint16 fixed point stays encoded) and
+        target_of the (n_rows,) target column of each genotype row, -1 for a row that is not
+        a proband, so full sibs sharing a target are never duplicated.  The genotypes passed
+        to grm.rdr must hold n_rows rows and the result's SNPs (`sites`), in that order.
+
+        dense=True gives the older form, 'parental_sum' an (n_rows, m) float32 matrix with
+        the probands' rows filled and NaN elsewhere (the same values, expanded)."""
         if self.n_rows is None:
             raise ValueError('rdr_args needs n_rows (the number of genotype rows)')
-        ps = np.full((self.n_rows, self.m), np.nan, dtype=np.float32)
-        ps[self.individuals] = self.par_sum
-        return {'parental_sum': ps, 'rows': self.individuals[self.source != '']}
+        rows = self.individuals[self.source != '']
+        if dense:
+            ps = np.full((self.n_rows, self.m), np.nan, dtype=np.float32)
+            ps[self.individuals] = self.par_sum
+            return {'parental_sum': ps, 'rows': rows}
+        tps = self.target_par_sum
+        values_mt = tps._s if hasattr(tps, '_s') else tps.T
+        target_of = np.full(self.n_rows, -1, dtype=np.int64)
+        target_of[self.individuals] = self.target
+        return {'parental_sum': (values_mt, target_of), 'rows': rows}
 
 
 @dataclass

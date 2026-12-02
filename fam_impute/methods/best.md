@@ -25,7 +25,9 @@ probands without reading `source`.
 - **snipar's NaN SNPs are filled per SNP by the next covering method.** Without backup snipar
   leaves SNPs NaN where IBD is uninformative. The cascade fills those cells from the next method
   that covers the proband (typically glaive), so `par_sum` is complete for RDR. Such a proband mixes
-  two estimators: its `source` reads `snipar+glaive`, and its `theta` and `pcov` are NaN. The number
+  two estimators: its `source` reads `snipar+glaive` and its `theta` is NaN; its `pcov` averages
+  the two posterior variances over the SNPs (snipar's where snipar imputed, the fallback's where
+  it filled; [snipar.md](snipar.md), "Posterior variance"). The number
   of filled cells is `diagnostics['cascade_fill']`.
 - **snipar needs the fork.** Without `snipar.imputation.arrays` installed, `best` skips snipar with
   a note.

@@ -56,7 +56,9 @@ couple $\tau^2_{\rm self}=\tfrac14$, so $\theta^\perp=2\theta-1$, glaive's formu
 
 Equal-weight `lin_*` ([linear.md](linear.md)) is not a BLUP. Its `tau2` is its mean squared
 error, and its $\theta$ is $1-\mathrm{MSE}/\mathrm{Var}(T)$, which is not a squared correlation and
-can be near zero. snipar is nonlinear: its $\theta$, $\theta^\perp$ and $\tau^2$ are NaN.
+can be near zero. snipar is nonlinear: its $\theta$, $\theta^\perp$ and $\tau^2$ are NaN, but its
+`pcov` holds each family's posterior variance averaged over SNPs, the same correction for
+$R_{pp}$ ([snipar.md](snipar.md), "Posterior variance").
 
 ### Berkson versus classical error
 

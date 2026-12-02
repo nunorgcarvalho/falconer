@@ -62,7 +62,8 @@ class FamImputeResult(Result):
     oriented        (n_o,) bool, False where the data cannot tell which parent is the mother
                     (pedImpute's unoriented couples); None = all oriented
     pcov            block-diagonal posterior covariance over targets (scipy CSR, sigma^2
-                    units), on request, else None
+                    units, mean-parent scale), on request, else None; for snipar targets the
+                    posterior variance averaged over SNPs (diagonal)
     n_obs_alleles   (n_o, m) float16 snipar's observed parental alleles, on request
     gv, gv_var      (n_o, k) imputed parental genetic values and their error variances
                     (section 7), when betas are given

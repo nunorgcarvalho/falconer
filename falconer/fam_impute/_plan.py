@@ -174,7 +174,15 @@ class BlockPlan:
     split_chrom the engine ends a block at every change of chromosome (it needs `chrom`),
                 so a block lies in one chromosome and `Block.run` is that chromosome's span
     min_snps    a floor on the default block size (a per-call overhead or a halo to
-                amortize); an explicit `block_snps` wins"""
+                amortize); an explicit `block_snps` wins
+    pcov_sums   None, or a dict the method fills during the pass and the engine turns into
+                the targets' posterior variances (the diagonal of `pcov`) after it:
+                'v' (t,) the sum over valid SNPs of the per-cell posterior variance of the
+                mean parent, in sigma^2 = 2p(1-p) units, at the cells the method imputed;
+                'nan' (t,) the number of valid cells it left NaN (the prior variance 1/2
+                there, or a cascade's fallback); 'n' the number of valid SNPs.  Optional:
+                'off' {(t1, t2): sum} of off-diagonal sums on the same scale; other keys are
+                diagnostics.  P_tt = (v_t + fill or 1/2 per NaN cell) / n"""
     key: str
     rows: np.ndarray
     n_targets: int
@@ -192,6 +200,7 @@ class BlockPlan:
     halo: int = 0
     split_chrom: bool = False
     min_snps: int = 0
+    pcov_sums: dict = None
     kind = 'block'
 
     def __post_init__(self):

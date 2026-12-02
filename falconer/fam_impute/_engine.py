@@ -184,6 +184,94 @@ def _build_plans(casc, ctx, probands, say):
     return items, assign, ms, aux, fb
 
 
+def _plan_pdiag(p):
+    """(t,) posterior variances of a plan's targets (sigma^2 units, mean-parent scale): a block
+    plan's from its `pcov_sums` (NaN without), a linear plan's from its pcov or else tau2."""
+    if p.kind == 'block':
+        s = getattr(p, 'pcov_sums', None)
+        if s is None:
+            return np.full(p.n_targets, np.nan)
+        return (np.asarray(s['v'], dtype=np.float64) + 0.5 * np.asarray(s['nan'])) / max(int(s['n']), 1)
+    if getattr(p, 'pcov', None) is not None:
+        return np.asarray(sp.csr_matrix(p.pcov).diagonal(), dtype=np.float64)
+    return np.asarray(p.tau2, dtype=np.float64)
+
+
+def _assemble_pcov(items, offsets, aux, aux_rel, n_extra, n_unc, R_s, R_f, R_d, fill_cnt):
+    r"""The result's pcov over its target columns, after the pass.
+
+    Block-diagonal over the plans: a linear plan's pcov (without one: its tau2 on the diagonal
+    for a BLUP plan, zeros for equal weights), a block plan's
+    accumulated variances on the diagonal (NaN without them), with its optional off-diagonal
+    sums.  A block target whose NaN SNPs a cascade's fallback filled (rule r: source column s,
+    fallback column f, destination d) mixes the two estimators SNP by SNP, so its variance is
+    the SNP average: $P_{dd}=(v_s+c_r P^{fb}_{ff}+\tfrac12(n^{nan}_s-c_r))/n$ with $c_r$ the
+    filled cells; two columns of one block target (probands whose fallbacks differ) share the
+    block method's part and, on the filled cells, the smaller of the two fills.  The
+    fallback's covariances with other targets are not carried over (0)."""
+    blocks = []
+    for (mth, sel, p), o in zip(items, offsets):
+        if p.kind == 'block':
+            d = _plan_pdiag(p)
+            B = sp.lil_matrix((p.n_targets, p.n_targets))
+            B.setdiag(d)
+            s = getattr(p, 'pcov_sums', None)
+            if s is not None and s.get('off'):
+                n = max(int(s['n']), 1)
+                for (a, b), val in s['off'].items():
+                    B[a, b] = B[b, a] = val / n
+            blocks.append(B.tocsr())
+        elif getattr(p, 'pcov', None) is not None:
+            blocks.append(sp.csr_matrix(p.pcov))
+        elif getattr(p, 'weights', None) != 'equal' and np.isfinite(p.tau2).all():
+            # a BLUP plan without a pcov (lin_*, uaf_*): its tau2 is its posterior variance;
+            # off-diagonal entries unknown (0)
+            blocks.append(sp.diags(np.asarray(p.tau2, dtype=np.float64), format='csr'))
+        else:
+            blocks.append(sp.csr_matrix((p.n_targets, p.n_targets)))
+    if n_extra:
+        blocks.append(sp.csr_matrix((n_extra, n_extra)))
+    if n_unc:
+        blocks.append(sp.csr_matrix((1, 1)))
+    P = sp.block_diag(blocks, format='lil') if blocks else sp.lil_matrix((0, 0))
+    if not R_s.size:
+        return P.tocsr()
+    # the block plan that owns each source column: (v, nan, n) of its targets
+    own = {}
+    for (mth, sel, p), o in zip(items, offsets):
+        if p.kind == 'block':
+            own[o] = p
+    starts = np.array(sorted(own), dtype=np.int64)
+    fb = np.full(sum(p.n_targets for _, _, p in aux), np.nan)
+    for (mth, pos, p), a0 in zip(aux, aux_rel):
+        fb[a0:a0 + p.n_targets] = _plan_pdiag(p)
+    part = {}                                     # destination column -> (source, its fill part)
+    for r in range(R_s.size):
+        s, d = int(R_s[r]), int(R_d[r])
+        o = int(starts[np.searchsorted(starts, s, side='right') - 1])
+        p = own[o]
+        sums = getattr(p, 'pcov_sums', None)
+        if sums is None:
+            continue
+        loc, n = s - o, max(int(sums['n']), 1)
+        nan_s, c = float(sums['nan'][loc]), float(fill_cnt[r])
+        fill = c * fb[int(R_f[r])] + 0.5 * (nan_s - c)
+        v = float(sums['v'][loc])
+        if fill_cnt[r] > 0 or d != s:
+            P[d, d] = (v + fill) / n
+        part[d] = (s, v, fill, n)
+    by_src = {}
+    for d, (s, v, fill, n) in part.items():
+        by_src.setdefault(s, []).append((d, v, fill, n))
+    for s, cols in by_src.items():
+        for i in range(len(cols)):
+            for j in range(i):
+                (d1, v, f1, n), (d2, _, f2, _) = cols[i], cols[j]
+                if d1 != d2:
+                    P[d1, d2] = P[d2, d1] = (v + min(f1, f2)) / n
+    return P.tocsr()
+
+
 def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None, ibd=None):
     """The plan(s) of `method` for the probands `targets` (default: every genotyped node with
     a known parent), without genotypes: weights, theta, theta_perp and tau2 can be tabulated
@@ -401,16 +489,10 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
                 stk = attach_mz(stack_plans([p for p, _ in ps]), fam)
                 tcols = np.concatenate([np.arange(o, o + p.n_targets) for p, o in ps])
                 groups.append((stk, tcols, mu.pooled() if pooled else mu))
-    pcov = None
-    if any(getattr(p, 'pcov', None) is not None for _, p, _ in lin):        # incl. fallbacks
-        # block-diagonal over the plans' targets (none for block methods, extras, uncovered)
-        blocks = [sp.csr_matrix(p.pcov) if getattr(p, 'pcov', None) is not None
-                  else sp.csr_matrix((p.n_targets, p.n_targets)) for _, _, p in items]
-        if n_extra:
-            blocks.append(sp.csr_matrix((n_extra, n_extra)))
-        if n_unc:
-            blocks.append(sp.csr_matrix((1, 1)))
-        pcov = sp.block_diag(blocks, format='csr')
+    # the posterior covariance is assembled after the pass: a block method's (snipar's) is
+    # accumulated during it (BlockPlan.pcov_sums)
+    want_pcov = (any(getattr(p, 'pcov', None) is not None for _, p, _ in lin)      # incl. fallbacks
+                 or any(getattr(p, 'pcov_sums', None) is not None for _, p, _ in blk))
 
     # block size
     r_max = max([g[0].rows.size for g in groups] + [p.rows.size for _, p, _ in blk] + [1])
@@ -594,7 +676,8 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
 
     # mixed probands: those whose block-method target had NaN SNPs filled by a fallback.  Their
     # estimate belongs to neither method: `source` reads 'snipar+glaive', theta stays NaN (a block
-    # method has none) and pcov is NaN
+    # method has none) and pcov averages the two methods' variances over the SNPs
+    # (`_assemble_pcov`)
     cascade_fill = {}
     if R_s.size:
         mixed_rule = fill_cnt > 0
@@ -616,13 +699,13 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             d['cells'] += int(fill_cnt[r])
             d['targets'] += 1
             d['probands'] += int((r_of == r).sum())
-        if pcov is not None and mixed_rule.any():
-            dd = np.unique(R_d[mixed_rule])
-            pcov = (pcov + sp.csr_matrix((np.full(dd.size, np.nan), (dd, dd)),
-                                         shape=pcov.shape)).tocsr()
         for key, d in cascade_fill.items():
             say('cascade fill %s: %d SNP cells filled over %d target(s), %d probands marked'
                 % (key, d['cells'], d['targets'], d['probands']))
+    pcov = None
+    if want_pcov:
+        pcov = _assemble_pcov(items, offsets, aux, aux_rel, n_extra, n_unc, R_s, R_f, R_d,
+                              fill_cnt)
 
     gv = gv_var = None
     if gvacc is not None:

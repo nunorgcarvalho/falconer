@@ -225,6 +225,18 @@ def pedigree_layout(rows, sep=1.2, gap=0.5):
 
 # ---- drawing ------------------------------------------------------------------------------
 
+def _name_lines(i):
+    """A latent person's name `~<iid>.<slot>` on two lines (`~<iid>`, `.<slot>`) to save width."""
+    if i.startswith('~') and '.' in i:
+        a, _, b = i.rpartition('.')
+        return [a, '.' + b]
+    return [i]
+
+
+def _pfmt(p):
+    return '%.2f' % p if p >= 0.01 else '%.0e' % p
+
+
 def _shade(p):
     """White to the latent orange as the existence probability goes from 0 to 1."""
     from matplotlib.colors import to_rgb
@@ -287,7 +299,7 @@ def draw_pedigree(ax, rows, *, latent_p=None, link_p=None, years=None, reference
     fw, fh = ax.figure.get_size_inches()
     pt = 72 * min(bb.width * fw / (ax.get_xlim()[1] - ax.get_xlim()[0]),
                   bb.height * fh / (ax.get_ylim()[1] - ax.get_ylim()[0]))
-    longest = max([len(i.lstrip('~')) + 1 for i in pos] + [4])
+    longest = max([max(len(t) for t in _name_lines(i)) for i in pos] + [4])
     fs = float(np.clip(min(0.95 * pt / (0.62 * longest), 0.6 * pt / 2.3 + 1.0), 4.5, 8.0))
     # nuclear-family lines: the couple line, and each child's links to its parents
     for c in rows['iid'].tolist():
@@ -333,8 +345,7 @@ def draw_pedigree(ax, rows, *, latent_p=None, link_p=None, years=None, reference
             lab = '%.2f' % p
         if lab:
             ax.text(x, y, lab, fontsize=fs - 1.0, ha='center', va='center', color=tcol, zorder=5)
-        name = i if sampled.get(i, False) else i.lstrip('~')
-        sub = name if sampled.get(i, False) else '~' + name
+        sub = i if sampled.get(i, False) else '\n'.join(_name_lines(i))
         yr = years.get(i)
         if yr is not None and np.isfinite(yr):
             sub += '\nb. %d' % int(round(yr))
@@ -439,12 +450,12 @@ def fig_block(result, block, *, top=3, years=None, targets=True, title=None):
     ax = fig.add_subplot(gs[:nrow, 0])
     tg = _targets(result, peds[order[0]]) if targets else None
     draw_pedigree(ax, peds[order[0]], latent_p=lp, link_p=lm, years=years, targets=tg)
-    ax.set_title('most probable pedigree, p = %.2f' % w[order[0]], fontsize=10, loc='left')
+    ax.set_title('most probable pedigree, p = %s' % _pfmt(w[order[0]]), fontsize=10, loc='left')
     for r, k in enumerate(alts):
         a = fig.add_subplot(gs[r, 1])
         draw_pedigree(a, peds[k], latent_p=lp, link_p=lm, years=years, reference_links=ref,
                       small=True)
-        a.set_title('alternative %d, p = %.2f' % (r + 1, w[k]), fontsize=8.5, loc='left')
+        a.set_title('alternative %d, p = %s' % (r + 1, _pfmt(w[k])), fontsize=8.5, loc='left')
     _legend(fig.add_subplot(gs[nrow, :]), bool(tg))
     nsamp = int(np.sum(peds[order[0]]['sampled']))
     res = float(np.asarray(result.blocks['residual'])[np.asarray(result.blocks['block']) == block][0]) \

@@ -80,8 +80,10 @@ def run_cohort(args):
     cert = [b for b in big if not L2.blocks[b].uncertain.size]
     k1 = min(len(unc), args.n_blocks - args.n_blocks // 2)
     k0 = min(len(cert), args.n_blocks - k1)
-    blocks = sorted(int(x) for x in list(rng.choice(unc, k1, replace=False)) +
-                    list(rng.choice(cert, k0, replace=False)))
+    pick = list(rng.choice(unc, k1, replace=False)) + list(rng.choice(cert, k0, replace=False))
+    rest = [b for b in unc + cert if b not in pick]       # fill up to n_blocks
+    pick += list(rng.choice(rest, min(len(rest), args.n_blocks - len(pick)), replace=False))
+    blocks = sorted(int(x) for x in pick)
     print('%d blocks with >=3 people: %d uncertain, %d certain; chosen %s'
           % (len(big), len(unc), len(cert), blocks), flush=True)
     L3 = Se.infer_pedigrees(L2, res, blocks=blocks, time_limit=args.time_limit, verbose=True)

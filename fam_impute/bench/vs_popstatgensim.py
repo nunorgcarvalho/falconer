@@ -40,7 +40,8 @@ Metrics (one tidy row per scenario x variant x method x class x metric x replica
     regression on ancestry (deme bias; in units of the true genetic value's SD);
   * downstream: RDR ($R_{oo}, R_{pp}, R_{op}$ from `falconer.grm.rdr` with the method's
     parental sums, Haseman-Elston by `falconer.he`) against the same fit with the true parents
-    (the oracle), with and without the $R_{pp} + 2P$ correction for linear methods; trio GWAS
+    (the oracle), with and without the $R_{pp} + 2P$ correction for posterior-mean methods
+    (BLUP plans, snipar, cascades), plus each fit's expected bias given the genotypes; trio GWAS
     (`falconer.gwas`, design 'trio') at the causal sites: slopes of the direct and parental
     estimates on the true direct and parental effects, against the oracle;
   * arbitrary nodes (rm only): latent grandparents and masked genotyped sibs by
@@ -729,8 +730,27 @@ def _he(fi_he, G, y):
     return np.asarray(r.var[:3], dtype=np.float64)
 
 
+# the variance components the expected-bias rows are evaluated at: (Var(g_o), Var(g_par),
+# 2 Cov), as simulated (random mating: no covariance in expectation)
+RDR_THETA = np.array([0.4, 0.1, 0.0])
+
+
+def _expected_he_bias(R_hat, R_true, theta=RDR_THETA):
+    """Bias of Haseman-Elston on the matrices R_hat when E[y_i y_k] = sum_c theta_c R_true,c
+    off the diagonal: the fit is A theta with A = (X'X)^-1 X' X_true over the pairs i < k, so the
+    bias, (A - I) theta, carries no phenotype noise (task F5)."""
+    k = R_hat[0].shape[0]
+    iu = np.triu_indices(k, 1)
+    X = np.column_stack([r[iu] for r in R_hat])
+    Xt = np.column_stack([r[iu] for r in R_true])
+    A = np.linalg.solve(X.T @ X, X.T @ Xt)
+    return A @ theta - theta
+
+
 def rdr_rows(res, pp, truth, emit, cache, threads):
-    """RDR variance components with the method's parental sums against the true parents."""
+    """RDR variance components with the method's parental sums against the true parents: the
+    difference of the phenotype fits (method minus oracle; noisy, about +-0.1 at 8,000
+    offspring), and the expected bias given the genotypes (`_expected_he_bias`)."""
     from falconer import grm, he
     from falconer.greml import GRMSet
     covered = set(pp['rows'][pp['acc']['n'] > 0].tolist())
@@ -748,8 +768,9 @@ def rdr_rows(res, pp, truth, emit, cache, threads):
     if key not in cache:
         Gt = grm.rdr(X, parental_sum=truth.S[rows][:, vc], n_threads=threads)
         cache.clear()
-        cache[key] = _he(he, Gt, y)
-    est_true = cache[key]
+        cache[key] = (_he(he, Gt, y), [Gt.columns(j, np.arange(rows.size)).astype(np.float64)
+                                       for j in range(3)])
+    est_true, R_true = cache[key]
     Gm = grm.rdr(X, parental_sum=Shat, n_threads=threads)
     est = _he(he, Gm, y)
     for j, nm in enumerate(('v_o', 'v_p', 'c_op')):
@@ -761,6 +782,12 @@ def rdr_rows(res, pp, truth, emit, cache, threads):
     emit('all', 'rdr_v_o_true', np.var(truth.g_dir[rows]))
     emit('all', 'rdr_v_p_true', np.var(truth.g_par[rows]))
     emit('all', 'rdr_c_op_true', 2 * np.cov(truth.g_dir[rows], truth.g_par[rows])[0, 1])
+    # the expected bias of the fit given the genotypes (dense (n, n) matrices)
+    n = rows.size
+    R = [Gm.columns(k, np.arange(n)).astype(np.float64) for k in range(3)]
+    eb = _expected_he_bias(R, R_true)
+    for j, nm in enumerate(('v_o', 'v_p', 'c_op')):
+        emit('all', 'rdr_%s_exp_bias' % nm, eb[j])
     # the R_pp + 2 P correction, for posterior-mean estimates (BLUP plans, snipar and the
     # cascades built of them; P from pcov, else tau2 on shared targets): with errors orthogonal
     # to the estimate, E[Z_p_hat Z_p_hat'] = E[Z_p Z_p'] - 4 P, i.e. R_pp = R_pp_hat + 2 P.  Not
@@ -770,8 +797,6 @@ def rdr_rows(res, pp, truth, emit, cache, threads):
     tg = pp['tgt'][loc]
     have_p = res.pcov is not None and np.isfinite(res.pcov.diagonal()[tg]).all()
     if (have_p or np.isfinite(tau2).all()) and '[equal]' not in str(res.method):
-        n = rows.size
-        R = [Gm.columns(k, np.arange(n)).astype(np.float64) for k in range(3)]
         if res.pcov is not None:
             P = np.asarray(res.pcov[tg][:, tg].todense(), dtype=np.float64)
             pc = 'pcov'
@@ -782,9 +807,11 @@ def rdr_rows(res, pp, truth, emit, cache, threads):
             R[1] = R[1] + 2.0 * P
             Gc = GRMSet.from_arrays([r.astype(np.float32) for r in R], names=['o', 'p', 'op'])
             estc = _he(he, Gc, y)
+            ebc = _expected_he_bias(R, R_true)
             for j, nm in enumerate(('v_o', 'v_p', 'c_op')):
                 emit('all', 'rdr_%s_corr' % nm, estc[j])
                 emit('all', 'rdr_%s_corr_diff' % nm, estc[j] - est_true[j])
+                emit('all', 'rdr_%s_corr_exp_bias' % nm, ebc[j])
             emit('all', 'rdr_corr_from_' + pc, 1.0)
 
 

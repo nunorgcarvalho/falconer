@@ -332,9 +332,10 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None):
         offset += t['couples']['couple_id'].size
         tabs = _block_pedigree_rows(L2, b, av['pedigrees'], iids)
         ped_tabs.extend(tabs)
+        total = sum(h[1] for h in hyps)
         for k, h in enumerate(hyps):
             w_rows.append((b, k, br.hypotheses[k].log_score if br is not None else 0.0,
-                           float(h[1]) / sum(x[1] for x in hyps)))
+                           float(h[1]) / total))
         for name, p in av['latent'].items():
             latent_rows.append((b, name, min(p, 1.0)))
         blk_rows['block'].append(b)

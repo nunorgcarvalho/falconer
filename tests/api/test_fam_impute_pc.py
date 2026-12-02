@@ -617,6 +617,64 @@ def test_mate_design_for_single_parent_families():
     assert f.shape == (1, 20) and (f > 0).all() and (f < 1).all()
 
 
+def test_glaive_on_the_pc_mean_matches_dense_reference():
+    # glaive:mean=pc (FI-3a's plan: slots, rep_row) on the PC mean, against a dense reference
+    s = demes(500, 20, 3, 40, 0.08, seed=18, miss=0.08)
+    G = s['G']
+    n = G.shape[0]
+    mo, fa = s['mo'].copy(), s['fa'].copy()
+    kids = s['kids']
+    fam0 = (kids - 500 - 40) % 20 == 0                     # family 0: the father is not recorded
+    fa[kids[fam0]] = -1
+    odd = (kids - 500 - 40) % 20 >= 10                     # families 10..19: neither parent genotyped
+    mo[kids[odd]] = -1
+    fa[kids[odd]] = -1
+    # the sibs of the odd families are related through their (latent) parents: a pedigree with
+    # latent nodes, so glaive finds the full sibs
+    n_lat = 20
+    mother = np.concatenate([mo, np.full(n_lat, -1)])
+    father = np.concatenate([fa, np.full(n_lat, -1)])
+    row = np.concatenate([np.arange(n), np.full(n_lat, -1)])
+    for f in range(10, 20):
+        ks = kids[(kids - 540) % 20 == f]
+        mother[ks] = n + 2 * (f - 10)
+        father[ks] = n + 2 * (f - 10) + 1
+    fam = fi.FamilyGraph.from_pedigree(mother, father, row)
+    m = fi.MeanModel.pc(G, np.arange(40), fam, n_pcs=3, unrelated=s['out'], seed=2)
+    assert m.fam is fam
+    pl = fi.plan(fam, 'glaive:mean=pc', targets=kids, mean=m)
+    assert pl.key == 'glaive[pc]' and pl.slots is not None and pl.rep_row is not None
+    assert (pl.slots == -1).any()                          # a phantom slot (unknown father)
+    Dm, Df = m.plan_design(pl)
+    # the designs: known slots are node designs; a phantom slot is the latent parent of the
+    # representative child alone, given a genotyped mate
+    nd = m.node_design()
+    ok = pl.slots[:, 0] >= 0
+    assert np.allclose(Dm[ok], nd[pl.slots[ok, 0]])
+    ph = np.flatnonzero(pl.slots[:, 1] < 0)
+    a_c = m.design[pl.rep_row[ph], 1:]
+    a_m = m.node_scores[pl.slots[ph, 0]]
+    want = m.score_model.one_parent(a_c, np.ones(ph.size), a_m)
+    assert np.allclose(Df[ph, 1:], want)
+    r = fi.impute(G, fam, 'glaive:mean=pc', targets=kids, mean=m, block_snps=9)
+    ref = dense_reference(m, pl.rows, pl.W.toarray(), Dm, Df, G)
+    got = np.asarray(r.target_par_sum)
+    assert got.shape == ref.shape and np.abs(got - ref).max() < 2e-4
+    # the engine builds the PC mean from the method alone, and refuses the wrong pairings
+    r2 = fi.impute(G, fam, 'glaive:mean=pc', targets=kids, mean_options=dict(
+        n_pcs=3, unrelated=s['out'], seed=2), block_snps=40)
+    assert np.abs(np.asarray(r2.target_par_sum) - got).max() < 1e-4
+    assert r2.options['mean_model']['kind'] == 'pc'
+    assert raises(ValueError, fi.impute, G, fam, 'glaive', targets=kids, mean=m)
+    # K = 0 under the same fit rows as the population mean is plain glaive
+    m0 = fi.MeanModel.pc(G, np.arange(40), fam, n_pcs=0, unrelated=np.arange(n))
+    rp = fi.impute(G, fam, 'glaive:mean=pc', targets=kids, mean=m0)
+    rg = fi.impute(G, fam, 'glaive', targets=kids)
+    assert np.abs(np.asarray(rp.target_par_sum) - np.asarray(rg.target_par_sum)).max() < 1e-4
+    # accuracies are those of the pooled covariance
+    assert np.allclose(r.theta, rg.theta, equal_nan=True)
+
+
 # ---- memory: no (n, m) allocation ---------------------------------------------------------------
 
 def test_no_individual_by_variant_allocation():

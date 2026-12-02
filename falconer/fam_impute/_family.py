@@ -217,7 +217,8 @@ def _mz_pairs(n, mz, twin_of, name):
 class FamilyGraph:
     """Pedigree of genotyped and latent nodes (see the module docstring for the fields and
     conventions).  Build one with a constructor (`from_parents`, `from_pedigree`,
-    `from_table`); `FamilyGraph(mother, father, row, ...)` is `from_pedigree`.
+    `from_table`, `from_pairs`; `from_ensemble` for weighted alternatives);
+    `FamilyGraph(mother, father, row, ...)` is `from_pedigree`.
 
     Queries: couples(), parents_of(rows), components(), inbreeding, kinship(a, b),
     kinship_matrix(nodes), degree(a, b), relatives(nodes, max_degree), a_inverse()."""
@@ -522,6 +523,22 @@ class FamilyGraph:
             if any(np.any(g < 0) for g in groups):
                 raise ValueError('mz: an id is not in the table')
         return cls(mother, father, row, sex, ids, mz=groups, n_rows=fam_ids.size)
+
+    @classmethod
+    def from_pairs(cls, row1, row2, kind, p=None, kinship=None, **kw):
+        """The augmented pedigree of a pair table (relationship types or degrees between
+        genotype rows, optional probabilities and kinship; glaive's builder): see
+        falconer.fam_impute._augment.from_pairs for the arguments and the wiring rules."""
+        from ._augment import from_pairs
+        return from_pairs(row1, row2, kind, p, kinship, **kw)
+
+    @staticmethod
+    def from_ensemble(members, component=None):
+        """Weighted alternative pedigrees, [(graph_k, weight_k)] with an optional family label
+        per member: a FamilyEnsemble (falconer.fam_impute._ensemble), which linear methods
+        mix and everything else sees as its MAP graph."""
+        from ._ensemble import from_ensemble
+        return from_ensemble(members, component)
 
     # -- basic properties ---------------------------------------------------------------------
 

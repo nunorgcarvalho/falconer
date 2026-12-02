@@ -20,7 +20,16 @@ FI-5 snipar):
     mean from a shrunk per-variant regression on PCs of unrelated individuals, with the shrunk
     latent-parent ancestry model; the covariance stays pooled;
   * `read_v1`, `write_v1`: the `fam_impute.v1` fileset (`_sink`);
-  * methods so far: `observed`, `af_pop`, `uaf_pop`, `af_pc`, `uaf_pc`.
+  * methods so far: `observed`, `af_pop`, `uaf_pop`, `af_pc`, `uaf_pc`, and `snipar` (task
+    FI-5: block method on the snipar fork's `snipar.imputation.arrays`; needs the fork, see
+    methods/snipar.py).
+
+Gaussian engine, covariance form (task FI-3a): `glaive` (methods/gaussian.py) on
+`_gaussian.covariance_plan` (per-group conditional-Gaussian solves, theta, theta_perp and its
+decomposition by relationship class, block-diagonal P: a `GaussianPlan`);
+`FamilyGraph.from_pairs` (the augmented pedigree of a pair table, `_augment`) and
+`FamilyGraph.from_ensemble` (weighted alternative pedigrees, `FamilyEnsemble`, mixed by
+glaive).
 
 Sex is int8 in popstatgensim's coding (0 female, 1 male, -1 unknown), shared with
 falconer.ped_impute; `sex_from_plink` and `sex_from_ukb` convert file codes."""
@@ -38,6 +47,8 @@ from ._registry import (Method, Context, Coverage, Cascade, register, register_c
 from . import _registry
 from ._sink import read_v1, write_v1, FixedPointView, encode_u16, decode_u16  # noqa: F401
 from ._engine import impute, plan, Block  # noqa: F401
+from ._gaussian import GaussianPlan, covariance_plan, THETA_PERP_CLASSES  # noqa: F401
+from ._ensemble import FamilyEnsemble  # noqa: F401
 from . import _fill  # noqa: F401
 # Import the method modules now (they register themselves), THEN bind `methods`: importing the
 # subpackage `methods` sets the attribute `fam_impute.methods` to the module, and the registry

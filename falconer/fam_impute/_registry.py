@@ -239,6 +239,8 @@ class Method:
       covers(fam, probands)  (p,) bool, from the graph alone; the default is the AND of the
                  graph tokens in `requires`.  A method with a rule tokens cannot express
                  overrides it (use `Coverage.of(fam, probands).token(name)` for the tokens)
+      run_covers(fam, probands, ctx)  the same for this run (default: `covers`); override it
+                 when the run's inputs matter, e.g. a method that needs IBD for some probands
       plan(ctx)      kind == 'linear': a LinearPlan for ctx.probands (all of them covered)
       prepare(ctx)   kind == 'block': a BlockPlan, once per run
       impute_block(plan, block)  kind == 'block': (b, n_targets) float32 for the block
@@ -275,6 +277,12 @@ class Method:
     def covers(self, fam, probands):
         return Coverage.of(fam, probands).all(self.requires)
 
+    def run_covers(self, fam, probands, ctx):
+        """`covers` for this run (ctx: the Context, or None): a method whose coverage depends
+        on the run's inputs (snipar: sibships need IBD) overrides this; the cascade and the
+        engine call it, not `covers`.  The default is `covers`."""
+        return self.covers(fam, probands)
+
     def run_tokens_missing(self, ctx):
         """The run tokens `requires` names that the run does not supply."""
         return sorted(t for t in self.requires if t in RUN_TOKENS and not ctx.has(t))
@@ -307,7 +315,7 @@ class Cascade:
         for k, m in enumerate(self.methods):
             if ctx is not None and m.run_tokens_missing(ctx):
                 continue
-            c = np.asarray(m.covers(fam, probands), dtype=bool)
+            c = np.asarray(m.run_covers(fam, probands, ctx), dtype=bool)
             out[(out < 0) & c] = k
         return out
 

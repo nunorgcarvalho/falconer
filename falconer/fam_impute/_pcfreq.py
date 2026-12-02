@@ -71,7 +71,9 @@ entries), a sparse product: no individual-by-variant array of the means is forme
 and fathers.  The remaining variants (a bound may bind) take an exact path on an (r, b) block of
 means.  Memory is a block of rows by variants, never (n, m).  A plan carries the designs of its
 targets' parents as `plan.mean_design = (D_m, D_f)`; without it they come from the probands'
-parents in the graph (`plan_design`), so any linear method works under the PC mean.
+parents in the graph (`plan_design`), so any linear method works under the PC mean.  A plan with `slots` (t, 2) parent nodes and
+`rep_row` (t,) representative rows (the Gaussian engine's `GaussianPlan`, glaive) gets its designs
+from them (`slot_design`), a -1 slot being a latent parent of the representative child alone.
 """
 import numpy as np
 import scipy.sparse as sp
@@ -635,12 +637,24 @@ class PCMeanModel(MeanModel):
         when that one is genotyped."""
         probands = np.asarray(probands, dtype=np.int64).reshape(-1)
         pp = fam.parents_of(probands)
+        return self.slot_design(fam, pp.mother, pp.father, probands)
+
+    def slot_design(self, fam, mother, father, child_rows):
+        """(D_mother, D_father) of parent slots given as nodes of `fam` (-1: an unknown parent,
+        a latent parent of the child alone) and the genotype rows of a representative child
+        of each slot pair (whose score drives the unknown-parent case): glaive's `slots` and
+        `rep_row`."""
+        mother = np.asarray(mother, dtype=np.int64).reshape(-1)
+        father = np.asarray(father, dtype=np.int64).reshape(-1)
+        child_rows = np.asarray(child_rows, dtype=np.int64).reshape(-1)
         K = self.n_pcs
         nd = self.node_design()
+        if mother.size and max(mother.max(), father.max()) >= nd.shape[0]:
+            raise ValueError('parent slots are not nodes of the graph the PC mean was built on')
         out = []
-        child = self.row_design(probands)
-        for slot, par, other in ((0, pp.mother, pp.father), (1, pp.father, pp.mother)):
-            D = np.empty((probands.size, K + 1))
+        child = self.row_design(child_rows)
+        for par, other in ((mother, father), (father, mother)):
+            D = np.empty((child_rows.size, K + 1))
             known = par >= 0
             D[known] = nd[par[known]]
             unk = np.flatnonzero(~known)
@@ -704,15 +718,21 @@ class PCMeanModel(MeanModel):
                                  % (plan.n_targets, self.n_pcs + 1))
             return Dm, Df
         key = id(plan)
+        slots = getattr(plan, 'slots', None)
+        rep_row = getattr(plan, 'rep_row', None)
         if len(self._plan_designs) >= 16:
             self._plan_designs.pop(next(iter(self._plan_designs)))
         hit = self._plan_designs.get(key)
         if hit is not None and hit[0] is plan:
             return hit[1]
-        pm, pf = self.parent_design(self.fam, plan.probands)
-        Dm = np.zeros((plan.n_targets, self.n_pcs + 1))
-        Df = np.zeros_like(Dm)
-        Dm[plan.target], Df[plan.target] = pm, pf
+        if slots is not None and rep_row is not None:
+            # a Gaussian-engine plan (glaive): its targets' parent slots and representative rows
+            Dm, Df = self.slot_design(self.fam, slots[:, 0], slots[:, 1], rep_row)
+        else:
+            pm, pf = self.parent_design(self.fam, plan.probands)
+            Dm = np.zeros((plan.n_targets, self.n_pcs + 1))
+            Df = np.zeros_like(Dm)
+            Dm[plan.target], Df[plan.target] = pm, pf
         self._plan_designs[key] = (plan, (Dm, Df))
         return Dm, Df
 

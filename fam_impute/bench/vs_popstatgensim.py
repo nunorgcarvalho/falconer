@@ -1065,18 +1065,12 @@ def cmd_suite(a):
     print('suite done in %.1f s' % (time.time() - t0))
 
 
-def load_table(work):
-    import pandas as pd
-    files = sorted(glob.glob(os.path.join(work, 'rows_*.csv')))
-    if not files:
-        raise SystemExit('no rows_*.csv in %s' % work)
-    return pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
-
-
-def cmd_table(a):
-    df = load_table(a.work)
-    df.to_csv(os.path.join(a.work, 'table.csv'), index=False)
-    from fam_impute_bench_summary import summary  # noqa: F401  (resolved below)
+def _report():
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import report
+    return report
 
 
 def main(argv=None):
@@ -1101,17 +1095,19 @@ def main(argv=None):
     for name in ('table', 'figures'):
         p = sub.add_parser(name)
         p.add_argument('--work', required=True)
+        if name == 'figures':
+            p.add_argument('--size', default=None)
     a = ap.parse_args(argv)
-    if getattr(a, 'm', None):
+    if getattr(a, 'm', None) and a.cmd in ('run', 'suite'):
         SIZES[a.size] = dict(SIZES[a.size], m=a.m)
     if a.cmd == 'run':
         cmd_run(a)
     elif a.cmd == 'suite':
         cmd_suite(a)
     elif a.cmd == 'table':
-        cmd_table(a)
+        _report().table(a.work)
     else:
-        from bench_figures import figures  # noqa: F401
+        _report().figures(a.work, a.size)
 
 
 if __name__ == '__main__':

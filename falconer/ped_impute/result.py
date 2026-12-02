@@ -419,16 +419,21 @@ class PedImputeResult(Result):
         out = np.asarray(M[ri, rj]).ravel()
         return float(out[0]) if np.ndim(i) == 0 and np.ndim(j) == 0 else out
 
-    def to_ped(self, path, *, sex=False):
+    def to_ped(self, path, *, sex=False, latent=True):
         """Write the most probable pedigrees (`map_pedigree`) in snipar's layout, `FID IID
         FATHER_ID MOTHER_ID` (space separated; a missing parent is 0).  Rows in no pedigree
         set (lone people) are written as founders; latent people are rows named `~<iid>.<slot>`.
-        `sex=True` adds a `SEX` column in PLINK's coding.  Returns the path."""
+        `sex=True` adds a `SEX` column in PLINK's coding.  `latent=False` writes only the
+        sampled people (their latent parents stay named in the parent columns, with no row of
+        their own).  Returns the path."""
         from .outputs import write_ped
         ped = self.map_pedigree()
         if ped is None:
             ped = {'iid': np.array([], dtype=str), 'father': np.array([], dtype=str),
-                   'mother': np.array([], dtype=str), 'sex': np.array([], dtype=str)}
+                   'mother': np.array([], dtype=str), 'sex': np.array([], dtype=str),
+                   'sampled': np.array([], dtype=bool)}
+        if not latent:
+            ped = {c: v[ped['sampled']] for c, v in ped.items()}
         sx = None
         if sex and self.sex is not None:
             ped = dict(ped)

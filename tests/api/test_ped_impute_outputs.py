@@ -305,6 +305,23 @@ def test_map_pedigree_and_ped_file():
         i0, i1 = list(ped['IID']).index(r.iids[0]), list(ped['IID']).index(r.iids[1])
         assert ped['FATHER_ID'][i0] == ped['FATHER_ID'][i1] and ped['MOTHER_ID'][i0] == ped['MOTHER_ID'][i1]
         assert ped['FID'][i0] == ped['FID'][i1]
+        # snipar's impute script reads it with pandas, and get_sibpairs_from_ped takes the array
+        import pandas as pd
+        df = pd.read_csv(path, sep=r'\s+')
+        assert list(df.columns) == ['FID', 'IID', 'FATHER_ID', 'MOTHER_ID']
+        assert df.shape[0] == len(ped['IID'])
+        try:
+            from snipar.pedigree import get_sibpairs_from_ped
+        except ImportError:
+            print('     (snipar not importable: its pedigree reader is skipped)')
+        else:
+            sibpairs, _ = get_sibpairs_from_ped(np.loadtxt(path, dtype=str, skiprows=1))
+            pairs = {tuple(sorted(x)) for x in sibpairs.tolist()}
+            assert tuple(sorted((r.iids[0], r.iids[1]))) in pairs
+        # without the latent people: only the sampled rows
+        path_s = r.to_ped(os.path.join(d, 'out_s.ped'), latent=False)
+        ped_s = O.read_ped(path_s)
+        assert set(ped_s['IID'].tolist()) == set(r.iids.tolist())
         path = r.to_ped(os.path.join(d, 'out_sex.ped'), sex=True)
         ped2 = O.read_ped(path)
         assert 'SEX' in ped2 and set(ped2['SEX'].tolist()) <= {'0', '1', '2'}

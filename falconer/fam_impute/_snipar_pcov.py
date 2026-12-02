@@ -104,11 +104,36 @@ def _evaluate(T, code, f):
     return out
 
 
-def pair_posterior(T, code, f):
-    """(mean, variance, ok) of the pair posterior; ok False where the data are impossible."""
-    B, A1, A2 = _evaluate(T, code, f)
+# one-parent cases the core writes as a constant (no ratio in f): gp=0 with children (0,1);
+# gp=1 with (0,0) or (2,2); gp=2 with (1,2), at IBD1.  Its other IBD1 and IBD2 formulas are
+# ratios, which are 0/0 (NaN) at a frequency of exactly 0 or 1 where the data are impossible.
+_PAR1_CONST = frozenset([0 * 9 + 0 * 3 + 1, 0 * 9 + 1 * 3 + 0, 1 * 9 + 0, 1 * 9 + 2 * 3 + 2,
+                         2 * 9 + 1 * 3 + 2, 2 * 9 + 2 * 3 + 1])
+
+
+def _ratio_mask(kind, state):
+    """(n_codes,) bool: the core's formula for the code is a ratio in f."""
+    if kind == 'sib' or state == 0:
+        return np.zeros(27 if kind == 'par' else 9, dtype=bool)
+    r = np.ones(27, dtype=bool)
+    if state == 1:
+        r[list(_PAR1_CONST)] = False
+    return r
+
+
+def pair_posterior(T, code, f, ratio=None):
+    """(mean, variance, ok) of the pair posterior; ok False where the data are impossible
+    whatever f.  f is kept inside (0, 1): at f = 0 or 1 the core's closed forms give their
+    limits, which this reproduces, where the enumeration at the bound would call the data
+    impossible; except the core's ratio formulas (`ratio`, by code), which give NaN there."""
+    B, A1, A2 = _evaluate(T, code, np.clip(f, 1e-6, 1 - 1e-6))
     ok = B > 0
-    Bs = np.where(ok, B, 1.0)
+    if ratio is not None:
+        edge = (f <= 0) | (f >= 1)
+        if np.any(edge):
+            B0 = _evaluate(T, code, f)[0]
+            ok &= ~(edge & ratio[code] & ~(B0 > 0))
+    Bs = np.where(B > 0, B, 1.0)
     mu = A1 / Bs
     return mu, np.maximum(A2 / Bs - mu * mu, 0.0), ok
 
@@ -402,7 +427,8 @@ def _par_branch(gp, gI, gJ, in0, in1, in2, selfs, fm32, fdbl, gk, mk, use_backup
         done |= sel
     sel = ~done & (n1 > 0)
     if sel.any():
-        mu, var, ok = pair_posterior(tabs[('par', 1)], gp[:, None, :] * 9 + gI * 3 + gJ, f3)
+        mu, var, ok = pair_posterior(tabs[('par', 1)], gp[:, None, :] * 9 + gI * 3 + gJ, f3,
+                                      _ratio_mask('par', 1))
         bad = (in1 & ~ok).any(1)
         m, v, d, _ = _agg(in1, mu, var)
         s = sel & ~bad
@@ -413,7 +439,7 @@ def _par_branch(gp, gI, gJ, in0, in1, in2, selfs, fm32, fdbl, gk, mk, use_backup
         mask = np.concatenate([in2] + [s[0] for s in selfs], axis=1)
         code = np.concatenate([gp[:, None, :] * 9 + gI * 3 + gJ]
                               + [gp[:, None, :] * 9 + s[1] * 3 + s[1] for s in selfs], axis=1)
-        mu, var, ok = pair_posterior(tabs[('par', 2)], code, f3)
+        mu, var, ok = pair_posterior(tabs[('par', 2)], code, f3, _ratio_mask('par', 2))
         bad = (mask & ~ok).any(1)
         m, v, d, _ = _agg(mask, mu, var)
         s = sel & ~bad

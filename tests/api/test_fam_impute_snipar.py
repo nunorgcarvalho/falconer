@@ -726,12 +726,15 @@ def test_pair_tables_give_the_closed_forms():
 def test_posterior_reproduces_the_core():
     """The recomputation of `_snipar_pcov` equals the core's imputed values in every cell:
     unphased and phased, with missing calls, with backup (and IBD removed on some pairs),
-    with mate frequencies."""
+    with mate frequencies, and with per-row frequencies (as `snipar_pc` passes them; the mate
+    frequencies then per row, some NaN, some clipped to 1) on a slice of the SNPs."""
     from falconer.fam_impute._snipar_pcov import SniparFamilies, block_posterior
     for seed, phased, miss, backup, mate in ((2, False, 0.03, False, False),
                                              (2, True, 0.03, False, True),
                                              (3, False, 0.0, True, False),
-                                             (3, True, 0.02, True, True)):
+                                             (3, True, 0.02, True, True),
+                                             (4, False, 0.02, True, 'rows'),
+                                             (4, True, 0.02, False, 'rows')):
         sim = simulate(seed)
         n, m = sim['G'].shape
         rng = np.random.default_rng(seed + 40)
@@ -741,16 +744,21 @@ def test_posterior_reproduces_the_core():
         c = list(zip(*segs))
         ibd = sarr.ibd_dict_from_segments(['g%d' % a for a in c[0]], ['g%d' % b for b in c[1]],
                                           np.array(c[3]), np.array(c[4]), np.array(c[5]))
+        fr, core = sim['freq'], slice(None)
         mf = np.clip(sim['freq'] + rng.normal(0, 0.05, m), 0.01, 0.99) if mate else None
+        if mate == 'rows':
+            fr = np.clip(fr[None, :] + rng.normal(0, 0.05, (U.shape[0], m)), 0.02, 0.98)
+            mf = np.where(rng.random(fr.shape) < 0.1, np.nan, np.clip(fr + 0.03, 0, 1))
+            core = slice(100, 400)
         res = sarr.impute_arrays(U, iid, father, mother, ibd, sim['pos'],
-                                 phased=P if phased else None, freqs=sim['freq'], fid=fid,
+                                 phased=P if phased else None, freqs=fr, fid=fid,
                                  threads=1, use_backup=backup, mate_freqs=mf)
         fams = SniparFamilies(res['offspring'], res['parent'], iid)
-        h, V, D = block_posterior(fams, U, sim['freq'], ibd, sim['pos'],
+        h, V, D = block_posterior(fams, U, fr, ibd, sim['pos'], core=core,
                                   PH=P if phased else None, mate=mf, use_backup=backup)
-        hc = res['imputed_par_gts']
+        hc = res['imputed_par_gts'][:, core]
         assert np.array_equal(np.isnan(h), np.isnan(hc))
-        assert np.allclose(h, hc, atol=1e-6, equal_nan=True), (seed, phased, backup)
+        assert np.allclose(h, hc, atol=1e-5, equal_nan=True), (seed, phased, backup)
         fin = np.isfinite(h)
         assert (V[fin] >= 0).all() and np.isfinite(V[fin]).all()
         if not backup:

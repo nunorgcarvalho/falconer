@@ -551,6 +551,40 @@ def test_share_and_inputs():
         raise AssertionError('fit_glmm should not be implemented yet')
 
 
+def test_collapsed_trust_region_returns():
+    """Nearly collinear GRMs (and covariates) once sent the trust-region loop into an endless
+    series of rejected radius-0 steps; the fit must return, not converged, with a message."""
+    import signal
+
+    def _timeout(*a):
+        raise AssertionError('greml.fit did not return (trust-region radius collapsed)')
+
+    n, m = 120, 60
+    rng = np.random.default_rng(3)
+    X = rng.standard_normal((n, m))
+    A = X @ X.T / m
+
+    def noise():
+        Z = rng.standard_normal((n, m))
+        return Z @ Z.T / m
+
+    B = A + 0.1 * noise()
+    P = (A + B) / 2 + 0.1 * noise()
+    y = rng.standard_normal(n)
+    C = np.column_stack([np.ones(n), rng.standard_normal((n, 10))])
+    msgs = []
+    old = signal.signal(signal.SIGALRM, _timeout)
+    signal.alarm(60)
+    try:
+        r = greml.fit([A, B, P], y, C, solver='direct', double=True, n_threads=1, log=msgs.append)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+    assert not r.converged
+    assert any('radius collapsed' in m_ for m_ in msgs)
+    assert np.all(np.isfinite(r.var))
+
+
 if __name__ == '__main__':
     import time
     tests = [(k, v) for k, v in list(globals().items()) if k.startswith('test_') and callable(v)]

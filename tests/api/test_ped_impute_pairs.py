@@ -358,6 +358,75 @@ def test_background_fit_recovers_parameters():
     assert np.isfinite(fit.loglik(st2)).all()
 
 
+def test_degree_class_is_an_age_weighted_mixture_of_members():
+    """A degree class is scored as $\\sum_m N_m g_m(\\Delta) f_m(t)$: the prior keeps
+    $N_d g_d = \\sum_m N_m g_m$, the log likelihood mixes the library's member densities
+    with the pair's weights $N_m g_m(\\Delta) / \\sum N g$, and members the library lacks take
+    the fitted one with the same meioses and common ancestors."""
+    from scipy import special
+    lib = L.load('segments', min_cm=3)
+    ag = A.Ages()
+    fm = ag.family
+    d = np.linspace(-70.0, 70.0, 29)
+    for c in ('deg4', 'deg5', 'deg6'):
+        dd = T.get_type(c).degree
+        # the class's age density is the N-weighted sum of its members' (unknown sexes)
+        tot = special.logsumexp([math.log(P.n_relatives(m, fm)) + ag.log_density(m, d)
+                                 for m in P.degree_members(dd)], axis=0)
+        assert np.allclose(math.log(P.n_relatives(c, fm)) + ag.log_density(c, d), tot)
+        # member columns with the stored weights give the library's own density
+        x = {'ibd1': np.array([0.004, 0.01, np.nan, 0.02, 0.0]),
+             'ibd2': np.zeros(5), 'n_seg_merged': np.array([3.0, 6.0, 4.0, np.nan, 0.0])}
+        mem, Lm = lib.member_loglik(x, c)
+        w = np.array([q['weight'] for q in lib.entry(c)['count_model']['components']])
+        assert np.allclose(special.logsumexp(Lm + np.log(w), axis=1), lib.loglik(x, [c])[:, 0])
+        # every prior member maps to one fitted member of equal meioses and ancestors
+        for m, cols in Pa.member_map(lib, c):
+            u, v, a = T.parse_code(L.canonical(m))
+            assert len(cols) == 1
+            x_, y_, z_ = T.parse_code(mem[cols[0]])
+            assert (x_ + y_, z_) == (u + v, a)
+            if L.canonical(m) in mem:
+                assert mem[cols[0]] == L.canonical(m)
+    # weights: same-generation pairs are second cousins, a 30-year gap a once-removed type
+    by = np.array([1950.0, 1950.0, 1950.0, np.nan])
+    by2 = np.array([1950.0, 1980.0, 1920.0, 1950.0])
+    n = by.size
+    ps = {'id1': np.array(['a%d' % q for q in range(n)]),
+          'id2': np.array(['b%d' % q for q in range(n)]), 'profile': np.full(n, 'seg'),
+          'ibd1': np.full(n, 12 * 18.0 / 3560), 'ibd2': np.zeros(n),
+          'n_seg_merged': np.full(n, 12)}
+    iid = np.r_[ps['id1'], ps['id2']]
+    yrs = np.r_[by, by2]
+    inp = S.PedInput(individuals={'iid': iid, 'sex': np.full(2 * n, 'unknown'),
+                                  'birth_year': yrs},
+                     pair_summary=ps,
+                     profiles={'seg': S.EvidenceProfile(tool='simulated', mode='exact',
+                                                        min_cm=3.0)}).validate()
+    pd = Pa.PairData.from_input(inp)
+    lw = Pa.member_log_weights(pd, 'deg5', lib, ag)
+    mem = lib.members('deg5')
+    assert np.allclose(np.exp(lw).sum(axis=1), 1.0)
+    assert np.exp(lw[0, mem.index('u3v3a2')]) > 0.9
+    assert np.exp(lw[1, mem.index('u3v2a1')]) > 0.5
+    assert np.exp(lw[2, mem.index('u3v2a1')]) > 0.5
+    assert np.isfinite(lw[3]).all()
+    # the joint of a class is the mixture of products, by brute force
+    codes = ['deg4', 'deg5', 'deg6', 'UN']
+    bg = Pa.Background.initial('segments', pd.stats, lib, 3.0, 6)
+    L0 = Pa.loglik_matrix(pd, codes, lib, None, bg)
+    L1 = Pa.loglik_matrix(pd, codes, lib, None, bg, ages=ag)
+    S0 = Pa.prior_matrix(pd, codes, ag)
+    assert np.allclose(L0[:, 3], L1[:, 3])
+    for q, c in enumerate(codes[:3]):
+        mem, Lm = lib.member_loglik(pd.stats, c)
+        unk = np.full(n, -1, dtype=np.int8)
+        terms = [math.log(P.n_relatives(m, fm))
+                 + ag.log_density_pairs(m, pd.b1, pd.b2, unk, unk, pd.extra_var, pd.hist)
+                 + Lm[:, cols[0]] for m, cols in Pa.member_map(lib, c)]
+        assert np.allclose(S0[:, q] + L1[:, q], special.logsumexp(terms, axis=0))
+
+
 def test_background_distant_components_are_overdispersed():
     """The background's theory components take the library's deepest degree class's count
     shape: a negative binomial with Var = lam (1 + phi), zero-truncated, and ERSA's mean

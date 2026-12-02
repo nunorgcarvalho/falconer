@@ -78,8 +78,8 @@ a posterior mean, $\mathbb E[Z_{tj}^2\mid D]=\hat Z_{tj}^2+\mathrm{Var}(S_{tj}\m
 $$\mathbb E[R_{pp}\mid D]=\hat R_{pp}+2P,\qquad P_{tt}=\frac1M\sum_j\frac{\mathrm{Var}(T_{tj}\mid D)}{\sigma_j^2},$$
 with $T=S/2$ the mean parent: $P$ is the posterior variance of the mean parent in
 $\sigma^2$ units, **averaged over SNPs**, the same scale as the BLUP methods' `pcov`. Without
-the correction, RDR on snipar's sums overstates the parental variance (benchmark BEN-1: about
-0.13 above a true 0.10 at 8,000 offspring).
+it, the entries of full sibs in $\hat R_{pp}$ are too small by $2P$ (about 0.15 for snipar's
+targets); the effect on RDR's estimates is measured below.
 
 **What snipar computes, per family and SNP.** Read from the core (`impute_from_sibs.pyx`), every
 branch has the same shape: a list of $K$ sib pairs is chosen by IBD state (the IBD0 pairs if
@@ -138,13 +138,18 @@ treats a missing sum as its mean. In `best`, a family whose NaN SNPs a fallback 
 takes the fallback's posterior variance on those SNPs instead (engine `_assemble_pcov`).
 
 **Between targets.** snipar imputes each family on its own data, so `pcov` has no
-off-diagonal entries between snipar targets. Two consequences are worth knowing. The error
-covariance of two families whose latent parents are related (cousins' families) is small,
-about $\tfrac12\sum\phi\,u_tu_u$ with $u$ the share of a latent parent's alleles left unobserved.
-But what $\hat R_{pp}$ misses for such a pair, $\mathrm{Cov}(S_t,S_u)-\mathrm{Cov}(\hat S_t,\hat S_u)$,
-is larger, because the cross terms $\mathrm{Cov}(\hat S_t,S_u-\hat S_u)$ do not vanish when each
-family is imputed without the other's data. The same holds for every per-family estimator
-(`lin_FS` with BLUP weights included); the benchmark below measures how much it matters.
+off-diagonal entries between snipar targets. That is accurate for the posterior (error)
+covariance: two families whose latent parents are related have error covariance about
+$\tfrac12\sum_{X,Y}\phi_{XY}u_Xu_Y$ ($X$, $Y$ their latent parents, $u$ the share of a parent's
+alleles left unobserved, about $2P$ for a no-parent family and $4P$ for the missing parent of a
+one-parent family), which is small: at most 0.008 even for families whose parents are full
+sibs, against a diagonal of 0.12 (medium benchmark below). What $\hat R_{pp}$ misses for such a
+pair, $\mathrm{Cov}(T_t,T_u)-\mathrm{Cov}(\hat T_t,\hat T_u)\approx\tfrac12\sum\phi_{XY}
+\big(1-(1-u_X)(1-u_Y)\big)$, is several times larger (0.047 for cousins' families), because the
+cross terms $\mathrm{Cov}(\hat T_t,T_u-\hat T_u)$ do not vanish when each family is imputed
+without the other's data. This holds for every per-family estimator (`lin_FS` with BLUP weights
+included) and is not a posterior covariance, so it is not in `pcov`; its effect on RDR is
+below.
 
 **One bug of the core shows up here.** In the backup imputation of a family with no genotyped
 parent, the core adds $(g_{p1}+g_{p2})/2$ in C integer division, which floors it: the value is
@@ -156,8 +161,30 @@ value (variance plus squared bias). It matters only with backup on (`snipar:back
 **Checks.** On the tests' simulated families with true IBD (`test_pcov_matches_realized_errors`;
 unphased, phased, 3% missing calls), the mean realized squared error of the mean parent over
 the reported $P$ is between 0.998 and 1.002, and family by family the two correlate at 0.97 to
-0.98. The medium-size benchmark (RDR before and after the correction) is in
-`notes/fam_impute/` of thesisMgr (task F5).
+0.98; the recomputed values equal the core's in every cell (`test_posterior_reproduces_the_core`).
+
+On the benchmark's medium populations (`fam_impute/bench`, random mating, 18,500 probands,
+20,000 SNPs, true IBD, 3 replicates):
+
+- realized over reported $P$ is 0.999 to 1.001 in every configuration (one parent 0.095, one
+  sib 0.136, two or more sibs 0.060), 1.005 for `best` overall;
+- for pairs of probands sharing a target, $2P$ equals the realized loss of $R_{pp}$ (0.145 against
+  0.146), so the correction equals the oracle correction of those pairs;
+- Haseman-Elston RDR bias in expectation (the fit with $y_iy_k$ replaced by its expectation
+  under the simulated components $(v_o,v_p,2c)=(0.4,0.1,0)$, so no phenotype noise; the
+  replicates agree to 0.001):
+
+| sums | uncorrected | $R_{pp}+2P$ |
+|---|---|---|
+| `lin_FS` (BLUP) | $-0.022,\ -0.017,\ +0.040$ | $-0.007,\ -0.013,\ +0.019$ |
+| glaive | $-0.015,\ -0.008,\ +0.022$ | $-0.003,\ -0.004,\ +0.005$ |
+| snipar | $0.000,\ +0.001,\ +0.010$ | $-0.001,\ -0.004,\ +0.009$ |
+| `best` | $-0.003,\ +0.002,\ +0.009$ | $-0.002,\ -0.002,\ +0.007$ |
+
+  What remains after the correction is the cross-family part: with the true $R_{pp}$ the bias is
+  0 for every method. The phenotype-based differences from the oracle fit, the measure of the
+  first benchmark, vary by $\pm0.1$ between replicates at this size (`lin_FS` $v_p$: $+0.15$,
+  $+0.04$, $-0.12$), so they cannot show biases of this size.
 
 ## Code
 

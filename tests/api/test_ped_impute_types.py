@@ -312,8 +312,8 @@ def test_result_skeleton():
     assert r.pair_probs('p0', 'p2') == {}
     d = r.to_dict()
     assert d['params.k'] == 4 and 'pairs' not in d
-    assert raises(NotImplementedError, r.for_fam_impute)
-    assert raises(NotImplementedError, r.to_ped, 'x')
+    assert raises(ValueError, r.for_fam_impute)         # no moment tables (outputs.assemble)
+    assert r.map_pedigree() is not None                 # the record carries pedigree sets
     bad = result_obj()
     bad.pairs['p'][0] = 0.1
     assert raises(S.SchemaError, bad.validate)

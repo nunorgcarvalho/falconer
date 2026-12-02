@@ -28,6 +28,10 @@ def load(work):
     if not files:
         raise SystemExit('no rows_*.csv in %s' % work)
     df = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
+    # the R_pp + 2P correction is defined for BLUP plans only (runs before 2bd982a also
+    # wrote it for equal weights, where it is a no-op)
+    df = df[~(df.method.str.contains(r'\[equal\]', regex=True)
+              & df.metric.str.contains('_corr', regex=False))]
     return df.drop_duplicates(subset=['scenario', 'pop', 'variant', 'size', 'seed', 'method',
                                       'cls', 'metric'], keep='last')
 

@@ -378,9 +378,16 @@ def perturb_pedigree(arrays, kind, rate, seed):
         mothers = mothers[(mo[mothers] >= 0) & (fa[mothers] >= 0)]
         n_pick = int(round(rate * fathers.size))
         fpick = rng.choice(fathers, n_pick, replace=False)
-        mpick = rng.choice(mothers, n_pick, replace=False)
+        # a mother of the same generation, so the new link cannot close a cycle
+        gen = arrays['generation']
+        mpick = []
+        for f_ in fpick:
+            cand = mothers[gen[mothers] == gen[f_]]
+            mpick.append(rng.choice(cand) if cand.size else -1)
         orig_m, orig_f = arrays['mother'], arrays['father']
         for f_, m_ in zip(fpick, mpick):
+            if m_ < 0:
+                continue
             if orig_m[f_] == orig_m[m_] and orig_f[f_] == orig_f[m_]:
                 continue                                      # already sibs
             mo[f_], fa[f_] = orig_m[m_], orig_f[m_]

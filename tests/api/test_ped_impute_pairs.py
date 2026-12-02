@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""falconer.ped_impute priors, ages, pairs and learn (layer 1): the counts N_R, the defaults
+and their sources, the pair form of the birth-year model, the posterior table, and the EM on
+pairs simulated from the model itself (rates, enrichment, age parameters under a recruitment
+window, user-set values, calibration).  The check on popstatgensim cohorts is
+`ped_impute/sim/check_pairs.py`.
+
+    python3 tests/api/test_ped_impute_pairs.py        (or: pytest tests/api)
+"""
+import math
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import numpy as np  # noqa: E402
+from scipy import integrate  # noqa: E402
+
+from falconer.ped_impute import ages as A, learn as Le, library as L, pairs as Pa  # noqa: E402
+from falconer.ped_impute import priors as P, schema as S, types as T  # noqa: E402
+
+
+# ---- priors -------------------------------------------------------------------------------
+
+def test_counts_of_relatives():
+    fm = P.FamilyModel(k=2.0, kappa=1.5, eta=0.3, twin_rate=0.004, dfc_rate=0.001)
+    want = {'PAR': 2, 'CHI': 2, 'FS': 1.5, 'HS': 0.6, 'GP': 4, 'GC': 4, 'AV': 3, 'NN': 3,
+            '1C': 6, 'HAV': 1.2, 'HNN': 1.2, 'GAV': 6, 'GNN': 6, 'GGP': 8, 'GGC': 8,
+            'TW': 0.004, 'DFC': 0.001}
+    for lab, v in want.items():
+        assert math.isclose(P.n_relatives(lab, fm), v), lab
+    # a degree class sums its members, lineal ones included
+    mem = P.degree_members(4)
+    assert 'u4v0a1' in mem and 'u0v4a1' in mem and 'u3v2a2' in mem and 'u2v2a1' in mem
+    assert all(T.get_type('deg4').degree == 4 for _ in mem)
+    assert math.isclose(P.n_relatives('deg4', fm), sum(P.n_relatives(c, fm) for c in mem))
+    for d in (1, 2, 3):
+        explicit = [c for c in T.EXPLICIT_CODES if T.degree(c) == d and c != 'u2v2a4']
+        assert sorted(P.degree_members(d)) == sorted(explicit)
+
+
+def test_defaults_have_sources():
+    for name, d in P.DEFAULTS.items():
+        assert d.source and d.unit and d.meaning and isinstance(d.verified, bool), name
+    tab = P.defaults_table()
+    assert len(tab['name']) == len(P.DEFAULTS)
+    fm = P.FamilyModel.default()
+    assert fm.k == P.DEFAULTS['k'].value and fm.eta == P.DEFAULTS['eta'].value
+    ap = A.AgeParams.default()
+    assert ap.mean_mother == P.DEFAULTS['mean_mother'].value
+    assert set(P.CHECKED) == {'ukb_related_pairs', 'map_lengths'}
+
+
+def test_explicit_space():
+    sp = P.explicit_space(6)
+    assert sp[-1] == 'UN' and 'CX' not in sp and 'deg6' in sp and 'u1v0a1' in sp
+    assert 'u0v1a1' in sp
+
+
+# ---- ages ---------------------------------------------------------------------------------
+
+def _integral(ag, code, si=-1, sj=-1):
+    f = lambda d: float(np.exp(ag.log_density(code, [d], si, sj))[0])  # noqa: E731
+    pts = [-ag.params.min_parent_age, ag.params.min_parent_age]
+    return integrate.quad(f, -250, 250, limit=500, points=pts)[0]
+
+
+def test_densities_integrate_to_one():
+    ag = A.Ages(A.AgeParams(28.0, 31.0, 5.0, 3.5))
+    for c in ('PAR', 'CHI', 'FS', 'HS', 'GP', 'AV', '1C', 'HAV', 'GGC', 'deg4', 'deg5'):
+        for s in (0, 1, -1):
+            assert abs(_integral(ag, c, s, s) - 1.0) < 1e-6, (c, s)
+
+
+def test_gap_moments():
+    ap = A.AgeParams(28.0, 31.0, 5.0, 3.5, rounding_var=0.0)
+    ag = A.Ages(ap)
+    sv = 5.0 ** 2 + 3.5 ** 2
+    # full siblings differ by spacing only
+    assert np.allclose(ag.moments('FS'), (0.0, math.sqrt(2) * 3.5))
+    # half siblings through one parent: two steps from that parent
+    assert np.allclose(ag.moments('HS'), (0.0, math.sqrt(2 * sv)))
+    # a mother (id2 female) is mean_mother older; a father mean_father
+    assert np.allclose(ag.moments('PAR', -1, 0), (-28.0, math.sqrt(sv)))
+    assert np.allclose(ag.moments('PAR', -1, 1), (-31.0, math.sqrt(sv)))
+    assert np.allclose(ag.moments('CHI', 1, -1), (31.0, math.sqrt(sv)))
+    # grandfather: one paternal step, one of unknown sex (a 50:50 mixture)
+    m, s = ag.moments('GP', -1, 1)
+    assert math.isclose(m, -(31.0 + 29.5))
+    assert math.isclose(s, math.sqrt(2 * sv + 1.5 ** 2))
+    # first cousins: 2 S + 2 steps of unknown sex
+    m, s = ag.moments('1C')
+    assert math.isclose(m, 0.0, abs_tol=1e-12)
+    assert math.isclose(s, math.sqrt(2 * 3.5 ** 2 + 2 * sv + 2 * 1.5 ** 2))
+    # reversal mirrors the density
+    d = np.linspace(-80, 80, 33)
+    assert np.allclose(ag.log_density('GAV', d), ag.log_density('GNN', -d))
+    # parent and child are at least min_parent_age apart
+    assert np.isneginf(ag.log_density('CHI', [10.0])[0])
+
+
+def test_missing_ages_average_over_cohort():
+    ag = A.Ages()
+    yrs = np.arange(1940, 1970, dtype=float)
+    hist = (yrs, np.full(yrs.size, 1 / yrs.size))
+    nan = np.nan
+    b1 = np.array([1950.0, nan, nan])
+    b2 = np.array([nan, 1950.0, nan])
+    sx = np.full(3, -1, dtype=np.int8)
+    ev = np.zeros(3)
+    gp = ag.log_density_pairs('GP', b1, b2, sx, sx, ev, hist)
+    fs = ag.log_density_pairs('FS', b1, b2, sx, sx, ev, hist)
+    # in a 30-year window grandparents are nearly impossible, siblings likely
+    assert (gp < fs - 5).all()
+    # the one-missing value is the average of the density over h
+    direct = np.log(np.mean(np.exp(ag.log_density('FS', yrs - 1950.0))))
+    assert math.isclose(fs[0], direct, rel_tol=1e-9)
+
+
+def test_window_mass():
+    ag = A.Ages()
+    # with no window the mass is 1; a window cuts a child born far away
+    assert math.isclose(float(np.exp(ag.log_window_mass('CHI', [1950.0], -1, -1, 0.0,
+                                                        (-1e9, 1e9)))[0]), 1.0, rel_tol=1e-9)
+    m = float(np.exp(ag.log_window_mass('CHI', [1950.0], 0, -1, 0.0, (1939.5, 1969.5)))[0])
+    assert 0.0 < m < 0.2
+
+
+# ---- synthetic pairs from the model ---------------------------------------------------------
+
+TRUE_AGES = A.AgeParams(29.0, 32.5, 4.0, 3.2)
+WINDOW = (1925.0, 2000.0)
+
+
+def _simulate(n_pairs, rng, lib, probs, ages=TRUE_AGES, window=WINDOW, ibs0_scale=None):
+    """Pairs of independent people: type drawn from `probs` (code -> probability), birth
+    years from the model inside the window (rejection), KING kinship and IBS0 from the
+    library's normal density of the type."""
+    ag = A.Ages(ages)
+    codes = list(probs)
+    p = np.array([probs[c] for c in codes])
+    rows = []
+    nu = dict(lib.nuisance)
+    if ibs0_scale is not None:
+        nu['ibs0_scale'] = ibs0_scale
+    while len(rows) < n_pairs:
+        c = codes[rng.choice(len(codes), p=p / p.sum())]
+        si, sj = rng.integers(0, 2, size=2)
+        bi = rng.uniform(*window)
+        if c == 'UN':
+            bj = rng.uniform(*window)
+        else:
+            w, m, v, sgn = ag.components(T.get_type(c).code, int(si), int(sj))
+            for _ in range(100):
+                q = rng.choice(w.size, p=w / w.sum())
+                d = rng.normal(m[q], math.sqrt(v[q]))
+                if sgn[q] == 1 and d < ages.min_parent_age:
+                    continue
+                if sgn[q] == -1 and d > -ages.min_parent_age:
+                    continue
+                break
+            bj = bi + d
+            if not (window[0] <= bj <= window[1]):
+                continue                                   # not recruited
+        st, mu, cov = lib.cov(c, nu)[0], lib.mean(c, nu), lib.cov(c, nu)[1]
+        x = rng.multivariate_normal([mu[s] for s in st], cov)
+        rec = dict(zip(st, x))
+        if 'ibs0' not in rec:                              # zero-predicted IBS0 (PO)
+            rec['ibs0'] = abs(rng.normal(0, nu['ibs0_floor_sd']))
+        rows.append((c, int(si), int(sj), math.floor(bi), math.floor(bj), rec))
+    n = len(rows)
+    iid = np.array(['p%06d' % q for q in range(2 * n)])
+    sex = np.empty(2 * n, dtype=np.int8)
+    by = np.empty(2 * n)
+    ps = {'id1': iid[0::2], 'id2': iid[1::2], 'kinship': np.empty(n), 'ibs0': np.empty(n),
+          'profile': np.full(n, 'king_kin')}
+    truth = []
+    for q, (c, si, sj, bi, bj, rec) in enumerate(rows):
+        sex[2 * q], sex[2 * q + 1] = si, sj
+        by[2 * q], by[2 * q + 1] = bi, bj
+        ps['kinship'][q], ps['ibs0'][q] = rec['kinship'], rec['ibs0']
+        truth.append(c)
+    inp = S.PedInput(individuals={'iid': iid, 'sex': S.sex_int8_to_names(sex), 'birth_year': by},
+                     pair_summary=ps,
+                     profiles={'king_kin': S.EvidenceProfile(tool='king', mode='kinship')},
+                     ).validate()
+    return inp, np.array(truth)
+
+
+PROBS = {'UN': 0.30, 'u1v0a1': 0.04, 'u0v1a1': 0.04, 'u1v1a2': 0.10, 'u1v1a1': 0.04,
+         'u2v0a1': 0.03, 'u0v2a1': 0.03, 'u2v1a2': 0.06, 'u1v2a2': 0.06, 'u2v2a2': 0.20,
+         'deg4': 0.10}
+
+
+_CACHE = {}
+
+
+def _fitted():
+    if 'res' not in _CACHE:
+        rng = np.random.default_rng(7)
+        lib = L.load('king_kin')
+        inp, truth = _simulate(4000, rng, lib, PROBS, ibs0_scale=0.06)
+        res = Pa.infer_pairs(inp, d_max=4)
+        _CACHE['res'] = (res, truth, inp, lib)
+    return _CACHE['res']
+
+
+def test_em_calibrated_by_degree():
+    res, truth, _, _ = _fitted()
+    D, labels = res.degree_probs()
+    tdeg = np.array(['UN' if c == 'UN' else str(T.degree(c)) for c in truth])
+    for k, lab in enumerate(labels):
+        obs = (tdeg == lab).sum()
+        exp = D[:, k].sum()
+        assert abs(exp - obs) <= 4 * math.sqrt(obs + 1) + 0.02 * obs, (lab, exp, obs)
+    # the top call is right for nearly every pair of degree 1 (kinship and IBS0 separate them)
+    top, _ = res.top()
+    d1 = tdeg == '1'
+    assert (np.array([T.degree(c) for c in top[d1]]) == 1).mean() > 0.97
+
+
+def test_em_learns_sample_values():
+    res, truth, _, lib = _fitted()
+    sp = res.params
+    # KING's IBS0 scale (allele-frequency dependent) is learned from the sample
+    assert abs(sp.nuisance['ibs0_scale'] - 0.06) < 0.003
+    assert sp.provenance['nuisance.ibs0_scale'].startswith('learned')
+    # orientation of parent-offspring pairs comes from ages: both directions present
+    top, p = res.top()
+    po = np.isin(truth, ['u1v0a1', 'u0v1a1'])
+    assert (top[po] == truth[po]).mean() > 0.97
+    # age parameters recovered from confident pairs, through the window correction
+    ap = sp.ages
+    assert abs(ap.mean_mother - TRUE_AGES.mean_mother) < 1.0
+    assert abs(ap.mean_father - TRUE_AGES.mean_father) < 1.0
+    assert abs(ap.sd_spacing - TRUE_AGES.sd_spacing) < 0.4
+    assert abs(math.hypot(ap.sd_interval, ap.sd_spacing)
+               - math.hypot(TRUE_AGES.sd_interval, TRUE_AGES.sd_spacing)) < 0.5
+    assert sp.provenance['ages.mean_mother'].startswith('learned')
+    # EM is monotone up to the inexact age step
+    ll = [h['loglik'] for h in res.history]
+    assert ll[-1] >= ll[0]
+
+
+def test_type_split_within_degree_two():
+    res, truth, _, _ = _fitted()
+    col = {c: q for q, c in enumerate(res.codes)}
+    for c in ('u1v1a1', 'u2v0a1', 'u2v1a2'):
+        rev = T.reverse(c)
+        cols = [col[c]] + ([col[rev]] if rev != c else [])
+        exp = res.post[:, cols].sum()
+        obs = np.isin(truth, [c, rev]).sum()
+        assert abs(exp - obs) < 4 * math.sqrt(obs) + 0.1 * obs, (c, exp, obs)
+
+
+def test_user_values_are_kept():
+    rng = np.random.default_rng(3)
+    lib = L.load('king_kin')
+    inp, _ = _simulate(800, rng, lib, PROBS)
+    res = Pa.infer_pairs(inp, d_max=4, params={'ages': {'mean_mother': 25.0},
+                                                'nuisance': {'noise_scale': 1.3}})
+    assert res.params.ages.mean_mother == 25.0
+    assert res.params.provenance['ages.mean_mother'] == 'user'
+    assert res.params.nuisance['noise_scale'] == 1.3
+    assert res.params.provenance['nuisance.noise_scale'] == 'user'
+    # learn=False keeps every default
+    res0 = Pa.infer_pairs(inp, d_max=4, learn=False)
+    assert res0.params.ages == A.AgeParams.default()
+    assert all(v == 'default' for v in res0.params.provenance.values())
+    assert np.allclose(res0.post.sum(axis=1), 1.0)
+
+
+def test_pairs_table_and_absent_term():
+    res, _, _, lib = _fitted()
+    tab = res.table(min_p=0.05)
+    keys = np.char.add(np.char.add(tab['id1'], '|'), tab['id2'])
+    _, inv = np.unique(keys, return_inverse=True)
+    assert np.allclose(np.bincount(inv, weights=tab['p']), 1.0)
+    assert (tab['p'] == tab['p_pairwise']).all()
+    assert set(np.unique(tab['type'])) <= set(res.codes) | {S.OTHER}
+    # an implied second-degree relationship with no row under KING --degree 2 is unlikely
+    assert Pa.absent_logp(lib, 'u2v1a2', 'degree<=2') < math.log(0.05)
+    assert Pa.absent_logp(lib, 'deg4', 'degree<=2') > math.log(0.5)
+    assert Pa.absent_logp(lib, 'UN', 'degree<=2') == 0.0
+    assert res.absent_logp('u1v1a2', 'degree<=3') < -5
+
+
+def test_truth_class():
+    assert Pa.truth_class('u1v0a1', 1, 6) == 'u1v0a1'
+    assert Pa.truth_class('DFC', 2, 6) == 'u2v2a4'
+    assert Pa.truth_class('u3v2a2', 4, 6) == 'deg4'
+    assert Pa.truth_class('u4v4a2', 7, 6) == 'UN'
+    assert Pa.truth_class('u3v2a2', 4, 3) == 'UN'
+    assert Pa.truth_class('CX', -1, 6) == 'CX'
+
+
+def test_background_fit_recovers_parameters():
+    rng = np.random.default_rng(11)
+    true = Pa.Background('count', lam=1.4, shape_mult=1.2, scale=1.5, min_cm=3.0,
+                         genome_cm=3560.0)
+    n = 20000
+    k = rng.poisson(true.lam, size=4 * n)
+    k = k[k >= 1][:n]
+    ex = rng.gamma(true.shape_mult * k, true.scale)
+    st = {'ibd1': (ex + 3.0 * k) / 3560.0, 'ibd2': np.zeros(n), 'n_seg_merged': k.astype(float)}
+    fit = Pa.Background('count', min_cm=3.0, genome_cm=3560.0).fit(st, np.ones(n))
+    assert abs(fit.lam - 1.4) < 0.05
+    assert abs(fit.shape_mult * fit.scale - 1.8) < 0.05
+    ll = fit.loglik(st)
+    assert np.isfinite(ll).all()
+    # the marginal over the count (no n_seg_merged) is a proper mixture
+    st2 = dict(st, n_seg_merged=np.full(n, np.nan))
+    assert np.isfinite(fit.loglik(st2)).all()
+
+
+def test_segments_profile_with_background():
+    """A tiny segments input: the background supplies 'UN', every row is scored."""
+    lib = L.load('segments', min_cm=3)
+    rng = np.random.default_rng(5)
+    rows = []
+    for c, n in (('u1v1a2', 30), ('u2v2a2', 60)):
+        st, cov = lib.cov(c)
+        mu = lib.mean(c)
+        x = rng.multivariate_normal([mu[s] for s in st], cov, size=n)
+        for r in x:
+            d = dict(zip(st, r))
+            d.setdefault('ibd2', 0.0)
+            rows.append(d)
+    for _ in range(200):
+        k = max(1, rng.poisson(1.2))
+        rows.append({'ibd1': (k * 3 + rng.gamma(k, 1.5)) / 3560, 'ibd2': 0.0,
+                     'n_seg_merged': k})
+    n = len(rows)
+    iid = np.array(['q%05d' % q for q in range(2 * n)])
+    ps = {'id1': iid[0::2], 'id2': iid[1::2], 'profile': np.full(n, 'seg')}
+    for s in ('ibd1', 'ibd2', 'n_seg_merged'):
+        ps[s] = np.array([max(r[s], 0.0) for r in rows])
+    ps['n_seg_merged'] = np.rint(ps['n_seg_merged']).astype(np.int64)
+    inp = S.PedInput(individuals={'iid': iid, 'sex': np.full(2 * n, 'unknown')},
+                     pair_summary=ps,
+                     profiles={'seg': S.EvidenceProfile(tool='simulated', mode='exact',
+                                                        min_cm=3.0)}).validate()
+    res = Pa.infer_pairs(inp)
+    assert res.codes[-1] == 'UN' and 'deg6' in res.codes
+    top, _ = res.top()
+    assert (top[90:] == 'UN').mean() > 0.95
+    assert (top[:30] == 'u1v1a2').all()
+    assert res.params.provenance['background'].startswith('learned')
+
+
+if __name__ == '__main__':
+    for name, f in sorted(globals().items()):
+        if name.startswith('test_') and callable(f):
+            f()
+            print('ok', name)

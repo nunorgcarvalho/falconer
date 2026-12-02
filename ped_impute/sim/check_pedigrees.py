@@ -295,12 +295,13 @@ def stage_search(args):
         c = pickle.load(f)
     res, L2, tcl = c['res'], c['L2'], c['truth_class']
     if not getattr(res.data, 'ages_known', True):
-        # Nobody has a birth year.  search.py's joint age term still draws missing years from
-        # the cohort histogram, which is then a placeholder at one year (a fix is filed); a
-        # flat 200-year histogram makes that term nearly uninformative in the meantime.
-        from dataclasses import replace
-        yrs = np.arange(0.0, 201.0)
-        res.data = replace(res.data, hist=(yrs, np.full(yrs.size, 1.0 / yrs.size)))
+        # Nobody has a birth year.  search.py's joint age term would still draw every missing
+        # year from the cohort histogram, a placeholder at one year (a fix is filed), and any
+        # stand-in histogram adds a term that depends on how many people a hypothesis
+        # connects.  The age term carries no information here, so it is dropped: each family
+        # contributes log 1 and its mirror groups count by multiplicity, as search.py does when
+        # no year is given.  This patch is the harness's, until search.py does it itself.
+        Se._Model.age_component = lambda self, q, persons, group: (0.0, 0)
     rows = Se._block_rows(L2, res)
     blocks = [b.block for b in L2.blocks if b.uncertain.size or rows.get(b.block)]
     size = {b: int(L2.blocks[b].reps.size) for b in blocks}

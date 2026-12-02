@@ -38,8 +38,17 @@ density of $\\Delta$ given $b_i$ and that $b_j$ lies in the recruitment window, 
 `learn` maximizes; it reads a parent-offspring pair from the parent's side, since the
 child's year given the parent's does not depend on the cohort's distribution of birth years.
 
-Public names: AgeParams, Ages, gap_components.
+The joint form (layer 3).  On a whole pedigree hypothesis the same model is one Gaussian over
+the birth years of everyone in it, with the latent people and the couples' centers integrated
+out (`joint_log_density`).  Founders have a flat density, so the result is a density of the
+differences between the sampled people's years, the joint counterpart of $g_R$: for two
+people related by one path it is the Gaussian part of $g_R$ for the path's sexes.  A sampled
+person whose year is missing has it drawn from a normal with the cohort's mean and variance (a
+Gaussian stand-in for the average over $h$ of the pair form).
+
+Public names: AgeParams, Ages, gap_components, joint_log_density.
 """
+import itertools
 import math
 from dataclasses import dataclass, replace
 
@@ -49,7 +58,7 @@ from scipy import special, stats
 from . import priors as P
 from . import types as T
 
-__all__ = ['AgeParams', 'Ages', 'gap_components']
+__all__ = ['AgeParams', 'Ages', 'gap_components', 'joint_log_density']
 
 _SEXES = (0, 1, -1)       # female, male, unknown (schema coding)
 
@@ -337,3 +346,186 @@ class Ages:
         w, m, v, _ = self.components(T.get_type(code).code, sex_i, sex_j)
         mu = float(w @ m)
         return mu, float(math.sqrt(w @ (v + (m - mu) ** 2)))
+
+
+# ---- joint form (layer 3) ------------------------------------------------------------------
+
+MAX_EXACT_IMAGES = 10       # joint_log_density sums 2**k mirror images up to this k
+
+
+def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=None,
+                      h_mean=None, h_var=None, group=None, max_exact=MAX_EXACT_IMAGES):
+    r"""Log joint density of the birth years of the sampled people of one family under the
+    Gaussian model on a pedigree (module notes), summed over mirror images.
+
+    The variables are the birth year $b_x$ of every ancestor-or-self of `persons` and a center
+    $c$ per couple, with the factors
+    $c - b_{\text{mother}} \sim \mathcal N(\mu_f, \sigma_G^2)$,
+    $c - b_{\text{father}} \sim \mathcal N(\mu_m, \sigma_G^2)$ and
+    $b_{\text{child}} - c \sim \mathcal N(0, \sigma_S^2)$; an observed year is
+    $y = b + e$, $e \sim \mathcal N(0, \text{obs\_var})$, and a missing one is
+    $b \sim \mathcal N(\text{h\_mean}, \text{h\_var})$.  Founders are flat.  Every variable
+    touched by a single factor integrates out to 1 and is pruned first (the ancestors that
+    connect nobody); the rest is integrated exactly:
+    $\log\rho = -\tfrac12\sum_e \log(2\pi v_e) + \tfrac p2\log 2\pi - \tfrac12\log|A|
+    - \tfrac12(c^\top W c - b^\top A^{-1} b)$ with $A = D^\top W D$, $b = D^\top W c$ for the
+    residuals $Dz + c$ of the factors.
+
+    Mirror images.  `group[x]` is the index of the unoriented mirror group a parent x belongs
+    to (-1 for none): in the group's mirror image every member's sex, hence its mean interval,
+    is swapped.  The density is summed over the $2^k$ images of the k groups that keep a parent
+    factor after pruning (exact up to `max_exact`; beyond, each such factor takes the average
+    mean and a variance widened by $((\mu_m - \mu_f)/2)^2$, times $2^k$).
+
+    Parameters
+    ----------
+    mother, father : (C,) int
+        Parent of every class (-1 for a founder); both or neither.
+    sex : (C,) int
+        Sex of every class (0 female, 1 male; parents always have one).
+    persons : (k,) int
+        The classes of the sampled people of the family.
+    years : (k,) float
+        Their birth years (NaN unknown).
+    params : AgeParams
+    obs_var : (k,) float, optional
+        Variance of each recorded year (default rounding_var / 2, a year of birth rounded down).
+    h_mean, h_var : float
+        The cohort's birth-year mean and variance, for missing years.
+    group : (C,) int, optional
+
+    Returns
+    -------
+    (log_sum, k) : the log of the density summed over the mirror images, and the number k of
+    mirror groups that mattered (the caller counts every other group as a factor 2).
+    """
+    ap = params
+    mother = np.asarray(mother, dtype=np.int64)
+    father = np.asarray(father, dtype=np.int64)
+    sex = np.asarray(sex)
+    persons = np.asarray(persons, dtype=np.int64).ravel()
+    years = np.asarray(years, dtype=float).ravel()
+    if obs_var is None:
+        obs_var = np.full(persons.size, ap.rounding_var / 2.0)
+    obs_var = np.broadcast_to(np.asarray(obs_var, dtype=float), persons.shape)
+    if np.isnan(years).any() and (h_mean is None or h_var is None):
+        raise ValueError('missing years need the cohort moments h_mean and h_var')
+    # ancestral closure, as variables 0..nc-1
+    seen = {}
+    stack = [int(x) for x in persons.tolist()]
+    while stack:
+        x = stack.pop()
+        if x in seen:
+            continue
+        seen[x] = len(seen)
+        if mother[x] >= 0:
+            stack.append(int(mother[x]))
+            stack.append(int(father[x]))
+    idx = seen
+    nv = len(idx)
+    centers = {}
+    # factors: (from, to, fixed_value, mean, var, parent_class or -1); -1 endpoint = fixed
+    frm, to, fix, mean, var, par = [], [], [], [], [], []
+    for x, vx in idx.items():
+        m = int(mother[x])
+        if m < 0:
+            continue
+        f = int(father[x])
+        key = (m, f)
+        if key not in centers:
+            centers[key] = nv + len(centers)
+            cv = centers[key]
+            for p in (m, f):
+                frm.append(idx[p]); to.append(cv); fix.append(0.0); par.append(p)
+                mean.append(ap.mean(int(sex[p]))); var.append(ap.sd_interval ** 2)
+        frm.append(centers[key]); to.append(vx); fix.append(0.0); par.append(-1)
+        mean.append(0.0); var.append(ap.sd_spacing ** 2)
+    for q, x in enumerate(persons.tolist()):
+        y = years[q]
+        if np.isfinite(y):                 # y - b_x - 0
+            frm.append(idx[x]); to.append(-1); fix.append(float(y)); par.append(-1)
+            mean.append(0.0); var.append(float(obs_var[q]))
+        else:                              # b_x - h_mean
+            frm.append(-1); to.append(idx[x]); fix.append(-float(h_mean)); par.append(-1)
+            mean.append(0.0); var.append(float(h_var))
+    nall = nv + len(centers)
+    # prune variables touched by at most one factor
+    inc = [[] for _ in range(nall)]
+    for e in range(len(frm)):
+        for u in (frm[e], to[e]):
+            if u >= 0:
+                inc[u].append(e)
+    alive_e = [True] * len(frm)
+    deg = [len(v) for v in inc]
+    alive_v = [True] * nall
+    queue = [u for u in range(nall) if deg[u] <= 1]
+    while queue:
+        u = queue.pop()
+        if not alive_v[u]:
+            continue
+        alive_v[u] = False
+        for e in inc[u]:
+            if alive_e[e]:
+                alive_e[e] = False
+                for w in (frm[e], to[e]):
+                    if w >= 0 and w != u and alive_v[w]:
+                        deg[w] -= 1
+                        if deg[w] <= 1:
+                            queue.append(w)
+    E = [e for e in range(len(frm)) if alive_e[e]]
+    if not E:
+        return 0.0, 0
+    keep = [u for u in range(nall) if alive_v[u]]
+    pos = {u: k for k, u in enumerate(keep)}
+    p = len(keep)
+    D = np.zeros((len(E), p))
+    c0 = np.zeros(len(E))
+    mu = np.zeros(len(E))
+    v = np.zeros(len(E))
+    gidx = np.full(len(E), -1, dtype=np.int64)
+    psex = np.zeros(len(E), dtype=np.int64)
+    for k, e in enumerate(E):
+        if to[e] >= 0:
+            D[k, pos[to[e]]] += 1.0
+        else:
+            c0[k] += fix[e]
+        if frm[e] >= 0:
+            D[k, pos[frm[e]]] -= 1.0
+        else:
+            c0[k] += fix[e]
+        mu[k], v[k] = mean[e], var[e]
+        if par[e] >= 0:
+            psex[k] = int(sex[par[e]])
+            if group is not None:
+                gidx[k] = int(group[par[e]])
+    groups = sorted(set(gidx[gidx >= 0].tolist()))
+    k_g = len(groups)
+    mf, mm = ap.mean_mother, ap.mean_father
+    if k_g > max_exact:                     # average over the images factor by factor
+        sel = gidx >= 0
+        mu[sel] = 0.5 * (mf + mm)
+        v[sel] = v[sel] + (0.5 * (mm - mf)) ** 2
+        MU = mu[None, :]
+        extra = k_g * math.log(2.0)
+    else:
+        bits = np.array(list(itertools.product((0, 1), repeat=k_g)),
+                        dtype=np.int64).reshape(2 ** k_g, k_g)
+        MU = np.repeat(mu[None, :], bits.shape[0], axis=0)
+        if k_g:
+            gpos = {g: q for q, g in enumerate(groups)}
+            for k in np.flatnonzero(gidx >= 0):
+                s = psex[k] ^ bits[:, gpos[int(gidx[k])]]
+                MU[:, k] = np.where(s == 1, mm, mf)
+        extra = 0.0
+    w = 1.0 / v
+    A = (D * w[:, None]).T @ D
+    Lc = np.linalg.cholesky(A)
+    logdet = 2.0 * np.log(np.diag(Lc)).sum()
+    C = c0[None, :] - MU
+    WC = C * w[None, :]
+    B = WC @ D
+    Z = np.linalg.solve(Lc, B.T)
+    quad = (C * WC).sum(axis=1) - (Z * Z).sum(axis=0)
+    const = -0.5 * np.log(2 * math.pi * v).sum() + 0.5 * p * math.log(2 * math.pi) - 0.5 * logdet
+    lr = const - 0.5 * quad
+    return float(special.logsumexp(lr) + extra), k_g

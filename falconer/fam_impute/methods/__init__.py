@@ -39,9 +39,15 @@ and `accuracy` give Var(T) and the reference variance for them.  `mode='renormal
 exact-missingness variant (equal weights: a mean over the called members).  Build the plan from
 the graph only: `fam_impute.plan(fam, 'my_a')` runs it without genotypes.
 
-Writing a block method (FI-5): `kind = 'block'`, `prepare(ctx)` returns a `BlockPlan` (rows,
-targets, status) and `impute_block(plan, block)` returns the (b, n_targets) values of the
-parental sum for the block, NaN where not imputed.  See `_engine.Block`.
+Writing a block method (FI-5; see snipar.py): `kind = 'block'`, `prepare(ctx)` returns a
+`BlockPlan` (rows, targets, status, `state`, and optionally `halo`, `split_chrom`, `min_snps`) and
+`impute_block(plan, block)` returns the (b, n_targets) values of the parental sum for the block,
+NaN where not imputed, or a tuple (par_sum, mother, father) when `block.per_parent` is set.  The
+engine decodes `plan.rows` as float32 dosages (NaN missing) for the block plus `halo` SNPs on
+each side (clamped to the chromosome run, which `split_chrom` makes the block lie in); `block`
+(see `_engine.Block`) carries `g`, `core`, the SNP indices, 2 p, `chrom`, `invalid` and
+`read(rows, sl)` for whole-run reads.  A method whose coverage depends on the run's inputs
+overrides `run_covers(fam, probands, ctx)`.
 
 Examples: observed.py and freq.py in this directory.
 """

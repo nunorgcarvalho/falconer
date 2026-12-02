@@ -16,10 +16,12 @@ https://github.com/nunorgcarvalho/snipar, branch `arrays`; upstream snipar does 
 of a run that uses the method, and checks for that module specifically.
 
 Coverage (per proband, from the family graph, both parents known):
-  * one parent genotyped and the other not (any number of genotyped sibs): covered;
+  * one parent genotyped and the other not: covered;
   * no parent genotyped and at least two genotyped full sibs (nodes: an MZ twin group is one
-    node, represented by its smallest row): covered, but only when the run gives IBD
-    (`ibd=` segments or 'infer'); without it these probands are left to the next method;
+    node, represented by its smallest row): covered;
+  * a family with more than one genotyped child (the sibships, and one-parent families with
+    sibs) is covered only when the run gives IBD (`ibd=` segments or 'infer'), as the fork
+    requires; without it those probands are left to the next method;
   * both parents genotyped, or one child and no genotyped parent: not covered.
 
 Per-SNP semantics (design 5.5; verified on the fork by test_single_parent_missing_call_...).
@@ -66,6 +68,7 @@ Limitations.  A genotyped parent who is an MZ group is represented by her smalle
 parent with children by several partners is one row in several families (mate_freqs is one
 value per SNP).  The per-SNP `n_obs_alleles` is not returned.
 """
+import importlib
 import importlib.util
 
 import numpy as np
@@ -82,7 +85,7 @@ _DIAG = ('ratio_ibd0', 'mendelian_error_ratio', 'estimated_genotyping_error',
 def _import_fork():
     """snipar.imputation.arrays, or an ImportError that names the fork."""
     try:
-        from snipar.imputation import arrays
+        arrays = importlib.import_module('snipar.imputation.arrays')
     except ImportError as e:
         if importlib.util.find_spec('snipar') is not None:
             what = ('the installed snipar has no snipar.imputation.arrays (upstream snipar '
@@ -111,19 +114,24 @@ def _array_only(s):
 
 
 def _classify(fam, probands):
-    """(ProbandParents, kind): kind 0 not covered, _SIB a sibship with no genotyped parent and
-    at least two genotyped child nodes, _ONE exactly one genotyped parent (the other latent)."""
+    """(ProbandParents, kind, needs_ibd): kind 0 not covered, _SIB a sibship with no genotyped
+    parent and at least two genotyped child nodes, _ONE exactly one genotyped parent (the other
+    latent); needs_ibd is True where the family has more than one genotyped child (the fork
+    raises without IBD for those)."""
     pp = fam.parents_of(probands)
     kind = np.zeros(pp.node.size, dtype=np.int8)
+    needs = np.zeros(pp.node.size, dtype=bool)
     known = pp.couple >= 0                              # both parents are in the graph
     mat, pat = pp.status[:, 0] == 0, pp.status[:, 1] == 0
-    kind[known & (mat ^ pat)] = _ONE
-    none_gen = known & ~mat & ~pat
-    if none_gen.any():
+    if known.any():
         cp = fam.couples()
         n_kids = np.add.reduceat(fam.genotyped[cp.children].astype(np.int64), cp.indptr[:-1])
-        kind[none_gen & (n_kids[np.maximum(pp.couple, 0)] >= 2)] = _SIB
-    return pp, kind
+        multi = n_kids[np.maximum(pp.couple, 0)] >= 2
+        one = known & (mat ^ pat)
+        sib = known & ~mat & ~pat & multi
+        kind[one], kind[sib] = _ONE, _SIB
+        needs = (one | sib) & multi
+    return pp, kind, needs
 
 
 class _State:
@@ -146,16 +154,16 @@ class Snipar(Method):
         return _classify(fam, np.asarray(probands, dtype=np.int64))[1] > 0
 
     def run_covers(self, fam, probands, ctx):
-        """As `covers`, but sibships need IBD in the run (`ibd=` segments or 'infer')."""
+        """As `covers`, but families with more than one genotyped child need IBD in the run
+        (`ibd=` segments or 'infer')."""
         probands = np.asarray(probands, dtype=np.int64)
-        kind = _classify(fam, probands)[1]
+        _, kind, needs = _classify(fam, probands)
         ok = kind > 0
-        if ctx is not None and ctx.ibd is None:
-            sib = kind == _SIB
-            if sib.any():
-                ctx.say('snipar: %d proband(s) in sibships with no genotyped parent are skipped: '
-                        "the run gives no IBD (ibd=segments or 'infer')" % int(sib.sum()))
-            ok &= ~sib
+        if ctx is not None and ctx.ibd is None and (ok & needs).any():
+            ctx.say('snipar: %d proband(s) in families with several genotyped children are '
+                    "skipped: the run gives no IBD (ibd=segments or 'infer')"
+                    % int((ok & needs).sum()))
+            ok &= ~needs
         return ok
 
     # ---- the plan ------------------------------------------------------------------------
@@ -165,12 +173,12 @@ class Snipar(Method):
         if ctx.sites is not None:
             _import_fork()                                   # fail before the pass
         fam, probands = ctx.fam, ctx.probands
-        pp, kind = _classify(fam, probands)
+        pp, kind, needs = _classify(fam, probands)
         if probands.size and not np.all(kind > 0):
             raise ValueError('snipar needs probands that covers() selects (one genotyped parent, '
                              'or sibs with no genotyped parent); use a cascade for the rest')
-        if probands.size and ctx.ibd is None and np.any(kind == _SIB):
-            raise ValueError("snipar: sibships with no genotyped parent need IBD: pass ibd= "
+        if probands.size and ctx.ibd is None and np.any(needs):
+            raise ValueError("snipar: families with several genotyped children need IBD: pass ibd= "
                              "(segments) or ibd='infer'")
         cp = fam.couples()
         ucouple, target = np.unique(pp.couple, return_inverse=True)
@@ -233,7 +241,7 @@ class Snipar(Method):
             else:
                 st.ibd_mode = 'segments'
                 st.segs = self._segments(ctx.ibd, rows, st.chrom is not None)
-        if st.pos is None and st.ibd_mode == 'segments':
+        if st.pos is None and st.ibd_mode == 'segments' and ctx.sites is not None:
             raise ValueError('IBD segments are in base pairs: pass pos= (one position per SNP)')
         st.cache_key, st.cache_ibd, st.pairs, st.fam_t = None, None, None, None
         st.per_snp = None

@@ -279,7 +279,7 @@ def run_wrapper(sim, method='snipar', *, phased=False, ibd='true', mask=None, ta
         PH[mask] = nan_integer
     args = dict(targets=sim['kids'] if targets is None else targets, freq=sim['freq'],
                 pos=sim['pos'], chrom=sim['chrom'], cm=sim['cm'], per_parent=per_parent)
-    if ibd == 'true':
+    if isinstance(ibd, str) and ibd == 'true':
         args['ibd'] = seg_arrays(sim['segs'])
     elif ibd is not None:
         args['ibd'] = ibd
@@ -407,3 +407,304 @@ def test_accuracy_matches_the_fork_probe():
     print('r unphased %.4f phased %.4f' % (r_un, r_ph))
     assert cov == 1.0
     assert abs(r_un - 0.88) < 0.015 and abs(r_ph - 0.90) < 0.015 and r_ph > r_un
+
+
+# ---- 4. orientation ---------------------------------------------------------------------------
+
+@needs_fork
+def test_orientation_counts_a1():
+    """Falconer's A1 dosages go in and A1 counts come out: the parental sum tracks the true
+    G_m + G_f (positive correlation), and relabeling the alleles (G -> 2 - G, p -> 1 - p,
+    haplotypes flipped) gives 4 - S, with no flip anywhere in the wrapper."""
+    sim = simulate(4)
+    flipped = dict(sim, G=2.0 - sim['G'], PH=(1 - sim['PH']).astype(np.int8), freq=1.0 - sim['freq'])
+    for phased in (False, True):
+        a = run_wrapper(sim, phased=phased)
+        b = run_wrapper(flipped, phased=phased)
+        ok = a.source != ''
+        assert np.allclose(a.par_sum[ok], 4.0 - b.par_sum[ok], atol=2e-5)
+        # truth: the sum of the parents' A1 counts, for the families whose parents were simulated
+        # as sibships (both latent): mean-parent estimate on the 0..4 scale
+        est, tru = [], []
+        for f, krows in enumerate(sim['fam_kids']):
+            if sim['fam_kind'][f] in ('sib2', 'sib3'):
+                k = np.searchsorted(a.individuals, krows[0])
+                est.append(a.par_sum[k])
+                tru.append(2.0 * sim['truth_mother'][f])
+        est, tru = np.concatenate(est), np.concatenate(tru)
+        assert np.corrcoef(est, tru)[0, 1] > 0.8
+        # and the mean of the estimate follows the allele frequencies (4 p), not 4 (1 - p)
+        sibk = [np.searchsorted(a.individuals, kr[0]) for f, kr in enumerate(sim['fam_kids'])
+                if sim['fam_kind'][f] in ('sib2', 'sib3')]
+        assert np.corrcoef(a.par_sum[sibk].mean(0), 4 * sim['freq'])[0, 1] > 0.95
+
+
+# ---- 5. coverage, absent families, cascades ---------------------------------------------------
+
+@needs_fork
+def test_covers_and_absent_families():
+    """Probands in trios (both parents genotyped) and singletons with no genotyped parent are
+    not covered: NaN, source empty (and absent from the fork's output); the cascade
+    observed -> snipar -> uaf_pop covers all, each by the right method."""
+    sim = simulate(5)
+    graph = make_graph(sim)
+    kids = sim['kids']
+    kind = sim['kind'][kids]
+    m = fi.methods
+    cov = fi.resolve('snipar').covers(graph, kids)
+    assert np.array_equal(cov, np.isin(kind, ('sib2', 'sib3', 'po1', 'po2')))
+    res = run_wrapper(sim)
+    assert (res.source[np.isin(kind, ('trio', 'single'))] == '').all()
+    assert np.isnan(res.par_sum[np.isin(kind, ('trio', 'single'))]).all()
+    assert (res.source[cov] == 'snipar').all() and not np.isnan(res.par_sum[cov]).all(axis=1).any()
+    casc = run_wrapper(sim, ['observed', 'snipar', 'uaf_pop'], per_parent=False)
+    assert (casc.source[kind == 'trio'] == 'observed').all()
+    assert (casc.source[cov] == 'snipar').all()
+    assert (casc.source[kind == 'single'] == 'uaf_pop').all()
+    assert not np.isnan(casc.par_sum[kind == 'single']).any()
+    # observed: exactly G_m + G_f
+    tr = np.flatnonzero(kind == 'trio')
+    want = sim['G'][sim['mother_row'][kids[tr]]] + sim['G'][sim['father_row'][kids[tr]]]
+    assert np.allclose(casc.par_sum[tr], want)
+    # the same snipar values inside the cascade as alone
+    a = res.par_sum[cov]
+    b = casc.par_sum[cov]
+    assert np.array_equal(a, b)
+    assert m is not None
+
+
+@needs_fork
+def test_sibships_need_ibd_one_parent_families_do_not():
+    """Without IBD the families with several genotyped children (sibships, and one-parent
+    families with sibs) are left uncovered and one-child one-parent families are still imputed; ibd given as a DataFrame works like the tuple."""
+    sim = simulate(6)
+    kids = sim['kids']
+    kind = sim['kind'][kids]
+    logs = []
+    res = run_wrapper(sim, ibd=None, per_parent=False, log=logs.append)
+    sib = np.isin(kind, ('sib2', 'sib3', 'po2'))            # several genotyped children
+    one = kind == 'po1'
+    assert (res.source[sib] == '').all() and (res.source[one] == 'snipar').all()
+    assert any('skipped' in x and 'IBD' in x for x in logs)
+    import pandas as pd
+    c = seg_arrays(sim['segs'])
+    df = pd.DataFrame(dict(zip(('row1', 'row2', 'chrom', 'start_bp', 'end_bp', 'state'), c)))
+    a = run_wrapper(sim, per_parent=False)
+    b = run_wrapper(sim, ibd=df, per_parent=False)
+    assert np.array_equal(a.par_sum, b.par_sum, equal_nan=True)
+
+
+# ---- 6. the per-SNP semantics through the wrapper ---------------------------------------------
+
+@needs_fork
+def test_wrapper_switches_to_the_mean_parent_where_the_parent_call_is_missing():
+    """A genotyped parent's missing calls: S = 2 h there (analytic for a lone child), g_p + h
+    elsewhere; per-parent: both parents h at missing calls, the parent's own call elsewhere."""
+    sim = simulate(7)
+    n, m = sim['G'].shape
+    f = sim['freq']
+    fathers = np.flatnonzero(sim['kind'] == 'po1:father')
+    mask = np.zeros((n, m), dtype=bool)
+    masked = np.arange(0, m, 4)
+    mask[np.ix_(fathers, masked)] = True
+    res = run_wrapper(sim, mask=mask)
+    un = np.setdiff1d(np.arange(m), masked)
+    for fam in range(len(sim['fam_kind'])):
+        if sim['fam_kind'][fam] != 'po1':
+            continue
+        child = sim['fam_kids'][fam][0]
+        i = np.searchsorted(res.individuals, child)
+        g = sim['G'][child]
+        mean_parent = 2 * f + (g - 2 * f) / 2.0
+        assert np.allclose(res.par_sum[i, masked], 2 * mean_parent[masked], atol=1e-5)
+        assert np.allclose(res.mother[i, masked], mean_parent[masked], atol=1e-5)
+        assert np.allclose(res.father[i, masked], mean_parent[masked], atol=1e-5)
+        father = sim['father_row'][child]
+        assert np.allclose(res.father[i, un], sim['G'][father, un])             # observed, exactly
+        assert np.allclose(res.par_sum[i, un], sim['G'][father, un] + res.mother[i, un], atol=1e-5)
+        assert tuple(res.parent_status[i]) == (1, 0)
+
+
+@needs_fork
+def test_per_parent_values_and_status_by_configuration():
+    sim = simulate(8)
+    res = run_wrapper(sim)
+    kids = sim['kids']
+    for i, r in enumerate(res.individuals):
+        kd = sim['kind'][r]
+        if kd in ('sib2', 'sib3'):
+            assert tuple(res.parent_status[i]) == (1, 1)
+            assert np.allclose(res.mother[i], res.father[i], equal_nan=True)
+            assert np.allclose(res.par_sum[i], 2 * res.mother[i], atol=1e-5, equal_nan=True)
+        elif kd in ('po1', 'po2'):
+            assert tuple(res.parent_status[i]) == (1, 0)                       # father genotyped
+            assert res.father_row[i] == sim['father_row'][r] and res.mother_row[i] == -1
+    # full sibs share one target (one row of storage per family)
+    s2 = [kr for f, kr in enumerate(sim['fam_kids']) if sim['fam_kind'][f] == 'sib2'][0]
+    i0, i1 = np.searchsorted(res.individuals, s2)
+    assert res.target[i0] == res.target[i1] and np.array_equal(res.par_sum[i0], res.par_sum[i1],
+                                                               equal_nan=True)
+    assert res.n_targets == 190 + 1 and np.isnan(res.theta).all() and np.isnan(res.tau2).all()
+    assert res.target_ids[res.target[i0]].startswith('c')
+
+
+# ---- 7. blocks, threads, chromosomes --------------------------------------------------------------
+
+@needs_fork
+def test_results_do_not_depend_on_blocks_or_threads():
+    sim = simulate(9, n_chr=2, m_chr=300, n_sib2=30, n_sib3=6, n_po1=20, n_po2=10, n_trio=4,
+                   n_single=4)
+    for phased in (False, True):
+        ref = run_wrapper(sim, phased=phased, block_snps=600)               # whole run, 2 blocks
+        for w, nt in ((47, 1), (300, 1), (101, 2), (None, 1)):
+            r = run_wrapper(sim, phased=phased, block_snps=w, n_threads=nt)
+            assert np.array_equal(r.par_sum, ref.par_sum, equal_nan=True), (phased, w, nt)
+            assert np.array_equal(r.mother, ref.mother, equal_nan=True)
+    # a subset of sites in a different order of chromosomes still keeps chromosomes apart
+    sites = np.r_[np.arange(300, 330), np.arange(0, 40)]
+    r = run_wrapper(sim, sites=sites)
+    full = run_wrapper(sim)
+    assert np.array_equal(r.par_sum, full.par_sum[:, sites], equal_nan=True)
+
+
+@needs_fork
+def test_diagnostics_and_manifest_entries():
+    sim = simulate(10)
+    res = run_wrapper(sim)
+    d = res.diagnostics['snipar']
+    assert d['ibd'] == 'segments' and d['phased'] is False and d['backup'] is False
+    assert d['n_families'] == {'sibship': 100, 'one_parent': 90}
+    assert set(d['per_snp']) >= {'ratio_ibd0', 'mendelian_error_ratio'}
+    assert d['per_snp']['ratio_ibd0'].shape == (600,) and np.isfinite(d['per_snp']['ratio_ibd0']).all()
+    import json
+    json.dumps(res.to_dict())
+    assert res.get('coverage').estimate == (res.source != '').mean()
+
+
+@needs_fork
+def test_invalid_and_monomorphic_frequencies():
+    sim = simulate(11)
+    f = sim['freq'].copy()
+    G = sim['G'].copy()
+    G[:, :3], f[:3] = 0, 0.0                       # monomorphic: both parents carry no A1
+    G[:, 3:6], f[3:6] = 2, 1.0
+    f[6] = np.nan                                  # no usable frequency
+    res = fi.impute(G, make_graph(sim), 'snipar', targets=sim['kids'], freq=f,
+                    ibd=seg_arrays(sim['segs']), pos=sim['pos'], chrom=sim['chrom'])
+    c = res.source != ''
+    assert (res.par_sum[c][:, :3] == 0).all() and (res.par_sum[c][:, 3:6] == 4).all()
+    assert np.isnan(res.par_sum[:, 6]).all() and not np.isnan(res.par_sum[c][:, 7:]).any()
+
+
+# ---- 8. IBD: inferred, and mate_freqs -------------------------------------------------------------
+
+@needs_fork
+def test_inferred_ibd_equals_the_fork_pipeline_and_is_accurate():
+    """ibd='infer' per chromosome equals infer_ibd_arrays + impute_arrays called directly."""
+    # (the first call compiles snipar's numba HMM: about 2 minutes on a loaded node, 0.5 s after)
+    sim = simulate(12, n_chr=1, m_chr=600, n_sib2=25, n_sib3=0, n_po1=10, n_po2=0, n_trio=0,
+                   n_single=0)
+    res = run_wrapper(sim, ibd='infer', block_snps=200)
+    keep, iid, father, mother, fid, U, P = _fork_arrays(sim)
+    sibs = sarr.sibships_from_arrays(iid, father, mother, fid=fid)
+    pairs = sarr.sibpairs_from_sibships(sibs, iid)
+    used = np.unique(pairs)
+    seg = sarr.infer_ibd_arrays(U[used], np.searchsorted(used, pairs), sim['cm'], sim['pos'],
+                                freqs=sim['freq'], threads=1, seed=0, iid=iid[used])
+    ibd = sarr.ibd_dict_from_segments(seg['id1'], seg['id2'], seg['start_bp'], seg['end_bp'],
+                                      seg['state'])
+    raw = sarr.impute_arrays(U, iid, father, mother, ibd, sim['pos'], freqs=sim['freq'], fid=fid,
+                             threads=1)
+    fam_t = family_of(sim, res)
+    for k, f in enumerate(raw['families']):
+        h = raw['imputed_par_gts'][k]
+        if raw['parent'][k] < 0:
+            assert np.allclose(res.target_par_sum[fam_t[str(f)]], 2 * h, atol=1e-5, equal_nan=True)
+    r_inf, _ = _truth_corr(sim, res)
+    r_true, _ = _truth_corr(sim, run_wrapper(sim))
+    assert r_inf > 0.85 and abs(r_true - r_inf) < 0.03
+    assert raises(ValueError, run_wrapper, sim, ibd='infer', cm=None)
+
+
+@needs_fork
+def test_mate_freqs_reach_one_parent_families_only():
+    """mate_freqs equal to the pooled frequency changes nothing (2 f - f = f); another value
+    changes one-parent families only and equals the direct call."""
+    sim = simulate(13)
+    f = sim['freq']
+    base = run_wrapper(sim)
+    same = run_wrapper(sim, fi.resolve('snipar').__class__('snipar', mate_freqs=f.copy()))
+    assert np.array_equal(base.par_sum, same.par_sum, equal_nan=True)
+    mf = np.full(f.size, 0.3)
+    other = run_wrapper(sim, fi.resolve('snipar').__class__('snipar', mate_freqs=mf))
+    kind = sim['kind'][other.individuals]
+    sib = np.isin(kind, ('sib2', 'sib3'))
+    one = np.isin(kind, ('po1', 'po2'))
+    assert np.array_equal(other.par_sum[sib], base.par_sum[sib], equal_nan=True)
+    assert not np.allclose(other.par_sum[one], base.par_sum[one])
+    direct, raw = direct_by_family(sim, False, mate_freqs=mf)
+    fam_t = family_of(sim, other)
+    for fid_, (S, mo, fa) in direct.items():
+        assert np.allclose(other.target_par_sum[fam_t[fid_]], S, atol=1e-5, equal_nan=True)
+    assert raises(ValueError, fi.resolve, 'snipar:mate_freqs=0.3')
+
+
+# ---- 9. the lazy import, the plan, the fileset ----------------------------------------------------
+
+def test_lazy_import_names_the_fork():
+    """Without snipar.imputation.arrays the error names the fork and its install command; a
+    run of other methods never imports it."""
+    from unittest import mock
+    from falconer.fam_impute.methods import snipar as S
+    with mock.patch.dict(sys.modules, {'snipar.imputation.arrays': None}):
+        try:
+            S._import_fork()
+        except ImportError as e:
+            msg = str(e)
+        else:
+            raise AssertionError('no ImportError')
+        assert 'snipar.imputation.arrays' in msg and 'github.com/nunorgcarvalho/snipar' in msg
+        assert "branch 'arrays'" in msg and '@arrays' in msg
+        # through a run, before any work: the fork is needed as soon as a plan is made for it
+        sim = simulate(1, n_chr=1, m_chr=20, n_sib2=3, n_sib3=0, n_po1=3, n_po2=0, n_trio=0,
+                       n_single=0)
+        assert raises(ImportError, run_wrapper, sim, per_parent=False)
+        res = run_wrapper(sim, 'uaf_pop', ibd=None, per_parent=False)              # unaffected
+        assert (res.source == 'uaf_pop').all()
+
+
+@needs_fork
+def test_plan_without_genotypes_and_the_fileset():
+    import tempfile
+    sim = simulate(14, n_chr=1, m_chr=100, n_sib2=10, n_sib3=0, n_po1=8, n_po2=0, n_trio=2,
+                   n_single=2)
+    graph = make_graph(sim)
+    p = fi.plan(graph, 'snipar', sim['kids'], ibd=seg_arrays(sim['segs']))
+    assert p.kind == 'block' and p.n_targets == 18 and p.state is not None
+    assert len(p.rows) == len(set(p.rows.tolist()))
+    # without IBD the sibships are not covered in the plan either
+    p2 = fi.plan(graph, 'snipar', sim['kids'])
+    assert p2.n_targets == 8
+    with tempfile.TemporaryDirectory() as d:
+        res = run_wrapper(sim, per_parent=False, out=os.path.join(d, 'x'), dtype='uint16')
+        back = fi.read_v1(os.path.join(d, 'x'))
+        assert back.n == res.n and np.allclose(back.par_sum, res.par_sum, atol=6e-5, equal_nan=True)
+        assert np.array_equal(back.source, res.source)
+
+
+def raises(exc, f, *a, **k):
+    try:
+        f(*a, **k)
+    except exc:
+        return True
+    return False
+
+
+if __name__ == '__main__':
+    n = 0
+    for name, f in list(globals().items()):
+        if name.startswith('test_') and callable(f):
+            f()
+            n += 1
+            print('ok  ', name)
+    print('%d tests passed' % n)

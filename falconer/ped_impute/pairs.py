@@ -35,10 +35,14 @@ convention, and the degrees $d_{\\max} + 1$ to $D$ form the class 'DS', scored a
 over those degrees of their realized sharing, each conditioned on the pair being listed, with
 weights learned by the EM toward a prior $\\propto N_d\\,P(\\text{listed} \\mid d)$.  For
 `king_kin` the class is `distant.KinshipDistant` (the Hill and Weir 2011 spread of realized
-IBD plus KING's estimation noise, truncated at the listing threshold); for segment profiles it
-is the distant components of `Background` (with `split`), whose free component is then 'UN'
-alone.  `d_distant=None` gives the type space before D-0063 (no 'DS'; every degree beyond
-d_max is 'UN').
+IBD plus KING's estimation noise, truncated at the listing threshold).  For segment profiles
+it is the `Background` below (with `split`), and 'UN' is modeled apart by theory components
+for degrees D + 1 to D + 6 with fixed weights: the background's free component fits the
+sharing of listed distant relatives far better than theory alone (KING's segment calls, the
+listing rule), so in 'UN' it would take most of 'DS'.  Listed pairs beyond degree D share
+like those just below D, so 'DS' and 'UN' are told apart by little more than their rates.
+`d_distant=None` gives the type space before D-0063 (no 'DS'; every degree beyond d_max is
+'UN').
 
 Background ('UN') for segment profiles.  The library has no density for unrelated pairs that
 share segments by distant relatedness (S3 section 4.4).  `Background` supplies one, in the
@@ -220,7 +224,7 @@ def type_space(lib, d_max, distant=False):
 
 # ---- background ----------------------------------------------------------------------------
 
-_DISTANT_ROWS = {}     # memo of Background._distant_components (a few recent entries)
+_THEORY_ROWS = {}      # memo of Background._theory_components (a few recent entries)
 
 
 @dataclass
@@ -242,20 +246,23 @@ class Background:
                 (`library.ersa_count`) and an exponential length beyond the threshold with
                 mean 100 / m cM (m meioses)
     weights     mixture weights of the distant degrees and, last, the free component (among
-                listed background pairs, so each absorbs its own listing probability); with
-                `split`, the weights of the distant degrees alone
+                listed background pairs, so each absorbs its own listing probability)
     phi         overdispersion of the distant components' counts: negative binomial with
                 $\\mathrm{Var}(n) = \\lambda (1 + \\phi)$ (0 is Poisson); from the library's
                 deepest degree class (`distant_count_shape`)
-    split       True when the distant degrees are the 'DS' class of their own (D-0063):
-                `loglik_distant` is the class 'DS' (the distant components, `weights` among
-                them) and `loglik` the class 'UN' (the free component alone: sharing beyond
-                degree D).  False: one 'UN' class, the mixture of everything (the version
-                before D-0063)
-    phis        per distant degree overdispersion, overriding `phi` (king_seg: from the
-                Hill and Weir variance, `distant.sharing_shape`, thinned at the threshold)
-    prior       with `split`, the prior weights $v^0_d \\propto N_d\\,P(\\text{listed} \\mid d)$ of
-                the distant degrees, toward which `fit` shrinks with pseudo-count `pseudo`
+    split       True when the background is the class 'DS' and 'UN' is modeled apart
+                (D-0063): `loglik_distant` is the class 'DS' (the mixture above, degrees
+                d_max + 1 to D and the free component, fitted to the 'DS' posteriors) and
+                `loglik` the class 'UN' (the components `beyond`: sharing of degrees above D).
+                False: one 'UN' class, the mixture above (the version before D-0063)
+    beyond      with `split`, theory components of degrees D + 1 to D + 6 in the form of
+                `distant`, with the fixed weights `beyond_w`
+                $\\propto N_d\\,P(\\text{listed} \\mid d)$ and per degree overdispersion
+                `beyond_phis` (for 'count' the library's `phi`; for 'gamma' from the Hill and
+                Weir variance, `distant.sharing_shape`, thinned at the threshold)
+    prior       with `split` ('count'), the prior weights
+                $v^0_d \\propto N_d\\,P(\\text{listed} \\mid d)$ of the distant degrees, for
+                reference
     """
     kind: str
     lam: float = 1.2
@@ -268,17 +275,20 @@ class Background:
     weights: tuple = (1.0,)
     phi: float = 0.0
     split: bool = False
-    phis: tuple = ()
+    beyond: tuple = ()
+    beyond_w: tuple = ()
+    beyond_phis: tuple = ()
     prior: tuple = ()
-    pseudo: float = 10.0
 
     def to_dict(self):
         return {'kind': self.kind, 'lam': self.lam, 'shape_mult': self.shape_mult,
                 'scale': self.scale, 'ibd2_sd': self.ibd2_sd,
                 'distant_degrees': [d for d, _ in self.distant],
                 'weights': [float(w) for w in self.weights], 'phi': float(self.phi),
-                'split': bool(self.split), 'phis': [float(x) for x in self.phis],
-                'prior': [float(x) for x in self.prior]}
+                'split': bool(self.split), 'prior': [float(x) for x in self.prior],
+                'beyond_degrees': [d for d, _ in self.beyond],
+                'beyond_weights': [float(w) for w in self.beyond_w],
+                'beyond_phis': [float(x) for x in self.beyond_phis]}
 
     # -- count model components -------------------------------------------------------
 
@@ -317,17 +327,17 @@ class Background:
         free one), without weights and IBD2."""
         ibd1 = np.asarray(stats_.get('ibd1'), float)
         nn = np.asarray(stats_.get('n_seg_merged', np.full(ibd1.size, np.nan)), float)
-        has_n, has_l = np.isfinite(nn), np.isfinite(ibd1)
-        rows = list(self._distant_rows(nn, ibd1, has_n, has_l))
+        rows = list(self._theory_components(stats_, self.distant, ()))
         rows.append(self._comp_logpdf(self.lam, self.shape_mult, self.scale, nn, ibd1,
-                                      has_n, has_l))
+                                      np.isfinite(nn), np.isfinite(ibd1)))
         return np.array(rows)
 
-    def _distant_rows(self, nn, ibd1, has_n, has_l):
-        """(k, n) log densities of the distant degrees' components (no weights, no IBD2)."""
+    def _theory_rows(self, comps, phis, nn, ibd1, has_n, has_l):
+        """(k, n) log densities of theory components ((degree, members), ...) (no weights,
+        no IBD2), with overdispersion phis per degree (default `phi`)."""
         rows = []
-        for q, (_, mem) in enumerate(self.distant):
-            phi = self.phis[q] if self.phis else self.phi
+        for q, (_, mem) in enumerate(comps):
+            phi = phis[q] if phis else self.phi
             sub = [math.log(wm) + self._comp_logpdf(lam, 1.0, sc, nn, ibd1, has_n, has_l, phi)
                    for lam, sc, wm in mem]
             rows.append(special.logsumexp(np.array(sub), axis=0))
@@ -335,33 +345,29 @@ class Background:
             return np.zeros((0, np.asarray(ibd1).size))
         return np.array(rows)
 
-    def _distant_components(self, stats_):
-        """`_distant_rows` of the pairs in stats_, memoized on the components and the data:
-        they do not change across EM iterations (only the weights do), and without segment
-        counts (king_seg) each costs a sum over counts per pair."""
+    def _theory_components(self, stats_, comps, phis):
+        """`_theory_rows` of the pairs in stats_, memoized on the components and the data:
+        they do not change across EM iterations (only weights do), and without segment counts
+        (king_seg) each costs a sum over counts per pair."""
         ibd1 = np.asarray(stats_.get('ibd1'), float)
         nn = np.asarray(stats_.get('n_seg_merged', np.full(ibd1.size, np.nan)), float)
         h = hashlib.blake2b(ibd1.tobytes(), digest_size=16)
         h.update(nn.tobytes())
-        key = (self.distant, self.phis, self.phi, self.min_cm, self.genome_cm, ibd1.size,
-               h.hexdigest())
-        out = _DISTANT_ROWS.get(key)
+        key = (comps, phis, self.phi, self.min_cm, self.genome_cm, ibd1.size, h.hexdigest())
+        out = _THEORY_ROWS.get(key)
         if out is None:
-            out = self._distant_rows(nn, ibd1, np.isfinite(nn), np.isfinite(ibd1))
-            while len(_DISTANT_ROWS) >= 4:
-                _DISTANT_ROWS.pop(next(iter(_DISTANT_ROWS)))
-            _DISTANT_ROWS[key] = out
+            out = self._theory_rows(comps, phis, nn, ibd1, np.isfinite(nn), np.isfinite(ibd1))
+            while len(_THEORY_ROWS) >= 6:
+                _THEORY_ROWS.pop(next(iter(_THEORY_ROWS)))
+            _THEORY_ROWS[key] = out
         return out
 
     def loglik_distant(self, stats_):
-        """Log density of the class 'DS' per pair (`split` only): the distant degrees'
-        components with their weights, and IBD2 as for 'UN'."""
+        """Log density of the class 'DS' per pair (`split` only): the background mixture
+        (`loglik` of the version without `split`)."""
         if not self.split:
             raise ValueError('this background has no distant class of its own (split False)')
-        ibd1 = np.asarray(stats_.get('ibd1'), float)
-        lw = np.log(np.maximum(np.asarray(self.weights, float), 1e-300))
-        return self._ibd2_logpdf(stats_, ibd1.size) + special.logsumexp(
-            self._distant_components(stats_) + lw[:, None], axis=0)
+        return replace(self, split=False).loglik(stats_)
 
     def _ibd2_logpdf(self, stats_, n):
         """IBD2 as for the library's k2 = 0 types: a half-normal at zero contaminated by
@@ -376,30 +382,36 @@ class Background:
         return out
 
     def loglik(self, stats_):
-        """Log density per pair, in the units of the library's densities."""
+        """Log density per pair, in the units of the library's densities: the class 'UN'
+        (with `split`, the components of degrees above D; else the background mixture)."""
         ibd1 = np.asarray(stats_.get('ibd1'), float)
         n = ibd1.size
         out = self._ibd2_logpdf(stats_, n)
+        if self.split:
+            lw = np.log(np.maximum(np.asarray(self.beyond_w, float), 1e-300))
+            return out + special.logsumexp(
+                self._theory_components(stats_, self.beyond, self.beyond_phis) + lw[:, None],
+                axis=0)
         if self.kind == 'gamma':
             ok = np.isfinite(ibd1)
             out[ok] += stats.gamma.logpdf(np.maximum(ibd1[ok], 1e-12), self.shape_mult,
                                           scale=self.scale)
             return out
-        if self.split:                       # 'UN' alone: the free component
-            nn = np.asarray(stats_.get('n_seg_merged', np.full(n, np.nan)), float)
-            return out + self._comp_logpdf(self.lam, self.shape_mult, self.scale, nn, ibd1,
-                                           np.isfinite(nn), np.isfinite(ibd1))
         lw = np.log(np.maximum(np.asarray(self.weights, float), 1e-300))
         return out + special.logsumexp(self._components(stats_) + lw[:, None], axis=0)
 
     def fit(self, stats_, w, w_distant=None):
         """Weighted M step (weights w per pair: the posterior of 'UN'); returns a new
         Background.  For the count model one EM step inside the mixture: responsibilities of
-        the components, new weights, and the free component's moments.  With `split`,
-        `w_distant` (the posterior of 'DS') drives the distant degrees' weights
-        (`_fit_split`)."""
+        the components, new weights, and the free component's moments.  With `split` the
+        mixture is the class 'DS' and is fitted to `w_distant` (the posterior of 'DS'), the
+        components beyond D stay fixed, and the IBD2 scale is fitted to both classes'
+        posteriors."""
         if self.split:
-            return self._fit_split(stats_, w, w_distant)
+            w = np.asarray(w, float)
+            wd = np.zeros_like(w) if w_distant is None else np.asarray(w_distant, float)
+            new = replace(self, split=False).fit(stats_, wd)
+            return replace(new, split=True, ibd2_sd=self._ibd2_sd_fit(stats_, w + wd))
         w = np.asarray(w, float)
         ibd1 = np.asarray(stats_['ibd1'], float)
         ok = np.isfinite(ibd1) & (w > 0)
@@ -462,44 +474,6 @@ class Background:
             return self.ibd2_sd
         return max(math.sqrt(np.average(x ** 2, weights=rw)), IBD2_SD_FLOOR)
 
-    def _fit_split(self, stats_, w_un, w_ds):
-        """M step with a class 'DS' of its own: the distant degrees' weights from the 'DS'
-        posteriors (responsibilities within the class, shrunk toward `prior` with `pseudo`
-        pairs), the free component's moments from the 'UN' posteriors, and the IBD2 scale
-        from both."""
-        w_un = np.asarray(w_un, float)
-        w_ds = np.zeros_like(w_un) if w_ds is None else np.asarray(w_ds, float)
-        out = replace(self, ibd2_sd=self._ibd2_sd_fit(stats_, w_un + w_ds))
-        ibd1 = np.asarray(stats_['ibd1'], float)
-        ok = np.isfinite(ibd1) & (w_ds > 1e-6)
-        if self.distant and w_ds[ok].sum() >= 1e-3:
-            lw = np.log(np.maximum(np.asarray(self.weights, float), 1e-300))
-            lc = self._distant_components(stats_)[:, ok] + lw[:, None]
-            r = np.exp(lc - special.logsumexp(lc, axis=0, keepdims=True))
-            v0 = np.asarray(self.prior, float) if self.prior else \
-                np.full(len(self.distant), 1.0 / len(self.distant))
-            v = (r @ w_ds[ok] + self.pseudo * v0) / (w_ds[ok].sum() + self.pseudo)
-            out = replace(out, weights=tuple(float(x) for x in np.maximum(v / v.sum(), 1e-12)))
-        ok = np.isfinite(ibd1) & (w_un > 0)
-        if w_un[ok].sum() < 5:
-            return out
-        if self.kind == 'gamma':
-            m = np.average(ibd1[ok], weights=w_un[ok])
-            v = np.average((ibd1[ok] - m) ** 2, weights=w_un[ok])
-            return replace(out, shape_mult=m * m / max(v, 1e-12), scale=max(v, 1e-12) / m)
-        nn = np.asarray(stats_['n_seg_merged'], float)
-        ok &= np.isfinite(nn) & (nn >= 1)
-        wf = w_un[ok]
-        if wf.sum() < 5:
-            return out
-        k = np.rint(nn[ok])
-        lam = _zt_poisson_lambda(float(np.average(k, weights=wf)))
-        ex = np.maximum(self.genome_cm * ibd1[ok] - k * self.min_cm, 1e-6)
-        kt = float((wf * ex).sum() / (wf * k).sum())
-        kt2 = float(np.average((ex - kt * k) ** 2 / k, weights=wf))
-        theta = max(kt2 / kt, 1e-3)
-        return replace(out, lam=lam, shape_mult=kt / theta, scale=theta)
-
     @staticmethod
     def _distant_theory(lib, d_max, n_distant, min_cm, ratio=1.0, family=None):
         """(distant, prior, member lists) of the theory components for degrees d_max + 1 to
@@ -531,31 +505,37 @@ class Background:
         return tuple(distant), tuple((prior / prior.sum()).tolist()), members
 
     @classmethod
-    def initial(cls, kind, stats_, lib, min_cm, d_max, n_distant=6, split=False, family=None):
+    def initial(cls, kind, stats_, lib, min_cm, d_max, n_distant=6, split=False, family=None,
+                n_beyond=6):
         """A starting value.  Count model: theory components for degrees d_max + 1 to
         d_max + n_distant (ERSA means scaled and overdispersed as the library's deepest
         degree class, `distant_count_shape`) and a free component started from the pairs
-        sharing least (total IBD below the mean of degree d_max + 2), equal weights.
+        sharing least (total IBD below the mean of degree d_max + 2), equal weights.  Gamma
+        (king_seg): one gamma on IBD1, started from the same pairs.
 
-        With `split` (a class 'DS' of its own, D-0063) the distant weights start at their
-        prior $v^0_d \\propto N_d\\,P(\\text{listed} \\mid d)$.  For 'gamma' (king_seg, which has
-        no segment counts and no fitted degree class to borrow a shape from) the distant
-        components use the profile's segment threshold (`min_mb`, 1 Mb taken as 1 cM) and an
-        overdispersion per degree from the Hill and Weir variance (`distant.sharing_shape`,
-        thinned at the threshold: $\\varphi_t = \\varphi\\,e^{-m t / 100}$); a pair is taken as
-        listed when it has one segment above the threshold, which approximates KING's own
-        rule (a segment of at least 10 Mb)."""
+        With `split` (D-0063; D = d_max + n_distant) this is the class 'DS', and 'UN' gets
+        theory components for degrees D + 1 to D + n_beyond with fixed weights
+        $\\propto N_d\\,P(\\text{listed} \\mid d)$.  For 'gamma' (no segment counts, no fitted
+        degree class to borrow a shape from) those use the profile's segment threshold
+        (`min_mb`, 1 Mb taken as 1 cM) and an overdispersion per degree from the Hill and
+        Weir variance (`distant.sharing_shape`, thinned at the threshold:
+        $\\varphi_t = \\varphi\\,e^{-m t / 100}$); a pair is taken as listed when it has one
+        segment above the threshold, which approximates KING's own rule (a segment of at
+        least 10 Mb)."""
         min_cm = float(min_cm or 0.0)
         ibd1 = np.asarray(stats_['ibd1'], float)
         low = np.isfinite(ibd1) & (ibd1 < 2.0 ** (1 - (d_max + 2)))
+        d_top = int(d_max) + int(n_distant)
         if kind != 'segments':
             bg = cls('gamma', shape_mult=1.0, scale=2.0 ** (1 - (d_max + 2)), min_cm=min_cm,
                      genome_cm=lib.genome_cm)
+            if low.sum() >= 20:
+                bg = bg.fit(stats_, low.astype(float))
             if split:
                 from . import distant as Di
                 t = float(min_cm or lib.profile.get('min_mb') or 0.0)
-                distant, prior, members = cls._distant_theory(lib, d_max, n_distant, t,
-                                                              family=family)
+                beyond, bw, members = cls._distant_theory(lib, d_top, n_beyond, t,
+                                                          family=family)
                 chrom = Di.chrom_lengths(lib.genome_cm, lib.n_chrom)
                 phis = []
                 for mem in members:
@@ -565,18 +545,18 @@ class Background:
                         phi = Di.sharing_shape(c, chrom)['phi']
                         v.append(phi * math.exp(-(u + vv) * t / 100.0))
                     phis.append(float(np.mean(v)))
-                bg = replace(bg, min_cm=t, distant=distant, weights=prior, prior=prior,
-                             phis=tuple(phis), split=True)
-            return bg.fit(stats_, low.astype(float)) if low.sum() >= 20 else bg
+                bg = replace(bg, min_cm=t, beyond=beyond, beyond_w=bw,
+                             beyond_phis=tuple(phis), split=True)
+            return bg
         ratio, phi = distant_count_shape(lib, d_max, min_cm)
         distant, prior, _ = cls._distant_theory(lib, d_max, n_distant, min_cm, ratio, family)
         k = len(distant) + 1
+        bg = cls('count', min_cm=min_cm, genome_cm=lib.genome_cm, distant=distant,
+                 weights=tuple([1.0 / k] * k), phi=phi)
         if split:
-            bg = cls('count', min_cm=min_cm, genome_cm=lib.genome_cm, distant=distant,
-                     weights=prior, phi=phi, split=True, prior=prior)
-        else:
-            bg = cls('count', min_cm=min_cm, genome_cm=lib.genome_cm, distant=distant,
-                     weights=tuple([1.0 / k] * k), phi=phi)
+            beyond, bw, _ = cls._distant_theory(lib, d_top, n_beyond, min_cm, ratio, family)
+            bg = replace(bg, split=True, prior=prior, beyond=beyond, beyond_w=bw,
+                         beyond_phis=tuple([phi] * len(beyond)))
         if low.sum() >= 20:
             nn = np.asarray(stats_['n_seg_merged'], float)
             ok = low & np.isfinite(nn) & (nn >= 1)

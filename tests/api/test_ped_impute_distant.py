@@ -9,6 +9,7 @@ profiles' background into 'DS' and 'UN', and layer 1 with 'DS' end to end.
 import math
 import os
 import sys
+from dataclasses import replace
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT not in sys.path:
@@ -181,21 +182,34 @@ def test_background_split_into_distant_and_unrelated():
           'ibd2': np.zeros(400),
           'n_seg_merged': np.r_[rng.integers(2, 7, 300), np.ones(100)].astype(float)}
     bg = Pa.Background.initial('segments', st, lib, 3.0, 6, n_distant=6, split=True)
-    assert bg.split and len(bg.weights) == 6 and abs(sum(bg.prior) - 1) < 1e-12
-    ld, lu = bg.loglik_distant(st), bg.loglik(st)
-    assert np.isfinite(ld).all() and np.isfinite(lu).all()
-    w_ds = np.r_[np.ones(300), np.zeros(100)]
-    bg2 = bg.fit(st, 1.0 - w_ds, w_ds)
-    assert abs(sum(bg2.weights) - 1.0) < 1e-9 and bg2.weights != bg.weights
-    # the version before D-0063 is unchanged: one class, the distant degrees and the free one
+    # 'DS' is the background mixture (degrees 7 to 12 and the free component); 'UN' the
+    # theory components of degrees 13 to 18 with fixed weights
+    assert bg.split and len(bg.weights) == 7 and abs(sum(bg.prior) - 1) < 1e-12
+    assert [d for d, _ in bg.beyond] == list(range(13, 19))
+    assert abs(sum(bg.beyond_w) - 1) < 1e-12
     old = Pa.Background.initial('segments', st, lib, 3.0, 6)
     assert not old.split and len(old.weights) == 7
-    # king_seg: distant components on KING's segment threshold, overdispersion from Hill and
-    # Weir, and the free gamma for 'UN'
+    ld, lu = bg.loglik_distant(st), bg.loglik(st)
+    assert np.isfinite(ld).all() and np.isfinite(lu).all()
+    assert np.allclose(ld, old.loglik(st))            # 'DS' = the version before D-0063
+    # pairs sharing several segments are far more likely within degree 12 than beyond it
+    many = st['n_seg_merged'] >= 3
+    assert (ld[many] > lu[many]).mean() > 0.9
+    w_ds = np.r_[np.ones(300), np.zeros(100)]
+    bg2 = bg.fit(st, 1.0 - w_ds, w_ds)
+    assert bg2.split and abs(sum(bg2.weights) - 1.0) < 1e-9 and bg2.weights != bg.weights
+    assert bg2.beyond_w == bg.beyond_w
+    # the mixture is fitted to the 'DS' posteriors, as the version before to the 'UN' ones
+    assert np.allclose(replace(bg2, ibd2_sd=old.ibd2_sd).loglik_distant(st),
+                       replace(old.fit(st, w_ds), ibd2_sd=old.ibd2_sd).loglik(st))
+    # king_seg: 'DS' the free gamma; 'UN' theory components on KING's segment threshold with
+    # overdispersion from Hill and Weir
     ks = Pa.Background.initial('king_seg', {'ibd1': st['ibd1'], 'ibd2': st['ibd2']},
                                L.load('king_seg'), None, 4, n_distant=8, split=True)
-    assert ks.kind == 'gamma' and ks.min_cm == 3.0 and len(ks.phis) == 8
-    assert np.isfinite(ks.loglik_distant({'ibd1': st['ibd1'], 'ibd2': st['ibd2']})).all()
+    assert ks.kind == 'gamma' and ks.min_cm == 3.0 and len(ks.beyond_phis) == 6
+    assert [d for d, _ in ks.beyond] == list(range(13, 19))
+    st2 = {'ibd1': st['ibd1'], 'ibd2': st['ibd2']}
+    assert np.isfinite(ks.loglik_distant(st2)).all() and np.isfinite(ks.loglik(st2)).all()
 
 
 def test_truth_classes_with_distant():

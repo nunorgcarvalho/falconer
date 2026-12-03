@@ -169,9 +169,13 @@ def degree_weights(c1):
         post = sp.distant.degree_posterior(res.data.stats, nu, res.library)
         wpost = (post * res.post[:, [q]]).sum(axis=0) / max(res.post[:, q].sum(), 1e-300)
         prior = list(sp.distant.prior)
-    elif sp.background is not None and sp.background.split:
+    elif sp.background is not None and sp.background.split and sp.background.distant:
+        # the theory components' share within the class, renormalized; the free component's
+        # share apart
         degrees = [d for d, _ in sp.background.distant]
-        w, prior, wpost = list(sp.background.weights), list(sp.background.prior), None
+        ww = np.asarray(sp.background.weights, float)
+        w, prior, wpost = list(ww[:-1] / ww[:-1].sum()), list(sp.background.prior), None
+        free = float(ww[-1])
     else:
         return None
     true = [float(((deg == d) & ds).sum()) for d in degrees]
@@ -181,6 +185,8 @@ def degree_weights(c1):
            'n_true': int(sum(true))}
     if wpost is not None:
         out['posterior_share'] = [float(x) for x in wpost]
+    if sp.distant is None:
+        out['free_share'] = free
     return out
 
 
@@ -297,6 +303,9 @@ def md(rep):
         for name in ('learned', 'prior', 'posterior_share', 'true_share'):
             if name in w:
                 L.append('  - %s: %s' % (name, ', '.join('%.3f' % x for x in w[name])))
+        if 'free_share' in w:
+            L.append('  - share of the free component in the class (segments; the rest is the '
+                     'theory components above): %.3f' % w['free_share'])
     L += ['', '## Log score by true group (layer 1, before -> after)', '']
     for k, v in rep.items():
         c = (v or {}).get('layer1')

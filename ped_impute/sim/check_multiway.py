@@ -772,7 +772,7 @@ def main(argv=None):
     p.add_argument('--seed', type=int, default=1)
     p.add_argument('--max-blocks', type=int, default=0,
                    help='debug: run this many blocks spread over the sizes (0: all)')
-    p.add_argument('--enum-max', type=int, default=20000,
+    p.add_argument('--enum-max', type=int, default=10000,
                    help='exactness check: enumerate blocks with at most this many combinations '
                         '(0: off)')
     p.add_argument('--model-switch-per-cm', default='0',

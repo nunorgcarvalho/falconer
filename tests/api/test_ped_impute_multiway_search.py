@@ -134,6 +134,17 @@ def test_candidates_come_from_the_search_space():
     assert 2 not in ev.candidates(1) and 1 not in ev.candidates(2)
 
 
+
+def test_enumeration_counts_combinations_exactly():
+    """`enumerate_block` refuses a block over max_combos, and counts with exact integers: a
+    numpy int64 product of 21 uncertain pairs' options wraps around (as it did on a cohort
+    block) and slipped under the limit."""
+    res, L2, b, mw = _rich_case()
+    with pytest.raises(ValueError):
+        Se.enumerate_block(L2, res, b, max_combos=1)
+    opts = [30] * 14                              # 30 ** 14 > 2 ** 63
+    assert int(np.prod(opts)) != math.prod(opts) > 2 ** 63
+
 if __name__ == '__main__':
     for d in (np.inf, Se.DEFAULT_DELTA):
         test_search_with_terms_equals_the_rescored_enumeration(d)

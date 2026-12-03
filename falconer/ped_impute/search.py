@@ -1442,7 +1442,7 @@ def enumerate_block(L2, res, b, *, rows=None, eps_cand=DEFAULT_EPS_CAND, tempera
         for code in d['cand']:
             o.extend((code, k) for k in range(len(M.P0.generators(a, c, code))))
         opts.append(o)
-    total = len(roots) * (int(np.prod([len(o) for o in opts])) if opts else 1)
+    total = len(roots) * math.prod(len(o) for o in opts)      # exact (no int64 overflow)
     if total > max_combos:
         raise ValueError('%d combinations (max_combos %d)' % (total, max_combos))
     root_types = _types_of(M, M.P0)

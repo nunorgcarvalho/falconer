@@ -77,6 +77,7 @@ def test_cousin_fallback_splits_the_block():
     assert st['over_budget'] == 1 and st['fallback_pairs'] == fb.size
     # the cousin pairs keep layer 1; the half-sibling pair is searched in its own piece
     r12, _ = TS.row_of(res, 1, 2)
+    assert fb.size >= 1
     if fb.size:
         np.testing.assert_allclose(D3.post[fb], res.post[fb])
         assert r12 not in fb.tolist()

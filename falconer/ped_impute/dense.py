@@ -15,7 +15,8 @@ over budget goes through these steps, in order:
    keep their layer-1 posterior, which is a degree-level answer with the split within the third
    degree from layer 1's prior and ages.  A piece of the block that is now within budget is
    searched exactly; a cousin-level pair that lands inside such a piece is still scored there
-   (its evidence counts, and it receives the piece's marginal).
+   (its evidence weighs the piece's pedigrees), but it keeps its layer-1 posterior, since the
+   piece's search no longer decides it and its marginal there would be close to 'distant'.
 2. **Windows** for every piece still over budget.  Each uncertain pair $(i, j)$ gets a window:
    $i$, $j$ and up to `window_people` - 2 of their relatives in the block, the people related
    to both first, then by the sum of their expected kinship with $i$ and $j$ under the current
@@ -136,6 +137,7 @@ class _Windows:
         self.depth, self.min_gap = P0.depth, P0.min_gap
         self.blocks = []
         self.pos = []
+        self.rows = []                      # layer-1 rows inside each window
 
     def add(self, pos, uncertain):
         pos = np.sort(np.asarray(pos, dtype=np.int64))
@@ -174,8 +176,12 @@ def _plan_windows(L2, res, post, b, rows, targets, window_people, depth, min_gap
             nbr.setdefault(c, {})[a] = max(w, nbr.get(c, {}).get(a, 0.0))
     row_pos = {int(r): (int(a), int(c)) for r, a, c in zip(rows.tolist(), a_all.tolist(),
                                                            c_all.tolist())}
-    unc_set = np.asarray(L2.blocks[b].uncertain, dtype=np.int64)
-    unc_pos = [(int(r),) + row_pos[int(r)] for r in unc_set.tolist() if int(r) in row_pos]
+    rows_of_person = {}
+    for r, (a, c) in row_pos.items():
+        rows_of_person.setdefault(a, []).append((r, c))
+        if c != a:
+            rows_of_person.setdefault(c, []).append((r, a))
+    unc_set = {int(r) for r in np.asarray(L2.blocks[b].uncertain).tolist()}
     by_key = {}
     for r in targets:
         a, c = row_pos[int(r)]
@@ -191,8 +197,10 @@ def _plan_windows(L2, res, post, b, rows, targets, window_people, depth, min_gap
         people = frozenset([a, c] + ranked[:k_more])
         wid = seen.get(people)
         if wid is None:
-            unc = [r for r, x, y in unc_pos if x in people and y in people]
-            wid = W.add(sorted(people), unc)
+            inside = sorted({r for x in people for r, y in rows_of_person.get(x, ())
+                             if y in people})
+            wid = W.add(sorted(people), [r for r in inside if r in unc_set])
+            W.rows.append(inside)
             seen[people] = wid
             plan[wid] = []
         plan[wid].extend(trs)
@@ -303,11 +311,13 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
               'over_budget_people_max': int(max((cur_L2.blocks[b].reps.size for b in large),
                                                 default=0))}
         to_window = [(cur_L2, b, rows_by.get(b, [])) for b in large]
+        fallback = set()
         if cousin_fallback and large:
             unc_large = np.concatenate([cur_L2.blocks[b].uncertain for b in large])
             drop = _cousin_level(res, cur_res.post, unc_large, eps_cousin)
             method[drop] = _FALLBACK
             post[drop] = cur_res.post[drop]
+            fallback = set(drop.tolist())
             L2c = cur_L2.reblock(np.setdiff1d(cur_L2.uncertain, drop))
             rows_c = Se._block_rows(L2c, cur_res)
             people = np.zeros(cur_L2.n, dtype=bool)
@@ -334,15 +344,9 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                 continue
             W, plan = _plan_windows(L2x, cur_res, cur_res.post, b, rows, tg.tolist(),
                                     window_people, depth, min_gap)
-            pd = cur_res.data
-            rep = L2x.rep
-            rows_arr = np.asarray(rows, dtype=np.int64)
-            ra = np.array([W.loc[int(x)] for x in rep[pd.row1[rows_arr]]], dtype=np.int64)
-            rc = np.array([W.loc[int(x)] for x in rep[pd.row2[rows_arr]]], dtype=np.int64)
             for wid, trs in plan:
-                inside = np.isin(ra, W.pos[wid]) & np.isin(rc, W.pos[wid])
                 key = ('w', rnd, len(jobs))
-                _JOBS[key] = (W, cur_res, wid, rows_arr[inside].tolist(), kw_win)
+                _JOBS[key] = (W, cur_res, wid, W.rows[wid], kw_win)
                 jobs.append(('window', key))
                 targets_of[key] = trs
         st['seconds_plan_windows'] = time.perf_counter() - t_plan
@@ -375,6 +379,8 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                 pieces.append((key, out.block))
                 blocks_out[bid] = out
                 for r, p in out.pair_post.items():
+                    if r in fallback:     # not searched in the piece: keeps layer 1
+                        continue
                     post[r] = p
                     method[r] = _BLOCK
         st.update({'windows': nwin, 'exact_searches': len(results) - nwin,

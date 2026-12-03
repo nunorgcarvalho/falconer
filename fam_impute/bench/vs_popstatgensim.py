@@ -12,7 +12,7 @@ one-parent families, sibships, 2nd- to 4th-degree-only relatives and singletons 
 family graph keeps three generations of ancestors above the cohort (`fam_impute_input`):
 
     rm        random mating, one deme, two linked chromosomes of 1 M each      (S1, S4, S5)
-    rm_unl    the same on an effectively unlinked map (2 M between adjacent sites) (S1u)
+    rm_unl    the same on unlinked sites (GenomeMap.unlinked_sites)              (S1u)
     bn005     two Balding-Nichols demes at F = 0.005, mating within demes        (S2a)
     bn05      the same at F = 0.05                                               (S2b)
     mig05     F = 0.05 with 20% of adults mating in the other deme (admixed)     (S2x)
@@ -76,6 +76,7 @@ SIZES = {
     'tiny': dict(n_gen=400, m=400, n_chrom=2, n_causal=100, rdr_n=1000, n_nodes_test=50),
     'small': dict(n_gen=1800, m=2000, n_chrom=2, n_causal=500, rdr_n=3000, n_nodes_test=300),
     'medium': dict(n_gen=16000, m=20000, n_chrom=1, n_causal=2000, rdr_n=8000, n_nodes_test=500),
+    'large': dict(n_gen=86000, m=20000, n_chrom=1, n_causal=2000, rdr_n=8000, n_nodes_test=500),
 }
 FRACTIONS = (0.2, 0.35, 0.6)          # sampled share of generations G-2, G-1, G
 N_RANDOM_EFFECTS = 20
@@ -91,7 +92,18 @@ POPS = {
     'mig05': dict(scenario='S2x', gens=5, demes=2, fst=0.05, mig=0.2),
     'am3': dict(scenario='S3a', gens=8, am=0.3),
     'am6': dict(scenario='S3b', gens=8, am=0.6),
+    # BEN-2: a dense cohort (all of the last generation, half its parents' and a tenth of its
+    # grandparents' generation genotyped, dispersed sibship sizes up to
+    # 9), for FI-7's capped neighborhoods; and biobank-like sparse sampling under structure,
+    # where most probands have no genotyped relative (4x the population, 3%, 6%, 12% sampled)
+    'dense': dict(scenario='S6', gens=5, fractions=(0.1, 0.5, 1.0), offspring='dispersed'),
+    'bn05_sparse': dict(scenario='S2b-sparse', gens=5, demes=2, fst=0.05, mig=0.0,
+                        fractions=(0.03, 0.06, 0.12), n_mult=4),
+    'mig05_sparse': dict(scenario='S2x-sparse', gens=5, demes=2, fst=0.05, mig=0.2,
+                         fractions=(0.03, 0.06, 0.12), n_mult=4),
 }
+# offspring-count pmf over 0..9 of the dense population (mean 2.12, retargeted to the exact total)
+DISPERSED = (0.45, 0.10, 0.10, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02)
 VARIANTS = {
     'base': dict(scenario=None),
     'miss_r01': dict(scenario='S4', miss=0.01),
@@ -114,7 +126,13 @@ SUITE = (('rm', ('base', 'miss_r01', 'miss_r05', 'miss_r10', 'miss_b05', 'ped_tr
          ('am3', ('base',)), ('am6', ('base',)))
 
 # (label, registry key, run options): pc = run on the variant's PC mean model; ibd = 'true'
-# (segments from the simulator) or 'infer' (snipar's HMM)
+# (segments from the simulator) or 'infer' (snipar's HMM); phased = the simulator's true
+# haplotypes as snipar's phased input
+# BEN-2: `best` with every relatives-based member on the PC mean (D-0058 keeps `best` pooled;
+# this is the alternative it weighs); snipar_pc without backup, as snipar in `best`
+BEST_PC = ['observed', 'snipar_pc:backup=false', 'glaive:mean=pc', 'lin_FS', 'lin_eq2', 'lin_eq3',
+           'lin_eq4', 'uaf_pc', 'af_pc']
+CAPS = (10, 20, 50)
 LIN = [('lin_FS', 'lin_FS')] + [('lin_eq%d' % k, 'lin_eq%d' % k) for k in (1, 2, 3, 4)] + \
       [('lin_leq%d' % k, 'lin_leq%d' % k) for k in (1, 2, 3, 4)]
 METHODS = ([('observed', 'observed', {}), ('af_pop', 'af_pop', {}), ('uaf_pop', 'uaf_pop', {}),
@@ -127,10 +145,18 @@ METHODS = ([('observed', 'observed', {}), ('af_pop', 'af_pop', {}), ('uaf_pop', 
               ('snipar[backup]', 'snipar:backup=true', {'ibd': 'true'}),
               ('snipar[infer]', 'snipar', {'ibd': 'infer'}),
               ('snipar_pc', 'snipar_pc', {'ibd': 'true', 'pc': True}),
+              ('snipar[phased]', 'snipar', {'ibd': 'true', 'phased': True}),
               ('best', 'best', {'ibd': 'true'}),
-              ('best[pc]', 'best', {'ibd': 'true', 'pc': True})])
-# run only when named in --methods: snipar's IBD HMM costs minutes even at the small size
-OPT_IN = ('snipar[infer]',)
+              ('best[pc]', 'best', {'ibd': 'true', 'pc': True}),
+              ('best_pc', BEST_PC, {'ibd': 'true', 'pc': True})]
+           + [('glaive[cap%d]' % k, 'glaive:max_relatives=%d' % k, {}) for k in CAPS]
+           + [('glaive[nocap]', 'glaive:max_relatives=none', {}),
+              ('glaive[deg4]', 'glaive:degree=4', {}),
+              ('glaive[deg4-nocap]', 'glaive:degree=4,max_relatives=none', {})])
+# run only when named in --methods: snipar's IBD HMM costs minutes even at the small size; the
+# neighborhood caps are for the dense cohort
+OPT_IN = (('snipar[infer]',) + tuple('glaive[cap%d]' % k for k in CAPS)
+          + ('glaive[nocap]', 'glaive[deg4]', 'glaive[deg4-nocap]'))
 # pedigree-error variants: the methods that read the graph's relationships
 S5_METHODS = ('uaf_pop', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq2[blup]', 'lin_leq3[blup]',
               'lin_leq3[equal]', 'glaive', 'snipar', 'best')
@@ -139,7 +165,8 @@ S5_METHODS = ('uaf_pop', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq2[blup]', 'lin_
 # neither RDR nor the trio regression is identified
 DOWNSTREAM = ('observed', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq2[blup]',
               'lin_eq2[equal]', 'lin_leq3[blup]', 'lin_leq3[equal]', 'glaive', 'glaive[pc]',
-              'snipar', 'snipar[backup]', 'snipar_pc', 'best', 'best[pc]')
+              'snipar', 'snipar[backup]', 'snipar_pc', 'snipar[phased]', 'best', 'best[pc]',
+              'best_pc')
 
 
 # ---- helpers -------------------------------------------------------------------------------------
@@ -234,24 +261,33 @@ def simulate(pop_key, size, seed):
     P, Z = POPS[pop_key], SIZES[size]
     m = Z['m']
     if P.get('unlinked'):
-        gmap = psg.GenomeMap.uniform(m, n_chrom=20, morgans=2.0 * m, bp_per_cm=1e3)
+        # sites that assort independently: psgs then keeps a dense store (a linked map with 2 M
+        # between sites, as BEN-1 used, records about two crossovers per site interval in the
+        # mosaic store and ran out of memory at the medium size in BEN-2)
+        gmap = psg.GenomeMap.unlinked_sites(m)
     else:
         nc = Z['n_chrom']
         gmap = psg.GenomeMap.uniform(m, n_chrom=nc, morgans=1.0 * nc)
     arch = psg.Architecture()
     arch.trait('y', psg.Additive(var=0.4, n_causal=Z['n_causal']),
                psg.ParentalGenetic(var=0.1, n_causal=Z['n_causal']), psg.Noise(var=0.5))
-    mating = dict(offspring=psg.Offspring.poisson())
+    mating = dict(offspring=(psg.Offspring.pmf(np.asarray(DISPERSED))
+                             if P.get('offspring') == 'dispersed' else psg.Offspring.poisson()))
     if P.get('am'):
         mating['assortment'] = psg.Assortment(on='y', r=P['am'])
     kw = {}
-    n = Z['n_gen']
+    n = Z['n_gen'] * P.get('n_mult', 1)
     if P.get('demes'):
         k = P['demes']
         kw['founders'] = psg.founders.Structured.islands(k, n=n // k, fst=P['fst'])
         kw['structure'] = psg.Structure.islands(k, n=n // k, m=P['mig'])
     else:
         kw['founders'] = psg.founders.Independent(n=n)
+    if P.get('unlinked'):
+        # the dense store keeps only 2 generations by default, and the founder origin (for the
+        # true IBD) only on request
+        kw['keep_genotypes'] = 'all'
+        kw['storage_options'] = {'track_origin': True}
     pop = psg.Population(genome=gmap, traits=arch, mating=psg.Mating(**mating), seed=seed, **kw)
     pop.run(P['gens'])
     ind = pop.individuals
@@ -259,7 +295,7 @@ def simulate(pop_key, size, seed):
     G = int(gen.max())
     rng = np.random.default_rng(seed + 1000)
     idx = np.sort(np.concatenate([np.flatnonzero((gen == G - 2 + i) & (rng.random(gen.size) < f))
-                                  for i, f in enumerate(FRACTIONS)]))
+                                  for i, f in enumerate(P.get('fractions', FRACTIONS))]))
     cohort = Cohort(pop, idx)
     inp = fam_impute_input(cohort, window=3)
     # ancestry: founders' deme of birth (one-hot for deme 0), the parents' mean below
@@ -278,7 +314,14 @@ def simulate(pop_key, size, seed):
     y = np.asarray(pop.values.get('y', None, individuals=idx), dtype=np.float64)
     g_dir = np.asarray(pop.values.get('y', 'additive', individuals=idx), dtype=np.float64)
     g_par = np.asarray(pop.values.get('y', 'parental_genetic', individuals=idx), dtype=np.float64)
+
+    def haplotypes():
+        """(n, m, 2) uint8 true haplotypes of the cohort's rows (A1 counted), snipar's layout."""
+        h = pop.genome.haplotypes(cohort.idx, inp.sites)
+        return np.ascontiguousarray(np.transpose(h, (0, 2, 1)))
+
     return dict(pop=pop, cohort=cohort, inp=inp, anc=anc, y=y, g_dir=g_dir, g_par=g_par,
+                haplotypes=haplotypes,
                 s_dir=np.asarray(s_dir), b_dir=np.asarray(b_dir), s_par=np.asarray(s_par),
                 b_par=np.asarray(b_par), gen=gen[idx], G=G)
 
@@ -913,7 +956,8 @@ def run_variant(sim, pop_key, variant, size, seed, threads, methods, log):
                    betas=truth.B)
     t_setup = time.time() - t0
     emitter('setup', '', '')('all', 'seconds', t_setup)
-    # the PC mean model, fitted once (unrelated fit set to degree 3)
+    # the PC mean model, fitted once on its default fit set (genotyped people unrelated beyond
+    # degree 3, task F1; BEN-1 passed its own greedy set, `unrelated_set`)
     pcm = None
     need_pc = any(o.get('pc') for lab, k, o in METHODS if lab in methods)
     if need_pc:
@@ -921,25 +965,26 @@ def run_variant(sim, pop_key, variant, size, seed, threads, methods, log):
         _reset_peak()
         rss0 = _status('VmRSS')
         try:
-            unrel = unrelated_set(fam_true, n, 3, seed)
             pcm = MeanModel.pc((packed, n), np.arange(packed.shape[0]), fam,
-                               unrelated=unrel, n_threads=threads, max_pcs=10)
+                               n_threads=threads, max_pcs=10)
+            n_fit = int(pcm.diagnostics.get('n_fit', -1))
             em = emitter('pc_model', '', '')
             em('all', 'seconds', time.time() - t1)
             em('all', 'peak_extra_bytes', _status('VmHWM') - rss0)
-            em('all', 'n_unrelated', unrel.size)
+            em('all', 'n_unrelated', n_fit)
             em('all', 'n_pcs', getattr(pcm, 'n_pcs', np.nan))
-            log('PC mean: %d unrelated rows, K = %s, %.1f s' % (unrel.size, getattr(pcm, 'n_pcs', '?'),
+            log('PC mean: %d unrelated rows, K = %s, %.1f s' % (n_fit, getattr(pcm, 'n_pcs', '?'),
                                                                time.time() - t1))
         except Exception as e:                                   # noqa: BLE001
             log('PC mean failed: %r' % (e,))
             pcm = None
     uaf_see = None
     rdr_cache, trio_cache = {}, {}
+    haps = None
     for lab, key, opt in METHODS:
         if lab not in methods:
             continue
-        emit = emitter(lab, lab, key)
+        emit = emitter(lab, lab, key if isinstance(key, str) else '>'.join(key))
         kw = dict(base_kw)
         if opt.get('pc'):
             if pcm is None:
@@ -950,6 +995,10 @@ def run_variant(sim, pop_key, variant, size, seed, threads, methods, log):
             kw['ibd'] = ibd_arr
         elif opt.get('ibd') == 'infer':
             kw['ibd'] = 'infer'
+        if opt.get('phased'):
+            if haps is None:
+                haps = sim['haplotypes']()
+            kw['phased'] = haps
         _reset_peak()
         rss0 = _status('VmRSS')
         t1 = time.time()
@@ -976,6 +1025,13 @@ def run_variant(sim, pop_key, variant, size, seed, threads, methods, log):
             except Exception as e:                               # noqa: BLE001
                 log('%-22s downstream ERROR %r' % (lab, e))
                 log(traceback.format_exc(limit=3))
+        # glaive's solver choice (FI-7): neighborhood sizes and how many sets the cap cut
+        for dk, dv in (res.diagnostics or {}).items():
+            if isinstance(dv, dict) and 'max_neighborhood_obs' in dv:
+                for kk in ('max_neighborhood_obs', 'n_sets_capped', 'n_targets_neighborhood',
+                           'max_group_obs', 'pcov_two_set_pairs'):
+                    if kk in dv:
+                        emit('diag:' + str(dk), kk, dv[kk])
         src = dict(zip(*np.unique(np.asarray(res.source).astype(str), return_counts=True)))
         if lab.startswith('best'):
             for s_, c_ in src.items():

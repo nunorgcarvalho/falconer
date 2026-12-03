@@ -205,6 +205,15 @@ def _pc_tables(PC, sec):
     g = r.groupby(['pop', 'method', 'fit', 'covar', 'pheno', 'estimator', 'metric'])['value']
     t = pd.concat({'mean': g.mean(), 'sd': g.std()}, axis=1).unstack('metric')
     sec('HE and REML on phenotype draws: mean and SD over draws and seeds', t.round(3))
+    # v_p at a glance: the corrected fit (the oracle has only the uncorrected one), HE | REML
+    vg = r[(r.metric == 'v_p') & ((r.fit == 'corr') | (r.method == 'true'))]
+    for pop in sorted(vg['pop'].unique()):
+        g = vg[vg['pop'] == pop].groupby(['method', 'covar', 'pheno', 'estimator'])['value']
+        cell = (g.mean().map('{:.2f}'.format) + ' (' + g.std().map('{:.2f}'.format) + ')')
+        t = cell.unstack('estimator')
+        t = (t['he'] + ' | ' + t['reml'].fillna('-')).unstack(['covar', 'pheno'])
+        sec('%s: v_p on phenotype draws, HE | REML, mean (SD) over draws and seeds; truth 0.1'
+            % pop, _order(t, PCM))
     # instability: share of fits with v_p < 0 or v_p > 0.5 (5x the truth); REML failures
     vp = r[r.metric == 'v_p']
     g = vp.groupby(['pop', 'method', 'fit', 'covar', 'pheno', 'estimator'])['value']

@@ -586,10 +586,10 @@ def test_explicit_hardy_weinberg_and_mate_prior_equal_the_core():
 
 
 @needs_fork
-def test_core_reads_case_b_as_documented():
-    """With random haplotype labels, the core's one-parent phased values equal parity mode with
-    the core's read in every cell, and differ from the shared haplotype's read where the two
-    sibs carry the shared haplotype at different indices: the quirk is the core's."""
+def test_core_reads_case_b_shared_haplotype():
+    """With random haplotype labels, the (fixed) core's one-parent phased values equal parity
+    mode with the shared haplotype's read in every cell, and differ from the earlier core's read
+    (core_hap_read=True) where the two sibs carry the shared haplotype at different indices."""
     sim = sim_prior_families(14, n_sib2=0, n_sib3=0, n_po1=20, n_po2=80, swap=True)
     U, PH, iid = sim['U'], sim['PH'], sim['iid']
     n = U.shape[0]
@@ -612,8 +612,8 @@ def test_core_reads_case_b_as_documented():
                                 sim['pos'], phased=PH, freqs=fr, fid=fid.astype(str), threads=1,
                                 use_backup=False)
     fams = F5.SniparFamilies(res['offspring'], res['parent'], iid)
-    a = LK.block_posterior(fams, U, fr, ibd, sim['pos'], PH=PH, core_hap_read=True)
-    b = LK.block_posterior(fams, U, fr, ibd, sim['pos'], PH=PH, core_hap_read=False)
+    a = LK.block_posterior(fams, U, fr, ibd, sim['pos'], PH=PH, core_hap_read=False)
+    b = LK.block_posterior(fams, U, fr, ibd, sim['pos'], PH=PH, core_hap_read=True)
     hc = res['imputed_par_gts']
     assert np.allclose(a.h, hc, atol=1e-5, equal_nan=True)
     assert (np.abs(b.h - hc) > 1e-3)[np.isfinite(hc)].mean() > 0.01

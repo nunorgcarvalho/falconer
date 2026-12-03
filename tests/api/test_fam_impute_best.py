@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""falconer.fam_impute `snipar_pc` and the `best` cascade (task FI-8).
+"""falconer.fam_impute `snipar_pc` and the proband-level cascade, now `best_proband` (task FI-8;
+`best` itself is allele-level since task HB-3: tests/api/test_fam_impute_snipar_lin.py).
 
 Checks: full coverage of a mixed-configuration fixture; mixed probands (snipar SNPs filled by the
 next method) marked in `source`; `snipar_pc` with pooled frequencies and backup off equals
@@ -77,7 +78,7 @@ def test_best_full_coverage_and_mixed_probands_marked():
     segs = holey_segments(sim)
     kids = sim['kids']
     with tempfile.TemporaryDirectory() as d:
-        best = run(sim, graph, 'best', segs, block_snps=70, out=os.path.join(d, 'b'))
+        best = run(sim, graph, 'best_proband', segs, block_snps=70, out=os.path.join(d, 'b'))
         back = fi.read_v1(os.path.join(d, 'b'))
         assert np.array_equal(np.asarray(back.par_sum), np.asarray(best.par_sum), equal_nan=True)
     snp = run(sim, graph, 'snipar', segs, block_snps=70)
@@ -115,13 +116,15 @@ def test_best_full_coverage_and_mixed_probands_marked():
                     for t in np.unique(tgt[ok][has_nan[ok]]))
     assert cf['cells'] == fam_cells and cf['targets'] == np.unique(tgt[mixed]).size
     assert n_cells >= cf['cells']
-    # accuracies of a mixed proband describe neither estimator: theta NaN; its posterior
-    # variance is the SNP average of snipar's (where snipar imputed) and glaive's (the filled
+    # a mixed proband's posterior variance is the SNP average of snipar's (where snipar imputed) and glaive's (the filled
     # SNPs): P = (v + c * P_glaive) / n, with v / n = P_snipar - c / (2 n) (snipar alone counts
     # its NaN cells at the prior 1/2)
-    assert np.isnan(best.theta[tgt[mixed]]).all() and np.isnan(best.tau2[tgt[mixed]]).all()
     P = best.pcov.tocsr()
     Pd = P.diagonal()
+    # and its tau2, theta and theta_perp follow from that average (outbred, unrelated couples)
+    assert np.allclose(best.tau2[tgt[mixed]], Pd[tgt[mixed]])
+    assert np.allclose(best.theta[tgt[mixed]], 1 - Pd[tgt[mixed]] / 0.5)
+    assert np.allclose(best.theta_perp[tgt[mixed]], 1 - Pd[tgt[mixed]] / 0.25)
     assert np.isfinite(Pd[tgt[mixed]]).all()
     Psn, Pgl = snp.pcov.diagonal(), gla.pcov.diagonal()
     nv = snp.m                                     # every SNP is valid (frequencies 0.05..0.95)
@@ -148,7 +151,7 @@ def test_one_parent_family_keeps_the_observed_parent():
     snipar's, with the parent's call and the other parent imputed."""
     sim, graph = fixture(seed=6)
     kids = sim['kids']
-    best = run(sim, graph, 'best', ibd=None, block_snps=60)
+    best = run(sim, graph, 'best_proband', ibd=None, block_snps=60)
     kind = np.array([sim['kind'][r] for r in kids])
     S = np.asarray(best.par_sum, dtype=np.float64)
     assert np.isfinite(S).all()
@@ -209,8 +212,8 @@ def test_best_with_genetic_values_per_parent_and_block_size():
     segs = holey_segments(sim)
     m = sim['G'].shape[1]
     B = np.random.default_rng(2).normal(0, 1, (m, 2))
-    a = run(sim, graph, 'best', segs, block_snps=50, betas=B, per_parent=True)
-    b = run(sim, graph, 'best', segs, block_snps=240, per_parent=True)
+    a = run(sim, graph, 'best_proband', segs, block_snps=50, betas=B, per_parent=True)
+    b = run(sim, graph, 'best_proband', segs, block_snps=240, per_parent=True)
     assert np.array_equal(np.asarray(a.par_sum), np.asarray(b.par_sum), equal_nan=True)
     assert np.allclose(a.gv, np.asarray(a.par_sum, dtype=np.float64) @ B, rtol=1e-4, atol=1e-3)
     assert a.target_mother.shape == a.target_par_sum.shape
@@ -347,14 +350,14 @@ def test_best_uses_the_pc_mean_only_when_asked_and_only_for_the_fallbacks():
     segs = holey_segments(sim)
     kids = sim['kids']
     kind = np.array([sim['kind'][r] for r in kids])
-    plain = run(sim, graph, 'best', segs, freq=None, block_snps=50)
+    plain = run(sim, graph, 'best_proband', segs, freq=None, block_snps=50)
     assert plain.options['mean_model']['kind'] == 'pop'
     assert (plain.source.astype(str)[kind == 'single'] == 'uaf_pop').all()
     pcs = np.random.default_rng(6).normal(size=(sim['G'].shape[0], 2))
     model = fi.MeanModel.pc(sim['G'], np.arange(120), graph, pcs=pcs, n_pcs=2,
                             unrelated=fi.unrelated_rows(graph, sim['G'].shape[0]))
     for kw in (dict(pcs=pcs, mean_options=dict(n_pcs=2)), dict(mean=model)):
-        r = run(sim, graph, 'best', segs, freq=None, block_snps=50, **kw)
+        r = run(sim, graph, 'best_proband', segs, freq=None, block_snps=50, **kw)
         assert r.options['mean_model']['kind'] == 'pc'
         src = r.source.astype(str)
         assert (src[kind == 'single'] == 'uaf_pc').all()
@@ -390,7 +393,7 @@ def test_best_packed_input_with_the_pc_mean_uses_the_kernel_for_the_pooled_group
     segs = holey_segments(sim)
     pcs = np.random.default_rng(7).normal(size=(sim['G'].shape[0], 2))
     kw = dict(freq=None, pcs=pcs, mean_options=dict(n_pcs=2), block_snps=40)
-    dense = run(sim, graph, 'best', segs, **kw)
+    dense = run(sim, graph, 'best_proband', segs, **kw)
     calls = []
     real = _kernel.Fused.apply
 
@@ -400,7 +403,7 @@ def test_best_packed_input_with_the_pc_mean_uses_the_kernel_for_the_pooled_group
 
     packed = Bed.from_dosage(sim['G'])
     with mock.patch.object(_kernel.Fused, 'apply', spy):
-        r = fi_.impute(packed, graph, 'best', targets=sim['kids'], pos=sim['pos'],
+        r = fi_.impute(packed, graph, 'best_proband', targets=sim['kids'], pos=sim['pos'],
                        chrom=sim['chrom'], cm=sim['cm'], ibd=ts.seg_arrays(segs), **kw)
     assert len(calls) > 0 and set(calls) <= {'centered'}
     assert np.array_equal(r.source, dense.source)
@@ -447,15 +450,20 @@ def test_best_on_structure_graphs_expected_and_realized():
     assert np.isfinite(np.asarray(r4.par_sum, float)).all()
 
 
-def test_best_is_registered_with_h2ests_order():
+def test_best_proband_is_registered_with_h2ests_order():
     keys = {m['key']: m for m in fi.methods()}
-    assert keys['best']['kind'] == 'cascade'
-    assert keys['best']['members'] == ['observed', 'snipar', 'glaive', 'lin_FS', 'lin_eq2',
-                                       'lin_eq3', 'lin_eq4', 'uaf_pc', 'uaf_pop', 'af_pc', 'af_pop']
-    assert 'snipar_pc' in keys
-    c = fi.resolve('best')
-    assert [m.key for m in c.methods] == keys['best']['members'] and c.key == 'best'
-    assert c.pcs_on_request
+    assert keys['best_proband']['kind'] == 'cascade' and keys['best']['kind'] == 'cascade'
+    assert keys['best_proband']['members'] == ['observed', 'snipar', 'glaive', 'lin_FS', 'lin_eq2',
+                                               'lin_eq3', 'lin_eq4', 'uaf_pc', 'uaf_pop', 'af_pc',
+                                               'af_pop']
+    # best is the same list with snipar_lin in snipar's slot (allele-level, D-0062)
+    assert keys['best']['members'] == ['snipar_lin' if k == 'snipar' else k
+                                       for k in keys['best_proband']['members']]
+    assert 'snipar_pc' in keys and 'snipar_lin' in keys
+    for key in ('best', 'best_proband'):
+        c = fi.resolve(key)
+        assert [m.key for m in c.methods] == keys[key]['members'] and c.key == key
+        assert c.pcs_on_request
 
 
 def test_best_without_the_fork_skips_snipar_with_a_note():

@@ -19,7 +19,11 @@ Error variance (7.3): with the loci in linkage equilibrium, $\\mathrm{Var}(\\mat
 \\widehat{\\mathrm{GV}})=s^2\\,\\tau^2_t\\,V_G$ with $V_G=\\sum_j\\beta_j^2\\,2p_j(1-p_j)$ (a
 k-vector over the run's valid SNPs) and $\\tau^2_t$ the plan's posterior variance of the mean
 parent (sigma^2 units).  Pass `vg=` (for example $\\beta^\\top\\Sigma\\beta$ with an LD matrix)
-to replace $V_G$.  Block methods (snipar) have no closed form: `gv_var` is NaN for their targets.
+to replace $V_G$.  Block methods (snipar, snipar_lin) have no closed form; with their posterior
+variance on (`pcov`, the default) the engine sums the per-cell variances instead,
+$\\mathrm{Var}(\\mathrm{GV}-\\widehat{\\mathrm{GV}})=\\sum_j\\beta_j^2V_{tj}$ ($V_{tj}$ the posterior
+variance of the parental sum at SNP j; a NaN cell at the fallback's $\\tau^2$ or the prior), under
+the same linkage-equilibrium assumption; without it `gv_var` is NaN for their targets.
 """
 from dataclasses import dataclass, field
 

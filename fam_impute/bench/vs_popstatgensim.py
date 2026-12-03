@@ -828,6 +828,11 @@ def accuracy_rows(pp, truth, uaf_see, emit):
             emit(name, 'pcov_reported', mp)
             emit(name, 'pcov_realized', st3['mse'])
             emit(name, 'pcov_ratio', st3['mse'] / mp if mp > 1e-9 else np.nan)
+            # HB-4: the same over the imputed cells only (pcov counts a NaN cell as 1/2, which
+            # missing calls make common in snipar-type output)
+            cov_ = acc['n'][idx[fin]].sum() / (idx[fin].size * truth.vcols.size)
+            mpc = (mp - 0.5 * (1 - cov_)) / max(cov_, 1e-9)
+            emit(name, 'pcov_ratio_covered', st3['mse'] / mpc if mpc > 1e-9 else np.nan)
         if uaf_see is not None:
             rows = pp['rows'][idx]
             us = uaf_see[rows]

@@ -220,7 +220,7 @@ def main():
     mv = df[df.variant.str.startswith('miss')]
     if not mv.empty:
         section('Missing calls: snipar_lin with missing=exact (default) against fill')
-        mets = ['theta_mse', 'pcov_ratio', 'seconds']
+        mets = ['theta_mse', 'pcov_ratio', 'pcov_ratio_covered', 'snp_coverage', 'seconds']
         s = mv[mv.method.isin(['snipar[backup]', 'snipar_lin', 'snipar_lin[fill]', 'glaive',
                                'best', 'best_proband']) & (mv.cls == 'all')]
         s = pd.concat([s, val(base, pop='rm', cls='all', method=['snipar_lin', 'snipar[backup]'])])

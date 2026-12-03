@@ -345,9 +345,14 @@ class KinshipDistant:
         tail = stats.norm.sf(self.threshold, mk, sk)
         return np.maximum(self.p0 * tail[0] + self.mass @ tail[1:], 1e-300)
 
-    def component_loglik(self, stats_, nu, lib, chunk=20000):
+    def component_loglik(self, stats_, nu, lib, chunk=20000, band=9.0):
         """(D, n) $\\log f_d(t) - \\log \\pi_d$ per degree, statistics marginalized where
-        absent (a row with neither gives $\\log 1$)."""
+        absent (a row with neither gives $\\log 1$).
+
+        A pair with a kinship estimate gets the sum over the cells whose mean kinship lies
+        within `band` noise SDs of its estimate (and the atom at 0 when it does): the rest
+        carry less than $e^{-band^2/2}$ of the kernel.  Pairs with ibs0 alone use every
+        cell."""
         kin = np.asarray(stats_.get('kinship'), dtype=float).reshape(-1)
         n = kin.size
         i0 = stats_.get('ibs0')
@@ -358,31 +363,80 @@ class KinshipDistant:
         bi = ck / vk                                  # regression of ibs0 on kinship
         vic = max(vi - bi * ck, 1e-300)
         mk, mi = self._means(nu)
-        W = np.column_stack([self.p0, self.mass])     # (D, G + 1)
+        W = np.column_stack([self.p0, self.mass])     # (D, G + 1); column 0 the atom at 0
+        G = self.x.size
         out = np.zeros((len(self.degrees), n))
         hk, hi_ = np.isfinite(kin), np.isfinite(ibs)
-        for s in range(0, n, chunk):
-            sl = slice(s, min(n, s + chunk))
-            k, i = kin[sl], ibs[sl]
-            a, b = hk[sl], hi_[sl]
-            lp = np.zeros((k.size, mk.size))
-            if a.any():
-                dk = k[a, None] - mk[None, :]
-                lp[a] += -0.5 * dk * dk / vk - 0.5 * math.log(2 * math.pi * vk)
-                both = b[a]
-                if both.any():
-                    di = i[a][both, None] - mi[None, :] - bi * dk[both]
-                    lp[np.flatnonzero(a)[both]] += -0.5 * di * di / vic - \
-                        0.5 * math.log(2 * math.pi * vic)
-            only_i = b & ~a
-            if only_i.any():
-                di = i[only_i, None] - mi[None, :]
-                lp[only_i] += -0.5 * di * di / vi - 0.5 * math.log(2 * math.pi * vi)
+        # kinship rows: a band of cells around the estimate (the means are linear in x)
+        slope = (mk[2] - mk[1]) / (self.x[1] - self.x[0])
+        h = self.x[1] - self.x[0]
+        half = band * math.sqrt(vk)
+        width = int(math.ceil(2.0 * half / (slope * h))) + 3
+        ks_rows = np.flatnonzero(hk)
+        off = np.arange(width)
+        lk0 = -0.5 * math.log(2 * math.pi * vk)
+        li0 = -0.5 * math.log(2 * math.pi * vic)
+        for s in range(0, ks_rows.size, chunk):
+            rr = ks_rows[s:s + chunk]
+            k, i = kin[rr], ibs[rr]
+            lo = np.floor((k - half - mk[1]) / (slope * h)).astype(np.int64) - 1
+            idx = lo[:, None] + off[None, :]          # cell numbers 0 .. G - 1
+            ok = (idx >= 0) & (idx < G)
+            col = np.clip(idx, 0, G - 1) + 1          # columns of mk, mi and W
+            dk = k[:, None] - mk[col]
+            lp = -0.5 * dk * dk / vk + lk0
+            b = np.isfinite(i)
+            if b.any():
+                di = i[b, None] - mi[col[b]] - bi * dk[b]
+                lp[b] += -0.5 * di * di / vic + li0
+            lp = np.where(ok, lp, -np.inf)
+            # the atom at x = 0
+            d0 = k - mk[0]
+            a0 = -0.5 * d0 * d0 / vk + lk0
+            if b.any():
+                e0 = i[b] - mi[0] - bi * d0[b]
+                a0[b] += -0.5 * e0 * e0 / vic + li0
+            mx = np.maximum(lp.max(axis=1), a0)
+            e = np.exp(lp - mx[:, None])                # (rows, width)
+            f = np.einsum('rw,drw->dr', e, W[:, col]) + W[:, [0]] * np.exp(a0 - mx)[None, :]
+            out[:, rr] = np.log(np.maximum(f, 1e-300)) + mx[None, :]
+        only_i = np.flatnonzero(hi_ & ~hk)
+        for s in range(0, only_i.size, chunk):
+            rr = only_i[s:s + chunk]
+            di = ibs[rr, None] - mi[None, :]
+            lp = -0.5 * di * di / vi - 0.5 * math.log(2 * math.pi * vi)
             mx = lp.max(axis=1, keepdims=True)
-            f = np.exp(lp - mx) @ W.T                 # (rows, D)
-            out[:, sl] = (np.log(np.maximum(f, 1e-300)) + mx).T
+            f = np.exp(lp - mx) @ W.T
+            out[:, rr] = (np.log(np.maximum(f, 1e-300)) + mx).T
         out -= np.log(self.p_listed(nu, lib))[:, None]
         return out
+
+    def _component_loglik_full(self, stats_, nu, lib):
+        """`component_loglik` summing over every cell (reference for the tests)."""
+        kin = np.asarray(stats_.get('kinship'), dtype=float).reshape(-1)
+        n = kin.size
+        i0 = stats_.get('ibs0')
+        ibs = np.full(n, np.nan) if i0 is None else np.asarray(i0, dtype=float).reshape(-1)
+        st, cov = self._noise(lib, nu)
+        qk, qi = st.index('kinship'), st.index('ibs0')
+        vk, vi, ck = cov[qk, qk], cov[qi, qi], cov[qk, qi]
+        bi = ck / vk
+        vic = max(vi - bi * ck, 1e-300)
+        mk, mi = self._means(nu)
+        W = np.column_stack([self.p0, self.mass])
+        lp = np.zeros((n, mk.size))
+        hk, hi_ = np.isfinite(kin), np.isfinite(ibs)
+        dk = kin[hk, None] - mk[None, :]
+        lp[hk] += -0.5 * dk * dk / vk - 0.5 * math.log(2 * math.pi * vk)
+        both = hi_[hk]
+        di = ibs[hk][both, None] - mi[None, :] - bi * dk[both]
+        lp[np.flatnonzero(hk)[both]] += -0.5 * di * di / vic - 0.5 * math.log(2 * math.pi * vic)
+        oi = hi_ & ~hk
+        di = ibs[oi, None] - mi[None, :]
+        lp[oi] += -0.5 * di * di / vi - 0.5 * math.log(2 * math.pi * vi)
+        mx = lp.max(axis=1, keepdims=True)
+        f = np.exp(lp - mx) @ W.T
+        return (np.log(np.maximum(f, 1e-300)) + mx).T - np.log(self.p_listed(nu, lib))[:, None]
 
     def loglik(self, stats_, nu, lib):
         """(n,) log density of the class, $\\log \\sum_d v_d f_d(t) / \\pi_d$."""

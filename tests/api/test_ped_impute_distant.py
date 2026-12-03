@@ -100,6 +100,18 @@ def test_kinship_distant_is_conditioned_on_listing():
     kd2 = kd.fit(hi, np.ones(50), nu, lib)
     assert kd2.weights[0] >= kd.weights[0]
     assert abs(sum(kd2.weights) - 1.0) < 1e-9
+    # the band of cells around each estimate gives the full sum wherever it matters
+    rng = np.random.default_rng(3)
+    kin = rng.uniform(0.02, 0.09, 300)
+    st = {'kinship': kin, 'ibs0': nu['ibs0_scale'] * (1 - 4 * kin) + rng.normal(0, 3e-4, 300)}
+    st['ibs0'][:20] = np.nan
+    st['kinship'][20:30] = np.nan
+    for scale in (1.0, 5.0):
+        nu2 = dict(nu, noise_scale=nu['noise_scale'] * scale)
+        a = kd.component_loglik(st, nu2, lib)
+        b = kd._component_loglik_full(st, nu2, lib)
+        near = b > b.max(axis=0, keepdims=True) - 30
+        assert np.allclose(a[near], b[near], rtol=0, atol=1e-6)
 
 
 def _king_input(rng, n_close=150, n_dist=150, rule='degree<=4'):

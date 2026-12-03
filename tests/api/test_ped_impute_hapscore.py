@@ -176,6 +176,75 @@ def test_unphased_segments_add_nothing():
     assert all(h.multiway['hap'] == 0.0 for h in got.hypotheses)
 
 
+# ---- the single-relative phase term in the side model (hapseq) ------------------------------
+
+def _evidence(seg, switch_per_cm=0.0):
+    res, L2, b, mw = make_case([1, 0, 1], [1990, NAN, NAN], [(0, 1, SECOND), (0, 2, SECOND)], seg)
+    mw.params = MW.MultiwayParams(terms=('side', 'hapseq'), switch_per_cm=switch_per_cm)
+    return mw.block(L2, b)
+
+
+def test_side_and_hapseq_are_one_likelihood():
+    """Person 0 and two relatives on one side: the side term plus each relative's own sided
+    likelihood is the joint likelihood of all their phase observations (each observation
+    enters once), with switch errors and a change of index where two pieces abut."""
+    seg = []
+    for c in range(1, 11):
+        seg += [(0, 1, 0, 0, c, 10.0, 40.0), (0, 1, 1, 0, c, 40.0, 60.0), (0, 2, 0, 0, c, 70.0, 120.0)]
+    for rho in (0.0, 0.01):
+        ev = _evidence(seg, rho)
+        o1, o2 = ev.observations(0, 1), ev.observations(0, 2)
+        joint = 0.0
+        for ch in np.unique(o1[0]):
+            k1, k2 = o1[0] == ch, o2[0] == ch
+            st, en, h = (np.r_[o1[q][k1], o2[q][k2]] for q in (1, 2, 3))
+            who = np.r_[np.zeros(k1.sum(), int), np.ones(k2.sum(), int)]
+            o = np.lexsort((en, st))
+            same = np.r_[True, who[o][1:] == who[o][:-1]]
+            joint += MW._forward(st[o], en[o], h[o][None, :], same, ev.p.seg_error, rho, rho,
+                                 rho + ev.p.mosaic_per_cm, ev.p.overlap_tol_cm)[0]
+        got = ev._side_term(0, [(1, 0), (2, 0)], []) + ev.seq_loglik(0, 1, 'sided') + \
+            ev.seq_loglik(0, 2, 'sided')
+        assert abs(got - joint) < 1e-9, (rho, got, joint)
+
+
+def test_hapseq_views():
+    """One long run per chromosome is what a sided relative shows (no crossover inside it);
+    runs whose index changes where they abut are crossovers of the person's own line (an
+    ancestor's view), which only a switch error explains for a sided relative."""
+    one = [(0, 1, 0, 0, c, 0.0, 100.0) for c in range(1, 11)]
+    mix = [x for c in range(1, 11) for x in ((0, 1, 0, 0, c, 0.0, 40.0), (0, 1, 1, 0, c, 40.0, 70.0))]
+    ev = _evidence(one)
+    assert ev.seq_loglik(0, 1, 'sided') > ev.seq_loglik(0, 1, 'sibling') > \
+        ev.seq_loglik(0, 1, 'ancestor')
+    # exp(lambda * length) per run: 1 per chromosome for the ancestor's view
+    assert abs(ev.seq_loglik(0, 1, 'sided') - ev.seq_loglik(0, 1, 'ancestor') - 10.0) < 1e-9
+    lr = {}
+    for rho in (0.0, 0.01, 0.04):
+        ev = _evidence(mix, rho)
+        lr[rho] = ev.seq_loglik(0, 1, 'ancestor') - ev.seq_loglik(0, 1, 'sided')
+    assert lr[0.0] > 10 and lr[0.0] > lr[0.01] > lr[0.04]   # switch errors weaken it
+
+
+def test_hapseq_separates_half_sibling_from_grandparent():
+    out = {}
+    for hy in ('one', 'mix'):
+        res, L2, b, mw = _hs_or_gp_case(hy)
+        mw.params = MW.MultiwayParams(terms=('hapseq',))
+        wide = Se.search_block(L2, res, b, delta=MW.DEFAULT_SEARCH_DELTA)
+        base = MW.rescore_block(L2, res, wide, None)
+        got = MW.rescore_block(L2, res, wide, mw.block(L2, b))
+        r = int(np.flatnonzero(((res.data.row1 == 0) & (res.data.row2 == 1)))[0])
+        k_hs = res.codes.index(HS)
+        older = [res.codes.index(c) for c in ('u2v0a1', 'u2v1a2')]
+        out[hy] = (base.pair_post[r][k_hs], got.pair_post[r][k_hs], got.pair_post[r][older].sum())
+        from falconer.ped_impute import types as T
+        d2 = [q for q, c in enumerate(res.codes) if T.get_type(c).degree == 2]
+        assert abs(base.pair_post[r][d2].sum() - got.pair_post[r][d2].sum()) < 1e-3
+    assert out['one'][1] > max(0.9, out['one'][0])
+    assert out['mix'][1] < 0.01 and out['mix'][2] > 0.95
+
+
 if __name__ == '__main__':
     for name, f in sorted(globals().items()):
         if name.startswith('test_'):

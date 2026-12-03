@@ -133,6 +133,8 @@ SUITE = (('rm', ('base', 'miss_r01', 'miss_r05', 'miss_r10', 'miss_b05', 'ped_tr
 BEST_PC = ['observed', 'snipar_pc:backup=false', 'glaive:mean=pc', 'lin_FS', 'lin_eq2', 'lin_eq3',
            'lin_eq4', 'uaf_pc', 'af_pc']
 CAPS = (10, 20, 50)
+# HB-4: the tempering of snipar_lin's Gaussian message (0.8, the default, is `snipar_lin`)
+KAPPAS = (0.4, 0.5, 0.6, 0.7, 0.9, 1.0)
 LIN = [('lin_FS', 'lin_FS')] + [('lin_eq%d' % k, 'lin_eq%d' % k) for k in (1, 2, 3, 4)] + \
       [('lin_leq%d' % k, 'lin_leq%d' % k) for k in (1, 2, 3, 4)]
 METHODS = ([('observed', 'observed', {}), ('af_pop', 'af_pop', {}), ('uaf_pop', 'uaf_pop', {}),
@@ -152,11 +154,24 @@ METHODS = ([('observed', 'observed', {}), ('af_pop', 'af_pop', {}), ('uaf_pop', 
            + [('glaive[cap%d]' % k, 'glaive:max_relatives=%d' % k, {}) for k in CAPS]
            + [('glaive[nocap]', 'glaive:max_relatives=none', {}),
               ('glaive[deg4]', 'glaive:degree=4', {}),
-              ('glaive[deg4-nocap]', 'glaive:degree=4,max_relatives=none', {})])
+              ('glaive[deg4-nocap]', 'glaive:degree=4,max_relatives=none', {})]
+           # HB-4: snipar_lin (snipar with the relatives' prior), the proband-level cascade
+           # `best_proband` against the allele-level `best`, and snipar_lin's options: missing
+           # calls filled with the mean instead of left out, phased input, snipar's IBD HMM,
+           # and the kappa grid of the recalibration
+           + [('snipar_lin', 'snipar_lin', {'ibd': 'true'}),
+              ('snipar_lin[phased]', 'snipar_lin', {'ibd': 'true', 'phased': True}),
+              ('best_proband', 'best_proband', {'ibd': 'true'}),
+              ('snipar_lin[fill]', 'snipar_lin:missing=fill', {'ibd': 'true'}),
+              ('snipar_lin[infer]', 'snipar_lin', {'ibd': 'infer'})]
+           + [('snipar_lin[k%.2f]' % k, 'snipar_lin:kappa=%g' % k, {'ibd': 'true'})
+              for k in KAPPAS])
 # run only when named in --methods: snipar's IBD HMM costs minutes even at the small size; the
-# neighborhood caps are for the dense cohort
+# neighborhood caps are for the dense cohort; the kappa grid and missing=fill are for HB-4
 OPT_IN = (('snipar[infer]',) + tuple('glaive[cap%d]' % k for k in CAPS)
-          + ('glaive[nocap]', 'glaive[deg4]', 'glaive[deg4-nocap]'))
+          + ('glaive[nocap]', 'glaive[deg4]', 'glaive[deg4-nocap]')
+          + ('snipar_lin[fill]', 'snipar_lin[infer]')
+          + tuple('snipar_lin[k%.2f]' % k for k in KAPPAS))
 # pedigree-error variants: the methods that read the graph's relationships
 S5_METHODS = ('uaf_pop', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq2[blup]', 'lin_leq3[blup]',
               'lin_leq3[equal]', 'glaive', 'snipar', 'best')
@@ -166,7 +181,10 @@ S5_METHODS = ('uaf_pop', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq2[blup]', 'lin_
 DOWNSTREAM = ('observed', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq2[blup]',
               'lin_eq2[equal]', 'lin_leq3[blup]', 'lin_leq3[equal]', 'glaive', 'glaive[pc]',
               'snipar', 'snipar[backup]', 'snipar_pc', 'snipar[phased]', 'best', 'best[pc]',
-              'best_pc')
+              'best_pc', 'snipar_lin', 'snipar_lin[phased]', 'best_proband')
+# HB-4: methods scored for the cross-family error covariance (cousins' nuclear families)
+XFAM = ('glaive', 'snipar', 'snipar[backup]', 'snipar[phased]', 'snipar_lin',
+        'snipar_lin[phased]', 'best', 'best_proband')
 
 
 # ---- helpers -------------------------------------------------------------------------------------
@@ -351,6 +369,124 @@ def config_classes(fam, rows):
     return out.astype(str)
 
 
+# HB-4: relative availability of a latent parent, strongest first: both of her parents (the
+# children's grandparents) genotyped, one of them, two or more of her full sibs (the children's
+# aunts and uncles), one, a child of a full sib (the children's first cousin), another relative
+# within degree 3 (a half sib, a grandparent's sib, ...), none
+SIDE_LABELS = ('2gp', 'gp', '2aunt', 'aunt', 'cousin', 'other', 'none')
+SNIPAR_CLASSES = ('parent', 'sibs2+', 'sib1')
+
+
+def theta_u(r2):
+    r"""The share of an unobserved parental allele's error variance a relatives' prior removes,
+    $\theta_u=R_p^2/(2-R_p^2)$ (design hybrid_design.md 6.1); 0 for a side without relatives."""
+    r2 = np.nan_to_num(np.asarray(r2, dtype=np.float64))
+    return r2 / (2.0 - r2)
+
+
+def relative_classes(fam, rows, cls):
+    r"""Relative availability of the latent parents of the probands snipar covers (classes
+    `parent`, `sibs2+`, `sib1`): (relcls (n,) str, pred (n,), r2 (n, 2)).
+
+    relcls is '<nuclear class>|<label>' with label '<side label>:missing' for a one-parent
+    family (the missing parent's relatives), and for no genotyped parent '<strongest side
+    label>:both' (each latent parent has some relative), ':one' (one of them has) or 'none';
+    '' for probands snipar does not cover.  r2 is each side's $R_p^2$ from the relatives-only
+    message (`_messages.message_plan`, degree 3, as snipar_lin builds it; NaN for a genotyped
+    side).  pred is the design's analytic share of snipar's error a relatives' prior removes
+    (hybrid_design.md 6.1): $\theta_u$ of the missing parent in a one-parent family, the mean
+    of the two sides' $\theta_u$ with no genotyped parent."""
+    from falconer.fam_impute._messages import message_plan
+    rows = np.asarray(rows, dtype=np.int64)
+    n = rows.size
+    relcls = np.full(n, '', dtype=object)
+    pred = np.full(n, np.nan)
+    r2 = np.full((n, 2), np.nan)
+    pp = fam.parents_of(rows)
+    snip = np.isin(cls, SNIPAR_CLASSES) & (pp.couple >= 0)
+    if not snip.any():
+        return relcls.astype(str), pred, r2
+    couples, inv = np.unique(pp.couple[snip], return_inverse=True)
+    mp = message_plan(fam, couples, degree=3)
+    r2[snip] = np.asarray(mp.r2, dtype=np.float64)[inv]
+    cp = fam.couples()
+    gen = fam.genotyped
+    mo, fa = fam.mother, fam.father
+    gk = np.flatnonzero(gen)
+    ngk = np.zeros(fam.n_nodes, dtype=np.int64)            # genotyped children of each node
+    np.add.at(ngk, mo[gk][mo[gk] >= 0], 1)
+    np.add.at(ngk, fa[gk][fa[gk] >= 0], 1)
+    memo = {}
+
+    def side(p, r2p):
+        if p in memo:
+            return memo[p]
+        n_gp = int(mo[p] >= 0 and gen[mo[p]]) + int(fa[p] >= 0 and gen[fa[p]])
+        n_aunt = n_cous = 0
+        c = cp.of_node[p]
+        if c >= 0:
+            sibs = cp.children_of(int(c))
+            sibs = sibs[sibs != p]
+            n_aunt = int(gen[sibs].sum())
+            n_cous = int(ngk[sibs].sum())
+        lab = ('2gp' if n_gp == 2 else 'gp' if n_gp == 1 else '2aunt' if n_aunt >= 2
+               else 'aunt' if n_aunt == 1 else 'cousin' if n_cous else
+               'other' if np.nan_to_num(r2p) > 1e-12 else 'none')
+        memo[p] = lab
+        return lab
+
+    tu = theta_u(r2)
+    for i in np.flatnonzero(snip):
+        st = pp.status[i]
+        nuc = cls[i]
+        if (st == 0).sum() == 1:                                # one genotyped parent
+            s = 0 if st[0] == 1 else 1
+            p = pp.mother[i] if s == 0 else pp.father[i]
+            lab = side(int(p), r2[i, s]) + ':missing'
+            pred[i] = tu[i, s]
+        else:
+            lm = side(int(pp.mother[i]), r2[i, 0])
+            lf = side(int(pp.father[i]), r2[i, 1])
+            k = min(SIDE_LABELS.index(lm), SIDE_LABELS.index(lf))
+            n_with = (lm != 'none') + (lf != 'none')
+            lab = ('none' if n_with == 0 else
+                   SIDE_LABELS[k] + (':both' if n_with == 2 else ':one'))
+            pred[i] = 0.5 * (tu[i, 0] + tu[i, 1])
+        relcls[i] = '%s|%s' % (nuc, lab)
+    return relcls.astype(str), pred, r2
+
+
+def cousin_pairs(fam, rows, max_pairs=4000, seed=0):
+    """(k, 2) pairs of proband rows in different nuclear families whose latent parents are full
+    sibs (the probands are first cousins through two latent parents): the pairs whose families
+    snipar-type methods impute without each other's data (task F5's cross-family term)."""
+    rows = np.asarray(rows, dtype=np.int64)
+    pp = fam.parents_of(rows)
+    cp = fam.couples()
+    gen = fam.genotyped
+    by = {}
+    for i in range(rows.size):
+        if pp.couple[i] < 0:
+            continue
+        for par in (pp.mother[i], pp.father[i]):
+            if par < 0 or gen[par]:
+                continue
+            g = cp.of_node[par]
+            if g >= 0:
+                by.setdefault(int(g), []).append((int(rows[i]), int(par), int(pp.couple[i])))
+    pairs = []
+    for lst in by.values():
+        for a in range(len(lst)):
+            for b in range(a + 1, len(lst)):
+                if lst[a][1] != lst[b][1] and lst[a][2] != lst[b][2]:
+                    pairs.append((lst[a][0], lst[b][0]))
+    pairs = np.unique(np.sort(np.asarray(pairs, dtype=np.int64).reshape(-1, 2), axis=1), axis=0)
+    if pairs.shape[0] > max_pairs:
+        rng = np.random.default_rng(seed)
+        pairs = pairs[np.sort(rng.choice(pairs.shape[0], max_pairs, replace=False))]
+    return pairs
+
+
 # ---- unrelated fit set for the PC mean ------------------------------------------------------------
 
 def unrelated_set(fam, n_rows, max_degree=3, seed=0):
@@ -490,6 +626,15 @@ class Truth:
         rows = np.flatnonzero(self.has)
         self.cls[rows] = config_classes(fam_true, rows)
         self.cls = self.cls.astype(str)
+        # HB-4: relative availability of the latent parents (snipar's classes only), the
+        # design's predicted share of snipar's error removed, and cousins' family pairs
+        self.relcls = np.full(n, '', dtype=object)
+        self.pred = np.full(n, np.nan)
+        self.r2rel = np.full((n, 2), np.nan)
+        rc, pr, r2 = relative_classes(fam_true, rows, self.cls[rows])
+        self.relcls[rows], self.pred[rows], self.r2rel[rows] = rc, pr, r2
+        self.relcls = self.relcls.astype(str)
+        self.xpairs = cousin_pairs(fam_true, rows)
         m = self.p.size
         rng = np.random.default_rng(12345)
         B = np.zeros((m, 1 + N_RANDOM_EFFECTS))
@@ -602,6 +747,26 @@ def _pooled(acc, idx):
                 slope=c / vu if vu > tiny else np.nan)
 
 
+def rel_groups(relcls):
+    """HB-4's relative-availability groups over all rows: 'rel:<nuclear>|<label>' for each
+    class present, 'rel:<nuclear>|any' and 'rel:<nuclear>|none' (some relative or none), and
+    'rel:all|any', 'rel:all|none' over snipar's three nuclear classes."""
+    out = []
+    lab = np.char.partition(relcls.astype(str), '|')[:, 2]
+    nuc = np.char.partition(relcls.astype(str), '|')[:, 0]
+    has = relcls != ''
+    for v in sorted(set(relcls[has].tolist())):
+        out.append(('rel:' + v, relcls == v))
+    seen = {name for name, _ in out}
+    for c in SNIPAR_CLASSES + ('all',):
+        sel = has & ((nuc == c) if c != 'all' else True)
+        for name, s in (('rel:%s|any' % c, sel & (lab != 'none')),
+                        ('rel:%s|none' % c, sel & (lab == 'none'))):
+            if name not in seen:
+                out.append((name, s))
+    return out
+
+
 def accuracy_rows(pp, truth, uaf_see, emit):
     """Accuracy and calibration rows by class (and 'all', 'affected')."""
     acc = pp['acc']
@@ -611,6 +776,9 @@ def accuracy_rows(pp, truth, uaf_see, emit):
     if truth.affected is not None:
         groups.append(('affected', np.isin(pp['rows'], truth.affected)))
     n_class = {c: int((truth.cls == c).sum()) for c in CLASSES}
+    for name, sel in rel_groups(truth.relcls):
+        groups.append((name, sel[pp['rows']]))
+        n_class[name] = int(sel.sum())
     n_class['all'] = int(truth.has.sum())
     if truth.affected is not None:
         n_class['affected'] = int(truth.affected.size)
@@ -858,6 +1026,44 @@ def rdr_rows(res, pp, truth, emit, cache, threads):
             emit('all', 'rdr_corr_from_' + pc, 1.0)
 
 
+def xfam_rows(res, pp, truth, emit):
+    r"""The cross-family term that $\hat R_{pp}$ misses (task F5; hybrid_design.md 5), on pairs
+    of first cousins' nuclear families (`cousin_pairs`): over the pairs and valid SNPs, in
+    $\sigma^2$ units on the mean-parent scale, the true covariance $E[T_tT_u]$, the imputed
+    one $E[\hat T_t\hat T_u]$, their difference (what RDR's $R_{pp}$ misses between the
+    families) and the error covariance $E[e_te_u]$, $e=\hat T-T$; centered at the population
+    mean 2p."""
+    pr = truth.xpairs
+    if pr.shape[0] < 20:
+        return
+    pos = {int(r): i for i, r in enumerate(pp['rows'])}
+    keep = np.asarray([a in pos and b in pos for a, b in pr], dtype=bool)
+    pr = pr[keep]
+    if pr.shape[0] < 20:
+        return
+    vc = truth.vcols
+    mu, s2 = 4 * truth.p[vc], 2 * truth.sig[vc]
+    acc = np.zeros(5)                                  # n, tt, uu, ee, cells
+    for a in range(0, pr.shape[0], 500):
+        q = pr[a:a + 500]
+        la = np.asarray([pos[int(r)] for r in q[:, 0]])
+        lb = np.asarray([pos[int(r)] for r in q[:, 1]])
+        Ua = (np.asarray(res.par_sum[pp['sel'][la]], dtype=np.float64)[:, vc] - mu) / s2
+        Ub = (np.asarray(res.par_sum[pp['sel'][lb]], dtype=np.float64)[:, vc] - mu) / s2
+        Ta = (truth.S[q[:, 0]][:, vc].astype(np.float64) - mu) / s2
+        Tb = (truth.S[q[:, 1]][:, vc].astype(np.float64) - mu) / s2
+        fin = np.isfinite(Ua) & np.isfinite(Ub)
+        z = lambda x: np.where(fin, x, 0.0)            # noqa: E731
+        acc += (fin.sum(), (z(Ta) * z(Tb)).sum(), (z(Ua) * z(Ub)).sum(),
+                (z(Ua - Ta) * z(Ub - Tb)).sum(), 0)
+    N = max(acc[0], 1)
+    emit('all', 'xfam_n_pairs', pr.shape[0])
+    emit('all', 'xfam_true', acc[1] / N)
+    emit('all', 'xfam_imputed', acc[2] / N)
+    emit('all', 'xfam_missed', (acc[1] - acc[2]) / N)
+    emit('all', 'xfam_errcov', acc[3] / N)
+
+
 def trio_rows(res, pp, truth, emit, cache, threads):
     """Trio GWAS at the causal sites with the method's parental sums against the true parents:
     slopes of the direct and parental estimates on the true direct (beta) and parental (delta)
@@ -956,6 +1162,17 @@ def run_variant(sim, pop_key, variant, size, seed, threads, methods, log):
                    betas=truth.B)
     t_setup = time.time() - t0
     emitter('setup', '', '')('all', 'seconds', t_setup)
+    # HB-4: the relative-availability classes (method-free): probands, the messages' mean R^2
+    # of the latent sides, and the design's predicted share of snipar's error removed
+    emc = emitter('classes', '', '')
+    for name, sel in rel_groups(truth.relcls):
+        emc(name, 'n_probands', int(sel.sum()))
+        if sel.any():
+            emc(name, 'pred_removed', float(np.mean(truth.pred[sel])))
+            r2s = truth.r2rel[sel]
+            if np.isfinite(r2s).any():
+                emc(name, 'r2_msg_mean', float(np.nanmean(r2s)))
+    emc('all', 'xfam_n_pairs', truth.xpairs.shape[0])
     # the PC mean model, fitted once on its default fit set (genotyped people unrelated beyond
     # degree 3, task F1; BEN-1 passed its own greedy set, `unrelated_set`)
     pcm = None
@@ -1025,6 +1242,8 @@ def run_variant(sim, pop_key, variant, size, seed, threads, methods, log):
             except Exception as e:                               # noqa: BLE001
                 log('%-22s downstream ERROR %r' % (lab, e))
                 log(traceback.format_exc(limit=3))
+        if V['scenario'] != 'S5' and lab in XFAM:
+            xfam_rows(res, pp, truth, emit)
         # glaive's solver choice (FI-7): neighborhood sizes and how many sets the cap cut
         for dk, dv in (res.diagnostics or {}).items():
             if isinstance(dv, dict) and 'max_neighborhood_obs' in dv:
@@ -1032,6 +1251,24 @@ def run_variant(sim, pop_key, variant, size, seed, threads, methods, log):
                            'max_group_obs', 'pcov_two_set_pairs'):
                     if kk in dv:
                         emit('diag:' + str(dk), kk, dv[kk])
+        # snipar_lin (HB-4): couples whose prior is not Hardy-Weinberg; core mismatches; the
+        # cascade's per-SNP fills
+        for dk, dv in (res.diagnostics or {}).items():
+            if isinstance(dv, dict) and isinstance(dv.get('relatives'), dict):
+                rr = dv['relatives']
+                for kk in ('n_targets', 'n_with_relatives', 'n_sides_with_relatives', 'r2_mean'):
+                    if kk in rr:
+                        emit('diag:' + str(dk), kk, rr[kk])
+                pc_ = dv.get('pcov')
+                if isinstance(pc_, dict) and 'mismatch_cells' in pc_:
+                    emit('diag:' + str(dk), 'mismatch_cells', pc_['mismatch_cells'])
+        cf = (res.diagnostics or {}).get('cascade_fill')
+        if isinstance(cf, (int, float, np.integer, np.floating)):
+            emit('diag:cascade', 'fill_cells', cf)
+        elif isinstance(cf, dict):
+            for kk, vv in cf.items():
+                if isinstance(vv, (int, float, np.integer, np.floating)):
+                    emit('diag:cascade', 'fill_' + str(kk), vv)
         src = dict(zip(*np.unique(np.asarray(res.source).astype(str), return_counts=True)))
         if lab.startswith('best'):
             for s_, c_ in src.items():

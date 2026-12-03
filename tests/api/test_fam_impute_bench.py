@@ -104,6 +104,39 @@ def test_pedigree_errors():
     assert aff.size >= 1 and set(aff) <= {1, 2, 3}
 
 
+def test_relative_classes_and_cousin_pairs():
+    """HB-4's relative availability and cousins' family pairs on a hand-built pedigree: the
+    mother's parents (one genotyped), her genotyped sister, the sister's genotyped child, a
+    latent father with no relatives, two genotyped children (a sib pair); and a second family
+    whose latent mother is a latent sister of the first latent father, so the two sibships are
+    first cousins through two latent parents."""
+    from falconer.fam_impute import FamilyGraph
+    # 0, 1 maternal grandparents (0 genotyped); 2 mother (latent); 3 aunt (genotyped);
+    # 4 father (latent, child of 10, 11); 5, 6 children; 7 aunt's spouse; 8 cousin;
+    # 9 father's sister (latent); 10, 11 paternal grandparents (latent); 12 her spouse;
+    # 13, 14 her children (genotyped)
+    mo = np.array([-1, -1, 0, 0, 10, 2, 2, -1, 3, 10, -1, -1, -1, 9, 9])
+    fa = np.array([-1, -1, 1, 1, 11, 4, 4, -1, 7, 11, -1, -1, -1, 12, 12])
+    row = np.array([0, -1, -1, 1, -1, 2, 3, -1, 4, -1, -1, -1, -1, 5, 6])
+    sex = np.array([0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1, 0, 1], dtype=np.int8)
+    fam = FamilyGraph.from_pedigree(mo, fa, row, sex)
+    rows = np.array([2, 3, 5, 6])
+    rc, pred, r2 = bench.relative_classes(fam, rows, np.array(['sib1'] * 4))
+    # the first sibship: the mother has a genotyped parent (and a sister and her child), the
+    # father his niece and nephew (the second sibship); the second sibship: the mother has the
+    # first sibship (her nephew and niece), the founder father nobody
+    assert rc[0] == rc[1] == 'sib1|gp:both', rc
+    assert rc[2] == rc[3] == 'sib1|cousin:one', rc
+    assert np.all(r2[:2] > 0) and np.all(r2[2:, 0] > 0) and np.allclose(r2[2:, 1], 0)
+    assert np.allclose(pred, 0.5 * (bench.theta_u(r2[:, 0]) + bench.theta_u(r2[:, 1])))
+    assert np.isclose(bench.theta_u(0.25), 1 / 7) and np.isclose(bench.theta_u(0.5), 1 / 3)
+    pr = bench.cousin_pairs(fam, np.array([0, 1, 2, 3, 4, 5, 6]))
+    assert {tuple(p) for p in pr} == {(2, 5), (2, 6), (3, 5), (3, 6)}, pr
+    groups = dict(bench.rel_groups(np.array(['sib1|gp:both', 'sib1|none', ''])))
+    assert groups['rel:sib1|any'].tolist() == [True, False, False]
+    assert groups['rel:all|none'].tolist() == [False, True, False]
+
+
 def test_tiny_run_end_to_end():
     try:
         bench._psgs()

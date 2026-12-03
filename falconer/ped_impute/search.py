@@ -499,7 +499,8 @@ class _Model:
         sp = res.params
         self._lr = {}
         for c in codes:
-            g = 'UN' if T.get_type(c).degree is None else 'd%d' % T.get_type(c).degree
+            # rate group as in `learn.group_of`: 'd{degree}', or the class itself ('UN', 'DS')
+            g = c if T.get_type(c).degree is None else 'd%d' % T.get_type(c).degree
             self._lr[c] = math.log(max(sp.rates.get(g, 1.0), 1e-300)) + \
                 math.log(sp.enrich.get(c, 1.0))
         self.family = sp.family
@@ -1170,7 +1171,7 @@ class Hypothesis:
 
 @dataclass
 class BlockResult:
-    """Layer-3 output for one block.
+    r"""Layer-3 output for one block.
 
     block       block id;  reps the people (rows) of its partition, in order
     hypotheses  kept pedigrees, most probable first

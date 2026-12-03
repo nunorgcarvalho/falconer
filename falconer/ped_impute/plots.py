@@ -43,10 +43,12 @@ def _plt():
 
 
 def degree_color(label):
-    """Viridis for degrees 1 to 9, gray for 'UN'."""
+    """Viridis for degrees 1 to 9, gray for 'UN', a light gray for the distant class 'DS'."""
     from matplotlib import cm
     if label == 'UN':
         return GRAY
+    if label == 'DS':
+        return '#b0b0b0'
     try:
         d = int(label)
     except ValueError:
@@ -74,7 +76,8 @@ def fig_reliability(ev, title=''):
                OKABE['blue'])]
     for l in labs:
         r = ev['degree_by_class'][l]
-        panels.append(('degree %s' % l if l != 'UN' else 'unrelated (UN)', r['reliability'],
+        panels.append(('unrelated (UN)' if l == 'UN' else 'distant (DS)' if l == 'DS'
+                       else 'degree %s' % l, r['reliability'],
                        r['ece'], degree_color(l)))
     for ax, (name, rel, ece, col) in zip(axs.ravel(), panels):
         ax.plot([0, 1], [0, 1], color='k', lw=0.8, ls='--')
@@ -234,7 +237,8 @@ def fig_em(history, title=''):
     groups = [g for g in history[-1]['rates']]
     for g in groups:
         r = np.array([h['rates'][g] for h in history])
-        axs[1].plot(r / r[-1], color=degree_color(g[1:]) if g != 'UN' else GRAY, label=g)
+        axs[1].plot(r / r[-1], color=degree_color(g if g in ('UN', 'DS') else g[1:]),
+                    label=g)
     axs[1].set_yscale('log')
     axs[1].axhline(1, color='k', lw=0.6)
     axs[1].set_xlabel('iteration')
@@ -295,7 +299,8 @@ def fig_landscape(res, max_points=40000, seed=0, title=''):
         axs[1].set_ylabel('listed pairs (shown)')
     from matplotlib.lines import Line2D
     axs[1].legend([Line2D([], [], marker='o', ls='', color=degree_color(l), ms=5) for l in dl],
-                  ['degree %s' % l if l != 'UN' else 'unrelated (UN)' for l in dl],
+                  ['unrelated (UN)' if l == 'UN' else 'distant (DS)' if l == 'DS'
+                   else 'degree %s' % l for l in dl],
                   frameon=False, fontsize=7, title='most probable', title_fontsize=7)
     fig.suptitle(('Relatedness landscape of the listed pairs (%d of %d shown). ' % (
         sel.size, n) + title).strip())
@@ -354,7 +359,8 @@ def fig_population(res, truth_deg=None, title=''):
 def _example_rows(res, truth_class, rng, deg_list=(1, 2, 3, 4, 5, 6)):
     """For each true degree, a typical pair (median entropy) and the most uncertain one."""
     ent = -(np.clip(res.post, 1e-300, 1) * np.log2(np.clip(res.post, 1e-300, 1))).sum(axis=1)
-    deg_true = np.array([(-1 if c in ('UN', 'CX') else T.get_type(c).degree) for c in truth_class])
+    deg_true = np.array([(-1 if c in ('UN', 'CX', 'DS') else T.get_type(c).degree)
+                         for c in truth_class])
     out = []
     for d in deg_list:
         m = np.flatnonzero(deg_true == d)

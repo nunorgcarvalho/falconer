@@ -46,7 +46,7 @@ TYPE_GROUPS = {'TW': ['u0v0a1'], 'PO': ['u1v0a1', 'u0v1a1'], 'FS': ['u1v1a2'],
                'HS': ['u1v1a1'], 'GP': ['u2v0a1', 'u0v2a1'], 'AV': ['u2v1a2', 'u1v2a2'],
                'DFC': ['u2v2a4'], '1C': ['u2v2a2'], 'HAV': ['u2v1a1', 'u1v2a1'],
                'GAV': ['u3v1a2', 'u1v3a2'], 'GGP': ['u3v0a1', 'u0v3a1'],
-               'deg4': ['deg4'], 'deg5': ['deg5'], 'deg6': ['deg6'], 'UN': ['UN']}
+               'deg4': ['deg4'], 'deg5': ['deg5'], 'deg6': ['deg6'], 'DS': ['DS'], 'UN': ['UN']}
 
 REL_BINS = np.array([0, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99,
                      1.0 + 1e-12])
@@ -86,23 +86,25 @@ def metrics(P, Y, labels):
             'ece_all': float(ece / pf.size), 'reliability': rel, 'counts': counts}
 
 
-def truth_classes(truth, d_max):
-    """The scored class of each listed pair's true type."""
-    return np.array([Pa.truth_class(c, d, d_max) for c, d in zip(truth['code'],
-                                                                  truth['degree'])])
+def truth_classes(truth, d_max, d_distant=None):
+    """The scored class of each listed pair's true type (`pairs.truth_class`)."""
+    return np.array([Pa.truth_class(c, d, d_max, d_distant)
+                     for c, d in zip(truth['code'], truth['degree'])], dtype=object)
 
 
-def scored_truth(truth, d_max):
+def scored_truth(truth, d_max, d_distant=None):
     """`truth_classes` with complex ('CX') pairs assigned by their pedigree kinship: degree
-    4 to `d_max` to that degree class, anything more distant to 'UN', and a close complex
-    pair left as 'CX' (not scored).  An object array, so that a class longer than the
-    codes of a small input is not truncated."""
-    tc = truth_classes(truth, d_max).astype(object)
+    4 to `d_max` to that degree class, `d_max` + 1 to `d_distant` to 'DS' (when given),
+    anything more distant to 'UN', and a close complex pair left as 'CX' (not scored).  An
+    object array, so that a class longer than the codes of a small input is not
+    truncated."""
+    tc = truth_classes(truth, d_max, d_distant).astype(object)
     kin = np.asarray(truth['kinship'])
     for q in np.flatnonzero(tc == 'CX'):
         d = T.degree_of_kinship(kin[q])
         if d is None or d > d_max:
-            tc[q] = 'UN'
+            tc[q] = 'DS' if d is not None and d_distant is not None and d <= d_distant \
+                else 'UN'
         elif d >= 4:
             tc[q] = T.degree_class(d)
     return tc
@@ -132,7 +134,7 @@ def oracle_ages(res, truth, d_max):
 def evaluate(res, truth, d_max):
     codes = res.codes
     col = {c: q for q, c in enumerate(codes)}
-    tc = scored_truth(truth, d_max)
+    tc = scored_truth(truth, d_max, getattr(res, 'd_distant', None))
     keep = np.array([c in col for c in tc])
     out = {'n_pairs': int(tc.size), 'n_close_complex_excluded': int((~keep).sum())}
     Pm = res.post[keep]
@@ -143,7 +145,8 @@ def evaluate(res, truth, d_max):
     out['type_confusion'] = confusion(Pm, Y, labels)
     D, dl = res.degree_probs()
     deg = T.degree_array(codes)
-    ydeg = np.array([dl.index('UN') if deg[y] < 0 else dl.index(str(deg[y])) for y in Y])
+    dlab = Pa.degree_labels(codes)
+    ydeg = np.array([dl.index(dlab[y]) for y in Y])
     out['degree'] = metrics(D[keep], ydeg, dl)
     out['degree_by_class'] = reliability_by_class(D[keep], ydeg, dl)
     out['degree_confusion'] = confusion(D[keep], ydeg, dl)
@@ -254,12 +257,12 @@ def mix(P, Q, eps):
 def within_degree(P_type, P_degree, codes):
     """The posterior that takes each pair's degree from `P_degree` and the split of a degree
     into its types from `P_type`: $P(R) = P_{\\text{degree}}(d(R))\\,
-    P_{\\text{type}}(R \\mid d(R))$, with 'UN' a degree of its own.  Where `P_type` gives a
-    degree no mass, the split of `P_degree` is kept.  With `P_type` the pedigree layer and
-    `P_degree` layer 1 it isolates what the pedigree layer adds by resolving types within a
+    P_{\\text{type}}(R \\mid d(R))$, with 'DS' and 'UN' degrees of their own. Where `P_type`
+    gives a degree no mass, the split of `P_degree` is kept. With `P_type` the pedigree layer
+    and `P_degree` layer 1 it isolates what the pedigree layer adds by resolving types within a
     degree."""
     P_type, P_degree = np.asarray(P_type, float), np.asarray(P_degree, float)
-    deg = T.degree_array(codes)
+    deg = Pa.degree_labels(codes)
     out = np.empty_like(P_type)
     for d in np.unique(deg):
         k = deg == d
@@ -316,7 +319,7 @@ def compare_layers(posts, Y, codes, groups=None, floor=1e-300):
     Y = np.asarray(Y, dtype=np.int64)
     n = Y.size
     labels = [T.label(c) for c in codes]
-    deg = T.degree_array(codes)
+    deg = Pa.degree_labels(codes).astype(str)
     gy = _group_of([codes[y] for y in Y], groups)
     ar = np.arange(n)
     dsame = deg[None, :] == deg[Y][:, None]          # (n, K) types of the true degree
@@ -332,13 +335,12 @@ def compare_layers(posts, Y, codes, groups=None, floor=1e-300):
         out['overall'][name] = {k: v for k, v in metrics(P, Y, labels).items()
                                 if k != 'reliability'}
         out['overall'][name]['log_score_clip'] = float(np.log(np.clip(pt, floor, 1.0)).mean())
-        ds = sorted(set(deg[deg >= 0].tolist()))
-        dl = [str(d) for d in ds] + ['UN']
+        dlab = Pa.degree_labels(codes)
+        dl = Pa.degree_label_order(dlab)
         D = np.zeros((n, len(dl)))
-        for k, d in enumerate(ds):
-            D[:, k] = P[:, deg == d].sum(axis=1)
-        D[:, -1] = P[:, deg < 0].sum(axis=1)
-        yd = np.array([dl.index('UN') if deg[y] < 0 else dl.index(str(deg[y])) for y in Y])
+        for k, g in enumerate(dl):
+            D[:, k] = P[:, dlab == g].sum(axis=1)
+        yd = np.array([dl.index(dlab[y]) for y in Y])
         out['degree'][name] = {k: v for k, v in metrics(D, yd, dl).items()
                                if k != 'reliability'}
         out['degree'][name]['log_score_clip'] = float(np.log(np.clip(D[ar, yd], floor,

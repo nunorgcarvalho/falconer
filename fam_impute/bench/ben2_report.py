@@ -58,8 +58,11 @@ def _fmt_ms(m, s, fmt='%.3f'):
 
 
 def _order(p, order):
-    keep = [m for m in order if m in p.index] + [m for m in p.index if m not in order]
-    return p.loc[keep]
+    """Rows in the given method order (by the first index level for a MultiIndex)."""
+    lev = p.index.get_level_values(0)
+    rank = {m: i for i, m in enumerate(order)}
+    key = np.array([rank.get(m, len(order)) for m in lev])
+    return p.iloc[np.argsort(key, kind='stable')]
 
 
 ACC = ['uaf_pop', 'uaf_pc', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq2[equal]', 'lin_leq3[blup]',
@@ -182,12 +185,22 @@ def _pc_tables(PC, sec):
     import pandas as pd
     e = PC[(PC.estimator == 'he_exp') & PC.metric.isin(COMPS)].copy()
     e['bias'] = e.value - e.metric.map(TRUE_THETA)
+    # structure effect: the oracle (true parents) against the simulated truth
+    o = e[e.method == 'true']
+    g = o.groupby(['pop', 'covar', 'pheno', 'metric'])['bias']
+    sec('Structure effect: expected HE bias with the TRUE parents (estimate - truth), '
+        'mean (SD) over seeds', _fmt_ms(g.mean().unstack('metric'), g.std().unstack('metric')))
+    # imputation effect: method minus the oracle, same seed, covariates and phenotype model
+    ref = o.set_index(['pop', 'seed', 'covar', 'pheno', 'metric'])['value']
+    e = e[e.method != 'true'].copy()
+    e['imp'] = e.value - ref.reindex(pd.MultiIndex.from_frame(
+        e[['pop', 'seed', 'covar', 'pheno', 'metric']])).values
     for pop in sorted(e['pop'].unique()):
         d = e[e['pop'] == pop]
-        g = d.groupby(['method', 'fit', 'covar', 'pheno', 'metric'])['bias']
+        g = d.groupby(['method', 'fit', 'covar', 'pheno', 'metric'])['imp']
         t = g.mean().unstack(['covar', 'pheno', 'metric'])
-        sec('%s: expected HE bias (estimate - truth) given the genotypes, mean over seeds'
-            % pop, _order(t.round(3), PCM))
+        sec('%s: imputation effect = expected HE estimate with the method minus with the true '
+            'parents, mean over %d seeds' % (pop, d.seed.nunique()), _order(t.round(3), PCM))
     r = PC[PC.estimator.isin(['he', 'reml']) & PC.metric.isin(COMPS)]
     g = r.groupby(['pop', 'method', 'fit', 'covar', 'pheno', 'estimator', 'metric'])['value']
     t = pd.concat({'mean': g.mean(), 'sd': g.std()}, axis=1).unstack('metric')
@@ -237,30 +250,47 @@ def _figures(work, out, G, D, PC):
     if PC is not None:
         e = PC[(PC.estimator == 'he_exp') & (PC.metric == 'v_p') & (PC.fit == 'uncorr')]
         pops = [p for p in ('bn05', 'mig05', 'bn05_sparse', 'mig05_sparse') if p in set(e['pop'])]
-        meths = [m for m in PCM if m in set(e.method)]
+        meths = [m for m in PCM if m in set(e.method) and m != 'true']
         combos = [('none', 'P0'), ('none', 'P1'), ('pcs', 'P0'), ('pcs', 'P1')]
         labs = ['no PCs, no stratification', 'no PCs, stratified environment',
                 '10 PCs, no stratification', '10 PCs, stratified environment']
+        # structure effect: the oracle's bias
+        fig, ax = plt.subplots(figsize=(6.5, 2.8))
+        for k, ((cv, ph), lab) in enumerate(zip(combos, labs)):
+            v = [e[(e['pop'] == p) & (e.method == 'true') & (e.covar == cv) & (e.pheno == ph)]
+                 .value.mean() - 0.1 for p in pops]
+            ax.bar(np.arange(len(pops)) + (k - 1.5) * 0.2, v, 0.2, color=C[k], label=lab)
+        ax.axhline(0, color=INK2, lw=0.8)
+        ax.set_xticks(range(len(pops)), pops)
+        ax.set_ylabel('bias of $v_p$, true parents')
+        ax.set_title('Structure effect: expected HE bias of $v_p$ with the true parents '
+                     '(truth 0.1)')
+        ax.legend(ncol=2, loc='upper left', bbox_to_anchor=(0, -0.12))
+        _style(ax)
+        save(fig, 'pc_structure_effect')
+        # imputation effect: method minus oracle (symmetric log scale)
         fig, axs = plt.subplots(len(pops), 1, figsize=(8, 2.3 * len(pops)), sharex=True,
                                 squeeze=False)
         for ax, pop in zip(axs[:, 0], pops):
             d = e[e['pop'] == pop]
-            w = 0.2
             for k, ((cv, ph), lab) in enumerate(zip(combos, labs)):
-                v = [d[(d.method == m) & (d.covar == cv) & (d.pheno == ph)].value.mean() - 0.1
-                     for m in meths]
-                ax.bar(np.arange(len(meths)) + (k - 1.5) * w, np.clip(v, -0.6, 0.6), w,
-                       color=C[k], label=lab)
+                v = []
+                for m in meths:
+                    x = d[(d.method == m) & (d.covar == cv) & (d.pheno == ph)].set_index('seed').value
+                    t = d[(d.method == 'true') & (d.covar == cv) & (d.pheno == ph)].set_index('seed').value
+                    v.append((x - t.reindex(x.index)).mean() if len(x) else np.nan)
+                ax.bar(np.arange(len(meths)) + (k - 1.5) * 0.2, v, 0.2, color=C[k], label=lab)
             ax.axhline(0, color=INK2, lw=0.8)
-            ax.set_ylim(-0.6, 0.6)
-            ax.set_ylabel('bias of $v_p$')
-            ax.set_title(pop, loc='left')
+            ax.set_yscale('symlog', linthresh=0.1)
+            ax.set_ylabel('method $-$ true')
+            ax.set_title('%s (%d seed%s)' % (pop, d.seed.nunique(), '' if d.seed.nunique() == 1
+                                               else 's'), loc='left')
             _style(ax)
         axs[-1, 0].set_xticks(range(len(meths)), meths, rotation=30, ha='right')
-        axs[0, 0].legend(ncol=2, loc='upper left', bbox_to_anchor=(0, 1.45))
-        fig.suptitle('Expected Haseman-Elston bias of the parental variance (truth 0.1; '
-                     'clipped at $\\pm$0.6)', y=1.02 + 0.02 * (4 - len(pops)))
-        save(fig, 'pc_expected_vp_bias')
+        axs[0, 0].legend(ncol=2, loc='lower left', bbox_to_anchor=(0, 1.12))
+        fig.suptitle('Imputation effect on the expected HE estimate of $v_p$: imputed minus true '
+                     'parents (linear within $\\pm$0.1, log beyond)', y=1.0 + 0.03 * (5 - len(pops)))
+        save(fig, 'pc_imputation_effect')
         # REML spread of v_p
         r = PC[(PC.estimator == 'reml') & (PC.metric == 'v_p') & (PC.fit == 'uncorr')
                & (PC.pheno == 'P1')]

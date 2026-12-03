@@ -140,7 +140,8 @@ def stage_run(args):
     if args.mode == 'plain':
         import multiprocessing as mp
         rows_by = Se._block_rows(L2, res)
-        blocks = [b.block for b in L2.blocks if b.uncertain.size or rows_by.get(b.block)]
+        blocks = [b.block for b in L2.blocks if (b.uncertain.size or rows_by.get(b.block))
+                  and b.reps.size <= args.plain_max_people]
         blocks.sort(key=lambda b: -L2.blocks[b].reps.size * max(L2.blocks[b].uncertain.size, 1))
         _G.update(L2=L2, res=res, rows=rows_by, tl=args.time_limit)
         with mp.get_context('fork').Pool(args.procs) as pool:
@@ -225,6 +226,9 @@ def main(argv=None):
     r.add_argument('--max-uncertain', type=int, default=Dn.DEFAULT_MAX_UNCERTAIN)
     r.add_argument('--rounds', type=int, default=1)
     r.add_argument('--no-fallback', action='store_true')
+    r.add_argument('--plain-max-people', type=int, default=10 ** 9,
+                   help='plain mode: larger blocks keep layer 1 (the search setup is '
+                        'quadratic in a block\'s people)')
     r.add_argument('--floor', type=float, default=0.5,
                    help='the floored layer 3 mixes in layer 1 with this weight (checkpoint 2)')
     args = ap.parse_args(argv)

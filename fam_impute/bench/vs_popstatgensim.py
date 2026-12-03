@@ -12,7 +12,7 @@ one-parent families, sibships, 2nd- to 4th-degree-only relatives and singletons 
 family graph keeps three generations of ancestors above the cohort (`fam_impute_input`):
 
     rm        random mating, one deme, two linked chromosomes of 1 M each      (S1, S4, S5)
-    rm_unl    the same on an effectively unlinked map (2 M between adjacent sites) (S1u)
+    rm_unl    the same on unlinked sites (GenomeMap.unlinked_sites)              (S1u)
     bn005     two Balding-Nichols demes at F = 0.005, mating within demes        (S2a)
     bn05      the same at F = 0.05                                               (S2b)
     mig05     F = 0.05 with 20% of adults mating in the other deme (admixed)     (S2x)
@@ -261,7 +261,10 @@ def simulate(pop_key, size, seed):
     P, Z = POPS[pop_key], SIZES[size]
     m = Z['m']
     if P.get('unlinked'):
-        gmap = psg.GenomeMap.uniform(m, n_chrom=20, morgans=2.0 * m, bp_per_cm=1e3)
+        # sites that assort independently: psgs then keeps a dense store (a linked map with 2 M
+        # between sites, as BEN-1 used, records about two crossovers per site interval in the
+        # mosaic store and ran out of memory at the medium size in BEN-2)
+        gmap = psg.GenomeMap.unlinked_sites(m)
     else:
         nc = Z['n_chrom']
         gmap = psg.GenomeMap.uniform(m, n_chrom=nc, morgans=1.0 * nc)
@@ -280,6 +283,11 @@ def simulate(pop_key, size, seed):
         kw['structure'] = psg.Structure.islands(k, n=n // k, m=P['mig'])
     else:
         kw['founders'] = psg.founders.Independent(n=n)
+    if P.get('unlinked'):
+        # the dense store keeps only 2 generations by default, and the founder origin (for the
+        # true IBD) only on request
+        kw['keep_genotypes'] = 'all'
+        kw['storage_options'] = {'track_origin': True}
     pop = psg.Population(genome=gmap, traits=arch, mating=psg.Mating(**mating), seed=seed, **kw)
     pop.run(P['gens'])
     ind = pop.individuals

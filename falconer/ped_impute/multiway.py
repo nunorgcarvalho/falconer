@@ -128,7 +128,7 @@ PSI_FLOOR = 0.1             # psi is scored on log(max(psi, PSI_FLOOR))
 PSI_DF = 8                  # degrees of freedom of the Student-t of log psi
 MIN_PIECE_CM = 2.0          # shortest exclusive piece of a segment used as a phase observation
 MAX_FREE = 10               # free relatives summed over in the side term (the most observed)
-TERMS = ('side', 'overlap', 'sibship', 'hap')
+TERMS = ('side', 'overlap', 'sibship', 'hap', 'hapseq')
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'library_data')
 _UN, _CX = T.UNRELATED, T.COMPLEX
 
@@ -148,8 +148,10 @@ class MultiwayParams:
     overlap_eps      $\\varepsilon_{\\text{ov}}$: probability of an overlap that the pedigree
                      forbids
     sib_degrees      degrees (to the sibship) at which the sibship term applies
-    hap_degrees      degrees of the pairs the haplotype-score term applies to
+    hap_degrees      degrees of the pairs the haplotype-score terms (`hap`, `hapseq`) apply to
     psi_sd_floor     added in quadrature to the library's scale of log psi
+    mosaic_per_cm    $\\lambda$: rate per cM at which the haplotype index of a relative that is
+                     not sided changes (`hapseq`): one meiosis, 0.01 on a Haldane map in cM
     """
     terms: tuple = TERMS
     seg_error: float = 0.01
@@ -160,6 +162,7 @@ class MultiwayParams:
     sib_degrees: tuple = (2, 3)
     hap_degrees: tuple = (2, 3)
     psi_sd_floor: float = 0.01
+    mosaic_per_cm: float = 0.01
 
 
 # ---- the sibship statistic and its library -----------------------------------------------------
@@ -329,6 +332,57 @@ def _reverse(code):
     """The same relationship from the other person's view."""
     u, v, a = T.parse_code(code)
     return T.type_code(v, u, a)
+
+
+def _view(u, a):
+    """How the person u generations below the most recent common ancestors (a of them) sees
+    the relative: 'sided' (through one parent: u >= 2, or u = 1 with one ancestor), 'ancestor'
+    (the person is the ancestor, u = 0) or 'sibling' (the ancestors are the person's parents,
+    u = 1 and a = 2: an aunt or uncle of the relative)."""
+    if u == 0:
+        return 'ancestor'
+    return 'sibling' if (u == 1 and a == 2) else 'sided'
+
+
+def _seq_types(d):
+    """The explicit types of degree d that `hapseq` scores (double first cousins left out, as
+    in the haplotype-score library): {code: (view of the first person, of the second)}."""
+    out = {}
+    for c in T.EXPLICIT_CODES:
+        u, v, a = T.parse_code(c)
+        if a <= 2 and T.degree(c) == d:
+            out[c] = (_view(u, a), _view(v, a))
+    return out
+
+
+def _forward(start, end, O, same, seg_error, rate_gap, rate_in, boundary, tol):
+    """log P(observations) of the side model on one chromosome, for each row of O (rows:
+    groupings; O the index the hidden state must take at each observation, after the side of
+    its relative).  Observations are intervals sorted by start; the hidden state (which index
+    is the first side's haplotype) changes at rate `rate_gap` per cM between them and stays
+    inside each (a factor exp(-rate_in * length)); between two pieces of one relative (`same`)
+    that abut (gap at most `tol`) a change is a point the pieces show, weighted `rate_in`
+    against `boundary` for no change (the rate of the other causes of a boundary).  Each piece
+    reports the state with probability 1 - seg_error."""
+    e = float(seg_error)
+    le, l1 = math.log(e), math.log1p(-e)
+    lb = math.log(boundary)
+    lc = math.log(rate_in) if rate_in > 0 else -np.inf
+    L0 = np.where(O == 0, l1, le)
+    L1 = np.where(O == 1, l1, le)
+    a0 = math.log(0.5) + L0[:, 0]
+    a1 = math.log(0.5) + L1[:, 0]
+    top = end[0]
+    for q in range(1, start.size):
+        gap = start[q] - top
+        if same[q] and gap <= tol:
+            ls, lf = lb, lc
+        else:
+            st_ = 0.5 * (1.0 + math.exp(-2.0 * rate_gap * max(gap, 0.0)))
+            ls, lf = math.log(st_), (math.log1p(-st_) if st_ < 1 else -np.inf)
+        a0, a1 = np.logaddexp(a0 + ls, a1 + lf) + L0[:, q], np.logaddexp(a1 + ls, a0 + lf) + L1[:, q]
+        top = max(top, end[q])
+    return np.logaddexp(a0, a1) - rate_in * float(np.sum(end - start))
 
 
 # ---- the side model ----------------------------------------------------------------------------
@@ -514,6 +568,8 @@ class BlockEvidence:
         self._cov = {}
         self._hs = {}           # (a, b) -> haplotype scores of the pair
         self._hap = {}          # (a, b, code) -> haplotype-score term
+        self._seq = {}          # (a, b, sided?) -> log P(b's phase observations at a)
+        self._seqt = {}         # (a, b, code) -> hapseq term
 
     # -- data ---------------------------------------------------------------------------------
 
@@ -535,8 +591,8 @@ class BlockEvidence:
         return s.chrom[ok], s.start[ok], s.end[ok], s.hap_x[ok]
 
     def observations(self, a, b):
-        """(chrom, midpoint, haplotype of a) of the phase observations of relative b of focal
-        person a, sorted: the parts of their segments (at least min_side_cm long) that no
+        """(chrom, start, end, haplotype of a) of the phase observations of relative b of
+        focal person a, sorted by chromosome and start: the parts of their segments (at least min_side_cm long) that no
         other candidate relative of a (`prepare`) shares, at least MIN_PIECE_CM long.  A
         relative's descendant shares with a only inside the relative's own sharing, so these
         are physically distinct pieces of a's genome, whose haplotype indices agree by chance
@@ -558,25 +614,31 @@ class BlockEvidence:
                         if e0 - s0 >= MIN_PIECE_CM:
                             pc.append(cc), ps.append(s0), pe.append(e0), ph.append(h[q])
                 c = np.array(pc, np.int64)
-                mid = 0.5 * (np.array(ps) + np.array(pe))
+                st, en = np.array(ps, float), np.array(pe, float)
                 h = np.array(ph, np.int64)
-            else:
-                mid = 0.5 * (st + en)
-            order = np.lexsort((mid, c))
-            o = (c[order], mid[order], h[order])
+            order = np.lexsort((st, c))
+            o = (c[order], st[order], en[order], h[order])
             self._obs[k] = o
         return o
 
     def _marginal(self, a, b):
+        """{chrom: log P(b's observations at a)} under the side model of one sided relative."""
         m = self._marg.get((a, b))
         if m is None:
-            c, x, h = self.observations(a, b)
-            m = {}
-            for ch in np.unique(c).tolist():
-                k = c == ch
-                m[ch] = side_loglik(x[k], h[k], self.p.seg_error, self.p.switch_per_cm)
+            m = self._chrom_loglik(a, b, self.p.switch_per_cm, self.p.switch_per_cm)
             self._marg[(a, b)] = m
         return m
+
+    def _chrom_loglik(self, a, b, rate_gap, rate_in):
+        c, st, en, h = self.observations(a, b)
+        bw = self.p.switch_per_cm + self.p.mosaic_per_cm
+        out = {}
+        for ch in np.unique(c).tolist():
+            k = c == ch
+            out[ch] = float(_forward(st[k], en[k], h[k][None, :], np.ones(int(k.sum()), bool),
+                                     self.p.seg_error, rate_gap, rate_in, bw,
+                                     self.p.overlap_tol_cm)[0])
+        return out
 
     # -- terms --------------------------------------------------------------------------------
 
@@ -593,6 +655,7 @@ class BlockEvidence:
         self._cand = {a: sorted(b for b in v if self._segs_long(a, b)[0].size)
                       for a, v in cand.items()}
         self._obs, self._marg, self._joint = {}, {}, {}
+        self._seq, self._seqt = {}, {}
 
     def side_term(self, st):
         """Sum over focal people of the side term (module notes).  Each focal person's
@@ -644,12 +707,12 @@ class BlockEvidence:
             Gm[:, len(fixed):] = bits
         obs = [self.observations(a, b) for b in rel]
         c = np.concatenate([o[0] for o in obs])
-        x = np.concatenate([o[1] for o in obs])
-        h = np.concatenate([o[2] for o in obs])
+        st = np.concatenate([o[1] for o in obs])
+        en = np.concatenate([o[2] for o in obs])
+        h = np.concatenate([o[3] for o in obs])
         who = np.concatenate([np.full(o[0].size, q, np.int64) for q, o in enumerate(obs)])
-        e = float(self.p.seg_error)
-        le, l1 = math.log(e), math.log1p(-e)
         rho = float(self.p.switch_per_cm)
+        bw = rho + self.p.mosaic_per_cm
         tot = np.zeros(Gm.shape[0])
         marg = 0.0
         for ch in np.unique(c).tolist():
@@ -657,23 +720,11 @@ class BlockEvidence:
             present = np.unique(who[k])
             if present.size < 2:
                 continue
-            k = k[np.argsort(x[k], kind='stable')]
-            a0 = a1 = None
-            prev = None
-            for q in k.tolist():
-                o = h[q] ^ Gm[:, who[q]]             # the index the hidden state must take
-                e0 = np.where(o == 0, l1, le)
-                e1 = np.where(o == 1, l1, le)
-                if a0 is None:
-                    a0, a1 = math.log(0.5) + e0, math.log(0.5) + e1
-                else:
-                    if rho > 0:
-                        st_ = 0.5 * (1.0 + math.exp(-2.0 * rho * (x[q] - prev)))
-                        ls, lf = math.log(st_), (math.log1p(-st_) if st_ < 1 else -np.inf)
-                        a0, a1 = np.logaddexp(a0 + ls, a1 + lf), np.logaddexp(a1 + ls, a0 + lf)
-                    a0, a1 = a0 + e0, a1 + e1
-                prev = x[q]
-            tot += np.logaddexp(a0, a1)
+            k = k[np.lexsort((en[k], st[k]))]
+            same = np.r_[True, who[k][1:] == who[k][:-1]]
+            O = h[k][None, :] ^ Gm[:, who[k]]           # the index the hidden state must take
+            tot += _forward(st[k], en[k], O, same, self.p.seg_error, rho, rho, bw,
+                            self.p.overlap_tol_cm)
             marg += sum(self._marginal(a, rel[j])[ch] for j in present.tolist())
         return float(tot.max() - marg)
 
@@ -784,6 +835,55 @@ class BlockEvidence:
             tot += v
         return tot
 
+    def seq_loglik(self, a, b, view):
+        """log P(the phase observations of relative b at a, `observations`) under the model of
+        one relative seen from a (module notes): `view` 'sided' (the index stays, but for
+        switch errors at rate `switch_per_cm`), 'ancestor' (a is b's ancestor: the index also
+        changes at a's crossovers, rate `mosaic_per_cm`) or 'sibling' (a is a sibling of b's
+        ancestor: it changes at the sibling's crossovers, half of them inside a run of
+        sharing).  Chromosomes summed."""
+        k = (a, b, view)
+        v = self._seq.get(k)
+        if v is None:
+            rho, lam = self.p.switch_per_cm, self.p.mosaic_per_cm
+            if view == 'sided':
+                m = self._marginal(a, b)
+            elif view == 'ancestor':
+                m = self._chrom_loglik(a, b, rho + lam, rho + lam)
+            else:
+                m = self._chrom_loglik(a, b, rho + lam, rho + 0.5 * lam)
+            v = float(sum(m.values()))
+            self._seq[k] = v
+        return v
+
+    def hapseq_term(self, st):
+        """Sum over pairs that the hypothesis calls a type of degree in `hap_degrees` of the
+        single-relative phase term (module notes): log P(both views | the type's sides) minus
+        the log of the equal mixture over the types of the degree."""
+        if not self.mw.phased:
+            return 0.0
+        tot = 0.0
+        for (a, b), code in st.rel.items():
+            if a > b or code in (_UN, _CX):
+                continue
+            d = _raw_degree(code)
+            if d not in self.p.hap_degrees:
+                continue
+            key = (a, b, code)
+            v = self._seqt.get(key)
+            if v is None:
+                types = _seq_types(d)
+                if code not in types:
+                    v = 0.0
+                else:
+                    L = {p: self.seq_loglik(a, b, p[0]) + self.seq_loglik(b, a, p[1])
+                         for p in set(types.values())}
+                    mix = [L[p] for p in types.values()]
+                    v = float(L[types[code]] - (special.logsumexp(mix) - math.log(len(mix))))
+                self._seqt[key] = v
+            tot += v
+        return tot
+
     def terms(self, P, st=None):
         """{term: value} for hypothesis P (a `slots.Partition` on the block's people) and the
         `Structure` used."""
@@ -797,6 +897,8 @@ class BlockEvidence:
             out['sibship'] = self.sibship_term(st)
         if 'hap' in self.p.terms:
             out['hap'] = self.hap_term(st)
+        if 'hapseq' in self.p.terms:
+            out['hapseq'] = self.hapseq_term(st)
         return out, st
 
 

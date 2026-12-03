@@ -73,13 +73,22 @@ degree, which the pairs decide.  Types the library lacks, and degrees outside 2 
 0 (the mixture).  Sibships are those of the block's skeleton (fixed, so every hypothesis is
 scored on the same groups); $k$ above the library's largest uses the largest (conservative).
 
-**How the terms enter.**  The search (`search.search_block`) runs on the pairwise score with a
-wider `search_delta`; each kept hypothesis gets the terms added to its log score; hypotheses
-within `delta` of the new best are kept and renormalized (`rescore_block`).  The block's
-residual is carried over with the largest term of a kept hypothesis added to the discarded
-mass (conservative: the discarded pedigrees are not scored).  A hypothesis the pairwise
-search pruned beyond `search_delta` cannot be recovered; the check reports how often the truth
-is kept.  `infer_pedigrees` does this over the blocks and returns a `search.Layer3`.
+**How the terms enter.**  By default inside the search (`infer_pedigrees` mode 'search'):
+`search.search_block` takes the block's `BlockEvidence` and adds the terms to the score of
+every state, so the best-first search is guided by them and keeps the pedigrees within
+`delta` of the best total score; a pedigree that only the segments favor is found however far
+the pairs alone put it (`search` module notes, "Multi-way evidence", for the bound).  This
+needs every term as a sum of units the search can update as it decides pairs: the side and
+overlap terms per focal person (`side_value`, `overlap_focal`), the sibship term per sibship
+and outside relative (`sibship_unit`), the single-relative terms per pair (`hapseq_pair`,
+`hap_pair`); the whole-hypothesis methods (`terms`) are their sums.  The side term's
+candidate relatives are fixed before the search from the search space
+(`BlockEvidence.prepare_search`).  The earlier way, mode 'rescore', is kept for comparison:
+the pairwise search with a wider `search_delta`, each kept hypothesis re-scored by the terms
+and those within `delta` of the new best kept (`rescore_block`, candidates from the kept
+hypotheses, `BlockEvidence.prepare`), the residual carried over with the largest term of a
+kept hypothesis added to the discarded mass; there a pedigree the pairwise search pruned
+cannot be recovered.  `infer_pedigrees` returns a `search.Layer3` either way.
 
 **One relative's phase (`hapseq`; phased input).**  The side term leaves out what one relative
 says alone: whether its sharing lies on one haplotype of $i$ at all.  That tells a
@@ -142,11 +151,13 @@ from the cohort's parent-offspring pairs (`estimate_switch_rate`), else (fewer t
 `MIN_PO_PAIRS` such pairs) `hap` and `hapseq` are off with a warning.
 
 New terms follow the same pattern: a method of `BlockEvidence` added to `terms` and to TERMS,
-which `rescore_block` and `infer_pedigrees` use unchanged.
+which `rescore_block` uses unchanged.  For the search the term also needs its unit form: a
+per-pair term (a function of one pair's type) is added to `search._Model.extra`; a set-level
+term needs units and a bound in `search._Search` (`_update_units`, `credit`).
 
 Public names: MultiwayParams, Multiway, BlockEvidence, SibshipLibrary, HapLibrary, Structure,
 sibship_psi, log_psi, side_loglik, estimate_switch_rate, parent_offspring_pairs,
-resolve_switch_rate, rescore_block, side_probabilities, infer_pedigrees,
+resolve_switch_rate, rescore_block, side_probabilities, infer_pedigrees, sided_code,
 DEFAULT_SEARCH_DELTA, PSI_FLOOR, PSI_DF, MIN_PO_PAIRS, TERMS, DEFAULT_TERMS.
 """
 import copy
@@ -170,8 +181,8 @@ __all__ = ['MultiwayParams', 'Multiway', 'BlockEvidence', 'SibshipLibrary', 'Hap
            'Structure',
            'sibship_psi', 'log_psi', 'side_loglik', 'estimate_switch_rate', 'rescore_block',
            'side_probabilities', 'infer_pedigrees', 'parent_offspring_pairs',
-           'resolve_switch_rate', 'MIN_PO_PAIRS', 'DEFAULT_SEARCH_DELTA', 'PSI_FLOOR',
-           'PSI_DF', 'TERMS', 'DEFAULT_TERMS']
+           'resolve_switch_rate', 'sided_code', 'MIN_PO_PAIRS', 'DEFAULT_SEARCH_DELTA',
+           'PSI_FLOOR', 'PSI_DF', 'TERMS', 'DEFAULT_TERMS']
 
 DEFAULT_SEARCH_DELTA = math.log(1e6)
 PSI_FLOOR = 0.1             # psi is scored on log(max(psi, PSI_FLOOR))

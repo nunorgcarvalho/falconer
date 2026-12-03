@@ -73,6 +73,41 @@ The bound leaves out the joint ages, the pairs that are not uncertain and types 
 implication, so the residual is an estimate, not a guarantee (`check_search.py` measures it
 against exhaustive search).  A block that hits a limit is flagged approximate.
 
+Multi-way evidence.  With `evidence` (the block's `multiway.BlockEvidence`) the terms of
+`multiway` join the score, so a pedigree that only the segments favor is found rather than
+lost to a pairwise window (`multiway.infer_pedigrees` mode 'search'; module notes there).
+The terms are computed by multiway; this module only decides when to call them.
+
+* The per-pair phase terms (`hapseq`, and `hap` when on) depend on one pair's type alone, so
+  they join that pair's evidence: $\ell_{ij}(R) + x_{ij}(R)$ in the score, and in each
+  uncertain pair's candidate gains (`est`, `maxterm`, `massterm`) for the bound.
+* The set-level terms are sums over *units*: the side term per focal person, the overlap term
+  per focal person, the sibship term per skeleton sibship and relative outside it.  A state
+  keeps each unit's value and the side of every related pair of people that share segments
+  long enough to read (`_State.sb`); a child recomputes the units whose pairs changed type or
+  side (all sides are read again when the child comes from a mirror image).  A complete
+  state's score is therefore the hypothesis's pairwise score plus its terms, as
+  `multiway.rescore_block` gives them.
+* The bound of a partial state adds a credit for what the set terms of its completions can
+  still gain, for each unit that an undecided uncertain pair can change: a sibship unit up to
+  its best type (`BlockEvidence.sibship_max`), an overlap penalty lifted, and a focal
+  person's side term with any of its sided candidates whose pair may still become related
+  through both of its parents left out (at most `MAX_SIDE_OUT` of them).  Otherwise the side
+  term can only fall as the search decides more: a free relative that becomes sided
+  restricts the best grouping, and one that becomes related through both parents drops out of
+  a non-negative contribution (exactly so at switch rate 0).  As for the evidence, units that
+  change only by implication through pairs that are not themselves uncertain are not
+  credited, so the bound is optimistic in practice, not a guarantee.
+* The side term's candidate relatives must be the same for every state, so they are fixed
+  before the search from the search space (`BlockEvidence.prepare_search`): sided in the
+  skeleton, or an uncertain pair with a candidate type sided from the focal person.  The
+  rescoring takes them from the kept hypotheses instead (`BlockEvidence.prepare`), so the two
+  can differ slightly; `rescore_block(prepare=False)` re-scores with the search's.
+
+`tests/api/test_ped_impute_multiway_search.py` checks the search with the terms against every
+pedigree enumerated and re-scored with the same candidates; `check_multiway.py` does the same
+on the enumerable blocks of simulated cohorts.
+
 Public names: Layer3, BlockResult, Hypothesis, infer_pedigrees, search_block,
 enumerate_block, DEFAULT_DELTA, DEFAULT_BEAM, DEFAULT_EPS_CAND.
 """

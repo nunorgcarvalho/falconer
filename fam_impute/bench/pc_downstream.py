@@ -489,7 +489,8 @@ def _write(rows, path):
 
 def summary(a):
     import pandas as pd
-    files = sorted(glob.glob(os.path.join(a.work, 'pcdown_*.csv')))
+    files = sorted(f for f in glob.glob(os.path.join(a.work, 'pcdown_*.csv'))
+                   if not f.endswith('pcdown_table.csv'))     # not the summary's own output
     df = pd.concat([pd.read_csv(f, dtype={'min_tp': str}) for f in files], ignore_index=True)
     if 'min_tp' not in df:
         df['min_tp'] = 'none'                   # BEN-2's files: every covered proband

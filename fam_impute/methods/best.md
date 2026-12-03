@@ -65,7 +65,7 @@ units), `theta` $=1-\tau^2/\mathrm{Var}(T)$ and `theta_perp` $=1-\tau^2/\tau^2_{
 linear methods, the SNP average of the per-cell posterior variance for snipar_lin (and snipar).
 `theta_perp` near 0 means the imputation knows little about the parents beyond what the proband's
 genotype already says (the frequency-only fallbacks); this is the per-proband measure the RDR
-information rule reads.
+information rule reads: RDR leaves out probands below 0.02 by default ([rdr.md](rdr.md)).
 
 ## The mean model inside `best`
 

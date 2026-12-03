@@ -47,7 +47,8 @@ couple $\tau^2_{\rm self}=\tfrac14$, so $\theta^\perp=2\theta-1$, glaive's formu
   $\theta=\tfrac12$.
 - $\theta^\perp$ is the accuracy *beyond* what is collinear with the proband's own genotype:
   0 for the lone proband, 1 for a trio. This is what RDR and direct-effect estimates need,
-  since they already condition on the proband.
+  since they already condition on the proband. Falconer's RDR path leaves out probands with
+  $\theta^\perp$ below 0.02 by default ([rdr.md](rdr.md)).
 - $P$ is the posterior covariance of the targets, $P=M-SK^{-1}S^\top$ for targets solved
   together ($M$ their prior covariance, $S$ their covariances with $g_A$). $\tau^2=\mathrm{diag}\,P$.
   Since the BLUP satisfies $\mathrm{Cov}(\hat T)=M-P$, a consumer that forms second moments of

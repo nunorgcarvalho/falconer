@@ -51,6 +51,7 @@ assumes, and names the functions that implement it.
 | `snipar_lin` (snipar with the relatives' prior) | [methods/snipar_lin.md](methods/snipar_lin.md) |
 | `best` (allele-level cascade), `best_proband` | [methods/best.md](methods/best.md) |
 | imputed genetic values | [methods/genetic_values.md](methods/genetic_values.md) |
+| imputed parents in RDR: who is left out ($\theta^\perp$ threshold) | [methods/rdr.md](methods/rdr.md) |
 
 `snipar`, `snipar_pc` and `snipar_lin` need the in-memory API of the snipar fork:
 `pip install "snipar @ git+https://github.com/nunorgcarvalho/snipar@arrays"`.

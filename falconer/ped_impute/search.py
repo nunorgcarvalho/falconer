@@ -100,6 +100,7 @@ DEFAULT_EPS_CAND = 1e-3
 DEFAULT_MAX_EXPAND = 200000
 CAND_FLOOR = 1e-8           # candidate types of a candidate's degree need this layer-1 mass
 MAX_IMAGE_GROUPS = 6        # a state is expanded from at most 2**6 of its mirror images
+MAX_SIDE_OUT = 6            # side credit: at most 2**6 - 1 sets of relatives left out
 _UN, _CX = T.UNRELATED, T.COMPLEX
 
 
@@ -192,6 +193,20 @@ class _Typer:
         if Sl._n_wright_paths(m, f, i, j, Ri, Rj, common) != a:
             return _CX
         return T.type_code(u, v, a)
+
+    def lines(self, i, j):
+        """(most recent common ancestors, first step of i, first step of j) of related nodes:
+        a first step is 'm' or 'f' when every route to the ancestors leaves through that
+        parent (the relative is *sided*, `multiway.Structure`), else None."""
+        Ri, Rj = self.routes(i), self.routes(j)
+        common = set(Ri) & set(Rj)
+        mrca = frozenset(c for c in common
+                         if not any(c in self.routes(o) for o in common if o != c))
+        out = []
+        for R in (Ri, Rj):
+            first = {r[0] if r else '' for c in mrca for r in R[c]}
+            out.append(first.pop() if (len(first) == 1 and '' not in first) else None)
+        return mrca, out[0], out[1]
 
 
 def _relabel_rows(L):
@@ -301,7 +316,8 @@ class _Model:
 
     def __init__(self, L2, res, b, rows, *, temperature=1.0, eps_cand=DEFAULT_EPS_CAND,
                  implied_gain=False,
-                 depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP, birth_year_sd=None):
+                 depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP, birth_year_sd=None,
+                 evidence=None, weights=None):
         self.block = b
         self.res = res
         self.T = float(temperature)
@@ -371,7 +387,7 @@ class _Model:
             unc.append((key, r))
         self.eps_cand = float(eps_cand)
         self.implied_gain = bool(implied_gain)
-        info = []
+        pre = []
         for key, r in unc:
             post = res.post[r] if not self.flip[key] else res.post[r][self.rev_idx]
             pD = float(post[Di].sum())
@@ -394,24 +410,33 @@ class _Model:
                 if (c not in cand and t.explicit and t.degree in degs_c
                         and post[k] > CAND_FLOOR):
                     cand.append(c)
+            pre.append((key, r, post, pD, cand))
+        # the multi-way evidence: its candidate relatives are fixed by the search space
+        self._setup_evidence(evidence, weights, {key: cand for key, _, _, _, cand in pre})
+        info = []
+        for key, r, post, pD, cand in pre:
             pc = np.array([post[self.col[c]] for c in cand])
             top = max(pD, float(pc.max(initial=0.0)))
             lpD = math.log(max(pD, 1e-300))
+            # the per-pair phase terms of each candidate (0 without evidence)
+            x_c = np.array([self.extra(key, c) for c in cand], dtype=float)
             # evidence-only gain of a type outside the candidates, which the pair can only
             # receive by implication (it then carries no prior of its own)
-            gain_nc = np.array([self.ell[key][k] - self.ellD[key] for k, c in enumerate(codes)
+            gain_nc = np.array([self.ell[key][k] - self.ellD[key] + self.extra(key, c)
+                                for k, c in enumerate(codes)
                                 if c != _UN and T.get_type(c).degree not in (None, 0)
                                 and c not in cand])
-            choose = float(np.log(np.maximum(pc, 1e-300)).max(initial=-np.inf)) - lpD
             # a candidate can also arrive by implication from another pair's generator, with
             # its evidence and no prior of its own
-            ev_c = np.array([self.ell[key][self.col[c]] - self.ellD[key] for c in cand])
-            lo_c = np.log(np.maximum(pc, 1e-300)) - lpD
+            ev_c = np.array([self.ell[key][self.col[c]] - self.ellD[key] for c in cand]) + x_c
+            lo_c = np.log(np.maximum(pc, 1e-300)) - lpD + x_c
+            choose = float(lo_c.max(initial=-np.inf))
             est = {c: max(float(lo_c[k]), float(ev_c[k])) for k, c in enumerate(cand)}
             est_mass = {c: float(np.logaddexp(lo_c[k], ev_c[k])) for k, c in enumerate(cand)}
             maxterm = max(0.0, choose, float(ev_c.max(initial=0.0)))
-            massterm = float(np.logaddexp(math.log(max(pD + pc.sum(), 1e-300)) - lpD,
-                                          special.logsumexp(ev_c) if ev_c.size else -np.inf))
+            massterm = float(np.logaddexp(
+                math.log(max(pD + float((pc * np.exp(x_c)).sum()), 1e-300)) - lpD,
+                special.logsumexp(ev_c) if ev_c.size else -np.inf))
             dmax = dmass = 0.0
             if self.implied_gain:
                 maxterm = max(maxterm, float(gain_nc.max(initial=0.0)))
@@ -439,6 +464,99 @@ class _Model:
         self._V = {}
         self._map = {}
         self.root_cx = set()
+        self._setup_units()
+
+    # -- the multi-way evidence (module notes, "Multi-way evidence") ---------------------------
+
+    def _setup_evidence(self, ev, weights, pair_codes):
+        """Keep the block's `multiway.BlockEvidence` (or None), the weight of each of its
+        terms (0 for a term it does not compute) and fix its candidate relatives from the
+        uncertain pairs' candidate types."""
+        self.ev = ev
+        self._x = {}
+        self.w = {}
+        if ev is None:
+            return
+        if ev.n != self.n:
+            raise ValueError('evidence of %d people for a block of %d' % (ev.n, self.n))
+        w = dict(weights or {})
+        self.w = {t: float(w.get(t, 1.0)) if t in ev.p.terms else 0.0
+                  for t in ('side', 'overlap', 'sibship', 'hap', 'hapseq')}
+        ev.prepare_search(self.P0, pair_codes)
+
+    def _setup_units(self):
+        """Indexes of the set-level terms: the units (side and overlap per focal person,
+        sibship per skeleton sibship and relative outside it), the long pairs whose sides
+        they read, and which undecided uncertain pairs can still change each unit (the
+        bound's credit, `_Search.credit`)."""
+        ev = self.ev
+        self.set_terms = ev is not None and any(self.w[t] for t in ('side', 'overlap',
+                                                                    'sibship'))
+        if not self.set_terms:
+            return
+        n = self.n
+        side_on = bool(self.w['side']) and ev.mw.phased
+        self.w_side = self.w['side'] if side_on else 0.0
+        self.w_ovl = self.w['overlap']
+        self.w_sib = self.w['sibship'] if ev.mw.library is not None else 0.0
+        self.long = {}                   # person -> long partners (sides are tracked for these)
+        if self.w_side or self.w_ovl:
+            for a in range(n):
+                for b in range(a + 1, n):
+                    if ev.long_pair(a, b):
+                        self.long.setdefault(a, set()).add(b)
+                        self.long.setdefault(b, set()).add(a)
+        self.cand_of = {a: ev.candidates(a) for a in range(n)} if self.w_side else {}
+        self.le = math.log(ev.p.overlap_eps)
+        # side: a sided candidate b of a whose uncertain pair can still give a type related
+        # through both of a's parents (the only change that can raise a's side term)
+        self.side_out = {}
+        if self.w_side:
+            for t, d in enumerate(self.unc):
+                a, b = d['key']
+                for x, y, rev in ((a, b, False), (b, a, True)):
+                    if y not in self.cand_of.get(x, ()):
+                        continue
+                    if any(not ev.sided(T.reverse(c) if rev else c) for c in d['cand']):
+                        self.side_out.setdefault(x, []).append((t, y))
+        # sibship units: (sibship, relative outside it); the latest uncertain pair between them
+        self.sibs = [list(S_) for S_ in ev.sibs] if self.w_sib else []
+        self.sib_of = {}
+        for gi, S_ in enumerate(self.sibs):
+            for s_ in S_:
+                self.sib_of.setdefault(s_, []).append(gi)
+        self.sib_units = [(gi, x) for gi, S_ in enumerate(self.sibs)
+                          for x in range(n) if x not in S_]
+        self.sib_tmax = {}
+        for gi, x in self.sib_units:
+            ts = [self.unc_index.get((min(s_, x), max(s_, x)), -1) for s_ in self.sibs[gi]]
+            if max(ts) >= 0:
+                self.sib_tmax[(gi, x)] = max(ts)
+        self._sib_max = {}
+
+    def extra(self, key, raw):
+        """The weighted per-pair phase terms (`hapseq`, `hap`) of pair `key` (a < b) under raw
+        type `raw` from a's view; 0 without evidence.  They depend on the pair's type alone,
+        so they join the pair's evidence (and its bound)."""
+        if self.ev is None or raw == _UN or raw == _CX or not raw.startswith('u'):
+            return 0.0                    # degree classes: no phase term
+        k = (key, raw)
+        v = self._x.get(k)
+        if v is None:
+            v = 0.0
+            if self.w.get('hapseq'):
+                v += self.w['hapseq'] * self.ev.hapseq_pair(key[0], key[1], raw)
+            if self.w.get('hap'):
+                v += self.w['hap'] * self.ev.hap_pair(key[0], key[1], raw)
+            self._x[k] = v
+        return v
+
+    def sib_max(self, gi, x):
+        v = self._sib_max.get((gi, x))
+        if v is None:
+            v = self.ev.sibship_max(gi, x)
+            self._sib_max[(gi, x)] = v
+        return v
 
     # -- per-pair terms ---------------------------------------------------------------------
 
@@ -535,6 +653,11 @@ class _State:
     bound: float = 0.0
     mass: float = 0.0
     n_gen: int = 0
+    X: float = 0.0       # weighted per-pair phase terms (`_Model.extra`)
+    W: float = 0.0       # weighted set-level terms (side, overlap, sibship)
+    wv: dict = None      # set-term unit -> unweighted value (nonzero ones)
+    sb: dict = None      # person -> {long partner: side bit (0 mother, 1 father) or -1}
+    pen: dict = None     # person -> overlap-penalized pairs of its relatives
 
     @property
     def A(self):
@@ -590,6 +713,8 @@ class _Search:
         self.ccache = {}            # exact key -> (canonical key, masks, group)
         self.seen = None            # per depth: canonical keys already queued (search_block)
         self.n_dup = 0
+        self.t_ev = 0.0             # seconds in the multi-way terms
+        self.side_cut = 0           # side credits cut at MAX_SIDE_OUT relatives
 
     def root(self):
         """The skeleton's state, scored from scratch; evidence is kept relative to it."""
@@ -598,7 +723,7 @@ class _Search:
         M.root_cx = {k for k, c in st.rel.items() if c == _CX}
         M.E0 = st.E
         st.E = 0.0
-        st.score = st.G + st.A
+        st.score = st.G + st.A + st.X + st.W
         return st
 
     def full_state(self, P, *, depth, decided, G, n_gen):
@@ -619,8 +744,151 @@ class _Search:
                 for comp in _components(rel, range(M.n))}
         st = _State(P=P, depth=depth, rel=rel, E=E, G=G, ages=ages, n_groups=len(masks),
                     decided=decided, key=_canonical_key(P, masks), masks=masks, n_gen=n_gen)
-        st.score = st.E + st.G + st.A
+        if M.ev is not None:
+            st.X = sum(M.extra(k, c) for k, c in rel.items())
+        if M.set_terms:
+            st.sb, st.wv, st.pen = self._all_sides(ty, node, rel), {}, {}
+            self._update_units(st, ty, node, range(M.n), M.sib_units)
+        st.score = st.E + st.G + st.A + st.X + st.W
         return st
+
+    # -- the set-level terms of a state ----------------------------------------------------
+
+    def _status(self, ty, node, a, b):
+        """(side of b from a, of a from b) of related people: the bit of the parent every
+        route leaves through (0 mother, 1 father), or -1 (through both)."""
+        _, fa, fb = ty.lines(node[a], node[b])
+        return (-1 if fa is None else (0 if fa == 'm' else 1),
+                -1 if fb is None else (0 if fb == 'm' else 1))
+
+    def _all_sides(self, ty, node, rel):
+        """{person: {long partner: side}} over the related long pairs (complex ones are
+        unrelated to the terms, `multiway.Structure`)."""
+        sb = {}
+        for a, ps in self.M.long.items():
+            for b in ps:
+                if b < a:
+                    continue
+                c = rel.get((a, b))
+                if c is None or c == _CX:
+                    continue
+                sa, sb_ = self._status(ty, node, a, b)
+                sb.setdefault(a, {})[b] = sa
+                sb.setdefault(b, {})[a] = sb_
+        return sb
+
+    def _sib_codes(self, st, gi, x):
+        """x's raw type from each member of sibship gi's view (None: unrelated or complex)."""
+        out = []
+        for s_ in self.M.sibs[gi]:
+            c = st.rel.get((min(s_, x), max(s_, x)))
+            if c is None or c == _CX:
+                out.append(None)
+            elif s_ < x:
+                out.append(c)
+            else:
+                u, v, a = T.parse_code(c)
+                out.append(T.type_code(v, u, a))
+        return out
+
+    def _side_fixed_free(self, st, a):
+        mine = st.sb.get(a, {})
+        fixed, free = [], []
+        for b in self.M.cand_of.get(a, ()):
+            s_ = mine.get(b)
+            if s_ is None:
+                free.append(b)
+            elif s_ >= 0:
+                fixed.append((b, s_))
+        return fixed, free
+
+    def _update_units(self, st, ty, node, focal, groups):
+        """Recompute the set-term units of state st (its sides `sb` already current) for
+        the focal people and sibship units given, then its total W."""
+        M = self.M
+        ev = M.ev
+        t0 = time.perf_counter()
+        for a in focal:
+            if M.w_side:
+                self._put(st, ('s', a), ev.side_value(a, *self._side_fixed_free(st, a)))
+            if M.w_ovl:
+                sided = {b: s_ for b, s_ in st.sb.get(a, {}).items() if s_ >= 0}
+                v, pen = 0.0, []
+                if len(sided) >= 2:
+                    mr = {}
+
+                    def lines_to(b):
+                        m = mr.get(b)
+                        if m is None:
+                            m = mr[b] = ty.lines(node[a], node[b])[0]
+                        return m
+
+                    def nested(b, c):
+                        for x in lines_to(b):
+                            for y in lines_to(c):
+                                if y in ty.routes(x) or x in ty.routes(y):
+                                    return True
+                        return False
+                    v, pen = ev.overlap_focal(a, sided, nested)
+                self._put(st, ('o', a), v)
+                if pen:
+                    st.pen[a] = pen
+                else:
+                    st.pen.pop(a, None)
+        for gi, x in groups:
+            self._put(st, ('g', gi, x), ev.sibship_unit(gi, x, self._sib_codes(st, gi, x)))
+        w = {'s': M.w_side, 'o': M.w_ovl, 'g': M.w_sib}
+        st.W = float(sum(w[u[0]] * v for u, v in st.wv.items()))
+        self.t_ev += time.perf_counter() - t0
+
+    @staticmethod
+    def _put(st, unit, v):
+        if v:
+            st.wv[unit] = v
+        else:
+            st.wv.pop(unit, None)
+
+    def credit(self, st):
+        """The most the set-level terms of st can still rise over its completions (module
+        notes): for each unit that an undecided uncertain pair can change, sibship up to its
+        best type, an overlap penalty lifted, and a focal person's side term with any of its
+        sided candidates that may still become related through both parents left out."""
+        M = self.M
+        if not M.set_terms:
+            return 0.0
+        t0 = time.perf_counter()
+        d = st.depth
+        C = 0.0
+        if M.w_side:
+            for a, lst in M.side_out.items():
+                mine = st.sb.get(a, {})
+                O = sorted({b for t, b in lst if t >= d and mine.get(b, -1) >= 0})
+                if not O:
+                    continue
+                if len(O) > MAX_SIDE_OUT:
+                    self.side_cut += 1
+                    O = O[:MAX_SIDE_OUT]
+                cur = st.wv.get(('s', a), 0.0)
+                fixed, free = self._side_fixed_free(st, a)
+                best = cur
+                for r in range(1, len(O) + 1):
+                    for sub in itertools.combinations(O, r):
+                        fx = [f for f in fixed if f[0] not in sub]
+                        best = max(best, M.ev.side_value(a, fx, free))
+                C += M.w_side * (best - cur)
+        if M.w_ovl:
+            ui = M.unc_index
+            for a, pen in st.pen.items():
+                for b, c in pen:
+                    if ui.get((min(a, b), max(a, b)), -1) >= d or \
+                            ui.get((min(a, c), max(a, c)), -1) >= d:
+                        C -= M.w_ovl * M.le
+        if M.w_sib:
+            for u, tmax in M.sib_tmax.items():
+                if tmax >= d:
+                    C += M.w_sib * max(0.0, M.sib_max(*u) - st.wv.get(('g',) + u, 0.0))
+        self.t_ev += time.perf_counter() - t0
+        return C
 
     def _term(self, t, cur):
         """(most, log of the total) that undecided pair t can still gain when its current
@@ -629,7 +897,7 @@ class _Search:
         d = self.M.unc[t]
         if cur == _UN:
             return d['maxterm'], d['massterm']
-        have = self.M.delta(d['key'], cur)
+        have = self.M.delta(d['key'], cur) + self.M.extra(d['key'], cur)
         g = [d['est'][c] - have for c in d['cand'] if c != cur]
         gm = [d['est_mass'][c] - have for c in d['cand'] if c != cur]
         return max([0.0] + g), float(np.logaddexp(0.0, special.logsumexp(gm))) if gm else 0.0
@@ -650,8 +918,9 @@ class _Search:
             elif cur == _UN and st.decided[t][0] == 'd':
                 bmax += d['dmax']
                 bm += d['dmass']
-        st.bound = st.score + bmax
-        st.mass = st.score + bm
+        C = self.credit(st) if M.set_terms else 0.0
+        st.bound = st.score + bmax + C
+        st.mass = st.score + bm + C
         return st
 
     def _ok(self, t, decided, code):
@@ -681,6 +950,8 @@ class _Search:
         aff_people = sorted(row_of[x] for x in aff if x in row_of)
         rel = dict(st.rel)
         E = st.E
+        X = st.X
+        chg = []                                 # pairs whose type changed
         done = set()
         key_t = M.unc[t]['key']
         for a in aff_people:
@@ -704,6 +975,10 @@ class _Search:
                     E -= M.delta(k, M.mapped(old))
                 rel[k] = raw
                 E += M.delta(k, m_new)
+                if old != raw:
+                    chg.append(k)
+                    if M.ev is not None:
+                        X += M.extra(k, raw) - (M.extra(k, old) if old is not None else 0.0)
                 u = M.unc_index.get(k)
                 if u is not None:
                     if u < t and not self._ok(u, st.decided[u], m_new):
@@ -724,9 +999,56 @@ class _Search:
             ages[comp] = M.age_component(q, comp, group)
         nst = _State(P=P2, depth=t + 1, rel=rel, E=E, G=st.G + prior, ages=ages,
                      n_groups=len(masks), decided=st.decided + (('x', code),),
-                     key=ckey, masks=masks, n_gen=st.n_gen + 1)
-        nst.score = nst.E + nst.G + nst.A
+                     key=ckey, masks=masks, n_gen=st.n_gen + 1, X=X, W=st.W)
+        if M.set_terms:
+            self._child_units(st, nst, base, ty, node, done, chg)
+        nst.score = nst.E + nst.G + nst.A + nst.X + nst.W
         return self.finish(nst)
+
+    def _child_units(self, st, nst, base, ty, node, done, chg):
+        """The sides and set-term units of child nst of st: sides of the examined long
+        pairs read again (all of them when the child comes from a mirror image of st, whose
+        parent labels differ), and the units of the people and sibships whose pairs changed
+        recomputed."""
+        M = self.M
+        nst.wv, nst.pen = dict(st.wv), dict(st.pen)
+        focal = set()
+        if base is not st.P:
+            nst.sb = self._all_sides(ty, node, nst.rel)
+            focal = set(range(M.n))
+        else:
+            sb = dict(st.sb)
+            copied = set()
+            for k in done:
+                a, b = k
+                if b not in M.long.get(a, ()):
+                    continue
+                c = nst.rel.get(k)
+                new = None if (c is None or c == _CX) else self._status(ty, node, a, b)
+                old = (st.sb.get(a, {}).get(b), st.sb.get(b, {}).get(a))
+                if new == old or (new is None and old == (None, None)):
+                    continue
+                for x, y, v in ((a, b, None if new is None else new[0]),
+                                (b, a, None if new is None else new[1])):
+                    if x not in copied:
+                        sb[x] = dict(sb.get(x, {}))
+                        copied.add(x)
+                    if v is None:
+                        sb[x].pop(y, None)
+                    else:
+                        sb[x][y] = v
+                focal.update(k)
+            for k in chg:
+                if k[1] in M.long.get(k[0], ()):
+                    focal.update(k)
+            nst.sb = sb
+        groups = set()
+        for u, v in chg:
+            for x, y in ((u, v), (v, u)):
+                for gi in M.sib_of.get(x, ()):
+                    if y not in M.sibs[gi]:
+                        groups.add((gi, y))
+        self._update_units(nst, ty, node, sorted(focal), sorted(groups))
 
     def expand(self, st):
         """Children of a state (deciding uncertain pair st.depth): (states, pending): the
@@ -741,9 +1063,10 @@ class _Search:
         keep = self.finish(_State(P=st.P, depth=t + 1, rel=st.rel, E=st.E, G=st.G,
                                   ages=st.ages, n_groups=st.n_groups,
                                   decided=st.decided + (dec,), key=st.key,
-                                  masks=st.masks, score=st.score, n_gen=st.n_gen))
+                                  masks=st.masks, score=st.score, n_gen=st.n_gen,
+                                  X=st.X, W=st.W, wv=st.wv, sb=st.sb, pen=st.pen))
         mx, ms = self._term(t, cur)
-        have = 0.0 if cur == _UN else M.delta(d['key'], cur)
+        have = 0.0 if cur == _UN else M.delta(d['key'], cur) + M.extra(d['key'], cur)
         pend = [_Pending(st, c, st.bound - mx + d['est'][c] - have,
                          st.mass - ms + d['est_mass'][c] - have)
                 for c in d['cand'] if c != cur and cur != _CX]
@@ -920,7 +1243,8 @@ def _block_rows(L2, res):
 def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEAM,
                  eps_cand=DEFAULT_EPS_CAND, temperature=1.0, max_expand=DEFAULT_MAX_EXPAND,
                  time_limit=None, birth_year_sd=None, implied_gain=False,
-                 depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP):
+                 depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP, evidence=None,
+                 weights=None):
     """Best-first search of block b (module notes).  Returns a `BlockResult`.
 
     rows        the layer-1 rows inside the block (default: found from L2)
@@ -934,12 +1258,21 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
     implied_gain  a looser bound that also credits every uncertain pair with the evidence of a
                 type outside its candidates (reachable only by implication); slower, and
                 rarely needed since candidates are closed over degrees
+    evidence    the block's `multiway.BlockEvidence` (`Multiway.block`): its terms join the
+                score (module notes, "Multi-way evidence"); its candidate relatives are fixed
+                here (`BlockEvidence.prepare_search`).  None: the pairwise score
+    weights     {term: factor} for the evidence's terms (default 1 each)
+
+    With evidence, each hypothesis gets attributes `multiway` ({term: value}, unweighted) and
+    `log_score_pairwise` (its score without the terms), as `multiway.rescore_block` gives
+    them, and stats gain 'evidence_seconds' (spent in the terms) and 'side_credit_cut'.
     """
     t0 = time.perf_counter()
     if rows is None:
         rows = _block_rows(L2, res).get(b, [])
     M = _Model(L2, res, b, rows, temperature=temperature, eps_cand=eps_cand, depth=depth,
-               min_gap=min_gap, birth_year_sd=birth_year_sd, implied_gain=implied_gain)
+               min_gap=min_gap, birth_year_sd=birth_year_sd, implied_gain=implied_gain,
+               evidence=evidence, weights=weights)
     S_ = _Search(M)
     root = S_.finish(S_.root())
     U = len(M.unc)
@@ -1020,8 +1353,33 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
     stats['deduplicated'] += S_.n_dup
     approximate |= S_.image_cut
     lse = float(special.logsumexp(out_mass)) if out_mass else -np.inf
+    if evidence is not None:
+        stats['evidence_seconds'] = S_.t_ev
+        stats['side_credit_cut'] = S_.side_cut
     stats['seconds'] = time.perf_counter() - t0
-    return _assemble(M, completes, lse, approximate, stats, delta)
+    out = _assemble(M, completes, lse, approximate, stats, delta)
+    if evidence is not None:
+        _attach_terms(M, out, completes)
+    return out
+
+
+def _attach_terms(M, br, completes):
+    """Give the hypotheses of a search with evidence their terms (unweighted, as
+    `multiway.rescore_block` does) and their pairwise score."""
+    by = {id(s.P): s for s in completes}
+    ev = M.ev
+    for h in br.hypotheses:
+        s = by[id(h.partition)]
+        tv = {}
+        for t in ev.p.terms:
+            if t in ('hapseq', 'hap'):
+                f = ev.hapseq_pair if t == 'hapseq' else ev.hap_pair
+                tv[t] = float(sum(f(a, b, c) for (a, b), c in s.rel.items() if c != _CX))
+            elif t in ('side', 'overlap', 'sibship'):
+                u = {'side': 's', 'overlap': 'o', 'sibship': 'g'}[t]
+                tv[t] = float(sum(v for k, v in (s.wv or {}).items() if k[0] == u))
+        h.multiway = tv
+        h.log_score_pairwise = s.E + s.G + s.A
 
 
 # ---- an independent enumeration (for checks) -----------------------------------------------

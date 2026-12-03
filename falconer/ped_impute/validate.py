@@ -15,10 +15,17 @@ a degree.  Metrics reported:
 * confusion: true class by most probable class (counts) and by expected probability
   (`confusion`);
 * the split of a degree into its types against the truth (`evaluate`: second and third degree)
-  and the age fit from the true pairs (`oracle_ages`).
+  and the age fit from the true pairs (`oracle_ages`);
+* layer 1 against the pedigree layer on the same pairs (`compare_layers`): the metrics above
+  for each, and by true type (orientation folded, `TYPE_GROUPS`) the mean log probability of
+  the true type, of the true degree and of the type within the degree, top-1 accuracy, and the
+  direction of parent-offspring pairs; `group_probs` sums a posterior over the groups for
+  reliability by type, and `mix` gives the floored posterior
+  $(1 - \\varepsilon) P + \\varepsilon Q$.
 
 Public names: evaluate, metrics, reliability_by_class, confusion, metrics_table,
-degree_table, truth_classes, oracle_ages.
+degree_table, truth_classes, oracle_ages, compare_layers, group_probs, mix, within_degree,
+TYPE_GROUPS.
 """
 import numpy as np
 
@@ -26,12 +33,20 @@ from . import pairs as Pa
 from . import types as T
 
 __all__ = ['evaluate', 'metrics', 'reliability_by_class', 'confusion', 'metrics_table',
-           'degree_table', 'truth_classes', 'scored_truth', 'oracle_ages', 'THIRD', 'SECOND']
+           'degree_table', 'truth_classes', 'scored_truth', 'oracle_ages', 'THIRD', 'SECOND',
+           'compare_layers', 'group_probs', 'mix', 'within_degree', 'TYPE_GROUPS']
 
 THIRD = {'1C': ['u2v2a2'], 'HAV': ['u2v1a1', 'u1v2a1'], 'GAV': ['u3v1a2', 'u1v3a2'],
          'GGP': ['u3v0a1', 'u0v3a1']}
 SECOND = {'HS': ['u1v1a1'], 'GP': ['u2v0a1', 'u0v2a1'], 'AV': ['u2v1a2', 'u1v2a2'],
           'DFC': ['u2v2a4']}
+
+# true types with the orientation folded, in the order tables and figures show them
+TYPE_GROUPS = {'TW': ['u0v0a1'], 'PO': ['u1v0a1', 'u0v1a1'], 'FS': ['u1v1a2'],
+               'HS': ['u1v1a1'], 'GP': ['u2v0a1', 'u0v2a1'], 'AV': ['u2v1a2', 'u1v2a2'],
+               'DFC': ['u2v2a4'], '1C': ['u2v2a2'], 'HAV': ['u2v1a1', 'u1v2a1'],
+               'GAV': ['u3v1a2', 'u1v3a2'], 'GGP': ['u3v0a1', 'u0v3a1'],
+               'deg4': ['deg4'], 'deg5': ['deg5'], 'deg6': ['deg6'], 'UN': ['UN']}
 
 REL_BINS = np.array([0, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99,
                      1.0 + 1e-12])
@@ -80,8 +95,9 @@ def truth_classes(truth, d_max):
 def scored_truth(truth, d_max):
     """`truth_classes` with complex ('CX') pairs assigned by their pedigree kinship: degree
     4 to `d_max` to that degree class, anything more distant to 'UN', and a close complex
-    pair left as 'CX' (not scored)."""
-    tc = truth_classes(truth, d_max)
+    pair left as 'CX' (not scored).  An object array, so that a class longer than the
+    codes of a small input is not truncated."""
+    tc = truth_classes(truth, d_max).astype(object)
     kin = np.asarray(truth['kinship'])
     for q in np.flatnonzero(tc == 'CX'):
         d = T.degree_of_kinship(kin[q])
@@ -224,3 +240,136 @@ def degree_table(ev):
                      'precision': float(hard[q, q] / hard[:, q].sum())
                      if hard[:, q].sum() else float('nan')})
     return rows
+
+
+# ---- layer 1 against the pedigree layer (task B6) ------------------------------------------
+
+def mix(P, Q, eps):
+    """The floored posterior $(1 - \\varepsilon) P + \\varepsilon Q$ (rows of P and Q sum to
+    one): a pedigree posterior P mixed with the layer-1 posterior Q so that no type the
+    pairwise evidence supports has probability 0."""
+    return (1.0 - eps) * np.asarray(P) + eps * np.asarray(Q)
+
+
+def within_degree(P_type, P_degree, codes):
+    """The posterior that takes each pair's degree from `P_degree` and the split of a degree
+    into its types from `P_type`: $P(R) = P_{\\text{degree}}(d(R))\\,
+    P_{\\text{type}}(R \\mid d(R))$, with 'UN' a degree of its own.  Where `P_type` gives a
+    degree no mass, the split of `P_degree` is kept.  With `P_type` the pedigree layer and
+    `P_degree` layer 1 it isolates what the pedigree layer adds by resolving types within a
+    degree."""
+    P_type, P_degree = np.asarray(P_type, float), np.asarray(P_degree, float)
+    deg = T.degree_array(codes)
+    out = np.empty_like(P_type)
+    for d in np.unique(deg):
+        k = deg == d
+        st, sd = P_type[:, k].sum(axis=1), P_degree[:, k].sum(axis=1)
+        split = np.where(st[:, None] > 0, P_type[:, k] / np.maximum(st, 1e-300)[:, None],
+                         P_degree[:, k] / np.maximum(sd, 1e-300)[:, None])
+        out[:, k] = sd[:, None] * split
+    return out
+
+
+def group_probs(P, codes, groups=None):
+    """((n, G) probabilities, labels): P summed over the codes of each group present
+    (default `TYPE_GROUPS`, orientation folded); a code in no group is added to 'UN'."""
+    groups = TYPE_GROUPS if groups is None else groups
+    col = {c: k for k, c in enumerate(codes)}
+    labels = [g for g, cs in groups.items() if any(c in col for c in cs)]
+    out = np.zeros((P.shape[0], len(labels)))
+    used = set()
+    for q, g in enumerate(labels):
+        ks = [col[c] for c in groups[g] if c in col]
+        used.update(ks)
+        out[:, q] = P[:, ks].sum(axis=1)
+    rest = [k for k in range(len(codes)) if k not in used]
+    if rest and 'UN' in labels:
+        out[:, labels.index('UN')] += P[:, rest].sum(axis=1)
+    return out, labels
+
+
+def _group_of(codes, groups):
+    g_of = {}
+    for g, cs in groups.items():
+        for c in cs:
+            g_of[c] = g
+    return np.array([g_of.get(c, 'UN') for c in codes], dtype=object)
+
+
+def compare_layers(posts, Y, codes, groups=None, floor=1e-300):
+    """Layers compared on the same pairs.
+
+    posts   {name: (n, K) posterior over `codes`} (e.g. {'layer1': ..., 'layer3': ...})
+    Y       (n,) true column index (orientation as in the posteriors)
+
+    Returns {'n', 'overall': {name: metrics at the type level}, 'degree': {name: metrics at the
+    degree level}, 'by_type': {group: {'n', name: {...}}}, 'po_direction': ...}.  Per true
+    group and layer: `log_type` the mean log probability of the true type, `log_degree` of the
+    true degree, `log_within` of the type given the degree (their difference), `p_type` the
+    mean probability of the true type, `top1` and `top1_degree` accuracy, `top1_within` the
+    accuracy among the types of the true degree, and `n_zero` the pairs whose true type has
+    probability below 1e-12 (a structure that rules the truth out).  Log probabilities are
+    clipped at `floor` here and in `log_score_clip` of 'overall' and 'degree' ('log_score'
+    there is `metrics`', clipped at 1e-300), so that a few pairs the model rules out do not
+    hide everything else."""
+    groups = TYPE_GROUPS if groups is None else groups
+    Y = np.asarray(Y, dtype=np.int64)
+    n = Y.size
+    labels = [T.label(c) for c in codes]
+    deg = T.degree_array(codes)
+    gy = _group_of([codes[y] for y in Y], groups)
+    ar = np.arange(n)
+    dsame = deg[None, :] == deg[Y][:, None]          # (n, K) types of the true degree
+    out = {'n': int(n), 'overall': {}, 'degree': {}, 'by_type': {}}
+    per = {}
+    for name, P in posts.items():
+        P = np.asarray(P)
+        pt = P[ar, Y]
+        pd_ = np.where(dsame, P, 0.0).sum(axis=1)
+        top = P.argmax(axis=1)
+        within = np.where(dsame, P, -1.0).argmax(axis=1)
+        per[name] = (pt, pd_, top, within)
+        out['overall'][name] = {k: v for k, v in metrics(P, Y, labels).items()
+                                if k != 'reliability'}
+        out['overall'][name]['log_score_clip'] = float(np.log(np.clip(pt, floor, 1.0)).mean())
+        ds = sorted(set(deg[deg >= 0].tolist()))
+        dl = [str(d) for d in ds] + ['UN']
+        D = np.zeros((n, len(dl)))
+        for k, d in enumerate(ds):
+            D[:, k] = P[:, deg == d].sum(axis=1)
+        D[:, -1] = P[:, deg < 0].sum(axis=1)
+        yd = np.array([dl.index('UN') if deg[y] < 0 else dl.index(str(deg[y])) for y in Y])
+        out['degree'][name] = {k: v for k, v in metrics(D, yd, dl).items()
+                               if k != 'reliability'}
+        out['degree'][name]['log_score_clip'] = float(np.log(np.clip(D[ar, yd], floor,
+                                                                    1.0)).mean())
+    for g in list(groups) + ['all']:
+        sel = np.ones(n, bool) if g == 'all' else gy == g
+        if not sel.any():
+            continue
+        row = {'n': int(sel.sum())}
+        for name, (pt, pd_, top, within) in per.items():
+            lt = np.log(np.clip(pt[sel], floor, 1.0))
+            ld = np.log(np.clip(pd_[sel], floor, 1.0))
+            row[name] = {'log_type': float(lt.mean()), 'log_degree': float(ld.mean()),
+                         'log_within': float((lt - ld).mean()), 'p_type': float(pt[sel].mean()),
+                         'top1': float((top[sel] == Y[sel]).mean()),
+                         'top1_degree': float((deg[top[sel]] == deg[Y[sel]]).mean()),
+                         'top1_within': float((within[sel] == Y[sel]).mean()),
+                         'n_zero': int((pt[sel] < 1e-12).sum())}
+        out['by_type'][g] = row
+    # parent-offspring direction: P(true direction | parent-offspring)
+    col = {c: k for k, c in enumerate(codes)}
+    po = [col[c] for c in ('u1v0a1', 'u0v1a1') if c in col]
+    sel = np.isin(Y, po)
+    if len(po) == 2 and sel.any():
+        o = {'n': int(sel.sum())}
+        for name, P in posts.items():
+            P = np.asarray(P)
+            pt = P[sel, Y[sel]]
+            pp = P[sel][:, po].sum(axis=1)
+            q = pt / np.maximum(pp, 1e-300)
+            o[name] = {'mean_p_direction': float(q.mean()),
+                       'right_direction': float((q > 0.5).mean())}
+        out['po_direction'] = o
+    return out

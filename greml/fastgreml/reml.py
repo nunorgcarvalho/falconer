@@ -945,6 +945,7 @@ class Model(object):
             logLL = self.loglik(ev)
             if logLL is not None:
                 log('logLL = %.4f' % logLL)
+            n_reject, stalled = 0, False
             while True:
                 log('Try a trust-region step with radius %g' % delta)
                 step, dpred, tau_nr = dogleg(grad, AI, delta)
@@ -963,6 +964,13 @@ class Model(object):
                 theta_new = theta + step
                 if (dpred < tol and tau_nr >= 0.995) or it == max_iter:
                     converged = dpred < tol
+                    break
+                if dpred <= 0.0 or delta <= 0.0 or n_reject >= 50:
+                    # every trial was rejected and the radius has collapsed (nearly collinear
+                    # components): no step can pass the tests, so stop rather than spin
+                    log('Warning: the trust-region radius collapsed after %d rejected steps; '
+                        'stopping at the last accepted iterate.' % n_reject)
+                    stalled = True
                     break
                 ev_new = self.evaluate(theta_new)
                 if ev_new is None:
@@ -988,14 +996,19 @@ class Model(object):
                     log('Accept the step (actual/predicted delta logLL = %.3f).' % rho)
                     break
                 log('Reject the step; reduced trust-region radius.')
+                n_reject += 1
             history.append(dict(iter=it, logLL=logLL, dLLpred=dpred, dogleg_Newton=tau_nr,
                                 grad_norm=float(np.linalg.norm(grad))))
+            if stalled:
+                break
             theta_prev, theta = theta, theta_new
             if (dpred < tol and tau_nr >= 0.995) or it == max_iter:
                 break
             ev = ev_new
             self.accept()
-        if not converged:
+        if stalled:
+            log('\nWarning: not converged (trust-region radius collapsed at iteration %d).' % it)
+        elif not converged:
             log('\nWarning: not converged after %d iterations.' % max_iter)
         self.theta, self.AI, self.ev, self.history, self.converged = theta, AI, ev, history, converged
         self.se_at = 'last evaluated iterate'

@@ -295,6 +295,36 @@ def test_probabilistic_channels():
     assert w.known_links['p'].tolist() == [0.8] and probabilistic.channels(w) == {'links': 1}
 
 
+def test_segments_schema_reads_psgs_haplotype_level_export():
+    """psgs `ibd.segments` at `level="haplotype"` writes `ibd_type` as NA (two overlapping
+    haplotype segments mean IBD2) and haplotypes 1/2; with the haplotypes shifted to the schema's
+    0/1 the file reads, round-trips, and keeps the missing type as -1.  Unphased rows still need
+    a type."""
+    import tempfile
+    tab = pd.read_csv(P('exact.segments.tsv'), sep='\t', dtype=str, keep_default_na=False)
+    tab['hap1'] = (tab.hap1.astype(int) - 1).astype(str)
+    tab['hap2'] = (tab.hap2.astype(int) - 1).astype(str)
+    d = tempfile.mkdtemp()
+    f = os.path.join(d, 'hap.tsv')
+    tab.to_csv(f, sep='\t', index=False)
+    t = S.read_table('segments', f)
+    assert len(t['id1']) == len(tab) and (t['ibd_type'] == -1).all() and (t['hap1'] >= 0).all()
+    g = os.path.join(d, 'again.tsv')
+    S.write_table('segments', t, g)
+    assert open(g).read().split('\n')[1].split('\t')[9] == 'NA'
+    t2 = S.read_table('segments', g)
+    assert all((t[k] == t2[k]).all() for k in t)
+    # the same file without a type column is fine when every row is phased, not otherwise
+    S.validate_table('segments', {k: v for k, v in t.items() if k != 'ibd_type'})
+    bad = dict(t, hap1=np.full(len(t['hap1']), -1))
+    assert raises(S.SchemaError, S.validate_table, 'segments', bad)
+    assert raises(S.SchemaError, S.validate_table, 'segments',
+                  {k: v for k, v in bad.items() if k != 'ibd_type'})
+    # the unphased state-level export reads too (haplotypes NA -> -1, types 1 or 2)
+    st = S.read_table('segments', P('exact.states.tsv'))
+    assert (st['hap1'] == -1).all() and np.isin(st['ibd_type'], (1, 2)).all()
+
+
 if __name__ == '__main__':
     fails = 0
     for name, f in sorted(globals().items()):

@@ -1,13 +1,16 @@
 """Static figures for pedImpute's layer 1 (design section 10), Matplotlib only.
 
 Validation figures take the dict of `validate.evaluate`; population and pair figures take a
-`pairs.PairResult`.  Each returns the Figure; `save_all` writes the standard set.  Colors are
+`pairs.PairResult`.  Each returns the Figure; `save_all` writes the standard set.  The
+figures comparing layer 1 with the pedigree layer (task B6) take the outputs of
+`validate.compare_layers` and `validate.reliability_by_class`; `save_layers` writes them.  Colors are
 the Okabe-Ito set (colorblind-safe) for categories and viridis for ordered degrees; every
 figure names its units, and nothing relies on color alone (markers, labels and panel titles
 carry the same information).
 
 Public names: fig_reliability, fig_confusion, fig_counts, fig_splits, fig_ages,
-fig_landscape, fig_population, fig_pairs, fig_em, save_all.
+fig_landscape, fig_population, fig_pairs, fig_em, save_all, fig_reliability_layers,
+fig_gain_by_type, fig_temperature, fig_gain_summary, save_layers.
 """
 import os
 
@@ -16,7 +19,9 @@ import numpy as np
 from . import types as T
 
 __all__ = ['fig_reliability', 'fig_confusion', 'fig_counts', 'fig_splits', 'fig_ages',
-           'fig_landscape', 'fig_population', 'fig_pairs', 'fig_em', 'save_all']
+           'fig_landscape', 'fig_population', 'fig_pairs', 'fig_em', 'save_all',
+           'fig_reliability_layers', 'fig_gain_by_type', 'fig_temperature', 'fig_gain_summary',
+           'save_layers']
 
 OKABE = {'blue': '#0072B2', 'orange': '#E69F00', 'green': '#009E73', 'vermillion': '#D55E00',
          'sky': '#56B4E9', 'purple': '#CC79A7', 'yellow': '#F0E442', 'gray': '#7f7f7f'}
@@ -431,4 +436,189 @@ def save_all(outdir, tag, ev=None, res=None, truth_class=None, truth_deg=None, d
             put('pairs', fig_pairs(res, truth_class, title=tag))
     if designs:
         put('ages', fig_ages(designs))
+    return made
+
+
+# ---- layer 1 against the pedigree layer (task B6) ------------------------------------------
+
+LAYER_STYLE = {'layer1': (OKABE['orange'], 'o', 'layer 1 (pairs)'),
+               'layer3': (OKABE['blue'], 's', 'layer 3 (pedigrees)'),
+               'layer3_floor': (OKABE['green'], 'D', 'layer 3, floored')}
+
+
+def fig_reliability_layers(rel, title='', min_observed=10):
+    """Reliability by type for both layers: one panel per true type group (orientation
+    folded) with at least `min_observed` true pairs, after a first panel pooling every
+    (pair, type) probability.  `rel` has 'layer1' and 'layer3' (`validate.reliability_by_class`
+    over the groups) and 'pooled_layer1' and 'pooled_layer3' (`validate.metrics`).  Marker
+    area grows with the number of probabilities in the bin; the diagonal is calibration."""
+    plt = _plt()
+    groups = [g for g, v in rel['layer1'].items() if v['observed'] >= min_observed]
+    n = len(groups) + 1
+    ncol = 4
+    nrow = int(np.ceil(n / ncol))
+    fig, axs = plt.subplots(nrow, ncol, figsize=(3.0 * ncol, 3.0 * nrow), squeeze=False)
+    panels = [('all types', {L: (rel['pooled_' + L]['reliability'], rel['pooled_' + L]['ece_all'])
+                             for L in ('layer1', 'layer3')}, None)]
+    for g in groups:
+        panels.append((g, {L: (rel[L][g]['reliability'], rel[L][g]['ece'])
+                           for L in ('layer1', 'layer3') if g in rel[L]},
+                       rel['layer1'][g]['observed']))
+    for ax, (name, by, nobs) in zip(axs.ravel(), panels):
+        ax.plot([0, 1], [0, 1], color='k', lw=0.8, ls='--')
+        txt = []
+        for L, (rows, ece) in by.items():
+            col, mk, lab = LAYER_STYLE[L]
+            if rows:
+                p = np.array([b['mean_p'] for b in rows])
+                f = np.array([b['freq'] for b in rows])
+                nn = np.array([b['n'] for b in rows], float)
+                ax.plot(p, f, color=col, lw=1.1)
+                ax.scatter(p, f, s=6 + 10 * np.log10(nn + 1) ** 1.5, color=col, marker=mk,
+                           edgecolor='white', linewidth=0.5, zorder=3, label=lab)
+            txt.append('%s ECE %.3f' % ('L1' if L == 'layer1' else 'L3', ece))
+        ax.set_title(name + ('' if nobs is None else ' (n = %d)' % nobs), fontsize=9)
+        ax.text(0.98, 0.03, '\n'.join(txt), ha='right', va='bottom', fontsize=7.5,
+                transform=ax.transAxes)
+        ax.set_xlim(-0.02, 1.02)
+        ax.set_ylim(-0.02, 1.02)
+        ax.set_aspect('equal')
+    axs.ravel()[0].legend(loc='upper left', fontsize=7, frameon=False)
+    for ax in axs.ravel()[len(panels):]:
+        ax.axis('off')
+    for ax in axs[-1]:
+        ax.set_xlabel('predicted probability')
+    for ax in axs[:, 0]:
+        ax.set_ylabel('observed frequency')
+    fig.suptitle(('Reliability by true type, layer 1 against layer 3. ' + title).strip(), y=1.0)
+    fig.tight_layout()
+    return fig
+
+
+def fig_gain_by_type(cmp, title='', min_n=10):
+    """What the pedigree layer gains, by true type: left, the mean log probability of the true
+    type for each layer (an arrow from layer 1 to layer 3; 0 is certainty); right, the share
+    of pairs whose most probable type within the true degree is right.  `cmp` is a
+    `validate.compare_layers` dict with 'layer1' and 'layer3' (and optionally
+    'layer3_floor')."""
+    plt = _plt()
+    bt = cmp['by_type']
+    groups = [g for g in bt if g != 'all' and bt[g]['n'] >= min_n]
+    y = np.arange(len(groups))[::-1]
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(9.5, 0.35 * len(groups) + 1.6), sharey=True)
+    for k, g in enumerate(groups):
+        v = bt[g]
+        l1, l3 = v['layer1']['log_type'], v['layer3']['log_type']
+        a1.annotate('', xy=(l3, y[k]), xytext=(l1, y[k]),
+                    arrowprops=dict(arrowstyle='->', color=GRAY, lw=1.0))
+        t1, t3 = v['layer1']['top1_within'], v['layer3']['top1_within']
+        a2.annotate('', xy=(t3, y[k]), xytext=(t1, y[k]),
+                    arrowprops=dict(arrowstyle='->', color=GRAY, lw=1.0))
+    for L in ('layer1', 'layer3', 'layer3_floor'):
+        if not groups or L not in bt[groups[0]]:
+            continue
+        col, mk, lab = LAYER_STYLE[L]
+        a1.scatter([bt[g][L]['log_type'] for g in groups], y, color=col, marker=mk, s=28,
+                   zorder=3, label=lab)
+        if L != 'layer3_floor':
+            a2.scatter([bt[g][L]['top1_within'] for g in groups], y, color=col, marker=mk, s=28,
+                       zorder=3, label=lab)
+    a1.set_yticks(y)
+    a1.set_yticklabels(['%s (n = %d)' % (g, bt[g]['n']) for g in groups])
+    a1.set_xlabel('mean log probability of the true type (nats)')
+    lo = min([bt[g][L]['log_type'] for g in groups for L in ('layer1', 'layer3')] + [-0.1])
+    a1.set_xlim(max(lo * 1.1, -8.0), 0.05)
+    a2.set_xlabel('top-1 accuracy within the true degree')
+    a2.set_xlim(-0.02, 1.02)
+    a1.legend(loc='lower center', bbox_to_anchor=(0.5, 1.0), ncol=3, fontsize=7.5,
+               frameon=False)
+    fig.suptitle(('Gain of the pedigree layer by true type. ' + title).strip())
+    fig.tight_layout()
+    return fig
+
+
+def fig_temperature(curves, title=''):
+    """Mean log probability of the true type against the temperature T of the pedigree layer
+    (one line per seed, the dotted line at its layer-1 value), on the blocks searched at
+    every temperature.  `curves` is {seed: {'layer1': x, 'layer3': {T: {'log_score': y}}}}."""
+    plt = _plt()
+    fig, ax = plt.subplots(figsize=(4.6, 3.4))
+    cols = [OKABE['blue'], OKABE['vermillion'], OKABE['green'], OKABE['purple']]
+    for k, (name, c) in enumerate(sorted(curves.items())):
+        Ts = sorted(float(t) for t in c['layer3'])
+        ys = [c['layer3'][t]['log_score'] if t in c['layer3'] else c['layer3'][str(t)]
+              ['log_score'] for t in Ts]
+        col = cols[k % len(cols)]
+        ax.plot(Ts, ys, color=col, marker='s', ms=4, label='%s layer 3' % name)
+        ax.axhline(c['layer1'], color=col, ls=':', lw=1.0, label='%s layer 1' % name)
+        kb = int(np.argmax(ys))
+        ax.scatter([Ts[kb]], [ys[kb]], s=70, facecolor='none', edgecolor=col, zorder=4)
+    ax.set_xlabel('temperature T')
+    ax.set_ylabel('mean log P(true type) (nats)')
+    ax.legend(fontsize=7, frameon=False)
+    ax.set_title(('Temperature fit. ' + title).strip(), fontsize=9)
+    fig.tight_layout()
+    return fig
+
+
+def fig_gain_summary(gain, min_n=10, title=''):
+    """Change in mean log probability of the true type, layer 3 minus layer 1, by true type
+    (columns) for every population, design and input (rows); positive is a gain.  Cells
+    with fewer than `min_n` true pairs are blank.  `gain` is {row label: {group: (n,
+    log L1, log L3)}}."""
+    plt = _plt()
+    rows = list(gain)
+    groups = [g for g in ('PO', 'FS', 'HS', 'GP', 'AV', 'DFC', '1C', 'HAV', 'GAV', 'GGP',
+                          'deg4', 'deg5', 'deg6', 'UN')
+              if any(g in gain[r] and gain[r][g][0] >= min_n for r in rows)]
+    M = np.full((len(rows), len(groups)), np.nan)
+    N = np.zeros_like(M)
+    for i, r in enumerate(rows):
+        for j, g in enumerate(groups):
+            if g in gain[r] and gain[r][g][0] >= min_n:
+                n, l1, l3 = gain[r][g]
+                M[i, j] = l3 - l1
+                N[i, j] = n
+    v = np.nanmax(np.abs(M)) if np.isfinite(M).any() else 1.0
+    v = min(max(v, 0.05), 1.0)
+    fig, ax = plt.subplots(figsize=(0.62 * len(groups) + 3.2, 0.42 * len(rows) + 1.6))
+    im = ax.imshow(M, cmap='RdBu', vmin=-v, vmax=v, aspect='auto')
+    for i in range(len(rows)):
+        for j in range(len(groups)):
+            if np.isfinite(M[i, j]):
+                ax.text(j, i, '%+.2f' % M[i, j], ha='center', va='center', fontsize=6.5,
+                        color='white' if abs(M[i, j]) > 0.6 * v else 'black')
+    ax.set_xticks(range(len(groups)))
+    ax.set_xticklabels(groups)
+    ax.set_yticks(range(len(rows)))
+    ax.set_yticklabels(rows, fontsize=7.5)
+    ax.grid(False)
+    cb = fig.colorbar(im, ax=ax, shrink=0.8)
+    cb.set_label('log P(true type): layer 3 minus layer 1 (nats)')
+    ax.set_title(('Gain of the pedigree layer by true type (colors clipped at %.2f). ' % v
+                  + title).strip(), fontsize=9)
+    fig.tight_layout()
+    return fig
+
+
+def save_layers(outdir, tag, rel=None, cmp=None, curves=None, gain=None, title='', fmt='png'):
+    """Write the B6 figures into `outdir`; returns {name: path}."""
+    plt = _plt()
+    os.makedirs(outdir, exist_ok=True)
+    made = {}
+
+    def put(name, fig):
+        path = os.path.join(outdir, '%s_%s.%s' % (tag, name, fmt))
+        fig.savefig(path)
+        plt.close(fig)
+        made[name] = path
+
+    if rel is not None:
+        put('reliability_layers', fig_reliability_layers(rel, title))
+    if cmp is not None:
+        put('gain_by_type', fig_gain_by_type(cmp, title))
+    if curves:
+        put('temperature', fig_temperature(curves, title))
+    if gain:
+        put('gain', fig_gain_summary(gain, title=title))
     return made

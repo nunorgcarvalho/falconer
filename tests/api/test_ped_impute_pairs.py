@@ -497,7 +497,7 @@ def test_background_distant_components_are_overdispersed():
 
 
 def test_segments_profile_with_background():
-    """A tiny segments input: the background supplies 'UN', every row is scored."""
+    """A tiny segments input: the background supplies 'UN' (or 'DS'), every row is scored."""
     lib = L.load('segments', min_cm=3)
     rng = np.random.default_rng(5)
     rows = []
@@ -523,12 +523,19 @@ def test_segments_profile_with_background():
                      pair_summary=ps,
                      profiles={'seg': S.EvidenceProfile(tool='simulated', mode='exact',
                                                         min_cm=3.0)}).validate()
-    res = Pa.infer_pairs(inp)
+    res = Pa.infer_pairs(inp, d_distant=None)
     assert res.codes[-1] == 'UN' and 'deg6' in res.codes
     top, _ = res.top()
     assert (top[90:] == 'UN').mean() > 0.95
     assert (top[:30] == 'u1v1a2').all()
     assert res.params.provenance['background'].startswith('learned')
+    # with the distant class (D-0063) the background is 'DS': sharing of a few short
+    # segments is a distant relative's, and theory beyond degree D rarely wins
+    res = Pa.infer_pairs(inp)
+    assert 'DS' in res.codes and res.codes[-1] == 'UN'
+    top, _ = res.top()
+    assert np.isin(top[90:], ['DS', 'UN']).mean() > 0.95 and (top[90:] == 'DS').mean() > 0.5
+    assert (top[:30] == 'u1v1a2').all()
 
 
 if __name__ == '__main__':

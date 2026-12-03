@@ -184,8 +184,8 @@ def _log_listed(pd, codes, lib, sp):
 def _update_rates(sp, codes, S0, gamma, fixed, learn_rates, learn_enrich, c_r=1.0, c_e=20.0,
                   inner=10):
     """Fixed-point M step for the rates and enrichments (see the module notes).  S0 here
-    carries $\\log s + \\log q$ (`_log_listed`), so the exposures and the normalizer are those of the
-    listed pairs."""
+    carries $\\log s + \\log q$ (`_log_listed`), so the exposures and the normalizer are
+    those of the listed pairs."""
     groups = np.array([group_of(c) for c in codes])
     nR = gamma.sum(axis=0)
     multi = {}

@@ -22,6 +22,10 @@ search    layer 3 (`search.search_block`, in parallel over blocks) on one cache 
           listed pair inside a block: both layers' posteriors, its true class, block, block
           size, residual) and `blocks_<design>_<input>.json` (search statistics, and per block
           the probability given to the true configuration).
+refit     re-run layers 1 and 2 on the inputs of an earlier prepare (`--from`), with the
+          current code, into a new run directory: the population is simulated and sampled again
+          with the earlier arguments (deterministic in the seed; the people are checked to be the
+          same), so the KING runs are reused.  Writes `cache_<design>_<input>.pkl` as prepare.
 report    reads any number of run directories and writes, under --out, `report.json`,
           `report.md` (the tables) and `figures/` (reliability of both layers by type, the gain
           by type, the temperature curves).
@@ -45,6 +49,8 @@ Needs popstatgensim on PYTHONPATH (the integration checkout) for prepare.  Usage
     python ped_impute/sim/check_pedigrees.py prepare --out DIR [--seed 1] [--n 100000]
         [--generations 6] [--fraction 0.05] [--min-cm 3] [--designs ...] [--inputs ...]
         [--population random|age_matched] [--n-sites 200000] [--cpus 4]
+    python ped_impute/sim/check_pedigrees.py refit --from DIR --out DIR2 [--designs ...]
+        [--inputs ...] [--d-distant 12]
     python ped_impute/sim/check_pedigrees.py search --out DIR --design D --input I
         [--temperatures 1 1.25 1.5 2 3] [--procs 4] [--time-limit 20] [--grid-max-people 16]
     python ped_impute/sim/check_pedigrees.py report --runs NAME=DIR ... --out DIR
@@ -169,16 +175,22 @@ def king_input(pop, idx, seg_inp, work, cpus, seed):
     return out, times
 
 
-def truth_of_pairs(pop, idx, r1, r2, d_max):
-    """Scored true class of pairs of sample rows (r1's view)."""
+def truth_of_pairs(pop, idx, r1, r2, d_max, d_distant=None, raw=False):
+    """Scored true class of pairs of sample rows (r1's view); degrees d_max + 1 to
+    `d_distant` are the distant class 'DS'.  With `raw`, also the true codes, degrees and
+    kinships ({'code', 'degree', 'kinship'} arrays)."""
     from popstatgensim.cohort import relatedness as R
     if np.asarray(r1).size == 0:
-        return np.array([], dtype=object)
+        e = np.array([], dtype=object)
+        return (e, {'code': e, 'degree': e, 'kinship': e}) if raw else e
     t = R.pair_types(pop.pedigree, idx[np.asarray(r1)], idx[np.asarray(r2)])
-    return V.scored_truth(t, d_max)
+    tc = V.scored_truth(t, d_max, d_distant)
+    if raw:
+        return tc, {k: np.asarray(t[k]) for k in ('code', 'degree', 'kinship')}
+    return tc
 
 
-def block_truth(pop, idx, L2, d_max):
+def block_truth(pop, idx, L2, d_max, d_distant=None):
     """{block: {(i, j): true class from i's view}} over the pairs of people (sample rows,
     i < j; one person per merged twin group) of every block with an uncertain pair."""
     out = {}
@@ -187,7 +199,7 @@ def block_truth(pop, idx, L2, d_max):
             continue
         reps = np.sort(np.asarray(blk.reps))
         a, b = np.triu_indices(reps.size, 1)
-        tc = truth_of_pairs(pop, idx, reps[a], reps[b], d_max)
+        tc = truth_of_pairs(pop, idx, reps[a], reps[b], d_max, d_distant)
         out[blk.block] = dict(zip(zip(reps[a].tolist(), reps[b].tolist()), tc.tolist()))
     return out
 
@@ -219,24 +231,69 @@ def stage_prepare(args):
             inputs.update(kin)
             dm['seconds_king'] = times
         for name in args.inputs:
-            inp = inputs[name]
-            t1 = time.time()
-            res = Pa.infer_pairs(inp, n_iter=args.n_iter)
-            t2 = time.time()
-            L2 = Sk.build(res, inp.individuals)
-            d_max = int(max(T.degree_array(res.codes)))
-            tcl = truth_of_pairs(pop, idx, res.data.row1, res.data.row2, d_max)
-            bt = block_truth(pop, idx, L2, d_max)
-            dm['inputs'][name] = {'n_listed': int(res.data.n), 'seconds_layer1': t2 - t1,
-                                  'em_iterations': len(res.history) - 1, 'd_max': d_max,
-                                  'layer2': L2.summary()}
-            with open(os.path.join(args.out, 'cache_%s_%s.pkl' % (d, name)), 'wb') as f:
-                pickle.dump({'inp': inp, 'res': res, 'L2': L2, 'truth_class': tcl,
-                             'block_truth': bt, 'design': d, 'input': name,
-                             'seed': args.seed, 'population': args.population}, f)
-            print(d, name, json.dumps(dm['inputs'][name], default=float)[:2000], flush=True)
+            dm['inputs'][name] = layers_and_truth(pop, idx, inputs[name], d, name, args)
         meta['designs'][d] = dm
         with open(os.path.join(args.out, 'prepare_%s_%s.json' % (
+                '_'.join(args.designs), '_'.join(args.inputs))), 'w') as f:
+            json.dump(meta, f, indent=1, default=float)
+
+
+def layers_and_truth(pop, idx, inp, design, name, args):
+    """Layers 1 and 2 on one input and the truth of its listed pairs and blocks; writes the
+    cache and returns its summary."""
+    t1 = time.time()
+    res = Pa.infer_pairs(inp, n_iter=args.n_iter, d_distant=args.d_distant)
+    t2 = time.time()
+    L2 = Sk.build(res, inp.individuals)
+    d_max = int(max(T.degree_array(res.codes)))
+    dd = getattr(res, 'd_distant', None)
+    tcl, raw = truth_of_pairs(pop, idx, res.data.row1, res.data.row2, d_max, dd, raw=True)
+    bt = block_truth(pop, idx, L2, d_max, dd)
+    out = {'n_listed': int(res.data.n), 'seconds_layer1': t2 - t1,
+           'em_iterations': len(res.history) - 1, 'd_max': d_max, 'd_distant': dd,
+           'layer2': L2.summary()}
+    with open(os.path.join(args.out, 'cache_%s_%s.pkl' % (design, name)), 'wb') as f:
+        pickle.dump({'inp': inp, 'res': res, 'L2': L2, 'truth_class': tcl, 'truth_raw': raw,
+                     'block_truth': bt, 'design': design, 'input': name,
+                     'seed': args.seed, 'population': args.population}, f)
+    print(design, name, json.dumps(out, default=float)[:2000], flush=True)
+    return out
+
+
+def stage_refit(args):
+    """Layers 1 and 2 again on an earlier prepare's inputs (see the module notes)."""
+    import check_pairs as CP
+    from popstatgensim.cohort import SamplingDesign, sample_cohort
+    old = None
+    for fn in sorted(os.listdir(args.src)):
+        if fn.startswith('prepare_') and fn.endswith('.json'):
+            with open(os.path.join(args.src, fn)) as f:
+                old = json.load(f)['args']
+            break
+    if old is None:
+        raise FileNotFoundError('no prepare_*.json in %s' % args.src)
+    for k in ('n', 'generations', 'fraction', 'min_cm', 'seed', 'population', 'birth_years',
+              'age_r', 'n_sites'):
+        setattr(args, k, old[k])
+    os.makedirs(args.out, exist_ok=True)
+    pop, info = simulate(args)
+    meta = {'args': vars(args), 'from': args.src, 'population': info, 'designs': {}}
+    for d in args.designs:
+        sc = sample_cohort(pop, SamplingDesign.preset(d, fraction=args.fraction),
+                           seed=args.seed + 2)
+        idx = np.asarray(sc.cohort.idx)
+        label = np.random.default_rng(args.seed + 3).permutation(idx.size)
+        ids = np.array(['s%07d' % label[q] for q in range(idx.size)])
+        dm = {'n_sampled': int(idx.size), 'inputs': {}}
+        for name in args.inputs:
+            with open(os.path.join(args.src, 'cache_%s_%s.pkl' % (d, name)), 'rb') as f:
+                inp = pickle.load(f)['inp']
+            iid = np.asarray(inp.individuals['iid']).astype(str)
+            if iid.size != ids.size or not (iid == ids).all():
+                raise RuntimeError('the resampled cohort of %s differs from the cached one' % d)
+            dm['inputs'][name] = layers_and_truth(pop, idx, inp, d, name, args)
+        meta['designs'][d] = dm
+        with open(os.path.join(args.out, 'refit_%s_%s.json' % (
                 '_'.join(args.designs), '_'.join(args.inputs))), 'w') as f:
             json.dump(meta, f, indent=1, default=float)
 
@@ -538,7 +595,7 @@ def sibship_split(z, ok, Y, codes):
     ar = np.arange(Y[ok].size)
     l1 = np.log(np.clip(z['post1'][ok][ar, Y[ok]], _FLOOR['p'], 1.0))
     l3 = np.log(np.clip(z['post3'][0][ok][ar, Y[ok]], _FLOOR['p'], 1.0))
-    dist = np.isin(tr, ['deg4', 'deg5', 'deg6', 'UN'])
+    dist = np.isin(tr, ['deg4', 'deg5', 'deg6', 'DS', 'UN'])
     out = {}
     for name, h in (('with_sibship', has), ('without_sibship', ~has)):
         for g, m in (('close', ~dist), ('distant', dist)):
@@ -602,7 +659,7 @@ def headline(rep):
                      'ece': [o[L]['ece_top1'] for L in ('layer1', 'layer3', 'layer3_floor',
                                                         'layer3_within')],
                      'dlog': {g: d(g) for g in ('HS', 'GP', 'AV', 'DFC', '1C', 'HAV', 'GAV',
-                                                'GGP', 'deg4', 'deg5', 'deg6', 'UN')},
+                                                'GGP', 'deg4', 'deg5', 'deg6', 'DS', 'UN')},
                      'p_config': float(np.mean(cfg)) if cfg else None,
                      'best_T': ts, 'eps': es})
     return rows
@@ -720,6 +777,15 @@ def main(argv=None):
                         'the pedigree and the IBD segments do not depend on it)')
     p.add_argument('--n-iter', type=int, default=60)
     p.add_argument('--cpus', type=int, default=4)
+    p.add_argument('--d-distant', type=int, default=Pa.D_DISTANT_DEFAULT,
+                   help="D: degrees d_max + 1 to D are the distant class 'DS' (0: none)")
+    f = sub.add_parser('refit')
+    f.add_argument('--from', dest='src', required=True, help='the directory of prepare')
+    f.add_argument('--out', required=True)
+    f.add_argument('--designs', nargs='+', default=list(DESIGNS))
+    f.add_argument('--inputs', nargs='+', default=list(INPUTS), choices=INPUTS)
+    f.add_argument('--n-iter', type=int, default=60)
+    f.add_argument('--d-distant', type=int, default=Pa.D_DISTANT_DEFAULT)
     s = sub.add_parser('search')
     s.add_argument('--out', required=True, help='the directory of prepare')
     s.add_argument('--design', required=True)
@@ -741,12 +807,16 @@ def main(argv=None):
                    help='log probabilities are clipped here (pairs the model rules out are '
                         'counted apart)')
     args = ap.parse_args(argv)
+    if getattr(args, 'd_distant', None) == 0:
+        args.d_distant = None
     if args.stage == 'prepare':
         if args.n_sites is None:
             args.n_sites = 200000 if any(i.startswith('king') for i in args.inputs) else 2000
         if args.work is None:
             args.work = os.path.join(args.out, 'work')
         stage_prepare(args)
+    elif args.stage == 'refit':
+        stage_refit(args)
     elif args.stage == 'search':
         stage_search(args)
     else:

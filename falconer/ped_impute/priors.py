@@ -225,7 +225,8 @@ def n_relatives(code, fm=None):
     raise ValueError('no expected count for %r' % code)
 
 
-def explicit_space(d_max):
+def explicit_space(d_max, distant=False):
     """The scored type space of layer 1: the explicit codes (both orientations) through degree
-    3, 'deg4' ... 'deg{d_max}', and 'UN' ('CX' has no density and is not scored)."""
-    return T.type_space(d_max, include_other=False) + [T.UNRELATED]
+    3, 'deg4' ... 'deg{d_max}', 'DS' when `distant` (D-0063), and 'UN' ('CX' has no density
+    and is not scored)."""
+    return T.type_space(d_max, include_other=False, distant=distant) + [T.UNRELATED]

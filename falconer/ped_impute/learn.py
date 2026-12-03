@@ -8,11 +8,16 @@ with a stated pseudo-count, and never touching a value the user set:
 
 * **rates per degree** $r_d$ (and $r_{UN}$).  The prior of type $R$ for pair $ij$ is
   $\\pi_{ijR} = r_{d(R)} e_R s_{ijR} / Z_{ij}$ with $s_{ijR} = N_R g_R(\\Delta_{ij})$ fixed.
-  With expected counts $n_R = \\sum_{ij} \\gamma_{ijR}$ and exposures
-  $E_R = \\sum_{ij} s_{ijR} / Z_{ij}$, the update is the fixed point
+  The rows are listed pairs only, so the likelihood is conditioned on listing: with $q_R$
+  the probability that a pair of type $R$ is listed (`library.p_included` with the profile's
+  inclusion rule; 1 for 'DS' and 'UN', whose rates are rates among listed pairs), a listed
+  pair is of type $R$ with probability
+  $r_{d(R)} e_R s_{ijR} q_R / Z'_{ij}$, $Z'_{ij} = \\sum_R r_{d(R)} e_R s_{ijR} q_R$.  With
+  expected counts $n_R = \\sum_{ij} \\gamma_{ijR}$ and exposures
+  $E_R = \\sum_{ij} s_{ijR} q_R / Z'_{ij}$, the update is the fixed point
   $r_d = (n_d + c_r) / (\\sum_{R \\in d} e_R E_R + c_r / \\bar r)$, which shrinks each degree's
   rate toward the common rate $\\bar r$ (the demographic model's split between degrees);
-  $r_{UN}$ is not shrunk.  Default pseudo-count $c_r = 1$.
+  $r_{UN}$ and $r_{DS}$ are not shrunk.  Default pseudo-count $c_r = 1$.
 * **enrichments** $e_R$ per explicit type in a degree with several types:
   $e_R = (n_R + c_e) / (r_d E_R + c_e)$, a Gamma$(c_e, c_e)$ prior with mean 1; default
   $c_e = 20$ pairs.  Degree classes and 'UN' keep $e = 1$.
@@ -35,7 +40,10 @@ with a stated pseudo-count, and never touching a value the user set:
   IBD2 from background sharing is the job of the density's background part
   (`library.zero_logpdf`), whose weight and mean (`ibd2_zero_eps`, `ibd2_zero_bg_cm`) are
   fixed.
-* **background** ('UN' for segment profiles): weighted moments (`pairs.Background.fit`).
+* **background** ('UN' for segment profiles, or 'DS' when the type space has it):
+  weighted moments (`pairs.Background.fit`, from the posteriors of its class); and the
+  **distant class** 'DS' of `king_kin` (D-0063): the weights of its degrees, from the 'DS'
+  posteriors with a Dirichlet pseudo-count toward their prior (`distant.KinshipDistant.fit`).
 
 Provenance of every value: 'default', 'learned (n)' with n the effective number of pairs
 behind it, or 'user'.
@@ -77,6 +85,8 @@ class SampleParams:
     family      priors.FamilyModel (universal; user may set)
     nuisance    {name: value} for the library
     background  pairs.Background or None
+    distant     distant.KinshipDistant ('DS' of king_kin) or None (segment profiles keep
+                their 'DS' in `background`)
     provenance  {name: 'default' | 'learned (n)' | 'user'} for 'rates.<g>', 'enrich.<code>',
                 'ages.<field>', 'family.<field>', 'nuisance.<name>', 'background'
     """
@@ -87,6 +97,7 @@ class SampleParams:
     nuisance: dict
     background: object = None
     provenance: dict = field(default_factory=dict)
+    distant: object = None
 
     def to_dict(self):
         """Every value with its provenance, as plain JSON values."""
@@ -94,14 +105,17 @@ class SampleParams:
                'ages': self.ages.to_dict(), 'family': self.family.to_dict(),
                'nuisance': dict(self.nuisance),
                'background': None if self.background is None else self.background.to_dict(),
+               'distant': None if self.distant is None else self.distant.to_dict(),
                'provenance': dict(self.provenance)}
         return out
 
 
 def group_of(code):
-    """Rate group of a code: 'd{degree}' or 'UN'."""
+    """Rate group of a code: 'd{degree}', 'DS' or 'UN'."""
     d = T.get_type(code).degree
-    return 'UN' if d is None else 'd%d' % d
+    if d is None:
+        return T.DISTANT if code == T.DISTANT else 'UN'
+    return 'd%d' % d
 
 
 def _apply_user(sp, user):
@@ -149,9 +163,29 @@ def _normalize(x):
     return x - _lse(x)
 
 
+def _log_listed(pd, codes, lib, sp):
+    """(K,) $\\log q_R$, with $q_R$ the probability that a pair of type R is listed (the tool's own
+    listing and the profile's inclusion rule, `library.p_included` under the current nuisance
+    values).  1 for 'DS' and 'UN', whose rates are rates among listed pairs (the listing
+    absorbed: as a rate in the whole sample, KING's 'UN' would be astronomically large under
+    a kinship threshold, and the pedigree layer weighs it against the relatives' rates), and
+    for codes the library does not hold."""
+    from . import pairs as Pa
+    rule = Pa._library_rule(pd.profile.inclusion_rule)
+    out = np.zeros(len(codes))
+    for q, c in enumerate(codes):
+        if c in (T.DISTANT, T.UNRELATED):
+            continue
+        if lib.has(c):
+            out[q] = math.log(max(float(lib.p_included(c, rule, sp.nuisance)), 1e-300))
+    return out
+
+
 def _update_rates(sp, codes, S0, gamma, fixed, learn_rates, learn_enrich, c_r=1.0, c_e=20.0,
                   inner=10):
-    """Fixed-point M step for the rates and enrichments (see the module notes)."""
+    """Fixed-point M step for the rates and enrichments (see the module notes).  S0 here
+    carries $\\log s + \\log q$ (`_log_listed`), so the exposures and the normalizer are
+    those of the listed pairs."""
     groups = np.array([group_of(c) for c in codes])
     nR = gamma.sum(axis=0)
     multi = {}
@@ -166,7 +200,7 @@ def _update_rates(sp, codes, S0, gamma, fixed, learn_rates, learn_enrich, c_r=1.
         E = (es / Z[:, None]).sum(axis=0)
         e = np.array([sp.enrich.get(c, 1.0) for c in codes])
         old = dict(sp.rates)
-        rel = [g for g in set(groups.tolist()) if g != 'UN']
+        rel = [g for g in set(groups.tolist()) if g not in ('UN', T.DISTANT)]
         nd = {g: nR[groups == g].sum() for g in set(groups.tolist())}
         Ed = {g: (e * E)[groups == g].sum() for g in set(groups.tolist())}
         rbar = sum(nd[g] for g in rel) / max(sum(Ed[g] for g in rel), 1e-300)
@@ -174,7 +208,7 @@ def _update_rates(sp, codes, S0, gamma, fixed, learn_rates, learn_enrich, c_r=1.
             for g in nd:
                 if 'rates.' + g in fixed:
                     continue
-                if g == 'UN':
+                if g in ('UN', T.DISTANT):
                     sp.rates[g] = max(nd[g], 1e-3) / max(Ed[g], 1e-300)
                 else:
                     sp.rates[g] = (nd[g] + c_r) / (Ed[g] + c_r / max(rbar, 1e-300))
@@ -279,7 +313,10 @@ def _update_nuisance(sp, pd, lib, codes, gamma, fixed, kind, max_rows=20000, see
     todo = [k for k in spec if 'nuisance.' + k not in fixed and k in sp.nuisance]
     if not todo:
         return sp
-    cols = [q for q, c in enumerate(codes) if c != T.UNRELATED or lib.has(c)]
+    # library types, and 'DS' of king_kin, whose density depends on the nuisance values
+    cols = [q for q, c in enumerate(codes)
+            if (c != T.UNRELATED and c != T.DISTANT) or lib.has(c)
+            or (c == T.DISTANT and sp.distant is not None)]
     w = gamma[:, cols]
     rows = np.flatnonzero(w.sum(axis=1) > 1e-3)
     if rows.size < 10:
@@ -302,7 +339,7 @@ def _update_nuisance(sp, pd, lib, codes, gamma, fixed, kind, max_rows=20000, see
         def obj(y):
             nu = dict(sp.nuisance)
             nu[name] = finv(y)
-            L = Pa.loglik_matrix(sub, ccodes, lib, nu, None)
+            L = Pa.loglik_matrix(sub, ccodes, lib, nu, None, distant=sp.distant)
             L = np.where(np.isfinite(L), L, -1e6)
             return -scale * (w * L).sum() + 0.5 * ((y - f(d0)) / psd) ** 2
 
@@ -338,16 +375,17 @@ def _loglik(pd, codes, lib, sp, ages, age_weighted=True):
     L = np.zeros((pd.n, len(codes)))
     if rest:
         L[:, rest] = Pa.loglik_matrix(pd, [codes[q] for q in rest], lib, sp.nuisance,
-                                      sp.background)
+                                      sp.background, distant=sp.distant)
     Pa.mix_class_columns(L, pd, codes, lib, ages, Lm)
     return np.where(np.isfinite(L), L, -1e6), Lm
 
 
 def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, verbose=False,
-        c_r=1.0, c_e=20.0, age_pseudo=10.0, age_weighted_classes=True):
+        c_r=1.0, c_e=20.0, age_pseudo=10.0, age_weighted_classes=True, d_distant=None):
     """Run the EM.  Returns (SampleParams, posterior (n, K), loglik (n, K), normalized log
     prior (n, K), history).  `age_weighted_classes` False scores degree classes with the
-    library's equal member weights (`pairs.infer_pairs`)."""
+    library's equal member weights (`pairs.infer_pairs`).  When `codes` hold 'DS', its
+    degrees are d_max + 1 to `d_distant` (default `pairs.D_DISTANT_DEFAULT`)."""
     from . import pairs as Pa
     if learn is True:
         learn = set(KINDS)
@@ -359,12 +397,23 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
         if bad:
             raise ValueError('unknown learn targets %s' % sorted(bad))
     kind = pd.kind
-    bg = None
+    has_ds = T.DISTANT in codes
+    if has_ds and d_distant is None:
+        d_distant = Pa.D_DISTANT_DEFAULT
+    fam = P.FamilyModel.default()
+    bg = dist = None
     if not lib.has(T.UNRELATED):
-        bg = Pa.Background.initial(kind, pd.stats, lib, lib.profile.get('min_cm'), d_max)
+        n_distant = (int(d_distant) - d_max) if has_ds else 6
+        bg = Pa.Background.initial(kind, pd.stats, lib, lib.profile.get('min_cm'), d_max,
+                                   n_distant=n_distant, split=has_ds, family=fam)
+    elif has_ds:
+        from . import distant as Di
+        dist = Di.KinshipDistant.initial(lib, d_max, d_distant,
+                                         Pa._library_rule(pd.profile.inclusion_rule), fam)
     sp = SampleParams(rates={group_of(c): 1.0 for c in codes}, enrich={},
-                      ages=A.AgeParams.default(), family=P.FamilyModel.default(),
-                      nuisance=_initial_nuisance(lib, pd, d_max, kind), background=bg)
+                      ages=A.AgeParams.default(), family=fam,
+                      nuisance=_initial_nuisance(lib, pd, d_max, kind), background=bg,
+                      distant=dist)
     for k in A.AgeParams.default().to_dict():
         sp.provenance['ages.' + k] = 'default'
     for k in sp.family.to_dict():
@@ -375,19 +424,23 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
         sp.provenance['rates.' + g] = 'default'
     if bg is not None:
         sp.provenance['background'] = 'default'
+    if dist is not None:
+        sp.provenance['distant'] = 'default'
     sp, fixed = _apply_user(sp, user)
 
     ages = A.Ages(sp.ages, sp.family)
     S0 = Pa.prior_matrix(pd, codes, ages)
     S0 = np.where(np.isfinite(S0), S0, -1e3)
     q_un = codes.index(T.UNRELATED) if T.UNRELATED in codes else None
+    q_ds = codes.index(T.DISTANT) if has_ds else None
     L, Lm = _loglik(pd, codes, lib, sp, ages, age_weighted_classes)
     history = []
     prev = -np.inf
     for it in range(int(n_iter) + 1):
-        lp = _normalize(_log_prior(sp, codes, S0))
-        joint = L + lp
-        ll = float(_lse(joint).sum())
+        lpi = _log_listed(pd, codes, lib, sp)
+        lpu = _log_prior(sp, codes, S0)
+        joint = L + lpu
+        ll = float((_lse(joint) - _lse(lpu + lpi[None, :])).sum())
         gamma = np.exp(_normalize(joint))
         history.append({'iter': it, 'loglik': ll, 'rates': dict(sp.rates),
                         'ages': sp.ages.to_dict(), 'nuisance': dict(sp.nuisance)})
@@ -396,8 +449,8 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
         if it == n_iter or not learn or (it > 2 and abs(ll - prev) < tol * max(pd.n, 1)):
             break
         prev = ll
-        sp = _update_rates(sp, codes, S0, gamma, fixed, 'rates' in learn, 'enrich' in learn,
-                           c_r=c_r, c_e=c_e)
+        sp = _update_rates(sp, codes, S0 + lpi[None, :], gamma, fixed, 'rates' in learn,
+                           'enrich' in learn, c_r=c_r, c_e=c_e)
         if 'ages' in learn and it >= 1:
             old = sp.ages
             sp, n_po, n_fs = _update_ages(sp, pd, codes, gamma, fixed, age_pseudo)
@@ -416,10 +469,21 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
                    for k in old):
                 L, Lm = _loglik(pd, codes, lib, sp, ages, age_weighted_classes)
         if 'background' in learn and sp.background is not None and 'background' not in fixed:
-            sp.background = sp.background.fit(pd.stats, gamma[:, q_un])
-            sp.provenance['background'] = 'learned (%.0f)' % gamma[:, q_un].sum()
+            sp.background = sp.background.fit(
+                pd.stats, gamma[:, q_un], None if q_ds is None else gamma[:, q_ds])
+            sp.provenance['background'] = 'learned (%.0f)' % gamma[
+                :, q_un if q_ds is None or not sp.background.split else q_ds].sum()
             v = sp.background.loglik(pd.stats)
             L[:, q_un] = np.where(np.isfinite(v), v, -1e6)
+            if q_ds is not None and sp.background.split:
+                v = sp.background.loglik_distant(pd.stats)
+                L[:, q_ds] = np.where(np.isfinite(v), v, -1e6)
+        if 'background' in learn and sp.distant is not None and 'distant' not in fixed:
+            nu = lib._nuis(sp.nuisance)
+            sp.distant = sp.distant.fit(pd.stats, gamma[:, q_ds], nu, lib)
+            sp.provenance['distant'] = 'learned (%.0f)' % gamma[:, q_ds].sum()
+            v = sp.distant.loglik(pd.stats, nu, lib)
+            L[:, q_ds] = np.where(np.isfinite(v), v, -1e6)
     lp = _normalize(_log_prior(sp, codes, S0))
     post = np.exp(_normalize(L + lp))
     return sp, post, L, lp, history

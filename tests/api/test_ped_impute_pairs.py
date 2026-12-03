@@ -208,7 +208,9 @@ def _fitted():
         rng = np.random.default_rng(7)
         lib = L.load('king_kin')
         inp, truth = _simulate(4000, rng, lib, PROBS, ibs0_scale=0.06)
-        res = Pa.infer_pairs(inp, d_max=4)
+        # the synthetic cohort has no distant relatives (its 'UN' pairs are KING's noise
+        # alone): the type space before the distant class of D-0063
+        res = Pa.infer_pairs(inp, d_max=4, d_distant=None)
         _CACHE['res'] = (res, truth, inp, lib)
     return _CACHE['res']
 
@@ -306,7 +308,7 @@ def test_cohort_without_birth_years_has_no_age_factor():
     ind = {k: v for k, v in inp0.individuals.items() if k != 'birth_year'}
     inp = S.PedInput(individuals=ind, pair_summary=inp0.pair_summary,
                      profiles=inp0.profiles).validate()
-    res = Pa.infer_pairs(inp, d_max=4)
+    res = Pa.infer_pairs(inp, d_max=4, d_distant=None)
     assert not res.data.ages_known
     sp = res.params
     ref = np.array([math.log(sp.rates[Le.group_of(c)]) + math.log(sp.enrich.get(c, 1.0))
@@ -325,8 +327,9 @@ def test_user_values_are_kept():
     rng = np.random.default_rng(3)
     lib = L.load('king_kin')
     inp, _ = _simulate(800, rng, lib, PROBS)
-    res = Pa.infer_pairs(inp, d_max=4, params={'ages': {'mean_mother': 25.0},
-                                                'nuisance': {'noise_scale': 1.3}})
+    res = Pa.infer_pairs(inp, d_max=4, d_distant=None,
+                         params={'ages': {'mean_mother': 25.0},
+                                 'nuisance': {'noise_scale': 1.3}})
     assert res.params.ages.mean_mother == 25.0
     assert res.params.provenance['ages.mean_mother'] == 'user'
     assert res.params.nuisance['noise_scale'] == 1.3

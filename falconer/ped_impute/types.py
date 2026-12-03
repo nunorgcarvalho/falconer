@@ -18,7 +18,8 @@ The type space of version 1 (design section 2.2, decisions D-0045 and D-0047, Q4
     degree 2   HS GP GC AV NN DFC
     degree 3   1C  HAV HNN  GAV GNN  GGP GGC
     degree 4+  deg4, deg5, ...   one class per degree (degree only, no type)
-    other      UN unrelated or background;  CX complex (anything else)
+    distant    DS a relative of degree d_max + 1 to D, degree not distinguished (D-0063)
+    other      UN unrelated (beyond degree D, or no common ancestor);  CX complex (anything else)
 
 There is no consanguinity in version 1: kinship is the outbred value
 phi = a * (1/2)**(u + v + 1), and the degree is the nearest integer to -log2(phi) - 1, so
@@ -26,12 +27,15 @@ the kinship of degree d is 2**-(d + 1).  A double first cousin pair has two coup
 ancestors (a = 4 ancestors, u = v = 2) and kinship 1/8, degree 2.  The degree classes
 'deg1', 'deg2', ... also exist as codes, for evidence that only speaks of degrees (their
 kinship is that of the degree).  'UN' has kinship 0 and no degree; 'CX' has neither (NaN
-kinship, no degree).
+kinship, no degree).  'DS' (distant) has no single degree either: it covers the degrees just
+beyond the last degree class up to a conventional D (`pairs.D_DISTANT_DEFAULT`), above which
+pairs are called unrelated, and is scored by a mixture over those degrees (`distant`); its
+nominal kinship is 0, like 'UN', since no path is implied.
 
 Scalar functions take a code or a label and return Python values; the `*_array` functions
 take a sequence of codes and return NumPy arrays (degree -1 where there is none).
 
-Public names: RelType, TYPES, EXPLICIT_CODES, UNRELATED, COMPLEX, NO_DEGREE, type_code,
+Public names: RelType, TYPES, EXPLICIT_CODES, UNRELATED, DISTANT, COMPLEX, NO_DEGREE, type_code,
 parse_code, degree_class, is_degree_class, get_type, label, degree, kinship, reverse,
 is_symmetric, type_space, degree_of_kinship, kinship_of_degree, kinship_array, degree_array,
 reverse_array.
@@ -42,14 +46,15 @@ from dataclasses import dataclass
 
 import numpy as np
 
-__all__ = ['RelType', 'TYPES', 'EXPLICIT_CODES', 'UNRELATED', 'COMPLEX', 'NO_DEGREE',
+__all__ = ['RelType', 'TYPES', 'EXPLICIT_CODES', 'UNRELATED', 'DISTANT', 'COMPLEX', 'NO_DEGREE',
            'type_code', 'parse_code', 'degree_class', 'is_degree_class', 'get_type', 'label',
            'degree', 'kinship', 'reverse', 'is_symmetric', 'type_space', 'degree_of_kinship',
            'kinship_of_degree', 'kinship_array', 'degree_array', 'reverse_array']
 
 UNRELATED = 'UN'
+DISTANT = 'DS'
 COMPLEX = 'CX'
-NO_DEGREE = -1          # degree in the array functions for 'UN' and 'CX'
+NO_DEGREE = -1          # degree in the array functions for 'UN', 'DS' and 'CX'
 
 _CODE = re.compile(r'^u(\d+)v(\d+)a(\d+)$')
 _DEG = re.compile(r'^deg(\d+)$')
@@ -98,11 +103,11 @@ def degree_of_kinship(phi):
 class RelType:
     """One relationship type.
 
-    code      'u{u}v{v}a{a}', 'deg{d}', 'UN' or 'CX'
+    code      'u{u}v{v}a{a}', 'deg{d}', 'DS', 'UN' or 'CX'
     label     short name ('FS', 'AV', 'deg4', 'UN', ...)
-    u, v, a   ancestry of an explicit type (None for degree classes, 'UN', 'CX')
-    degree    int, or None for 'UN' and 'CX'
-    kinship   outbred kinship (0.0 for 'UN', NaN for 'CX')
+    u, v, a   ancestry of an explicit type (None for degree classes, 'DS', 'UN', 'CX')
+    degree    int, or None for 'DS', 'UN' and 'CX'
+    kinship   outbred kinship (0.0 for 'DS' and 'UN', NaN for 'CX')
     text      what the type says, from id1's point of view
     """
     code: str
@@ -169,6 +174,9 @@ for _t in _EXPLICIT:
     TYPES[_r.code] = _r
 TYPES[UNRELATED] = RelType(UNRELATED, 'UN', None, None, None, None, 0.0,
                            'unrelated, or related only through the background')
+TYPES[DISTANT] = RelType(DISTANT, 'DS', None, None, None, None, 0.0,
+                         'a distant relative, beyond the last degree class up to degree D '
+                         '(degree not distinguished)')
 TYPES[COMPLEX] = RelType(COMPLEX, 'CX', None, None, None, None, math.nan,
                          'related through more than one line, not modeled explicitly')
 
@@ -183,7 +191,7 @@ def _degree_type(d):
 
 
 def get_type(code):
-    """The `RelType` of a code ('u1v1a2', 'deg4', 'UN', 'CX') or label ('FS', ...).  Any
+    """The `RelType` of a code ('u1v1a2', 'deg4', 'DS', 'UN', 'CX') or label ('FS', ...).  Any
     degree class 'deg{d}' with d >= 1 is accepted.  KeyError for anything else."""
     code = str(code)
     if code in TYPES:
@@ -197,24 +205,25 @@ def get_type(code):
 
 
 def label(code):
-    """The short label of a code ('u1v1a2' -> 'FS'); 'deg{d}', 'UN' and 'CX' are their own."""
+    """The short label of a code ('u1v1a2' -> 'FS'); 'deg{d}', 'DS', 'UN' and 'CX' are their
+    own."""
     return get_type(code).label
 
 
 def degree(code):
-    """The degree of a type (int), or None for 'UN' and 'CX'."""
+    """The degree of a type (int), or None for 'DS', 'UN' and 'CX'."""
     return get_type(code).degree
 
 
 def kinship(code):
     """The outbred kinship of a type: a * (1/2)**(u + v + 1), 2**-(d + 1) for a degree
-    class, 0.0 for 'UN', NaN for 'CX'."""
+    class, 0.0 for 'DS' and 'UN', NaN for 'CX'."""
     return get_type(code).kinship
 
 
 def reverse(code):
     """The code of the same pair read from id2's point of view (u and v swapped).  Degree
-    classes, 'UN' and 'CX' are their own reverse.  A label gives a code."""
+    classes, 'DS', 'UN' and 'CX' are their own reverse.  A label gives a code."""
     return get_type(code).reverse_code
 
 
@@ -223,14 +232,17 @@ def is_symmetric(code):
     return get_type(code).symmetric
 
 
-def type_space(d_max=4, *, include_other=True):
+def type_space(d_max=4, *, include_other=True, distant=False):
     """The codes of the type space up to degree d_max (design section 2.2): the explicit
-    types through degree 3, 'deg4' ... 'deg{d_max}', and 'UN' and 'CX' when include_other.
-    d_max >= 3 (the default 4 is KING-only input; 6 when segments are present)."""
+    types through degree 3, 'deg4' ... 'deg{d_max}', 'DS' when `distant`, and 'UN' and 'CX'
+    when include_other.  d_max >= 3 (the default 4 is KING-only input; 6 when segments are
+    present)."""
     d_max = int(d_max)
     if d_max < 3:
         raise ValueError('d_max must be at least 3 (explicit types go through degree 3)')
     out = list(EXPLICIT_CODES) + [degree_class(d) for d in range(4, d_max + 1)]
+    if distant:
+        out.append(DISTANT)
     if include_other:
         out += [UNRELATED, COMPLEX]
     return out
@@ -242,7 +254,8 @@ def kinship_array(codes):
 
 
 def degree_array(codes):
-    """Degree of each code in a sequence, as an int array (NO_DEGREE = -1 for 'UN', 'CX')."""
+    """Degree of each code in a sequence, as an int array (NO_DEGREE = -1 for 'DS', 'UN',
+    'CX')."""
     return np.array([NO_DEGREE if get_type(c).degree is None else get_type(c).degree
                      for c in codes], dtype=np.int64)
 

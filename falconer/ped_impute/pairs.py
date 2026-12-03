@@ -1,7 +1,8 @@
 """Layer 1 of pedImpute: pair posteriors (design sections 2.5 and 3.1).
 
 For every row of the pair table, over the type space of `priors.explicit_space` (explicit
-types through degree 3 in both orientations, degree classes 'deg4' ... 'deg{d_max}', and 'UN'),
+types through degree 3 in both orientations, degree classes 'deg4' ... 'deg{d_max}', the
+distant class 'DS' and 'UN'),
 
 $$P(R \\mid t_{ij}, b_i, b_j) \\propto r_{d(R)}\\, e_R\\, N_R\\, g_R(b_j - b_i)\\; L_R(t_{ij}),$$
 
@@ -28,6 +29,17 @@ learned here are rates in the whole sample, as long as `p_listed` is right.  Pai
 carry evidence through $1 - $ `p_included` (`absent_logp`), which the pedigree layer applies
 to implied relationships.
 
+Distant relatives ('DS', decision D-0063).  Everyone is related at some degree; pairs beyond
+degree $D$ (`d_distant`, default `D_DISTANT_DEFAULT` = 12) are called unrelated ('UN') by
+convention, and the degrees $d_{\\max} + 1$ to $D$ form the class 'DS', scored as a mixture
+over those degrees of their realized sharing, each conditioned on the pair being listed, with
+weights learned by the EM toward a prior $\\propto N_d\\,P(\\text{listed} \\mid d)$.  For
+`king_kin` the class is `distant.KinshipDistant` (the Hill and Weir 2011 spread of realized
+IBD plus KING's estimation noise, truncated at the listing threshold); for segment profiles it
+is the distant components of `Background` (with `split`), whose free component is then 'UN'
+alone.  `d_distant=None` gives the type space before D-0063 (no 'DS'; every degree beyond
+d_max is 'UN').
+
 Background ('UN') for segment profiles.  The library has no density for unrelated pairs that
 share segments by distant relatedness (S3 section 4.4).  `Background` supplies one, in the
 ERSA form (Huff et al. 2011): a mixture of theory components for the degrees just beyond
@@ -47,8 +59,9 @@ independent, so layer 1 scores the rows of one profile: by default the richest p
 ('segments' > 'king_seg' > 'king_kin').
 
 Public names: PairData, Background, PairResult, infer_pairs, type_space, loglik_matrix,
+D_DISTANT_DEFAULT,
 prior_matrix, absent_logp, truth_class, distant_count_shape, member_map, member_log_weights,
-class_member_logliks, mix_class_columns.
+class_member_logliks, mix_class_columns, degree_labels, degree_label_order.
 """
 import math
 from dataclasses import dataclass, field, replace
@@ -63,10 +76,12 @@ from . import types as T
 
 __all__ = ['PairData', 'Background', 'PairResult', 'infer_pairs', 'type_space',
            'loglik_matrix', 'prior_matrix', 'absent_logp', 'truth_class', 'D_MAX_DEFAULT',
+           'D_DISTANT_DEFAULT',
            'distant_count_shape', 'member_map', 'member_log_weights', 'class_member_logliks',
-           'mix_class_columns']
+           'mix_class_columns', 'degree_labels', 'degree_label_order']
 
 D_MAX_DEFAULT = {'segments': 6, 'king_seg': 4, 'king_kin': 4}
+D_DISTANT_DEFAULT = 12       # D: pairs of a higher degree are called unrelated (D-0063)
 IBD2_SD_FLOOR = 5e-4         # smallest learned half-normal scale of IBD2 at zero
 _PRIORITY = ('segments', 'king_seg', 'king_kin')
 
@@ -191,13 +206,13 @@ class PairData:
                         ages_known=self.ages_known, **kw)
 
 
-def type_space(lib, d_max):
-    """The scored codes for a library: `priors.explicit_space(d_max)` restricted to types the
-    library has (any orientation), 'UN' always (a background model supplies it where the
-    library lacks it)."""
+def type_space(lib, d_max, distant=False):
+    """The scored codes for a library: `priors.explicit_space(d_max, distant)` restricted to
+    types the library has (any orientation), 'UN' always (a background model supplies it where
+    the library lacks it) and 'DS' when `distant` (a distant model supplies it)."""
     out = []
-    for c in P.explicit_space(d_max):
-        if c == T.UNRELATED or lib.has(c):
+    for c in P.explicit_space(d_max, distant):
+        if c in (T.UNRELATED, T.DISTANT) or lib.has(c):
             out.append(c)
     return out
 
@@ -223,10 +238,20 @@ class Background:
                 (`library.ersa_count`) and an exponential length beyond the threshold with
                 mean 100 / m cM (m meioses)
     weights     mixture weights of the distant degrees and, last, the free component (among
-                listed background pairs, so each absorbs its own listing probability)
+                listed background pairs, so each absorbs its own listing probability); with
+                `split`, the weights of the distant degrees alone
     phi         overdispersion of the distant components' counts: negative binomial with
                 $\\mathrm{Var}(n) = \\lambda (1 + \\phi)$ (0 is Poisson); from the library's
                 deepest degree class (`distant_count_shape`)
+    split       True when the distant degrees are the 'DS' class of their own (D-0063):
+                `loglik_distant` is the class 'DS' (the distant components, `weights` among
+                them) and `loglik` the class 'UN' (the free component alone: sharing beyond
+                degree D).  False: one 'UN' class, the mixture of everything (the version
+                before D-0063)
+    phis        per distant degree overdispersion, overriding `phi` (king_seg: from the
+                Hill and Weir variance, `distant.sharing_shape`, thinned at the threshold)
+    prior       with `split`, the prior weights $v^0_d \\propto N_d\\,P(\\text{listed} \\mid d)$ of
+                the distant degrees, toward which `fit` shrinks with pseudo-count `pseudo`
     """
     kind: str
     lam: float = 1.2
@@ -238,12 +263,18 @@ class Background:
     distant: tuple = ()
     weights: tuple = (1.0,)
     phi: float = 0.0
+    split: bool = False
+    phis: tuple = ()
+    prior: tuple = ()
+    pseudo: float = 10.0
 
     def to_dict(self):
         return {'kind': self.kind, 'lam': self.lam, 'shape_mult': self.shape_mult,
                 'scale': self.scale, 'ibd2_sd': self.ibd2_sd,
                 'distant_degrees': [d for d, _ in self.distant],
-                'weights': [float(w) for w in self.weights], 'phi': float(self.phi)}
+                'weights': [float(w) for w in self.weights], 'phi': float(self.phi),
+                'split': bool(self.split), 'phis': [float(x) for x in self.phis],
+                'prior': [float(x) for x in self.prior]}
 
     # -- count model components -------------------------------------------------------
 
@@ -283,15 +314,37 @@ class Background:
         ibd1 = np.asarray(stats_.get('ibd1'), float)
         nn = np.asarray(stats_.get('n_seg_merged', np.full(ibd1.size, np.nan)), float)
         has_n, has_l = np.isfinite(nn), np.isfinite(ibd1)
-        rows = []
-        for _, mem in self.distant:
-            sub = [math.log(wm) + self._comp_logpdf(lam, 1.0, sc, nn, ibd1, has_n, has_l,
-                                                    self.phi)
-                   for lam, sc, wm in mem]
-            rows.append(special.logsumexp(np.array(sub), axis=0))
+        rows = list(self._distant_rows(nn, ibd1, has_n, has_l))
         rows.append(self._comp_logpdf(self.lam, self.shape_mult, self.scale, nn, ibd1,
                                       has_n, has_l))
         return np.array(rows)
+
+    def _distant_rows(self, nn, ibd1, has_n, has_l):
+        """(k, n) log densities of the distant degrees' components (no weights, no IBD2)."""
+        rows = []
+        for q, (_, mem) in enumerate(self.distant):
+            phi = self.phis[q] if self.phis else self.phi
+            sub = [math.log(wm) + self._comp_logpdf(lam, 1.0, sc, nn, ibd1, has_n, has_l, phi)
+                   for lam, sc, wm in mem]
+            rows.append(special.logsumexp(np.array(sub), axis=0))
+        if not rows:
+            return np.zeros((0, np.asarray(ibd1).size))
+        return np.array(rows)
+
+    def _distant_components(self, stats_):
+        ibd1 = np.asarray(stats_.get('ibd1'), float)
+        nn = np.asarray(stats_.get('n_seg_merged', np.full(ibd1.size, np.nan)), float)
+        return self._distant_rows(nn, ibd1, np.isfinite(nn), np.isfinite(ibd1))
+
+    def loglik_distant(self, stats_):
+        """Log density of the class 'DS' per pair (`split` only): the distant degrees'
+        components with their weights, and IBD2 as for 'UN'."""
+        if not self.split:
+            raise ValueError('this background has no distant class of its own (split False)')
+        ibd1 = np.asarray(stats_.get('ibd1'), float)
+        lw = np.log(np.maximum(np.asarray(self.weights, float), 1e-300))
+        return self._ibd2_logpdf(stats_, ibd1.size) + special.logsumexp(
+            self._distant_components(stats_) + lw[:, None], axis=0)
 
     def _ibd2_logpdf(self, stats_, n):
         """IBD2 as for the library's k2 = 0 types: a half-normal at zero contaminated by
@@ -315,13 +368,21 @@ class Background:
             out[ok] += stats.gamma.logpdf(np.maximum(ibd1[ok], 1e-12), self.shape_mult,
                                           scale=self.scale)
             return out
+        if self.split:                       # 'UN' alone: the free component
+            nn = np.asarray(stats_.get('n_seg_merged', np.full(n, np.nan)), float)
+            return out + self._comp_logpdf(self.lam, self.shape_mult, self.scale, nn, ibd1,
+                                           np.isfinite(nn), np.isfinite(ibd1))
         lw = np.log(np.maximum(np.asarray(self.weights, float), 1e-300))
         return out + special.logsumexp(self._components(stats_) + lw[:, None], axis=0)
 
-    def fit(self, stats_, w):
+    def fit(self, stats_, w, w_distant=None):
         """Weighted M step (weights w per pair: the posterior of 'UN'); returns a new
         Background.  For the count model one EM step inside the mixture: responsibilities of
-        the components, new weights, and the free component's moments."""
+        the components, new weights, and the free component's moments.  With `split`,
+        `w_distant` (the posterior of 'DS') drives the distant degrees' weights
+        (`_fit_split`)."""
+        if self.split:
+            return self._fit_split(stats_, w, w_distant)
         w = np.asarray(w, float)
         ibd1 = np.asarray(stats_['ibd1'], float)
         ok = np.isfinite(ibd1) & (w > 0)
@@ -369,35 +430,138 @@ class Background:
         theta = max(kt2 / kt, 1e-3)
         return replace(out, lam=lam, shape_mult=kt / theta, scale=theta)
 
+    def _ibd2_sd_fit(self, stats_, w):
+        """The half-normal scale of IBD2 from pairs weighted by w (see `fit`)."""
+        ibd1 = np.asarray(stats_['ibd1'], float)
+        x2 = np.asarray(stats_.get('ibd2', np.full(ibd1.size, np.nan)), float)
+        o2 = np.isfinite(ibd1) & (w > 0) & np.isfinite(x2)
+        if w[o2].sum() < 5:
+            return self.ibd2_sd
+        x = np.maximum(x2[o2], 0.0)
+        hn = Lb.zero_logpdf(x, self.ibd2_sd)
+        tot = Lb.zero_logpdf(x, self.ibd2_sd, Lb.ZERO_EPS, Lb.ZERO_BG_CM / self.genome_cm)
+        rw = w[o2] * np.exp(math.log1p(-Lb.ZERO_EPS) + hn - tot)
+        if rw.sum() < 5:
+            return self.ibd2_sd
+        return max(math.sqrt(np.average(x ** 2, weights=rw)), IBD2_SD_FLOOR)
+
+    def _fit_split(self, stats_, w_un, w_ds):
+        """M step with a class 'DS' of its own: the distant degrees' weights from the 'DS'
+        posteriors (responsibilities within the class, shrunk toward `prior` with `pseudo`
+        pairs), the free component's moments from the 'UN' posteriors, and the IBD2 scale
+        from both."""
+        w_un = np.asarray(w_un, float)
+        w_ds = np.zeros_like(w_un) if w_ds is None else np.asarray(w_ds, float)
+        out = replace(self, ibd2_sd=self._ibd2_sd_fit(stats_, w_un + w_ds))
+        ibd1 = np.asarray(stats_['ibd1'], float)
+        ok = np.isfinite(ibd1) & (w_ds > 1e-6)
+        if self.distant and w_ds[ok].sum() >= 1e-3:
+            sub = {k: np.asarray(v, float)[ok] for k, v in stats_.items()
+                   if k in ('ibd1', 'n_seg_merged')}
+            lw = np.log(np.maximum(np.asarray(self.weights, float), 1e-300))
+            lc = self._distant_components(sub) + lw[:, None]
+            r = np.exp(lc - special.logsumexp(lc, axis=0, keepdims=True))
+            v0 = np.asarray(self.prior, float) if self.prior else \
+                np.full(len(self.distant), 1.0 / len(self.distant))
+            v = (r @ w_ds[ok] + self.pseudo * v0) / (w_ds[ok].sum() + self.pseudo)
+            out = replace(out, weights=tuple(float(x) for x in np.maximum(v / v.sum(), 1e-12)))
+        ok = np.isfinite(ibd1) & (w_un > 0)
+        if w_un[ok].sum() < 5:
+            return out
+        if self.kind == 'gamma':
+            m = np.average(ibd1[ok], weights=w_un[ok])
+            v = np.average((ibd1[ok] - m) ** 2, weights=w_un[ok])
+            return replace(out, shape_mult=m * m / max(v, 1e-12), scale=max(v, 1e-12) / m)
+        nn = np.asarray(stats_['n_seg_merged'], float)
+        ok &= np.isfinite(nn) & (nn >= 1)
+        wf = w_un[ok]
+        if wf.sum() < 5:
+            return out
+        k = np.rint(nn[ok])
+        lam = _zt_poisson_lambda(float(np.average(k, weights=wf)))
+        ex = np.maximum(self.genome_cm * ibd1[ok] - k * self.min_cm, 1e-6)
+        kt = float((wf * ex).sum() / (wf * k).sum())
+        kt2 = float(np.average((ex - kt * k) ** 2 / k, weights=wf))
+        theta = max(kt2 / kt, 1e-3)
+        return replace(out, lam=lam, shape_mult=kt / theta, scale=theta)
+
+    @staticmethod
+    def _distant_theory(lib, d_max, n_distant, min_cm, ratio=1.0, family=None):
+        """(distant, prior, member lists) of the theory components for degrees d_max + 1 to
+        d_max + n_distant: per degree an equal mixture over its collateral member types
+        (identical members merged) of an ERSA count (times `ratio`) and an exponential length
+        beyond the threshold with mean 100 / m cM; and the prior weights
+        $v^0_d \\propto N_d\\,P(\\text{listed} \\mid d)$ (Poisson listing, `distant.degree_weights`
+        for $N_d$)."""
+        from . import distant as Di
+        distant, prior, members = [], [], []
+        for d in range(d_max + 1, d_max + 1 + int(n_distant)):
+            mem = {}
+            cm = []
+            for c in P.degree_members(d):
+                u, v, a = T.parse_code(c)
+                if u == 0 or v == 0:
+                    continue                         # collateral members, as the library
+                cm.append(c)
+                lam = ratio * float(Lb.ersa_count(c, lib.genome_cm, lib.n_chrom, min_cm))
+                key = (round(lam, 9), 100.0 / (u + v))
+                mem[key] = mem.get(key, 0) + 1
+            tot = sum(mem.values())
+            comps = tuple((lam, sc, cnt / tot) for (lam, sc), cnt in mem.items())
+            distant.append((d, comps))
+            p_list = sum(wm * -math.expm1(-lam) for lam, _, wm in comps)
+            prior.append(Di.degree_weights(d, family)[1] * p_list)
+            members.append(cm)
+        prior = np.asarray(prior, float)
+        return tuple(distant), tuple((prior / prior.sum()).tolist()), members
+
     @classmethod
-    def initial(cls, kind, stats_, lib, min_cm, d_max, n_distant=6):
+    def initial(cls, kind, stats_, lib, min_cm, d_max, n_distant=6, split=False, family=None):
         """A starting value.  Count model: theory components for degrees d_max + 1 to
         d_max + n_distant (ERSA means scaled and overdispersed as the library's deepest
         degree class, `distant_count_shape`) and a free component started from the pairs
-        sharing least (total IBD below the mean of degree d_max + 2), equal weights."""
+        sharing least (total IBD below the mean of degree d_max + 2), equal weights.
+
+        With `split` (a class 'DS' of its own, D-0063) the distant weights start at their
+        prior $v^0_d \\propto N_d\\,P(\\text{listed} \\mid d)$.  For 'gamma' (king_seg, which has
+        no segment counts and no fitted degree class to borrow a shape from) the distant
+        components use the profile's segment threshold (`min_mb`, 1 Mb taken as 1 cM) and an
+        overdispersion per degree from the Hill and Weir variance (`distant.sharing_shape`,
+        thinned at the threshold: $\\varphi_t = \\varphi\\,e^{-m t / 100}$); a pair is taken as
+        listed when it has one segment above the threshold, which approximates KING's own
+        rule (a segment of at least 10 Mb)."""
         min_cm = float(min_cm or 0.0)
         ibd1 = np.asarray(stats_['ibd1'], float)
         low = np.isfinite(ibd1) & (ibd1 < 2.0 ** (1 - (d_max + 2)))
         if kind != 'segments':
             bg = cls('gamma', shape_mult=1.0, scale=2.0 ** (1 - (d_max + 2)), min_cm=min_cm,
                      genome_cm=lib.genome_cm)
+            if split:
+                from . import distant as Di
+                t = float(min_cm or lib.profile.get('min_mb') or 0.0)
+                distant, prior, members = cls._distant_theory(lib, d_max, n_distant, t,
+                                                              family=family)
+                chrom = Di.chrom_lengths(lib.genome_cm, lib.n_chrom)
+                phis = []
+                for mem in members:
+                    v = []
+                    for c in mem:
+                        u, vv, _ = T.parse_code(c)
+                        phi = Di.sharing_shape(c, chrom)['phi']
+                        v.append(phi * math.exp(-(u + vv) * t / 100.0))
+                    phis.append(float(np.mean(v)))
+                bg = replace(bg, min_cm=t, distant=distant, weights=prior, prior=prior,
+                             phis=tuple(phis), split=True)
             return bg.fit(stats_, low.astype(float)) if low.sum() >= 20 else bg
         ratio, phi = distant_count_shape(lib, d_max, min_cm)
-        distant = []
-        for d in range(d_max + 1, d_max + 1 + int(n_distant)):
-            mem = {}
-            for c in P.degree_members(d):
-                u, v, a = T.parse_code(c)
-                if u == 0 or v == 0:
-                    continue                         # collateral members, as the library
-                lam = ratio * float(Lb.ersa_count(c, lib.genome_cm, lib.n_chrom, min_cm))
-                key = (round(lam, 9), 100.0 / (u + v))
-                mem[key] = mem.get(key, 0) + 1
-            tot = sum(mem.values())
-            distant.append((d, tuple((lam, sc, cnt / tot) for (lam, sc), cnt in mem.items())))
+        distant, prior, _ = cls._distant_theory(lib, d_max, n_distant, min_cm, ratio, family)
         k = len(distant) + 1
-        bg = cls('count', min_cm=min_cm, genome_cm=lib.genome_cm, distant=tuple(distant),
-                 weights=tuple([1.0 / k] * k), phi=phi)
+        if split:
+            bg = cls('count', min_cm=min_cm, genome_cm=lib.genome_cm, distant=distant,
+                     weights=prior, phi=phi, split=True, prior=prior)
+        else:
+            bg = cls('count', min_cm=min_cm, genome_cm=lib.genome_cm, distant=distant,
+                     weights=tuple([1.0 / k] * k), phi=phi)
         if low.sum() >= 20:
             nn = np.asarray(stats_['n_seg_merged'], float)
             ok = low & np.isfinite(nn) & (nn >= 1)
@@ -472,9 +636,10 @@ def _zt_poisson_lambda(mbar):
 
 # ---- matrices -------------------------------------------------------------------------------
 
-def loglik_matrix(pd, codes, lib, nuisance=None, background=None, ages=None):
+def loglik_matrix(pd, codes, lib, nuisance=None, background=None, ages=None, distant=None):
     """(n, K) log likelihoods of the rows under each code (canonical columns computed once;
-    'UN' from the library when it has one, else from `background`).
+    'UN' from the library when it has one, else from `background`; 'DS' from `distant` (a
+    `distant.KinshipDistant`) when given, else from `background.loglik_distant`).
 
     With `ages` (an `ages.Ages`), a degree class whose library density is a mixture over
     member types is scored as that mixture with each pair's own weights
@@ -487,6 +652,14 @@ def loglik_matrix(pd, codes, lib, nuisance=None, background=None, ages=None):
     mixed = class_member_logliks(pd, codes, lib, nuisance) if ages is not None else {}
     for q, c in enumerate(codes):
         if q in mixed:
+            continue
+        if c == T.DISTANT:
+            if distant is not None:
+                out[:, q] = distant.loglik(pd.stats, lib._nuis(nuisance), lib)
+            elif background is not None and background.split:
+                out[:, q] = background.loglik_distant(pd.stats)
+            else:
+                raise ValueError('a distant model is needed for DS with library %s' % lib.name)
             continue
         if c == T.UNRELATED and not lib.has(c):
             if background is None:
@@ -575,13 +748,14 @@ def mix_class_columns(L, pd, codes, lib, ages, member_ll):
 
 
 def prior_matrix(pd, codes, ages):
-    """(n, K) $\\log N_R + \\log g_R(\\Delta)$ per row and code ('UN': 0), with missing ages
+    """(n, K) $\\log N_R + \\log g_R(\\Delta)$ per row and code ('UN' and 'DS': 0, their rates
+    carry everything), with missing ages
     averaged over the cohort's birth years.  When nobody in the cohort has a birth year
     (`PairData.ages_known` False) there is no distribution to average over and the age factor
     is left out: $\\log N_R$ alone."""
     out = np.zeros((pd.n, len(codes)))
     for q, c in enumerate(codes):
-        if c == T.UNRELATED:
+        if c in (T.UNRELATED, T.DISTANT):
             continue
         out[:, q] = math.log(P.n_relatives(c, ages.family))
         if pd.ages_known:
@@ -593,17 +767,19 @@ def prior_matrix(pd, codes, ages):
 def absent_logp(lib, code, rule='', nuisance=None):
     """$\\log P(\\text{no row} \\mid R)$ = log(1 - `p_included(code, rule)`): the absent-pair
     term for a relationship implied between two people of the universe with no row (design
-    section 2.3; applied by the pedigree layer).  'UN' gives 0 (absence is expected)."""
-    if code == T.UNRELATED or not lib.has(code):
+    section 2.3; applied by the pedigree layer).  'UN' and 'DS' give 0 (absence is
+    expected)."""
+    if code in (T.UNRELATED, T.DISTANT) or not lib.has(code):
         return 0.0
     p = lib.p_included(code, rule, nuisance)
     return math.log(max(1.0 - p, 1e-300))
 
 
-def truth_class(code, degree, d_max):
+def truth_class(code, degree, d_max, d_distant=None):
     """Map a true type (popstatgensim's `pair_types` code, from id1's view, and its degree)
     to the scored class: explicit codes as they are ('DFC' to 'u2v2a4'), other degrees 4 to
-    d_max to 'deg{d}', degrees above d_max and 'UN' to 'UN', and 'CX' kept as 'CX'."""
+    d_max to 'deg{d}', degrees d_max + 1 to `d_distant` to 'DS' (when given), degrees above
+    and 'UN' to 'UN', and 'CX' kept as 'CX'."""
     code = str(code)
     if code == 'DFC':
         return 'u2v2a4'
@@ -611,7 +787,7 @@ def truth_class(code, degree, d_max):
         return code
     d = int(degree)
     if d > d_max:
-        return T.UNRELATED
+        return T.DISTANT if d_distant is not None and d <= d_distant else T.UNRELATED
     if d >= 4:
         return T.degree_class(d)
     if code in T.TYPES:
@@ -633,6 +809,7 @@ class PairResult:
     params      the learned / default / user `learn.SampleParams`
     history     list of dicts per EM iteration (marginal log likelihood, rates, ...)
     library     the Library used
+    d_distant   D, the last degree of the distant class 'DS' (None: no 'DS')
     """
     codes: list
     data: PairData
@@ -642,21 +819,21 @@ class PairResult:
     params: object
     history: list = field(default_factory=list)
     library: object = None
+    d_distant: object = None
 
     @property
     def degrees(self):
-        """Degree per column (-1 for 'UN')."""
+        """Degree per column (-1 for 'DS' and 'UN')."""
         return T.degree_array(self.codes)
 
     def degree_probs(self, d_max=None):
-        """((n, D) probabilities, labels) by degree: '0', '1', ..., and 'UN'."""
-        deg = self.degrees
-        ds = sorted(set(deg[deg >= 0].tolist()))
-        labels = [str(d) for d in ds] + ['UN']
+        """((n, D) probabilities, labels) by degree: '0', '1', ..., 'DS' (when scored) and
+        'UN' (`degree_labels`)."""
+        lab = degree_labels(self.codes)
+        labels = degree_label_order(lab)
         out = np.zeros((self.post.shape[0], len(labels)))
-        for k, d in enumerate(ds):
-            out[:, k] = self.post[:, deg == d].sum(axis=1)
-        out[:, -1] = self.post[:, deg < 0].sum(axis=1)
+        for k, g in enumerate(labels):
+            out[:, k] = self.post[:, lab == g].sum(axis=1)
         return out, labels
 
     def top(self):
@@ -689,6 +866,23 @@ class PairResult:
         return absent_logp(self.library, code, lib_rule, self.params.nuisance)
 
 
+def degree_labels(codes):
+    """The degree label of each code: str(degree), 'DS' for the distant class, and 'UN' for
+    'UN' and anything else without a degree."""
+    out = []
+    for c in codes:
+        d = T.get_type(c).degree
+        out.append(str(d) if d is not None else (T.DISTANT if c == T.DISTANT else 'UN'))
+    return np.array(out, dtype=object)
+
+
+def degree_label_order(labels):
+    """Degree labels present, in order: degrees ascending, then 'DS', then 'UN' (always)."""
+    s = set(np.asarray(labels).tolist())
+    ds = sorted(int(x) for x in s if x not in ('DS', 'UN'))
+    return [str(d) for d in ds] + (['DS'] if 'DS' in s else []) + ['UN']
+
+
 def _library_rule(rule):
     """Inclusion rules the library understands ('degree<=d', '<stat> >= x'); KING's own
     listing text and the segments rule 'n_seg_merged>=1' are the library's `p_listed`."""
@@ -699,7 +893,8 @@ def _library_rule(rule):
 
 
 def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, library=None,
-                n_iter=30, tol=1e-6, verbose=False, age_weighted_classes=True):
+                n_iter=30, tol=1e-6, verbose=False, age_weighted_classes=True,
+                d_distant=D_DISTANT_DEFAULT):
     """Layer-1 pair posteriors with the sample's parameters learned by EM.
 
     Parameters
@@ -724,6 +919,11 @@ def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, libra
         Score each degree class as the mixture of its member types weighted by their expected
         counts and the pair's birth-year gap (default; see the module notes); False uses the
         library's equal weights over members, independent of the gap.
+    d_distant : int or None
+        D: degrees d_max + 1 to D form the distant class 'DS' and higher degrees are
+        unrelated ('UN'), decision D-0063 (default `D_DISTANT_DEFAULT`).  None, or a value
+        not above d_max, gives the type space without 'DS' (every degree beyond d_max is
+        'UN').
 
     Returns
     -------
@@ -736,12 +936,16 @@ def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, libra
         d_max = D_MAX_DEFAULT[pd.kind]
     have = [T.get_type(c).degree for c in lib.codes if T.is_degree_class(c)]
     d_max = int(min(d_max, max(have))) if have else 3
-    codes = type_space(lib, d_max)
+    if d_distant is not None and int(d_distant) <= d_max:
+        d_distant = None
+    codes = type_space(lib, d_max, distant=d_distant is not None)
     user = dict(inp.params or {})
     if params:
         user.update(params)
     sp, post, L, lp, hist = Le.fit(pd, lib, codes, user=user, learn=learn, n_iter=n_iter,
                                    tol=tol, d_max=d_max, verbose=verbose,
-                                   age_weighted_classes=age_weighted_classes)
+                                   age_weighted_classes=age_weighted_classes,
+                                   d_distant=d_distant)
     return PairResult(codes=codes, data=pd, post=post, loglik=L, logprior=lp, params=sp,
-                      history=hist, library=lib)
+                      history=hist, library=lib,
+                      d_distant=None if d_distant is None else int(d_distant))

@@ -476,7 +476,7 @@ def build(res, individuals, *, eps_fix=1e-4, tau=0.01, conflict_p=0.01, max_degr
         unit_latent[u] = len(s)
 
     # 5. uncertain pairs and components
-    close = [k for k, c in enumerate(res.codes) if c != T.UNRELATED
+    close = [k for k, c in enumerate(res.codes) if T.degree(c) is not None
              and 0 <= T.degree(c) <= max_degree]
     pclose = post[:, close].max(axis=1) if close else np.zeros(m)
     settled = np.zeros(m, dtype=bool)

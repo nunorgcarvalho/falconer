@@ -158,6 +158,14 @@ backup value is the exact posterior mean and $\bar V$ is the plain posterior var
 matters only with backup on (`snipar:backup=true`, and `snipar_pc`, where backup is the default)
 at SNPs without IBD information.
 
+**One-parent phased IBD1 in the core.** In the one-parent phased IBD1 branch, when the allele the
+two siblings share is the missing parent's, earlier builds read sibling 2's haplotype at the index
+of sibling 1's shared haplotype. That is the shared allele only when both siblings carry it at the
+same haplotype index, which is not the case in about half the pairs when the haplotype labels have
+no parent of origin (statistical phasing). This is fixed in the fork (pinned at commit `460b8847`):
+the core reads sibling 2's haplotype at sibling 2's shared index, and `core_hap_read` in
+`_snipar_lik.py` defaults to False accordingly (True reproduces the earlier read).
+
 **Checks.** On the tests' simulated families with true IBD (`test_pcov_matches_realized_errors`;
 unphased, phased, 3% missing calls), the mean realized squared error of the mean parent over
 the reported $P$ is between 0.998 and 1.002, and family by family the two correlate at 0.97 to

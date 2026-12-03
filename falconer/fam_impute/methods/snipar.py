@@ -10,7 +10,7 @@ this module calls `snipar.imputation.arrays.impute_arrays` on each.
 Install.  The module that the method needs, `snipar.imputation.arrays`, exists only in the fork,
 https://github.com/nunorgcarvalho/snipar, branch `arrays`; upstream snipar does not have it:
 
-    pip install "snipar @ git+https://github.com/nunorgcarvalho/snipar@30dcacee5a4b51dec7b8f686daafd357ad0ddd06"
+    pip install "snipar @ git+https://github.com/nunorgcarvalho/snipar@460b8847030f7bdf01f1f68b9260f33fe2556250"
 
 (the Falconer extra `snipar` is the same pinned install; the commit is the head of the fork's
 `arrays` branch, with `mate_freqs`).  The import is lazy, at the start
@@ -87,7 +87,7 @@ from .._registry import Method, register
 _FORK = 'https://github.com/nunorgcarvalho/snipar'
 # pinned to a commit of the fork's `arrays` branch (head at the time of FI-11, with mate_freqs), so
 # installs are reproducible; the same pin is the `snipar` extra in pyproject.toml
-_FORK_COMMIT = '30dcacee5a4b51dec7b8f686daafd357ad0ddd06'
+_FORK_COMMIT = '460b8847030f7bdf01f1f68b9260f33fe2556250'
 _INSTALL = 'pip install "snipar @ git+%s@%s"' % (_FORK, _FORK_COMMIT)
 _SIB, _ONE = 1, 2                                  # family kinds of `_classify`
 _DIAG = ('ratio_ibd0', 'mendelian_error_ratio', 'estimated_genotyping_error',

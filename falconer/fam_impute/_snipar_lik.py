@@ -42,11 +42,13 @@ branch (float32 frequencies in the pair branches, the children's frequency in bo
 `mate_freqs` for the missing parent), and so reproduces F5 and the core in every cell.
 
 One reading of the core is a choice, `core_hap_read`.  In the one-parent phased IBD1 case B the
-core reads the missing parent's shared allele as sib 2's haplotype at the index of sib 1's
-shared haplotype (`phased_gts[sib2, snp, sibship_shared_allele_sib1]`).  That is the shared
-allele when the two sibs carry it at the same haplotype index; otherwise it is the allele the
-genotyped parent gave sib 2.  `core_hap_read=True` (default) follows the core, so that a family
-with Hardy-Weinberg priors equals snipar; False reads the shared haplotype itself.
+missing parent's shared allele is sib 2's haplotype at the index of the shared haplotype in
+sib 2 (`phased_gts[sib2, snp, sibship_shared_allele_sib2]`, as fixed in the fork).  Before that
+fix the core read sib 2's haplotype at the index of sib 1's shared haplotype, which is the
+shared allele only when the two sibs carry it at the same haplotype index; otherwise it is the
+allele the genotyped parent gave sib 2.  `core_hap_read=False` (default) reads the shared
+haplotype, so that a family with Hardy-Weinberg priors equals the fixed snipar; True keeps the
+earlier core's read and matches only a snipar build without the fix.
 
 Data that are impossible under the prior (zero likelihood times prior) make a pair unusable:
 in the unphased branches the cell is NaN, as the core does for a Mendelian-inconsistent pair;
@@ -440,7 +442,7 @@ def _par_branch(gp, gI, gJ, in0, in1, in2, selfs, gk, mk, use_backup, phased, wm
             ya = np.where(o1, ph1[..., 0], ph1[..., 1])
             yb = np.where(o2, ph2[..., 0], ph2[..., 1])
             if core_hap_read:
-                xb = np.where(sh1, ph2[..., 1], ph2[..., 0])            # the core's read
+                xb = np.where(sh1, ph2[..., 1], ph2[..., 0])            # the earlier core's read
             else:
                 xb = np.where(sh1, ph1[..., 1], ph1[..., 0])            # the shared haplotype
             muA, vA, okA = par_distinct(ya, yb, wm3)
@@ -520,7 +522,7 @@ LinPosterior.__doc__ = r"""Per family (the core's order) and core SNP, float64 (
 
 def block_posterior(fams, G, freqs, ibd, pos, *, prior=None, core=None, PH=None, mate=None,
                     use_backup=False, half_window=50, ibd_threshold=0.999, obs_is_mother=None,
-                    core_hap_read=True):
+                    core_hap_read=False):
     r"""snipar's imputation of one block under any prior over the latent parents, with the
     posterior variance and the per-parent means.
 
@@ -536,8 +538,8 @@ def block_posterior(fams, G, freqs, ibd, pos, *, prior=None, core=None, PH=None,
     mate           None, (b_ext,) or (n_loc, b_ext) mate_freqs (parity mode only)
     obs_is_mother  (n,) bool: the genotyped parent of a one-parent family is the mother
                    (default: the father); orients the prior's sides and the margins
-    core_hap_read  read the one-parent phased IBD1 case-B allele as the core does (module
-                   docstring)
+    core_hap_read  True: read the one-parent phased IBD1 case-B allele as the core did before
+                   the fork's fix (module docstring); default False reads the shared haplotype
     Returns a `LinPosterior`."""
     G = np.asarray(G)
     b_ext = G.shape[1]

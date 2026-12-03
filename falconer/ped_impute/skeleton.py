@@ -37,7 +37,7 @@ person (the lowest row of the group; `Layer2.rep`).
 
 Public names: Layer2, Block, build.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy import sparse
@@ -196,6 +196,20 @@ class Layer2:
                 'p_skeleton_min': float(self.skeleton['p_skeleton'].min(initial=1.0))
                 if self.n else 1.0}
 
+    def reblock(self, uncertain):
+        """A copy whose blocks join the skeleton units by the uncertain pairs `uncertain`
+        only (layer-1 rows, a subset of `self.uncertain`); the skeleton, links and components
+        are unchanged.  The dense-cohort driver uses it to split a block over budget (the
+        pairs left out keep their layer-1 values)."""
+        unc = np.asarray(sorted(set(np.asarray(uncertain, dtype=np.int64).tolist())),
+                         dtype=np.int64)
+        pd = self._res.data
+        blocks, block_of = _make_blocks(
+            self.n, self.unit, unc, pd.row1, pd.row2, self.fixed['x'].tolist(),
+            list(zip(self.conflicts['row1'].tolist(), self.conflicts['row2'].tolist())),
+            self.component, self.unit_latent, self.rep, self.params['max_block'])
+        return replace(self, blocks=blocks, block_of=block_of, uncertain=unc)
+
     # -- hand-over to layer 3 --------------------------------------------------------------------
 
     def block_partition(self, b, *, depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP):
@@ -289,6 +303,58 @@ def _check_input(res, individuals):
     year = np.asarray(individuals['birth_year'], float) if 'birth_year' in individuals \
         else np.full(n, np.nan)
     return n, sex, year
+
+
+def _make_blocks(n, unit, uncertain, row1, row2, fixed_x, conflict_rows, comp, unit_latent, rep,
+                 max_block):
+    """(blocks, block_of): the connected pieces of the graph of skeleton units joined by the
+    uncertain pairs (layer-1 rows `uncertain`); a unit of two or more people is a block even
+    with no uncertain pair."""
+    n_units = int(unit.max(initial=-1)) + 1
+    bdsu = _DSU(max(n_units, 1))
+    for r in uncertain:
+        bdsu.union(int(unit[row1[r]]), int(unit[row2[r]]))
+    unit_size = np.bincount(unit, minlength=n_units)
+    touched = np.zeros(n_units, dtype=bool)
+    for r in uncertain:
+        touched[unit[row1[r]]] = touched[unit[row2[r]]] = True
+    in_block = (unit_size >= 2) | touched
+    broot = {}
+    for u in range(n_units):
+        if in_block[u]:
+            broot.setdefault(bdsu.find(u), []).append(u)
+    unc_by_block = {}
+    for r in uncertain:
+        unc_by_block.setdefault(bdsu.find(int(unit[row1[r]])), []).append(int(r))
+    link_by_unit = {}
+    for k, x in enumerate(fixed_x):
+        link_by_unit.setdefault(int(unit[x]), []).append(k)
+    conf_unit = {}
+    for k, (a, b) in enumerate(conflict_rows):
+        conf_unit.setdefault(int(unit[a]), []).append(k)
+        conf_unit.setdefault(int(unit[b]), []).append(k)
+    blocks, block_of = [], np.full(n, -1, dtype=np.int64)
+    order = np.argsort(unit, kind='stable')
+    cut = np.searchsorted(unit[order], np.arange(n_units + 1))
+    for bid, (root, us) in enumerate(sorted(broot.items(), key=lambda kv: min(kv[1]))):
+        urows = np.sort(np.concatenate([order[cut[u]:cut[u + 1]] for u in us]))
+        reps = np.unique(rep[urows])
+        links = sorted(k for u in us for k in link_by_unit.get(u, []))
+        confl = sorted({k for u in us for k in conf_unit.get(u, [])})
+        unc = np.array(sorted(unc_by_block.get(root, [])), dtype=np.int64)
+        flags = []
+        if confl:
+            flags.append('conflict')
+        if reps.size > max_block:
+            flags.append('large')
+        if not unc.size:
+            flags.append('trivial')
+        block_of[urows] = bid
+        blocks.append(Block(block=bid, rows=urows, reps=reps, units=tuple(us), links=links,
+                            uncertain=unc, conflicts=confl, component=int(comp[urows[0]]),
+                            n_latent=int(sum(unit_latent[u] for u in us)),
+                            flags=tuple(flags)))
+    return blocks, block_of
 
 
 # ---- build ----------------------------------------------------------------------------------
@@ -520,49 +586,9 @@ def build(res, individuals, *, eps_fix=1e-4, tau=0.01, conflict_p=0.01, max_degr
     comp_sizes = np.bincount(comp)
 
     # 6. blocks: units joined by uncertain pairs
-    bdsu = _DSU(max(n_units, 1))
-    for r in uncertain:
-        bdsu.union(int(unit[pd.row1[r]]), int(unit[pd.row2[r]]))
-    unit_size = np.bincount(unit, minlength=n_units)
-    touched = np.zeros(n_units, dtype=bool)
-    for r in uncertain:
-        touched[unit[pd.row1[r]]] = touched[unit[pd.row2[r]]] = True
-    in_block = (unit_size >= 2) | touched
-    broot = {}
-    for u in range(n_units):
-        if in_block[u]:
-            broot.setdefault(bdsu.find(u), []).append(u)
-    unc_by_block = {}
-    for r in uncertain:
-        unc_by_block.setdefault(bdsu.find(int(unit[pd.row1[r]])), []).append(int(r))
-    link_by_unit = {}
-    for k, f in enumerate(fixed):
-        link_by_unit.setdefault(int(unit[f['x']]), []).append(k)
-    conf_unit = {}
-    for k, (kind, r, a, b, p, reason, other) in enumerate(conflicts):
-        conf_unit.setdefault(int(unit[a]), []).append(k)
-        conf_unit.setdefault(int(unit[b]), []).append(k)
-    blocks, block_of = [], np.full(n, -1, dtype=np.int64)
-    order = np.argsort(unit, kind='stable')
-    cut = np.searchsorted(unit[order], np.arange(n_units + 1))
-    for bid, (root, us) in enumerate(sorted(broot.items(), key=lambda kv: min(kv[1]))):
-        urows = np.sort(np.concatenate([order[cut[u]:cut[u + 1]] for u in us]))
-        reps = np.unique(rep[urows])
-        links = sorted(k for u in us for k in link_by_unit.get(u, []))
-        confl = sorted({k for u in us for k in conf_unit.get(u, [])})
-        unc = np.array(sorted(unc_by_block.get(root, [])), dtype=np.int64)
-        flags = []
-        if confl:
-            flags.append('conflict')
-        if reps.size > max_block:
-            flags.append('large')
-        if not unc.size:
-            flags.append('trivial')
-        block_of[urows] = bid
-        blocks.append(Block(block=bid, rows=urows, reps=reps, units=tuple(us), links=links,
-                            uncertain=unc, conflicts=confl, component=int(comp[urows[0]]),
-                            n_latent=int(sum(unit_latent[u] for u in us)),
-                            flags=tuple(flags)))
+    blocks, block_of = _make_blocks(n, unit, uncertain, pd.row1, pd.row2,
+                                    [f['x'] for f in fixed], [(c[2], c[3]) for c in conflicts],
+                                    comp, unit_latent, rep, max_block)
     uncertain_all = uncertain
     p_sk = np.exp(p_sk_log)
     # applied links count against p_skeleton through their implied pairs; people in a refused

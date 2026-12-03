@@ -89,15 +89,21 @@ The terms are computed by multiway; this module only decides when to call them.
   state's score is therefore the hypothesis's pairwise score plus its terms, as
   `multiway.rescore_block` gives them.
 * The bound of a partial state adds a credit for what the set terms of its completions can
-  still gain, for each unit that an undecided uncertain pair can change: a sibship unit up to
-  its best type (`BlockEvidence.sibship_max`), an overlap penalty lifted, and a focal
-  person's side term with any of its sided candidates whose pair may still become related
-  through both of its parents left out (at most `MAX_SIDE_OUT` of them).  Otherwise the side
+  still gain: a sibship unit up to its best type (`BlockEvidence.sibship_max`) while the
+  sibship and the relative are in families (connected sets of related people) that an
+  undecided uncertain pair touches (a decision relates only descendants of the classes it
+  merges, which lie in its two people's families, so no other unit can change, directly or
+  by implication); an overlap penalty lifted while one of its two pairs is undecided; and a
+  focal person's side term with any of its sided candidates whose undecided pair may still
+  become related through both of its parents left out (at most `MAX_SIDE_OUT` of them).
+  The credit enters the bound only; the mass of a discarded state (the residual) is
+  estimated at its current terms, since the credit is far too pessimistic for a total.
+  Otherwise the side
   term can only fall as the search decides more: a free relative that becomes sided
   restricts the best grouping, and one that becomes related through both parents drops out of
-  a non-negative contribution (exactly so at switch rate 0).  As for the evidence, units that
-  change only by implication through pairs that are not themselves uncertain are not
-  credited, so the bound is optimistic in practice, not a guarantee.
+  a non-negative contribution (exactly so at switch rate 0).  As for the evidence, side and
+  overlap units that change only by implication through pairs that are not themselves
+  uncertain are not credited, so the bound is optimistic in practice, not a guarantee.
 * The side term's candidate relatives must be the same for every state, so they are fixed
   before the search from the search space (`BlockEvidence.prepare_search`): sided in the
   skeleton, or an uncertain pair with a candidate type sided from the focal person.  The
@@ -554,7 +560,7 @@ class _Model:
                         continue
                     if any(not ev.sided(T.reverse(c) if rev else c) for c in d['cand']):
                         self.side_out.setdefault(x, []).append((t, y))
-        # sibship units: (sibship, relative outside it); the latest uncertain pair between them
+        # sibship units: (sibship, relative outside it)
         self.sibs = [list(S_) for S_ in ev.sibs] if self.w_sib else []
         self.sib_of = {}
         for gi, S_ in enumerate(self.sibs):
@@ -562,11 +568,6 @@ class _Model:
                 self.sib_of.setdefault(s_, []).append(gi)
         self.sib_units = [(gi, x) for gi, S_ in enumerate(self.sibs)
                           for x in range(n) if x not in S_]
-        self.sib_tmax = {}
-        for gi, x in self.sib_units:
-            ts = [self.unc_index.get((min(s_, x), max(s_, x)), -1) for s_ in self.sibs[gi]]
-            if max(ts) >= 0:
-                self.sib_tmax[(gi, x)] = max(ts)
         self._sib_max = {}
 
     def extra(self, key, raw):
@@ -918,10 +919,19 @@ class _Search:
                     if ui.get((min(a, b), max(a, b)), -1) >= d or \
                             ui.get((min(a, c), max(a, c)), -1) >= d:
                         C -= M.w_ovl * M.le
-        if M.w_sib:
-            for u, tmax in M.sib_tmax.items():
-                if tmax >= d:
-                    C += M.w_sib * max(0.0, M.sib_max(*u) - st.wv.get(('g',) + u, 0.0))
+        if M.w_sib and d < len(M.unc):
+            # a sibship unit changes only through people in the families (connected sets of
+            # related people) that an undecided uncertain pair touches: a decision relates
+            # descendants of merged classes, which lie in its two people's families, so
+            # every pair it changes, directly or by implication, lies in A below
+            ends = {x for t in range(d, len(M.unc)) for x in M.unc[t]['key']}
+            A = set(ends)
+            for comp in _components(st.rel, ends):
+                A |= comp
+            for gi, x in M.sib_units:
+                if x in A and all(s_ in A for s_ in M.sibs[gi]):
+                    C += M.w_sib * max(0.0, M.sib_max(gi, x) -
+                                       st.wv.get(('g', gi, x), 0.0))
         self.t_ev += time.perf_counter() - t0
         return C
 
@@ -955,7 +965,9 @@ class _Search:
                 bm += d['dmass']
         C = self.credit(st) if M.set_terms else 0.0
         st.bound = st.score + bmax + C
-        st.mass = st.score + bm + C
+        # the credit is the most the terms can rise, too pessimistic for the mass of the
+        # completions (the residual): that is estimated at the state's current terms
+        st.mass = st.score + bm
         return st
 
     def _ok(self, t, decided, code):

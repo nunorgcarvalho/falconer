@@ -459,7 +459,8 @@ def run(a):
                     if fit == 'oracle':
                         continue
                     # REML on the subset
-                    if (a.reml_draws > 0 and sub.size >= 200 and fit in a.reml_fits.split(',')
+                    if (a.reml_draws > 0 and sub.size >= 200
+                            and (fit in a.reml_fits.split(',') or lab == 'true')
                             and (a.reml_thresholds == 'all'
                                  or th_lab in [t_ for t_, _ in _thresholds(a.reml_thresholds)])):
                         _reml(a, lab, fit, covar, th_lab, KK, sub_loc, pcs[R0[idx]], Y, idx, D,

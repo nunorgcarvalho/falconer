@@ -19,8 +19,8 @@ run       per block (in parallel): the pairwise search at --search-delta, then t
           `multiway.DEFAULT_TERMS`); plus B3's layer 3 as it
           is ('layer3', `search.search_block` at the default delta) for the reference and the
           cost; 'search', the default terms inside the search (`search.search_block` with
-          the block's evidence, at delta log 1000; `multiway.infer_pedigrees` mode
-          'search'), and 'rescore_spacecand', the wide set re-scored by the same terms with
+          the block's evidence, stopping at --search-delta and keeping delta log 1000;
+          `multiway.infer_pedigrees` mode 'search'), and 'rescore_spacecand', the wide set re-scored by the same terms with
           the search's candidate relatives (`BlockEvidence.prepare_search`), which separates
           the candidate rule from the search.  Exactness: on blocks with at most --enum-max
           combinations that the search finished, every pedigree is enumerated
@@ -351,10 +351,10 @@ def _run_block(b):
     # the default terms inside the search, with their own candidate relatives
     ev_s = mw.block(L2, b)
     t0 = time.perf_counter()
-    srch = Se.search_block(L2, res, b, rows=r, evidence=ev_s, weights=WEIGHTS['search'], **kw)
+    srch = Se.search_block(L2, res, b, rows=r, evidence=ev_s, weights=WEIGHTS['search'],
+                           search_delta=g['search_delta'], **kw)
     out['seconds_search'] = time.perf_counter() - t0
     out['search_evidence_seconds'] = srch.stats['evidence_seconds']
-    out['search_side_credit_cut'] = srch.stats['side_credit_cut']
     out['approximate_search'] = bool(srch.approximate)
     out['approximate_layer3'] = bool(l3.approximate)
     out['expanded'] = {'layer3': l3.stats['expanded'], 'wide': wide.stats['expanded'],
@@ -526,7 +526,7 @@ def stage_run(args):
                                      'wide_kept', 'wide_residual', 'approximate',
                                      'seconds_layer3', 'seconds_wide', 'seconds_terms',
                                      'seconds_search', 'search_evidence_seconds',
-                                     'search_side_credit_cut', 'approximate_search',
+                                     'approximate_search',
                                      'approximate_layer3', 'expanded', 'exact',
                                      'config')} for o in outs]
     with open(os.path.join(args.out, 'blocks.json'), 'w') as f:
@@ -665,8 +665,6 @@ def stage_report(args):
                                                       for b in B['blocks'])),
                            approximate_search=int(sum(b['approximate_search']
                                                       for b in B['blocks'])),
-                           side_credit_cut=int(sum(b['search_side_credit_cut']
-                                                   for b in B['blocks'])),
                            max_people=int(max(b['n_people'] for b in B['blocks'])))
         out['cost_per_block'] = {}
         for k, f in (('layer3', lambda b: b['seconds_layer3']),

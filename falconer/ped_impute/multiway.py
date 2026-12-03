@@ -1222,8 +1222,10 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
     `search.Layer3` whose params record the multi-way settings.
 
     mode            'search' (default): the terms are part of the search's score
-                    (`search.search_block` with the block's evidence, at `delta`), so
-                    pedigrees that only the segments favor are found.  'rescore': the
+                    (`search.search_block` with the block's evidence), so pedigrees that
+                    only the segments favor are found; it stops at `search_delta` (a margin
+                    for its bound, which misses what arrives by implication) and keeps the
+                    pedigrees within `delta`.  'rescore': the
                     pairwise search at the wider `search_delta`, its kept pedigrees re-scored
                     by the terms and trimmed to `delta` (`rescore_block`; the method of tasks
                     C2 and C3, kept for comparison).  With `mw` None: the pairwise layer 3 at
@@ -1253,7 +1255,7 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
         rows = rows_by.get(b, [])
         if mode == 'search' and mw is not None:
             br = Se.search_block(L2, res, b, rows=rows, delta=delta, evidence=mw.block(L2, b),
-                                 weights=weights, **search_kw)
+                                 weights=weights, search_delta=search_delta, **search_kw)
             br.stats['multiway_seconds'] = br.stats['evidence_seconds']
         else:
             br = Se.search_block(L2, res, b, rows=rows, delta=search_delta, **search_kw)

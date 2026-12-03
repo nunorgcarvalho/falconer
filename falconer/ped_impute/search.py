@@ -89,21 +89,22 @@ The terms are computed by multiway; this module only decides when to call them.
   state's score is therefore the hypothesis's pairwise score plus its terms, as
   `multiway.rescore_block` gives them.
 * The bound of a partial state adds a credit for what the set terms of its completions can
-  still gain: a sibship unit up to its best type (`BlockEvidence.sibship_max`) while the
-  sibship and the relative are in families (connected sets of related people) that an
-  undecided uncertain pair touches (a decision relates only descendants of the classes it
-  merges, which lie in its two people's families, so no other unit can change, directly or
-  by implication); an overlap penalty lifted while one of its two pairs is undecided; and a
-  focal person's side term with any of its sided candidates whose undecided pair may still
-  become related through both of its parents left out (at most `MAX_SIDE_OUT` of them).
-  The credit enters the bound only; the mass of a discarded state (the residual) is
-  estimated at its current terms, since the credit is far too pessimistic for a total.
-  Otherwise the side
-  term can only fall as the search decides more: a free relative that becomes sided
-  restricts the best grouping, and one that becomes related through both parents drops out of
-  a non-negative contribution (exactly so at switch rate 0).  As for the evidence, side and
-  overlap units that change only by implication through pairs that are not themselves
-  uncertain are not credited, so the bound is optimistic in practice, not a guarantee.
+  still gain.  Only the units of people in the families (connected sets of related people)
+  that an undecided uncertain pair touches can still change: a decision relates only
+  descendants of the classes it merges, which lie in its two people's families, so every pair
+  it changes, directly or by implication, lies there.  For those units: a sibship unit up to
+  its best type (`BlockEvidence.sibship_max`), every overlap penalty lifted, and a focal
+  person's side term up to its value with all its candidates free, except those already
+  related through both parents (which stay so).  That is a bound at switch rate 0: a free
+  relative's best side does at least as well as a fixed side (a maximum over more groupings)
+  and as well as leaving the relative out (the average over its two sides equals that), so
+  no completion can do better; with switch errors it holds approximately.  The credit enters
+  the bound only; the mass of a discarded state (the residual) is estimated at its current
+  terms, since the credit is far too pessimistic for a total.  The pairwise part of the bound
+  still misses evidence that arrives by implication on pairs that are not uncertain (module
+  notes above), so `search_delta` gives the search a margin: it stops at the wider window
+  and keeps the pedigrees within `delta` (`multiway.infer_pedigrees` uses log 1e6, the
+  window the rescoring's pairwise search needed).
 * The side term's candidate relatives must be the same for every state, so they are fixed
   before the search from the search space (`BlockEvidence.prepare_search`): sided in the
   skeleton, or an uncertain pair with a candidate type sided from the focal person.  The
@@ -141,7 +142,6 @@ DEFAULT_EPS_CAND = 1e-3
 DEFAULT_MAX_EXPAND = 200000
 CAND_FLOOR = 1e-8           # candidate types of a candidate's degree need this layer-1 mass
 MAX_IMAGE_GROUPS = 6        # a state is expanded from at most 2**6 of its mirror images
-MAX_SIDE_OUT = 6            # side credit: at most 2**6 - 1 sets of relatives left out
 _UN, _CX = T.UNRELATED, T.COMPLEX
 
 
@@ -549,17 +549,6 @@ class _Model:
                         self.long.setdefault(b, set()).add(a)
         self.cand_of = {a: ev.candidates(a) for a in range(n)} if self.w_side else {}
         self.le = math.log(ev.p.overlap_eps)
-        # side: a sided candidate b of a whose uncertain pair can still give a type related
-        # through both of a's parents (the only change that can raise a's side term)
-        self.side_out = {}
-        if self.w_side:
-            for t, d in enumerate(self.unc):
-                a, b = d['key']
-                for x, y, rev in ((a, b, False), (b, a, True)):
-                    if y not in self.cand_of.get(x, ()):
-                        continue
-                    if any(not ev.sided(T.reverse(c) if rev else c) for c in d['cand']):
-                        self.side_out.setdefault(x, []).append((t, y))
         # sibship units: (sibship, relative outside it)
         self.sibs = [list(S_) for S_ in ev.sibs] if self.w_sib else []
         self.sib_of = {}
@@ -750,7 +739,6 @@ class _Search:
         self.seen = None            # per depth: canonical keys already queued (search_block)
         self.n_dup = 0
         self.t_ev = 0.0             # seconds in the multi-way terms
-        self.side_cut = 0           # side credits cut at MAX_SIDE_OUT relatives
 
     def root(self):
         """The skeleton's state, scored from scratch; evidence is kept relative to it."""
@@ -886,48 +874,35 @@ class _Search:
 
     def credit(self, st):
         """The most the set-level terms of st can still rise over its completions (module
-        notes): for each unit that an undecided uncertain pair can change, sibship up to its
-        best type, an overlap penalty lifted, and a focal person's side term with any of its
-        sided candidates that may still become related through both parents left out."""
+        notes).  Only units of people in the families (connected sets of related people)
+        that an undecided uncertain pair touches can change: a decision relates descendants
+        of the classes it merges, which lie in its two people's families, so every pair it
+        changes, directly or by implication, lies in that set.  For them: a sibship unit up to
+        its best type, the overlap penalties lifted, and a focal person's side term up to its
+        value with every candidate not yet related through both parents free."""
         M = self.M
-        if not M.set_terms:
+        d = st.depth
+        if not M.set_terms or d >= len(M.unc):
             return 0.0
         t0 = time.perf_counter()
-        d = st.depth
+        ends = {x for t in range(d, len(M.unc)) for x in M.unc[t]['key']}
+        A = set(ends)
+        for comp in _components(st.rel, ends):
+            A |= comp
         C = 0.0
         if M.w_side:
-            for a, lst in M.side_out.items():
-                mine = st.sb.get(a, {})
-                O = sorted({b for t, b in lst if t >= d and mine.get(b, -1) >= 0})
-                if not O:
-                    continue
-                if len(O) > MAX_SIDE_OUT:
-                    self.side_cut += 1
-                    O = O[:MAX_SIDE_OUT]
-                cur = st.wv.get(('s', a), 0.0)
+            for a in A:
                 fixed, free = self._side_fixed_free(st, a)
-                best = cur
-                for r in range(1, len(O) + 1):
-                    for sub in itertools.combinations(O, r):
-                        fx = [f for f in fixed if f[0] not in sub]
-                        best = max(best, M.ev.side_value(a, fx, free))
-                C += M.w_side * (best - cur)
+                if not fixed:
+                    continue                  # free only: the side term cannot rise
+                cur = st.wv.get(('s', a), 0.0)
+                top = M.ev.side_value(a, [], sorted(free + [b for b, _ in fixed]))
+                C += M.w_side * max(0.0, top - cur)
         if M.w_ovl:
-            ui = M.unc_index
             for a, pen in st.pen.items():
-                for b, c in pen:
-                    if ui.get((min(a, b), max(a, b)), -1) >= d or \
-                            ui.get((min(a, c), max(a, c)), -1) >= d:
-                        C -= M.w_ovl * M.le
-        if M.w_sib and d < len(M.unc):
-            # a sibship unit changes only through people in the families (connected sets of
-            # related people) that an undecided uncertain pair touches: a decision relates
-            # descendants of merged classes, which lie in its two people's families, so
-            # every pair it changes, directly or by implication, lies in A below
-            ends = {x for t in range(d, len(M.unc)) for x in M.unc[t]['key']}
-            A = set(ends)
-            for comp in _components(st.rel, ends):
-                A |= comp
+                if a in A:
+                    C -= M.w_ovl * M.le * len(pen)
+        if M.w_sib:
             for gi, x in M.sib_units:
                 if x in A and all(s_ in A for s_ in M.sibs[gi]):
                     C += M.w_sib * max(0.0, M.sib_max(gi, x) -
@@ -1291,7 +1266,7 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
                  eps_cand=DEFAULT_EPS_CAND, temperature=1.0, max_expand=DEFAULT_MAX_EXPAND,
                  time_limit=None, birth_year_sd=None, implied_gain=False,
                  depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP, evidence=None,
-                 weights=None):
+                 weights=None, search_delta=None):
     """Best-first search of block b (module notes).  Returns a `BlockResult`.
 
     rows        the layer-1 rows inside the block (default: found from L2)
@@ -1309,14 +1284,19 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
                 score (module notes, "Multi-way evidence"); its candidate relatives are fixed
                 here (`BlockEvidence.prepare_search`).  None: the pairwise score
     weights     {term: factor} for the evidence's terms (default 1 each)
+    search_delta  stop the search only when the best bound left falls below the best complete
+                score less max(delta, search_delta), then keep the pedigrees within `delta`
+                (the others count in the residual).  A margin for the bound, which misses
+                evidence and terms that arrive by implication (module notes); None: delta
 
     With evidence, each hypothesis gets attributes `multiway` ({term: value}, unweighted) and
     `log_score_pairwise` (its score without the terms), as `multiway.rescore_block` gives
-    them, and stats gain 'evidence_seconds' (spent in the terms) and 'side_credit_cut'.
+    them, and stats gain 'evidence_seconds' (spent in the terms).
     """
     t0 = time.perf_counter()
     if rows is None:
         rows = _block_rows(L2, res).get(b, [])
+    stop = delta if search_delta is None else max(delta, search_delta)
     M = _Model(L2, res, b, rows, temperature=temperature, eps_cand=eps_cand, depth=depth,
                min_gap=min_gap, birth_year_sd=birth_year_sd, implied_gain=implied_gain,
                evidence=evidence, weights=weights)
@@ -1340,7 +1320,7 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
     stopped = False
     while heap:
         nb, _, st = heapq.heappop(heap)
-        if -nb < best - delta:
+        if -nb < best - stop:
             out_mass.append(st.mass)
             left.append(st)
             stopped = True
@@ -1402,7 +1382,6 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
     lse = float(special.logsumexp(out_mass)) if out_mass else -np.inf
     if evidence is not None:
         stats['evidence_seconds'] = S_.t_ev
-        stats['side_credit_cut'] = S_.side_cut
     stats['seconds'] = time.perf_counter() - t0
     out = _assemble(M, completes, lse, approximate, stats, delta)
     if evidence is not None:

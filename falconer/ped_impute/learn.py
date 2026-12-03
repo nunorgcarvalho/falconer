@@ -8,8 +8,13 @@ with a stated pseudo-count, and never touching a value the user set:
 
 * **rates per degree** $r_d$ (and $r_{UN}$).  The prior of type $R$ for pair $ij$ is
   $\\pi_{ijR} = r_{d(R)} e_R s_{ijR} / Z_{ij}$ with $s_{ijR} = N_R g_R(\\Delta_{ij})$ fixed.
-  With expected counts $n_R = \\sum_{ij} \\gamma_{ijR}$ and exposures
-  $E_R = \\sum_{ij} s_{ijR} / Z_{ij}$, the update is the fixed point
+  The rows are listed pairs only, so the likelihood is conditioned on listing: with $q_R$
+  the probability that a pair of type $R$ is listed (`library.p_included` with the profile's
+  inclusion rule; 1 for 'DS' and a segment profile's 'UN', whose rates are rates among
+  listed pairs), a listed pair is of type $R$ with probability
+  $r_{d(R)} e_R s_{ijR} q_R / Z'_{ij}$, $Z'_{ij} = \\sum_R r_{d(R)} e_R s_{ijR} q_R$.  With
+  expected counts $n_R = \\sum_{ij} \\gamma_{ijR}$ and exposures
+  $E_R = \\sum_{ij} s_{ijR} q_R / Z'_{ij}$, the update is the fixed point
   $r_d = (n_d + c_r) / (\\sum_{R \\in d} e_R E_R + c_r / \\bar r)$, which shrinks each degree's
   rate toward the common rate $\\bar r$ (the demographic model's split between degrees);
   $r_{UN}$ and $r_{DS}$ are not shrunk.  Default pseudo-count $c_r = 1$.
@@ -35,10 +40,10 @@ with a stated pseudo-count, and never touching a value the user set:
   IBD2 from background sharing is the job of the density's background part
   (`library.zero_logpdf`), whose weight and mean (`ibd2_zero_eps`, `ibd2_zero_bg_cm`) are
   fixed.
-* **background** ('UN' for segment profiles): weighted moments (`pairs.Background.fit`); and
-  the **distant class** 'DS' (D-0063): the weights of its degrees, from the 'DS' posteriors
-  with a Dirichlet pseudo-count toward their prior (`pairs.Background.fit` with `split` for
-  segment profiles, `distant.KinshipDistant.fit` for `king_kin`).
+* **background** ('UN' for segment profiles, or 'DS' when the type space has it):
+  weighted moments (`pairs.Background.fit`, from the posteriors of its class); and the
+  **distant class** 'DS' of `king_kin` (D-0063): the weights of its degrees, from the 'DS'
+  posteriors with a Dirichlet pseudo-count toward their prior (`distant.KinshipDistant.fit`).
 
 Provenance of every value: 'default', 'learned (n)' with n the effective number of pairs
 behind it, or 'user'.
@@ -158,9 +163,27 @@ def _normalize(x):
     return x - _lse(x)
 
 
+def _log_listed(pd, codes, lib, sp):
+    """(K,) $\\log q_R$, with $q_R$ the probability that a pair of type R is listed (the tool's own
+    listing and the profile's inclusion rule, `library.p_included` under the current nuisance
+    values).  1 for 'DS' and for a segment profile's 'UN' (their densities are over listed
+    pairs, the listing absorbed into their rates) and for codes the library does not hold."""
+    from . import pairs as Pa
+    rule = Pa._library_rule(pd.profile.inclusion_rule)
+    out = np.zeros(len(codes))
+    for q, c in enumerate(codes):
+        if c == T.DISTANT or (c == T.UNRELATED and sp.background is not None):
+            continue
+        if lib.has(c):
+            out[q] = math.log(max(float(lib.p_included(c, rule, sp.nuisance)), 1e-300))
+    return out
+
+
 def _update_rates(sp, codes, S0, gamma, fixed, learn_rates, learn_enrich, c_r=1.0, c_e=20.0,
                   inner=10):
-    """Fixed-point M step for the rates and enrichments (see the module notes)."""
+    """Fixed-point M step for the rates and enrichments (see the module notes).  S0 here
+    carries $\\log s + \\log q$ (`_log_listed`), so the exposures and the normalizer are those of the
+    listed pairs."""
     groups = np.array([group_of(c) for c in codes])
     nR = gamma.sum(axis=0)
     multi = {}
@@ -412,9 +435,10 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
     history = []
     prev = -np.inf
     for it in range(int(n_iter) + 1):
-        lp = _normalize(_log_prior(sp, codes, S0))
-        joint = L + lp
-        ll = float(_lse(joint).sum())
+        lpi = _log_listed(pd, codes, lib, sp)
+        lpu = _log_prior(sp, codes, S0)
+        joint = L + lpu
+        ll = float((_lse(joint) - _lse(lpu + lpi[None, :])).sum())
         gamma = np.exp(_normalize(joint))
         history.append({'iter': it, 'loglik': ll, 'rates': dict(sp.rates),
                         'ages': sp.ages.to_dict(), 'nuisance': dict(sp.nuisance)})
@@ -423,8 +447,8 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
         if it == n_iter or not learn or (it > 2 and abs(ll - prev) < tol * max(pd.n, 1)):
             break
         prev = ll
-        sp = _update_rates(sp, codes, S0, gamma, fixed, 'rates' in learn, 'enrich' in learn,
-                           c_r=c_r, c_e=c_e)
+        sp = _update_rates(sp, codes, S0 + lpi[None, :], gamma, fixed, 'rates' in learn,
+                           'enrich' in learn, c_r=c_r, c_e=c_e)
         if 'ages' in learn and it >= 1:
             old = sp.ages
             sp, n_po, n_fs = _update_ages(sp, pd, codes, gamma, fixed, age_pseudo)
@@ -445,7 +469,8 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
         if 'background' in learn and sp.background is not None and 'background' not in fixed:
             sp.background = sp.background.fit(
                 pd.stats, gamma[:, q_un], None if q_ds is None else gamma[:, q_ds])
-            sp.provenance['background'] = 'learned (%.0f)' % gamma[:, q_un].sum()
+            sp.provenance['background'] = 'learned (%.0f)' % gamma[
+                :, q_un if q_ds is None or not sp.background.split else q_ds].sum()
             v = sp.background.loglik(pd.stats)
             L[:, q_un] = np.where(np.isfinite(v), v, -1e6)
             if q_ds is not None and sp.background.split:

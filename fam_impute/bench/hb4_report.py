@@ -25,7 +25,55 @@ def load(work, dirs):
         raise SystemExit('no rows files under %s/{%s}' % (work, ','.join(dirs)))
     df = pd.concat([pd.read_csv(f) for f in fs], ignore_index=True)
     df['cls'] = df['cls'].astype(str)
-    return df
+    df['key'] = df['key'].fillna('').astype(str)
+    return reaggregate(df)
+
+
+AGG_METRICS = ('mse', 'pcov_realized', 'pcov_reported', 'pred_removed', 'r2_msg_mean')
+
+
+def reaggregate(df):
+    """Rebuild the 'rel:<nuclear>|any' / '|none' and 'rel:all|...' groups from the leaf classes
+    (weights: probands), so that a one-parent family whose missing parent has no relatives
+    ('<nuclear>|none:missing') counts as 'none' (the rows of 9fedb78-1788a67 counted it as
+    'any').  Recomputes n_probands, mse, theta_mse, pcov_realized, pcov_reported, pcov_ratio,
+    pred_removed and r2_msg_mean of those groups."""
+    rel = df.cls.str.startswith('rel:')
+    agg = rel & (df.cls.str.endswith('|any') | df.cls.str.startswith('rel:all|') |
+                 df.cls.isin(['rel:%s|none' % n for n in NUC]))
+    leaf = df[rel & ~agg].copy()
+    leaf['nuc'] = leaf.cls.str[4:].str.partition('|')[0]
+    leaf['none'] = leaf.cls.str.partition('|')[2].str.startswith('none')
+    key = ['scenario', 'pop', 'variant', 'size', 'seed', 'method', 'key']
+    w = leaf[leaf.metric == 'n_probands'].set_index(key + ['cls'])['value'].rename('w')
+    out = []
+    for nuc_sel, lab in ([(n, n) for n in NUC] + [(None, 'all')]):
+        for none in (False, True):
+            sub = leaf[(leaf.none == none) & ((leaf.nuc == nuc_sel) if nuc_sel else True)]
+            name = 'rel:%s|%s' % (lab, 'none' if none else 'any')
+            ww = w[w.index.get_level_values('cls').isin(sub.cls.unique())]
+            n = ww.groupby(level=key).sum()
+            rows = [n.rename('value').reset_index().assign(metric='n_probands')]
+            vals = {}
+            for met in AGG_METRICS:
+                v = sub[sub.metric == met].set_index(key + ['cls'])['value']
+                j = pd.concat([v.rename('v'), ww], axis=1, join='inner').dropna()
+                if j.empty:
+                    continue
+                j['vw'] = j.v * j.w
+                g = j.groupby(level=key)
+                vals[met] = g.vw.sum() / g.w.sum()
+                rows.append(vals[met].rename('value').reset_index().assign(metric=met))
+            if 'mse' in vals:
+                rows.append((1 - 2 * vals['mse']).rename('value').reset_index()
+                            .assign(metric='theta_mse'))
+            if 'pcov_realized' in vals and 'pcov_reported' in vals:
+                r = (vals['pcov_realized'] / vals['pcov_reported']).dropna()
+                rows.append(r.rename('value').reset_index().assign(metric='pcov_ratio'))
+            o = pd.concat(rows, ignore_index=True)
+            o['cls'] = name
+            out.append(o)
+    return pd.concat([df[~agg]] + out, ignore_index=True)
 
 
 def md(t, fmt='%.3f'):

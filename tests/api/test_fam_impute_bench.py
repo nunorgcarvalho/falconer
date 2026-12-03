@@ -132,9 +132,11 @@ def test_relative_classes_and_cousin_pairs():
     assert np.isclose(bench.theta_u(0.25), 1 / 7) and np.isclose(bench.theta_u(0.5), 1 / 3)
     pr = bench.cousin_pairs(fam, np.array([0, 1, 2, 3, 4, 5, 6]))
     assert {tuple(p) for p in pr} == {(2, 5), (2, 6), (3, 5), (3, 6)}, pr
-    groups = dict(bench.rel_groups(np.array(['sib1|gp:both', 'sib1|none', ''])))
-    assert groups['rel:sib1|any'].tolist() == [True, False, False]
-    assert groups['rel:all|none'].tolist() == [False, True, False]
+    groups = dict(bench.rel_groups(np.array(['sib1|gp:both', 'sib1|none', '',
+                                             'parent|none:missing'])))
+    assert groups['rel:sib1|any'].tolist() == [True, False, False, False]
+    assert groups['rel:all|none'].tolist() == [False, True, False, True]
+    assert groups['rel:parent|none'].tolist() == [False, False, False, True]
 
 
 def test_tiny_run_end_to_end():

@@ -755,6 +755,7 @@ def rel_groups(relcls):
     lab = np.char.partition(relcls.astype(str), '|')[:, 2]
     nuc = np.char.partition(relcls.astype(str), '|')[:, 0]
     has = relcls != ''
+    lab = np.where(np.char.startswith(lab, 'none'), 'none', lab)    # 'none:missing' too
     for v in sorted(set(relcls[has].tolist())):
         out.append(('rel:' + v, relcls == v))
     seen = {name for name, _ in out}

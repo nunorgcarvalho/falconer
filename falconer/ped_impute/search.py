@@ -94,11 +94,13 @@ The terms are computed by multiway; this module only decides when to call them.
   descendants of the classes it merges, which lie in its two people's families, so every pair
   it changes, directly or by implication, lies there.  For those units: a sibship unit up to
   its best type (`BlockEvidence.sibship_max`), every overlap penalty lifted, and a focal
-  person's side term up to its value with all its candidates free, except those already
-  related through both parents (which stay so).  That is a bound at switch rate 0: a free
-  relative's best side does at least as well as a fixed side (a maximum over more groupings)
-  and as well as leaving the relative out (the average over its two sides equals that), so
-  no completion can do better; with switch errors it holds approximately.  The credit enters
+  person's side term up to the larger of two values: all its candidates free, except those
+  already related through both parents (which stay so), and 0, all of them out (related
+  through both parents).  A free relative's best side does at least as well as a fixed side
+  (a maximum over more groupings), but the term can be well below 0 (relatives whose
+  sharing with the focal person conflicts on one haplotype), and it rises when they drop
+  out.  The two values cover keeping or dropping all of them, not every subset dropped, so
+  the side credit is not a strict bound.  The credit enters
   the bound only; the mass of a discarded state (the residual) is estimated at its current
   terms, since the credit is far too pessimistic for a total.  The pairwise part of the bound
   still misses evidence that arrives by implication on pairs that are not uncertain (module
@@ -878,8 +880,9 @@ class _Search:
         that an undecided uncertain pair touches can change: a decision relates descendants
         of the classes it merges, which lie in its two people's families, so every pair it
         changes, directly or by implication, lies in that set.  For them: a sibship unit up to
-        its best type, the overlap penalties lifted, and a focal person's side term up to its
-        value with every candidate not yet related through both parents free."""
+        its best type, the overlap penalties lifted, and a focal person's side term up to the
+        larger of its value with every candidate not yet related through both parents free
+        and 0 (all of them out)."""
         M = self.M
         d = st.depth
         if not M.set_terms or d >= len(M.unc):
@@ -893,10 +896,11 @@ class _Search:
         if M.w_side:
             for a in A:
                 fixed, free = self._side_fixed_free(st, a)
-                if not fixed:
-                    continue                  # free only: the side term cannot rise
+                if len(fixed) + len(free) < 2:
+                    continue
                 cur = st.wv.get(('s', a), 0.0)
-                top = M.ev.side_value(a, [], sorted(free + [b for b, _ in fixed]))
+                # every candidate free, or every one out (value 0)
+                top = max(0.0, M.ev.side_value(a, [], sorted(free + [b for b, _ in fixed])))
                 C += M.w_side * max(0.0, top - cur)
         if M.w_ovl:
             for a, pen in st.pen.items():

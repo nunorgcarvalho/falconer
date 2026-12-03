@@ -75,6 +75,15 @@ def stage_profile(args):
         sel = [b for b in blocks if lo <= b.reps.size <= hi]
         if not sel:
             continue
+        if lo > args.max_people:            # counted, not searched
+            out['classes'].append({'people': '%d-%s' % (lo, hi if hi < 10 ** 9 else 'max'),
+                                   'n_blocks': len(sel),
+                                   'people_total': int(sum(b.reps.size for b in sel)),
+                                   'uncertain_total': int(sum(b.uncertain.size for b in sel)),
+                                   'largest': int(max(b.reps.size for b in sel)),
+                                   'searched': False})
+            print(json.dumps(out['classes'][-1]), flush=True)
+            continue
         pick = rng.choice(len(sel), size=min(args.per_class, len(sel)), replace=False)
         rec = {'people': '%d-%s' % (lo, hi if hi < 10 ** 9 else 'max'), 'n_blocks': len(sel),
                'people_total': int(sum(b.reps.size for b in sel)),
@@ -98,6 +107,7 @@ def stage_profile(args):
                 'expanded': int(br.stats['expanded']) if ok is True else None,
                 'kept': int(br.n_pedigrees) if ok is True else None})
         s = rec['sampled']
+        rec['largest'] = int(max(b.reps.size for b in sel))
         rec['seconds_mean'] = float(np.mean([x['seconds'] for x in s]))
         rec['approximate_fraction'] = float(np.mean([bool(x['approximate']) for x in s]))
         out['classes'].append(rec)
@@ -213,6 +223,8 @@ def main(argv=None):
     p.add_argument('--out', required=True)
     p.add_argument('--per-class', type=int, default=5)
     p.add_argument('--time-limit', type=float, default=20.0)
+    p.add_argument('--max-people', type=int, default=3000,
+                   help='size classes starting above this are counted, not searched')
     r = sub.add_parser('run')
     r.add_argument('--cache', required=True)
     r.add_argument('--out', required=True)

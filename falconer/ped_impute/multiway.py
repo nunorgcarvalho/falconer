@@ -93,19 +93,26 @@ member, from designed-pedigree simulations, at a grid of switch-error rates, int
 the sibship term, it refines the type within a degree).  The two scores are taken as
 independent given the type.  Real phasing makes the scores lose their power as the switch rate
 grows (PONDEROSA: at about one error per 25 cM); the library at the model's rate flattens
-the density with it, so the term goes quiet rather than wrong.  The side term above reads the
+the density with it, so the term goes quiet rather than wrong.  The rate must be the data's:
+with a rate below the truth the term is overconfident and worse than none, so `infer_pedigrees`
+sets it itself (`resolve_switch_rate`): a user's value, else the estimate from the
+cohort's parent-offspring pairs, else (fewer than `MIN_PO_PAIRS` such pairs) the term is off
+with a warning.  The side term above reads the
 cross-relative information, this one each relative alone, so they add.  New terms follow the
 same pattern: a method of `BlockEvidence` added to `terms` and to TERMS, which `rescore_block`
 and `infer_pedigrees` use unchanged.
 
 Public names: MultiwayParams, Multiway, BlockEvidence, SibshipLibrary, HapLibrary, Structure,
-sibship_psi, log_psi, side_loglik, estimate_switch_rate, rescore_block, side_probabilities,
-infer_pedigrees, DEFAULT_SEARCH_DELTA, PSI_FLOOR, PSI_DF.
+sibship_psi, log_psi, side_loglik, estimate_switch_rate, parent_offspring_pairs,
+resolve_switch_rate, rescore_block, side_probabilities, infer_pedigrees,
+DEFAULT_SEARCH_DELTA, PSI_FLOOR, PSI_DF, MIN_PO_PAIRS.
 """
+import copy
 import math
 import os
 import json
 import time
+import warnings
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
@@ -120,7 +127,8 @@ from . import types as T
 __all__ = ['MultiwayParams', 'Multiway', 'BlockEvidence', 'SibshipLibrary', 'HapLibrary',
            'Structure',
            'sibship_psi', 'log_psi', 'side_loglik', 'estimate_switch_rate', 'rescore_block',
-           'side_probabilities', 'infer_pedigrees', 'DEFAULT_SEARCH_DELTA', 'PSI_FLOOR',
+           'side_probabilities', 'infer_pedigrees', 'parent_offspring_pairs',
+           'resolve_switch_rate', 'MIN_PO_PAIRS', 'DEFAULT_SEARCH_DELTA', 'PSI_FLOOR',
            'PSI_DF', 'TERMS']
 
 DEFAULT_SEARCH_DELTA = math.log(1e6)
@@ -359,25 +367,112 @@ def side_loglik(pos, obs, seg_error, switch_per_cm):
     return float(np.logaddexp(a0, a1))
 
 
-def estimate_switch_rate(index, pairs, min_cm=5.0):
+def estimate_switch_rate(index, pairs, min_cm=5.0, orient=False):
     """Switch errors per cM from (child, parent) id pairs: on each chromosome the child's
     segments with a parent all lie on one haplotype, so every change of the child's index
     between consecutive segments of length >= min_cm is a switch error (two for a switch
-    inside a gap, counted once: a lower bound).  Returns (rate, changes, cM spanned)."""
+    inside a gap, counted once: a lower bound).  Returns (rate, changes, cM spanned).
+
+    orient  the pairs are parent-offspring pairs of unknown direction: each is read from the
+            member whose index changes less (the parent's index also changes at every
+            crossover of the transmitted haplotype, about 0.01 per cM, above the child's
+            switch rate at any rate of practical interest)"""
     ch = span = 0.0
     for c, p in pairs:
-        s = index.pair(c, p)
-        if not s.n:
-            continue
-        ok = s.length_cm >= min_cm
-        cc, st, en, h = s.chrom[ok], s.start[ok], s.end[ok], s.hap_x[ok]
-        for x in np.unique(cc):
-            k = cc == x
-            if k.sum() < 1:
+        views = [(c, p), (p, c)] if orient else [(c, p)]
+        best = None
+        for x, y in views:
+            s = index.pair(x, y)
+            if not s.n:
                 continue
-            ch += int((np.diff(h[k]) != 0).sum())
-            span += float(en[k].max() - st[k].min())
+            ok = s.length_cm >= min_cm
+            cc, st, en, h = s.chrom[ok], s.start[ok], s.end[ok], s.hap_x[ok]
+            n_ch = n_sp = 0.0
+            for k_ in np.unique(cc):
+                k = cc == k_
+                n_ch += int((np.diff(h[k]) != 0).sum())
+                n_sp += float(en[k].max() - st[k].min())
+            if best is None or n_ch < best[0]:
+                best = (n_ch, n_sp)
+        if best is not None:
+            ch += best[0]
+            span += best[1]
     return (ch / span if span > 0 else 0.0), int(ch), span
+
+
+MIN_PO_PAIRS = 10           # parent-offspring pairs needed to estimate the switch rate
+MIN_PO_POST = 0.9           # layer-1 probability of parent-offspring for a pair to be used
+
+
+def parent_offspring_pairs(res, min_post=MIN_PO_POST):
+    """Id pairs that are parent-offspring, direction unknown.  With the pair statistics of the
+    `segments` profile (`res.data.stats` 'ibd1', 'ibd2'), a parent-offspring pair is one that
+    shares nearly the whole genome on one haplotype and none on both (ibd1 >= 0.9, ibd2 <=
+    0.05); this needs neither ages nor layer 1's prior, which can put no weight on parents
+    (a cohort without birth years).  Otherwise, the pairs whose layer-1 posterior of the two
+    parent-child types is at least `min_post`.  `res` is a `pairs.PairResult`."""
+    st = res.data.stats
+    if 'ibd1' in st and 'ibd2' in st:
+        k = np.flatnonzero((st['ibd1'] >= 0.9) & (st['ibd2'] <= 0.05))
+    else:
+        cols = [res.codes.index(c) for c in ('u1v0a1', 'u0v1a1') if c in res.codes]
+        if not cols:
+            return []
+        k = np.flatnonzero(res.post[:, cols].sum(axis=1) >= min_post)
+    return [(res.data.id1[r], res.data.id2[r]) for r in k]
+
+
+def resolve_switch_rate(mw, res, switch_per_cm='auto', *, min_pairs=MIN_PO_PAIRS,
+                        min_post=MIN_PO_POST):
+    """The cohort's `Multiway` with the phaser's switch rate set (module notes), and a dict
+    of diagnostics.
+
+    switch_per_cm   a number: used as given (source 'user').  'auto': a nonzero
+                    `mw.params.switch_per_cm` is the user's (source 'params'); otherwise it is
+                    estimated (`estimate_switch_rate`, source 'estimated') from the
+                    parent-offspring pairs of the cohort (`parent_offspring_pairs`), directions
+                    unknown.  With fewer than `min_pairs` such pairs (each with segments) the
+                    estimate is not usable: the haplotype-score term is turned off and a
+                    warning is issued (source 'unavailable'; the rate stays as in `mw`).
+                    Unphased segments need no rate (source 'unphased').
+    Returns (mw, info); `mw` is the argument itself when nothing changed, else a shallow copy
+    with new params.  info: source, switch_per_cm, n_pairs, changes, span_cm, terms_off."""
+    info = {'source': None, 'switch_per_cm': float(mw.params.switch_per_cm), 'n_pairs': 0,
+            'changes': 0, 'span_cm': 0.0, 'terms_off': []}
+    if not mw.phased:
+        info['source'] = 'unphased'
+        return mw, info
+    if switch_per_cm != 'auto' and switch_per_cm is not None:
+        info.update(source='user', switch_per_cm=float(switch_per_cm))
+    elif mw.params.switch_per_cm != 0:
+        info['source'] = 'params'
+    else:
+        pairs = [(a, b) for a, b in parent_offspring_pairs(res, min_post)
+                 if mw.index.pair(a, b).n]
+        rate, ch, span = estimate_switch_rate(mw.index, pairs, min_cm=0.0, orient=True)
+        info.update(n_pairs=len(pairs), changes=ch, span_cm=span)
+        if len(pairs) >= min_pairs:
+            # Two switches closer than the shortest segment the caller reports leave no
+            # change between the pieces that remain: the count thins by about
+            # e^{-2 rho m}, undone here with m the shortest piece.
+            m = min(float(mw.index.pair(a, b).length_cm.min()) for a, b in pairs)
+            info.update(source='estimated', switch_per_cm=float(rate * math.exp(2 * rate * m)))
+        else:
+            info['source'] = 'unavailable'
+    params = mw.params
+    if info['source'] in ('user', 'estimated'):
+        params = replace(params, switch_per_cm=info['switch_per_cm'])
+    if info['source'] == 'unavailable' and 'hap' in params.terms:
+        params = replace(params, terms=tuple(t for t in params.terms if t != 'hap'))
+        info['terms_off'] = ['hap']
+        warnings.warn('pedImpute: %d parent-offspring pairs with segments (at least %d are '
+                      'needed to estimate the phasing switch rate); the haplotype-score term '
+                      'is turned off' % (info['n_pairs'], min_pairs), stacklevel=3)
+    if params is mw.params:
+        return mw, info
+    mw = copy.copy(mw)
+    mw.params = params
+    return mw, info
 
 
 # ---- what a hypothesis says ----------------------------------------------------------------------
@@ -861,12 +956,22 @@ def side_probabilities(br, a, b, c, structures=None):
 
 def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
                     search_delta=DEFAULT_SEARCH_DELTA, weights=None, max_people=None,
-                    verbose=False, **search_kw):
+                    verbose=False, switch_per_cm='auto', min_po_pairs=MIN_PO_PAIRS,
+                    **search_kw):
     """Layer 3 with the multi-way terms: `search.search_block` with `search_delta` on every
     block (as `search.infer_pedigrees`), then `rescore_block` with `delta`.  `mw` is a
     `Multiway` (None: the pairwise layer 3 at `search_delta`, trimmed to `delta`).  Other
     keyword arguments go to `search_block`.  Returns a `search.Layer3` whose params record
-    the multi-way settings."""
+    the multi-way settings.
+
+    switch_per_cm   the phaser's switch-error rate (`MultiwayParams.switch_per_cm`): a number
+                    is used as given; 'auto' (default) uses a nonzero rate set in `mw.params`,
+                    else estimates it from the parent-offspring pairs of the cohort and, with fewer
+                    than `min_po_pairs` of them, turns the haplotype-score term off with a
+                    warning (`resolve_switch_rate`).  The outcome is in `params['switch_rate']`."""
+    sw_info = None
+    if mw is not None:
+        mw, sw_info = resolve_switch_rate(mw, res, switch_per_cm, min_pairs=min_po_pairs)
     rows_by = Se._block_rows(L2, res)
     if blocks is None:
         blocks = [b.block for b in L2.blocks if b.uncertain.size or rows_by.get(b.block)]
@@ -893,6 +998,7 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
                 br.stats['multiway_seconds']), flush=True)
     params = {'delta': delta, 'search_delta': search_delta, 'max_people': max_people,
               'multiway': None if mw is None else dict(vars(mw.params), phased=mw.phased),
+              'switch_rate': sw_info,
               **search_kw}
     return Se.Layer3(blocks=out, post=post, searched=searched, params=params, _res=res,
                      _L2=L2)

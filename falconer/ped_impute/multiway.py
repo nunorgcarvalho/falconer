@@ -1,5 +1,5 @@
 r"""Segment-level multi-way evidence for pedImpute's pedigrees (design sections 2.5 and 3.6;
-task C2).
+tasks C2, C3 and the phase-term combination that followed them).
 
 Layer 3 scores a pedigree hypothesis $H$ of a block by a product of pairwise likelihoods.
 Pairs cannot see *where* on the genome, and on which haplotype, two relatives share with a
@@ -17,12 +17,16 @@ that parent's haplotype only.  Phasing gives each of $i$'s segments a haplotype 
 arbitrary per chromosome and flipped by switch errors, so one relative alone says nothing
 about sides, but two relatives say whether they are on the same haplotype.  Along each
 chromosome a hidden state $z(x) \in \{0, 1\}$ (which index is the first side's haplotype) flips
-at switch errors, a Poisson process of rate $\rho$ per cM, so between observations $d$ cM apart
-it stays with probability $(1 + e^{-2\rho d})/2$.  A segment of relative $j$ at $x$ reports
-index $o = z(x) \oplus g_j$ with probability $1 - \delta$ (only the parts of $j$'s segments
-that no other candidate relative shares are observations: a relative's descendant shares
-inside the relative's own sharing, and those copies would agree whatever the pedigree) ($g_j \in \{0, 1\}$ the side of $j$
-under $H$).  The term is
+at switch errors, a Poisson process of rate $\rho$ per cM.  The observations are runs of
+sharing (intervals): between two runs $d$ cM apart the state stays with probability
+$(1 + e^{-2\rho d})/2$; inside a run it stays (a factor $e^{-\rho \ell}$ for a run of
+length $\ell$); where two runs of one relative abut (gap at most `overlap_tol_cm`) a change of
+index is a point both runs show, weighted $\rho$ against the rate $b$ of the other causes of
+a boundary (`_forward`; $b$ cancels from every comparison but against a segment error).  A
+run of relative $j$ reports index $o = z \oplus g_j$ with probability $1 - \delta$ (only the
+parts of $j$'s segments that no other candidate relative shares are observations: a
+relative's descendant shares inside the relative's own sharing, and those copies would agree
+whatever the pedigree) ($g_j \in \{0, 1\}$ the side of $j$ under $H$).  The term is
 
 $$\log P(o_{\text{all sided}} \mid g) - \sum_j \log P(o_j),$$
 
@@ -38,9 +42,8 @@ has its sharing on one haplotype too, and a hypothesis that calls it close gains
 that; the term only costs hypotheses whose sides the phase contradicts.  (Summing a free
 relative's side with probability one half each was tried: it charges every hypothesis
 $\log 2$ per relative it leaves unrelated, which in simulated blocks moved mass to pedigrees
-that over-relate distant relatives through one parent.)  The
-single-relative part ($j$'s segments all on one haplotype of $i$ or not) is PONDEROSA's
-haplotype score, task C3, which can use `side_loglik`.
+that over-relate distant relatives through one parent.)  The single-relative part ($j$'s
+segments all on one haplotype of $i$ or not) is the `hapseq` term below.
 
 **Overlap test (Bonsai; phased or not).**  Two relatives $j$, $k$ on the same side of $i$
 whose lines are disjoint (no most recent common ancestor of $(i, j)$ is an ancestor of, or the
@@ -78,29 +81,68 @@ mass (conservative: the discarded pedigrees are not scored).  A hypothesis the p
 search pruned beyond `search_delta` cannot be recovered; the check reports how often the truth
 is kept.  `infer_pedigrees` does this over the blocks and returns a `search.Layer3`.
 
-**Haplotype scores (PONDEROSA; phased input; task C3).**  The single-relative part of the
-phase evidence.  For a pair $(i, j)$ the haplotype score of $i$ (`segments.hap_scores`) is the
+**One relative's phase (`hapseq`; phased input).**  The side term leaves out what one relative
+says alone: whether its sharing lies on one haplotype of $i$ at all.  That tells a
+half-sibling from a grandparent or an aunt or uncle and orients the pair, and `hapseq` reads
+it in the side model itself.  From $i$'s view a relative $j$ of type $R$ is one of three:
+*sided* (the index stays but for switch errors, rate $\rho$); $i$ is $j$'s *ancestor*
+(a grandparent's sharing with a grandchild moves between the grandparent's two haplotypes at
+the crossovers of the grandparent's own transmission: the index also changes at rate
+$\lambda$ = `mosaic_per_cm`, 0.01 per cM on a Haldane map); or $i$ is a *sibling* of $j$'s
+ancestor (an aunt or uncle: the index follows which of the sibling's haplotypes $j$ carries,
+rate $\lambda$, but inside a run of sharing only half of those changes show, since the other
+half end the run: $\rho + \lambda/2$ inside runs).  For each pair that $H$ calls a type $R$ of
+degree 2 or 3 the term is
+
+$$\log P(o_{i \leftarrow j} \mid R) + \log P(o_{j \leftarrow i} \mid R) - \log \bar P_{d(R)},$$
+
+each factor the forward algorithm of one relative under the view $R$ gives that member
+(`seq_loglik`), and $\bar P_d$ the equal mixture over the explicit types of degree $d$ (double
+first cousins left out): as the sibship term, it refines the type within a degree.  For a
+sided view the factor is exactly the marginal the side term subtracts.
+
+**Haplotype scores (`hap`; PONDEROSA; task C3).**  The same single-relative evidence from a
+summary.  For a pair $(i, j)$ the haplotype score of $i$ (`segments.hap_scores`) is the
 fraction of the pair's sharing that lies on one haplotype of $i$, chromosome by chromosome,
-IBD2 left out.  It is near 1 when the sharing runs through one parent of $i$ and about 0.6 or
-lower when it comes through both or through a mosaic of the relative's haplotypes: a
-half-sibling pair has both scores near 1, a grandparent or an aunt or uncle has a younger
-member near 1 and an older member lower, which also orients the pair.  The term is
-$\log f_R(h_i, h_j) - \log \bar f_{d(R)}(h_i, h_j)$ for each pair of the block that $H$ calls
-a second- or third-degree type $R$ and that shares segments, with $f_R$ from the haplotype
-library (`HapLibrary`, `library_data/hapscore_t*.json`: histograms of $1 - h$ per type, per
-member, from designed-pedigree simulations, at a grid of switch-error rates, interpolated at
-`MultiwayParams.switch_per_cm`) and $\bar f_d$ the equal mixture of the types of degree $d$ (as
-the sibship term, it refines the type within a degree).  The two scores are taken as
-independent given the type.  Real phasing makes the scores lose their power as the switch rate
-grows (PONDEROSA: at about one error per 25 cM); the library at the model's rate flattens
-the density with it, so the term goes quiet rather than wrong.  The side term above reads the
-cross-relative information, this one each relative alone, so they add.  New terms follow the
-same pattern: a method of `BlockEvidence` added to `terms` and to TERMS, which `rescore_block`
-and `infer_pedigrees` use unchanged.
+IBD2 left out: near 1 when the sharing runs through one parent of $i$, about 0.6 or lower when
+it moves between $i$'s haplotypes.  The term is $\log f_R(h_i, h_j) - \log \bar f_{d(R)}(h_i,
+h_j)$ for each pair that $H$ calls a second- or third-degree type $R$ and that shares segments,
+with $f_R$ from the haplotype library (`HapLibrary`, `library_data/hapscore_t*.json`:
+histograms of $1 - h$ per type and member from designed-pedigree simulations, at a grid of
+switch-error rates interpolated at `switch_per_cm`; the two scores independent given the type)
+and $\bar f_d$ the equal mixture over the types of degree $d$.
+
+**Combining the phase terms: each observation once.**  The phase observations of $i$ are
+$O_i = (S_i, Q_i)$: each relative's own pattern $S_i$ (where along $i$'s chromosomes its
+index changes) and how the relatives' indices line up $Q_i$, so
+
+$$P(O_i \mid H) = P(S_i \mid H)\, P(Q_i \mid S_i, H).$$
+
+The side term is the second factor in the side model (joint minus each relative's own), and
+`hapseq` the first, in the same model and on the same runs, so their sum is the forward
+algorithm over all of $i$'s relatives together: every observation enters once, and a switch
+error of $i$, which moves the index of $i$'s sharing with every relative at once, enters once
+(the joint holds one copy of $i$'s phase; `tests/api/test_ped_impute_hapscore.py` checks the
+identity).  PONDEROSA's haplotype score (`hap`, task C3; `HapLibrary`, `segments.hap_scores`) is
+the same first factor written in another model: per pair, from an empirical library, with the
+pairs independent.  Added to the side term it counts again what the side model already holds
+and treats correlated pairs as independent: $i$'s switch errors lower its scores with all
+its relatives together, and a descendant's sharing lies inside its relative's.  With exact
+phase the two agree; with switch errors the sum loses to the side term alone (simulated
+cohorts, switch errors at 0.01 per cM: second-degree type within the degree 0.978 for side
+plus `hap`, 0.991 for side alone, 0.997 for side plus `hapseq`).  So the default terms
+(`DEFAULT_TERMS`) use `hapseq`, not `hap`; `hap` stays available as a term and for checks, and
+should not be combined with `hapseq` (both are the single-relative factor).  `hapseq` alone
+counts $i$'s switch errors once per relative too, so it belongs with the side term.  The
+model assumes switch errors at a known constant rate (`switch_per_cm`; `estimate_switch_rate`)
+and crossovers without interference; caller errors enter only through $\delta$.
+
+New terms follow the same pattern: a method of `BlockEvidence` added to `terms` and to TERMS,
+which `rescore_block` and `infer_pedigrees` use unchanged.
 
 Public names: MultiwayParams, Multiway, BlockEvidence, SibshipLibrary, HapLibrary, Structure,
 sibship_psi, log_psi, side_loglik, estimate_switch_rate, rescore_block, side_probabilities,
-infer_pedigrees, DEFAULT_SEARCH_DELTA, PSI_FLOOR, PSI_DF.
+infer_pedigrees, DEFAULT_SEARCH_DELTA, PSI_FLOOR, PSI_DF, TERMS, DEFAULT_TERMS.
 """
 import math
 import os
@@ -121,7 +163,7 @@ __all__ = ['MultiwayParams', 'Multiway', 'BlockEvidence', 'SibshipLibrary', 'Hap
            'Structure',
            'sibship_psi', 'log_psi', 'side_loglik', 'estimate_switch_rate', 'rescore_block',
            'side_probabilities', 'infer_pedigrees', 'DEFAULT_SEARCH_DELTA', 'PSI_FLOOR',
-           'PSI_DF', 'TERMS']
+           'PSI_DF', 'TERMS', 'DEFAULT_TERMS']
 
 DEFAULT_SEARCH_DELTA = math.log(1e6)
 PSI_FLOOR = 0.1             # psi is scored on log(max(psi, PSI_FLOOR))
@@ -129,6 +171,7 @@ PSI_DF = 8                  # degrees of freedom of the Student-t of log psi
 MIN_PIECE_CM = 2.0          # shortest exclusive piece of a segment used as a phase observation
 MAX_FREE = 10               # free relatives summed over in the side term (the most observed)
 TERMS = ('side', 'overlap', 'sibship', 'hap', 'hapseq')
+DEFAULT_TERMS = ('side', 'overlap', 'sibship', 'hapseq')     # module notes: not 'hap' with these
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'library_data')
 _UN, _CX = T.UNRELATED, T.COMPLEX
 
@@ -137,7 +180,8 @@ _UN, _CX = T.UNRELATED, T.COMPLEX
 class MultiwayParams:
     """Settings of the multi-way terms (module notes).
 
-    terms            which terms to add (subset of TERMS)
+    terms            which terms to add (subset of TERMS; default DEFAULT_TERMS: 'hap' and
+                     'hapseq' are two forms of one factor, never both)
     seg_error        $\\delta$: probability that a segment reports the wrong haplotype index
                      (also covers sharing through another line)
     switch_per_cm    $\\rho$: switch errors per cM of the phasing (0: exact phase;
@@ -153,7 +197,7 @@ class MultiwayParams:
     mosaic_per_cm    $\\lambda$: rate per cM at which the haplotype index of a relative that is
                      not sided changes (`hapseq`): one meiosis, 0.01 on a Haldane map in cM
     """
-    terms: tuple = TERMS
+    terms: tuple = DEFAULT_TERMS
     seg_error: float = 0.01
     switch_per_cm: float = 0.0
     min_side_cm: float = 5.0
@@ -380,7 +424,8 @@ def _forward(start, end, O, same, seg_error, rate_gap, rate_in, boundary, tol):
         else:
             st_ = 0.5 * (1.0 + math.exp(-2.0 * rate_gap * max(gap, 0.0)))
             ls, lf = math.log(st_), (math.log1p(-st_) if st_ < 1 else -np.inf)
-        a0, a1 = np.logaddexp(a0 + ls, a1 + lf) + L0[:, q], np.logaddexp(a1 + ls, a0 + lf) + L1[:, q]
+        a0, a1 = (np.logaddexp(a0 + ls, a1 + lf) + L0[:, q],
+                  np.logaddexp(a1 + ls, a0 + lf) + L1[:, q])
         top = max(top, end[q])
     return np.logaddexp(a0, a1) - rate_in * float(np.sum(end - start))
 
@@ -592,12 +637,12 @@ class BlockEvidence:
 
     def observations(self, a, b):
         """(chrom, start, end, haplotype of a) of the phase observations of relative b of
-        focal person a, sorted by chromosome and start: the parts of their segments (at least min_side_cm long) that no
-        other candidate relative of a (`prepare`) shares, at least MIN_PIECE_CM long.  A
-        relative's descendant shares with a only inside the relative's own sharing, so these
-        are physically distinct pieces of a's genome, whose haplotype indices agree by chance
-        alone when the relatives are on unrelated sides; where two relatives overlap, the
-        overlap term reads it."""
+        focal person a, sorted by chromosome and start: the parts of their segments (at least
+        min_side_cm long) that no other candidate relative of a (`prepare`) shares, at least
+        MIN_PIECE_CM long.  A relative's descendant shares with a only inside the relative's
+        own sharing, so these are physically distinct pieces of a's genome, whose haplotype
+        indices agree by chance alone when the relatives are on unrelated sides; where two
+        relatives overlap, the overlap term reads it."""
         k = (a, b)
         o = self._obs.get(k)
         if o is None:

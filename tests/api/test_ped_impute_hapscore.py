@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """falconer.ped_impute phased haplotype scores (segments.hap_scores, multiway HapLibrary and the
-`hap` term, the psgs segment adapter; task C3): the score on hand-made pairs, the loader of a
-raw popstatgensim export, the library's densities, and the term on small blocks (a half-sibling
-pair against a grandparent pair).  The check on simulated cohorts is
+`hap` term, the psgs segment adapter; task C3) and the single-relative phase term `hapseq` in
+the side model: the score on hand-made pairs, the loader of a raw popstatgensim export, the
+library's densities, the terms on small blocks (a half-sibling pair against a grandparent
+pair), and side + hapseq as one likelihood.  The check on simulated cohorts is
 `ped_impute/sim/check_multiway.py` (variant `hap`) and `check_hapscore.py`.
 
     python3 tests/api/test_ped_impute_hapscore.py        (or: pytest tests/api)
@@ -137,7 +138,10 @@ def _hs_or_gp_case(hy):
         else:
             seg.append((0, 1, 0, 0, c, 0.0, 82.0))
             seg.append((0, 1, 0, 1, c, 82.0, 100.0))
-    return make_case([1, 0], [1990, NAN], [(0, 1, SECOND)], seg)
+    res, L2, b, mw = make_case([1, 0], [1990, NAN], [(0, 1, SECOND)], seg)
+    # every term computed ('hap' is not among the default terms)
+    return res, L2, b, MW.Multiway(mw.index, mw.iids, MW.MultiwayParams(terms=MW.TERMS),
+                                   min_cm=3.0)
 
 
 def test_term_separates_half_sibling_from_grandparent():
@@ -147,7 +151,7 @@ def test_term_separates_half_sibling_from_grandparent():
         assert mw.hap_library is not None
         wide = Se.search_block(L2, res, b, delta=MW.DEFAULT_SEARCH_DELTA)
         base = MW.rescore_block(L2, res, wide, None)
-        w = {'side': 0.0, 'overlap': 0.0, 'sibship': 0.0}
+        w = {'side': 0.0, 'overlap': 0.0, 'sibship': 0.0, 'hapseq': 0.0}
         got = MW.rescore_block(L2, res, wide, mw.block(L2, b), weights=w)
         assert all('hap' in h.multiway for h in got.hypotheses)
         r = int(np.flatnonzero(((res.data.row1 == 0) & (res.data.row2 == 1)))[0])
@@ -169,11 +173,17 @@ def test_unphased_segments_add_nothing():
                                        'chrom': np.arange(1, 11).astype(str),
                                        'start_cm': np.zeros(10), 'end_cm': np.full(10, 100.0),
                                        'ibd_type': np.ones(10, int)}.items()})
-    m2 = MW.Multiway(idx, mw.iids, MW.MultiwayParams(), min_cm=3.0)
+    m2 = MW.Multiway(idx, mw.iids, MW.MultiwayParams(terms=MW.TERMS), min_cm=3.0)
     assert m2.hap_library is None
     wide = Se.search_block(L2, res, b, delta=MW.DEFAULT_SEARCH_DELTA)
     got = MW.rescore_block(L2, res, wide, m2.block(L2, b))
-    assert all(h.multiway['hap'] == 0.0 for h in got.hypotheses)
+    assert all(h.multiway[t] == 0.0 for h in got.hypotheses for t in ('side', 'hap', 'hapseq'))
+
+
+def test_default_terms_use_one_single_relative_factor():
+    """The defaults hold the side term with hapseq (one likelihood), never hap with hapseq."""
+    d = MW.MultiwayParams().terms
+    assert d == MW.DEFAULT_TERMS and 'side' in d and 'hapseq' in d and 'hap' not in d
 
 
 # ---- the single-relative phase term in the side model (hapseq) ------------------------------
@@ -190,7 +200,8 @@ def test_side_and_hapseq_are_one_likelihood():
     enters once), with switch errors and a change of index where two pieces abut."""
     seg = []
     for c in range(1, 11):
-        seg += [(0, 1, 0, 0, c, 10.0, 40.0), (0, 1, 1, 0, c, 40.0, 60.0), (0, 2, 0, 0, c, 70.0, 120.0)]
+        seg += [(0, 1, 0, 0, c, 10.0, 40.0), (0, 1, 1, 0, c, 40.0, 60.0),
+                (0, 2, 0, 0, c, 70.0, 120.0)]
     for rho in (0.0, 0.01):
         ev = _evidence(seg, rho)
         o1, o2 = ev.observations(0, 1), ev.observations(0, 2)
@@ -213,7 +224,8 @@ def test_hapseq_views():
     runs whose index changes where they abut are crossovers of the person's own line (an
     ancestor's view), which only a switch error explains for a sided relative."""
     one = [(0, 1, 0, 0, c, 0.0, 100.0) for c in range(1, 11)]
-    mix = [x for c in range(1, 11) for x in ((0, 1, 0, 0, c, 0.0, 40.0), (0, 1, 1, 0, c, 40.0, 70.0))]
+    mix = [x for c in range(1, 11)
+           for x in ((0, 1, 0, 0, c, 0.0, 40.0), (0, 1, 1, 0, c, 40.0, 70.0))]
     ev = _evidence(one)
     assert ev.seq_loglik(0, 1, 'sided') > ev.seq_loglik(0, 1, 'sibling') > \
         ev.seq_loglik(0, 1, 'ancestor')

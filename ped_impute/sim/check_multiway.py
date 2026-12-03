@@ -13,7 +13,10 @@ prepare   simulate a population with popstatgensim, recruit a cohort, and build 
           population's parent arrays for the true pedigree of each block.
 run       per block (in parallel): the pairwise search at --search-delta, then the kept
           hypotheses re-weighted by each variant (`multiway.rescore_block`, trimmed to delta
-          log 1000): 'pairwise' (no term), 'all', and each term alone; plus B3's layer 3 as it
+          log 1000): 'pairwise' (no term), 'all' (the terms of C2 and C3: side, overlap,
+          sibship, hap), each term alone, the two single-relative phase terms with the side
+          term ('side_hap', 'side_hapseq') and 'all_hapseq' (the default terms,
+          `multiway.DEFAULT_TERMS`); plus B3's layer 3 as it
           is ('layer3', `search.search_block` at the default delta) for the reference and the
           cost.  For every block the true pedigree is built from the population
           (`slots.Partition.from_parents`) and read with the same code as the hypotheses

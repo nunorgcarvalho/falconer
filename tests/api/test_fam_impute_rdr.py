@@ -2,10 +2,12 @@
 """The RDR hookup of fam_impute (task FI-13): `grm.rdr(parental_sum=(values_mt, target_of))`
 with blockwise expansion of targets to offspring rows, `FamImputeResult.rdr_args()` in that
 form, `fam_impute.rdr_inputs` (a fam_impute.v1 fileset aligned to a genotype fileset), and
-`falconer grm --rdr --parental-sum <prefix>`.  Simulated data only.
+`falconer grm --rdr --parental-sum <prefix>`; and the information rule (decision D-0065):
+probands with theta_perp below `min_theta_perp` are left out.  Simulated data only.
 
 Check: the file path equals the in-memory path equals the dense path, with full sibs sharing
-a target and with uint16 fixed-point storage.
+a target and with uint16 fixed-point storage (every imputed proband, min_theta_perp=None); the
+three paths leave out the same probands by default and report them.
 
     python3 tests/api/test_fam_impute_rdr.py        (or: pytest tests/api)
 """
@@ -94,12 +96,13 @@ def test_in_memory_target_form_equals_dense():
     for dtype in ('float32', 'uint16'):
         r = fi.impute(X, g, ['observed', 'uaf_pop'], targets=kids, dtype=dtype)
         assert r.n_targets < r.n                              # full sibs share a target
-        a = r.rdr_args()
+        a = r.rdr_args(min_theta_perp=None)
         values_mt, target_of = a['parental_sum']
         assert values_mt.dtype == (np.uint16 if dtype == 'uint16' else np.float32)
         assert values_mt.shape == (X.shape[1], r.n_targets) and target_of.shape == (X.shape[0],)
-        dense = r.rdr_args(dense=True)
+        dense = r.rdr_args(dense=True, min_theta_perp=None)
         assert np.array_equal(a['rows'], dense['rows'])
+        assert a['rows'].size == r.n
         for kw in ({}, {'freq': np.clip(np.nanmean(X, 0) / 2, 0.05, 0.95)}):
             ref = grm.rdr(X, **dense, **kw)
             same(grm.rdr(X, **a, **kw), ref)
@@ -124,16 +127,17 @@ def test_file_path_equals_in_memory_and_dense():
             prefix = os.path.join(tmp, 'run')
             r = fi.impute(bed, g, ['observed', 'uaf_pop'], targets=kids, dtype=dtype,
                           out=prefix, ids=fam, bim=bim)
-            ref = grm.rdr(bed, **r.rdr_args(dense=True))
-            same(grm.rdr(bed, **r.rdr_args()), ref)
-            inp = fi.rdr_inputs(prefix, fam, bim)
-            assert inp['use'].all() and np.array_equal(inp['rows'], r.rdr_args()['rows'])
+            allp = dict(min_theta_perp=None)
+            ref = grm.rdr(bed, **r.rdr_args(dense=True, **allp))
+            same(grm.rdr(bed, **r.rdr_args(**allp)), ref)
+            inp = fi.rdr_inputs(prefix, fam, bim, **allp)
+            assert inp['use'].all() and np.array_equal(inp['rows'], r.rdr_args(**allp)['rows'])
             same(grm.rdr(bed, parental_sum=inp['parental_sum'], rows=inp['rows']), ref)
             # a different genotype row order: aligned by FID/IID
             perm = np.random.default_rng(3).permutation(X.shape[0])
             bed2 = Bed.from_dosage(X[perm], bim=bim,
                                    fam=fam.iloc[perm].reset_index(drop=True))
-            inp2 = fi.rdr_inputs(prefix, bed2.fam, bim)
+            inp2 = fi.rdr_inputs(prefix, bed2.fam, bim, **allp)
             R2 = grm.rdr(bed2, parental_sum=inp2['parental_sum'], rows=inp2['rows'])
             order = np.argsort(perm[R2.individuals])
             assert np.array_equal(np.sort(perm[R2.individuals]), ref.individuals)
@@ -145,15 +149,15 @@ def test_file_path_equals_in_memory_and_dense():
             Y = X.copy()
             Y[:, flip] = 2 - Y[:, flip]
             bedf = Bed.from_dosage(Y, bim=bim_table(m, flip), fam=fam)
-            inpf = fi.rdr_inputs(prefix, fam, bedf.bim)
+            inpf = fi.rdr_inputs(prefix, fam, bedf.bim, **allp)
             same(grm.rdr(bedf, parental_sum=inpf['parental_sum'], rows=inpf['rows']), ref,
                  atol=5e-6, flip=flip)
             # SNP subset (a mask) and SNPs the fileset lacks
             keep = np.arange(m) % 3 != 0
-            inps = fi.rdr_inputs(prefix, fam, bim, snp=keep)
+            inps = fi.rdr_inputs(prefix, fam, bim, snp=keep, **allp)
             assert np.array_equal(inps['use'], keep)
             sub = (np.ascontiguousarray(bed.packed[keep]), bed.n)
-            refs = grm.rdr(sub, parental_sum=r.rdr_args(dense=True)['parental_sum'][:, keep],
+            refs = grm.rdr(sub, parental_sum=r.rdr_args(dense=True, **allp)['parental_sum'][:, keep],
                            rows=inps['rows'])
             same(grm.rdr(sub, parental_sum=inps['parental_sum'], rows=inps['rows']), refs)
             extra = pd.concat([bim, bim_table(3).assign(SNP=['x0', 'x1', 'x2'])],
@@ -187,7 +191,7 @@ def test_cli_rdr_parental_sum():
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             assert r.returncode == 0, r.stdout
             res = fi.read_v1(P('v1_' + dtype), fam=fam)
-            ref = grm.rdr(bed, **res.rdr_args(dense=True))
+            ref = grm.rdr(bed, **res.rdr_args(dense=True))          # the default rule, as the CLI
             fid = fam['FID'].to_numpy()[ref.individuals]
             iid = fam['IID'].to_numpy()[ref.individuals]
             grm.write(ref, P('api_' + dtype), fid=fid, iid=iid)
@@ -203,6 +207,95 @@ def test_cli_rdr_parental_sum():
                             '--bfile', P('g'), '--out', P('bad'), '--parental-sum', P('v1_float32')],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert r.returncode != 0
+
+
+def test_information_rule():
+    """Decision D-0065: RDR leaves out probands whose imputation knows almost nothing about their
+    parents beyond their own genotype (theta_perp < min_theta_perp), in the API, the fileset
+    reader and the CLI, and reports how many and why."""
+    # the rule itself
+    tp = np.array([1.0, 0.0, 0.01, 0.5, np.nan, -1.0, 0.3, -1e-12])
+    src = np.array(['observed', 'uaf_pc', 'lin_eq4[blup]', 'glaive', 'snipar', 'af_pop', '',
+                    'uaf_pc'])
+    f = fi.rdr_information(tp, src, 0.02)
+    assert f['keep'].tolist() == [True, False, False, True, True, False, False, False]
+    assert f['excluded_by_source'] == {'uaf_pc': 2, 'af_pop': 1, 'lin_eq4[blup]': 1}
+    assert (f['n_imputed'], f['n_kept'], f['n_excluded'], f['n_unknown']) == (7, 3, 4, 1)
+    assert 'uaf_pc 2' in f['message'] and 'no theta_perp kept' in f['message']
+    f = fi.rdr_information(tp, src, None)
+    assert f['keep'].tolist() == [True] * 6 + [False, True] and f['n_excluded'] == 0
+    assert raises(ValueError, fi.rdr_information, tp, src, np.nan)
+    assert raises(ValueError, fi.rdr_information, tp[:-1], src)
+    assert fi.RDR_MIN_THETA_PERP > 0
+
+    X, g, kids, fam = fixture()
+    m = X.shape[1]
+    bim = bim_table(m)
+    bed = Bed.from_dosage(X, bim=bim, fam=fam)
+    # the 20 trios' children are observed (theta_perp 1), the 10 one-parent families' children
+    # fall to the lone-proband imputation (theta_perp 0) and are left out by default
+    r = fi.impute(X, g, ['observed', 'uaf_pop'], targets=kids)
+    frame = r.frame()
+    lone = frame['source'].to_numpy() == 'uaf_pop'
+    assert lone.sum() == 20 and np.allclose(frame['theta_perp'][lone], 0, atol=1e-9)
+    lines = []
+    a = r.rdr_args(log=lines.append)
+    assert np.array_equal(a['rows'], r.individuals[~lone])
+    assert r.diagnostics['rdr_filter']['excluded_by_source'] == {'uaf_pop': 20}
+    assert len(lines) == 1 and 'uaf_pop 20' in lines[0]
+    # only the rows change: the same GRMs as every proband's sums restricted to those rows
+    ref = grm.rdr(X, parental_sum=r.rdr_args(dense=True, min_theta_perp=None)['parental_sum'],
+                  rows=a['rows'])
+    same(grm.rdr(X, **a), ref)
+    same(grm.rdr(X, **r.rdr_args(dense=True)), ref)
+    # a stricter threshold, and nothing left: an error that says how to keep them
+    assert raises(ValueError, r.rdr_args, min_theta_perp=1.5)
+    u = fi.impute(X, g, 'uaf_pop', targets=kids)
+    assert raises(ValueError, u.rdr_args)
+    assert u.rdr_args(min_theta_perp=None)['rows'].size == u.n
+    # glaive knows the one-parent families' parents: nothing is left out
+    gl = fi.impute(X, g, ['observed', 'glaive'], targets=kids)
+    assert gl.rdr_filter()['n_excluded'] == 0 and gl.rdr_args()['rows'].size == gl.n
+
+    with tempfile.TemporaryDirectory() as tmp:
+        P = lambda s: os.path.join(tmp, s)  # noqa: E731
+        fi.impute(bed, g, ['observed', 'uaf_pop'], targets=kids, out=P('v1'), ids=fam, bim=bim)
+        inp = fi.rdr_inputs(P('v1'), fam, bim)
+        assert np.array_equal(inp['rows'], a['rows'])
+        assert np.array_equal(inp['excluded']['rows'], r.individuals[lone])
+        assert inp['excluded']['n_excluded'] == 20 and 'keep' not in inp['excluded']
+        same(grm.rdr(bed, parental_sum=inp['parental_sum'], rows=inp['rows']), ref)
+        assert fi.rdr_inputs(P('v1'), fam, bim, min_theta_perp=None)['rows'].size == r.n
+        # the CLI: the default rule, the list of those left out, --all-probands
+        with open(P('g.bed'), 'wb') as fh:
+            fh.write(bytes([0x6c, 0x1b, 0x01]))
+            fh.write(bed.packed.tobytes())
+        bim.to_csv(P('g.bim'), sep='\t', header=False, index=False)
+        fam.to_csv(P('g.fam'), sep=' ', header=False, index=False)
+
+        def cli(*args):
+            return subprocess.run([sys.executable, os.path.join(ROOT, 'bin', 'falconer'), 'grm',
+                                   '--bfile', P('g'), '--rdr', '--parental-sum', P('v1')]
+                                  + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True)
+        out = cli('--out', P('dflt'))
+        assert out.returncode == 0, out.stdout
+        assert 'uaf_pop 20' in out.stdout
+        ex = pd.read_csv(P('dflt.rdr_excluded.tsv'), sep='\t', dtype={'FID': str, 'IID': str})
+        assert ex.columns.tolist() == ['FID', 'IID', 'source', 'theta_perp']
+        assert sorted(ex['IID']) == sorted(fam['IID'].to_numpy()[r.individuals[lone]])
+        ids = open(P('dflt.o.grm.id')).read().split()
+        assert len(ids) == 2 * (r.n - 20)
+        out = cli('--out', P('all'), '--all-probands')
+        assert out.returncode == 0 and not os.path.exists(P('all.rdr_excluded.tsv'))
+        assert len(open(P('all.o.grm.id')).read().split()) == 2 * r.n
+        out = cli('--out', P('strict'), '--min-theta-perp', '1.5')
+        assert out.returncode != 0 and '--all-probands' in out.stdout
+        assert cli('--out', P('bad'), '--all-probands', '--min-theta-perp', '0.1').returncode != 0
+        # the help states the library's default
+        from greml import makegrm
+        assert ('(default %g)' % fi.RDR_MIN_THETA_PERP) in ' '.join(
+            makegrm.build_parser().format_help().split())
 
 
 if __name__ == '__main__':

@@ -20,6 +20,9 @@ FI-5 snipar):
     mean from a shrunk per-variant regression on PCs of unrelated individuals, with the shrunk
     latent-parent ancestry model; the covariance stays pooled;
   * `read_v1`, `write_v1`: the `fam_impute.v1` fileset (`_sink`);
+  * RDR: `FamImputeResult.rdr_args()` and `rdr_inputs` (a fileset) feed `falconer.grm.rdr`,
+    leaving out probands with theta_perp below `RDR_MIN_THETA_PERP` (`rdr_information`,
+    decision D-0065);
   * methods so far: `observed`, `af_pop`, `uaf_pop`, `af_pc`, `uaf_pc`, and `snipar` (task
     FI-5: block method on the snipar fork's `snipar.imputation.arrays`; needs the fork, see
     methods/snipar.py,
@@ -47,7 +50,7 @@ from ._family import FamilyGraph, Couples, Components, Relatives, ProbandParents
 from ._kinship import (inbreeding, kinship, kinship_matrix, a_inverse,  # noqa: F401
                        degree_of_kinship)
 from ._result import (FamImputeResult, NodeImputeResult, STATUS_OBSERVED,  # noqa: F401
-                      STATUS_IMPUTED, STATUS_NONE)
+                      STATUS_IMPUTED, STATUS_NONE, RDR_MIN_THETA_PERP, rdr_information)
 from ._plan import (LinearPlan, BlockPlan, stack_plans, parent_moments, accuracy,  # noqa: F401
                     node_entries, assemble)
 from ._freq import MeanModel  # noqa: F401

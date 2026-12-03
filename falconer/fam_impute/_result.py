@@ -20,9 +20,69 @@ import numpy as np
 from ..results import Result
 
 __all__ = ['FamImputeResult', 'NodeImputeResult', 'STATUS_OBSERVED', 'STATUS_IMPUTED',
-           'STATUS_NONE']
+           'STATUS_NONE', 'RDR_MIN_THETA_PERP', 'rdr_information']
 
 STATUS_OBSERVED, STATUS_IMPUTED, STATUS_NONE = 0, 1, -1
+
+# RDR leaves out probands whose imputation knows almost nothing about their parents beyond their
+# own genotype (decision D-0065): theta_perp below this.  Calibrated on BEN-2's structured
+# designs; see fam_impute/methods/rdr.md.
+RDR_MIN_THETA_PERP = 0.02
+
+
+def rdr_information(theta_perp, source, min_theta_perp=RDR_MIN_THETA_PERP):
+    r"""Which probands RDR should use: those some method imputed and whose imputation carries
+    information about the parents beyond the proband's own genotype (decision D-0065).
+
+    theta_perp      (n_o,) $\theta^\perp$ of each proband's target,
+                    $1-\tau^2/\tau^2_{\rm self}$: 0 for a lone proband (`uaf_*`), 1 for a
+                    trio; NaN where the method reported no posterior variance
+    source          (n_o,) str method that imputed each proband, '' for none
+    min_theta_perp  probands with $\theta^\perp$ below this are left out; None keeps every
+                    imputed proband
+
+    A frequency-only parental sum is $g_i+2p$ (or $g_i+2\hat p_i$ on the PC mean), so on those
+    rows $R_{pp}$ is a copy of $R_{oo}$ (or lies in the span of the PCs) and nothing separates
+    $v_o$ from $v_p$; $\theta^\perp$ is the share of the parental variance left after the
+    proband's genotype that the imputation recovers, the quantity that identifies $v_p$.
+    A NaN $\theta^\perp$ (a block method run with `pcov=false`, or an old fileset) is kept:
+    the block methods cover only sibships and one-parent families, which are informative.
+
+    Returns a dict: keep ((n_o,) bool: imputed and informative), min_theta_perp, n_imputed,
+    n_kept, n_excluded, excluded_by_source ({source: count}), n_unknown (NaN, kept), message."""
+    tp = np.asarray(theta_perp, dtype=np.float64).reshape(-1)
+    src = np.asarray(source).astype(str).reshape(-1)
+    if tp.shape != src.shape:
+        raise ValueError('theta_perp and source must have one entry per proband')
+    covered = src != ''
+    unknown = covered & np.isnan(tp)
+    if min_theta_perp is None:
+        low = np.zeros(tp.size, dtype=bool)
+    else:
+        thr = float(min_theta_perp)
+        if not np.isfinite(thr):
+            raise ValueError('min_theta_perp must be a number or None')
+        with np.errstate(invalid='ignore'):
+            low = covered & (tp < thr)
+    keep = covered & ~low
+    by = {}
+    for s in src[low]:
+        by[s] = by.get(s, 0) + 1
+    by = dict(sorted(by.items(), key=lambda kv: (-kv[1], kv[0])))
+    n_imp, n_low = int(covered.sum()), int(low.sum())
+    if min_theta_perp is None:
+        msg = 'RDR: all %d imputed probands used (no information threshold)' % n_imp
+    else:
+        msg = ('RDR: %d of %d imputed probands have theta_perp < %g (almost no information about '
+               'their parents beyond their own genotype) and are left out'
+               % (n_low, n_imp, min_theta_perp))
+        if by:
+            msg += ': ' + ', '.join('%s %d' % kv for kv in by.items())
+    if unknown.any():
+        msg += '; %d with no theta_perp kept' % int(unknown.sum())
+    return {'keep': keep, 'min_theta_perp': min_theta_perp, 'n_imputed': n_imp,
+            'n_kept': int(keep.sum()), 'n_excluded': n_low, 'excluded_by_source': by,
+            'n_unknown': int(unknown.sum()), 'message': msg}
 
 
 def _rows_1d(x, name, n=None, dtype=np.int64):
@@ -220,19 +280,38 @@ class FamImputeResult(Result):
             cols[name] = getattr(self, name)[self.target]
         return pd.DataFrame(cols)
 
-    def rdr_args(self, dense=False):
+    def rdr_filter(self, min_theta_perp=RDR_MIN_THETA_PERP):
+        """The probands RDR uses and the ones it leaves out for want of information about their
+        parents (`rdr_information` on each proband's theta_perp; decision D-0065).  The dict's
+        `keep` is over the probands (`individuals`)."""
+        return rdr_information(self.theta_perp[self.target], self.source, min_theta_perp)
+
+    def rdr_args(self, dense=False, min_theta_perp=RDR_MIN_THETA_PERP, log=None):
         """Keyword arguments for falconer.grm.rdr on the in-memory result:
-        {'parental_sum': (values_mt, target_of), 'rows': the probands some method imputed}.
+        {'parental_sum': (values_mt, target_of), 'rows': the probands RDR uses}.
         values_mt is the (m, t) SNP-major target array (uint16 fixed point stays encoded) and
         target_of the (n_rows,) target column of each genotype row, -1 for a row that is not
         a proband, so full sibs sharing a target are never duplicated.  The genotypes passed
         to grm.rdr must hold n_rows rows and the result's SNPs (`sites`), in that order.
 
+        rows are the probands some method imputed, less those with theta_perp below
+        `min_theta_perp` (default RDR_MIN_THETA_PERP): a lone proband's imputed parents are
+        its own genotype plus a mean, which identifies nothing in RDR (decision D-0065;
+        `rdr_filter`, fam_impute/methods/rdr.md).  min_theta_perp=None keeps every imputed
+        proband.  The counts and reasons go to `log` (a callable taking one line) and to
+        diagnostics['rdr_filter']; ValueError when every imputed proband is left out.
+
         dense=True gives the older form, 'parental_sum' an (n_rows, m) float32 matrix with
         the probands' rows filled and NaN elsewhere (the same values, expanded)."""
         if self.n_rows is None:
             raise ValueError('rdr_args needs n_rows (the number of genotype rows)')
-        rows = self.individuals[self.source != '']
+        flt = self.rdr_filter(min_theta_perp)
+        self.diagnostics['rdr_filter'] = {k: v for k, v in flt.items() if k != 'keep'}
+        if log is not None:
+            log(flt['message'])
+        if flt['n_imputed'] and not flt['n_kept']:
+            raise ValueError(flt['message'] + '; none is left (min_theta_perp=None keeps them)')
+        rows = self.individuals[flt['keep']]
         if dense:
             ps = np.full((self.n_rows, self.m), np.nan, dtype=np.float32)
             ps[self.individuals] = self.par_sum

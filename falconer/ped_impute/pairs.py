@@ -63,6 +63,7 @@ D_DISTANT_DEFAULT,
 prior_matrix, absent_logp, truth_class, distant_count_shape, member_map, member_log_weights,
 class_member_logliks, mix_class_columns, degree_labels, degree_label_order.
 """
+import hashlib
 import math
 from dataclasses import dataclass, field, replace
 
@@ -219,6 +220,9 @@ def type_space(lib, d_max, distant=False):
 
 # ---- background ----------------------------------------------------------------------------
 
+_DISTANT_ROWS = {}     # memo of Background._distant_components (a few recent entries)
+
+
 @dataclass
 class Background:
     """Density of listed pairs that are not relatives through degree d_max (the 'UN' class)
@@ -332,9 +336,22 @@ class Background:
         return np.array(rows)
 
     def _distant_components(self, stats_):
+        """`_distant_rows` of the pairs in stats_, memoized on the components and the data:
+        they do not change across EM iterations (only the weights do), and without segment
+        counts (king_seg) each costs a sum over counts per pair."""
         ibd1 = np.asarray(stats_.get('ibd1'), float)
         nn = np.asarray(stats_.get('n_seg_merged', np.full(ibd1.size, np.nan)), float)
-        return self._distant_rows(nn, ibd1, np.isfinite(nn), np.isfinite(ibd1))
+        h = hashlib.blake2b(ibd1.tobytes(), digest_size=16)
+        h.update(nn.tobytes())
+        key = (self.distant, self.phis, self.phi, self.min_cm, self.genome_cm, ibd1.size,
+               h.hexdigest())
+        out = _DISTANT_ROWS.get(key)
+        if out is None:
+            out = self._distant_rows(nn, ibd1, np.isfinite(nn), np.isfinite(ibd1))
+            while len(_DISTANT_ROWS) >= 4:
+                _DISTANT_ROWS.pop(next(iter(_DISTANT_ROWS)))
+            _DISTANT_ROWS[key] = out
+        return out
 
     def loglik_distant(self, stats_):
         """Log density of the class 'DS' per pair (`split` only): the distant degrees'
@@ -456,10 +473,8 @@ class Background:
         ibd1 = np.asarray(stats_['ibd1'], float)
         ok = np.isfinite(ibd1) & (w_ds > 1e-6)
         if self.distant and w_ds[ok].sum() >= 1e-3:
-            sub = {k: np.asarray(v, float)[ok] for k, v in stats_.items()
-                   if k in ('ibd1', 'n_seg_merged')}
             lw = np.log(np.maximum(np.asarray(self.weights, float), 1e-300))
-            lc = self._distant_components(sub) + lw[:, None]
+            lc = self._distant_components(stats_)[:, ok] + lw[:, None]
             r = np.exp(lc - special.logsumexp(lc, axis=0, keepdims=True))
             v0 = np.asarray(self.prior, float) if self.prior else \
                 np.full(len(self.distant), 1.0 / len(self.distant))

@@ -209,17 +209,19 @@ def run_cell(before, after, design, inp):
     out['distant_weights'] = degree_weights(c1)
     z0, z1 = _rows(before, design, inp), _rows(after, design, inp)
     if z0 is not None and z1 is not None:
-        rows = z1['rows']
-        assert (z0['rows'] == rows).all()
-        ok = ~np.isnan(z0['post3'][0, :, 0]) & ~np.isnan(z1['post3'][0, :, 0])
-        rr = rows[ok]
-        out['layer3'] = compare(z0['post3'][0][ok], [str(c) for c in z0['codes']],
+        # pairs searched in both runs (the blocks follow layer 1, so they can differ a little)
+        rows, i0, i1 = np.intersect1d(z0['rows'], z1['rows'], return_indices=True)
+        ok = ~np.isnan(z0['post3'][0, i0, 0]) & ~np.isnan(z1['post3'][0, i1, 0])
+        rr, i0, i1 = rows[ok], i0[ok], i1[ok]
+        out['layer3_pairs'] = {'before': int(z0['rows'].size), 'after': int(z1['rows'].size),
+                               'compared': int(rr.size)}
+        out['layer3'] = compare(z0['post3'][0][i0], [str(c) for c in z0['codes']],
                                 np.asarray(c0['truth_class']).astype(object)[rr],
-                                z1['post3'][0][ok], [str(c) for c in z1['codes']], tc1[rr],
+                                z1['post3'][0][i1], [str(c) for c in z1['codes']], tc1[rr],
                                 deg[rr])
-        out['layer1_in_blocks'] = compare(z0['post1'][ok], [str(c) for c in z0['codes']],
+        out['layer1_in_blocks'] = compare(z0['post1'][i0], [str(c) for c in z0['codes']],
                                           np.asarray(c0['truth_class']).astype(object)[rr],
-                                          z1['post1'][ok], [str(c) for c in z1['codes']],
+                                          z1['post1'][i1], [str(c) for c in z1['codes']],
                                           tc1[rr], deg[rr])
     return out
 

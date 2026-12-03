@@ -10,8 +10,8 @@ with a stated pseudo-count, and never touching a value the user set:
   $\\pi_{ijR} = r_{d(R)} e_R s_{ijR} / Z_{ij}$ with $s_{ijR} = N_R g_R(\\Delta_{ij})$ fixed.
   The rows are listed pairs only, so the likelihood is conditioned on listing: with $q_R$
   the probability that a pair of type $R$ is listed (`library.p_included` with the profile's
-  inclusion rule; 1 for 'DS' and a segment profile's 'UN', whose rates are rates among
-  listed pairs), a listed pair is of type $R$ with probability
+  inclusion rule; 1 for 'DS' and 'UN', whose rates are rates among listed pairs), a listed
+  pair is of type $R$ with probability
   $r_{d(R)} e_R s_{ijR} q_R / Z'_{ij}$, $Z'_{ij} = \\sum_R r_{d(R)} e_R s_{ijR} q_R$.  With
   expected counts $n_R = \\sum_{ij} \\gamma_{ijR}$ and exposures
   $E_R = \\sum_{ij} s_{ijR} q_R / Z'_{ij}$, the update is the fixed point
@@ -166,13 +166,15 @@ def _normalize(x):
 def _log_listed(pd, codes, lib, sp):
     """(K,) $\\log q_R$, with $q_R$ the probability that a pair of type R is listed (the tool's own
     listing and the profile's inclusion rule, `library.p_included` under the current nuisance
-    values).  1 for 'DS' and for a segment profile's 'UN' (their densities are over listed
-    pairs, the listing absorbed into their rates) and for codes the library does not hold."""
+    values).  1 for 'DS' and 'UN', whose rates are rates among listed pairs (the listing
+    absorbed: as a rate in the whole sample, KING's 'UN' would be astronomically large under
+    a kinship threshold, and the pedigree layer weighs it against the relatives' rates), and
+    for codes the library does not hold."""
     from . import pairs as Pa
     rule = Pa._library_rule(pd.profile.inclusion_rule)
     out = np.zeros(len(codes))
     for q, c in enumerate(codes):
-        if c == T.DISTANT or (c == T.UNRELATED and sp.background is not None):
+        if c in (T.DISTANT, T.UNRELATED):
             continue
         if lib.has(c):
             out[q] = math.log(max(float(lib.p_included(c, rule, sp.nuisance)), 1e-300))

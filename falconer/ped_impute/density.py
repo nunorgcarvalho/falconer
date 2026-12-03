@@ -76,6 +76,8 @@ class DensityResult:
     n               people in the universe
     counts          {band: (n,) int} genotyped relatives per person in each degree band
     kin_mass        (n,) $K_i$ through `max_degree`;  kin_mass_3  (n,) through degree 3
+    counts_le2      (n,) relatives through degree 2 (to compare with cohorts that report
+                    first- and second-degree relatives only)
     family          (n,) family label at `family_degree` (singletons have their own label)
     family_size     (n,) size of each person's family (1 for a singleton)
     block_size      (n,) size in people of each person's search block (0: in no block), or
@@ -91,6 +93,7 @@ class DensityResult:
     family_size: np.ndarray
     params: dict
     block_size: np.ndarray = None
+    counts_le2: np.ndarray = field(default=None, repr=False)
     block_sizes: list = field(default=None, repr=False)
     block_uncertain: list = field(default=None, repr=False)
 
@@ -113,6 +116,8 @@ class DensityResult:
             out['relatives'][b] = _dist(c)
         r3 = sum(self.counts[b] for b in ('0', '1', '2-3'))
         out['relatives']['1-3'] = _dist(r3)
+        if self.counts_le2 is not None:
+            out['relatives']['1-2'] = _dist(self.counts_le2)
         out['kin_mass'] = _dist(self.kin_mass)
         out['kin_mass_3'] = _dist(self.kin_mass_3)
         out['families'] = _sizes(self.family, self.family_size, self.n,
@@ -137,6 +142,7 @@ class DensityResult:
         least 10, and (with blocks) the largest block."""
         s = self.summary()
         h = {'n': s['n'], 'R3': s['R3'], 'any_1_3': s['relatives']['1-3']['any'],
+             'any_1_2': s['relatives'].get('1-2', {}).get('any'),
              'R1': s['relatives']['1']['mean'], 'R2_3': s['relatives']['2-3']['mean'],
              'R4_6': s['relatives']['4-6']['mean'], 'K': s['kin_mass']['mean'],
              'K3': s['kin_mass_3']['mean'], 'giant': s['giant_family_fraction'],
@@ -277,6 +283,8 @@ def density(pairs, universe=None, *, degree=None, kinship=None, max_degree=6, fa
     for band, (lo, hi) in BANDS.items():
         m = (deg >= lo) & (deg <= hi)
         counts[band] = (np.bincount(r1[m], minlength=n) + np.bincount(r2[m], minlength=n))
+    m2 = deg <= 2
+    le2 = np.bincount(r1[m2], minlength=n) + np.bincount(r2[m2], minlength=n)
     w = 2.0 * phi
     kin = np.bincount(r1, w, minlength=n) + np.bincount(r2, w, minlength=n)
     m3 = deg <= 3
@@ -290,7 +298,7 @@ def density(pairs, universe=None, *, degree=None, kinship=None, max_degree=6, fa
               'n_pairs_counted': int(r1.size)}
     out = DensityResult(n=n, counts=counts, kin_mass=kin, kin_mass_3=kin3,
                         family=fam.astype(np.int64), family_size=fsize.astype(np.int64),
-                        params=params)
+                        params=params, counts_le2=le2)
     if layer2 is not None:
         if layer2.n != n:
             raise ValueError('layer2 is over %d people, the pair table over %d'

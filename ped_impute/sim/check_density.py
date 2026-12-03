@@ -102,7 +102,7 @@ def run(args):
                 with open(os.path.join(args.out, 'cache_%s.pkl' % spec.replace(':', '_')),
                           'wb') as f:
                     pickle.dump({'inp': inp, 'res': res, 'L2': L2,
-                                 'truth_code': np.asarray(truth['code']).astype(str),
+                                 'truth': {k: np.asarray(v) for k, v in truth.items()},
                                  'idx': idx, 'spec': spec}, f)
         rec['peak_rss_gb_so_far'] = _rss_gb()
         out['designs'][spec] = rec

@@ -267,6 +267,7 @@ class Snipar(Method):
         if st.pos is None and st.ibd_mode == 'segments' and ctx.sites is not None:
             raise ValueError('IBD segments are in base pairs: pass pos= (one position per SNP)')
         st.cache_key, st.cache_ibd, st.pairs, st.fam_t = None, None, None, None
+        st.core_loc = None                                  # the core's rows within plan.rows
         st.per_snp = None
         st.var = None                                       # SniparFamilies, at the first block
         pcov_sums = None
@@ -336,7 +337,7 @@ class Snipar(Method):
         used = np.unique(st.pairs)
         run = block.run
         run_cols = st.sites[run]
-        gts = block.read(plan.rows[used], run)
+        gts = block.read(st.rows[used], run)
         freqs = np.where(st.mean.valid[run], st.mean.freq[run], 0.5)
         pos = st.pos[run_cols] if st.pos is not None else run_cols + 1
         seg = arrays.infer_ibd_arrays(gts, np.searchsorted(used, st.pairs), st.cm[run_cols],
@@ -356,35 +357,45 @@ class Snipar(Method):
         mate = None if st.mate is None else st.mate[block.ext_cols]
         return freqs, mate
 
-    def _pcov_block(self, plan, block, res, g, ph, freqs, mate, ibd, pos, S, called):
-        r"""Add the block's posterior variances to `plan.pcov_sums` (see `_snipar_pcov` and the
-        explainer): per target, the sum over valid SNPs of $\bar V/(4\sigma^2)$ (the mean-parent
-        scale, sigma^2 = 2p(1-p) of the run's mean) where the core imputed, the count of valid
-        cells it left NaN, and the number of valid SNPs."""
+    def _pcov_block(self, plan, block, c):
+        r"""snipar's per-cell posterior (F5's recomputation, `_snipar_pcov`) added to
+        `plan.pcov_sums`: see `_pcov_add`."""
         from .._snipar_pcov import SniparFamilies, block_posterior, NAN_INT
-        st, acc = plan.state, plan.pcov_sums
+        st = plan.state
         opt = st.options
         if st.var is None:
-            st.var = SniparFamilies(res['offspring'], res['parent'], st.iid)
-        core = block.core
-        G8 = np.where((g >= 0) & (g <= 2), g, NAN_INT).astype(np.int8)
+            st.var = SniparFamilies(c.res['offspring'], c.res['parent'], st.iid)
+        G8 = np.where((c.g >= 0) & (c.g <= 2), c.g, NAN_INT).astype(np.int8)
         PH8 = None
-        if ph is not None:
-            pa = np.asarray(ph)
+        if c.ph is not None:
+            pa = np.asarray(c.ph)
             PH8 = np.where((pa >= 0) & (pa <= 1), pa, NAN_INT).astype(np.int8)
-        hm, V, D = block_posterior(st.var, G8, freqs, ibd, pos, core=core, PH=PH8, mate=mate,
-                                   use_backup=bool(opt['backup']),
+        hm, V, D = block_posterior(st.var, G8, c.freqs, c.ibd, c.pos, core=block.core, PH=PH8,
+                                   mate=c.mate, use_backup=bool(opt['backup']),
                                    half_window=int(opt['half_window']),
                                    ibd_threshold=float(opt['ibd_threshold']))
-        h = np.asarray(res['imputed_par_gts'], dtype=np.float64)[:, core]
-        gp = np.where(called, S - h, 0.0)                     # the genotyped parent's call
-        Sm = np.where(called, gp + hm, 2.0 * hm)
+        Sm = np.where(c.called, c.gp + hm, 2.0 * hm)
+        self._pcov_add(plan, block, c.S, Sm, V, D)
+
+    def _pcov_add(self, plan, block, S, Sm, V, D, check=None):
+        r"""Add the block's posterior variances to `plan.pcov_sums` (see `_snipar_pcov` and the
+        explainer): per target, the sum over valid SNPs of $\bar V/(4\sigma^2)$ (the mean-parent
+        scale, sigma^2 = 2p(1-p) of the run's mean) where the method imputed, the count of valid
+        cells it left NaN, and the number of valid SNPs.  S (F, b) is the method's value, Sm the
+        recomputed posterior mean with variance V and spread D; a cell where the two differ
+        (`check` (F,) bool selects the families compared, default all) is counted as a
+        mismatch.  With `block.betas` (b, k) it also adds, per target, $\sum_j\beta_j^2V_j$
+        (the error variance of the imputed genetic value, parental-sum scale) over the imputed
+        cells and $\sum_j\beta_j^2\,4\sigma_j^2$ over the NaN cells ('gv', 'gv_nan')."""
+        st, acc = plan.state, plan.pcov_sums
         fin = np.isfinite(S)
         mism = (fin != np.isfinite(Sm)) | (fin & (np.abs(S - Sm) > 1e-4))
+        if check is not None:
+            mism &= np.asarray(check, dtype=bool)[:, None]
         if mism.any():
             # a cell the recomputation does not reproduce (none in the tests): the posterior
-            # mean squared error of the core's value about the recomputed posterior, or the
-            # prior where only the core imputed
+            # mean squared error of the method's value about the recomputed posterior, or the
+            # prior where only the method imputed
             V = np.where(mism & fin & np.isfinite(Sm), V + (S - Sm) ** 2, V)
             V = np.where(mism & fin & ~np.isfinite(Sm), np.nan, V)
             acc['mismatch'] += int(mism.sum())
@@ -402,6 +413,16 @@ class Snipar(Method):
             dd = np.where(fin & valid[None, :] & np.isfinite(D), D / (4.0 * s2[None, :]), 0.0)
         np.add.at(acc['d'], st.fam_t, dd.sum(1))
         acc['n'] += int(valid.sum())
+        B = getattr(block, 'betas', None)
+        if B is not None:
+            b2 = np.where(valid[:, None], np.asarray(B, dtype=np.float64) ** 2, 0.0)   # (b, k)
+            if 'gv' not in acc:
+                acc['gv'] = np.zeros((st.n_targets, b2.shape[1]))
+                acc['gv_nan'] = np.zeros((st.n_targets, b2.shape[1]))
+            Vs = np.where(fin & valid[None, :], 4.0 * s2[None, :] * v, 0.0)    # V, capped NaN
+            np.add.at(acc['gv'], st.fam_t, Vs @ b2)
+            np.add.at(acc['gv_nan'], st.fam_t,
+                      np.where(~fin & valid[None, :], 4.0 * s2[None, :], 0.0) @ b2)
         n = max(acc['n'], 1)
         P = (acc['v'] + 0.5 * acc['nan']) / n
         plan.diagnostics['pcov'] = {'mean': float(P.mean()) if P.size else float('nan'),
@@ -409,16 +430,24 @@ class Snipar(Method):
                                     'nan_cells': int(acc['nan'].sum()),
                                     'mismatch_cells': int(acc['mismatch'])}
 
-    def impute_block(self, plan, block):
+    def _call_core(self, plan, block):
+        """Run the fork's core on a block.  Returns a `_State`-like record: g (the rows of the
+        core, with the halo), ph, freqs, mate, ibd, pos, res (the core's output), h (F, b) its
+        per-parent value at the block's own SNPs, gp (F, b) the genotyped parent's call (NaN
+        where none or missing), called = ~isnan(gp), single (F,) one-parent families and S
+        (F, b) the parental sum, families in the core's order (`state.fam_t` maps them to
+        targets)."""
         st = plan.state
         arrays = _import_fork()
         opt = st.options
         g = np.asarray(block.g)                                  # (r, b_ext), NaN = missing
+        if getattr(st, 'core_loc', None) is not None:
+            g = g[st.core_loc]                                   # the core's rows of plan.rows
         freqs, mate = self._freq_arrays(plan, block)
         pos = st.pos[block.ext_cols] if st.pos is not None else block.ext_cols + 1
         ph = None
         if st.phased is not None:
-            ph = st.phased[plan.rows[:, None], block.ext_cols[None, :]]
+            ph = st.phased[st.rows[:, None], block.ext_cols[None, :]]
         ibd = self._ibd_for(plan, block, arrays)
         res = arrays.impute_arrays(
             g, st.iid, st.father, st.mother, ibd, pos, phased=ph,
@@ -433,17 +462,14 @@ class Snipar(Method):
             st.fam_t = np.array([st.target_of[f] for f in fams], dtype=np.int64)
             st.parent = np.asarray(res['parent'], dtype=np.int64)
         core = block.core
-        h = np.asarray(res['imputed_par_gts'])[:, core]
+        c = _State()
+        c.g, c.ph, c.freqs, c.mate, c.ibd, c.pos, c.res = g, ph, freqs, mate, ibd, pos, res
+        c.h = np.asarray(res['imputed_par_gts'])[:, core]
         gc = g[:, core]
-        single = st.parent >= 0
-        gp = np.where(single[:, None], gc[np.maximum(st.parent, 0)], np.nan)
-        called = ~np.isnan(gp)
-        S = np.where(called, gp + h, 2.0 * h)                 # per family, (F, b)
-        b, T = h.shape[1], st.n_targets
-        if plan.pcov_sums is not None:
-            self._pcov_block(plan, block, res, g, ph, freqs, mate, ibd, pos, S, called)
-        out = np.full((b, T), np.nan, dtype=np.float32)
-        out[:, st.fam_t] = S.T
+        c.single = st.parent >= 0
+        c.gp = np.where(c.single[:, None], gc[np.maximum(st.parent, 0)], np.nan)
+        c.called = ~np.isnan(c.gp)
+        c.S = np.where(c.called, c.gp + c.h, 2.0 * c.h)           # per family, (F, b)
         # per-SNP diagnostics of the core
         if st.sites is not None:
             if st.per_snp is None:
@@ -451,15 +477,39 @@ class Snipar(Method):
                 plan.diagnostics['per_snp'] = st.per_snp
             for k in _DIAG:
                 st.per_snp[k][block.pos] = np.asarray(res[k])[core]
-        if not block.per_parent:
-            return out
+        return c
+
+    def _per_parent(self, plan, c):
+        """(mother, father) per family (F, b): the genotyped parent's call (the mean parent
+        where her call is missing) and `h` for the other; both `h` with no genotyped parent."""
+        st = plan.state
         obs_m = st.obs_is_mother[st.fam_t]                     # the genotyped parent is the mother
-        own = np.where(called, gp, h)                          # her call, the mean where missing
-        mo = np.full((b, T), np.nan, dtype=np.float32)
-        fa = np.full((b, T), np.nan, dtype=np.float32)
-        mo[:, st.fam_t] = np.where(single[:, None] & obs_m[:, None], own, h).T
-        fa[:, st.fam_t] = np.where(single[:, None] & ~obs_m[:, None], own, h).T
-        return out, mo, fa
+        own = np.where(c.called, c.gp, c.h)                    # her call, the mean where missing
+        sm = c.single[:, None]
+        return (np.where(sm & obs_m[:, None], own, c.h),
+                np.where(sm & ~obs_m[:, None], own, c.h))
+
+    @staticmethod
+    def _to_targets(plan, S, mo=None, fa=None):
+        """Per-family (F, b) arrays to the engine's (b, n_targets) blocks."""
+        st = plan.state
+        b, T = S.shape[1], st.n_targets
+        out = np.full((b, T), np.nan, dtype=np.float32)
+        out[:, st.fam_t] = S.T
+        if mo is None:
+            return out
+        M = np.full((b, T), np.nan, dtype=np.float32)
+        Fa = np.full((b, T), np.nan, dtype=np.float32)
+        M[:, st.fam_t], Fa[:, st.fam_t] = mo.T, fa.T
+        return out, M, Fa
+
+    def impute_block(self, plan, block):
+        c = self._call_core(plan, block)
+        if plan.pcov_sums is not None:
+            self._pcov_block(plan, block, c)
+        if not block.per_parent:
+            return self._to_targets(plan, c.S)
+        return self._to_targets(plan, c.S, *self._per_parent(plan, c))
 
 
 # ---- snipar_pc ------------------------------------------------------------------------------

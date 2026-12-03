@@ -300,6 +300,7 @@ class MessagePlan:
         dm[:] = np.asarray(self.W[r] @ x0).reshape(ts.size, 2, b).transpose(0, 2, 1)
         if self.missing != 'exact' or self.kin is None or not miss.any():
             return dm, patches
+        todo = []
         for j, t in enumerate(ts.tolist()):
             Ki = self.kin[t]
             oc = self.obs_cols[t]
@@ -314,25 +315,61 @@ class MessagePlan:
             B = self.W[2 * t + ms][:, oc].toarray()                       # (k, n)
             Sig = self.sigma[t][ix]
             A = self.prior_cov[t][ix]
-            pats, inv = np.unique(mm[:, aff].T, axis=0, return_inverse=True)
+            xo = x0[oc]
+            nmiss = mm[:, aff].sum(axis=0)
+            # one member missing (the common case), vectorized over the cells:
+            # m - mu = (B - B_i K^-1_i. / K^-1_ii) x, and Sigma depends on i only
+            one = aff[nmiss == 1]
+            if one.size:
+                i_of = np.argmax(mm[:, one], axis=0)
+                kd = np.diag(Ki)[i_of]
+                ok = kd > 0
+                v = np.einsum('cn,nc->c', Ki[i_of], xo[:, one]) / np.where(ok, kd, 1.0)
+                dm[j, one[:, None], ms[None, :]] -= (B[:, i_of] * np.where(ok, v, 0.0)).T
+                for i in np.unique(i_of).tolist():
+                    bi = B[:, i]
+                    Sig2 = Sig + (np.outer(bi, bi) / Ki[i, i] if Ki[i, i] > 0 else 0.0)
+                    todo.append((j, one[i_of == i], ms, A, Sig2))
+            more = aff[nmiss > 1]
+            if not more.size:
+                continue
+            pats, inv = np.unique(mm[:, more].T, axis=0, return_inverse=True)
             inv = inv.ravel()
-            for q in range(pats.shape[0]):
-                cols = aff[inv == q]
-                m = np.flatnonzero(pats[q])
-                # leave out the missing members m: a block downdate of K^{-1}
-                Kmm = Ki[np.ix_(m, m)]
+            order = np.argsort(inv, kind='stable')
+            bounds = np.concatenate([[0], np.cumsum(np.bincount(inv, minlength=pats.shape[0]))])
+            # several members missing: a block downdate per pattern, solves batched by |m|
+            n_o = oc.size
+            size = pats.sum(axis=1)
+            for msz in np.unique(size).tolist():
+                qs = np.flatnonzero(size == msz)
+                M_ = np.stack([np.flatnonzero(pats[q]) for q in qs])           # (P, msz)
+                Kmm = Ki[M_[:, :, None], M_[:, None, :]]                       # (P, msz, msz)
+                rhs = np.concatenate([Ki[M_], np.swapaxes(B[:, M_], 0, 1).transpose(0, 2, 1)],
+                                     axis=2)                                   # (P, msz, n + k)
                 try:
-                    F = np.linalg.solve(Kmm, np.hstack([Ki[m], B[:, m].T]))
+                    F = np.linalg.solve(Kmm, rhs)
                 except np.linalg.LinAlgError:
-                    F = np.linalg.lstsq(Kmm, np.hstack([Ki[m], B[:, m].T]), rcond=None)[0]
-                B2 = B - B[:, m] @ F[:, :oc.size]
-                B2[:, m] = 0.0
-                Sig2 = Sig + B[:, m] @ F[:, oc.size:]
-                _, G2, J2, _, _ = _finish(A[None], Sig2[None])
+                    F = np.stack([np.linalg.lstsq(Kmm[u], rhs[u], rcond=None)[0]
+                                  for u in range(qs.size)])
+                Bm = np.swapaxes(B[:, M_], 0, 1)                               # (P, k, msz)
+                B2 = B[None] - Bm @ F[:, :, :n_o]                              # (P, k, n)
+                S2 = Sig[None] + Bm @ F[:, :, n_o:]                            # (P, k, k)
+                for u, q in enumerate(qs.tolist()):
+                    cols = more[order[bounds[q]:bounds[q + 1]]]
+                    B2[u][:, M_[u]] = 0.0
+                    dm[j, cols[:, None], ms[None, :]] = (B2[u] @ xo[:, cols]).T
+                    todo.append((j, cols, ms, A, S2[u]))
+        # the precisions of every pattern, batched by the number of message sides
+        for k in (1, 2):
+            sel = [r for r in todo if r[2].size == k]
+            if not sel:
+                continue
+            _, G2, J2, _, _ = _finish(np.stack([r[3] for r in sel]), np.stack([r[4] for r in sel]))
+            for (j, cols, ms, _, _), Gk, Jk in zip(sel, G2, J2):
                 Gf = np.zeros((2, 2))
                 Jf = np.zeros((2, 2))
-                Gf[ix], Jf[ix] = G2[0], J2[0]
-                dm[j][np.ix_(cols, ms)] = (B2 @ x0[oc][:, cols]).T
+                ix = np.ix_(ms, ms)
+                Gf[ix], Jf[ix] = Gk, Jk
                 patches.append((j, cols, Gf, Jf))
         return dm, patches
 

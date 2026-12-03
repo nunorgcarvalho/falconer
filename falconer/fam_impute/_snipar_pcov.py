@@ -379,7 +379,8 @@ def _par_branch(gp, gI, gJ, in0, in1, in2, selfs, fm32, fdbl, gk, mk, use_backup
             ph1, ph2 = ph[:, I], ph[:, J]                               # (F, P, b, 2)
             a_val = (np.where(o1, ph1[..., 0], ph1[..., 1]).astype(np.float64)
                      + np.where(o2, ph2[..., 0], ph2[..., 1]))
-            b_val = np.where(sh1, ph2[..., 1], ph2[..., 0]).astype(np.float64) + f3
+            # the shared haplotype is the missing parent's: sib 2's haplotype at sib 2's shared index
+            b_val = np.where(sh2, ph2[..., 1], ph2[..., 0]).astype(np.float64) + f3
             use = caseA | caseB
             mu = np.where(caseA, a_val, b_val)
             var = np.where(caseA, 0.0, f3 * (1 - f3))

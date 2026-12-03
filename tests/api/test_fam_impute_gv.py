@@ -11,7 +11,8 @@ Checks:
     no call is missing and close otherwise;
   * `gv_var` is calibrated: the realized squared error of the imputed parental genetic value of
     a Mendelian simulation (loci unlinked, random mating) over its predicted variance is 1;
-  * snipar (a block method) streams, with NaN `gv_var` (needs the fork).
+  * snipar (a block method) streams; its `gv_var` sums the per-cell posterior variances, and is
+    NaN with `pcov=false` (needs the fork).
 
     python3 tests/api/test_fam_impute_gv.py        (or: pytest tests/api)
 """
@@ -291,7 +292,7 @@ def test_gv_var_is_calibrated_on_a_mendelian_simulation():
 
 # ---- snipar (a block method) ------------------------------------------------------------------
 
-def test_snipar_streams_with_nan_variance():
+def test_snipar_streams_with_per_cell_variance():
     try:
         import snipar.imputation.arrays  # noqa: F401
     except ImportError:
@@ -299,7 +300,7 @@ def test_snipar_streams_with_nan_variance():
             import pytest
             pytest.skip('the snipar fork is not installed')
         except ImportError:
-            print('skip test_snipar_streams_with_nan_variance')
+            print('skip test_snipar_streams_with_per_cell_variance')
             return
     import test_fam_impute_snipar as ts
     sim = ts.simulate(seed=3, m_chr=300, n_sib2=30, n_sib3=10, n_po1=30, n_po2=15, n_trio=5,
@@ -310,7 +311,10 @@ def test_snipar_streams_with_nan_variance():
     full = ts.run_wrapper(sim, per_parent=False)
     r = ts.run_wrapper(sim, per_parent=False, betas=B, store=False, block_snps=100)
     cov = r.source != ''
-    assert cov.any() and np.isnan(r.gv_var[cov]).all()
+    # a sibship with an IBD0 pair at every SNP knows its parental sum exactly: gv_var 0
+    assert cov.any() and np.isfinite(r.gv_var[cov]).all() and (r.gv_var[cov] >= 0).all()
+    off = ts.run_wrapper(sim, 'snipar:pcov=false', per_parent=False, betas=B, store=False)
+    assert np.isnan(off.gv_var[cov]).all()
     ref = np.nansum(np.asarray(full.par_sum, dtype=np.float64)[:, :, None] * B[None], axis=1)
     assert np.allclose(r.gv[cov], ref[cov], rtol=2e-4, atol=2e-3)
     assert np.isnan(r.par_sum).all()
@@ -329,7 +333,7 @@ def test_snipar_streams_with_nan_variance():
     rc = ts.run_wrapper(sim, method=['snipar', 'uaf_pop'], per_parent=False, betas=B)
     assert np.isfinite(rc.gv).all()
     is_s = rc.source == 'snipar'
-    assert np.isnan(rc.gv_var[is_s]).all() and np.isfinite(rc.gv_var[~is_s]).all()
+    assert np.isfinite(rc.gv_var).all()
 
 
 if __name__ == '__main__':

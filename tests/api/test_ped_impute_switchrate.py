@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """falconer.ped_impute automatic switch-error rate (multiway.resolve_switch_rate, and
 multiway.infer_pedigrees using it; task C3b): the rate is estimated from the cohort's
-parent-offspring pairs, a user's value wins, and without enough pairs the haplotype-score term
-is turned off with a warning.  The check on simulated cohorts is
+parent-offspring pairs, a user's value wins, and without enough pairs the single-relative
+phase terms are turned off with a warning.  The check on simulated cohorts is
 `ped_impute/sim/check_switch_rate.py`.
 
     python3 tests/api/test_ped_impute_switchrate.py        (or: pytest tests/api)
@@ -81,7 +81,7 @@ def test_estimate_recovers_the_rate(rate):
         mw2, info = MW.resolve_switch_rate(mw, res)
     assert info['source'] == 'estimated' and info['n_pairs'] == 40
     assert abs(info['switch_per_cm'] - rate) < 0.2 * rate + 0.0005
-    assert mw2.params.switch_per_cm == info['switch_per_cm'] and 'hap' in mw2.params.terms
+    assert mw2.params.switch_per_cm == info['switch_per_cm'] and 'hapseq' in mw2.params.terms
     assert mw.params.switch_per_cm == 0.0                   # the argument is not changed
 
 
@@ -99,11 +99,15 @@ def test_user_rate_is_used_and_nothing_is_estimated():
 
 def test_too_few_pairs_turns_the_hap_term_off_with_a_warning():
     res, mw = _cohort(MW.MIN_PO_PAIRS - 1, 0.005)
-    with pytest.warns(UserWarning, match='haplotype-score term is turned off'):
+    with pytest.warns(UserWarning, match='phase terms .hapseq. are turned off'):
         mw2, info = MW.resolve_switch_rate(mw, res)
-    assert info['source'] == 'unavailable' and info['terms_off'] == ['hap']
-    assert 'hap' not in mw2.params.terms and 'side' in mw2.params.terms
-    assert 'hap' in mw.params.terms
+    assert info['source'] == 'unavailable' and info['terms_off'] == ['hapseq']
+    assert 'hapseq' not in mw2.params.terms and 'side' in mw2.params.terms
+    assert 'hapseq' in mw.params.terms
+    # both single-relative terms go off when both are asked for
+    mwb = _cohort(MW.MIN_PO_PAIRS - 1, 0.005, params=MW.MultiwayParams(terms=MW.TERMS))[1]
+    with pytest.warns(UserWarning):
+        assert MW.resolve_switch_rate(mwb, res)[1]['terms_off'] == ['hap', 'hapseq']
     res0, mw0 = _cohort(0, 0.0)                              # no pairs at all
     with pytest.warns(UserWarning):
         assert MW.resolve_switch_rate(mw0, res0)[1]['n_pairs'] == 0
@@ -125,11 +129,12 @@ def test_infer_pedigrees_records_the_outcome():
     with pytest.warns(UserWarning, match='turned off'):
         l3 = MW.infer_pedigrees(L2, res, mw, blocks=[b])
     sw = l3.params['switch_rate']
-    assert sw['source'] == 'unavailable' and sw['terms_off'] == ['hap']
-    assert 'hap' not in l3.params['multiway']['terms']
+    assert sw['source'] == 'unavailable' and sw['terms_off'] == ['hapseq']
+    assert 'hapseq' not in l3.params['multiway']['terms']
     l3 = MW.infer_pedigrees(L2, res, mw, blocks=[b], switch_per_cm=0.004)
     assert l3.params['switch_rate']['source'] == 'user'
-    assert l3.params['multiway']['switch_per_cm'] == 0.004 and 'hap' in l3.params['multiway']['terms']
+    assert l3.params['multiway']['switch_per_cm'] == 0.004 and \
+        'hapseq' in l3.params['multiway']['terms']
     assert MW.infer_pedigrees(L2, res, None, blocks=[b]).params['switch_rate'] is None
 
 

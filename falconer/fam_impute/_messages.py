@@ -58,8 +58,10 @@ children.  It is not when a descendant has another latent ancestor related to th
 child married to a latent cousin, with a genotyped grandchild): the grandchild then informs the
 parents through that ancestor.  The removal then leaves weight on the children or their
 descendants; a target whose weight there exceeds `_EXACT_TOL` is recomputed in the covariance
-form (degree none, uncapped), counted in `diagnostics['precision_fallback']`.  On a pedigree the
-two forms give the same message (unit test).
+form (degree none, capped at `max_relatives`), counted in `diagnostics['precision_fallback']`.
+On a pedigree the two forms give the same message (unit test, with no cap).  In a dense looped
+population (children married to latent relatives) a fifth of the couples fall back, so the
+covariance form with its degree cap is the default.
 
 The tilt (design 2.4).  The relatives' Gaussian likelihood of $G_P$ is the posterior
 $N(\hat x,\Sigma)$ divided by the prior $N(0,A)$: in genotype units $k=\mu+\sigma x$,
@@ -77,8 +79,10 @@ prior).  A monomorphic SNP ($\sigma^2=0$) gets the Hardy-Weinberg point mass.
 
 Missing calls (`missing='exact'`, the default).  A relative whose call is missing at a SNP
 carries no information there: the message at that SNP is the one from the called members of
-the conditioning set, re-solved from the kept kinship block (`MessagePlan.kin`) once per
-pattern of missing calls in the block.  So a missing aunt leaves her child informative, and a
+the conditioning set, once per pattern of missing calls in the block, by a block downdate of
+the kept $K^{-1}$ (`MessagePlan.kin`): with $m$ the missing members,
+$B'=B-B_{\cdot m}[(K^{-1})_{mm}]^{-1}(K^{-1})_{m\cdot}$ and
+$\Sigma'=\Sigma+B_{\cdot m}[(K^{-1})_{mm}]^{-1}B_{\cdot m}^\top$, at a cost of order $|m|\,n_O$.  So a missing aunt leaves her child informative, and a
 family whose relatives are all missing gets Hardy-Weinberg.  `missing='fill'` uses glaive's
 centered convention instead (the call is the mean $\mu$, the message keeps its precision); the
 precision form, which keeps no kinship block, always fills.  An MZ group is missing only when
@@ -223,8 +227,8 @@ class MessagePlan:
                 there (the conditioning set without her, from `kin`); 'fill': her call is the
                 mean $\mu$ (glaive's centered convention), which keeps the message's full
                 precision.  The precision form fills (it has no kinship block)
-    kin         list over targets of the (k + n_O, k + n_O) block $2\Phi$ of the message sides
-                and the conditioning set (None without one), for 'exact'
+    kin         list over targets of $K^{-1}$ (n_O, n_O) of the conditioning set (None without
+                one), for 'exact': a missing member is left out by a block downdate
     obs_cols    list over targets of the positions in `nodes` of the conditioning set, in the
                 order of `kin`
     kappa       the default tempering of `message` and `priors`
@@ -296,40 +300,38 @@ class MessagePlan:
         if self.missing != 'exact' or self.kin is None or not miss.any():
             return dm, patches
         for j, t in enumerate(ts.tolist()):
-            P = self.kin[t]
+            Ki = self.kin[t]
             oc = self.obs_cols[t]
-            if P is None or not oc.size:
+            if Ki is None or not oc.size:
                 continue
             mm = miss[oc]
             aff = np.flatnonzero(mm.any(axis=0))
             if not aff.size:
                 continue
             ms = np.flatnonzero(self.side[t] == SIDE_MESSAGE)
-            k = ms.size
+            ix = np.ix_(ms, ms)
+            B = self.W[2 * t + ms][:, oc].toarray()                       # (k, n)
+            Sig = self.sigma[t][ix]
+            A = self.prior_cov[t][ix]
             pats, inv = np.unique(mm[:, aff].T, axis=0, return_inverse=True)
             inv = inv.ravel()
             for q in range(pats.shape[0]):
                 cols = aff[inv == q]
-                called = np.flatnonzero(~pats[q])
-                A = P[:k, :k]
-                if called.size:
-                    C = P[:k, k + called]
-                    K = P[np.ix_(k + called, k + called)]
-                    try:
-                        B = np.linalg.solve(K, C.T).T
-                    except np.linalg.LinAlgError:
-                        B, _ = _robust_solve(K, C)
-                    Sig = A - B @ C.T
-                    d = B @ x0[oc[called]][:, cols]
-                else:
-                    Sig = A.copy()
-                    d = np.zeros((k, cols.size))
-                _, G2, J2, _, _ = _finish(A[None], Sig[None])
+                m = np.flatnonzero(pats[q])
+                # leave out the missing members m: a block downdate of K^{-1}
+                Kmm = Ki[np.ix_(m, m)]
+                try:
+                    F = np.linalg.solve(Kmm, np.hstack([Ki[m], B[:, m].T]))
+                except np.linalg.LinAlgError:
+                    F = np.linalg.lstsq(Kmm, np.hstack([Ki[m], B[:, m].T]), rcond=None)[0]
+                B2 = B - B[:, m] @ F[:, :oc.size]
+                B2[:, m] = 0.0
+                Sig2 = Sig + B[:, m] @ F[:, oc.size:]
+                _, G2, J2, _, _ = _finish(A[None], Sig2[None])
                 Gf = np.zeros((2, 2))
                 Jf = np.zeros((2, 2))
-                ix = np.ix_(ms, ms)
                 Gf[ix], Jf[ix] = G2[0], J2[0]
-                dm[j][np.ix_(cols, ms)] = d.T
+                dm[j][np.ix_(cols, ms)] = (B2 @ x0[oc][:, cols]).T
                 patches.append((j, cols, Gf, Jf))
         return dm, patches
 
@@ -624,7 +626,7 @@ def _sets(fam, tg, degree, max_relatives, idx=None):
 
 def _covariance(fam, tg, degree, max_relatives, idx=None):
     """Messages of targets `idx` (default all) in the covariance form: a list of per-target
-    (obs nodes, B (k, n), Sigma (k, k), A (k, k), the 2 Phi block of [sides, obs]) and
+    (obs nodes, B (k, n), Sigma (k, k), A (k, k), K^{-1} (n, n) of the conditioning set) and
     counts."""
     idx = np.arange(tg.slots.shape[0]) if idx is None else np.asarray(idx, dtype=np.int64)
     sets, n_capped, n_desc = _sets(fam, tg, degree, max_relatives, idx)
@@ -662,11 +664,13 @@ def _covariance(fam, tg, degree, max_relatives, idx=None):
                 B[q], _ = _robust_solve(K[q], C[q])
                 n_rep += 1
             Sig = A - B @ np.swapaxes(C, 1, 2)
+            Ki = np.linalg.pinv(K, rcond=_EIG_RTOL, hermitian=True)   # for missing calls
         else:
             B = np.zeros((len(js), k, 0))
             Sig = A.copy()
+            Ki = np.zeros((len(js), 0, 0))
         for q, j in enumerate(js):
-            out[j] = (Rs[j][k:], B[q], Sig[q], A[q], P[q])
+            out[j] = (Rs[j][k:], B[q], Sig[q], A[q], Ki[q])
     return out, {'n_sets_capped': n_capped, 'n_solve_repairs': n_rep,
                  'n_descendants_by_kinship': n_desc}
 
@@ -826,7 +830,7 @@ def _plan_targets(fam, tg, couples, form, degree, max_relatives, kappa, missing)
         fb = np.flatnonzero([(r is None) and (tg.side[i] == SIDE_MESSAGE).any()
                              for i, r in enumerate(res)])
         if fb.size:
-            r2, d2 = _covariance(fam, tg, None, None, fb)
+            r2, d2 = _covariance(fam, tg, None, max_relatives, fb)
             for j, i in enumerate(fb.tolist()):
                 res[i] = r2[j]
             solver[fb] = 'precision_fallback'
@@ -901,7 +905,8 @@ def message_plan(fam, couples, *, form='covariance', degree=3, max_relatives=MAX
 
     form           'covariance' (default; any family input) or 'precision' (a pedigree known
                    as a whole: the full posterior with the children's terms removed, on the
-                   whole pedigree component, so no degree cap)
+                   whole pedigree component, so no degree cap; `max_relatives` then caps only
+                   the covariance-form fallback)
     degree         relatives within this degree of a latent parent enter the message (default
                    3, glaive's cap); None: the whole pedigree component
     max_relatives  cap on a conditioning set, keeping a genotyped parent and the relatives of
@@ -930,6 +935,6 @@ def message_plan(fam, couples, *, form='covariance', degree=3, max_relatives=MAX
         if getattr(fam, 'moments', None) is not None:
             raise NotImplementedError("form='precision' needs a pedigree: a from_structure "
                                       "graph holds moment tables, which have no A^-1")
-        degree, max_relatives = None, None
+        degree = None                   # max_relatives caps the fallback's sets only
     tg = _couple_targets(fam, couples)
     return _plan_targets(fam, tg, couples, form, degree, max_relatives, kappa, missing)

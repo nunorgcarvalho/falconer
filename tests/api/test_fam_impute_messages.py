@@ -223,7 +223,7 @@ def test_forms_agree_on_random_pedigrees():
     for seed in (1, 2, 3):
         fam, _, cs = random_graph(seed)
         a = M.message_plan(fam, cs, form='covariance', degree=None, max_relatives=None)
-        b = M.message_plan(fam, cs, form='precision')
+        b = M.message_plan(fam, cs, form='precision', max_relatives=None)
         assert np.array_equal(a.side, b.side) and np.array_equal(a.kind, b.kind)
         assert max_w_diff(a, b) < 1e-9
         assert np.abs(a.sigma - b.sigma).max() < 1e-9
@@ -282,8 +282,8 @@ def test_grandchild_through_a_latent_cousin():
     ref, _ = canon(['K0', 'K1', 'A2M'], extra=inbred)
     c = couple_of(fam, ix['PM'], ix['PF'])
     cov = M.message_plan(fam, c, degree=None, max_relatives=None)
-    pre = M.message_plan(fam, c, form='precision')
-    r = M.message_plan(ref, c, form='precision')
+    pre = M.message_plan(fam, c, form='precision', max_relatives=None)
+    r = M.message_plan(ref, c, form='precision', max_relatives=None)
     assert pre.diagnostics['precision_fallback'] == 1 and pre.solver[0] == 'precision_fallback'
     assert r.diagnostics['precision_fallback'] == 0
     assert max_w_diff(cov, pre) < 1e-12 and max_w_diff(r, pre) < 1e-12
@@ -428,6 +428,39 @@ def test_missing_calls_leave_the_relative_out():
     a, b = m2.priors(g2, mu2), m2.priors(g2, mu2, targets=sub)
     assert np.allclose(a.pair[sub], b.pair, equal_nan=True)
     assert np.allclose(a.single[sub], b.single, equal_nan=True)
+
+
+def test_missing_downdate_equals_a_direct_solve():
+    """With many relatives missing at random, each cell's mean and message equal the BLUP from
+    the called members alone, solved directly."""
+    fam, _, cs = random_graph(8)
+    mp = M.message_plan(fam, cs, degree=None, max_relatives=None)
+    g, mu = block(mp, 13, b=30, p_miss=0.3)
+    x = mp.node_dosages(g) - mu[None, :]
+    m = mp.means(g, mu)
+    eta, lam = mp.message(g, mu, kappa=1.0)
+    s2 = mu / 2 * (1 - mu / 2) * 2
+    n_checked = 0
+    for t in range(0, cs.size, 4):
+        ms = np.flatnonzero(mp.side[t] == M.SIDE_MESSAGE)
+        oc = mp.obs_cols[t]
+        if not ms.size or not oc.size:
+            continue
+        P = mp.slots[t, ms]
+        for j in range(0, 30, 7):
+            called = oc[~np.isnan(x[oc, j])]
+            nodes = np.concatenate([P, mp.nodes[called]])
+            Phi2 = 2 * fam.kinship_matrix(nodes)
+            k = P.size
+            A, C, K = Phi2[:k, :k], Phi2[:k, k:], Phi2[k:, k:]
+            B = np.linalg.solve(K, C.T).T if called.size else np.zeros((k, 0))
+            Sig = A - B @ C.T
+            want = mu[j] + B @ x[called, j]
+            assert np.allclose(m[t, j, ms], want, atol=1e-9)
+            J = np.linalg.inv(Sig) - np.linalg.inv(A)
+            assert np.allclose(lam[t, j][np.ix_(ms, ms)] * s2[j], J, atol=1e-7)
+            n_checked += 1
+    assert n_checked > 20
 
 
 # ---- MZ, one-parent families ---------------------------------------------------------------------

@@ -349,7 +349,7 @@ def _figures(work, out, G, D, PC):
     if D is not None:
         d = D[D.cls == 'all']
         meths = [m for m in ('glaive[cap10]', 'glaive[cap20]', 'glaive[cap50]', 'glaive',
-                             'glaive[nocap]', 'glaive[deg4]', 'glaive[deg4,nocap]',
+                             'glaive[nocap]', 'glaive[deg4]', 'glaive[deg4-nocap]',
                              'glaive[precision]', 'lin_leq3[blup]') if m in set(d.method)]
         if meths:
             fig, ax = plt.subplots(figsize=(5.4, 3.8))

@@ -152,11 +152,11 @@ METHODS = ([('observed', 'observed', {}), ('af_pop', 'af_pop', {}), ('uaf_pop', 
            + [('glaive[cap%d]' % k, 'glaive:max_relatives=%d' % k, {}) for k in CAPS]
            + [('glaive[nocap]', 'glaive:max_relatives=none', {}),
               ('glaive[deg4]', 'glaive:degree=4', {}),
-              ('glaive[deg4,nocap]', 'glaive:degree=4,max_relatives=none', {})])
+              ('glaive[deg4-nocap]', 'glaive:degree=4,max_relatives=none', {})])
 # run only when named in --methods: snipar's IBD HMM costs minutes even at the small size; the
 # neighborhood caps are for the dense cohort
 OPT_IN = (('snipar[infer]',) + tuple('glaive[cap%d]' % k for k in CAPS)
-          + ('glaive[nocap]', 'glaive[deg4]', 'glaive[deg4,nocap]'))
+          + ('glaive[nocap]', 'glaive[deg4]', 'glaive[deg4-nocap]'))
 # pedigree-error variants: the methods that read the graph's relationships
 S5_METHODS = ('uaf_pop', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq2[blup]', 'lin_leq3[blup]',
               'lin_leq3[equal]', 'glaive', 'snipar', 'best')

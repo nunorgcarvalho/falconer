@@ -31,7 +31,7 @@ DEFAULT = [m for m, _, _ in V.METHODS if m not in V.OPT_IN]
 NO_PRECISION = [m for m in DEFAULT if m != 'glaive[precision]']
 CAP_METHODS = ['uaf_pop', 'glaive', 'glaive[pc]', 'snipar', 'snipar[phased]', 'best', 'best_pc',
                'lin_leq3[blup]'] + ['glaive[cap%d]' % k for k in V.CAPS] + \
-              ['glaive[nocap]', 'glaive[deg4]', 'glaive[deg4,nocap]']
+              ['glaive[nocap]', 'glaive[deg4]', 'glaive[deg4-nocap]']
 
 # (cpus, mem, time) per group: each within the standing approval (<= 9 h, <= 128 GB)
 RES = {'grid': (4, '32G', '4:00:00'), 's5': (4, '40G', '5:00:00'),

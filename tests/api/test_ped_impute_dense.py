@@ -101,3 +101,25 @@ def test_decimation_rounds_run():
     np.testing.assert_allclose(D3.post.sum(axis=1), 1.0, atol=1e-9)
     t = D3.components_table()
     assert len(t['block']) == len(D3.blocks)
+
+
+def test_flat_fallback_evidence_does_not_steer_the_search():
+    # 0-1 and 1-2 half-sibling-like pairs (searched), 0-2 a cousin-level pair inside the same
+    # piece, in two versions: with flat evidence the searched pairs' answers do not depend on
+    # it, with its evidence kept they do
+    hs = {'ibd1': 0.4, 'ibd2': 0.0016, 'n_seg_merged': 36}
+    c1 = TS._lib().mean('1C')
+    c2 = dict(c1, ibd1=c1['ibd1'] * 0.8, n_seg_merged=c1['n_seg_merged'] - 4)
+    out = {}
+    for name, cc in (('a', c1), ('b', c2)):
+        res, L2, b = TS.case([1, 0, 1], [1960, 1958, 1957],
+                             [(0, 1, hs), (1, 2, hs), (0, 2, cc)])
+        r01, _ = TS.row_of(res, 0, 1)
+        r02, _ = TS.row_of(res, 0, 2)
+        for ev in ('flat', 'keep'):
+            D3 = Dn.infer_pedigrees_dense(L2, res, max_people=3, max_uncertain=2,
+                                          fallback_evidence=ev, delta=np.inf, beam=None)
+            assert D3.method[r02] == 3 and D3.method[r01] == 1
+            out[(name, ev)] = D3.post[r01]
+    np.testing.assert_allclose(out[('a', 'flat')], out[('b', 'flat')], atol=1e-9)
+    assert np.abs(out[('a', 'keep')] - out[('b', 'keep')]).max() > 1e-6

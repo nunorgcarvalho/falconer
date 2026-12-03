@@ -35,7 +35,7 @@ INFER = ['snipar[infer]', 'snipar_lin[infer]']
 
 # (cpus, mem, time) per group: each within the standing approval (<= 9 h, <= 128 GB)
 RES = {'pilot': (4, '32G', '2:00:00'), 'small': (4, '16G', '2:00:00'),
-       'medium': (4, '48G', '8:00:00'), 'kappa': (2, '8G', '1:00:00')}
+       'medium': (4, '40G', '7:00:00'), 'kappa': (2, '8G', '1:00:00')}
 
 
 def lines(group, work, kappa=None):

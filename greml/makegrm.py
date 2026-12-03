@@ -9,7 +9,7 @@ files `falconer greml`, GCTA and MPH read.
                [--missing mean|pairwise] [--read-freq geno.afreq] [--format gcta|mph]
                [--threads 8]
   falconer grm --bfile geno --out out/rdr --rdr [--keep ...] [--extract ...] [--maf ...]
-               [--parental-sum fam_impute_prefix]
+               [--parental-sum fam_impute_prefix [--min-theta-perp 0.02 | --all-probands]]
   falconer grm --bfile geno --out out/am  --dgrm [between_chroms|genome_wide] [--keep ...]
 
 K = Z Z' / D, Z the genotypes (copies of the .bim A1) centred at 2p and scaled by
@@ -32,7 +32,13 @@ parental sums of a fam_impute.v1 fileset instead (falconer fam-impute --out PREF
 probands are aligned to the .fam by FID and IID, the SNPs to the .bim by ID (a SNP the fileset
 lacks is left out; swapped A1 and A2 use 4 - s; other allele disagreements are refused), and
 the targets, shared by full sibs, are expanded to offspring block by block.  The offspring are
-the probands the fileset imputed (--keep / --remove choose among them).  Other imputed or
+the probands the fileset imputed (--keep / --remove choose among them), less those whose
+imputation knows almost nothing about their parents beyond their own genotype: theta_perp (the
+probands.tsv column; 0 for a lone proband imputed from allele frequencies, 1 for a trio) below
+--min-theta-perp, default 0.02.  Their imputed parental sum is their own genotype plus a mean, so
+they identify nothing in RDR and, under population structure, can wreck the fit.  The count by
+method is logged and the probands left out are listed in <out>.rdr_excluded.tsv (FID IID source
+theta_perp); --all-probands keeps everyone.  See fam_impute/methods/rdr.md.  Other imputed or
 parental dosages go through the Python API (falconer.grm.rdr, which takes aligned dense
 parental genotypes or parental sums).  Only --missing mean; --partition, --maf-bins, --loco, --alpha, --read-freq
 do not apply.
@@ -90,6 +96,11 @@ def build_parser():
     add('--rdr', action='store_true', help="RDR's R_oo, R_pp, R_op for the offspring with both parents (.fam PAT/MAT) in the fileset")
     add('--parental-sum', default=None, metavar='PREFIX',
         help='--rdr: parental sums from a fam_impute.v1 fileset (falconer fam-impute --out PREFIX) instead of the .fam parents')
+    add('--min-theta-perp', type=float, default=None, metavar='T',
+        help='--parental-sum: leave out probands whose theta_perp (information about their parents beyond their own '
+             'genotype) is below T (default 0.02)')
+    add('--all-probands', action='store_true',
+        help='--parental-sum: keep every imputed proband, however little is known about its parents')
     add('--dgrm', nargs='?', const='between_chroms', default=None, choices=['between_chroms', 'genome_wide'],
         help="DGREML's GRM and DGRM (default method between_chroms)")
     add('--dgrm-chrom-per-snp', action='store_true', help='--dgrm: every SNP its own chromosome (independent sites)')
@@ -139,6 +150,10 @@ def main(argv=None):
             raise SystemExit('%s: not used with %s' % (', '.join(bad), '--rdr' if a.rdr else '--dgrm'))
     if a.parental_sum and not a.rdr:
         raise SystemExit('--parental-sum needs --rdr')
+    if (a.min_theta_perp is not None or a.all_probands) and not a.parental_sum:
+        raise SystemExit('--min-theta-perp and --all-probands need --parental-sum')
+    if a.min_theta_perp is not None and a.all_probands:
+        raise SystemExit('use --min-theta-perp or --all-probands, not both')
     if a.dgrm_chrom_per_snp and not a.dgrm:
         raise SystemExit('--dgrm-chrom-per-snp needs --dgrm')
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -262,11 +277,24 @@ def _family_matrices(a, bed, rows, snp, freq, log, t0, logf):
         raise SystemExit('no SNPs left')
     inp = None
     if a.rdr and a.parental_sum:
-        from falconer.fam_impute import rdr_inputs
+        from falconer.fam_impute import rdr_inputs, RDR_MIN_THETA_PERP
+        thr = None if a.all_probands else (RDR_MIN_THETA_PERP if a.min_theta_perp is None
+                                           else a.min_theta_perp)
         try:
-            inp = rdr_inputs(a.parental_sum, fam, bim, snp=snp)
+            inp = rdr_inputs(a.parental_sum, fam, bim, snp=snp, min_theta_perp=thr)
         except ValueError as e:
             raise SystemExit('--parental-sum: %s' % e)
+        ex = inp['excluded']
+        log('--parental-sum: ' + ex['message'])
+        if ex['n_excluded']:
+            res = inp['result']
+            out = np.isin(res.individuals, ex['rows'])
+            pd.DataFrame({'FID': fam['FID'].to_numpy()[res.individuals[out]],
+                          'IID': fam['IID'].to_numpy()[res.individuals[out]],
+                          'source': res.source[out],
+                          'theta_perp': res.theta_perp[res.target[out]]}).to_csv(
+                a.out + '.rdr_excluded.tsv', sep='\t', index=False, float_format='%.6g')
+            log('the probands left out -> %s.rdr_excluded.tsv (--all-probands keeps them)' % a.out)
         if inp['use'].sum() < len(cols):
             log('--parental-sum: %d of the %d SNPs are not in %s and are left out'
                 % (len(cols) - inp['use'].sum(), len(cols), a.parental_sum))
@@ -274,10 +302,13 @@ def _family_matrices(a, bed, rows, snp, freq, log, t0, logf):
     sub = bed if len(cols) == bed.m else (np.ascontiguousarray(bed.packed[cols]), bed.n)
     if inp is not None:
         off = np.intersect1d(rows, inp['rows'])
-        log('--rdr: %d of the %d individuals used are probands imputed in %s'
-            % (len(off), len(rows), a.parental_sum))
+        log('--rdr: %d of the %d individuals used are probands imputed in %s%s'
+            % (len(off), len(rows), a.parental_sum,
+               '' if thr is None else ' with theta_perp >= %g' % thr))
         if len(off) == 0:
-            raise SystemExit('--rdr: no individual used is a proband imputed in %s' % a.parental_sum)
+            raise SystemExit('--rdr: no individual used is a proband imputed in %s%s'
+                             % (a.parental_sum, '' if thr is None else
+                                ' with theta_perp >= %g (--all-probands keeps everyone)' % thr))
         S = grm.rdr(sub, parental_sum=inp['parental_sum'], rows=off, block_snps=a.block_snps,
                     log=log, ids=list(fam['IID'].astype(str).to_numpy()[off]), n_threads=a.threads)
         out_rows = off

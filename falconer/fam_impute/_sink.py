@@ -28,7 +28,8 @@ Dtypes.
 `write_v1(result, prefix)` writes the fileset of an in-memory result, `read_v1(prefix)`
 reads one back as a `FamImputeResult` whose `target_par_sum` is memory-mapped.
 `rdr_inputs(prefix, fam, bim)` aligns a fileset to a genotype fileset's individuals and SNPs
-and returns the arguments of `falconer.grm.rdr` (`falconer grm --rdr --parental-sum`).
+and returns the arguments of `falconer.grm.rdr` (`falconer grm --rdr --parental-sum`), leaving
+out the probands with almost no information about their parents (`min_theta_perp`).
 """
 import hashlib
 import json
@@ -36,7 +37,7 @@ import os
 
 import numpy as np
 
-from ._result import FamImputeResult
+from ._result import FamImputeResult, RDR_MIN_THETA_PERP
 
 __all__ = ['FORMAT', 'FIXED_SCALE', 'MISSING_U16', 'encode_u16', 'decode_u16', 'FixedPointView',
            'ParSumSink', 'write_v1', 'read_v1', 'bim_sha1', 'V1Sums', 'rdr_inputs']
@@ -336,7 +337,7 @@ class V1Sums:
         return out
 
 
-def rdr_inputs(prefix, fam, bim, snp=None, mmap=True):
+def rdr_inputs(prefix, fam, bim, snp=None, mmap=True, min_theta_perp=RDR_MIN_THETA_PERP):
     """Align a `fam_impute.v1` fileset to the individuals and SNPs of a genotype fileset, as
     arguments for `falconer.grm.rdr` (design 10.3, the reader's three steps).
 
@@ -345,6 +346,10 @@ def rdr_inputs(prefix, fam, bim, snp=None, mmap=True):
             aligned to it by (FID, IID), an error when one is missing
     bim     DataFrame of the genotype fileset's SNPs (SNP, A1, A2 columns), one row per SNP
     snp     optional bool mask over the rows of `bim`: the SNPs wanted (default all)
+    min_theta_perp
+            probands whose theta_perp (probands.tsv) is below this are left out of `rows`:
+            their imputed parents carry almost no information beyond their own genotype
+            (decision D-0065, `rdr_information`); None keeps every imputed proband
 
     SNPs are matched by ID.  A SNP the fileset lacks is dropped; A1 and A2 swapped gives
     $4 - s$; any other disagreement of alleles raises ValueError.
@@ -352,7 +357,10 @@ def rdr_inputs(prefix, fam, bim, snp=None, mmap=True):
     Returns a dict with
       parental_sum  (V1Sums, target_of): the SNPs used in the order of `use`, and the (n,)
                     target column of every genotype row (-1 for rows that are not probands)
-      rows          the probands some method imputed (genotype rows)
+      rows          the probands RDR uses (genotype rows): imputed, and not left out
+      excluded      the `rdr_information` summary without its mask: min_theta_perp,
+                    n_imputed, n_kept, n_excluded, excluded_by_source, n_unknown, message;
+                    and `rows`, the genotype rows left out
       use           bool mask over `bim` of the SNPs used: pass the genotypes restricted to
                     these SNPs (`np.flatnonzero(use)`) to grm.rdr
       result        the FamImputeResult read (target_par_sum memory-mapped)"""
@@ -379,5 +387,9 @@ def rdr_inputs(prefix, fam, bim, snp=None, mmap=True):
     sums = V1Sums(stored, site[use], swap[use])
     target_of = np.full(len(fam), -1, dtype=np.int64)
     target_of[res.individuals] = res.target
-    return {'parental_sum': (sums, target_of), 'rows': res.individuals[res.source != ''],
-            'use': use, 'result': res}
+    flt = res.rdr_filter(min_theta_perp)
+    covered = res.source != ''
+    excluded = {k: v for k, v in flt.items() if k != 'keep'}
+    excluded['rows'] = res.individuals[covered & ~flt['keep']]
+    return {'parental_sum': (sums, target_of), 'rows': res.individuals[flt['keep']],
+            'use': use, 'result': res, 'excluded': excluded}

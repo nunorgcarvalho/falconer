@@ -301,6 +301,10 @@ def main(argv=None):
                     mean_options=mean_options, **kw)
     log('%d probands, %d targets; sources: %s' % (res.n, res.n_targets, ', '.join(
         '%s %d' % (s or 'none', c) for s, c in zip(*np.unique(res.source, return_counts=True)))))
+    flt = res.rdr_filter()
+    if flt['n_excluded']:
+        log(flt['message'].replace('are left out', 'will be left out by falconer grm --rdr '
+                                   '--parental-sum (--all-probands keeps them)'))
     if a.gv_only:
         res_frame = res.frame(ids)
         res_frame.to_csv(a.out + '.probands.tsv', sep='\t', index=False, na_rep='NA')

@@ -544,7 +544,11 @@ def test_per_parent_values_and_status_by_configuration():
     i0, i1 = np.searchsorted(res.individuals, s2)
     assert res.target[i0] == res.target[i1] and np.array_equal(res.par_sum[i0], res.par_sum[i1],
                                                                equal_nan=True)
-    assert res.n_targets == 190 + 1 and np.isnan(res.theta).all() and np.isnan(res.tau2).all()
+    # accuracies from the posterior variance after the pass (the uncovered target stays NaN)
+    cov = np.unique(res.target[res.source != ''])
+    assert res.n_targets == 190 + 1 and np.isfinite(res.theta[cov]).all()
+    assert np.allclose(res.tau2[cov], res.pcov.diagonal()[cov])
+    assert np.isnan(res.theta[res.n_targets - 1])
     assert res.target_ids[res.target[i0]].startswith('c')
 
 

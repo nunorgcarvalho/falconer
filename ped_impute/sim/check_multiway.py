@@ -13,7 +13,10 @@ prepare   simulate a population with popstatgensim, recruit a cohort, and build 
           population's parent arrays for the true pedigree of each block.
 run       per block (in parallel): the pairwise search at --search-delta, then the kept
           hypotheses re-weighted by each variant (`multiway.rescore_block`, trimmed to delta
-          log 1000): 'pairwise' (no term), 'all', and each term alone; plus B3's layer 3 as it
+          log 1000): 'pairwise' (no term), 'all' (the terms of C2 and C3: side, overlap,
+          sibship, hap), each term alone, the two single-relative phase terms with the side
+          term ('side_hap', 'side_hapseq') and 'all_hapseq' (the default terms,
+          `multiway.DEFAULT_TERMS`); plus B3's layer 3 as it
           is ('layer3', `search.search_block` at the default delta) for the reference and the
           cost.  For every block the true pedigree is built from the population
           (`slots.Partition.from_parents`) and read with the same code as the hypotheses
@@ -72,12 +75,18 @@ from falconer.ped_impute import slots as Sl            # noqa: E402
 from falconer.ped_impute import types as T             # noqa: E402
 from falconer.ped_impute import validate as V          # noqa: E402
 
-VARIANTS = ('layer3', 'pairwise', 'all', 'all_nohap', 'side', 'overlap', 'sibship', 'hap')
-_OFF = {'side': 0.0, 'overlap': 0.0, 'sibship': 0.0, 'hap': 0.0}
-WEIGHTS = {'pairwise': None, 'all': {},
-           'all_nohap': {'hap': 0.0},          # the terms of task C2
+VARIANTS = ('layer3', 'pairwise', 'all', 'all_nohap', 'side', 'overlap', 'sibship', 'hap',
+            'hapseq', 'side_hap', 'side_hapseq', 'all_hapseq')
+_OFF = {t: 0.0 for t in MW.TERMS}
+WEIGHTS = {'pairwise': None,
+           'all': dict(_OFF, side=1.0, overlap=1.0, sibship=1.0, hap=1.0),   # tasks C2 + C3
+           'all_nohap': dict(_OFF, side=1.0, overlap=1.0, sibship=1.0),     # the terms of C2
            'side': dict(_OFF, side=1.0), 'overlap': dict(_OFF, overlap=1.0),
-           'sibship': dict(_OFF, sibship=1.0), 'hap': dict(_OFF, hap=1.0)}
+           'sibship': dict(_OFF, sibship=1.0), 'hap': dict(_OFF, hap=1.0),
+           'hapseq': dict(_OFF, hapseq=1.0),
+           'side_hap': dict(_OFF, side=1.0, hap=1.0),
+           'side_hapseq': dict(_OFF, side=1.0, hapseq=1.0),
+           'all_hapseq': dict(_OFF, side=1.0, overlap=1.0, sibship=1.0, hapseq=1.0)}
 # unoriented second-degree classes (task C3): raw type codes of half-siblings, grandparent and
 # grandchild, aunt/uncle and niece/nephew
 CLASS3 = {'HS': ('u1v1a1',), 'GP': ('u2v0a1', 'u0v2a1'), 'AV': ('u2v1a2', 'u1v2a2')}
@@ -385,7 +394,8 @@ def stage_run(args):
         c = pickle.load(f)
     res, L2, inp = c['res'], c['L2'], c['inp']
     auto = args.model_switch_per_cm == 'auto'
-    params = MW.MultiwayParams(switch_per_cm=0.0 if auto else float(args.model_switch_per_cm))
+    params = MW.MultiwayParams(terms=MW.TERMS,
+                               switch_per_cm=0.0 if auto else float(args.model_switch_per_cm))
     seg = inp.segments
     if args.extra_switch_per_cm > 0:        # more phase errors on top of the prepared ones
         seg = G.randomize_phase(seg, seed=args.seed + 31,

@@ -82,8 +82,9 @@ carries no information there: the message at that SNP is the one from the called
 the conditioning set, once per pattern of missing calls in the block, by a block downdate of
 the kept $K^{-1}$ (`MessagePlan.kin`): with $m$ the missing members,
 $B'=B-B_{\cdot m}[(K^{-1})_{mm}]^{-1}(K^{-1})_{m\cdot}$ and
-$\Sigma'=\Sigma+B_{\cdot m}[(K^{-1})_{mm}]^{-1}B_{\cdot m}^\top$, at a cost of order $|m|\,n_O$.  So a missing aunt leaves her child informative, and a
-family whose relatives are all missing gets Hardy-Weinberg.  `missing='fill'` uses glaive's
+$\Sigma'=\Sigma+B_{\cdot m}[(K^{-1})_{mm}]^{-1}B_{\cdot m}^\top$, at a cost of order $|m|\,n_O$.
+So a missing aunt leaves her child informative, and a family whose relatives are all missing
+gets Hardy-Weinberg.  `missing='fill'` uses glaive's
 centered convention instead (the call is the mean $\mu$, the message keeps its precision); the
 precision form, which keeps no kinship block, always fills.  An MZ group is missing only when
 none of its members is called.

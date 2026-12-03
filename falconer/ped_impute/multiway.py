@@ -73,13 +73,22 @@ degree, which the pairs decide.  Types the library lacks, and degrees outside 2 
 0 (the mixture).  Sibships are those of the block's skeleton (fixed, so every hypothesis is
 scored on the same groups); $k$ above the library's largest uses the largest (conservative).
 
-**How the terms enter.**  The search (`search.search_block`) runs on the pairwise score with a
-wider `search_delta`; each kept hypothesis gets the terms added to its log score; hypotheses
-within `delta` of the new best are kept and renormalized (`rescore_block`).  The block's
-residual is carried over with the largest term of a kept hypothesis added to the discarded
-mass (conservative: the discarded pedigrees are not scored).  A hypothesis the pairwise
-search pruned beyond `search_delta` cannot be recovered; the check reports how often the truth
-is kept.  `infer_pedigrees` does this over the blocks and returns a `search.Layer3`.
+**How the terms enter.**  By default inside the search (`infer_pedigrees` mode 'search'):
+`search.search_block` takes the block's `BlockEvidence` and adds the terms to the score of
+every state, so the best-first search is guided by them and keeps the pedigrees within
+`delta` of the best total score; a pedigree that only the segments favor is found however far
+the pairs alone put it (`search` module notes, "Multi-way evidence", for the bound).  This
+needs every term as a sum of units the search can update as it decides pairs: the side and
+overlap terms per focal person (`side_value`, `overlap_focal`), the sibship term per sibship
+and outside relative (`sibship_unit`), the single-relative terms per pair (`hapseq_pair`,
+`hap_pair`); the whole-hypothesis methods (`terms`) are their sums.  The side term's
+candidate relatives are fixed before the search from the search space
+(`BlockEvidence.prepare_search`).  The earlier way, mode 'rescore', is kept for comparison:
+the pairwise search with a wider `search_delta`, each kept hypothesis re-scored by the terms
+and those within `delta` of the new best kept (`rescore_block`, candidates from the kept
+hypotheses, `BlockEvidence.prepare`), the residual carried over with the largest term of a
+kept hypothesis added to the discarded mass; there a pedigree the pairwise search pruned
+cannot be recovered.  `infer_pedigrees` returns a `search.Layer3` either way.
 
 **One relative's phase (`hapseq`; phased input).**  The side term leaves out what one relative
 says alone: whether its sharing lies on one haplotype of $i$ at all.  That tells a
@@ -142,11 +151,13 @@ from the cohort's parent-offspring pairs (`estimate_switch_rate`), else (fewer t
 `MIN_PO_PAIRS` such pairs) `hap` and `hapseq` are off with a warning.
 
 New terms follow the same pattern: a method of `BlockEvidence` added to `terms` and to TERMS,
-which `rescore_block` and `infer_pedigrees` use unchanged.
+which `rescore_block` uses unchanged.  For the search the term also needs its unit form: a
+per-pair term (a function of one pair's type) is added to `search._Model.extra`; a set-level
+term needs units and a bound in `search._Search` (`_update_units`, `credit`).
 
 Public names: MultiwayParams, Multiway, BlockEvidence, SibshipLibrary, HapLibrary, Structure,
 sibship_psi, log_psi, side_loglik, estimate_switch_rate, parent_offspring_pairs,
-resolve_switch_rate, rescore_block, side_probabilities, infer_pedigrees,
+resolve_switch_rate, rescore_block, side_probabilities, infer_pedigrees, sided_code,
 DEFAULT_SEARCH_DELTA, PSI_FLOOR, PSI_DF, MIN_PO_PAIRS, TERMS, DEFAULT_TERMS.
 """
 import copy
@@ -170,8 +181,8 @@ __all__ = ['MultiwayParams', 'Multiway', 'BlockEvidence', 'SibshipLibrary', 'Hap
            'Structure',
            'sibship_psi', 'log_psi', 'side_loglik', 'estimate_switch_rate', 'rescore_block',
            'side_probabilities', 'infer_pedigrees', 'parent_offspring_pairs',
-           'resolve_switch_rate', 'MIN_PO_PAIRS', 'DEFAULT_SEARCH_DELTA', 'PSI_FLOOR',
-           'PSI_DF', 'TERMS', 'DEFAULT_TERMS']
+           'resolve_switch_rate', 'sided_code', 'MIN_PO_PAIRS', 'DEFAULT_SEARCH_DELTA',
+           'PSI_FLOOR', 'PSI_DF', 'TERMS', 'DEFAULT_TERMS']
 
 DEFAULT_SEARCH_DELTA = math.log(1e6)
 PSI_FLOOR = 0.1             # psi is scored on log(max(psi, PSI_FLOOR))
@@ -396,6 +407,17 @@ def _view(u, a):
     return 'sibling' if (u == 1 and a == 2) else 'sided'
 
 
+def sided_code(code):
+    """Is a relative of raw type `code` (the first person's view, 'u{u}v{v}a{a}') sided:
+    every route to the common ancestors leaves through one parent (`Structure.side`)?  True
+    for u >= 1 with one common ancestor and u >= 2 with a couple; not for an ancestor (u = 0),
+    full siblings and aunts or uncles (u = 1, a couple) or double relatives (a = 4)."""
+    if code in (None, _UN, _CX):
+        return False
+    u, v, a = T.parse_code(code)
+    return (a == 1 and u >= 1) or (a == 2 and u >= 2)
+
+
 def _seq_types(d):
     """The explicit types of degree d that `hapseq` scores (double first cousins left out, as
     in the haplotype-score library): {code: (view of the first person, of the second)}."""
@@ -608,15 +630,10 @@ class Structure:
                 self.rel[(a, b)] = code
                 u, v, aa = T.parse_code(code)
                 self.rel[(b, a)] = T.type_code(v, u, aa)
-                Ra, Rb = ty.routes(node[a]), ty.routes(node[b])
-                common = set(Ra) & set(Rb)
-                mrca = frozenset(c for c in common
-                                 if not any(c in ty.routes(o) for o in common if o != c))
+                mrca, fa, fb = ty.lines(node[a], node[b])
                 self.mrca[(a, b)] = self.mrca[(b, a)] = mrca
-                for x, y, R in ((a, b, Ra), (b, a, Rb)):
-                    first = {r[0] if r else '' for c in mrca for r in R[c]}
-                    if len(first) == 1 and '' not in first:
-                        f0 = first.pop()
+                for x, y, f0 in ((a, b, fa), (b, a, fb)):
+                    if f0 is not None:
                         self.side[(x, y)] = int(q.mother[node[x]] if f0 == 'm'
                                                 else q.father[node[x]])
                     else:
@@ -695,6 +712,8 @@ class BlockEvidence:
     people's ids (in the partition's order)
     """
 
+    sided = staticmethod(sided_code)
+
     def __init__(self, mw, P0, ids):
         self.mw = mw
         self.p = mw.params
@@ -713,6 +732,7 @@ class BlockEvidence:
         self._hap = {}          # (a, b, code) -> haplotype-score term
         self._seq = {}          # (a, b, sided?) -> log P(b's phase observations at a)
         self._seqt = {}         # (a, b, code) -> hapseq term
+        self._ovp = {}          # a -> pairs of relatives whose sharing with a overlaps
 
     # -- data ---------------------------------------------------------------------------------
 
@@ -795,10 +815,42 @@ class BlockEvidence:
             for (a, b), s in st.side.items():
                 if s >= 0:
                     cand.setdefault(a, set()).add(b)
+        self._set_candidates(cand)
+
+    def prepare_search(self, P0, pair_codes):
+        """Fix the candidate relatives before a search (`search.search_block` with
+        evidence), from the search space rather than from hypotheses: a relative is a
+        candidate of focal person a when it is sided from a in the skeleton `P0`, or when
+        their pair is an uncertain pair with a candidate type that is sided from a's view.
+        `pair_codes` {(a, b): candidate type codes from a's view} lists the uncertain pairs.
+        A relative that only implication (another pair's decision) makes sided is not a
+        candidate: its sharing with a is not a phase observation of any hypothesis."""
+        cand = {}
+        for (a, b), s in Structure(P0).side.items():
+            if s >= 0:
+                cand.setdefault(a, set()).add(b)
+        for (a, b), codes in pair_codes.items():
+            for c in codes:
+                if sided_code(c):
+                    cand.setdefault(a, set()).add(b)
+                if sided_code(_reverse(c)):
+                    cand.setdefault(b, set()).add(a)
+        self._set_candidates(cand)
+
+    def _set_candidates(self, cand):
         self._cand = {a: sorted(b for b in v if self._segs_long(a, b)[0].size)
                       for a, v in cand.items()}
         self._obs, self._marg, self._joint = {}, {}, {}
         self._seq, self._seqt = {}, {}
+
+    def candidates(self, a):
+        """The candidate relatives of focal person a (after `prepare` or `prepare_search`)."""
+        return (self._cand or {}).get(a, [])
+
+    def long_pair(self, a, b):
+        """Do a and b share segments of at least `min_side_cm` (the side and overlap terms
+        read only these)?"""
+        return bool(self._cov_long(a, b)[0].size)
 
     def side_term(self, st):
         """Sum over focal people of the side term (module notes).  Each focal person's
@@ -823,20 +875,26 @@ class BlockEvidence:
                     fixed.append((b, 0 if s_ == mo else 1))
                 elif (a, b) not in st.rel:
                     free.append(b)
-            if len(fixed) + len(free) < 2:
-                continue
-            if len(free) > MAX_FREE:
-                free = sorted(free, key=lambda b: -self.observations(a, b)[0].size)[:MAX_FREE]
-                free.sort()
-            if fixed and fixed[0][1] == 1:
-                fixed = [(b, 1 - x) for b, x in fixed]
-            key = (a, tuple(fixed), tuple(free))
-            v = self._joint.get(key)
-            if v is None:
-                v = self._side_term(a, fixed, free)
-                self._joint[key] = v
-            tot += v
+            tot += self.side_value(a, fixed, free)
         return tot
+
+    def side_value(self, a, fixed, free):
+        """The side term of focal person a: `fixed` [(relative, side bit)] its sided
+        candidates (bit 0 through the mother) in candidate order, `free` its candidates that
+        the hypothesis leaves unrelated (`side_term`)."""
+        if not self.mw.phased or len(fixed) + len(free) < 2:
+            return 0.0
+        if len(free) > MAX_FREE:
+            free = sorted(free, key=lambda b: -self.observations(a, b)[0].size)[:MAX_FREE]
+            free.sort()
+        if fixed and fixed[0][1] == 1:
+            fixed = [(b, 1 - x) for b, x in fixed]
+        key = (a, tuple(fixed), tuple(free))
+        v = self._joint.get(key)
+        if v is None:
+            v = self._side_term(a, fixed, free)
+            self._joint[key] = v
+        return v
 
     def _side_term(self, a, fixed, free):
         rel = [b for b, _ in fixed] + list(free)
@@ -875,20 +933,44 @@ class BlockEvidence:
         """log eps for every (focal, relative, relative) triple whose relatives are on the same
         side with disjoint lines and overlap by more than the tolerance."""
         tot = 0.0
-        le = math.log(self.p.overlap_eps)
         for a in range(self.n):
-            rel = [b for b in range(self.n) if b != a and st.side.get((a, b), -1) >= 0]
-            for i in range(len(rel)):
-                for j in range(i + 1, len(rel)):
-                    b, c = rel[i], rel[j]
-                    if st.side[(a, b)] != st.side[(a, c)]:
-                        continue
-                    if not st.nested(a, b, c):
-                        if self._overlaps(a, b, c):
-                            tot += le
-                    elif self.mw.phased and self._overlaps_other_hap(a, b, c):
-                        tot += le
+            sided = {b: st.side[(a, b)] for b in range(self.n)
+                     if b != a and st.side.get((a, b), -1) >= 0}
+            tot += self.overlap_focal(a, sided, lambda b, c, a=a: st.nested(a, b, c))[0]
         return tot
+
+    def overlap_pairs(self, a):
+        """[(b, c, overlap, other_hap)]: the pairs of relatives b < c of focal person a whose
+        sharing with a overlaps by more than the tolerance (`overlap`), or, phased, on a's two
+        different haplotypes (`other_hap`).  Only these can be penalized."""
+        v = self._ovp.get(a)
+        if v is None:
+            R = [b for b in range(self.n) if b != a and self.long_pair(a, b)]
+            v = []
+            for i in range(len(R)):
+                for j in range(i + 1, len(R)):
+                    b, c = R[i], R[j]
+                    o1 = self._overlaps(a, b, c)
+                    o2 = bool(self.mw.phased and self._overlaps_other_hap(a, b, c))
+                    if o1 or o2:
+                        v.append((b, c, o1, o2))
+            self._ovp[a] = v
+        return v
+
+    def overlap_focal(self, a, sided, nested):
+        """(overlap term of focal person a, the penalized pairs of relatives): `sided`
+        {relative: side} of a's sided relatives (any labels that are equal for one side),
+        `nested(b, c)` whether the lines from a to b and to c can meet."""
+        le = math.log(self.p.overlap_eps)
+        tot, pen = 0.0, []
+        for b, c, o1, o2 in self.overlap_pairs(a):
+            sb, sc = sided.get(b), sided.get(c)
+            if sb is None or sc is None or sb != sc:
+                continue
+            if (o2 if nested(b, c) else o1):
+                tot += le
+                pen.append((b, c))
+        return tot, pen
 
     def _overlaps_other_hap(self, a, b, c):
         """Do b and c share with a at one place on a's two different haplotypes (phased)?
@@ -918,8 +1000,7 @@ class BlockEvidence:
 
     def sibship_term(self, st):
         """Sum over (relative, skeleton sibship) groups of the sibship term."""
-        lib = self.mw.library
-        if lib is None:
+        if self.mw.library is None:
             return 0.0
         tot = 0.0
         for gi, S in enumerate(self.sibs):
@@ -927,27 +1008,50 @@ class BlockEvidence:
             for x in range(self.n):
                 if x in Sset:
                     continue
-                codes = {st.rel.get((s, x)) for s in S}
-                if len(codes) != 1:
-                    continue
-                code = codes.pop()
-                if code is None or code in (_UN, _CX) or _raw_degree(code) not in \
-                        self.p.sib_degrees:
-                    continue
-                key = (gi, x, code)
-                v = self._sib.get(key)
-                if v is None:
-                    pk = self._psi.get((gi, x))
-                    if pk is None:
-                        covs = [self.mw.index.coverage(self.ids[x], self.ids[s]) for s in S]
-                        pk = (sibship_psi(covs, self.mw.genome_cm)[0], len(S))
-                        self._psi[(gi, x)] = pk
-                    psi, k = pk
-                    v = 0.0 if not np.isfinite(psi) else lib.term(code, k, psi,
-                                                                  self.p.psi_sd_floor)
-                    self._sib[key] = v
-                tot += v
+                tot += self.sibship_unit(gi, x, [st.rel.get((s, x)) for s in S])
         return tot
+
+    def _psi_of(self, gi, x):
+        pk = self._psi.get((gi, x))
+        if pk is None:
+            S = self.sibs[gi]
+            covs = [self.mw.index.coverage(self.ids[x], self.ids[s]) for s in S]
+            pk = (sibship_psi(covs, self.mw.genome_cm)[0], len(S))
+            self._psi[(gi, x)] = pk
+        return pk
+
+    def sibship_unit(self, gi, x, codes):
+        """The sibship term of skeleton sibship gi and relative x outside it: `codes` x's
+        raw type from each member's view (None when unrelated or complex)."""
+        lib = self.mw.library
+        if lib is None:
+            return 0.0
+        codes = set(codes)
+        if len(codes) != 1:
+            return 0.0
+        code = codes.pop()
+        if code is None or code in (_UN, _CX) or _raw_degree(code) not in self.p.sib_degrees:
+            return 0.0
+        key = (gi, x, code)
+        v = self._sib.get(key)
+        if v is None:
+            psi, k = self._psi_of(gi, x)
+            v = 0.0 if not np.isfinite(psi) else lib.term(code, k, psi, self.p.psi_sd_floor)
+            self._sib[key] = v
+        return v
+
+    def sibship_max(self, gi, x):
+        """The most the sibship term of (gi, x) can be under any type (0 when no type
+        scores): a bound for the search."""
+        lib = self.mw.library
+        if lib is None:
+            return 0.0
+        psi, k = self._psi_of(gi, x)
+        if not np.isfinite(psi):
+            return 0.0
+        v = [lib.term(c, k, psi, self.p.psi_sd_floor) for c in lib.types
+             if _raw_degree(c) in self.p.sib_degrees]
+        return max([0.0] + v)
 
     def hap_scores(self, a, b):
         """`segments.HapScores` of block people a and b (a's view), cached."""
@@ -961,22 +1065,24 @@ class BlockEvidence:
     def hap_term(self, st):
         """Sum over pairs sharing segments that the hypothesis calls a type of degree in
         `hap_degrees` of the haplotype-score term (module notes)."""
-        lib = self.mw.hap_library
-        if lib is None or not self.mw.phased:
+        if self.mw.hap_library is None or not self.mw.phased:
             return 0.0
-        tot = 0.0
-        for (a, b), code in st.rel.items():
-            if a > b or code in (_UN, _CX) or _raw_degree(code) not in self.p.hap_degrees:
-                continue
-            key = (a, b, code)
-            v = self._hap.get(key)
-            if v is None:
-                hs = self.hap_scores(a, b)
-                v = 0.0 if not np.isfinite(hs.h_x) or not np.isfinite(hs.h_y) else lib.term(
-                    code, hs.h_x, hs.h_y, self.p.switch_per_cm)
-                self._hap[key] = v
-            tot += v
-        return tot
+        return sum(self.hap_pair(a, b, code) for (a, b), code in st.rel.items() if a < b)
+
+    def hap_pair(self, a, b, code):
+        """The haplotype-score term of block people a < b under raw type `code` (a's view)."""
+        lib = self.mw.hap_library
+        if lib is None or not self.mw.phased or code in (_UN, _CX) or \
+                _raw_degree(code) not in self.p.hap_degrees:
+            return 0.0
+        key = (a, b, code)
+        v = self._hap.get(key)
+        if v is None:
+            hs = self.hap_scores(a, b)
+            v = 0.0 if not np.isfinite(hs.h_x) or not np.isfinite(hs.h_y) else lib.term(
+                code, hs.h_x, hs.h_y, self.p.switch_per_cm)
+            self._hap[key] = v
+        return v
 
     def seq_loglik(self, a, b, view):
         """log P(the phase observations of relative b at a, `observations`) under the model of
@@ -1005,27 +1111,28 @@ class BlockEvidence:
         the log of the equal mixture over the types of the degree."""
         if not self.mw.phased:
             return 0.0
-        tot = 0.0
-        for (a, b), code in st.rel.items():
-            if a > b or code in (_UN, _CX):
-                continue
-            d = _raw_degree(code)
-            if d not in self.p.hap_degrees:
-                continue
-            key = (a, b, code)
-            v = self._seqt.get(key)
-            if v is None:
-                types = _seq_types(d)
-                if code not in types:
-                    v = 0.0
-                else:
-                    L = {p: self.seq_loglik(a, b, p[0]) + self.seq_loglik(b, a, p[1])
-                         for p in set(types.values())}
-                    mix = [L[p] for p in types.values()]
-                    v = float(L[types[code]] - (special.logsumexp(mix) - math.log(len(mix))))
-                self._seqt[key] = v
-            tot += v
-        return tot
+        return sum(self.hapseq_pair(a, b, code) for (a, b), code in st.rel.items() if a < b)
+
+    def hapseq_pair(self, a, b, code):
+        """The hapseq term of block people a < b under raw type `code` (a's view)."""
+        if not self.mw.phased or code in (_UN, _CX):
+            return 0.0
+        d = _raw_degree(code)
+        if d not in self.p.hap_degrees:
+            return 0.0
+        key = (a, b, code)
+        v = self._seqt.get(key)
+        if v is None:
+            types = _seq_types(d)
+            if code not in types:
+                v = 0.0
+            else:
+                L = {p: self.seq_loglik(a, b, p[0]) + self.seq_loglik(b, a, p[1])
+                     for p in set(types.values())}
+                mix = [L[p] for p in types.values()]
+                v = float(L[types[code]] - (special.logsumexp(mix) - math.log(len(mix))))
+            self._seqt[key] = v
+        return v
 
     def terms(self, P, st=None):
         """{term: value} for hypothesis P (a `slots.Partition` on the block's people) and the
@@ -1048,14 +1155,16 @@ class BlockEvidence:
 # ---- re-weighting the hypotheses of a block ------------------------------------------------------
 
 def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, temperature=1.0,
-                  eps_cand=Se.DEFAULT_EPS_CAND, weights=None, structures=None):
+                  eps_cand=Se.DEFAULT_EPS_CAND, weights=None, structures=None, prepare=True):
     """A `search.BlockResult` with every kept hypothesis of `br` (a search result, typically
     with a wide delta) re-scored by the multi-way terms of `ev` (a `BlockEvidence`; None adds
     nothing) and kept within `delta` of the new best.  `weights` {term: factor} scales the
     terms (default 1).  Each hypothesis gets attributes `multiway` (the terms) and
     `log_score_pairwise`; stats gain 'multiway_seconds'.  `rows`, `temperature`, `eps_cand`
     must be those of the search.  `structures` {id(partition): Structure} reuses structures
-    already read from the hypotheses' partitions."""
+    already read from the hypotheses' partitions.  `prepare` False keeps the candidate
+    relatives `ev` already has (from `BlockEvidence.prepare_search`, as a search with the
+    terms used) instead of taking them from the hypotheses."""
     t0 = time.perf_counter()
     if rows is None:
         rows = Se._block_rows(L2, res).get(br.block, [])
@@ -1064,7 +1173,7 @@ def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, tempera
     states, terms = [], []
     sts = [(structures or {}).get(id(h.partition)) or Structure(h.partition)
            for h in br.hypotheses]
-    if ev is not None:
+    if ev is not None and prepare:
         ev.prepare(sts)
     for h, st in zip(br.hypotheses, sts):
         tv = ev.terms(h.partition, st)[0] if ev is not None else {}
@@ -1107,18 +1216,28 @@ def side_probabilities(br, a, b, c, structures=None):
 def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
                     search_delta=DEFAULT_SEARCH_DELTA, weights=None, max_people=None,
                     verbose=False, switch_per_cm='auto', min_po_pairs=MIN_PO_PAIRS,
-                    **search_kw):
-    """Layer 3 with the multi-way terms: `search.search_block` with `search_delta` on every
-    block (as `search.infer_pedigrees`), then `rescore_block` with `delta`.  `mw` is a
-    `Multiway` (None: the pairwise layer 3 at `search_delta`, trimmed to `delta`).  Other
-    keyword arguments go to `search_block`.  Returns a `search.Layer3` whose params record
-    the multi-way settings.
+                    mode='search', **search_kw):
+    """Layer 3 with the multi-way terms over the blocks (as `search.infer_pedigrees`).  `mw`
+    is a `Multiway`.  Other keyword arguments go to `search_block`.  Returns a
+    `search.Layer3` whose params record the multi-way settings.
+
+    mode            'search' (default): the terms are part of the search's score
+                    (`search.search_block` with the block's evidence), so pedigrees that
+                    only the segments favor are found; it stops at `search_delta` (a margin
+                    for its bound, which misses what arrives by implication) and keeps the
+                    pedigrees within `delta`.  'rescore': the
+                    pairwise search at the wider `search_delta`, its kept pedigrees re-scored
+                    by the terms and trimmed to `delta` (`rescore_block`; the method of tasks
+                    C2 and C3, kept for comparison).  With `mw` None: the pairwise layer 3 at
+                    `search_delta`, trimmed to `delta`.
 
     switch_per_cm   the phaser's switch-error rate (`MultiwayParams.switch_per_cm`): a number
                     is used as given; 'auto' (default) uses a nonzero rate set in `mw.params`,
                     else estimates it from the parent-offspring pairs of the cohort and, with fewer
                     than `min_po_pairs` of them, turns the single-relative phase terms off with a
                     warning (`resolve_switch_rate`).  The outcome is in `params['switch_rate']`."""
+    if mode not in ('search', 'rescore'):
+        raise ValueError("mode must be 'search' or 'rescore'")
     sw_info = None
     if mw is not None:
         mw, sw_info = resolve_switch_rate(mw, res, switch_per_cm, min_pairs=min_po_pairs)
@@ -1134,10 +1253,15 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
         if max_people is not None and L2.blocks[b].reps.size > max_people:
             continue
         rows = rows_by.get(b, [])
-        br = Se.search_block(L2, res, b, rows=rows, delta=search_delta, **search_kw)
-        ev = mw.block(L2, b) if mw is not None else None
-        br = rescore_block(L2, res, br, ev, rows=rows, delta=delta, temperature=T_,
-                           eps_cand=ec, weights=weights)
+        if mode == 'search' and mw is not None:
+            br = Se.search_block(L2, res, b, rows=rows, delta=delta, evidence=mw.block(L2, b),
+                                 weights=weights, search_delta=search_delta, **search_kw)
+            br.stats['multiway_seconds'] = br.stats['evidence_seconds']
+        else:
+            br = Se.search_block(L2, res, b, rows=rows, delta=search_delta, **search_kw)
+            ev = mw.block(L2, b) if mw is not None else None
+            br = rescore_block(L2, res, br, ev, rows=rows, delta=delta, temperature=T_,
+                               eps_cand=ec, weights=weights)
         out[b] = br
         for r, p in br.pair_post.items():
             post[r] = p
@@ -1147,6 +1271,7 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
                 b, br.stats['n_people'], br.n_pedigrees, br.residual, br.stats['seconds'],
                 br.stats['multiway_seconds']), flush=True)
     params = {'delta': delta, 'search_delta': search_delta, 'max_people': max_people,
+              'mode': mode,
               'multiway': None if mw is None else dict(vars(mw.params), phased=mw.phased),
               'switch_rate': sw_info,
               **search_kw}

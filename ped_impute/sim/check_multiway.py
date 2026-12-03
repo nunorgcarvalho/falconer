@@ -18,7 +18,14 @@ run       per block (in parallel): the pairwise search at --search-delta, then t
           term ('side_hap', 'side_hapseq') and 'all_hapseq' (the default terms,
           `multiway.DEFAULT_TERMS`); plus B3's layer 3 as it
           is ('layer3', `search.search_block` at the default delta) for the reference and the
-          cost.  For every block the true pedigree is built from the population
+          cost; 'search', the default terms inside the search (`search.search_block` with
+          the block's evidence, at delta log 1000; `multiway.infer_pedigrees` mode
+          'search'), and 'rescore_spacecand', the wide set re-scored by the same terms with
+          the search's candidate relatives (`BlockEvidence.prepare_search`), which separates
+          the candidate rule from the search.  Exactness: on blocks with at most --enum-max
+          combinations that the search finished, every pedigree is enumerated
+          (`search.enumerate_block`) and re-scored with the search's candidates; the kept
+          set and posteriors are compared with the search's.  For every block the true pedigree is built from the population
           (`slots.Partition.from_parents`) and read with the same code as the hypotheses
           (`multiway.Structure`): the true type of every pair of its people, and the true side
           of every relative of every person.  Writes `rows.npz` (pair posteriors of every
@@ -76,7 +83,7 @@ from falconer.ped_impute import types as T             # noqa: E402
 from falconer.ped_impute import validate as V          # noqa: E402
 
 VARIANTS = ('layer3', 'pairwise', 'all', 'all_nohap', 'side', 'overlap', 'sibship', 'hap',
-            'hapseq', 'side_hap', 'side_hapseq', 'all_hapseq')
+            'hapseq', 'side_hap', 'side_hapseq', 'all_hapseq', 'rescore_spacecand', 'search')
 _OFF = {t: 0.0 for t in MW.TERMS}
 WEIGHTS = {'pairwise': None,
            'all': dict(_OFF, side=1.0, overlap=1.0, sibship=1.0, hap=1.0),   # tasks C2 + C3
@@ -87,6 +94,9 @@ WEIGHTS = {'pairwise': None,
            'side_hap': dict(_OFF, side=1.0, hap=1.0),
            'side_hapseq': dict(_OFF, side=1.0, hapseq=1.0),
            'all_hapseq': dict(_OFF, side=1.0, overlap=1.0, sibship=1.0, hapseq=1.0)}
+# the default terms inside the search ('search', `multiway.infer_pedigrees` mode 'search'), and
+# the same terms re-scoring the wide set with the search's candidate relatives
+WEIGHTS['search'] = WEIGHTS['rescore_spacecand'] = WEIGHTS['all_hapseq']
 # unoriented second-degree classes (task C3): raw type codes of half-siblings, grandparent and
 # grandchild, aunt/uncle and niece/nephew
 CLASS3 = {'HS': ('u1v1a1',), 'GP': ('u2v0a1', 'u0v2a1'), 'AV': ('u2v1a2', 'u1v2a2')}
@@ -338,6 +348,38 @@ def _run_block(b):
                 related = _close(_mapped(st_t.rel.get((bb, c)), d_max)) is not None \
                     if (bb, c) in st_t.rel else False
                 trip.append((a, bb, c, same, related))
+    # the default terms inside the search, with their own candidate relatives
+    ev_s = mw.block(L2, b)
+    t0 = time.perf_counter()
+    srch = Se.search_block(L2, res, b, rows=r, evidence=ev_s, weights=WEIGHTS['search'], **kw)
+    out['seconds_search'] = time.perf_counter() - t0
+    out['search_evidence_seconds'] = srch.stats['evidence_seconds']
+    out['search_side_credit_cut'] = srch.stats['side_credit_cut']
+    out['approximate_search'] = bool(srch.approximate)
+    out['approximate_layer3'] = bool(l3.approximate)
+    out['expanded'] = {'layer3': l3.stats['expanded'], 'wide': wide.stats['expanded'],
+                       'search': srch.stats['expanded']}
+    # exactness: every pedigree enumerated, re-scored with the search's candidates
+    out['exact'] = {'enumerated': False}
+    if g['enum_max'] and not srch.approximate:
+        t0 = time.perf_counter()
+        try:
+            en = Se.enumerate_block(L2, res, b, rows=r, max_combos=g['enum_max'])
+        except ValueError:
+            en = None
+        if en is not None:
+            rs = MW.rescore_block(L2, res, en, ev_s, rows=r, weights=WEIGHTS['search'],
+                                  prepare=False)
+            ks = sorted(h.partition.canonical_key() for h in srch.hypotheses)
+            ke = sorted(h.partition.canonical_key() for h in rs.hypotheses)
+            dp = max([float(np.abs(srch.pair_post_kept[q] - rs.pair_post_kept[q]).max())
+                      for q in rs.pair_post_kept] + [0.0])
+            pe = {h.partition.canonical_key(): h.p for h in rs.hypotheses}
+            dh = max([abs(h.p - pe.get(h.partition.canonical_key(), 0.0))
+                      for h in srch.hypotheses] + [0.0])
+            out['exact'] = {'enumerated': True, 'same_set': ks == ke, 'max_dpair': dp,
+                            'max_dhyp': dh, 'n_enumerated': len(en.hypotheses),
+                            'kept': len(ke), 'seconds': time.perf_counter() - t0}
     sib_people = set(x for S_ in ev.sibs for x in S_)
     out['n_people'] = int(n)
     out['n_sibships'] = len(ev.sibs)
@@ -350,6 +392,13 @@ def _run_block(b):
         if v == 'layer3':
             br = l3
             hyps = [(h, MW.Structure(h.partition)) for h in br.hypotheses]
+        elif v == 'search':
+            br = srch
+            hyps = [(h, MW.Structure(h.partition)) for h in br.hypotheses]
+        elif v == 'rescore_spacecand':
+            br = MW.rescore_block(L2, res, wide, ev_s, rows=r, weights=WEIGHTS[v],
+                                  structures=sts, prepare=False)
+            hyps = [(h, sts[id(h.partition)]) for h in br.hypotheses]
         else:
             w = WEIGHTS[v]
             br = MW.rescore_block(L2, res, wide, None if w is None else ev, rows=r,
@@ -417,8 +466,12 @@ def stage_run(args):
         blocks = [b for b in blocks if L2.blocks[b].reps.size <= args.max_people]
     size = {b: int(L2.blocks[b].reps.size) for b in blocks}
     blocks.sort(key=lambda b: -size[b])
+    if args.max_blocks and len(blocks) > args.max_blocks:     # a spread over sizes (debug)
+        blocks = [blocks[q] for q in np.linspace(0, len(blocks) - 1, args.max_blocks)
+                  .round().astype(int)]
     d_max = int(max(T.degree_array(res.codes)))
     _G.update(L2=L2, res=res, rows=rows, mw=mw, time_limit=args.time_limit,
+              enum_max=args.enum_max,
               search_delta=args.search_delta, mother=c['mother'], father=c['father'],
               glob=np.asarray(c['glob']), d_max=d_max)
     log('%d blocks (max %d people), %d processes' % (len(blocks), max(size.values()),
@@ -472,6 +525,9 @@ def stage_run(args):
     blocks_out = [{k: o[k] for k in ('block', 'n_people', 'n_sibships', 'representable',
                                      'wide_kept', 'wide_residual', 'approximate',
                                      'seconds_layer3', 'seconds_wide', 'seconds_terms',
+                                     'seconds_search', 'search_evidence_seconds',
+                                     'search_side_credit_cut', 'approximate_search',
+                                     'approximate_layer3', 'expanded', 'exact',
                                      'config')} for o in outs]
     with open(os.path.join(args.out, 'blocks.json'), 'w') as f:
         json.dump({'wall_seconds': wall, 'procs': args.procs, 'args': vars(args),
@@ -601,10 +657,34 @@ def stage_report(args):
                            'mean_residual': float(np.mean([c['residual'] for c in cfg]))}
             out[v] = e
         sec = {k: float(sum(b[k] for b in B['blocks'])) for k in
-               ('seconds_layer3', 'seconds_wide', 'seconds_terms')}
+               ('seconds_layer3', 'seconds_wide', 'seconds_terms', 'seconds_search',
+                'search_evidence_seconds')}
         out['cost'] = dict(sec, wall_seconds=B['wall_seconds'], procs=B['procs'],
                            approximate=int(sum(b['approximate'] for b in B['blocks'])),
+                           approximate_layer3=int(sum(b['approximate_layer3']
+                                                      for b in B['blocks'])),
+                           approximate_search=int(sum(b['approximate_search']
+                                                      for b in B['blocks'])),
+                           side_credit_cut=int(sum(b['search_side_credit_cut']
+                                                   for b in B['blocks'])),
                            max_people=int(max(b['n_people'] for b in B['blocks'])))
+        out['cost_per_block'] = {}
+        for k, f in (('layer3', lambda b: b['seconds_layer3']),
+                     ('rescore', lambda b: b['seconds_wide'] + b['seconds_terms']),
+                     ('search', lambda b: b['seconds_search'])):
+            x = np.array([f(b) for b in B['blocks']])
+            out['cost_per_block'][k] = {q: float(np.quantile(x, float(q)))
+                                        for q in ('0.5', '0.9', '0.99', '1.0')}
+        ex = [b['exact'] for b in B['blocks'] if b['exact'].get('enumerated')]
+        out['exact'] = {'n_enumerated': len(ex),
+                        'same_set': int(sum(e['same_set'] for e in ex)),
+                        'max_dpair': float(max([e['max_dpair'] for e in ex] + [0.0])),
+                        'max_dhyp': float(max([e['max_dhyp'] for e in ex] + [0.0])),
+                        'n_dpair_over_1e-6': int(sum(e['max_dpair'] > 1e-6 for e in ex)),
+                        'max_people': int(max([b['n_people'] for b in B['blocks']
+                                               if b['exact'].get('enumerated')] + [0])),
+                        'mean_enumerated': float(np.mean([e['n_enumerated'] for e in ex]))
+                        if ex else 0.0}
         rep[name] = out
     with open(os.path.join(args.out, 'report.json'), 'w') as f:
         json.dump(rep, f, indent=1, default=float)
@@ -614,6 +694,8 @@ def stage_report(args):
         lines.append('blocks %d, listed pairs in blocks %d (degree 1-3: %d; sibship-relative '
                      'pairs: %d); cost %s\n' % (out['blocks'], out['rows'], out['rows_close'],
                                                 out['rows_sib_group'], json.dumps(out['cost'])))
+        lines.append('seconds per block (quantiles) %s\n' % json.dumps(out['cost_per_block']))
+        lines.append('exactness on enumerable blocks %s\n' % json.dumps(out['exact']))
         lines.append('| variant | close log | close Brier | close top1 | ECE top1 | deg2 top1 '
                      '| deg2 log | deg2 n | deg2 sib top1 | deg2 sib log | deg2 sib n | deg3 '
                      'top1 | side acc | side log | side n | side acc (unrel.) | side log '
@@ -688,6 +770,11 @@ def main(argv=None):
     p.add_argument('--extra-switch-per-cm', type=float, default=0.0,
                    help='re-randomize the prepared segments with this extra switch-error rate')
     p.add_argument('--seed', type=int, default=1)
+    p.add_argument('--max-blocks', type=int, default=0,
+                   help='debug: run this many blocks spread over the sizes (0: all)')
+    p.add_argument('--enum-max', type=int, default=20000,
+                   help='exactness check: enumerate blocks with at most this many combinations '
+                        '(0: off)')
     p.add_argument('--model-switch-per-cm', default='0',
                    help='the model\'s switch rate, or auto (the data\'s is set in prepare)')
     p = sub.add_parser('report')

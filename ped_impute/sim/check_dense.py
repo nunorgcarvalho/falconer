@@ -115,18 +115,20 @@ def stage_profile(args):
     print(out['profile_text'][:6000])
 
 
-def score(res, post3, truth_class, rows):
+def score(res, post3, truth_class, rows, floor_eps=0.5):
     codes = list(res.codes)
     col = {cc: k for k, cc in enumerate(codes)}
     tc = np.asarray(truth_class)[rows]
     keep = np.array([t in col for t in tc])
     Y = np.array([col.get(t, -1) for t in tc])[keep]
     r = np.asarray(rows)[keep]
-    cmp = V.compare_layers({'layer1': res.post[r], 'layer3': post3[r]}, Y, codes,
+    cmp = V.compare_layers({'layer1': res.post[r], 'layer3': post3[r],
+                            'layer3_floor': V.mix(post3[r], res.post[r], floor_eps)}, Y, codes,
                            floor=1e-6)
-    return {'n': int(r.size), 'overall': cmp['overall'],
+    return {'n': int(r.size), 'floor_eps': floor_eps, 'overall': cmp['overall'],
             'by_type': {g: {'n': v['n'], 'layer1': v['layer1']['log_type'],
-                            'layer3': v['layer3']['log_type']}
+                            'layer3': v['layer3']['log_type'],
+                            'layer3_floor': v['layer3_floor']['log_type']}
                         for g, v in cmp['by_type'].items()}}
 
 
@@ -172,12 +174,13 @@ def stage_run(args):
            'wall_seconds': wall, 'main_cpu_seconds': time.process_time() - c0,
            'peak_rss_gb_main': _rss_gb(), 'info': info,
            'method_counts': {m: int((method == k).sum()) for k, m in enumerate(Dn.METHODS)},
-           'score_searched': score(res, post, c['truth_class'], rows),
-           'score_all': score(res, post, c['truth_class'], np.arange(post.shape[0]))}
+           'score_searched': score(res, post, c['truth_class'], rows, args.floor),
+           'score_all': score(res, post, c['truth_class'], np.arange(post.shape[0]),
+                              args.floor)}
     for k, m in enumerate(Dn.METHODS):
         r = np.flatnonzero(method == k)
         if r.size:
-            out['score_' + m] = score(res, post, c['truth_class'], r)
+            out['score_' + m] = score(res, post, c['truth_class'], r, args.floor)
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, 'run_%s.json' % args.name), 'w') as f:
         json.dump(out, f, indent=1, default=float)
@@ -222,6 +225,8 @@ def main(argv=None):
     r.add_argument('--max-uncertain', type=int, default=Dn.DEFAULT_MAX_UNCERTAIN)
     r.add_argument('--rounds', type=int, default=1)
     r.add_argument('--no-fallback', action='store_true')
+    r.add_argument('--floor', type=float, default=0.5,
+                   help='the floored layer 3 mixes in layer 1 with this weight (checkpoint 2)')
     args = ap.parse_args(argv)
     if args.stage == 'profile':
         stage_profile(args)

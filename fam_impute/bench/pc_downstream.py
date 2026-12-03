@@ -41,8 +41,19 @@ what `best` does when PCs are given) and `best_pc` (every relatives-based member
 mean).  Each method is fitted on the probands it covers; the oracle columns of the same rows
 come from the true matrices restricted to them.
 
+**The information rule (decision D-0065).**  `--thresholds none,0.01,0.02,...` refits each
+method on the rows falconer's RDR path keeps at each `min_theta_perp`
+(`fam_impute.rdr_information`: covered probands with $\theta^\perp$ at or above it), with
+$R_{oo}, R_{pp}, R_{op}$ rebuilt on those rows as `grm.rdr` would; a threshold that keeps the
+same rows as an earlier one is recorded (`same_rows_as:<label>`) and not refitted.  On a
+filtered set the oracle is refitted on the same rows (`fit='oracle'`, HE only), so the
+method's bias can be read against the true parents' on identical probands.  Diagnostics per
+threshold: n, n_excluded and excluded:<source> counts; per method the quantiles of
+$\theta^\perp$ over the covered probands.
+
 Rows of the output table (`pcdown_<pop>_<size>_s<seed>.csv`): pop, size, seed, method,
-fit ('uncorr' / 'corr'), covar ('none' / 'pcs'), pheno ('P0' / 'P1'), estimator ('he_exp',
+min_tp (the threshold label, 'none' = every covered proband),
+fit ('uncorr' / 'corr' / 'oracle'), covar ('none' / 'pcs'), pheno ('P0' / 'P1'), estimator ('he_exp',
 'he', 'reml'), draw, metric, value.  Metrics: v_o, v_p, c_op (2 Cov), v_e and, for REML, the
 standard errors, convergence, iterations and log-likelihood; diagnostics per method (n, the
 condition number of HE's M, the correlations among the off-diagonals of the three matrices).
@@ -74,6 +85,8 @@ SIGMA_E = 0.5
 STRAT = 0.05                             # environmental variance of ancestry (P1)
 COMPS = ('v_o', 'v_p', 'c_op', 'v_e')
 
+# `best` is the allele-level cascade since psg-integration 170c712 (BEN-2 ran what is now
+# `best_proband`); the best_proband rows were added for the information-rule sweep
 METHODS = [('true', None, {}),
            ('snipar', 'snipar', {'ibd': 'true'}),
            ('snipar_pc', 'snipar_pc', {'ibd': 'true', 'pc': True}),
@@ -82,7 +95,66 @@ METHODS = [('true', None, {}),
            ('uaf_pc', 'uaf_pc', {'pc': True}),
            ('best', 'best', {'ibd': 'true'}),
            ('best[pc]', 'best', {'ibd': 'true', 'pc': True}),
+           ('best_proband', 'best_proband', {'ibd': 'true'}),
+           ('best_proband[pc]', 'best_proband', {'ibd': 'true', 'pc': True}),
            ('best_pc', V.BEST_PC, {'ibd': 'true', 'pc': True})]
+
+
+def _thresholds(spec):
+    """[(label, min_theta_perp or None)] from 'none,0.01,0.02'."""
+    out = []
+    for x in str(spec).split(','):
+        x = x.strip()
+        out.append(('none', None) if x == 'none' else ('%g' % float(x), float(x)))
+    return out
+
+
+def _reml(a, lab, fit, covar, th_lab, KK, sub_loc, C_all, Y, idx, D, emit, log):
+    """REML (falconer.greml.fit) on the `sub_loc` rows of the matrices KK, for the first
+    `reml_draws` draws of both phenotype models, with a wall-time limit per fit."""
+    from falconer import greml
+    Gs = greml.GRMSet.from_arrays(
+        [np.ascontiguousarray(K[np.ix_(sub_loc, sub_loc)], dtype=np.float32) for K in KK],
+        names=['o', 'p', 'op'])
+    Cs = None if covar == 'none' else C_all[sub_loc]
+    for ph in ('P0', 'P1'):
+        for d in range(min(a.reml_draws, D)):
+            t2 = time.time()
+            try:
+                yv = Y[ph][idx][sub_loc, d]
+                msgs = []
+                try:
+                    with _alarm(a.reml_timeout):
+                        try:
+                            r = greml.fit(Gs, yv, Cs, n_threads=a.threads, log=msgs.append)
+                            fb = 0.0
+                        except ValueError:
+                            # HE's start can leave H indefinite (the cross term): start from
+                            # MPH's split, and count it
+                            msgs.clear()
+                            r = greml.fit(Gs, yv, Cs, n_threads=a.threads, init='mph',
+                                          log=msgs.append)
+                            fb = 1.0
+                except _Timeout:
+                    emit(lab, fit, covar, ph, 'reml', d, 'timeout', 1.0, min_tp=th_lab)
+                    tail = [m_ for m_ in msgs if m_.strip()][-4:]
+                    log('%-12s [%s] REML %s %s %s %d: no result in %d s; last: %s'
+                        % (lab, th_lab, fit, covar, ph, d, a.reml_timeout,
+                           ' | '.join(t_.strip() for t_ in tail)))
+                    emit(lab, fit, covar, ph, 'reml', d, 'seconds', time.time() - t2, min_tp=th_lab)
+                    continue
+                emit(lab, fit, covar, ph, 'reml', d, 'init_fallback', fb, min_tp=th_lab)
+                v, se = np.asarray(r.var, float), np.asarray(r.var_se, float)
+                for j, c in enumerate(COMPS):
+                    emit(lab, fit, covar, ph, 'reml', d, c, v[j], min_tp=th_lab)
+                    emit(lab, fit, covar, ph, 'reml', d, c + '_se', se[j], min_tp=th_lab)
+                emit(lab, fit, covar, ph, 'reml', d, 'converged', float(r.converged), min_tp=th_lab)
+                emit(lab, fit, covar, ph, 'reml', d, 'n_iter', r.n_iter, min_tp=th_lab)
+                emit(lab, fit, covar, ph, 'reml', d, 'logL', r.logL, min_tp=th_lab)
+            except Exception as e:               # noqa: BLE001
+                emit(lab, fit, covar, ph, 'reml', d, 'error', 1.0, min_tp=th_lab)
+                log('%-12s [%s] REML %s %s %s %d ERROR %r' % (lab, th_lab, fit, covar, ph, d, e))
+            emit(lab, fit, covar, ph, 'reml', d, 'seconds', time.time() - t2, min_tp=th_lab)
 
 
 # ---- the HE equations, dense -----------------------------------------------------------------------
@@ -205,7 +277,7 @@ def _offdiag_corr(Ks):
 
 def run(a):
     fi = V._falconer()
-    from falconer import grm, greml
+    from falconer import grm
     from falconer.fam_impute import MeanModel
     os.makedirs(a.work, exist_ok=True)
     tag = '%s_%s_s%d' % (a.pop, a.size, a.seed)
@@ -220,10 +292,10 @@ def run(a):
 
     rows = []
 
-    def emit(method, fit, covar, pheno, est, draw, metric, value):
-        rows.append(dict(pop=a.pop, size=a.size, seed=a.seed, method=method, fit=fit, covar=covar,
-                         pheno=pheno, estimator=est, draw=draw, metric=metric,
-                         value=float(value) if value is not None else np.nan))
+    def emit(method, fit, covar, pheno, est, draw, metric, value, min_tp='none'):
+        rows.append(dict(pop=a.pop, size=a.size, seed=a.seed, method=method, min_tp=min_tp,
+                         fit=fit, covar=covar, pheno=pheno, estimator=est, draw=draw,
+                         metric=metric, value=float(value) if value is not None else np.nan))
 
     t0 = time.time()
     if a.rdr_n:
@@ -272,15 +344,14 @@ def run(a):
     ibd = inp.true_ibd().arrays()
     log('setup %.1f s' % (time.time() - t0))
 
+    thresholds = _thresholds(a.thresholds)
     for lab, key, opt in METHODS:
         if a.methods != 'all' and lab not in a.methods.split(','):
             continue
         t1 = time.time()
         if key is None:
             idx = np.arange(n0)
-            Ks = [K for K in Rt]
-            P = None
-            src = {}
+            subsets = [('none', idx, None, None, {}, {})]
         else:
             kw = dict(chrom=inp.chrom, pos=inp.pos, cm=inp.cm, n_threads=a.threads)
             if opt.get('pc'):
@@ -302,118 +373,111 @@ def run(a):
             ok = p0 >= 0
             ok[ok] = np.isfinite(ps[p0[ok]][:, vc]).all(axis=1)
             idx = np.flatnonzero(ok)
-            if idx.size < 200:
-                log('%-12s covers %d probands; skipped' % (lab, idx.size))
-                continue
-            Sh = ps[p0[idx]][:, vc].astype(np.float32)
-            Gm = grm.rdr(X0[idx].astype(np.float32), parental_sum=Sh, n_threads=a.threads)
-            Ks = [Gm.columns(k, np.arange(idx.size)).astype(np.float64) for k in range(3)]
+            Sh_all = ps[p0[idx]][:, vc].astype(np.float32)
             tg = np.asarray(res.target)[p0[idx]]
-            P = None
+            P_all = None
             if res.pcov is not None and np.isfinite(res.pcov.diagonal()[tg]).all():
-                P = np.asarray(res.pcov[tg][:, tg].todense(), dtype=np.float64)
+                P_all = np.asarray(res.pcov[tg][:, tg].todense(), dtype=np.float64)
             elif np.isfinite(np.asarray(res.tau2, dtype=np.float64)[tg]).all():
                 t2 = np.asarray(res.tau2, dtype=np.float64)[tg]
-                P = np.where(tg[:, None] == tg[None, :], t2[:, None], 0.0)
-            src = dict(zip(*np.unique(np.asarray(res.source).astype(str)[p0[idx]],
-                                      return_counts=True)))
-            del res
+                P_all = np.where(tg[:, None] == tg[None, :], t2[:, None], 0.0)
+            # the information rule of falconer's RDR path (decision D-0065), at each threshold
+            tp = np.asarray(res.theta_perp, dtype=np.float64)[tg]
+            src_all = np.asarray(res.source).astype(str)[p0[idx]]
+            del res, ps
             emit(lab, '', '', '', 'diag', -1, 'seconds_impute', t_imp)
-        ni = idx.size
-        emit(lab, '', '', '', 'diag', -1, 'n', ni)
-        for s_, c_ in src.items():
-            emit(lab, '', '', '', 'diag', -1, 'share:' + (s_ or 'none'), c_ / ni)
-        cr = _offdiag_corr(Ks)
-        emit(lab, '', '', '', 'diag', -1, 'corr_oo_pp', cr[0, 1])
-        emit(lab, '', '', '', 'diag', -1, 'corr_oo_op', cr[0, 2])
-        emit(lab, '', '', '', 'diag', -1, 'corr_pp_op', cr[1, 2])
-        Rt_i = [K[np.ix_(idx, idx)] for K in Rt]
-        at_i = at[idx]
-        sub = perm[np.isin(perm, idx)][:a.n_reml]
-        sub_loc = np.searchsorted(idx, sub)
-        fits = [('uncorr', Ks)]
-        if P is not None and lab != 'true':
-            Kc = [Ks[0], Ks[1] + 2.0 * P, Ks[2]]
-            fits.append(('corr', Kc))
-        for fit, KK in fits:
-            for covar in ('none', 'pcs'):
-                C = None if covar == 'none' else pcs[R0[idx]]
-                Q = _basis(ni, C)
-                he = HEEquations(KK, Q)
-                emit(lab, fit, covar, '', 'diag', -1, 'cond_M', np.linalg.cond(he.M))
-                # expected estimate: E[q] under the true model, plus the stratification term
-                Eq0 = sum(THETA[c] * he.tr_all(Rt_i[c]) for c in range(3) if THETA[c] != 0)
-                Eq0 = Eq0 + SIGMA_E * he.M[:, -1]
-                Eq1 = Eq0 - STRAT * he.M[:, -1] + STRAT * he.q_rank1(at_i)
-                for ph, Eq in (('P0', Eq0), ('P1', Eq1)):
-                    th = he.solve(Eq)
-                    for j, c in enumerate(COMPS):
-                        emit(lab, fit, covar, ph, 'he_exp', -1, c, th[j])
-                    # phenotype draws
-                    q = he.q(Y[ph][idx])
-                    TH = np.linalg.solve(he.M, q)
-                    for d in range(D):
+            emit(lab, '', '', '', 'diag', -1, 'n_covered', idx.size)
+            for q_ in (0.0, 0.1, 0.25, 0.5):
+                emit(lab, '', '', '', 'diag', -1, 'theta_perp_q%g' % q_, np.nanquantile(tp, q_)
+                     if tp.size else np.nan)
+            subsets, seen = [], {}
+            for th_lab, th in thresholds:
+                f = fi.rdr_information(tp, src_all, th)
+                sel = f['keep']
+                key_ = sel.tobytes()
+                for s_, c_ in f['excluded_by_source'].items():
+                    emit(lab, '', '', '', 'diag', -1, 'excluded:' + s_, c_, min_tp=th_lab)
+                emit(lab, '', '', '', 'diag', -1, 'n_excluded', f['n_excluded'], min_tp=th_lab)
+                if key_ in seen:
+                    emit(lab, '', '', '', 'diag', -1, 'same_rows_as:' + seen[key_], 1.0, min_tp=th_lab)
+                    continue
+                seen[key_] = th_lab
+                src = dict(zip(*np.unique(src_all[sel], return_counts=True)))
+                subsets.append((th_lab, idx[sel], Sh_all[sel],
+                                None if P_all is None else P_all[np.ix_(sel, sel)], src,
+                                {'tp_min': float(np.nanmin(tp[sel])) if sel.any() else np.nan}))
+            del Sh_all, P_all
+        for th_lab, idx, Sh, P, src, extra in subsets:
+            t3 = time.time()
+            ni = idx.size
+            emit(lab, '', '', '', 'diag', -1, 'n', ni, min_tp=th_lab)
+            if ni < 200:
+                log('%-12s [%s] covers %d probands; skipped' % (lab, th_lab, ni))
+                continue
+            if key is None:
+                Ks = [K for K in Rt]
+            else:
+                Gm = grm.rdr(X0[idx].astype(np.float32), parental_sum=Sh, n_threads=a.threads)
+                Ks = [Gm.columns(k, np.arange(ni)).astype(np.float64) for k in range(3)]
+                del Gm
+            for s_, c_ in src.items():
+                emit(lab, '', '', '', 'diag', -1, 'share:' + (s_ or 'none'), c_ / ni, min_tp=th_lab)
+            cr = _offdiag_corr(Ks)
+            emit(lab, '', '', '', 'diag', -1, 'corr_oo_pp', cr[0, 1], min_tp=th_lab)
+            emit(lab, '', '', '', 'diag', -1, 'corr_oo_op', cr[0, 2], min_tp=th_lab)
+            emit(lab, '', '', '', 'diag', -1, 'corr_pp_op', cr[1, 2], min_tp=th_lab)
+            Rt_i = [K[np.ix_(idx, idx)] for K in Rt]
+            at_i = at[idx]
+            sub = perm[np.isin(perm, idx)][:a.n_reml]
+            sub_loc = np.searchsorted(idx, sub)
+            fits = [('uncorr', Ks)]
+            if P is not None and lab != 'true':
+                fits.append(('corr', [Ks[0], Ks[1] + 2.0 * P, Ks[2]]))
+            if lab != 'true' and th_lab != 'none':
+                fits.append(('oracle', Rt_i))          # the true parents on the same rows: HE only
+            for fit, KK in fits:
+                for covar in ('none', 'pcs'):
+                    C = None if covar == 'none' else pcs[R0[idx]]
+                    Q = _basis(ni, C)
+                    he = HEEquations(KK, Q)
+                    emit(lab, fit, covar, '', 'diag', -1, 'cond_M', np.linalg.cond(he.M), min_tp=th_lab)
+                    # expected estimate: E[q] under the true model, plus the stratification term
+                    Eq0 = sum(THETA[c] * he.tr_all(Rt_i[c]) for c in range(3) if THETA[c] != 0)
+                    Eq0 = Eq0 + SIGMA_E * he.M[:, -1]
+                    Eq1 = Eq0 - STRAT * he.M[:, -1] + STRAT * he.q_rank1(at_i)
+                    for ph, Eq in (('P0', Eq0), ('P1', Eq1)):
+                        th = he.solve(Eq)
                         for j, c in enumerate(COMPS):
-                            emit(lab, fit, covar, ph, 'he', d, c, TH[j, d])
-                del he
-                # REML on the subset
-                if a.reml_draws > 0 and sub.size >= 200:
-                    Gs = greml.GRMSet.from_arrays(
-                        [np.ascontiguousarray(K[np.ix_(sub_loc, sub_loc)], dtype=np.float32)
-                         for K in KK], names=['o', 'p', 'op'])
-                    Cs = None if covar == 'none' else pcs[R0[idx]][sub_loc]
-                    for ph in ('P0', 'P1'):
-                        for d in range(min(a.reml_draws, D)):
-                            t2 = time.time()
-                            try:
-                                yv = Y[ph][idx][sub_loc, d]
-                                msgs = []
-                                try:
-                                    with _alarm(a.reml_timeout):
-                                        try:
-                                            r = greml.fit(Gs, yv, Cs, n_threads=a.threads,
-                                                          log=msgs.append)
-                                            fb = 0.0
-                                        except ValueError:
-                                            # HE's start can leave H indefinite (the cross
-                                            # term): start from MPH's split, and count it
-                                            msgs.clear()
-                                            r = greml.fit(Gs, yv, Cs, n_threads=a.threads,
-                                                          init='mph', log=msgs.append)
-                                            fb = 1.0
-                                except _Timeout:
-                                    emit(lab, fit, covar, ph, 'reml', d, 'timeout', 1.0)
-                                    tail = [m_ for m_ in msgs if m_.strip()][-4:]
-                                    log('%-12s REML %s %s %s %d: no result in %d s; last: %s'
-                                        % (lab, fit, covar, ph, d, a.reml_timeout,
-                                           ' | '.join(t_.strip() for t_ in tail)))
-                                    emit(lab, fit, covar, ph, 'reml', d, 'seconds',
-                                         time.time() - t2)
-                                    continue
-                                emit(lab, fit, covar, ph, 'reml', d, 'init_fallback', fb)
-                                v, se = np.asarray(r.var, float), np.asarray(r.var_se, float)
-                                for j, c in enumerate(COMPS):
-                                    emit(lab, fit, covar, ph, 'reml', d, c, v[j])
-                                    emit(lab, fit, covar, ph, 'reml', d, c + '_se', se[j])
-                                emit(lab, fit, covar, ph, 'reml', d, 'converged', float(r.converged))
-                                emit(lab, fit, covar, ph, 'reml', d, 'n_iter', r.n_iter)
-                                emit(lab, fit, covar, ph, 'reml', d, 'logL', r.logL)
-                            except Exception as e:               # noqa: BLE001
-                                emit(lab, fit, covar, ph, 'reml', d, 'error', 1.0)
-                                log('%-12s REML %s %s %s %d ERROR %r' % (lab, fit, covar, ph, d, e))
-                            emit(lab, fit, covar, ph, 'reml', d, 'seconds', time.time() - t2)
-                    emit(lab, fit, covar, '', 'diag', -1, 'n_reml', sub.size)
-                    del Gs
+                            emit(lab, fit, covar, ph, 'he_exp', -1, c, th[j], min_tp=th_lab)
+                        # phenotype draws
+                        q = he.q(Y[ph][idx])
+                        TH = np.linalg.solve(he.M, q)
+                        for d in range(D):
+                            for j, c in enumerate(COMPS):
+                                emit(lab, fit, covar, ph, 'he', d, c, TH[j, d], min_tp=th_lab)
+                    del he
+                    if fit == 'oracle':
+                        continue
+                    # REML on the subset
+                    if (a.reml_draws > 0 and sub.size >= 200 and fit in a.reml_fits.split(',')
+                            and (a.reml_thresholds == 'all'
+                                 or th_lab in [t_ for t_, _ in _thresholds(a.reml_thresholds)])):
+                        _reml(a, lab, fit, covar, th_lab, KK, sub_loc, pcs[R0[idx]], Y, idx, D,
+                              emit, log)
+                        emit(lab, fit, covar, '', 'diag', -1, 'n_reml', sub.size, min_tp=th_lab)
+            _write(rows, out_csv)
+            log('%-12s [%s] n=%5d  %.1f s  corr(oo,pp)=%.3f' % (lab, th_lab, ni, time.time() - t3,
+                                                              cr[0, 1]))
+            del Ks, Rt_i, fits, P
+        log('%-12s done in %.1f s' % (lab, time.time() - t1))
         _write(rows, out_csv)
-        log('%-12s n=%5d  %.1f s  corr(oo,pp)=%.3f' % (lab, ni, time.time() - t1, cr[0, 1]))
-        del Ks, Rt_i, fits, P
     log('== done in %.1f s; peak RSS %.2f GB' % (time.time() - t0, V._status('VmHWM') / 2 ** 30))
 
 
 def _write(rows, path):
     import csv
-    cols = ('pop', 'size', 'seed', 'method', 'fit', 'covar', 'pheno', 'estimator', 'draw', 'metric',
-            'value')
+    cols = ('pop', 'size', 'seed', 'method', 'min_tp', 'fit', 'covar', 'pheno', 'estimator', 'draw',
+            'metric', 'value')
     tmp = path + '.tmp'
     with open(tmp, 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=cols)
@@ -426,11 +490,14 @@ def _write(rows, path):
 def summary(a):
     import pandas as pd
     files = sorted(glob.glob(os.path.join(a.work, 'pcdown_*.csv')))
-    df = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
+    df = pd.concat([pd.read_csv(f, dtype={'min_tp': str}) for f in files], ignore_index=True)
+    if 'min_tp' not in df:
+        df['min_tp'] = 'none'                   # BEN-2's files: every covered proband
+    df['min_tp'] = df['min_tp'].fillna('none')
     df.to_csv(os.path.join(a.work, 'pcdown_table.csv'), index=False)
     out = []
     est = df[df.estimator.isin(['he_exp', 'he', 'reml']) & df.metric.isin(COMPS)]
-    g = est.groupby(['pop', 'method', 'fit', 'covar', 'pheno', 'estimator', 'metric'])['value']
+    g = est.groupby(['pop', 'method', 'min_tp', 'fit', 'covar', 'pheno', 'estimator', 'metric'])['value']
     t = g.agg(['mean', 'std', 'count']).reset_index()
     pd.set_option('display.width', 250)
     pd.set_option('display.max_rows', 5000)
@@ -457,6 +524,12 @@ def main(argv=None):
     p.add_argument('--reml-timeout', type=int, default=900, help='seconds per REML fit')
     p.add_argument('--rdr-n', type=int, default=None, help='probands (default: the size)')
     p.add_argument('--m', type=int, default=None, help='SNPs (overrides the size)')
+    p.add_argument('--reml-thresholds', default='all',
+                   help="thresholds (labels as in --thresholds) at which REML is fitted, or 'all'")
+    p.add_argument('--reml-fits', default='uncorr,corr', help='fits REML is run for')
+    p.add_argument('--thresholds', default='none',
+                   help="comma-separated min_theta_perp values of falconer's RDR information "
+                        "rule ('none' = every covered proband): each distinct set of rows is fitted")
     p = sub.add_parser('summary')
     p.add_argument('--work', required=True)
     a = ap.parse_args(argv)

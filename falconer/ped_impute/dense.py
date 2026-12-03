@@ -14,9 +14,11 @@ over budget goes through these steps, in order:
    pairs are the numerous, weakly typed ones that make blocks percolate (S3 section 0.2); they
    keep their layer-1 posterior, which is a degree-level answer with the split within the third
    degree from layer 1's prior and ages.  A piece of the block that is now within budget is
-   searched exactly; a cousin-level pair that lands inside such a piece is still scored there
-   (its evidence weighs the piece's pedigrees), but it keeps its layer-1 posterior, since the
-   piece's search no longer decides it and its marginal there would be close to 'distant'.
+   searched exactly.  A cousin-level pair inside a piece (or a window) keeps its layer-1
+   posterior, and by default (`fallback_evidence='flat'`) its likelihood there is flat: the
+   search can no longer assert its relationship, so its evidence would otherwise push the
+   pairs the search does decide toward whatever implies it (a strong first-cousin signal is
+   explained by bending a neighboring pair), a bias the full block search does not have.
 2. **Windows** for every piece still over budget.  Each uncertain pair $(i, j)$ gets a window:
    $i$, $j$ and up to `window_people` - 2 of their relatives in the block, the people related
    to both first, then by the sum of their expected kinship with $i$ and $j$ under the current
@@ -261,7 +263,8 @@ def _individuals(L2):
 def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                           max_uncertain=DEFAULT_MAX_UNCERTAIN,
                           window_people=DEFAULT_WINDOW_PEOPLE, cousin_fallback=True,
-                          eps_cousin=DEFAULT_EPS_COUSIN, rounds=1, individuals=None,
+                          eps_cousin=DEFAULT_EPS_COUSIN, fallback_evidence='flat', rounds=1,
+                          individuals=None,
                           block_time_limit=20.0, window_time_limit=5.0, procs=1,
                           keep_partitions=True, verbose=False, depth=Sl.DEFAULT_DEPTH,
                           min_gap=Sl.DEFAULT_MIN_GAP, **search_kw):
@@ -274,6 +277,9 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
     window_people    people per window (default 8)
     cousin_fallback  take cousin-level pairs out of blocks over budget (default True);
                      eps_cousin  their largest posterior on a type of degree 0 to 2
+    fallback_evidence  'flat' (default): in the pieces and windows, a cousin-level pair's
+                     likelihood is flat (it neither rewards nor penalizes any pedigree);
+                     'keep': its layer-1 likelihood is scored as usual
     rounds           1 (default): no decimation; r > 1: r - 1 rounds of decimation
     individuals      the individuals table L2 was built from (only for rounds > 1; default
                      rebuilt from L2's sex and birth years)
@@ -312,12 +318,17 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                                                 default=0))}
         to_window = [(cur_L2, b, rows_by.get(b, [])) for b in large]
         fallback = set()
+        res_sub = cur_res                  # what the pieces and windows are scored with
         if cousin_fallback and large:
             unc_large = np.concatenate([cur_L2.blocks[b].uncertain for b in large])
             drop = _cousin_level(res, cur_res.post, unc_large, eps_cousin)
             method[drop] = _FALLBACK
             post[drop] = cur_res.post[drop]
             fallback = set(drop.tolist())
+            if fallback_evidence == 'flat' and drop.size:
+                ll = cur_res.loglik.copy()
+                ll[drop] = 0.0
+                res_sub = replace(cur_res, loglik=ll)
             L2c = cur_L2.reblock(np.setdiff1d(cur_L2.uncertain, drop))
             rows_c = Se._block_rows(L2c, cur_res)
             people = np.zeros(cur_L2.n, dtype=bool)
@@ -325,14 +336,16 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                 people[cur_L2.blocks[b].rows] = True
             sub = [blk.block for blk in L2c.blocks if people[blk.rows[0]]
                    and (blk.uncertain.size or rows_c.get(blk.block))]
-            small += [(L2c, b, rows_c.get(b, [])) for b in sub
-                      if _within(L2c, b, max_people, max_uncertain)]
+            pieces_small = [(L2c, b, rows_c.get(b, [])) for b in sub
+                            if _within(L2c, b, max_people, max_uncertain)]
             to_window = [(L2c, b, rows_c.get(b, [])) for b in sub
                          if not _within(L2c, b, max_people, max_uncertain)]
             st.update({'fallback_pairs': int(drop.size), 'pieces': len(sub),
                        'pieces_over_budget': len(to_window),
                        'pieces_over_budget_people_max': int(max(
                            (L2c.blocks[b].reps.size for _, b, _ in to_window), default=0))})
+        else:
+            pieces_small = []
         # windows
         jobs, targets_of = [], {}
         t_plan = time.perf_counter()
@@ -346,13 +359,17 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                                     window_people, depth, min_gap)
             for wid, trs in plan:
                 key = ('w', rnd, len(jobs))
-                _JOBS[key] = (W, cur_res, wid, W.rows[wid], kw_win)
+                _JOBS[key] = (W, res_sub, wid, W.rows[wid], kw_win)
                 jobs.append(('window', key))
                 targets_of[key] = trs
         st['seconds_plan_windows'] = time.perf_counter() - t_plan
         for (L2x, b, rows) in small:
             key = ('b', rnd, len(jobs))
             _JOBS[key] = (L2x, cur_res, b, rows, kw_block)
+            jobs.append(('block', key))
+        for (L2x, b, rows) in pieces_small:
+            key = ('b', rnd, len(jobs))
+            _JOBS[key] = (L2x, res_sub, b, rows, kw_block)
             jobs.append(('block', key))
         jobs.sort(key=lambda j: -len(_JOBS[j[1]][3]))      # the most pairs first
         try:
@@ -405,6 +422,7 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                        params={'max_people': max_people, 'max_uncertain': max_uncertain,
                                'window_people': window_people,
                                'cousin_fallback': cousin_fallback, 'eps_cousin': eps_cousin,
+                               'fallback_evidence': fallback_evidence,
                                'rounds': rounds, 'block_time_limit': block_time_limit,
                                'window_time_limit': window_time_limit,
                                'seconds': time.perf_counter() - t_all,

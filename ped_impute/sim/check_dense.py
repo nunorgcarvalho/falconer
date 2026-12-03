@@ -170,6 +170,7 @@ def stage_run(args):
         D3 = Dn.infer_pedigrees_dense(
             L2, res, max_people=args.max_people, max_uncertain=args.max_uncertain,
             window_people=args.window_people, cousin_fallback=not args.no_fallback,
+            fallback_evidence=args.fallback_evidence,
             rounds=args.rounds, block_time_limit=args.time_limit,
             window_time_limit=args.window_time_limit, procs=args.procs,
             keep_partitions=False, verbose=True, individuals=c['inp'].individuals)
@@ -238,6 +239,7 @@ def main(argv=None):
     r.add_argument('--max-uncertain', type=int, default=Dn.DEFAULT_MAX_UNCERTAIN)
     r.add_argument('--rounds', type=int, default=1)
     r.add_argument('--no-fallback', action='store_true')
+    r.add_argument('--fallback-evidence', choices=['flat', 'keep'], default='flat')
     r.add_argument('--plain-max-people', type=int, default=10 ** 9,
                    help='plain mode: larger blocks keep layer 1 (the search setup is '
                         'quadratic in a block\'s people)')

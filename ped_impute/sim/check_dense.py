@@ -75,7 +75,11 @@ def stage_profile(args):
         sel = [b for b in blocks if lo <= b.reps.size <= hi]
         if not sel:
             continue
-        if lo > args.max_people:            # counted, not searched
+        if any(b.reps.size > args.max_people for b in sel):     # counted, not searched
+            searched = [b for b in sel if b.reps.size <= args.max_people]
+            if searched:                    # the class straddles the cap: profile the rest
+                print('class %d-%s: %d blocks under the cap are not profiled'
+                      % (lo, hi, len(searched)), flush=True)
             out['classes'].append({'people': '%d-%s' % (lo, hi if hi < 10 ** 9 else 'max'),
                                    'n_blocks': len(sel),
                                    'people_total': int(sum(b.reps.size for b in sel)),

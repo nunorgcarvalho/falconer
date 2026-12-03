@@ -144,33 +144,30 @@ class SniparLin(Snipar):
 
     def _prior(self, plan, block):
         """The `ParentPrior` of the block's core SNPs, families in the core's order:
-        Hardy-Weinberg at the run's frequency, and the relatives' tilted message for the
-        targets that have relatives (a joint 3x3 law for couples with no genotyped parent, the
-        missing parent's law in one-parent families)."""
+        Hardy-Weinberg at the run's frequency on both sides (shared by every family), and a
+        joint 3x3 law for the couples with relatives: the relatives' tilted message over
+        (G_M, G_F) with no genotyped parent; in a one-parent family the genotyped side's
+        Hardy-Weinberg law times the missing parent's message (conditioned on the parent's call
+        it is that message; where her call is missing the no-parent branch reads both sides).
+        Memory: 9 floats per SNP for each couple with relatives only."""
         from .._snipar_lik import ParentPrior, hwe
         st = plan.state
         mu = np.asarray(block.mu, dtype=np.float64)
         mu = np.where(np.isfinite(mu), mu, 1.0)              # invalid SNPs: NaN in the output
-        n, b = st.lin.n, mu.size
-        H = hwe(0.5 * mu)                                    # (b, 3)
-        mother = np.broadcast_to(H, (n, b, 3)).copy()
-        father = mother.copy()
-        joint = jrows = None
-        if st.rel_t.size:
-            g = np.asarray(block.g)[st.msg_loc][:, block.core].astype(np.float64)
-            pr = st.mp.priors(g, mu, targets=st.rel_t)
-            fam = st.fam_of_t[st.rel_t]
-            ip = np.flatnonzero(pr.kind == 'pair')
-            if ip.size:
-                joint, jrows = pr.pair[ip], fam[ip]
-                mother[jrows], father[jrows] = joint.sum(-1), joint.sum(-2)
-            isg = np.flatnonzero(pr.kind == 'single')
-            if isg.size:
-                fm = pr.free_side[isg] == 0
-                mother[fam[isg[fm]]] = pr.single[isg[fm]]
-                father[fam[isg[~fm]]] = pr.single[isg[~fm]]
-        return ParentPrior(mother, father, joint=joint,
-                           joint_rows=None if joint is None else jrows)
+        H = hwe(0.5 * mu)[None]                              # (1, b, 3)
+        if not st.rel_t.size:
+            return ParentPrior(H, H)
+        g = np.asarray(block.g)[st.msg_loc][:, block.core].astype(np.float64)
+        pr = st.mp.priors(g, mu, targets=st.rel_t)
+        joint = np.where(np.isnan(pr.pair), 0.0, pr.pair)    # (t_rel, b, 3, 3)
+        isg = np.flatnonzero(pr.kind == 'single')
+        if isg.size:
+            fm = pr.free_side[isg] == 0                      # the mother is the missing parent
+            q = pr.single[isg]                               # (k, b, 3)
+            joint[isg] = np.where(fm[:, None, None, None],
+                                  q[:, :, :, None] * H[0][None, :, None, :],
+                                  H[0][None, :, :, None] * q[:, :, None, :])
+        return ParentPrior(H, H, joint=joint, joint_rows=st.fam_of_t[st.rel_t])
 
     def impute_block(self, plan, block):
         from .._snipar_lik import block_posterior

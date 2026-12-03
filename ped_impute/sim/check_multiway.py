@@ -13,7 +13,10 @@ prepare   simulate a population with popstatgensim, recruit a cohort, and build 
           population's parent arrays for the true pedigree of each block.
 run       per block (in parallel): the pairwise search at --search-delta, then the kept
           hypotheses re-weighted by each variant (`multiway.rescore_block`, trimmed to delta
-          log 1000): 'pairwise' (no term), 'all', and each term alone; plus B3's layer 3 as it
+          log 1000): 'pairwise' (no term), 'all' (the terms of C2 and C3: side, overlap,
+          sibship, hap), each term alone, the two single-relative phase terms with the side
+          term ('side_hap', 'side_hapseq') and 'all_hapseq' (the default terms,
+          `multiway.DEFAULT_TERMS`); plus B3's layer 3 as it
           is ('layer3', `search.search_block` at the default delta) for the reference and the
           cost.  For every block the true pedigree is built from the population
           (`slots.Partition.from_parents`) and read with the same code as the hypotheses
@@ -72,11 +75,21 @@ from falconer.ped_impute import slots as Sl            # noqa: E402
 from falconer.ped_impute import types as T             # noqa: E402
 from falconer.ped_impute import validate as V          # noqa: E402
 
-VARIANTS = ('layer3', 'pairwise', 'all', 'side', 'overlap', 'sibship')
-WEIGHTS = {'pairwise': None, 'all': {},
-           'side': {'overlap': 0.0, 'sibship': 0.0},
-           'overlap': {'side': 0.0, 'sibship': 0.0},
-           'sibship': {'side': 0.0, 'overlap': 0.0}}
+VARIANTS = ('layer3', 'pairwise', 'all', 'all_nohap', 'side', 'overlap', 'sibship', 'hap',
+            'hapseq', 'side_hap', 'side_hapseq', 'all_hapseq')
+_OFF = {t: 0.0 for t in MW.TERMS}
+WEIGHTS = {'pairwise': None,
+           'all': dict(_OFF, side=1.0, overlap=1.0, sibship=1.0, hap=1.0),   # tasks C2 + C3
+           'all_nohap': dict(_OFF, side=1.0, overlap=1.0, sibship=1.0),     # the terms of C2
+           'side': dict(_OFF, side=1.0), 'overlap': dict(_OFF, overlap=1.0),
+           'sibship': dict(_OFF, sibship=1.0), 'hap': dict(_OFF, hap=1.0),
+           'hapseq': dict(_OFF, hapseq=1.0),
+           'side_hap': dict(_OFF, side=1.0, hap=1.0),
+           'side_hapseq': dict(_OFF, side=1.0, hapseq=1.0),
+           'all_hapseq': dict(_OFF, side=1.0, overlap=1.0, sibship=1.0, hapseq=1.0)}
+# unoriented second-degree classes (task C3): raw type codes of half-siblings, grandparent and
+# grandchild, aunt/uncle and niece/nephew
+CLASS3 = {'HS': ('u1v1a1',), 'GP': ('u2v0a1', 'u0v2a1'), 'AV': ('u2v1a2', 'u1v2a2')}
 DIST = 'D'
 
 
@@ -380,10 +393,24 @@ def stage_run(args):
     with open(os.path.join(args.out, 'cache.pkl'), 'rb') as f:
         c = pickle.load(f)
     res, L2, inp = c['res'], c['L2'], c['inp']
-    params = MW.MultiwayParams(switch_per_cm=args.model_switch_per_cm)
-    idx = G.SegmentIndex(inp)
+    auto = args.model_switch_per_cm == 'auto'
+    params = MW.MultiwayParams(terms=MW.TERMS,
+                               switch_per_cm=0.0 if auto else float(args.model_switch_per_cm))
+    seg = inp.segments
+    if args.extra_switch_per_cm > 0:        # more phase errors on top of the prepared ones
+        seg = G.randomize_phase(seg, seed=args.seed + 31,
+                                switch_per_cm=args.extra_switch_per_cm,
+                                chrom_cm=c['chrom_cm'], min_cm=c['args']['min_cm'])
+        log('extra switch errors at %g per cM: %d segments (was %d)' % (
+            args.extra_switch_per_cm, len(seg['id1']), len(inp.segments['id1'])))
+    idx = G.SegmentIndex(seg)
     mw = MW.Multiway(idx, inp.individuals['iid'], params, min_cm=c['args']['min_cm'],
                      genome_cm=c['genome_cm'])
+    sw_info = None
+    if auto:                                # the rate from the cohort's parent-offspring pairs
+        mw, sw_info = MW.resolve_switch_rate(mw, res)
+        params = mw.params
+        log('switch rate (auto): %s' % (sw_info,))
     rows = Se._block_rows(L2, res)
     blocks = [b.block for b in L2.blocks if b.uncertain.size or rows.get(b.block)]
     if args.max_people:
@@ -448,7 +475,7 @@ def stage_run(args):
                                      'config')} for o in outs]
     with open(os.path.join(args.out, 'blocks.json'), 'w') as f:
         json.dump({'wall_seconds': wall, 'procs': args.procs, 'args': vars(args),
-                   'multiway_params': dict(vars(params)), 'phased': mw.phased,
+                   'multiway_params': dict(vars(params)), 'switch_rate': sw_info, 'phased': mw.phased,
                    'blocks': blocks_out}, f, indent=0, default=float)
     log('wrote rows.npz (%d rows), triples.npz (%d), blocks.json' % (rows_arr.size,
                                                                      len(T_same)))
@@ -475,6 +502,34 @@ def _within(P, Y, codes, d):
             'log_score': float(np.log(np.clip(Q[k, y], 1e-300, 1)).mean()),
             'brier': float(((Q - onehot) ** 2).sum(axis=1).mean()),
             'p_degree': float(mass.mean())}
+
+
+def _by_class(P, Y, codes):
+    """Second-degree rows by the true unoriented class (CLASS3): the top-1 within degree 2 of
+    the class (posterior mass summed over its orientations) and the mean probability of the
+    class, per class and over all three (accuracy: the class with most mass is the true one)."""
+    deg = T.degree_array(codes)
+    cols = np.flatnonzero(deg == 2)
+    col = {c: q for q, c in enumerate(codes)}
+    grp = {g: [col[c] for c in cs if c in col] for g, cs in CLASS3.items()}
+    m = np.isin(Y, cols)
+    Q = P[m][:, cols]
+    Q = Q / np.maximum(Q.sum(axis=1, keepdims=True), 1e-300)
+    pos = {int(c): q for q, c in enumerate(cols)}
+    M3 = np.stack([Q[:, [pos[c] for c in grp[g] if c in pos]].sum(axis=1) for g in CLASS3], 1)
+    true = np.array([[g for g, cs in grp.items() if int(y) in cs][0] if any(
+        int(y) in cs for cs in grp.values()) else '' for y in Y[m]])
+    out = {}
+    for q, g in enumerate(CLASS3):
+        k = true == g
+        if k.any():
+            out[g] = {'n': int(k.sum()), 'accuracy': float((M3[k].argmax(axis=1) == q).mean()),
+                      'mean_p': float(M3[k, q].mean())}
+    k = true != ''
+    names = list(CLASS3)
+    out['all'] = {'n': int(k.sum()), 'accuracy': float(np.mean(
+        [names[a] == t for a, t in zip(M3[k].argmax(axis=1), true[k])]))} if k.any() else None
+    return out
 
 
 def _side_metrics(S3, same):
@@ -527,6 +582,7 @@ def stage_report(args):
                  'deg2': _within(Pv[ok], Y[ok], codes, 2),
                  'deg3': _within(Pv[ok], Y[ok], codes, 3)}
             sg = R['sib_group'] & ok
+            e['deg2_by_class'] = _by_class(Pv[ok], Y[ok], codes)
             e['deg2_sib_group'] = _within(Pv[sg], Y[sg], codes, 2)
             e['deg3_sib_group'] = _within(Pv[sg], Y[sg], codes, 3)
             for k in ('close',):
@@ -582,6 +638,18 @@ def stage_report(args):
                              g(e['side_unrelated_relatives'], 'log_score'),
                              g(e['side_unrelated_relatives'], 'n', '%d'),
                              e['config']['mean_p_true']))
+        lines.append('second-degree class (unoriented), accuracy / mean P of the true class '
+                     '(n per class: %s)\n' % ', '.join('%s %d' % (g, v['n']) for g, v in
+                                                       out['pairwise']['deg2_by_class'].items()
+                                                       if g != 'all' and v))
+        lines.append('| variant | HS | GP | AV | all |')
+        lines.append('|---|---|---|---|---|')
+        for v in VARIANTS:
+            bc = out[v]['deg2_by_class']
+            lines.append('| %s | %s |' % (v, ' | '.join(
+                ('%.3f / %.3f' % (bc[g]['accuracy'], bc[g]['mean_p'])) if bc.get(g) else '-'
+                for g in CLASS3) + ' | ' + (('%.3f' % bc['all']['accuracy']) if bc.get('all')
+                                            else '-')))
         lines.append('')
     with open(os.path.join(args.out, 'report.md'), 'w') as f:
         f.write('\n'.join(lines) + '\n')
@@ -617,8 +685,11 @@ def main(argv=None):
     p.add_argument('--time-limit', type=float, default=20.0)
     p.add_argument('--search-delta', type=float, default=MW.DEFAULT_SEARCH_DELTA)
     p.add_argument('--max-people', type=int, default=0)
-    p.add_argument('--model-switch-per-cm', type=float, default=0.0,
-                   help='the side model\'s switch rate (the data\'s is set in prepare)')
+    p.add_argument('--extra-switch-per-cm', type=float, default=0.0,
+                   help='re-randomize the prepared segments with this extra switch-error rate')
+    p.add_argument('--seed', type=int, default=1)
+    p.add_argument('--model-switch-per-cm', default='0',
+                   help='the model\'s switch rate, or auto (the data\'s is set in prepare)')
     p = sub.add_parser('report')
     p.add_argument('--runs', nargs='+', required=True)
     p.add_argument('--out', required=True)

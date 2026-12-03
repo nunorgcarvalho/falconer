@@ -544,7 +544,11 @@ def test_per_parent_values_and_status_by_configuration():
     i0, i1 = np.searchsorted(res.individuals, s2)
     assert res.target[i0] == res.target[i1] and np.array_equal(res.par_sum[i0], res.par_sum[i1],
                                                                equal_nan=True)
-    assert res.n_targets == 190 + 1 and np.isnan(res.theta).all() and np.isnan(res.tau2).all()
+    # accuracies from the posterior variance after the pass (the uncovered target stays NaN)
+    cov = np.unique(res.target[res.source != ''])
+    assert res.n_targets == 190 + 1 and np.isfinite(res.theta[cov]).all()
+    assert np.allclose(res.tau2[cov], res.pcov.diagonal()[cov])
+    assert np.isnan(res.theta[res.n_targets - 1])
     assert res.target_ids[res.target[i0]].startswith('c')
 
 
@@ -664,7 +668,7 @@ def test_lazy_import_names_the_fork():
         else:
             raise AssertionError('no ImportError')
         assert 'snipar.imputation.arrays' in msg and 'github.com/nunorgcarvalho/snipar' in msg
-        assert "branch 'arrays'" in msg and '@30dcacee5a4b51dec7b8f686daafd357ad0ddd06' in msg
+        assert "branch 'arrays'" in msg and '@460b8847030f7bdf01f1f68b9260f33fe2556250' in msg
         # through a run, before any work: the fork is needed as soon as a plan is made for it
         sim = simulate(1, n_chr=1, m_chr=20, n_sib2=3, n_sib3=0, n_po1=3, n_po2=0, n_trio=0,
                        n_single=0)

@@ -56,9 +56,11 @@ couple $\tau^2_{\rm self}=\tfrac14$, so $\theta^\perp=2\theta-1$, glaive's formu
 
 Equal-weight `lin_*` ([linear.md](linear.md)) is not a BLUP. Its `tau2` is its mean squared
 error, and its $\theta$ is $1-\mathrm{MSE}/\mathrm{Var}(T)$, which is not a squared correlation and
-can be near zero. snipar is nonlinear: its $\theta$, $\theta^\perp$ and $\tau^2$ are NaN, but its
-`pcov` holds each family's posterior variance averaged over SNPs, the same correction for
-$R_{pp}$ ([snipar.md](snipar.md), "Posterior variance").
+can be near zero. snipar and snipar_lin are nonlinear: their `pcov` holds each family's posterior
+variance averaged over SNPs, the same correction for $R_{pp}$ ([snipar.md](snipar.md), "Posterior
+variance"), and their $\tau^2$ is that average, with $\theta$ and $\theta^\perp$ from it, so every
+method's accuracies are on one scale (`best` included; a proband whose SNPs two methods share
+gets the SNP average).
 
 ### Berkson versus classical error
 
@@ -89,7 +91,9 @@ it renormalizes over the members called at each SNP.
 | `glaive` | [gaussian.md](gaussian.md) | every genotyped relative within the degree cap | kinship model, a known pedigree (or pedImpute's moments) |
 | `snipar` | [snipar.md](snipar.md) | genotyped sibs and/or one parent, with IBD | Mendelian transmission, HWE at the pooled frequency |
 | `snipar_pc` | [snipar_pc.md](snipar_pc.md) | as snipar | as snipar, with ancestry-specific frequencies |
-| `best` | [best.md](best.md) | the first method that covers each proband | those of the method that served it |
+| `snipar_lin` | [snipar_lin.md](snipar_lin.md) | as snipar, plus the latent parents' other genotyped relatives | snipar's likelihood; a tempered Gaussian (kinship-model) prior from the relatives |
+| `best` | [best.md](best.md) | per SNP and allele: the children (snipar_lin), relatives, frequencies | those of the method that served it |
+| `best_proband` | [best.md](best.md) | the first method that covers each proband (snipar in snipar_lin's slot) | those of the method that served it |
 
 Inputs from pedImpute (expected or realized kinship, mixtures over pedigrees, soft pair
 membership) are in [pedimpute_input.md](pedimpute_input.md); dense biobank cohorts in
@@ -100,7 +104,9 @@ membership) are in [pedimpute_input.md](pedimpute_input.md); dense biobank cohor
 - Simulations and known pedigrees: `glaive` (or `best`). It uses every relative and returns
   $\theta^\perp$ per relationship class.
 - Sibships and one-parent families with IBD: `snipar` uses locus-specific IBD sharing, which a
-  linear method cannot. It covers only those two configurations, so run it inside `best`.
+  linear method cannot; `snipar_lin` adds the parents' other genotyped relatives for the alleles
+  the children do not reveal. They cover only those two configurations, so run them inside
+  `best` (which uses `snipar_lin`).
 - Reproducing h2est: the `lin_*` keys with `weights=equal`. With BLUP weights (the default)
   they are glaive restricted to a degree class.
 - Pair tables without a pedigree (pedImpute's output): `glaive` or BLUP `lin_*` on

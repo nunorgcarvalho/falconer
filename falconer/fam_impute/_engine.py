@@ -73,16 +73,20 @@ class Block:
              the run's sites `sl` (a slice or index array into the sites): for whole-run work
              such as inferring IBD
     per_parent  True when the run wants per-parent values: return (par_sum, mother, father)
-             instead of par_sum alone, each (b, n_targets), NaN where not defined"""
+             instead of par_sum alone, each (b, n_targets), NaN where not defined
+    betas    (b, k) float64 effects of the block's own SNPs when the run streams genetic
+             values (`impute(betas=)`), else None: a block method with `pcov_sums` adds its
+             per-cell error variances of the genetic values ('gv', 'gv_nan')"""
 
     def __init__(self, pos, cols, rows, g, mu, ext=None, ext_cols=None, ext_mu=None, run=None,
-                 chrom=None, invalid=None, read=None, per_parent=False):
+                 chrom=None, invalid=None, read=None, per_parent=False, betas=None):
         self.pos, self.cols, self.rows, self.g, self.mu = pos, cols, rows, g, mu
         self.ext = pos if ext is None else ext
         self.ext_cols = cols if ext_cols is None else ext_cols
         self.ext_mu = mu if ext_mu is None else ext_mu
         self.core = slice(pos.start - self.ext.start, pos.stop - self.ext.start)
         self.run, self.chrom, self.read, self.per_parent = run, chrom, read, per_parent
+        self.betas = betas
         self.invalid = np.zeros(len(cols), dtype=bool) if invalid is None else invalid
 
 
@@ -270,6 +274,50 @@ def _assemble_pcov(items, offsets, aux, aux_rel, n_extra, n_unc, R_s, R_f, R_d, 
                 if d1 != d2:
                     P[d1, d2] = P[d2, d1] = (v + min(f1, f2)) / n
     return P.tocsr()
+
+
+def _block_accuracy(fam, pp, target, isblk, null_t, pcov, theta, theta_perp, tau2):
+    r"""Accuracies of the targets served by a block method, from the posterior variances of the
+    pass (in place): $\tau^2_t=P_{tt}$, the SNP average of the per-cell posterior variance of
+    the mean parent ($\sigma^2$ units, `_assemble_pcov`, including a cascade's filled cells),
+    $\theta_t=1-\tau^2_t/\mathrm{Var}(T_t)$ and $\theta^\perp_t=1-\tau^2_t/\tau^2_{\rm self}$
+    with the moments of the target's couple (`parent_moments`), as a linear plan reports them.
+    Targets without a variance (a block plan with `pcov=false`) stay NaN."""
+    from ._plan import parent_moments, accuracy
+    sel = np.flatnonzero(isblk & (target >= 0) & (target != null_t))
+    if not sel.size:
+        return
+    cols, first = np.unique(target[sel], return_index=True)
+    i = sel[first]
+    d = np.asarray(pcov.diagonal(), dtype=np.float64)[cols]
+    var_t, tau2_self, _ = parent_moments(fam, pp.mother[i], pp.father[i])
+    th, tp = accuracy(d, var_t, tau2_self)
+    tau2[cols], theta[cols], theta_perp[cols] = d, th, tp
+
+
+def _block_gv_var(var, items, offsets, aux, aux_rel, R_s, R_f, R_d, fill_gv):
+    r"""Error variances of the imputed genetic values of block-method targets (in place in
+    `var`, (t_total, k)): $\sum_j\beta_j^2V_{tj}$ over the cells the method imputed (its
+    per-cell posterior variance of the parental sum, `pcov_sums['gv']`), plus on its NaN cells
+    the fallback's $\tau^2$ where a cascade filled them and the prior 1/2 elsewhere, times
+    $\beta_j^2\,4\sigma_j^2$.  Loci in linkage equilibrium, as for linear methods (`_gv`).
+    Returns the labels of the block methods that reported."""
+    fb = np.full(sum(p.n_targets for _, _, p in aux), np.nan)
+    for (mth, pos, p), a0 in zip(aux, aux_rel):
+        fb[a0:a0 + p.n_targets] = _plan_pdiag(p)
+    done = []
+    for (mth, sel, p), o in zip(items, offsets):
+        s = getattr(p, 'pcov_sums', None) if p.kind == 'block' else None
+        if s is None or 'gv' not in s:
+            continue
+        g, gn = np.asarray(s['gv']), np.asarray(s['gv_nan'])
+        var[o:o + p.n_targets] = g + 0.5 * gn
+        for r in np.flatnonzero((R_s >= o) & (R_s < o + p.n_targets)):
+            loc = int(R_s[r]) - o
+            f = fill_gv[r]
+            var[int(R_d[r])] = g[loc] + f * fb[int(R_f[r])] + 0.5 * (gn[loc] - f)
+        done.append(mth.label)
+    return done
 
 
 def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None, ibd=None):
@@ -537,6 +585,8 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     need2 = any(g[0].mode == 'renormalized' or any(p.count_filled for p in g[0].plans)
                 or g[0].mz is not None for g in groups)
     fill_cnt = np.zeros(R_s.size, dtype=np.int64)         # SNP cells each rule filled
+    fill_gv = (np.zeros((R_s.size, gvacc.k)) if gvacc is not None
+               else None)                                 # their sum of beta^2 4 sigma^2
     ext_s, ext_d = R_s[R_d != R_s], R_d[R_d != R_s]
     # the fused kernel (FI-10) applies a packed, uniform-mean group straight from the 2-bit
     # genotypes; the NumPy path below is its reference and the fallback
@@ -631,7 +681,8 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             blkobj = Block(sl, cols, p.rows, G.T, mub, ext=esl, ext_cols=ecols,
                            ext_mu=mu.mu_block(esl), run=slice(c0, c1),
                            chrom=None if chrom_lab is None else str(chrom_lab[sites[c0]]),
-                           invalid=mu.invalid[sl], read=read, per_parent=Mo is not None)
+                           invalid=mu.invalid[sl], read=read, per_parent=Mo is not None,
+                           betas=None if gvacc is None else gvacc.B[sl])
             out_b = mth.impute_block(p, blkobj)
             if isinstance(out_b, tuple):
                 res_b = np.asarray(out_b[0], dtype=np.float32)
@@ -652,7 +703,11 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             Ys, Yf = Y[:, R_s], Y[:, t_total + R_f]
             nanm = np.isnan(Ys)
             Y[:, R_d] = np.where(nanm, Yf, Ys)
-            fill_cnt += (nanm & ~np.isnan(Yf) & ~inv[:, None]).sum(axis=0)
+            hitf = nanm & ~np.isnan(Yf) & ~inv[:, None]
+            fill_cnt += hitf.sum(axis=0)
+            if fill_gv is not None and hitf.any():
+                w4 = 4.0 * mub * (1.0 - mub / 2.0)                    # 4 sigma^2 = 4 * 2p(1-p)
+                fill_gv += hitf.T.astype(np.float64) @ (gvacc.B[sl] ** 2 * w4[:, None])
             if Mo is not None and ext_s.size:
                 Mo[ext_d, sl], Fa[ext_d, sl] = Mo[ext_s, sl], Fa[ext_s, sl]
         if inv.any():
@@ -675,9 +730,9 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     timing.update(decode=t_dec, apply=t_app, write=t_wr, total=time.time() - t_start)
 
     # mixed probands: those whose block-method target had NaN SNPs filled by a fallback.  Their
-    # estimate belongs to neither method: `source` reads 'snipar+glaive', theta stays NaN (a block
-    # method has none) and pcov averages the two methods' variances over the SNPs
-    # (`_assemble_pcov`)
+    # estimate belongs to neither method: `source` reads 'snipar+glaive', pcov averages the two
+    # methods' variances over the SNPs (`_assemble_pcov`) and theta, theta_perp and tau2 follow
+    # from that average (`_block_accuracy`)
     cascade_fill = {}
     if R_s.size:
         mixed_rule = fill_cnt > 0
@@ -706,6 +761,7 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     if want_pcov:
         pcov = _assemble_pcov(items, offsets, aux, aux_rel, n_extra, n_unc, R_s, R_f, R_d,
                               fill_cnt)
+        _block_accuracy(fam, pp, target, isblk, null_t, pcov, theta, theta_perp, tau2)
 
     gv = gv_var = None
     if gvacc is not None:
@@ -714,6 +770,8 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             if o < t_total:
                 tscale[o:o + p.n_targets] = p.scale
         gv_t, var_t, n_nan = gvacc.finish(tau2, tscale, null_t)
+        gv_blk = _block_gv_var(var_t, items, offsets, aux, aux_rel, R_s, R_f, R_d,
+                               fill_gv if fill_gv is not None else np.zeros((R_s.size, gvacc.k)))
         gv, gv_var = gv_t[target], var_t[target]
         if n_unc:
             gv_var[target == null_t] = np.nan
@@ -731,7 +789,7 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     if gvacc is not None:
         diag['gv'] = {'k': gvacc.k, 'n_sites_used': int(gvacc.valid.sum()), 'vg': gvacc.vg.tolist(),
                       'mu_gv': gvacc.mu_gv.tolist(), 'streamed': True, 'store': bool(store),
-                      'gv_var_methods': [mth.label for mth, _, o in lin if o < t_total]}
+                      'gv_var_methods': [mth.label for mth, _, o in lin if o < t_total] + gv_blk}
     for mth, _, p in items:
         if p.diagnostics:
             diag[mth.label] = p.diagnostics

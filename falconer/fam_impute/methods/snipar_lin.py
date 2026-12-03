@@ -1,0 +1,207 @@
+r"""`snipar_lin`: snipar's posterior with a prior from the latent parents' other genotyped relatives
+(the snipar+glaive hybrid; design notes/fam_impute/hybrid_design.md, decisions D-0062, D-0065;
+task HB-3).
+
+At one locus the genotyped children of a nuclear family are independent of the relatives outside
+it given the two parents' genotypes, so the posterior of the latent parents factorizes:
+$$\Pr(G_M,G_F\mid D_{\rm sib},D_{\rm rel})\ \propto\ L(G_M,G_F)\,\pi(G_M,G_F),$$
+with $L$ snipar's likelihood of what its core uses (the children's genotypes, their IBD states,
+a genotyped parent, shared haplotypes in phased mode) and $\pi$ the relatives' prior.  snipar is
+the case $\pi=\mathrm{HWE}(f)^{\otimes2}$.  `snipar_lin` keeps $L$ and replaces $\pi$ with the
+damped tilt of glaive's relatives-only BLUP of each latent parent (the "lin" part: linear
+prediction from relatives).  So, SNP by SNP and allele by allele:
+
+* alleles the genotyped children reveal come from snipar exactly (where $L$ pins an allele the
+  prior cannot move it);
+* alleles they do not reveal (an IBD2 locus, a one-child family, no usable IBD) follow the
+  relatives' prior, given the revealed ones;
+* with no eligible relative the prior is Hardy-Weinberg and the value is snipar's.
+
+The pieces: `_messages.message_plan` (HB-2) builds the relatives' messages once per run (a
+genotyped child and her descendants are never relatives: they are in $L$ already);
+`_snipar_lik.block_posterior` (HB-1) contracts snipar's pair likelihoods with the prior, branch by
+branch as the core does (pair lists of one IBD state averaged, self pairs, backup, phased
+branches with parent-of-origin sums, Mendelian checks).  The fork's core still runs on every
+block: it infers IBD (`ibd='infer'`), and a couple with no eligible relative keeps the core's
+value cell for cell (the posterior equals it there; `diagnostics['pcov']['mismatch_cells']`
+counts any cell where the two differ).
+
+Coverage, run inputs and the per-SNP semantics are snipar's (`methods/snipar.py`): a one-parent
+family, or two or more genotyped sibs with no genotyped parent (with IBD in the run).  A lone
+child with no genotyped parent is not covered (decision D-0062: glaive serves it; the Gaussian
+prior gains nothing over glaive there, design 6.2).
+
+Parameters (`snipar_lin:kappa=0.8,degree=3`):
+  backup        the no-IBD branch (default True, D-0062): with the relatives' prior it is the
+                exact single-locus posterior given the children and the relatives
+  kappa         tempering of the Gaussian message (default 0.8, design 2.4)
+  degree        relatives within this degree of a latent parent enter the message (default 3;
+                'none': the pedigree component)
+  form          'covariance' (default, any family input) or 'precision' (a pedigree known as
+                a whole; `_messages`)
+  max_relatives cap on one couple's conditioning set (default 200)
+  missing       'exact' (default): a relative whose call is missing at a SNP is left out of
+                the message there; 'fill': her call is the mean 2p (glaive's convention)
+  phased, half_window, ibd_threshold, pcov   as `snipar`
+`mate_freqs` does not exist here: a one-parent family's missing parent gets her own prior.
+
+Outputs.  `par_sum` (the posterior mean of the parental sum), per-parent values from the
+posterior's two margins (side-specific: $E[G_M]\neq E[G_F]$ once the sides' priors differ;
+mother + father = par_sum), `pcov` (the SNP average of the per-cell posterior variance of the
+mean parent, as snipar's), and, from it, `tau2`, `theta` and `theta_perp` per target (the
+engine fills them for every block method after the pass), and `gv_var` per cell.
+`diagnostics['snipar_lin']['relatives']`: per target the messages' $R^2$ of each side
+(`r2`, NaN for a genotyped side) and the number of relatives used (`n_relatives`), with counts.
+
+Approximations (design 2.3): the prior is Gaussian (tempered), kinship-mode (expected kinship,
+no local IBD with the relatives), Hardy-Weinberg base at the run's pooled frequency.  In a
+one-parent family, at a SNP where the genotyped parent's call is missing, the core falls back to
+the no-parent branch; her side's prior there is Hardy-Weinberg (her own relatives are not in
+the message), the missing parent's is her message.
+"""
+import numpy as np
+
+from .._registry import register
+from .snipar import Snipar, _bool
+
+_R2_EPS = 1e-12                  # a side whose message explains less than this has no relatives
+
+
+def _degree(s):
+    v = str(s).strip().lower()
+    return None if v in ('none', 'all') else int(v)
+
+
+def _choice(*opts):
+    def conv(s):
+        v = str(s).strip().lower()
+        if v not in opts:
+            raise ValueError('expected one of %s, got %r' % (opts, s))
+        return v
+    return conv
+
+
+def _relatives(mp):
+    """(r2 (t, 2), n_relatives (t,), informative (t,) bool) of a message plan; for a mixture of
+    pedigrees the largest over its members, and a side genotyped in a member (a point mass)
+    counts as informative."""
+    t = mp.n_targets
+    if hasattr(mp, 'members'):
+        r2 = np.full((t, 2), np.nan)
+        nrel = np.zeros(t)
+        info = np.zeros(t, dtype=bool)
+        for plan, w, tgt in mp.members:
+            r2[tgt] = np.fmax(r2[tgt], plan.r2)
+            nrel[tgt] = np.maximum(nrel[tgt], plan.n_relatives)
+            info[tgt] |= (np.nan_to_num(plan.r2) > _R2_EPS).any(axis=1)
+            info[tgt] |= (plan.side == 3).any(axis=1)                    # SIDE_OBSERVED
+        return r2, nrel, info
+    r2 = np.asarray(mp.r2, dtype=np.float64)
+    return r2, np.asarray(mp.n_relatives, dtype=np.float64), (np.nan_to_num(r2) > _R2_EPS).any(1)
+
+
+@register('snipar_lin')
+class SniparLin(Snipar):
+    params = {k: v for k, v in Snipar.params.items() if k != 'mate_freqs'}
+    params.update({'backup': (_bool, True), 'kappa': (float, 0.8), 'degree': (_degree, 3),
+                   'form': (_choice('covariance', 'precision'), 'covariance'),
+                   'max_relatives': (int, 200), 'missing': (_choice('exact', 'fill'), 'exact')})
+
+    # ---- the plan ----------------------------------------------------------------------------
+
+    def prepare(self, ctx):
+        from .._messages import message_plan
+        plan = super().prepare(ctx)
+        st, opt = plan.state, self.options
+        deg = opt['degree']
+        mp = message_plan(ctx.fam, st.couple_ids, form=opt['form'],
+                          degree=None if deg is None else int(deg),
+                          max_relatives=int(opt['max_relatives']), kappa=float(opt['kappa']),
+                          missing=opt['missing'])
+        r2, nrel, info = _relatives(mp)
+        st.mp = mp
+        st.rel_t = np.flatnonzero(info)                     # targets whose prior is not HWE
+        rows = np.union1d(st.rows, mp.rows).astype(np.int64)
+        st.core_loc = np.searchsorted(rows, st.rows)
+        st.msg_loc = np.searchsorted(rows, mp.rows)
+        plan.rows = rows
+        st.fam_of_t = None                                   # target -> core family, block 1
+        st.lin = None                                        # SniparFamilies, block 1
+        kinds = np.asarray(mp.kind)
+        plan.diagnostics['relatives'] = {
+            'n_targets': int(st.n_targets), 'n_with_relatives': int(st.rel_t.size),
+            'n_sides_with_relatives': int(np.sum(np.nan_to_num(r2) > _R2_EPS)),
+            'r2_mean': float(np.nanmean(r2[np.nan_to_num(r2) > _R2_EPS]))
+            if (np.nan_to_num(r2) > _R2_EPS).any() else float('nan'),
+            'kind': {k: int(np.sum(kinds == k)) for k in ('pair', 'single', 'none')},
+            'r2': r2, 'n_relatives': nrel, 'messages': mp.diagnostics}
+        plan.diagnostics.update({'kappa': float(opt['kappa']),
+                                 'degree': None if deg is None else int(deg),
+                                 'form': opt['form'], 'missing': opt['missing']})
+        return plan
+
+    # ---- one block -----------------------------------------------------------------------------
+
+    def _prior(self, plan, block):
+        """The `ParentPrior` of the block's core SNPs, families in the core's order:
+        Hardy-Weinberg at the run's frequency on both sides (shared by every family), and a
+        joint 3x3 law for the couples with relatives: the relatives' tilted message over
+        (G_M, G_F) with no genotyped parent; in a one-parent family the genotyped side's
+        Hardy-Weinberg law times the missing parent's message (conditioned on the parent's call
+        it is that message; where her call is missing the no-parent branch reads both sides).
+        Memory: 9 floats per SNP for each couple with relatives only."""
+        from .._snipar_lik import ParentPrior, hwe
+        st = plan.state
+        mu = np.asarray(block.mu, dtype=np.float64)
+        mu = np.where(np.isfinite(mu), mu, 1.0)              # invalid SNPs: NaN in the output
+        H = hwe(0.5 * mu)[None]                              # (1, b, 3)
+        if not st.rel_t.size:
+            return ParentPrior(H, H)
+        g = np.asarray(block.g)[st.msg_loc][:, block.core].astype(np.float64)
+        pr = st.mp.priors(g, mu, targets=st.rel_t)
+        joint = np.where(np.isnan(pr.pair), 0.0, pr.pair)    # (t_rel, b, 3, 3)
+        isg = np.flatnonzero(pr.kind == 'single')
+        if isg.size:
+            fm = pr.free_side[isg] == 0                      # the mother is the missing parent
+            q = pr.single[isg]                               # (k, b, 3)
+            joint[isg] = np.where(fm[:, None, None, None],
+                                  q[:, :, :, None] * H[0][None, :, None, :],
+                                  H[0][None, :, :, None] * q[:, :, None, :])
+        return ParentPrior(H, H, joint=joint, joint_rows=st.fam_of_t[st.rel_t])
+
+    def impute_block(self, plan, block):
+        from .._snipar_lik import block_posterior
+        from .._snipar_pcov import SniparFamilies, NAN_INT
+        st, opt = plan.state, plan.state.options
+        c = self._call_core(plan, block)
+        if st.lin is None:
+            st.lin = SniparFamilies(c.res['offspring'], c.res['parent'], st.iid)
+            st.fam_of_t = np.full(st.n_targets, -1, dtype=np.int64)
+            st.fam_of_t[st.fam_t] = np.arange(st.fam_t.size)
+            st.rel_f = np.zeros(st.fam_t.size, dtype=bool)
+            st.rel_f[st.fam_of_t[st.rel_t]] = True
+        if not st.rel_t.size and plan.pcov_sums is None:
+            # nobody has relatives and no variance is wanted: snipar with backup
+            if not block.per_parent:
+                return self._to_targets(plan, c.S)
+            return self._to_targets(plan, c.S, *self._per_parent(plan, c))
+        G8 = np.where((c.g >= 0) & (c.g <= 2), c.g, NAN_INT).astype(np.int8)
+        PH8 = None
+        if c.ph is not None:
+            pa = np.asarray(c.ph)
+            PH8 = np.where((pa >= 0) & (pa <= 1), pa, NAN_INT).astype(np.int8)
+        post = block_posterior(st.lin, G8, c.freqs, c.ibd, c.pos, prior=self._prior(plan, block),
+                               core=block.core, PH=PH8, use_backup=bool(opt['backup']),
+                               half_window=int(opt['half_window']),
+                               ibd_threshold=float(opt['ibd_threshold']),
+                               obs_is_mother=st.obs_is_mother[st.fam_t])
+        rel = st.rel_f[:, None]
+        S = np.where(rel, post.S, c.S)
+        if plan.pcov_sums is not None:
+            # couples without relatives are checked against the core (the parity of HB-1)
+            self._pcov_add(plan, block, S, post.S, post.V, post.D, check=~st.rel_f)
+        if not block.per_parent:
+            return self._to_targets(plan, S)
+        mo, fa = self._per_parent(plan, c)
+        return self._to_targets(plan, S, np.where(rel, post.mother, mo),
+                                np.where(rel, post.father, fa))

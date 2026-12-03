@@ -26,7 +26,7 @@ test = ["pytest"]
 pgen = ["pgenlib"]
 # snipar: the `snipar` methods of `falconer fam-impute`.  Pinned to the head of the fork's
 # `arrays` branch (nunorgcarvalho/snipar), which the methods are built against.
-snipar = ["snipar @ git+https://github.com/nunorgcarvalho/snipar@30dcacee5a4b51dec7b8f686daafd357ad0ddd06"]
+snipar = ["snipar @ git+https://github.com/nunorgcarvalho/snipar@460b8847030f7bdf01f1f68b9260f33fe2556250"]
 
 [project.scripts]
 falconer = "falconer.cli:main"

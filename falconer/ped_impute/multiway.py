@@ -423,7 +423,7 @@ def parent_offspring_pairs(res, min_post=MIN_PO_POST):
 
 
 def resolve_switch_rate(mw, res, switch_per_cm='auto', *, min_pairs=MIN_PO_PAIRS,
-                        min_cm=5.0, min_post=MIN_PO_POST):
+                        min_post=MIN_PO_POST):
     """The cohort's `Multiway` with the phaser's switch rate set (module notes), and a dict
     of diagnostics.
 
@@ -449,10 +449,14 @@ def resolve_switch_rate(mw, res, switch_per_cm='auto', *, min_pairs=MIN_PO_PAIRS
     else:
         pairs = [(a, b) for a, b in parent_offspring_pairs(res, min_post)
                  if mw.index.pair(a, b).n]
-        rate, ch, span = estimate_switch_rate(mw.index, pairs, min_cm=min_cm, orient=True)
+        rate, ch, span = estimate_switch_rate(mw.index, pairs, min_cm=0.0, orient=True)
         info.update(n_pairs=len(pairs), changes=ch, span_cm=span)
         if len(pairs) >= min_pairs:
-            info.update(source='estimated', switch_per_cm=float(rate))
+            # Two switches closer than the shortest segment the caller reports leave no
+            # change between the pieces that remain: the count thins by about
+            # e^{-2 rho m}, undone here with m the shortest piece.
+            m = min(float(mw.index.pair(a, b).length_cm.min()) for a, b in pairs)
+            info.update(source='estimated', switch_per_cm=float(rate * math.exp(2 * rate * m)))
         else:
             info['source'] = 'unavailable'
     params = mw.params

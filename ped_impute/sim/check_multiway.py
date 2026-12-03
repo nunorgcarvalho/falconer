@@ -384,7 +384,8 @@ def stage_run(args):
     with open(os.path.join(args.out, 'cache.pkl'), 'rb') as f:
         c = pickle.load(f)
     res, L2, inp = c['res'], c['L2'], c['inp']
-    params = MW.MultiwayParams(switch_per_cm=args.model_switch_per_cm)
+    auto = args.model_switch_per_cm == 'auto'
+    params = MW.MultiwayParams(switch_per_cm=0.0 if auto else float(args.model_switch_per_cm))
     seg = inp.segments
     if args.extra_switch_per_cm > 0:        # more phase errors on top of the prepared ones
         seg = G.randomize_phase(seg, seed=args.seed + 31,
@@ -395,6 +396,11 @@ def stage_run(args):
     idx = G.SegmentIndex(seg)
     mw = MW.Multiway(idx, inp.individuals['iid'], params, min_cm=c['args']['min_cm'],
                      genome_cm=c['genome_cm'])
+    sw_info = None
+    if auto:                                # the rate from the cohort's parent-offspring pairs
+        mw, sw_info = MW.resolve_switch_rate(mw, res)
+        params = mw.params
+        log('switch rate (auto): %s' % (sw_info,))
     rows = Se._block_rows(L2, res)
     blocks = [b.block for b in L2.blocks if b.uncertain.size or rows.get(b.block)]
     if args.max_people:
@@ -459,7 +465,7 @@ def stage_run(args):
                                      'config')} for o in outs]
     with open(os.path.join(args.out, 'blocks.json'), 'w') as f:
         json.dump({'wall_seconds': wall, 'procs': args.procs, 'args': vars(args),
-                   'multiway_params': dict(vars(params)), 'phased': mw.phased,
+                   'multiway_params': dict(vars(params)), 'switch_rate': sw_info, 'phased': mw.phased,
                    'blocks': blocks_out}, f, indent=0, default=float)
     log('wrote rows.npz (%d rows), triples.npz (%d), blocks.json' % (rows_arr.size,
                                                                      len(T_same)))
@@ -672,8 +678,8 @@ def main(argv=None):
     p.add_argument('--extra-switch-per-cm', type=float, default=0.0,
                    help='re-randomize the prepared segments with this extra switch-error rate')
     p.add_argument('--seed', type=int, default=1)
-    p.add_argument('--model-switch-per-cm', type=float, default=0.0,
-                   help='the side model\'s switch rate (the data\'s is set in prepare)')
+    p.add_argument('--model-switch-per-cm', default='0',
+                   help='the model\'s switch rate, or auto (the data\'s is set in prepare)')
     p = sub.add_parser('report')
     p.add_argument('--runs', nargs='+', required=True)
     p.add_argument('--out', required=True)

@@ -46,8 +46,11 @@ def test_window_covering_the_block_reproduces_the_search():
     for res, L2, b in (_cousins(), _aunt()):
         n = L2.blocks[b].reps.size
         L3 = Se.infer_pedigrees(L2, res, delta=np.inf, beam=None)
+        # no time limit: the exhaustive window search of the cousins takes longer than the
+        # default 5 s, and a cut search is not the exact one
         D3 = Dn.infer_pedigrees_dense(L2, res, max_people=1, window_people=n,
-                                      cousin_fallback=False, delta=np.inf, beam=None)
+                                      cousin_fallback=False, delta=np.inf, beam=None,
+                                      window_time_limit=None)
         unc = L2.blocks[b].uncertain
         assert (D3.method[unc] == 2).all()
         np.testing.assert_allclose(D3.post[unc], L3.post[unc], atol=1e-9)

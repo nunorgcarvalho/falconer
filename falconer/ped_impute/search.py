@@ -60,18 +60,46 @@ order) are decided.  Expanding it decides pair $s$:
 Children are deduplicated by `Partition.canonical_key` per depth.  Expansion is lazy: a
 candidate type enters the queue with an estimated bound and its children (every variant on
 every relevant mirror image) are built only when it comes out.  States are expanded best
-first by an optimistic bound: the score plus, for every undecided pair still unrelated, the
-most it can gain, the larger of the best layer-1 log odds of a candidate against distant (the
-pair's own generator) and the best evidence of a candidate (the type arriving by implication
-from another pair's generator, with no prior of its own), $\max(0, \cdot)$; `implied_gain`
-also credits the evidence of a type outside the candidates.  The search stops when the best bound left falls below the best complete
-score less `delta` (default $\log 1000$); at most `beam` states are expanded per depth
-(default 2000) and at most `max_expand` in all.  Complete states within `delta` of the best
-are kept and normalized.  Each discarded state's mass is bounded the same way with sums in
-place of maxima, and the block's **residual** is the bounded discarded mass over the total.
-The bound leaves out the joint ages, the pairs that are not uncertain and types that arrive by
-implication, so the residual is an estimate, not a guarantee (`check_search.py` measures it
-against exhaustive search).  A block that hits a limit is flagged approximate.
+first by an optimistic bound (*The bound* below).  The search stops when the best bound left
+falls below the best complete score less `delta` (default $\log 1000$); at most `beam` states
+are expanded per depth (default 2000) and at most `max_expand` in all.  Complete states within
+`delta` of the best are kept and normalized.  Each discarded state's mass is estimated from
+its undecided uncertain pairs, with sums in place of maxima, and the block's **residual** is the
+estimated discarded mass over the total, an estimate, not a guarantee (`check_search.py`
+measures it against exhaustive search).  A block that hits a limit is flagged approximate.
+
+The bound.  A state's bound is its score plus the most its completions can still gain:
+
+* every undecided uncertain pair: the larger of the best layer-1 log odds of a candidate
+  against distant (its own generator) and the best evidence of a candidate (the type arriving
+  by implication from another pair's generator, with no prior of its own), $\max(0, \cdot)$,
+  and the evidence of a type outside the candidates that only an implication can give it;
+  from an implied type, only the candidates it can still be refined to;
+* the listed pairs that are not undecided, for evidence that arrives by *implication*
+  (`_Search.implied`): one merge can fix many such pairs at once (a relative of a sibship
+  becomes related to all of it), and their evidence can rise by far more than any one
+  uncertain pair's (tens to hundreds of nats on blocks of 7 to 16 people);
+* with `evidence`, the set-level terms' credit (below).
+
+The implication credit rests on two facts about merging classes.  (1) A pair's type only moves
+to a closer one: a merge keeps every route between two people and may add some, so the
+kinship of a pair never falls, and its type-space code can only become one of larger kinship
+(an explicit type), of smaller degree (a degree class), or any (unrelated, or beyond
+`d_max`); `_Model.reachable`.  The same rule says which candidates an implied pair can still
+be refined to (`_Model.reach_cands`): a pair whose implied type no candidate exceeds is no
+longer *live*, and no generator of its own can merge anything (`_Model.live`).  (2) A decision
+relates only people of the families (connected sets of related people) it joins: so a pair
+can change only when its two people lie in one *active group*, the families joined by the
+live undecided uncertain pairs, holding at least one of them.  Each listed pair of an active
+group is credited with its best evidence (`delta` plus the per-pair phase terms) over the
+codes reachable from its current one, above what it has; a pair decided distant only over
+codes outside its candidates; a pair decided as a type keeps it.  Every pair is credited
+with its own maximum, so the credit is an upper bound, and it vanishes as the groups are
+decided.  `check_search.py` and `check_multiway.py` check on simulated cohorts that no
+enumerable block loses its best pedigree.  Left out of the bound: the joint ages (a closer
+pedigree can raise or lower them) and the absent-pair terms of unlisted pairs
+($\log(1 - p_{\text{included}})$, which only falls as a pair becomes closer).  `implied_gain`
+only widens the mass estimate of a pair decided distant (the bound always has it).
 
 Multi-way evidence.  With `evidence` (the block's `multiway.BlockEvidence`) the terms of
 `multiway` join the score, so a pedigree that only the segments favor is found rather than
@@ -102,11 +130,10 @@ The terms are computed by multiway; this module only decides when to call them.
   out.  The two values cover keeping or dropping all of them, not every subset dropped, so
   the side credit is not a strict bound.  The credit enters
   the bound only; the mass of a discarded state (the residual) is estimated at its current
-  terms, since the credit is far too pessimistic for a total.  The pairwise part of the bound
-  still misses evidence that arrives by implication on pairs that are not uncertain (module
-  notes above), so `search_delta` gives the search a margin: it stops at the wider window
-  and keeps the pedigrees within `delta` (`multiway.infer_pedigrees` uses log 1e6, the
-  window the rescoring's pairwise search needed).
+  terms, since the credit is far too pessimistic for a total.  `search_delta` gives the search a
+  margin: it stops at the wider window and keeps the pedigrees within `delta`
+  (`multiway.infer_pedigrees` uses log 1e6, the window the rescoring's pairwise search
+  needed).
 * The side term's candidate relatives must be the same for every state, so they are fixed
   before the search from the search space (`BlockEvidence.prepare_search`): sided in the
   skeleton, or an uncertain pair with a candidate type sided from the focal person.  The
@@ -495,6 +522,7 @@ class _Model:
         self.unc = info
         self.unc_index = {d['key']: t for t, d in enumerate(info)}
         self.cand_set = [set(d['cand']) for d in info]
+        self._setup_implied()
         # structural prior per code and row
         sp = res.params
         self._lr = {}
@@ -561,6 +589,83 @@ class _Model:
         self.sib_units = [(gi, x) for gi, S_ in enumerate(self.sibs)
                           for x in range(n) if x not in S_]
         self._sib_max = {}
+
+    # -- evidence that arrives by implication (module notes, "The bound") ---------------------
+
+    def _setup_implied(self):
+        """The related type-space codes a pair can take, their kinship order, and for every
+        listed pair of people the codes' evidence (`delta` plus the phase terms); the listed
+        pairs that are not uncertain are those whose type only changes by implication."""
+        codes = [c for c in T.EXPLICIT_CODES if T.get_type(c).degree >= 1]
+        codes += [T.degree_class(d) for d in range(4, self.d_max + 1)]
+        self.rel_codes = codes
+        self._gain = {}
+        self._reach_best = {}
+        self._reach_cand = {}
+        self.imp_pairs = [k for k in self.rows_of if k not in self.unc_index]
+
+    def gains(self, key):
+        """{related code: evidence of listed pair `key` under it} (relative to distant)."""
+        g = self._gain.get(key)
+        if g is None:
+            g = {c: self.delta(key, c) + self.extra(key, c) for c in self.rel_codes}
+            self._gain[key] = g
+        return g
+
+    def reachable(self, cur):
+        """Related codes a pair of current type-space code `cur` can still take, by
+        implication or otherwise (module notes): from unrelated (or beyond d_max) any; from an
+        explicit type, the explicit types of larger kinship; from a degree class, the codes of
+        a smaller degree; none from a complex pair."""
+        if cur == _UN:
+            return self.rel_codes
+        if cur == _CX:
+            return []
+        t = T.get_type(cur)
+        if t.explicit:
+            return [c for c in self.rel_codes if T.get_type(c).explicit
+                    and T.get_type(c).kinship > t.kinship]
+        return [c for c in self.rel_codes if T.get_type(c).degree < t.degree]
+
+    def reach_best(self, key, cur, t=None):
+        """The best evidence of listed pair `key` over the codes reachable from `cur` (minus
+        the candidates of uncertain pair t, which `_Search._term` credits with their priors,
+        or which a distant decision excludes); -inf when none."""
+        k = (key, cur, t)
+        v = self._reach_best.get(k)
+        if v is None:
+            g = self.gains(key)
+            ex = self.cand_set[t] if t is not None else ()
+            v = max((g[c] for c in self.reachable(cur) if c not in ex), default=-math.inf)
+            self._reach_best[k] = v
+        return v
+
+    def reach_cands(self, t, cur):
+        """The candidate types of uncertain pair t that a generator can still give it when its
+        current type-space code is `cur` (all of them from unrelated)."""
+        k = (t, cur)
+        v = self._reach_cand.get(k)
+        if v is None:
+            if cur == _UN:
+                v = list(self.unc[t]['cand'])
+            else:
+                r = set(self.reachable(cur))
+                v = [c for c in self.unc[t]['cand'] if c in r]
+            self._reach_cand[k] = v
+        return v
+
+    def live(self, t, st):
+        """Can undecided uncertain pair t still assert a generator in state st (it is
+        unrelated, or a candidate is reachable from its implied type)?  Only such a pair's
+        decision merges classes."""
+        cur = self.mapped(st.rel.get(self.unc[t]['key'], _UN))
+        return cur == _UN or bool(self.reach_cands(t, cur))
+
+    def have(self, key, raw):
+        """The evidence of pair `key` under its current raw type (as in the score)."""
+        if raw == _UN:
+            return 0.0
+        return self.delta(key, self.mapped(raw)) + self.extra(key, raw)
 
     def extra(self, key, raw):
         """The weighted per-pair phase terms (`hapseq`, `hap`) of pair `key` (a < b) under raw
@@ -889,7 +994,10 @@ class _Search:
         if not M.set_terms or d >= len(M.unc):
             return 0.0
         t0 = time.perf_counter()
-        ends = {x for t in range(d, len(M.unc)) for x in M.unc[t]['key']}
+        ends = {x for t in range(d, len(M.unc)) if M.live(t, st) for x in M.unc[t]['key']}
+        if not ends:
+            self.t_ev += time.perf_counter() - t0
+            return 0.0
         A = set(ends)
         for comp in _components(st.rel, ends):
             A |= comp
@@ -918,31 +1026,94 @@ class _Search:
     def _term(self, t, cur):
         """(most, log of the total) that undecided pair t can still gain when its current
         type is `cur`: from distant, `maxterm` and `massterm`; from an implied type, what a
-        candidate refining it gains over the evidence it already has."""
-        d = self.M.unc[t]
+        candidate refining it gains over the evidence it already has.  The most also covers a
+        type outside the candidates that arrives by implication (`_Model.reach_best`)."""
+        M = self.M
+        d = M.unc[t]
         if cur == _UN:
-            return d['maxterm'], d['massterm']
-        have = self.M.delta(d['key'], cur) + self.M.extra(d['key'], cur)
-        g = [d['est'][c] - have for c in d['cand'] if c != cur]
+            return max(d['maxterm'], M.reach_best(d['key'], cur, t)), d['massterm']
+        have = M.delta(d['key'], cur) + M.extra(d['key'], cur)
+        g = [d['est'][c] - have for c in M.reach_cands(t, cur)]
         gm = [d['est_mass'][c] - have for c in d['cand'] if c != cur]
+        g.append(M.reach_best(d['key'], cur, t) - have)
         return max([0.0] + g), float(np.logaddexp(0.0, special.logsumexp(gm))) if gm else 0.0
 
+    def implied(self, st):
+        """The most that the evidence of the listed pairs which are not undecided can still
+        gain by implication (module notes, "The bound").  A pair changes only when a decision
+        relates its two people (anew or more closely), and a decision relates only people of
+        the families it joins: so only pairs whose two people lie in one *active* group (the
+        families joined by the undecided uncertain pairs, holding at least one of them) can
+        change.  Each such pair is credited with the best evidence over the types reachable
+        from its current one (`_Model.reachable`) above what it has; a pair decided distant
+        only over the types outside its candidates; a pair decided as a type (asserted or
+        implied) keeps it."""
+        M = self.M
+        d = st.depth
+        U = len(M.unc)
+        if d >= U:
+            return 0.0
+        fam = {}
+        for i, comp in enumerate(st.ages):
+            for x in comp:
+                fam[x] = i
+        par = {}
+
+        def find(x):
+            x = fam.get(x, ('p', x))
+            while par.get(x, x) != x:
+                x = par[x]
+            return x
+        live = [t for t in range(d, U) if M.live(t, st)]
+        if not live:
+            return 0.0
+        for t in live:
+            a, b = M.unc[t]['key']
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                par[ra] = rb
+        active = {find(M.unc[t]['key'][0]) for t in live}
+        C = 0.0
+        rel = st.rel
+        for k in M.imp_pairs:
+            r = find(k[0])
+            if r not in active or find(k[1]) != r:
+                continue
+            raw = rel.get(k, _UN)
+            v = M.reach_best(k, M.mapped(raw)) - M.have(k, raw)
+            if v > 0:
+                C += v
+        for t in range(d):
+            if st.decided[t][0] != 'd':
+                continue
+            k = M.unc[t]['key']
+            r = find(k[0])
+            if r not in active or find(k[1]) != r:
+                continue
+            raw = rel.get(k, _UN)
+            v = M.reach_best(k, M.mapped(raw), t) - M.have(k, raw)
+            if v > 0:
+                C += v
+        return C
+
     def finish(self, st):
-        """Bound and mass of a state: its score plus, for every uncertain pair, the most it
-        can gain (undecided: `_term`; decided distant and still unrelated: with
-        `implied_gain`, the evidence of a type outside its candidates) and the log of the
-        total it can gain."""
+        """Bound and mass of a state: its score plus, for every undecided uncertain pair, the
+        most it can gain (`_term`), the evidence the other listed pairs can still gain by
+        implication (`implied`) and the set-level terms' credit (`credit`); the mass adds the
+        log of the total each undecided pair can gain (and, with `implied_gain`, what a pair
+        decided distant can gain outside its candidates)."""
         M = self.M
         bmax = bm = 0.0
         for t, d in enumerate(M.unc):
-            cur = M.mapped(st.rel.get(d['key'], _UN))
             if t >= st.depth:
+                cur = M.mapped(st.rel.get(d['key'], _UN))
                 a, b = self._term(t, cur)
                 bmax += a
                 bm += b
-            elif cur == _UN and st.decided[t][0] == 'd':
-                bmax += d['dmax']
+            elif M.implied_gain and st.decided[t][0] == 'd' and \
+                    M.mapped(st.rel.get(d['key'], _UN)) == _UN:
                 bm += d['dmass']
+        bmax += self.implied(st)
         C = self.credit(st) if M.set_terms else 0.0
         st.bound = st.score + bmax + C
         # the credit is the most the terms can rise, too pessimistic for the mass of the
@@ -969,10 +1140,15 @@ class _Search:
         cnt = np.bincount(newc, minlength=q.n_classes)
         merged = np.flatnonzero(cnt > 1)
         ty = _Typer(q)
+        node = q.node_of_row.tolist()
+        key_t = M.unc[t]['key']
+        # the pair itself first: most variants that fail, fail here (the loop below would
+        # reject them too, after typing every affected pair)
+        if M.mapped(ty.relationship(node[key_t[0]], node[key_t[1]])) != code:
+            return None
         aff = set()
         for x in merged.tolist():
             aff |= ty.descendants(x)
-        node = q.node_of_row.tolist()
         row_of = {nd: a for a, nd in enumerate(node)}
         aff_people = sorted(row_of[x] for x in aff if x in row_of)
         rel = dict(st.rel)
@@ -980,7 +1156,6 @@ class _Search:
         X = st.X
         chg = []                                 # pairs whose type changed
         done = set()
-        key_t = M.unc[t]['key']
         for a in aff_people:
             near = set()
             for x in ty.routes(node[a]):
@@ -1096,7 +1271,7 @@ class _Search:
         have = 0.0 if cur == _UN else M.delta(d['key'], cur) + M.extra(d['key'], cur)
         pend = [_Pending(st, c, st.bound - mx + d['est'][c] - have,
                          st.mass - ms + d['est_mass'][c] - have)
-                for c in d['cand'] if c != cur and cur != _CX]
+                for c in M.reach_cands(t, cur) if cur != _CX]
         return [keep], pend
 
     def expand_all(self, st):
@@ -1282,17 +1457,18 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
                 (0: every explicit type with positive mass)
     temperature T of section 2.5 (default 1)
     max_expand, time_limit   overall limits (the block is then flagged approximate)
-    implied_gain  a looser bound that also credits every uncertain pair with the evidence of a
-                type outside its candidates (reachable only by implication); slower, and
-                rarely needed since candidates are closed over degrees
+    implied_gain  a wider residual estimate that also counts, for a pair decided distant, the
+                mass of a type outside its candidates (reachable only by implication; the
+                bound always credits it)
     evidence    the block's `multiway.BlockEvidence` (`Multiway.block`): its terms join the
                 score (module notes, "Multi-way evidence"); its candidate relatives are fixed
                 here (`BlockEvidence.prepare_search`).  None: the pairwise score
     weights     {term: factor} for the evidence's terms (default 1 each)
     search_delta  stop the search only when the best bound left falls below the best complete
                 score less max(delta, search_delta), then keep the pedigrees within `delta`
-                (the others count in the residual).  A margin for the bound, which misses
-                evidence and terms that arrive by implication (module notes); None: delta
+                (the others count in the residual).  A margin for the parts of the bound
+                that are not strict (the side credit and the joint ages, module notes);
+                None: delta
 
     With evidence, each hypothesis gets attributes `multiway` ({term: value}, unweighted) and
     `log_score_pairwise` (its score without the terms), as `multiway.rescore_block` gives

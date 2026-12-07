@@ -108,12 +108,15 @@ def test_search_finds_what_a_narrow_pairwise_search_prunes():
         srch = Se.search_block(L2, res, b, delta=D, evidence=mw.block(L2, b))
         assert MW.side_probabilities(resc, 0, 1, 2)[0] < 1e-6
         assert MW.side_probabilities(srch, 0, 1, 2)[0] > 0.999
-    # and infer_pedigrees does the same by default
-    l3 = MW.infer_pedigrees(L2, res, mw, blocks=[b], delta=1.0, switch_per_cm=0.0)
+    # and infer_pedigrees does the same in mode 'search'
+    l3 = MW.infer_pedigrees(L2, res, mw, blocks=[b], delta=1.0, switch_per_cm=0.0,
+                            mode='search')
     assert l3.params['mode'] == 'search'
     assert MW.side_probabilities(l3.blocks[b], 0, 1, 2)[0] > 0.999
+    # the default is 'rescore'
     old = MW.infer_pedigrees(L2, res, mw, blocks=[b], delta=1.0, search_delta=1.0,
-                             switch_per_cm=0.0, mode='rescore')
+                             switch_per_cm=0.0)
+    assert old.params['mode'] == 'rescore'
     assert MW.side_probabilities(old.blocks[b], 0, 1, 2)[0] < 1e-6
     with pytest.raises(ValueError):
         MW.infer_pedigrees(L2, res, mw, blocks=[b], mode='other')

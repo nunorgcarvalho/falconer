@@ -73,7 +73,7 @@ degree, which the pairs decide.  Types the library lacks, and degrees outside 2 
 0 (the mixture).  Sibships are those of the block's skeleton (fixed, so every hypothesis is
 scored on the same groups); $k$ above the library's largest uses the largest (conservative).
 
-**How the terms enter.**  By default inside the search (`infer_pedigrees` mode 'search'):
+**How the terms enter.**  Two ways (`infer_pedigrees` `mode`).  Mode 'search', inside the search:
 `search.search_block` takes the block's `BlockEvidence` and adds the terms to the score of
 every state, so the best-first search is guided by them and keeps the pedigrees within
 `delta` of the best total score; a pedigree that only the segments favor is found however far
@@ -83,7 +83,10 @@ overlap terms per focal person (`side_value`, `overlap_focal`), the sibship term
 and outside relative (`sibship_unit`), the single-relative terms per pair (`hapseq_pair`,
 `hap_pair`); the whole-hypothesis methods (`terms`) are their sums.  The side term's
 candidate relatives are fixed before the search from the search space
-(`BlockEvidence.prepare_search`).  The earlier way, mode 'rescore', is kept for comparison:
+(`BlockEvidence.prepare_search`).  The default for now is the earlier way, mode 'rescore'
+(the search's bound missed evidence that arrives by implication on pairs that are not
+uncertain, so the search with the terms could stop short of the best pedigree; 'search' stays
+available):
 the pairwise search with a wider `search_delta`, each kept hypothesis re-scored by the terms
 and those within `delta` of the new best kept (`rescore_block`, candidates from the kept
 hypotheses, `BlockEvidence.prepare`), the residual carried over with the largest term of a
@@ -1216,19 +1219,18 @@ def side_probabilities(br, a, b, c, structures=None):
 def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
                     search_delta=DEFAULT_SEARCH_DELTA, weights=None, max_people=None,
                     verbose=False, switch_per_cm='auto', min_po_pairs=MIN_PO_PAIRS,
-                    mode='search', **search_kw):
+                    mode='rescore', **search_kw):
     """Layer 3 with the multi-way terms over the blocks (as `search.infer_pedigrees`).  `mw`
     is a `Multiway`.  Other keyword arguments go to `search_block`.  Returns a
     `search.Layer3` whose params record the multi-way settings.
 
-    mode            'search' (default): the terms are part of the search's score
-                    (`search.search_block` with the block's evidence), so pedigrees that
-                    only the segments favor are found; it stops at `search_delta` (a margin
-                    for its bound, which misses what arrives by implication) and keeps the
-                    pedigrees within `delta`.  'rescore': the
-                    pairwise search at the wider `search_delta`, its kept pedigrees re-scored
-                    by the terms and trimmed to `delta` (`rescore_block`; the method of tasks
-                    C2 and C3, kept for comparison).  With `mw` None: the pairwise layer 3 at
+    mode            'rescore' (default): the pairwise search at the wider `search_delta`,
+                    its kept pedigrees re-scored by the terms and trimmed to `delta`
+                    (`rescore_block`; the method of tasks C2 and C3).  'search': the terms
+                    are part of the search's score (`search.search_block` with the block's
+                    evidence), so pedigrees that only the segments favor are found; it stops
+                    at `search_delta` (a margin for its bound, which misses what arrives by
+                    implication) and keeps the pedigrees within `delta`.  With `mw` None: the pairwise layer 3 at
                     `search_delta`, trimmed to `delta`.
 
     switch_per_cm   the phaser's switch-error rate (`MultiwayParams.switch_per_cm`): a number

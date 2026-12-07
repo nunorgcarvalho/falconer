@@ -1306,6 +1306,10 @@ class _Search:
                 if ek in exact:
                     continue
                 exact.add(ek)
+                q2 = P2.quotient()
+                nd = q2.node_of_row
+                if M.mapped(_Typer(q2).relationship(int(nd[a]), int(nd[b]))) != code:
+                    continue                    # `child` would reject it: skip the keys
                 mi = self.ccache.get(ek)
                 if mi is None:
                     masks, group = _mirror_info(P2)

@@ -278,6 +278,25 @@ def test_search_equals_enumeration():
         assert dev <= de.residual + 1e-9
 
 
+def test_residual_close_to_the_missing_mass():
+    """A sibship of three and a second-degree relative of all three: the default search
+    keeps the enumeration's best pedigree, and its residual covers the mass the enumeration
+    holds outside the kept pedigrees without overshooting it (with each discarded state's
+    mass summed over every combination of candidate types, uncapped, the residual came out
+    14 times the missing mass)."""
+    res, L2, b = case([1, 0, 1, 0], [1990, 1992, 1994, 1962],
+                      [(0, 1, FS), (0, 2, FS), (1, 2, FS), (0, 3, SECOND), (1, 3, SECOND),
+                       (2, 3, SECOND)])
+    de = Se.search_block(L2, res, b)
+    en = Se.enumerate_block(L2, res, b)
+    kept = {h.partition.canonical_key() for h in de.hypotheses}
+    best = max(en.hypotheses, key=lambda h: h.log_score)
+    assert best.partition.canonical_key() in kept
+    miss = sum(h.p for h in en.hypotheses if h.partition.canonical_key() not in kept)
+    assert miss > 0
+    assert miss - 1e-9 <= de.residual <= 2 * miss, (de.residual, miss)
+
+
 def test_enumeration_counts_on_three_and_four_people():
     # every hypothesis of three people with two open pairs, sexes unknown or known
     res, L2, b = case([-1, -1, -1], [1990, 1960, 1962], [(0, 1, SECOND), (0, 2, SECOND)])

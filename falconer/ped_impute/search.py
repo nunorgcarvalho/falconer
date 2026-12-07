@@ -64,9 +64,13 @@ first by an optimistic bound (*The bound* below).  The search stops when the bes
 falls below the best complete score less `delta` (default $\log 1000$); at most `beam` states
 are expanded per depth (default 2000) and at most `max_expand` in all.  Complete states within
 `delta` of the best are kept and normalized.  Each discarded state's mass is estimated from
-its undecided uncertain pairs, with sums in place of maxima, and the block's **residual** is the
-estimated discarded mass over the total, an estimate, not a guarantee (`check_search.py`
-measures it against exhaustive search).  A block that hits a limit is flagged approximate.
+its undecided uncertain pairs, with sums in place of maxima, capped at the state's bound, and
+the block's **residual** is the estimated discarded mass over the total, an estimate, not a
+guarantee (`check_search.py` measures it against exhaustive search).  The sums run over every
+combination of candidate types, most of which no pedigree realizes (merges conflict) or which
+several states share, so uncapped they can exceed the best complete score by many nats although
+no completion of the state passes its bound; the cap counts a discarded state as about one
+completion at its bound.  A block that hits a limit is flagged approximate.
 
 The bound.  A state's bound is its score plus the most its completions can still gain:
 
@@ -1506,7 +1510,7 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
     while heap:
         nb, _, st = heapq.heappop(heap)
         if -nb < best - stop:
-            out_mass.append(st.mass)
+            out_mass.append(min(st.mass, st.bound))
             left.append(st)
             stopped = True
             break
@@ -1525,14 +1529,14 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
             best = max(best, st.score)
             continue
         if beam is not None and expanded[st.depth] >= beam:
-            out_mass.append(st.mass)
+            out_mass.append(min(st.mass, st.bound))
             left.append(st)
             stats['pruned_beam'] += 1
             approximate = True
             continue
         if stats['expanded'] >= max_expand or (time_limit is not None and
                                                time.perf_counter() - t0 > time_limit):
-            out_mass.append(st.mass)
+            out_mass.append(min(st.mass, st.bound))
             left.append(st)
             approximate = True
             stopped = True
@@ -1550,7 +1554,7 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
         for p in pend:
             heapq.heappush(heap, (-p.bound, next(counter), p))
     if stopped:
-        out_mass.extend(s.mass for _, _, s in heap)
+        out_mass.extend(min(s.mass, s.bound) for _, _, s in heap)
         left.extend(s for _, _, s in heap)
     if not completes:                     # complete the best state left with distant choices
         st = max(left, key=lambda s: s.score) if left else root

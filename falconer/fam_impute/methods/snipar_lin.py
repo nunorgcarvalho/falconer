@@ -31,17 +31,17 @@ family, or two or more genotyped sibs with no genotyped parent (with IBD in the 
 child with no genotyped parent is not covered (decision D-0062: glaive serves it; the Gaussian
 prior gains nothing over glaive there, design 6.2).
 
-Parameters (`snipar_lin:kappa=0.8,degree=3`):
+Parameters (`snipar_lin:kappa=0.7,degree=3`):
   backup        the no-IBD branch (default True, D-0062): with the relatives' prior it is the
                 exact single-locus posterior given the children and the relatives
-  kappa         tempering of the Gaussian message (default 0.8, design 2.4)
+  kappa         tempering of the Gaussian message (default 0.7, design 2.4; HB-4)
   degree        relatives within this degree of a latent parent enter the message (default 3;
                 'none': the pedigree component)
   form          'covariance' (default, any family input) or 'precision' (a pedigree known as
                 a whole; `_messages`)
   max_relatives cap on one couple's conditioning set (default 200)
-  missing       'exact' (default): a relative whose call is missing at a SNP is left out of
-                the message there; 'fill': her call is the mean 2p (glaive's convention)
+  missing       'fill' (default): a relative whose call is missing at a SNP counts as the mean
+                2p (glaive's convention); 'exact': she is left out of the message there
   phased, half_window, ibd_threshold, pcov   as `snipar`
 `mate_freqs` does not exist here: a one-parent family's missing parent gets her own prior.
 
@@ -103,9 +103,9 @@ def _relatives(mp):
 @register('snipar_lin')
 class SniparLin(Snipar):
     params = {k: v for k, v in Snipar.params.items() if k != 'mate_freqs'}
-    params.update({'backup': (_bool, True), 'kappa': (float, 0.8), 'degree': (_degree, 3),
+    params.update({'backup': (_bool, True), 'kappa': (float, 0.7), 'degree': (_degree, 3),
                    'form': (_choice('covariance', 'precision'), 'covariance'),
-                   'max_relatives': (int, 200), 'missing': (_choice('exact', 'fill'), 'exact')})
+                   'max_relatives': (int, 200), 'missing': (_choice('exact', 'fill'), 'fill')})
 
     # ---- the plan ----------------------------------------------------------------------------
 

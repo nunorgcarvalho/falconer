@@ -13,6 +13,8 @@ Checks:
     SNP) equals the per-SNP prediction 2 / (V N_eff) within Monte Carlo error;
   * af_* probands (theta_perp < 0) are left out and counted, neff=False skips everything, the
     sums do not depend on block_snps or n_threads, the fileset carries the fields;
+  * a tiny popstatgensim cohort (when popstatgensim is on the path): tier A equals tier B
+    for linear methods, the calibration and the truth-based error variance agree;
   * snipar (when the fork is installed): the per-cell hook's per-SNP Theta averages to the
     targets' theta_perp, the calibration holds, and plan.neff() with the frequencies gives the
     expected (tier A) value close to the posterior one.
@@ -226,6 +228,41 @@ def test_fileset_round_trip():
             assert np.array_equal(rd.neff_snp[k], res.neff_snp[k], equal_nan=True)
         a, b = rd.neff(), res.neff()
         assert np.allclose(a['neff'], b['neff'], rtol=1e-9)
+
+
+# ---- a popstatgensim cohort -----------------------------------------------------------------------
+
+def test_psgs_cohort_apriori_after_and_calibration():
+    """On a tiny popstatgensim cohort (skipped without popstatgensim, PYTHONPATH=<psgs>/src):
+    for linear methods the a-priori table equals the after-imputation one, the calibration
+    ratio is within 5%, and the realized error of the imputed mean parent (the simulator's
+    truth) matches the reported tau2 within 10%."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        'fam_impute_bench_neff', os.path.join(ROOT, 'fam_impute', 'bench', 'neff_stage.py'))
+    nb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(nb)
+    try:
+        nb.bench._psgs()
+    except ImportError:
+        print('     (popstatgensim not on the path: skipped)')
+        return
+    sim = nb.bench.simulate('rm', 'tiny', 2)
+    inp = sim['inp']
+    packed, n = inp.geno
+    freq = np.asarray(inp.freq, dtype=np.float64)
+    S_true = inp.true_parent_sum()
+    mm = fi.MeanModel.given(freq, np.arange(freq.size), freq.size)
+    for key in ('lin_FS', 'glaive'):
+        A = fi.plan_neff(fi.plan(inp.fam, key, mean=mm))
+        res = fi.impute((packed, n), inp.fam, key, chrom=inp.chrom, pos=inp.pos, cm=inp.cm)
+        B = res.neff()
+        for est, tg in (('pooled_m1', 'delta'), ('pooled_m1', 'alpha'), ('stratified', 'delta')):
+            assert np.isclose(_get(A, est, tg), _get(B, est, tg), rtol=1e-9), (key, est, tg)
+        cal = res.calibration()
+        assert abs(cal[cal['group'] == 'all']['ratio'].iloc[0] - 1) < 0.05, key
+        ratio, k = nb.truth_tau2(res, S_true, freq)
+        assert k > 0 and abs(ratio - 1) < 0.1, (key, ratio)
 
 
 # ---- snipar ---------------------------------------------------------------------------------------

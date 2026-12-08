@@ -898,7 +898,7 @@ def test_popstatgensim_truth():
         res[preset] = (tw.mean(), sq.mean(), conf.mean(), (tw[conf] > 0.99).mean())
         assert abs(tw.mean() - sq.mean()) < 0.05, (preset, res[preset])
         assert (tw[conf] > 0.99).mean() > 0.97, (preset, res[preset])
-    assert res['origin'][2] > 0.6 and res['origin'][0] > 0.85, res
+    assert res['origin'][2] > 0.6 and res['origin'][0] > 0.8, res      # masked pairs inform less
     # tables, scopes, over-limit mode, trace_pedigree with no targets
     labels = LabelModel.preset('phased', ids[geno])
     c = pick[0]
@@ -912,6 +912,10 @@ def test_popstatgensim_truth():
         for x in np.unique(sites['pos_cm'][m]):
             mm = m & (sites['pos_cm'] == x)
             assert sites['weight'][mm].sum() <= 1 + 1e-9
+    g = ct.gaps(family=7)
+    assert set(g) == {'family', 'candidate', 'chrom', 'degree', 'start_cm', 'end_cm', 'why'}
+    assert all(len(r.unconstrained) == r.diagnostics['pairs_unconstrained']
+               for r in ct.chroms.values())
     tiny = ChainOptions(max_live=1, max_steps=10)
     ov = trace_couple(fam, c, segs, maps, labels, ids=ids, fallback_degree=None, opts=tiny)
     assert all(r.status in ('over_limit', 'ok') for r in ov.chroms.values())

@@ -283,7 +283,7 @@ def operators(geno, mother=None, father=None, *, parental_sum=None, rows=None, f
     freq      (m,) external frequencies for both p_o and p_par (default in-sample)
     names     names of the three matrices
     n_blocks  contiguous blocks of sites: the jackknife units and the unit of work
-    n_threads threads of the genotype kernel and of BLAS for parental sums (None: all)
+    n_threads threads of the genotype kernel (None: all); BLAS runs on one thread
 
     Building it decodes nothing: it computes the frequencies and an individual-major copy of
     the packed genotypes for the offspring and (true parents) the [mothers; fathers] rows."""
@@ -389,9 +389,10 @@ def operators(geno, mother=None, father=None, *, parental_sum=None, rows=None, f
 # the fits
 # --------------------------------------------------------------------------
 def _blas_threads(G):
-    """BLAS threads during the fit: parental sums go through BLAS and may use the threads;
-    the kernel passes want BLAS quiet."""
-    return 1 if all(v.kernel for ol in G.ops for v in ol) else G.n_threads
+    """BLAS threads during the fit: one.  BLAS threads left spinning between the products of
+    the parental sums take the cores from the genotype kernel's OpenMP threads (measured at
+    n = 6000 on 4 cores: 3.9 s with one BLAS thread, 27.6 s with four)."""
+    return 1
 
 
 def _he_fit(G, y, X=None, *, grm_names=None, covariate_names=None, log=None, n_threads=None,

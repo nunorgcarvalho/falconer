@@ -100,6 +100,31 @@ Conventions:
     out with a log line.
 - Every output is identical across `block_snps` and `n_threads`.
 
+## In the family GWAS: `falconer.fgwas`
+
+`fgwas.fit` adds five per-SNP columns (field names of the design note, section 6; also in
+`frame()`), all in trio units:
+
+| column | what | from |
+|---|---|---|
+| `neff_dir` | realized direct effect | the fit's SE, `neff_from_se` |
+| `neff_ntc` | realized average NTC | SE of $lpha$ (Model 2: of $(lpha_p+lpha_m)/2$) |
+| `neff_pop` | realized population effect $\delta+lpha$ | SE of the population effect |
+| `neff_dir_pred` | a-priori direct effect | `neff_direct` from each row's $	heta^\perp$ (Model 2: $	ilde\Omega$) at the fitted sibling correlation |
+| `neff_dir_tan` | `neff_dir` in Tan et al.'s unit | `to_tan` with the phenotype's variance |
+
+- `fgwas.parents_from_fam_impute` returns each row's `theta_perp` and `omega`, so
+  `fit(..., **parents)` predicts without further input. Rows with no value take the one the
+  parent status implies: two genotyped parents 1, none (the $g/2+f$ fill) 0.
+- The prediction is at the fitted $r=\sigma^2_s/(\sigma^2_s+\sigma^2_e)$, so it predicts this
+  fit's SEs. The phenotype-free design value at $r=0$ is in `diagnostics['neff']`.
+- **The check.** The log line `N_eff check, realized (from the SE) / predicted ...` gives the
+  median over SNPs of `neff_dir / neff_dir_pred` and the ratio of harmonic means. It is flagged
+  when off by more than 10% (`fgwas.NEFF_PRED_TOL`). Under C1-C3 they agree to $O(p/N)$. A flag
+  means miscalibration, or structure, inbreeding or covariates that absorb genotype variance.
+- Under Model 2, `diagnostics['neff']['m2_estimable']` is False, with a warning, when the
+  imputations cannot separate the parents.
+
 ## Assumptions
 
 - (C1) calibration: each imputation is a conditional expectation given the data it uses;

@@ -48,13 +48,16 @@ from falconer import fgwas
 d = fgwas.parents_from_fam_impute(res, n)          # a fam_impute result -> parental inputs
 r = fgwas.fit(G, y, X_pcs, design='unified', family=sibship, **d)
 r.beta, r.se, r.neff, r.alpha, r.beta_population
+r.neff_dir, r.neff_dir_pred, r.neff_ntc, r.neff_pop, r.neff_dir_tan   # N_eff, trio units
 fgwas.bias_summary(r.beta, r.se); fgwas.relative_neff(r_sibdiff, r)
 ```
 
 Designs: population, sib_difference, trio, young, unified, nt, robust (Model 1 or 2).
 Under population structure pass the PCs as covariates: they remove the unified estimator's
 stratification bias, and a PC-mean linear imputation (`uaf_pc`) must not be used without them
-(`fit` warns).  `gwas/bench/guan2025.py` replicates Guan et al.'s simulations with
+(`fit` warns).  The N_eff columns compare the realized value (from the SE) with the
+a-priori one from the imputation's theta_perp, and the log flags a gap above 10%
+(`fam_impute/methods/neff.md`).  `gwas/bench/guan2025.py` replicates Guan et al.'s simulations with
 popstatgensim; tests in `tests/api/test_fgwas_api.py`.
 
 ## In plain words

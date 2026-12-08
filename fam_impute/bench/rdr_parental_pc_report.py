@@ -85,6 +85,9 @@ def wide(df, rho=None):
     for c in ('pc_var', 'pc_direct', 'pc_var_total'):
         w.loc[nopc, c] = w.loc[nopc, c].fillna(0.0)
     w['pc_direct'] = w.pc_direct.fillna(0.0)
+    if 'pc_seg_direct' in w:
+        w['pc_total'] = (w.pc_total if 'pc_total' in w else pd.Series(np.nan, index=w.index)
+                         ).fillna(w.pc_var_total)
     s = w.pheno.map(lambda p: PHENOS[p][0])
     s2 = w.pheno.map(lambda p: PHENOS[p][1])
     w['d_truth'] = V_O + s2
@@ -116,8 +119,8 @@ def cset_order(cs):
     def key(c):
         base = c.rstrip('0123456789')
         k = c[len(base):] or '10'
-        return (['none', 'pcs', 'ppcs', 'both', 'pcre'].index(base) if base in
-                ('none', 'pcs', 'ppcs', 'both', 'pcre') else 9, int(k))
+        sets = ['none', 'pcs', 'ppcs', 'both', 'bothms', 'pcre']
+        return (sets.index(base) if base in sets else 9, int(k))
     return sorted(cs, key=key)
 
 
@@ -226,6 +229,58 @@ def table_removed(w, out):
         out.append(t.to_string(float_format=lambda v: '%.3f' % v) + '\n')
 
 
+PARTS = ['pc_direct', 'pc_parental', 'pc_cross', 'pc_total', 'pc_seg_direct', 'pc_seg_parental',
+         'pc_seg_cross']
+
+
+def table_split(w, out):
+    """The parts of the PC variance of 'both' (and 'bothms'): full-scaling pc_direct = b^2
+    Var(C), the non-direct pc_parental and pc_cross, their total, and the deviation parts
+    (pc_seg_*: b^2 Var(D), (a + b)^2 Var(P), the rest).  Expected HE: the expectation; REML: mean
+    (SD over fits) [mean reported SE], and the mean correlation of the pc_direct and pc_var
+    estimates."""
+    if 'pc_seg_direct' not in w:
+        return
+    out.append('## 7. The split of the PC variance of both: full-scaling pc_direct = b^2 Var(C) '
+               '(direct), pc_parental + pc_cross (non-direct), their total, and the deviation '
+               'parts pc_seg_* (b^2 Var(D) within families, (a+b)^2 Var(P), the rest). Expected HE: '
+               'the expectation; REML: mean (SD over fits) [mean reported SE]; truth along the PCs: '
+               'direct 0 in P0/P1 and up to 0.05 in P2/P3 (the part of the direct ancestry score '
+               'the PCs capture)\n')
+    for est in ('he_exp', 'reml'):
+        x = pick(w[(w.estimator == est) & w.covar.isin(['both', 'bothms'])])
+        x = x[x.pc_seg_direct.notna() | (x.covar == 'bothms')]
+        if x.empty:
+            continue
+        out.append('### %s\n' % est)
+        rows = []
+        for (pop, meth, cv), g in x.groupby(['pop', 'method', 'covar']):
+            for part in PARTS:
+                r = dict(pop=pop, method=meth, covar=cv, part=part[3:])
+                for ph, gp in g.groupby('pheno'):
+                    v = gp[part].astype(float)
+                    if est == 'reml':
+                        se = gp[part + '_se'].astype(float).mean() if part + '_se' in gp else np.nan
+                        r[ph] = '%+.3f (%.3f) [%.3f]' % (v.mean(), v.std(), se)
+                    else:
+                        r[ph] = '%+.3f' % v.mean()
+                rows.append(r)
+            if est == 'reml' and 'pc_split_corr' in g:
+                r = dict(pop=pop, method=meth, covar=cv, part='corr(direct, var)')
+                for ph, gp in g.groupby('pheno'):
+                    r[ph] = '%+.2f' % gp['pc_split_corr'].astype(float).mean()
+                rows.append(r)
+        t = pd.DataFrame(rows)
+        for pop in t['pop'].unique():
+            tp = t[t['pop'] == pop].drop(columns='pop')
+            tp = tp.set_index(['method', 'covar', 'part'])
+            tp = tp.loc[[(m_, c_, p_) for m_ in order(list(tp.index.get_level_values(0).unique()))
+                         for c_ in cset_order(list(tp.loc[m_].index.get_level_values(0).unique()))
+                         for p_ in tp.loc[(m_, c_)].index]]
+            out.append('#### %s\n' % pop)
+            out.append(tp.to_string() + '\n')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('dirs', nargs='+')
@@ -259,6 +314,7 @@ def main(argv=None):
     table_pc_parts(w, out)
     table_gap(w, out)
     table_removed(w, out)
+    table_split(w, out)
     text = '\n'.join(out)
     if a.out:
         with open(a.out, 'w') as f:

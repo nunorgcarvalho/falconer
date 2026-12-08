@@ -153,6 +153,90 @@ def corrections(Ph, C, P, Sig_bar, VD, PhD_emp=None, selfw=None):
     return out
 
 
+GROUPS = {'parent': 'parent', 'sibs2+': 'sibs', 'sib1': 'sibs', 'trio': 'trio'}
+
+
+def class_group(cls):
+    """Configuration group of each configuration class (vs_popstatgensim.CLASSES): parent (one
+    genotyped parent), sibs (genotyped full sibs, no parent), trio, other (the rest)."""
+    return np.array([GROUPS.get(str(c), 'other') for c in cls])
+
+
+def het_proxy(G, W):
+    """(n, k) PC-weighted heterozygosity, sum_j w_jk^2 1[g_j = 1] / 2: the unlinked segregation
+    variance of an individual's transmissions along each PC, which grows with the ancestry
+    dissimilarity of its parents (a proxy usable without phase)."""
+    return 0.5 * (np.asarray(G) == 1).astype(np.float64) @ (W ** 2)
+
+
+def roh_fraction(G, chrom, cm, min_cm=1.0, min_snps=100):
+    """(n,) share of the genome (cM) in runs of homozygosity of at least `min_cm` and
+    `min_snps` SNPs (F_ROH)."""
+    G = np.asarray(G)
+    chrom, cm = np.asarray(chrom), np.asarray(cm, dtype=np.float64)
+    out = np.zeros(G.shape[0])
+    tot = 0.0
+    for c in np.unique(chrom):
+        js = np.flatnonzero(chrom == c)
+        js = js[np.argsort(cm[js], kind='stable')]
+        x = cm[js]
+        tot += x[-1] - x[0]
+        H = G[:, js] == 1
+        for i in range(G.shape[0]):
+            b = np.r_[-1, np.flatnonzero(H[i]), js.size]
+            lo, hi = b[:-1] + 1, b[1:] - 1
+            okr = hi - lo + 1 >= min_snps
+            L = x[hi[okr]] - x[lo[okr]]
+            out[i] += L[L >= min_cm].sum()
+    return out / tot
+
+
+def _features(Ph, C, tp, extra, j):
+    cols = [np.ones(tp.size), Ph[:, j], C[:, j], tp, tp * Ph[:, j], tp * C[:, j]]
+    if extra is not None:
+        cols += [extra[:, j] if extra.ndim == 2 else extra, C[:, j] ** 2]
+    return np.column_stack(cols)
+
+
+def fit_error_model(e, Ph, C, tp, grp, extra=None, min_units=60):
+    """Per configuration group (and pooled, 'all') and per PC j, OLS of e_j on
+    [1, Ph_j, C_j, tp, tp Ph_j, tp C_j] (+ [extra_j, C_j^2]).  {group: (coef (k, p), residual
+    variance (k,), R^2 (k,), n)}; groups with fewer than `min_units` units are left out."""
+    k = e.shape[1]
+    out = {}
+    for g in list(np.unique(grp)) + ['all']:
+        sel = np.ones(grp.size, bool) if g == 'all' else grp == g
+        if sel.sum() < min_units:
+            continue
+        coef, rv, r2 = [], [], []
+        for j in range(k):
+            F = _features(Ph[sel], C[sel], tp[sel], None if extra is None else extra[sel], j)
+            b, *_ = np.linalg.lstsq(F, e[sel, j], rcond=None)
+            r = e[sel, j] - F @ b
+            coef.append(b)
+            rv.append(r.var())
+            r2.append(1.0 - r.var() / max(e[sel, j].var(), 1e-300))
+        out[g] = (np.array(coef), np.array(rv), np.array(r2), int(sel.sum()))
+    return out
+
+
+def apply_error_model(model, Ph, C, tp, grp, extra=None, skip=None):
+    """(n, k) predicted errors E[e | ...] and residual variances; rows in `skip` (observed
+    parents) get 0; a group without its own model takes the pooled one."""
+    n, k = Ph.shape
+    pred, rv = np.zeros((n, k)), np.zeros((n, k))
+    for g in np.unique(grp):
+        sel = (grp == g) if skip is None else (grp == g) & ~skip
+        if not sel.any():
+            continue
+        coef, r, _, _ = model.get(g, model['all'])
+        for j in range(k):
+            F = _features(Ph[sel], C[sel], tp[sel], None if extra is None else extra[sel], j)
+            pred[sel, j] = F @ coef[j]
+            rv[sel, j] = r[j]
+    return pred, rv
+
+
 def part_matrices(Sx, k):
     """The matrices of the parts of the PC variance for [parental (k), probands' (k)] columns
     paired axis by axis (falconer.rdr.pc_part_matrices)."""
@@ -175,11 +259,18 @@ def main(argv=None):
     ap.add_argument('--threads', type=int, default=4)
     ap.add_argument('--oos', action='store_true',
                     help='fit the PCA without the probands (out-of-sample scores for them)')
+    ap.add_argument('--stress', action='store_true',
+                    help='trio families non-exchangeable: the more dissimilar half (|PC1| of the '
+                         'parents) of the couples with both parents genotyped lose both parents\' '
+                         'genotypes, so the remaining trios have parents closer in PC space')
+    ap.add_argument('--no-mask', action='store_true', help='skip the masked-trio calibration')
+    ap.add_argument('--corrs', default=None,
+                    help='comma list of the moment corrections to evaluate (default all)')
     ap.add_argument('--out', required=True)
     a = ap.parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
     tag = ('%s_%s_s%d' % (a.pop, a.size, a.seed) + ('_c%d' % a.n_chrom if a.n_chrom else '')
-           + ('_oos' if a.oos else ''))
+           + ('_oos' if a.oos else '') + ('_stress' if a.stress else ''))
     lines = []
 
     def say(*x):
@@ -228,6 +319,46 @@ def main(argv=None):
     lookup = c._lookup()
     par_of = np.asarray(ind.parents_of(c.idx))                  # (n, 2) global, genotype rows' order
     mo_g, fa_g = par_of[R0, 0], par_of[R0, 1]
+    from falconer.fam_impute import FamilyGraph
+    Arr = inp.arrays
+    nodes = np.asarray(Arr['nodes'])
+    row_base = np.asarray(Arr['row']).copy()
+    gen_rows = np.asarray(sim['gen'])
+    lookup_eff = lookup.copy()                       # genotyped *in the graph* (stress removes some)
+
+    def _graph(row_):
+        return FamilyGraph.from_pedigree(Arr['mother'], Arr['father'], row_, Arr['sex'],
+                                         n_rows=Arr['n_rows'])
+
+    need_pc = any(o.get('pc') for lab_, k_, o in METHODS if lab_ in a.methods.split(','))
+
+    def _pcm_for(fam_):
+        """The PC mean refitted on another graph (its latent parents' scores depend on the
+        graph), with the same fit set and number of PCs."""
+        if not need_pc:
+            return None
+        return MeanModel.pc((packed, n), np.arange(packed.shape[0]), fam_, n_threads=a.threads,
+                            unrelated=pcm.fit_rows, n_pcs=pcm.n_pcs)
+
+    def _trio_kids(lk):
+        kid = np.flatnonzero((par_of[:, 0] >= 0) & (par_of[:, 1] >= 0))
+        return kid[(lk[par_of[kid, 0]] >= 0) & (lk[par_of[kid, 1]] >= 0)]
+    if a.stress:
+        # selection emulating parental PC dissimilarity (not assortative mating): drop both
+        # parents' genotypes from the graph for the more dissimilar half of the trio couples
+        cpl = np.unique(par_of[_trio_kids(lookup)], axis=0)
+        Pm = pres.project(V.unpack(packed, n, lookup[cpl[:, 0]], None))
+        Pf = pres.project(V.unpack(packed, n, lookup[cpl[:, 1]], None))
+        dis = np.abs(Pm[:, 0] - Pf[:, 0])
+        hi = dis > np.median(dis)
+        drop = np.unique(cpl[hi].ravel())
+        row_base[np.searchsorted(nodes, drop)] = -1
+        lookup_eff[drop] = -1
+        fam = _graph(row_base)
+        pcm = _pcm_for(fam)
+        say('stress: %d trio couples; the %d more dissimilar lose both parents (%d people); mean '
+            '|PC1 difference| kept %.3g, dropped %.3g' % (cpl.shape[0], int(hi.sum()), drop.size,
+                                                        dis[~hi].mean(), dis[hi].mean()))
     store = c.pop.genome
     chrom = np.asarray(inp.chrom)
     morgan = np.asarray(inp.cm, dtype=np.float64) / 100.0
@@ -265,7 +396,7 @@ def main(argv=None):
     diffs = np.array(diffs) if diffs else np.zeros((0, k))
     VD_sibs = diffs.T @ diffs / (2.0 * len(diffs)) if len(diffs) >= 20 else None
     # probands with both parents genotyped
-    obs = (lookup[mo_g] >= 0) & (lookup[fa_g] >= 0)
+    obs = (lookup_eff[mo_g] >= 0) & (lookup_eff[fa_g] >= 0)
     VD_obs = D_true[obs].T @ D_true[obs] / obs.sum() if obs.sum() >= 20 else None
     say('segregation sources: %d full-sib pairs (%d sibships), %d probands with both parents '
         'genotyped' % (len(diffs), len(groups), int(obs.sum())))
@@ -302,6 +433,73 @@ def main(argv=None):
          + np.sqrt(SIGMA_E - sum(PHENOS[ph])) * E for ph in phenos}
     del Zo, Zp, Bo, Bp
     ibd = inp.true_ibd().arrays()
+    # proxies of parental ancestry dissimilarity for the probands
+    het_R0 = het_proxy(Xg, W)
+    roh_R0 = roh_fraction(Xg, inp.chrom, inp.cm)
+    grp_R0 = class_group(V.config_classes(fam, R0))
+    # how well the proxies track the true parental PC difference |P_m - P_f| (parents' true
+    # genotypes from the simulator, projected as everyone's); partial: given C_j and C_j^2
+    PCm, PCf = np.zeros((n0, k)), np.zeros((n0, k))
+    for lo in range(0, n0, 1000):
+        PCm[lo:lo + 1000] = pres.project(store.haplotypes(mo_g[lo:lo + 1000], inp.sites).sum(1)
+                                         .astype(np.float32))
+        PCf[lo:lo + 1000] = pres.project(store.haplotypes(fa_g[lo:lo + 1000], inp.sites).sum(1)
+                                         .astype(np.float32))
+    adiff = np.abs(PCm - PCf)
+
+    def _pcor(x, y, Cj):
+        B = np.column_stack([np.ones(Cj.size), Cj, Cj ** 2])
+        rx = x - B @ np.linalg.lstsq(B, x, rcond=None)[0]
+        ry = y - B @ np.linalg.lstsq(B, y, rcond=None)[0]
+        return np.corrcoef(rx, ry)[0, 1]
+    say('\n## Proxies of parental PC dissimilarity against |P_m - P_f| (all %d probands): '
+        'corr / partial corr given C_j, C_j^2' % n0)
+    for j in range(min(3, k)):
+        say('PC%d: het %.3f / %.3f; roh %.3f / %.3f; sd |P_m - P_f| %.3g, sd C %.3g' % (
+            j + 1, np.corrcoef(het_R0[:, j], adiff[:, j])[0, 1], _pcor(het_R0[:, j], adiff[:, j], pro[:, j]),
+            np.corrcoef(roh_R0, adiff[:, j])[0, 1], _pcor(roh_R0, adiff[:, j], pro[:, j]),
+            adiff[:, j].std(), pro[:, j].std()))
+    say('roh: mean F_ROH %.4f, share of probands with any ROH >= 1 cM %.3f' % (
+        roh_R0.mean(), (roh_R0 > 0).mean()))
+    # ---- masked-trio calibration: units and masks (method-free) ----------------------------
+    masks = []
+    if not a.no_mask:
+        rng_m = np.random.default_rng(a.seed + 4242)
+        kid = _trio_kids(lookup_eff)
+        kid = kid[gen_rows[kid] == gen_rows[kid].max()]
+        kk = par_of[kid, 0].astype(np.int64) * (ind.n + 1) + par_of[kid, 1]
+        perm = rng_m.permutation(kid.size)
+        _, first = np.unique(kk[perm], return_index=True)
+        cal_units = np.sort(kid[perm[first]])                         # one per sibship
+        ku = par_of[cal_units, 0].astype(np.int64) * (ind.n + 1) + par_of[cal_units, 1]
+        allk = np.where(ok, keyp, -1)
+        sibs_u = np.setdiff1d(np.flatnonzero(np.isin(allk, ku)), cal_units)
+        sibs_u = sibs_u[lookup_eff[c.idx[sibs_u]] >= 0]
+        n_mo, n_fa = np.searchsorted(nodes, par_of[cal_units, 0]), np.searchsorted(nodes, par_of[cal_units, 1])
+        n_sib = np.searchsorted(nodes, c.idx[sibs_u])
+        pick = rng_m.random(cal_units.size) < 0.5
+        n_one = np.where(pick, n_mo, n_fa)
+        Xu = V.unpack(packed, n, cal_units, None)
+        Cu = pres.project(Xu)
+        Pu = parental_pcs(pres, truth.S[cal_units])
+        het_u, roh_u = het_proxy(Xu, W), roh_fraction(Xu, inp.chrom, inp.cm)
+        del Xu
+        for mname, hide in (('both', np.r_[n_mo, n_fa]), ('both_nosib', np.r_[n_mo, n_fa, n_sib]),
+                            ('one', n_one), ('one_nosib', np.r_[n_one, n_sib])):
+            row_m = row_base.copy()
+            hid_rows = row_m[hide]
+            hid_rows = np.unique(hid_rows[hid_rows >= 0])
+            row_m[hide] = -1
+            fam_m = _graph(row_m)
+            keep_p = ~(np.isin(ibd[0], hid_rows) | np.isin(ibd[1], hid_rows))
+            ibd_m = tuple(np.asarray(x)[keep_p] for x in ibd)
+            cls_m = class_group(V.config_classes(fam_m, cal_units))
+            masks.append((mname, fam_m, ibd_m, cls_m, _pcm_for(fam_m)))
+            say('mask %-10s: %d cal_units, %d genotypes hidden; unit classes %s' % (
+                mname, cal_units.size, hid_rows.size,
+                ' '.join('%s %d' % (g, (cls_m == g).sum()) for g in np.unique(cls_m))))
+        say('real probands\' classes: %s' % ' '.join('%s %d' % (g, (grp_R0 == g).sum())
+                                                     for g in np.unique(grp_R0)))
     say('setup %.0f s' % (time.time() - t0))
 
     results = []
@@ -382,6 +580,8 @@ def main(argv=None):
             % (selfw, ' '.join('%.2f' % (cPD[j, j] / (selfw * D[:, j].var())) if selfw > 0 else 'NA'
                                for j in range(min(3, k)))))
         cors = corrections(Ph, C, P, Sig_bar, VD, PhD_emp=cPD, selfw=selfw)
+        if a.corrs:
+            cors = {k_: v_ for k_, v_ in cors.items() if k_ in a.corrs.split(',')}
 
         # ---- expected HE, as pc_downstream --------------------------------------------------
         if key is None:
@@ -401,7 +601,8 @@ def main(argv=None):
                 variants.append((cname, np.linalg.solve(Wn, Szz), Sx))   # beta_X = T beta_ols
             except np.linalg.LinAlgError:
                 say('%s %s: W singular' % (lab, cname))
-        _evaluate(results, lab, ni, Z, variants, Ks, Rt_i, at_i, ut_i, Y, idx, phenos, k)
+        draws = {}
+        _evaluate(results, lab, ni, Z, variants, Ks, Rt_i, at_i, ut_i, Y, idx, phenos, k, keep=draws)
         # ---- the within-family variant: b from exact within-family variation only ----------
         exact = tau2 <= 1e-12
         pr = par_of[R0[idx]]
@@ -426,7 +627,21 @@ def main(argv=None):
             R = np.block([[np.eye(k), -np.eye(k)], [np.zeros((k, k)), np.eye(k)]])
             Sp = Szz[k:, k:] - Vw
             Sxw = np.block([[Sp, Sp], [Sp, Szz[k:, k:]]])
-            _evaluate(results, lab, ni, Zw, [('within', R, Sxw)], Ks, Rt_i, at_i, ut_i, Y, idx, phenos, k)
+            _evaluate(results, lab, ni, Zw, [('within', R, Sxw)], Ks, Rt_i, at_i, ut_i, Y, idx, phenos, k,
+                      keep=draws)
+            if (~exact).any():
+                # with a nuisance column for the rest of C, so the fit spans everything [P_hat, C]
+                # absorbs; b still comes from Dw only
+                Nn = C - Ph - Dw
+                Zw3 = np.column_stack([Ph, Dw, Nn])
+                O = np.zeros((k, k))
+                R3 = np.block([[np.eye(k), -np.eye(k), O], [O, np.eye(k), O]])
+                _evaluate(results, lab, ni, Zw3, [('within_n', R3, Sxw)], Ks, Rt_i, at_i, ut_i, Y, idx,
+                          phenos, k, keep=draws)
+        if masks and key is not None:
+            _calibrated(a, fi, packed, n, key, kw, masks, cal_units, Cu, Pu, het_u, roh_u, pres, vc,
+                        parental_pcs, results, lab, ni, Ph, C, P, tp[keep], exact, grp_R0[idx],
+                        het_R0[idx], roh_R0[idx], Ks, Rt_i, at_i, ut_i, Y, idx, phenos, k, draws, say)
         for r_ in results:
             if r_['method'] == lab:
                 r_.update(n_trios=int(exact.sum()), n_sib_pairs=n_pairs)
@@ -444,7 +659,7 @@ def main(argv=None):
     flush()
 
 
-def _evaluate(results, lab, ni, Zfit, variants, Ks, Rt_i, at_i, ut_i, Y, idx, phenos, k):
+def _evaluate(results, lab, ni, Zfit, variants, Ks, Rt_i, at_i, ut_i, Y, idx, phenos, k, keep=None):
     """Expected HE and HE draws for fits on the columns Zfit, each variant (name, G, Sx) mapping
     the OLS effects to the target ones (beta_X = G beta_ols) with Sx the moments of the parts.
     Per draw also the standard error of pc_direct from the fitted covariance (falconer.rdr's
@@ -481,6 +696,8 @@ def _evaluate(results, lab, ni, Zfit, variants, Ks, Rt_i, at_i, ut_i, Y, idx, ph
                 Cb = sum(TH[c_, d] * tK[c_] for c_ in range(len(tK)))
                 ses.append(np.sqrt(max(_quad_cov(Ms['dir'], Ms['dir'], Bh[:, d], Cb), 0.0)))
             ses = np.array(ses)
+            if keep is not None:
+                keep[(cname, ph)] = (pdd, ses)
             results.append(dict(method=lab, corr=cname, pheno=ph, n=ni,
                                 pc_direct=pv['dir'], pc_var=pv['nd'], pc_total=pv['tot'],
                                 direct=th[0] + pv['dir'], nondirect=th[1] + th[2] + pv['nd'],
@@ -489,6 +706,94 @@ def _evaluate(results, lab, ni, Zfit, variants, Ks, Rt_i, at_i, ut_i, Y, idx, ph
                                 nd_sd=float(np.std(TH[1] + TH[2] + pnd, ddof=1)),
                                 pcd_mean=float(np.mean(pdd)), pcd_sd=float(np.std(pdd, ddof=1)),
                                 pcd_se_med=float(np.median(ses)), pcd_se_rms=float(np.sqrt(np.mean(ses ** 2)))))
+
+
+def _calibrated(a, fi, packed, n, key, kw, masks, units, Cu, Pu, het_u, roh_u, pres, vc, parental_pcs,
+                results, lab, ni, Ph, C, P, tp_i, exact, grp_i, het_i, roh_i, Ks, Rt_i, at_i, ut_i,
+                Y, idx, phenos, k, draws, say):
+    """The masked-trio calibration: re-impute the units under each mask, fit the error model
+    on e = P - P_hat of the units, correct the imputed probands and evaluate; then the
+    Hausman-style comparison with within_n."""
+    t0 = time.time()
+    acc = {x: [] for x in ('e', 'Ph', 'C', 'tp', 'g', 'het', 'roh')}
+    for mname, fam_m, ibd_m, cls_m, pcm_m in masks:
+        kwm = dict(kw)
+        if 'ibd' in kwm:
+            kwm['ibd'] = ibd_m
+        if 'mean' in kwm:
+            kwm['mean'] = pcm_m
+        rm = fi.impute((packed, n), fam_m, key, **kwm)
+        indm = np.asarray(rm.individuals, dtype=np.int64)
+        pos = np.full(n, -1, dtype=np.int64)
+        pos[indm] = np.arange(indm.size)
+        pu = pos[units]
+        ps = np.asarray(rm.par_sum)
+        okm = pu >= 0
+        okm[okm] = np.isfinite(ps[pu[okm]][:, vc]).all(axis=1)
+        tg = np.asarray(rm.target)[pu[okm]]
+        tpm = np.asarray(rm.theta_perp, dtype=np.float64)[tg]
+        srcm = np.asarray(rm.source).astype(str)[pu[okm]]
+        km = fi.rdr_information(tpm, srcm, a.min_tp)['keep'] & np.isfinite(tpm)
+        sel = np.flatnonzero(okm)[km]
+        Phm = parental_pcs(pres, ps[pu[sel]])
+        acc['e'].append(Pu[sel] - Phm)
+        acc['Ph'].append(Phm)
+        acc['C'].append(Cu[sel])
+        acc['tp'].append(tpm[km])
+        acc['g'].append(cls_m[sel])
+        acc['het'].append(het_u[sel])
+        acc['roh'].append(roh_u[sel])
+        del rm, ps
+    U = {x: np.concatenate(v) for x, v in acc.items()}
+    say('%s masked-trio calibration: %d unit-masks (%s), re-imputed in %.0f s' % (
+        lab, U['e'].shape[0], ' '.join('%s %d' % (g, (U['g'] == g).sum()) for g in np.unique(U['g'])),
+        time.time() - t0))
+    imp = ~exact
+    e0 = P - Ph
+    D = C - P
+    vD = D[imp].var(0)
+
+    def _leakstat(e_):
+        cc = _cov(C[imp], e_[imp])
+        return ' '.join('%.3f' % (cc[j, j] / vD[j]) for j in range(min(3, k)))
+    say('  imputed probands (%d): Cov(C, e) / Var(D) PC1-3 before %s; mean e PC1 %.3g; '
+        'mean roh %.4f (units %.4f)' % (int(imp.sum()), _leakstat(e0), e0[imp, 0].mean(),
+                                        roh_i[imp].mean(), U['roh'].mean()))
+    for vname, ex_u, ex_i in (('cal', None, None), ('cal+het', U['het'], het_i),
+                              ('cal+roh', U['roh'], roh_i)):
+        model = fit_error_model(U['e'], U['Ph'], U['C'], U['tp'], U['g'], ex_u)
+        if 'all' not in model:
+            say('  %s: too few units' % vname)
+            continue
+        pred, rv = apply_error_model(model, Ph, C, tp_i, grp_i, ex_i, skip=exact)
+        Pt = Ph + pred
+        e1 = P - Pt
+        say('  %-8s model R^2 PC1 by group %s; after: Cov(C, e) / Var(D) %s; mean e PC1 %.3g; '
+            'Var(e) PC1 %.3g -> %.3g' % (
+                vname, ' '.join('%s %.2f (n %d)' % (g, m_[2][0], m_[3]) for g, m_ in model.items()),
+                _leakstat(e1), e1[imp, 0].mean(), e0[imp, 0].var(), e1[imp, 0].var()))
+        Zc = np.column_stack([Pt, C])
+        Sx = _cov(Zc, Zc)
+        Sx[:k, :k] += np.diag(rv.mean(0))
+        _evaluate(results, lab, ni, Zc, [(vname, np.eye(2 * k), Sx)], Ks, Rt_i, at_i, ut_i, Y, idx,
+                  phenos, k, keep=draws)
+    # Hausman-style: calibrated against within_n, per draw
+    for vname in ('cal', 'cal+het', 'cal+roh', 'none'):
+        for ph in phenos:
+            if (vname, ph) not in draws or ('within_n', ph) not in draws:
+                continue
+            pc_, sc_ = draws[(vname, ph)]
+            pw_, sw_ = draws[('within_n', ph)]
+            dd = pc_ - pw_
+            Vh = sw_ ** 2 - sc_ ** 2
+            okh = Vh > 0
+            z = dd[okh] / np.sqrt(Vh[okh])
+            for r_ in results:
+                if r_['method'] == lab and r_['corr'] == vname and r_['pheno'] == ph:
+                    r_.update(hz_d_mean=float(dd.mean()), hz_d_sd=float(dd.std(ddof=1)),
+                              hz_se_rms=float(np.sqrt(np.mean(np.abs(Vh)))),
+                              hz_neg=float(np.mean(~okh)),
+                              hz_rej=float(np.mean(np.abs(z) > 1.96)) if okh.any() else np.nan)
 
 
 def _table(results, lab, say):

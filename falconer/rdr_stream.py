@@ -43,10 +43,15 @@ The parental matrix needs no second genotype matrix:
   (values_mt, target_of)): decoded block by block exactly as `grm.rdr` decodes them, and
   multiplied through BLAS (one decoded site block in memory).
 
-Cost: about n m (2 B + c + 3) operations per genotype operator for n offspring, m sites, B
-probes and c fixed-effect columns, and memory O(n (B + c)) plus one individual-major copy
-of the packed genotypes per operator (offspring; [mothers; fathers]).  Standard errors: a
-delete-one-block jackknife over sites (n_blocks contiguous blocks), as `he.fit_streaming`.
+Cost: per probe and fixed-effect column, one Z'U and two Z V products over the sites for
+each operator (the [mothers; fathers] operator has 2n rows), so about 9 n m (B + c) kernel
+operations with true parents, against 2 n m (B + c) for one GRM in `he.fit_streaming`.
+Memory: O(n (B + c)) plus, per operator, a packed copy of its rows in each layout (SNP-major
+and individual-major, n m / 4 bytes each; 2n m / 4 for the parents), so Z'U runs over the
+operator's rows only, whatever else the input holds; for the jackknife, the per-block
+products in single precision (12 n (B + c) bytes per block) when they fit `max_memory_gb`.
+BLAS runs on one thread.  Standard errors: a delete-one-block jackknife over sites
+(n_blocks contiguous blocks), as `he.fit_streaming`.
 The PC variance (`pc_var` and its parts) is computed exactly as in `rdr.fit`, with the
 products R_k A of the fixed-effect columns formed from the genotypes.
 

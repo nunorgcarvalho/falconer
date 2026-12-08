@@ -1,0 +1,741 @@
+#!/usr/bin/env python3
+r"""J-0b: census of the contradictions of the strict transmission chain on called IBD segments
+under the true pedigree (notes/fam_impute/joint_pedimpute_transmission.md, sections 3 and 8).
+Simulated data only; aggregates only.
+
+Populations: J-0's (`j0_headroom.simulate`: rm, dense, bn05_sparse and the UK Biobank-like preset
+on a human-like genome of 22 chromosomes, sex-averaged map), the true pedigree of
+`fam_impute_input(cohort, window=3)`, and a random sample of couples with a latent member and a
+genotyped child, as TM-2's bench.  Each couple is traced with TM-2's `trace_couple` (degree cap 3,
+fallback to 2 per chromosome, pairs related outside the window masked, on_contradiction='restart'
+with reporting): a chromosome with any contradiction is one that on_contradiction='fail' would
+fail.
+
+**Called segments.**  popstatgensim's hap-IBD export is the exact haplotype segments of at least a
+threshold length (2 cM by default; h2est runs hap-IBD at 4).  It has no other error, so the bench
+adds the errors a real caller makes, one kind at a time (`CALLS`), each piece of every called
+segment keeping its provenance (the true segment it came from, or none for a false one):
+  * threshold: segments shorter than `min_cm` are missed (applied last, to every piece);
+  * switch: switch errors of the phasing, a Poisson process per person and chromosome at
+    `switch_per_cm`; a segment is cut at every switch of either person, the pieces after a
+    switch carry the swapped haplotype index, and pieces below the threshold are lost.  At the
+    phased level the label model is told the true switch rate;
+  * end: each end of each piece moves by a normal error of sd `end_sd` cM;
+  * false: background or false segments, `false_rate` per pair per genome (35.6 Morgans) on every
+    genotyped pair of the couple's window, uniform position and haplotypes, length the threshold
+    plus an exponential of mean `false_mean` cM;
+  * `tol_cm` > 0 merges breakpoints closer than it into windows (design 3.4) with `kmax` events.
+At the phased level every person's haplotype indices are also flipped at random per chromosome
+(as `randomize_phase`), in the truth and the calls alike.
+
+**Attribution.**  A contradiction is a dropped interval (no state matches its observation) or a
+restart at a breakpoint (no state compatible with the next interval is reachable by the events
+allowed).  For each one, the pairs of the window (not masked) whose called pair code differs from
+the code of their true segments within the event (dropped interval) or within `eps_cm` of it
+(restart) are found, and each such pair's difference is classified by provenance: 'false' (a false
+segment is active), 'end' (a called piece extends past its true segment, or a true segment is
+missing near its end after the jitter), 'short' (a true segment below the threshold), 'switch' (a
+true segment cut or relabeled by a switch error), else 'other'.  An event with no such pair is
+'none' (the model: relatedness outside the pedigree used, or a limit of the chain).  Each pair is
+also given its true relationship (popstatgensim `pair_types`).  Per error item (a false segment,
+a missed short segment, a jittered piece, a switched segment) the bench records whether it was
+behind a contradiction, so the share of items that cause one is reported independently of the
+rates chosen.  Exposure per relationship (pairs, pair-cM and called segments of the unmasked
+window pairs) gives the denominators.
+
+With --truth, the weight of the true configuration at sites away from interval ends (TM-2's
+truth check) measures what the chain's posterior loses on called segments where it did not
+contradict.
+
+Usage (popstatgensim through PYTHONPATH, its src/ directory):
+
+    python3 fam_impute/bench/j0b_contradictions.py census --pop rm --preset unphased \
+        --calls true,thr2,thr4,end,false,switch,all --couples 40 --truth --out rm_u.json
+    python3 fam_impute/bench/j0b_contradictions.py report --inputs rm_u.json,...
+"""
+import argparse
+import importlib.util
+import json
+import os
+import signal
+import sys
+import time
+import zlib
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+for p in (ROOT, HERE, os.path.join(ROOT, 'ped_impute', 'sim')):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+GENOME_CM = 3560.0
+
+CALLS = {
+    'true': dict(min_cm=0.0),
+    'thr2': dict(min_cm=2.0),
+    'thr4': dict(min_cm=4.0),
+    'end': dict(min_cm=2.0, end_sd=0.5),
+    'end_tol': dict(min_cm=2.0, end_sd=0.5, tol_cm=1.0),
+    'false': dict(min_cm=2.0, false_rate=1.0),
+    'switch': dict(min_cm=2.0, switch_per_cm=0.01),
+    'all': dict(min_cm=2.0, end_sd=0.5, false_rate=1.0, switch_per_cm=0.01),
+    'all_tol': dict(min_cm=2.0, end_sd=0.5, false_rate=1.0, switch_per_cm=0.01, tol_cm=1.0),
+}
+FALSE_MEAN = 1.0
+EPS_CM = 1.0
+KINDS = ('false', 'end', 'short', 'switch', 'other')
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def _load(name, rel):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, *rel))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---- setup ---------------------------------------------------------------------------------------
+
+def setup(pop_key, seed, scale):
+    import j0_headroom as J0
+    from popstatgensim.cohort.famimpute import fam_impute_input
+    from popstatgensim.cohort.relatedness import ibd_segments_among
+    from falconer.fam_impute.transmission import SexMaps
+    t0 = time.time()
+    pop, cohort, idx = J0.simulate(pop_key, seed, scale)
+    inp = fam_impute_input(cohort, window=3)
+    fam = inp.fam
+    nodes = np.asarray(inp.nodes)
+    ids = nodes.astype(str)
+    gen = np.asarray(fam.genotyped, bool)
+    hs = ibd_segments_among(pop, nodes[gen])
+    gm = pop.genome.map
+    names = [str(c) for c in range(int(np.asarray(gm.chrom).max()) + 1)]
+    tab = dict(id1=hs.i.astype(str), id2=hs.j.astype(str), hap1=hs.hap_i.astype(np.int64),
+               hap2=hs.hap_j.astype(np.int64),
+               chrom=np.array(names)[np.asarray(hs.chrom, int)],
+               start_cm=np.asarray(hs.start_cm, float), end_cm=np.asarray(hs.end_cm, float))
+    maps = SexMaps.from_genome_map(gm, names=names)
+    log('%s seed %d scale %g: %d people in the graph, %d genotyped, %d true segments (%.0f s)'
+        % (pop_key, seed, scale, ids.size, gen.sum(), tab['id1'].size, time.time() - t0))
+    return dict(pop=pop, gm=gm, fam=fam, ids=ids, gen=gen, tab=tab, maps=maps, names=names,
+                nodes=nodes, index=person_index(tab))
+
+
+def window_people(fam, c, ids, degree=3):
+    from falconer.fam_impute.transmission import couple_window
+    w = couple_window(fam, c, degree)
+    if w is None:
+        return None
+    nodes = np.asarray(w['nodes'])
+    g = np.asarray(w['genotyped'], bool)
+    return sorted(str(ids[v]) for v in nodes[g].tolist())
+
+
+# ---- the call model ------------------------------------------------------------------------------
+
+def _rng(seed, *keys):
+    h = zlib.crc32(('|'.join(str(k) for k in keys)).encode())
+    return np.random.default_rng([int(seed), int(h)])
+
+
+def person_index(tab):
+    """{person id: rows of `tab` where the person is id1 or id2}."""
+    ids = np.r_[tab['id1'], tab['id2']]
+    rows = np.r_[np.arange(tab['id1'].size), np.arange(tab['id2'].size)]
+    o = np.argsort(ids, kind='stable')
+    ids, rows = ids[o], rows[o]
+    u, st = np.unique(ids, return_index=True)
+    en = np.r_[st[1:], ids.size]
+    return {x: rows[a:b] for x, a, b in zip(u.tolist(), st.tolist(), en.tolist())}
+
+
+def subset(tab, people, index=None):
+    """Rows of `tab` with both people in `people`, oriented id1 < id2 (haplotypes follow)."""
+    ps = set(people)
+    if index is not None:
+        cand = np.unique(np.concatenate([index.get(p, np.zeros(0, np.int64)) for p in people]))
+    else:
+        cand = np.arange(tab['id1'].size)
+    a, b = tab['id1'][cand], tab['id2'][cand]
+    m = np.fromiter(((x in ps) and (y in ps) for x, y in zip(a.tolist(), b.tolist())), bool,
+                    count=a.size)
+    out = {k: np.asarray(v)[cand[m]] for k, v in tab.items()}
+    sw = out['id1'] > out['id2']
+    for x, y in (('id1', 'id2'), ('hap1', 'hap2')):
+        out[x], out[y] = np.where(sw, out[y], out[x]), np.where(sw, out[x], out[y])
+    out['src'] = np.arange(out['id1'].size)
+    return out
+
+
+def call(T, cfg, people, maps, seed, couple, cname, phased):
+    """(called table, truth in label space): `T` the couple's true segments (`subset`), `cfg` a
+    `CALLS` entry.  Both carry 'src' (the row of `T`; -1 for a false segment); the called one
+    also 'sw' (the piece was cut or relabeled by a switch error)."""
+    rng = _rng(seed, couple, cname)
+    chroms = list(maps.chroms)
+    L = {c: float(maps.length(c)) for c in chroms}
+    pi = {p: q for q, p in enumerate(people)}
+    flip = rng.integers(0, 2, size=(len(people), len(chroms))) if phased else \
+        np.zeros((len(people), len(chroms)), np.int64)
+    ci = {c: q for q, c in enumerate(chroms)}
+    rate = float(cfg.get('switch_per_cm', 0.0))
+    sws = {}
+    if rate > 0:
+        for p in range(len(people)):
+            for c in chroms:
+                k = rng.poisson(rate * L[c])
+                if k:
+                    sws[(p, ci[c])] = np.sort(rng.uniform(0.0, L[c], k))
+    n = T['id1'].size
+    p1 = np.array([pi[x] for x in T['id1'].tolist()], np.int64)
+    p2 = np.array([pi[x] for x in T['id2'].tolist()], np.int64)
+    cc = np.array([ci[x] for x in T['chrom'].tolist()], np.int64)
+    truth = dict(T)
+    truth['hap1'] = T['hap1'] ^ flip[p1, cc] if n else T['hap1']
+    truth['hap2'] = T['hap2'] ^ flip[p2, cc] if n else T['hap2']
+    rows = []
+    z = np.zeros(0)
+    for r in range(n):
+        x1 = sws.get((int(p1[r]), int(cc[r])), z)
+        x2 = sws.get((int(p2[r]), int(cc[r])), z)
+        s, e = float(T['start_cm'][r]), float(T['end_cm'][r])
+        cuts = np.unique(np.r_[x1, x2])
+        cuts = cuts[(cuts > s) & (cuts < e)]
+        b = np.r_[s, cuts, e]
+        for q in range(b.size - 1):
+            mid = 0.5 * (b[q] + b[q + 1])
+            f1 = np.searchsorted(x1, mid) % 2
+            f2 = np.searchsorted(x2, mid) % 2
+            rows.append((r, b[q], b[q + 1], int(truth['hap1'][r] ^ f1),
+                         int(truth['hap2'][r] ^ f2), int(cuts.size > 0)))
+    src = np.array([x[0] for x in rows], np.int64)
+    s = np.array([x[1] for x in rows], float)
+    e = np.array([x[2] for x in rows], float)
+    h1 = np.array([x[3] for x in rows], np.int64)
+    h2 = np.array([x[4] for x in rows], np.int64)
+    swf = np.array([x[5] for x in rows], np.int64)
+    sd = float(cfg.get('end_sd', 0.0))
+    if sd > 0 and src.size:
+        ln = np.array([L[c] for c in T['chrom'][src].tolist()])
+        s = np.clip(s + rng.normal(0, sd, s.size), 0, ln)
+        e = np.clip(e + rng.normal(0, sd, e.size), 0, ln)
+    C = dict(id1=T['id1'][src], id2=T['id2'][src], hap1=h1, hap2=h2, chrom=T['chrom'][src],
+             start_cm=s, end_cm=e, src=src, sw=swf)
+    fr = float(cfg.get('false_rate', 0.0))
+    if fr > 0:
+        lens = np.array([L[c] for c in chroms])
+        add = []
+        for i in range(len(people)):
+            for j in range(i + 1, len(people)):
+                k = rng.poisson(fr)
+                for _ in range(k):
+                    c = int(rng.choice(len(chroms), p=lens / lens.sum()))
+                    ln = float(cfg['min_cm']) + rng.exponential(FALSE_MEAN)
+                    st = rng.uniform(0, max(lens[c] - ln, 0.0))
+                    add.append((people[i], people[j], int(rng.integers(2)), int(rng.integers(2)),
+                                chroms[c], st, min(st + ln, lens[c])))
+        if add:
+            C = {k: np.r_[C[k], np.array(v, dtype=C[k].dtype)] for k, v in zip(
+                ('id1', 'id2', 'hap1', 'hap2', 'chrom', 'start_cm', 'end_cm'), zip(*add))} | dict(
+                src=np.r_[C['src'], np.full(len(add), -1, np.int64)],
+                sw=np.r_[C['sw'], np.zeros(len(add), np.int64)])
+    keep = (C['end_cm'] - C['start_cm']) >= max(float(cfg['min_cm']), 1e-9)
+    C = {k: v[keep] for k, v in C.items()}
+    return C, truth
+
+
+def pair_rows(tab):
+    """{(id1, id2): row indices} of a table oriented id1 < id2."""
+    out = {}
+    for r, k in enumerate(zip(tab['id1'].tolist(), tab['id2'].tolist())):
+        out.setdefault(k, []).append(r)
+    return {k: np.array(v, np.int64) for k, v in out.items()}
+
+
+# ---- attribution ---------------------------------------------------------------------------------
+
+def _codes(kind, tab, rows, ch, x):
+    from falconer.fam_impute.transmission._track import _codes_for_pair
+    if rows is None:
+        return np.zeros(x.size, np.int64)
+    m = rows[tab['chrom'][rows] == ch]
+    if not m.size:
+        return np.zeros(x.size, np.int64)
+    return _codes_for_pair(kind, tab['start_cm'][m], tab['end_cm'][m],
+                           tab['hap1'][m].astype(np.int64), tab['hap2'][m].astype(np.int64),
+                           np.ones(m.size, np.int64), x)
+
+
+def _probe(tabs, rows, ch, lo, hi):
+    """Probe points in [lo, hi]: every segment end of the pair inside, the midpoints between
+    consecutive ones, and the bounds."""
+    pts = [lo, hi]
+    for tab, rr in zip(tabs, rows):
+        if rr is None:
+            continue
+        m = rr[tab['chrom'][rr] == ch]
+        pts += tab['start_cm'][m].tolist() + tab['end_cm'][m].tolist()
+    p = np.unique(np.clip(np.array(pts, float), lo, hi))
+    mids = 0.5 * (p[1:] + p[:-1])
+    return np.unique(np.r_[p, mids])
+
+
+def classify(C, Tl, T, crow, trow, ch, x, cfg, people_sw):
+    """Cause of a code difference of one pair at position x, and the items behind it."""
+    act_c = [] if crow is None else [r for r in crow.tolist()
+                                     if C['chrom'][r] == ch and C['start_cm'][r] <= x < C['end_cm'][r]]
+    act_t = [] if trow is None else [r for r in trow.tolist()
+                                     if Tl['chrom'][r] == ch and Tl['start_cm'][r] <= x < Tl['end_cm'][r]]
+    for r in act_c:
+        if C['src'][r] < 0:
+            return 'false', ('false', int(r))
+    for r in act_c:
+        q = int(C['src'][r])
+        if not (Tl['start_cm'][q] <= x < Tl['end_cm'][q]):
+            return 'end', ('end', q)
+    have = {int(C['src'][r]) for r in act_c}
+    mn = float(cfg['min_cm'])
+    for q in act_t:
+        if q not in have:
+            ln = float(T['end_cm'][q] - T['start_cm'][q])
+            if ln < mn:
+                return 'short', ('short', q)
+            if people_sw(q):
+                return 'switch', ('switch', q)
+            if cfg.get('end_sd', 0) > 0:
+                return 'end', ('end', q)
+            return 'other', ('other', q)
+    for r in act_c:
+        if C['sw'][r]:
+            return 'switch', ('switch', int(C['src'][r]))
+    return 'other', ('other', -1)
+
+
+# ---- the census ----------------------------------------------------------------------------------
+
+class _Timeout(Exception):
+    pass
+
+
+def _alarm(signum, frame):
+    raise _Timeout()
+
+
+def trace(S, c, segs, labels, opts, cfg, truth, chrom_seconds):
+    from falconer.fam_impute.transmission import trace_couple
+    kw = dict(ids=S['ids'], degree=3, fallback_degree=2, fallback_scope='chromosome', opts=opts,
+              configs=truth, mask_outside=True, tol_cm=float(cfg.get('tol_cm', 0.0)), kmax=2)
+    if not chrom_seconds:
+        ct = trace_couple(S['fam'], c, segs, S['maps'], labels, **kw)
+        return ([] if ct is None else [ct]), []
+    cts, timed = [], []
+    old = signal.signal(signal.SIGALRM, _alarm)
+    try:
+        for ch in S['maps'].chroms:
+            signal.setitimer(signal.ITIMER_REAL, float(chrom_seconds))
+            try:
+                ct = trace_couple(S['fam'], c, segs, S['maps'], labels, chroms=[ch], **kw)
+            except _Timeout:
+                timed.append(str(ch))
+                continue
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            if ct is None:
+                return [], []
+            cts.append(ct)
+    finally:
+        signal.signal(signal.SIGALRM, old)
+    return cts, timed
+
+
+def rel_labels(S, people, cache):
+    """{(a, b): (label, degree)} of the pairs of `people` (sorted ids), from the pedigree."""
+    from popstatgensim.cohort.relatedness import pair_types
+    todo = [(a, b) for i, a in enumerate(people) for b in people[i + 1:] if (a, b) not in cache]
+    if todo:
+        gi = np.array([int(a) for a, _ in todo], np.int64)
+        gj = np.array([int(b) for _, b in todo], np.int64)
+        t = pair_types(S['pop'].pedigree, gi, gj)
+        for k, pr in enumerate(todo):
+            cache[pr] = (str(t['label'][k]), int(t['degree'][k]))
+    return cache
+
+
+def census_couple(S, c, cname, cfg, preset, seed, opts, truth, chrom_seconds, rcache, th):
+    from falconer.fam_impute.transmission import LabelModel, couple_window
+    from falconer.fam_impute.transmission._trace import outside_pairs
+    from falconer.ped_impute.segments import SegmentIndex
+    people = window_people(S['fam'], c, S['ids'])
+    if people is None:
+        return None
+    T = subset(S['tab'], people, S['index'])
+    phased = preset == 'phased'
+    C, Tl = call(T, cfg, people, S['maps'], seed, c, cname, phased)
+    segs = SegmentIndex({k: v for k, v in C.items() if k not in ('src', 'sw')})
+    gl = people if phased else []
+    labels = LabelModel.preset('phased' if phased else 'unphased', gl,
+                               switch_per_cm=float(cfg.get('switch_per_cm', 0.0)) if phased else 0.0)
+    t0 = time.time()
+    cts, timed = trace(S, c, segs, labels, opts, cfg, truth, chrom_seconds)
+    sec = time.time() - t0
+    if not cts and not timed:
+        return None
+    rel_labels(S, people, rcache)
+    crows, trows = pair_rows(C), pair_rows(Tl)
+    kind = 0 if phased else 3
+    # switches per true row (either person has a switch inside it)
+    sw_rows = set(int(q) for q in C['src'][C['sw'] > 0].tolist() if q >= 0)
+    out = []
+    for ch in timed:
+        out.append(dict(chrom=ch, status='timeout', degree=-1, length=float(S['maps'].length(ch))))
+    wins = {}
+    for ct in cts:
+        for ch, r in ct.chroms.items():
+            L = float(S['maps'].length(ch))
+            rec = dict(chrom=ch, status=r.status, degree=int(r.degree), first=r.first_reason,
+                       length=L, seconds=float(r.seconds), reason=r.reason)
+            if r.status != 'ok':
+                out.append(rec)
+                continue
+            if r.degree not in wins:
+                w = couple_window(S['fam'], c, r.degree)
+                gp = sorted(str(S['ids'][v]) for v in
+                            np.asarray(w['nodes'])[np.asarray(w['genotyped'], bool)].tolist())
+                masked = {tuple(sorted(p)) for p in outside_pairs(S['fam'], w, S['ids'])}
+                wins[r.degree] = [(a, b) for i, a in enumerate(gp) for b in gp[i + 1:]
+                                  if (a, b) not in masked]
+            pairs = wins[r.degree]
+            d = r.diagnostics
+            spans = [tuple(map(float, x)) for x in d.get('skipped', [])]
+            rpos = [tuple(map(float, x)) for x in d.get('restart_pos', [])]
+            # restarts over a dropped span are counted with the span
+            bp = [x for x in rpos if not any(x[0] <= a + 1e-9 and b <= x[1] + 1e-9
+                                             for a, b in spans)]
+            events = [('span', a, b) for a, b in spans] + [('restart', a, b) for a, b in bp]
+            # exposure per relationship
+            expo = {}
+            for a, b in pairs:
+                lab, dg = rcache[(a, b)]
+                cr = crows.get((a, b))
+                nseg = 0 if cr is None else int((C['chrom'][cr] == ch).sum())
+                e = expo.setdefault(lab, [0, 0.0, 0])
+                e[0] += 1
+                e[1] += L
+                e[2] += nseg
+            # error items per kind on this chromosome (unmasked pairs)
+            items = {k: set() for k in KINDS}
+            for a, b in pairs:
+                cr, tr = crows.get((a, b)), trows.get((a, b))
+                if cr is not None:
+                    m = cr[C['chrom'][cr] == ch]
+                    items['false'] |= {('false', int(r_)) for r_ in m[C['src'][m] < 0].tolist()}
+                    if cfg.get('end_sd', 0) > 0:
+                        items['end'] |= {('end', int(q)) for q in C['src'][m][C['src'][m] >= 0].tolist()}
+                if tr is not None:
+                    m = tr[Tl['chrom'][tr] == ch]
+                    ln = T['end_cm'][m] - T['start_cm'][m]
+                    items['short'] |= {('short', int(q)) for q in m[ln < float(cfg['min_cm'])].tolist()}
+                    items['switch'] |= {('switch', int(q)) for q in m.tolist() if int(q) in sw_rows}
+            hit = set()
+            evs = []
+            for typ, a, b in events:
+                lo, hi = (a, b) if typ == 'span' else (a - EPS_CM, b + EPS_CM)
+                lo, hi = max(lo, 0.0), min(hi, L)
+                found = []
+                for pa, pb in pairs:
+                    cr, tr = crows.get((pa, pb)), trows.get((pa, pb))
+                    if cr is None and tr is None:
+                        continue
+                    x = _probe((C, Tl), (cr, tr), ch, lo, hi)
+                    dc = _codes(kind, C, cr, ch, x) != _codes(kind, Tl, tr, ch, x)
+                    if not dc.any():
+                        continue
+                    xs = x[np.flatnonzero(dc)]
+                    # the difference nearest the event
+                    xm = xs[np.argmin(np.abs(xs - 0.5 * (a + b)))]
+                    cause, item = classify(C, Tl, T, cr, tr, ch, float(xm), cfg,
+                                           lambda q: q in sw_rows)
+                    lab, dg = rcache[(pa, pb)]
+                    found.append((cause, lab, dg))
+                    if item[0] in items:
+                        hit.add(item)
+                evs.append(dict(type=typ, lo=a, hi=b, pairs=found))
+            rec.update(n_span=len(spans), span_cm=float(sum(b - a for a, b in spans)),
+                       n_restart=len(bp), events=evs, expo=expo,
+                       items={k: [len(v), len(v & hit)] for k, v in items.items()},
+                       pairs=len(pairs), n_called=int(sum(e[2] for e in expo.values())))
+            out.append(rec)
+    sites = []
+    if truth and th is not None:
+        for ct in cts:
+            sites += truth_weights(th, S['pop'], S['gm'], S['fam'], S['ids'], ct, labels,
+                                   S['names'], S['nodes'])
+    return dict(couple=int(c), rows=out, sites=sites, seconds=sec, n_people=len(people))
+
+
+def truth_weights(th, pop, gm, fam, ids, ct, labels, names, glob):
+    """Per site away from interval ends: (weight on the true configuration, sum of squared
+    weights, max weight), as TM-2's truth check (`_truth_weights` of the chain tests), except
+    that the true transmission is read at a map site inside the site's interval, at least 0.1 cM
+    from its ends (the human-like map has about 0.9 cM between sites, so the nearest site can
+    lie past an interval end); sites with no such map site are skipped."""
+    from falconer.fam_impute import transmission as TT
+    from falconer.fam_impute.transmission._trace import _config_key
+    site_cm, site_ch = np.asarray(gm.pos_cm), np.asarray(gm.chrom)
+    out = []
+    for ch, r in ct.chroms.items():
+        if r.status != 'ok':
+            continue
+        w = TT.couple_window(fam, ct.couple, r.degree)
+        lab = np.array([w['genotyped'][i] and labels.is_labeled(ids[v])
+                        for i, v in enumerate(w['nodes'])])
+        cp = TT.compile_pedigree(w['mother'], w['father'], genotyped=w['genotyped'], labeled=lab,
+                                 targets=w['targets'], sex=w['sex'], orientation='exchangeable')
+        Pobj = type('P', (), dict(mo=list(w['mother']), fa=list(w['father']),
+                                  gen=list(w['genotyped']), lab=list(lab)))()
+        Fm = th.Full(Pobj, list(w['targets']))
+        ids_obs = [ids[w['nodes'][cp.nodes[v]]] for v in cp.observed]
+        tids = [ids[w['nodes'][cp.nodes[v]]] for v in cp.targets]
+        nf = [i for i in range(len(w['nodes'])) if w['mother'][i] >= 0 or w['father'][i] >= 0]
+        sel = np.flatnonzero(site_ch == names.index(ch))
+        scm = site_cm[sel]
+        keep, sites = [], []
+        for k in np.flatnonzero(r.interval_end - r.interval_start > 1.0).tolist():
+            lo, hi = r.interval_start[k] + 0.1, r.interval_end[k] - 0.1
+            a, b = np.searchsorted(scm, lo), np.searchsorted(scm, hi)
+            if b <= a:
+                continue
+            q = a + int(np.argmin(np.abs(scm[a:b] - r.pos[k])))
+            keep.append(k)
+            sites.append(sel[q])
+        if not keep or not nf:
+            continue
+        wn = np.asarray(w['nodes'])[nf]
+        st = pop.genome.transmitted_strands(np.asarray(glob)[wn], np.array(sites))
+        for i, k in enumerate(keep):
+            S = 0
+            for qq, v in enumerate(nf):
+                for u in (0, 1):
+                    if (v, u) in Fm.mbit:
+                        S |= int(st[qq, u, i]) << Fm.mbit[(v, u)]
+            for v in Fm.lpeople:
+                S |= (0 if ids[w['nodes'][v]] in r.side_coded else 1) << Fm.sbit[v]
+            key = _config_key(cp.partition(Fm.reduce(cp, S), targets=True), cp, ids_obs, tids,
+                              set(r.side_coded))
+            ix, ww = r.configs[k]
+            m = np.array([r.keys[j] == key for j in ix], bool)
+            out.append((float(ww[m].sum()), float((ww ** 2).sum()), float(ww.max())))
+    return out
+
+
+def cmd_census(a):
+    from falconer.fam_impute.transmission import ChainOptions
+    S = setup(a.pop, a.seed, a.scale)
+    fam, gen = S['fam'], S['gen']
+    cps = fam.couples()
+    ok = [c for c in range(cps.n) if gen[cps.children_of(c)].any()
+          and not (gen[cps.mother[c]] and gen[cps.father[c]])]
+    rng = np.random.default_rng(a.seed)
+    pick = rng.choice(ok, min(a.couples, len(ok)), replace=False).tolist()
+    log('%d candidate couples, %d sampled' % (len(ok), len(pick)))
+    opts = ChainOptions(max_live=a.max_live, max_steps=a.max_steps, prune=a.prune,
+                        on_contradiction='restart')
+    th = _load('tm2_chain_tests', ('tests', 'api', 'test_transmission_chain.py')) if a.truth \
+        else None
+    calls = a.calls.split(',')
+    R = dict(pop=a.pop, preset=a.preset, seed=a.seed, scale=a.scale, n_candidates=len(ok),
+             calls={k: CALLS[k] for k in calls}, couples={k: [] for k in calls},
+             opts=dict(max_live=opts.max_live, max_steps=opts.max_steps, prune=opts.prune,
+                       chrom_seconds=a.chrom_seconds, eps_cm=EPS_CM, false_mean=FALSE_MEAN))
+    rcache = {}
+    t1 = time.time()
+    for q, c in enumerate(pick):
+        if a.budget and time.time() - t1 > a.budget:
+            log('budget reached after %d couples' % q)
+            break
+        for cn in calls:
+            r = census_couple(S, c, cn, CALLS[cn], a.preset, a.seed, opts, a.truth,
+                              a.chrom_seconds, rcache, th)
+            if r is not None:
+                R['couples'][cn].append(r)
+        if a.out:
+            with open(a.out + '.partial', 'w') as f:
+                json.dump(R, f)
+        log('couple %d/%d done (%.0f s)' % (q + 1, len(pick), time.time() - t1))
+    if a.out:
+        with open(a.out, 'w') as f:
+            json.dump(R, f)
+        if os.path.exists(a.out + '.partial'):
+            os.remove(a.out + '.partial')
+    for line in report_lines([R]):
+        log(line)
+
+
+# ---- report --------------------------------------------------------------------------------------
+
+def _deg_class(lab, dg):
+    if dg == 1:
+        return 'deg1 ' + lab
+    if dg in (2, 3):
+        return 'deg%d' % dg
+    if dg > 3:
+        return 'deg4+'
+    return 'unrelated/complex'
+
+
+def summarize(R):
+    out = []
+    for cn, cps in R['couples'].items():
+        rows = [r for x in cps for r in x['rows']]
+        if not rows:
+            continue
+        ok = [r for r in rows if r['status'] == 'ok']
+        L = sum(r['length'] for r in rows)
+        Lok = sum(r['length'] for r in ok)
+        anyc = [r for r in ok if r['n_span'] or r['n_restart']]
+        ev = [e for r in ok for e in r['events']]
+        cause = {}
+        for e in ev:
+            cs = sorted({p[0] for p in e['pairs']}) or ['none']
+            k = '+'.join(cs)
+            cause[k] = cause.get(k, 0) + 1
+        # relationship of the pairs behind contradictions, against exposure
+        rel_ev, rel_expo = {}, {}
+        for r in ok:
+            for lab, v in r['expo'].items():
+                e = rel_expo.setdefault(lab, [0, 0.0, 0])
+                e[0] += v[0]
+                e[1] += v[1]
+                e[2] += v[2]
+            for e in r['events']:
+                for cs, lab, dg in e['pairs']:
+                    rel_ev[lab] = rel_ev.get(lab, 0) + 1
+        items = {k: [0, 0] for k in KINDS}
+        for r in ok:
+            for k, (n, h) in r['items'].items():
+                items[k][0] += n
+                items[k][1] += h
+        S = np.array([s for x in cps for s in x['sites']], float).reshape(-1, 3)
+        tr = {}
+        if S.size:
+            tw, sq, mx = S[:, 0], S[:, 1], S[:, 2]
+            conf = mx > 0.99
+            tr = dict(sites=int(S.shape[0]), truth_mean=float(tw.mean()), sq_mean=float(sq.mean()),
+                      confident=float(conf.mean()),
+                      confident_wrong=float((conf & (tw < 0.01)).mean()))
+        out.append(dict(
+            pop=R['pop'], preset=R['preset'], call=cn, couples=len(cps), chroms=len(rows),
+            status={s: sum(1 for r in rows if r['status'] == s) for s in
+                    sorted({r['status'] for r in rows})},
+            fallback=float(np.mean([r.get('first') is not None for r in rows])),
+            chrom_with_contradiction=len(anyc) / max(1, len(ok)),
+            couples_with_contradiction=float(np.mean([
+                any((r['status'] == 'ok' and (r['n_span'] or r['n_restart'])) or
+                    r['status'] == 'failed' for r in x['rows']) for x in cps])),
+            spans=sum(r['n_span'] for r in ok), restarts=sum(r['n_restart'] for r in ok),
+            per_100cM=(sum(r['n_span'] + r['n_restart'] for r in ok) / max(Lok, 1e-9)) * 100,
+            span_cm_share=sum(r['span_cm'] for r in ok) / max(Lok, 1e-9),
+            failed_cm_share=sum(r['length'] for r in rows if r['status'] == 'failed') / max(L, 1e-9),
+            span_len_q=[float(np.percentile([e['hi'] - e['lo'] for e in ev if e['type'] == 'span'], q))
+                        for q in (50, 90)] if any(e['type'] == 'span' for e in ev) else [],
+            causes=cause, rel_ev=rel_ev, rel_expo=rel_expo, items=items,
+            called_per_pair=sum(r['n_called'] for r in ok) / max(1, sum(r['pairs'] for r in ok)),
+            sec_mean=float(np.mean([x['seconds'] for x in cps])), truth=tr))
+    return out
+
+
+def report_lines(runs):
+    rows = [s for R in runs for s in summarize(R)]
+    L = []
+    L.append('| population | level | calls | couples | couple-chromosomes | with a contradiction '
+             '(would fail) | couples with one | per 100 cM | dropped intervals | restarts at a '
+             'breakpoint | cM dropped | cM in failed chromosomes | fall back to cap 2 | seconds per couple |')
+    L.append('|' + '---|' * 14)
+    for r in rows:
+        L.append('| %s | %s | %s | %d | %d | %.1f%% | %.1f%% | %.3f | %d | %d | %.3f%% | %.2f%% | %.1f%% | %.0f |'
+                 % (r['pop'], r['preset'], r['call'], r['couples'], r['chroms'],
+                    100 * r['chrom_with_contradiction'], 100 * r['couples_with_contradiction'],
+                    r['per_100cM'], r['spans'], r['restarts'], 100 * r['span_cm_share'],
+                    100 * r['failed_cm_share'], 100 * r['fallback'], r['sec_mean']))
+    L.append('')
+    L.append('| population | level | calls | contradictions by cause of the pairs involved | '
+             'share of error items behind a contradiction (items) |')
+    L.append('|---|---|---|---|---|')
+    for r in rows:
+        n = sum(r['causes'].values())
+        cs = ', '.join('%s %.0f%%' % (k, 100 * v / max(1, n)) for k, v in
+                       sorted(r['causes'].items(), key=lambda kv: -kv[1])) or '-'
+        it = ', '.join('%s %.1f%% (%d)' % (k, 100 * h / max(1, t), t)
+                       for k, (t, h) in r['items'].items() if t) or '-'
+        L.append('| %s | %s | %s | %s | %s |' % (r['pop'], r['preset'], r['call'], cs, it))
+    L.append('')
+    L.append('| population | level | calls | relationship | window pairs | called segments '
+             'per pair | pairs behind contradictions | per pair | share of pairs behind |')
+    L.append('|---|---|---|---|---|---|---|---|---|')
+    for r in rows:
+        tot = sum(r['rel_ev'].values())
+        for lab in sorted(r['rel_expo'], key=lambda k: -r['rel_expo'][k][0]):
+            npair, cm, ns = r['rel_expo'][lab]
+            ev = r['rel_ev'].get(lab, 0)
+            if npair < 20 and not ev:
+                continue
+            L.append('| %s | %s | %s | %s | %d | %.1f | %d | %.3f | %.0f%% |'
+                     % (r['pop'], r['preset'], r['call'], lab, npair, ns / max(1, npair), ev,
+                        ev / max(1, npair), 100 * ev / max(1, tot)))
+    if any(r['truth'] for r in rows):
+        L.append('')
+        L.append('| population | level | calls | sites | mean weight on the truth | mean sum of '
+                 'squared weights | confident (max > 0.99) | confident and wrong |')
+        L.append('|---|---|---|---|---|---|---|---|')
+        for r in rows:
+            t = r['truth']
+            if t:
+                L.append('| %s | %s | %s | %d | %.3f | %.3f | %.1f%% | %.2f%% |'
+                         % (r['pop'], r['preset'], r['call'], t['sites'], t['truth_mean'],
+                            t['sq_mean'], 100 * t['confident'], 100 * t['confident_wrong']))
+    return L
+
+
+def cmd_report(a):
+    runs = []
+    for p in a.inputs.split(','):
+        with open(p) as f:
+            runs.append(json.load(f))
+    for line in report_lines(runs):
+        print(line)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    c = sub.add_parser('census')
+    c.add_argument('--pop', default='rm')
+    c.add_argument('--preset', default='unphased', choices=('unphased', 'phased'))
+    c.add_argument('--calls', default='true,thr2,thr4,end,false,all')
+    c.add_argument('--seed', type=int, default=1)
+    c.add_argument('--scale', type=float, default=1.0)
+    c.add_argument('--couples', type=int, default=40)
+    c.add_argument('--max-live', type=int, default=10000)
+    c.add_argument('--max-steps', type=int, default=5_000_000)
+    c.add_argument('--prune', type=float, default=1e-6)
+    c.add_argument('--chrom-seconds', type=float, default=120.0)
+    c.add_argument('--budget', type=float, default=None)
+    c.add_argument('--truth', action='store_true')
+    c.add_argument('--out')
+    r = sub.add_parser('report')
+    r.add_argument('--inputs', required=True)
+    a = ap.parse_args(argv)
+    if a.cmd == 'census':
+        cmd_census(a)
+    else:
+        cmd_report(a)
+
+
+if __name__ == '__main__':
+    main()

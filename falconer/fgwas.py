@@ -8,6 +8,7 @@ robustness") in one entry point, on observed or imputed parental genotypes.
     r.alpha, r.se_alpha               # average non-transmitted coefficient (Model 1)
     r.beta_population                 # delta + alpha: the population effect (Guan et al.)
     r.neff                            # trio-equivalent effective sample size per SNP
+    r.neff_dir, r.neff_dir_pred       # realized vs a-priori N_eff (also neff_ntc, neff_pop, _tan)
     fgwas.relative_neff(r_sibdiff, r) # Guan et al.'s relative effective sample size
     fgwas.bias_summary(r.beta, r.se)  # mean Z^2 and the nonsampling variance (their Eq. 2)
 
@@ -107,14 +108,52 @@ the mother); Table 1's coefficient is the one on t (their [0] + [2]).  It also s
 any of the four groups is empty.  This module fits Table 1 as written; the test
 `test_snipar_robust_gap` keeps the difference documented.
 
-Effective sample size (`neff`, per SNP), in trio units (task 014201, decision D-0084):
-`falconer.fam_impute.neff.neff_from_se`, 2 sigma2 / (V_j SE_j^2) for the direct effect and
-sigma2 / (V_j SE_j^2) for the population effect, V_j = 2 f_j (1 - f_j), sigma2 = sigma2_s +
-sigma2_e the null model's residual variance; n unrelated trios count n for each.  `neff=` takes
-another function of the result.  The a-priori values from the imputation's theta_perp are
-`falconer.fam_impute.neff` (`pooled_m1`, `pooled_m2`, `neff_direct`, `neff_stratified_sum`,
-`neff_sibdiff`; keys delta, alpha, beta).  Guan et al.'s relative effective sample size of
-estimator a against b is Var(b) / Var(a): `relative_neff(b, a)`.
+Effective sample size, per SNP, in trio units (task 014201's neff_design.md, sections 3 and 6;
+decision D-0084): n unrelated trios count n for every target.  Columns (`NEFF_COLUMNS`, also in
+`frame()` under these names):
+
+    neff_dir       realized, direct effect: 2 sigma2 / (V_j SE_j^2)
+    neff_ntc       realized, average NTC (Model 2: (alpha_p + alpha_m) / 2): sigma2 / (V_j SE^2)
+    neff_pop       realized, population effect delta + alpha: sigma2 / (V_j SE^2)
+    neff_dir_pred  a priori, direct effect, from the imputation's theta_perp
+    neff_dir_tan   neff_dir in Tan et al.'s unit, (1/2) (sigma2_y / sigma2) neff_dir
+
+with V_j = 2 f_j (1 - f_j) (f among the analysed rows), sigma2 = sigma2_s + sigma2_e the null
+model's residual variance and sigma2_y the phenotype's variance over the analysed rows
+(`falconer.fam_impute.neff.neff_from_se`, `to_tan`).  A target the design does not estimate is
+NaN ('population' has only neff_pop; 'sib_difference', 'nt' and 'robust' only neff_dir).
+`neff` is the default `neff=` (trio_equivalent_neff: neff_dir, or neff_pop for 'population');
+`neff=` takes another function of the result.
+
+The prediction (tiers A/B of the note) is `neff.neff_direct` (pooled Model 1, or Model 2 with
+Omega~) over the analysed rows' sibships (the GLS groups; a sibship enters with its members' mean
+theta_perp) at the fitted sibling residual correlation r = sigma2_s / (sigma2_s + sigma2_e), so it
+predicts this fit's standard errors; the design value at r = 0 (the phenotype-free headline,
+D-0084 choice 3) is in `diagnostics['neff']`.  Per row, theta_perp comes from `theta_perp=`
+((n,), or (n, m) for per-SNP values such as snipar's IBD-dependent ones; then exact per SNP
+through the affine dependence of the information on theta_perp) and, for Model 2, Omega~ from
+`omega=`; `parents_from_fam_impute` returns both.  NaN rows take the value implied by the parent
+status: two genotyped parents 1 (Omega~ = I - J/4), no parental value (g/2 + f per parent) 0,
+one genotyped parent with the other missing 3/4 (the second moment of the g/2 + f fill, which
+is not calibrated: its NTC is biased, but the SE follows these moments; under Model 2 the pair
+does not identify delta), an imputed parent unknown (the prediction is then skipped and the
+reason logged).  Rows with theta_perp < 0 (`af_*`, condition C2 fails) also skip it.  For
+'sib_difference' the prediction is `neff.neff_sibdiff` of the analysed sibship sizes at r
+(approximate when genotyped sibs are not analysed: their genotypes still enter the sibship
+mean); 'nt', 'robust' and 'population' have none.
+
+The check: per SNP the ratio realized / predicted; its median over SNPs and the ratio of the
+harmonic means go to `diagnostics['neff']` and a log line, flagged when the median is off by more
+than `NEFF_PRED_TOL` (10%, neff_design.md section 6).  Under the note's conditions they agree to
+O(p/N) (simulations in tests/api/test_fgwas_api.py: within 0.5%); a flag means the imputation
+carries less (or more) than its theta_perp reports, or a departure from the note's model
+(population structure, inbreeding, assortative mating, covariates that absorb genotype
+variance).  The log also has one line of medians (direct [pred], NTC, population, per proband;
+harmonic mean; Tan's unit), and `diagnostics['neff']` the medians and harmonic means of every
+column (D-0084 choice 4), Theta, the predicted NTC and population values and, under Model 2,
+`m2_estimable` (False, with a warning, when the imputations' summed Omega~ does not separate
+the parents, e.g. relatives through one side only).  Guan et al.'s relative effective sample
+size of estimator a against b is Var(b) / Var(a): `relative_neff(b, a)`.
 
 Conventions: as `falconer.gwas`: the counted allele is A1 for packed input (00 = two copies),
 whatever a dense matrix holds otherwise; a missing call (NaN, negative, PLINK 01) is filled with

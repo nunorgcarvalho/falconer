@@ -407,6 +407,13 @@ def test_parents_from_fam_impute():
     assert set(src) == {'observed', 'uaf_pop'}
     assert not out['related'][rows[src == 'uaf_pop']].any()
     assert out['related'][rows[src == 'observed']].all()
+    close(out['theta_perp'][rows[src == 'observed']], np.ones(int((src == 'observed').sum())),
+          'observed theta_perp')
+    close(out['theta_perp'][rows[src == 'uaf_pop']], np.zeros(int((src == 'uaf_pop').sum())),
+          'uaf_pop theta_perp', atol=1e-9)
+    close(out['omega'][rows[src == 'observed']],
+          np.tile([0.75, -0.25, 0.75], (int((src == 'observed').sum()), 1)), 'observed omega')
+    assert np.isnan(out['theta_perp'][n_ch:]).all()
     y = np.r_[d['y'], np.full(2 * nk, np.nan)]
     kw = {k: v for k, v in out.items() if v is not None}
     r = fgwas.fit(G, y, design='unified', varcomp='ols', **kw)
@@ -417,6 +424,10 @@ def test_parents_from_fam_impute():
     close(r.beta, r2.beta, 'unified from the adapter', rtol=1e-5)
     ry = fgwas.fit(G, y, design='young', varcomp='ols', **kw)
     assert ry.n == int((src == 'observed').sum())
+    # the adapter's theta_perp feeds the a-priori N_eff: trios and lone children
+    no = int((src == 'observed').sum())
+    assert abs(ry.neff_dir_pred[0] - no) < 1e-6
+    assert abs(r.neff_dir_pred[0] - 2 * n_ch * no / (n_ch + no)) < 1e-6
 
 
 def test_unified_warns_on_per_individual_linear_mean():
@@ -458,6 +469,164 @@ def test_unified_warns_on_per_individual_linear_mean():
         warnings.simplefilter('always')
         fgwas.fit(G, y, par_sum=par_pool, **kw)
     assert not any('vary across individuals' in str(x.message) for x in wl)
+
+
+
+# ---- N_eff columns (neff_design.md section 6, decision D-0084) -----------------------------------
+
+def _sib_cohort(seed, n0, n1, m, f, r):
+    """n0 phased-IBD sib pairs and n1 singletons; a null phenotype with sibling residual
+    correlation r."""
+    rng = np.random.default_rng(seed)
+    g, imp, ibd, _ = _sib_pairs_with_ibd(rng, n0, m, f)
+    G = np.vstack([g[:, 0], g[:, 1], rng.binomial(2, f, (n1, m))]).astype(float)
+    S = np.vstack([imp, imp, np.full((n1, m), np.nan)])
+    fam = np.r_[np.arange(n0), np.arange(n0), -np.ones(n1, int)]
+    u = rng.standard_normal(n0) * np.sqrt(r)
+    e = rng.standard_normal(2 * n0 + n1)
+    y = np.r_[u, u, np.zeros(n1)] + e * np.r_[np.full(2 * n0, np.sqrt(1 - r)), np.ones(n1)]
+    st = np.r_[np.ones((2 * n0, 2)), -np.ones((n1, 2))].astype(np.int8)
+    tp = np.r_[np.full(2 * n0, 0.5), np.zeros(n1)]
+    return dict(G=G, S=S, fam=fam, y=y, st=st, tp=tp, ibd=ibd, rng=rng)
+
+
+def test_neff_columns_sib_pairs():
+    """Phased-IBD sib pairs (theta_perp 1/2) plus singletons, r = 0 and 0.3: neff_dir_pred is
+    neff.neff_direct at the fitted r (sib pairs alone: (2 + r) / (3 (1 - r^2)) per individual,
+    Young et al. 2022 SN Table 6), the realized columns agree within 3%, the population and NTC
+    columns follow the pooled formulas, Tan's unit is (1/2)(sigma2_y / sigma2) neff_dir, and the
+    frame carries the section-6 field names."""
+    from falconer.fam_impute import neff
+    n0, n1, m, f = 3000, 2000, 300, 0.3
+    for r_true in (0.0, 0.3):
+        d = _sib_cohort(5, n0, n1, m, f, r_true)
+        kw = dict(par_sum=d['S'], family=d['fam'], freq=np.full(m, f), parent_status=d['st'],
+                  theta_perp=d['tp'])
+        for design in ('young', 'unified', 'sib_difference'):
+            lines = []
+            r = fgwas.fit(d['G'], d['y'], design=design, log=lines.append, **kw)
+            h = r.varcomp['h']
+            if design == 'sib_difference':
+                expect = neff.neff_sibdiff(np.full(n0, 2), r=h)
+            else:
+                rows = 2 * n0 + (n1 if design == 'unified' else 0)
+                sizes = np.r_[np.full(n0, 2), np.ones(rows - 2 * n0, int)]
+                tpf = np.r_[np.full(n0, 0.5), np.zeros(rows - 2 * n0)]
+                dd = neff.neff_direct(tpf, family_size=sizes, r=h)
+                expect = dd['delta']
+                assert abs(r.diagnostics['neff']['neff_pred_ntc'] - dd['alpha']) < 1e-6
+                if design == 'young':
+                    per = (2 + h) / (3 * (1 - h * h))
+                    assert abs(expect / (2 * n0) - per) < 1e-9, (expect, per)
+                ok = np.isfinite(r.neff_pop)
+                assert abs(np.median(r.neff_pop[ok]) / dd['beta'] - 1) < 0.03
+                assert abs(np.median(r.neff_ntc) / dd['alpha'] - 1) < 0.05
+            close(r.neff_dir_pred, np.full(m, expect), 'neff_dir_pred %s' % design)
+            nd = r.diagnostics['neff']
+            assert abs(nd['pred_ratio_median'] - 1) < 0.03, (design, r_true, nd)
+            assert not nd['pred_flag']
+            assert any(x.startswith('N_eff (trio units) direct') for x in lines)
+            assert any(x.startswith('N_eff check') for x in lines)
+            s2 = r.varcomp['sigma2_s'] + r.varcomp['sigma2_e']
+            yv = np.var(d['y'][r.individuals], ddof=1)
+            close(r.neff_dir_tan, 0.5 * yv / s2 * r.neff_dir, 'Tan unit')
+            close(r.neff_dir, r.neff, 'neff_dir is the default neff')
+            fr = r.frame()
+            for c in fgwas.NEFF_COLUMNS:
+                assert c in fr.columns
+    rp = fgwas.fit(d['G'], d['y'], design='population', family=d['fam'])
+    assert np.isnan(rp.neff_dir).all() and np.isnan(rp.neff_dir_pred).all()
+    close(rp.neff_pop, rp.neff, 'population: neff_pop is the default neff')
+
+
+def test_neff_pred_per_snp():
+    """theta_perp per row and SNP: constant columns give the per-row prediction; the affine
+    per-SNP formula equals neff.neff_direct column by column at r != 0; with the phased IBD
+    states' per-SNP values (IBD0 1, IBD1 1/2, IBD2 0) the per-SNP prediction tracks the
+    realized N_eff (median ratio within 3%)."""
+    from falconer.fam_impute import neff
+    n0, n1, m, f = 3000, 1000, 300, 0.4
+    d = _sib_cohort(9, n0, n1, m, f, 0.3)
+    kw = dict(par_sum=d['S'], family=d['fam'], freq=np.full(m, f), parent_status=d['st'],
+              design='unified')
+    r1 = fgwas.fit(d['G'], d['y'], theta_perp=d['tp'], **kw)
+    r2 = fgwas.fit(d['G'], d['y'], theta_perp=np.repeat(d['tp'][:, None], m, 1), **kw)
+    close(r2.neff_dir_pred, r1.neff_dir_pred, 'constant per-SNP theta_perp', rtol=1e-10)
+    tps = np.where(d['ibd'] == 0, 1.0, np.where(d['ibd'] == 1, 0.5, 0.0))       # (n0, m)
+    tp2 = np.vstack([tps, tps, np.zeros((n1, m))])
+    r3 = fgwas.fit(d['G'], d['y'], theta_perp=tp2, **kw)
+    h = r3.varcomp['h']
+    sizes = np.r_[np.full(n0, 2), np.ones(n1, int)]
+    for j in (0, 7, 101):
+        dj = neff.neff_direct(np.r_[tps[:, j], np.zeros(n1)], family_size=sizes, r=h)
+        assert abs(r3.neff_dir_pred[j] / dj['delta'] - 1) < 1e-10, (j, r3.neff_dir_pred[j], dj)
+    assert np.std(r3.neff_dir_pred) > 0
+    assert abs(r3.diagnostics['neff']['pred_ratio_median'] - 1) < 0.03
+
+
+def test_neff_model2_and_defaults():
+    """Mother-child pairs: with the father imputed from phase (Omega~ duo_mother_observed,
+    theta_perp 1/2) Model 1 predicts 2/3 and Model 2 1/2 per individual; with the father left
+    missing (fgwas fills g/2 + f) the status default (theta_perp 3/4) predicts what the fit
+    realizes (Model 2 cannot separate that pair: not estimable); trios need no theta_perp (1 each); imputed rows without theta_perp skip the
+    prediction; a cohort of maternal half-sib BLUP imputations leaves Model 2's direct effect
+    not estimable (warned, m2_estimable False)."""
+    from falconer.fam_impute import neff
+    rng = np.random.default_rng(12)
+    n, m, f = 6000, 300, 0.35
+    gm = rng.binomial(2, f, (n, m))
+    gp = rng.binomial(2, f, (n, m))
+    a_m = rng.binomial(1, gm / 2.0)
+    a_p = rng.binomial(1, gp / 2.0)
+    G = (a_m + a_p).astype(float)
+    y = rng.standard_normal(n)
+    st = np.tile([0, 1], (n, 1)).astype(np.int8)
+    om = np.tile(neff.OMEGA['duo_mother_observed'], (n, 1, 1))
+    kw = dict(mother=gm.astype(float), father=a_p + f, parent_status=st, varcomp='ols',
+              freq=np.full(m, f), theta_perp=np.full(n, 0.5), omega=om, design='young')
+    r1 = fgwas.fit(G, y, **kw)
+    r2 = fgwas.fit(G, y, parsum=False, **kw)
+    assert abs(r1.neff_dir_pred[0] / n - 2 / 3) < 1e-9
+    assert abs(r2.neff_dir_pred[0] / n - 1 / 2) < 1e-9
+    assert r2.diagnostics['neff']['m2_estimable']
+    for r in (r1, r2):
+        assert abs(r.diagnostics['neff']['pred_ratio_median'] - 1) < 0.03, r.diagnostics['neff']
+    # one parent observed, the other missing: g/2 + f fill, theta_perp 3/4 from the status
+    fa = np.full((n, m), np.nan)
+    st1 = np.tile([0, -1], (n, 1)).astype(np.int8)
+    r3 = fgwas.fit(G, y, mother=gm.astype(float), father=fa, parent_status=st1, varcomp='ols',
+                   freq=np.full(m, f), design='unified')
+    assert abs(r3.neff_dir_pred[0] / n - 2 * 0.75 / 1.75) < 1e-9
+    assert abs(r3.diagnostics['neff']['pred_ratio_median'] - 1) < 0.03, r3.diagnostics['neff']
+    r3b = fgwas.fit(G, y, mother=gm.astype(float), father=fa, parent_status=st1, varcomp='ols',
+                    freq=np.full(m, f), design='unified', parsum=False)
+    # Model 2 there: the filled father is linear in g, so delta is not identified, as predicted
+    assert r3b.diagnostics['neff']['m2_estimable'] is False
+    assert np.isnan(r3b.beta).all() and r3b.neff_dir_pred[0] == 0.0
+    # trios: no theta_perp needed
+    r4 = fgwas.fit(G, y, mother=gm.astype(float), father=gp.astype(float), varcomp='ols',
+                   design='trio')
+    assert abs(r4.neff_dir_pred[0] - n) < 1e-6
+    assert abs(r4.diagnostics['neff']['pred_ratio_median'] - 1) < 0.03
+    # imputed rows, no theta_perp: skipped, logged
+    lines = []
+    r5 = fgwas.fit(G, y, mother=gm.astype(float), father=a_p + f, parent_status=st,
+                   varcomp='ols', design='young', log=lines.append)
+    assert np.isnan(r5.neff_dir_pred).all()
+    assert any('N_eff prediction skipped' in x for x in lines)
+    assert 'pred_ratio_median' not in r5.diagnostics['neff']
+    # a miscalibrated theta_perp (claimed 1 for an imputation worth 1/2) is flagged
+    r6 = fgwas.fit(G, y, **dict(kw, theta_perp=np.ones(n), omega=None))
+    assert r6.diagnostics['neff']['pred_flag']
+    # half-sib BLUP only: Model 2 not estimable
+    lines = []
+    omh = np.tile(neff.OMEGA['halfsib_maternal_blup'], (n, 1, 1))
+    r7 = fgwas.fit(G, y, mother=gm + 0.0, father=gp + 0.0, parent_status=np.ones((n, 2), np.int8),
+                   varcomp='ols', design='young', parsum=False, theta_perp=np.full(n, 1 / 15),
+                   omega=omh, log=lines.append)
+    assert r7.diagnostics['neff']['m2_estimable'] is False
+    assert any('not estimable' in x for x in lines)
+    assert r7.neff_dir_pred[0] == 0.0
 
 
 if __name__ == '__main__':

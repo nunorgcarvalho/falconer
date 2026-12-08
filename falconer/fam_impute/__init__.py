@@ -14,6 +14,9 @@ FI-5 snipar):
     weight matrix and accuracies a linear method returns (`_plan`);
   * `impute`, `plan`: the streaming engine and the plan-only entry (`_engine`), over genotypes
     in any falconer form;
+  * N_eff (fam_impute/methods/neff.md): the pure functions in `neff`; `plan.neff()` /
+    `plan_neff(plans)` before genotypes, and at stage 5 the result's `neff_snp`,
+    `theta_perp_emp`, `neff()` and `calibration()` (`_neff_stage`);
   * `MeanModel` (`_freq`): population ('pop', 'given') means; the expected-value fill
     (2 p, never p) is in `_fill`;
   * the PC mean (task FI-4, `MeanModel.pc` / `PCMeanModel`, `_pcfreq`): an ancestry-specific
@@ -60,6 +63,7 @@ from ._registry import (Method, Context, Coverage, Cascade, register, register_c
 from . import _registry
 from ._sink import read_v1, write_v1, rdr_inputs, V1Sums, FixedPointView, encode_u16, decode_u16  # noqa: F401
 from ._engine import impute, plan, Block  # noqa: F401
+from ._neff_stage import plan_table as plan_neff  # noqa: F401
 from ._gv import genetic_values, pgs, PGS, GeneticValues  # noqa: F401
 from ._gaussian import GaussianPlan, covariance_plan, THETA_PERP_CLASSES  # noqa: F401
 from ._ensemble import FamilyEnsemble  # noqa: F401

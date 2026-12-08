@@ -134,13 +134,22 @@ class FamImputeResult(Result):
     n_obs_alleles   (n_o, m) float16 snipar's observed parental alleles, on request
     gv, gv_var      (n_o, k) imputed parental genetic values and their error variances
                     (section 7), when betas are given
+    neff_snp        the stage-5 N_eff sums per SNP (fam_impute/methods/neff.md): a dict of
+                    (m,) float64 arrays 'Theta' (the covered probands' sum of theta_perp),
+                    'Omega_pp', 'Omega_pm', 'Omega_mm' (their summed Omega~, paternal first;
+                    NaN where a covered proband's per-parent covariance is unknown) and
+                    'n_covered'; None when the run skipped it
+    theta_perp_emp  (n_o,) empirical theta_perp of each proband, the calibration statistic
+                    (`neff.theta_perp_empirical` over the run's calibration SNPs); None when
+                    not computed
     n_rows          size of the genotype row space the rows refer to (for rdr_args)
     options         the run's settings: mean model, weights mode, kinship mode, ...
     messages, timing, diagnostics   as every Result (diagnostics: per-method counts,
                     coverage by configuration, snipar per-SNP statistics)
 
     Views: par_sum, mother, father ((n_o, m), materialized on first access), g_par(),
-    frame(fam), rdr_args().  table(): 'coverage' (share of probands imputed; per source
+    frame(fam), rdr_args(); neff() (the cohort N_eff table) and calibration() (empirical vs
+    reported theta_perp per method).  table(): 'coverage' (share of probands imputed; per source
     with the source as label), 'theta', 'theta_perp' and 'tau2' (means over the targets
     probands point at); se NaN."""
     method: str
@@ -166,13 +175,15 @@ class FamImputeResult(Result):
     gv_var: np.ndarray = field(default=None, repr=False)
     n_rows: int = None
     options: dict = field(default_factory=dict)
+    neff_snp: dict = field(default=None, repr=False)
+    theta_perp_emp: np.ndarray = field(default=None, repr=False)
     _views: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     _dict_exclude = ('individuals', 'sites', 'target', 'target_par_sum', 'target_mother',
                      'target_father', 'parent_status', 'mother_row', 'father_row', 'source',
                      'theta', 'theta_perp', 'tau2', 'oriented', 'target_ids', 'pcov', 'profile',
                      'n_obs_alleles', 'gv',
-                     'gv_var', '_views')
+                     'gv_var', 'neff_snp', 'theta_perp_emp', '_views')
 
     def __post_init__(self):
         self.individuals = _rows_1d(self.individuals, 'individuals')
@@ -210,6 +221,11 @@ class FamImputeResult(Result):
             _check_2d(getattr(self, name), name, n, m)
         for name in ('gv', 'gv_var'):
             _check_2d(getattr(self, name), name, n, None)
+        if self.theta_perp_emp is not None:
+            self.theta_perp_emp = _rows_1d(self.theta_perp_emp, 'theta_perp_emp', n, np.float64)
+        if self.neff_snp is not None:
+            self.neff_snp = {k: _rows_1d(v, 'neff_snp[%s]' % k, m, np.float64)
+                             for k, v in self.neff_snp.items()}
 
     # -- sizes and views ------------------------------------------------------------------
 
@@ -274,7 +290,9 @@ class FamImputeResult(Result):
         source, mother_row, father_row, status_mother, status_father, oriented, theta,
         theta_perp, tau2 (of the proband's target), then the information profile's columns
         (`_profile.PROFILE_COLUMNS`: theta_perp_from, tp_nuclear, tp_relatives, tp_deg2,
-        tp_deg3, tp_deg4, mean_model, mean_weight) when the result has one."""
+        tp_deg3, tp_deg4, mean_model, mean_weight) when the result has one, then nu_direct
+        (the stand-alone direct-effect N_eff, `neff.nu` of theta_perp; NaN where theta_perp
+        < 0) and theta_perp_emp (the calibration statistic) when computed."""
         import pandas as pd
         cols = {}
         if fam is not None:
@@ -293,7 +311,33 @@ class FamImputeResult(Result):
             cols[name] = getattr(self, name)[self.target]
         if self.profile is not None:
             cols.update(self.profile.columns(self.target))
+        from ._neff_stage import nu_direct
+        cols['nu_direct'] = nu_direct(self.theta_perp[self.target])
+        if self.theta_perp_emp is not None:
+            cols['theta_perp_emp'] = self.theta_perp_emp
         return pd.DataFrame(cols)
+
+    def neff(self, r=0.0, log=None):
+        """The cohort N_eff table after imputation (tier B of the N_eff design; fam_impute/
+        methods/neff.md): a pandas DataFrame with one row per estimator ('pooled_m1',
+        'pooled_m2' where the per-parent covariances are known, 'stratified', 'sibdiff' when
+        some target is shared by sibs, 'rdr_3comp', 'rdr_2comp') and target ('delta', 'alpha',
+        'beta'; 'rdr_vp', 'rdr_vo', 'rdr_c'), columns estimator, target, N, Theta, neff
+        (trio units, from the probands' theta_perp), neff_per_proband, neff_tan (Tan et al.'s
+        unit), r, estimable, exact, and for the per-SNP estimators the median and harmonic
+        mean over SNPs (neff_median, neff_harmonic, n_snps) from `neff_snp`.  Probands with
+        theta_perp < 0 (af_*) or none are left out.  `r` is the sibling residual correlation
+        (0, the phenotype-free headline, by default); `log` gets the headline lines."""
+        from ._neff_stage import result_table
+        return result_table(self, r=r, log=log)
+
+    def calibration(self, tol=0.05, log=None):
+        """The calibration check (decision D-0084): per method (`source`) and over all, the
+        probands' summed empirical and reported theta_perp, their ratio, a flag when it is off
+        by more than `tol`, and the realized pooled direct N_eff the empirical sum implies
+        (pandas DataFrame); None without `theta_perp_emp`."""
+        from ._neff_stage import calibration_table
+        return calibration_table(self, tol=tol, log=log)
 
     def rdr_filter(self, min_theta_perp=RDR_MIN_THETA_PERP):
         """The probands RDR uses and the ones it leaves out for want of information about their

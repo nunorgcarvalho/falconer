@@ -644,7 +644,7 @@ def test_v1_round_trip():
                                     'status_mother', 'status_father', 'oriented', 'source',
                                     'theta', 'theta_perp', 'tau2', 'row', 'theta_perp_from',
                                     'tp_nuclear', 'tp_relatives', 'tp_deg2', 'tp_deg3', 'tp_deg4',
-                                    'mean_model', 'mean_weight']
+                                    'mean_model', 'mean_weight', 'nu_direct', 'theta_perp_emp']
         assert pr['FID'][0] == 'f' + pr['IID'][0]
         # the information profile reads back as written
         rp = fi.read_v1(os.path.join(tmp, 'sub', 'run_float32'), fam=bed.fam)

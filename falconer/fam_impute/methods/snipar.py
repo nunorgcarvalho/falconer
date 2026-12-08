@@ -430,6 +430,15 @@ class Snipar(Method):
             dd = np.where(fin & valid[None, :] & np.isfinite(D), D / (4.0 * s2[None, :]), 0.0)
         np.add.at(acc['d'], st.fam_t, dd.sum(1))
         acc['n'] += int(valid.sum())
+        if acc.get('snp_w') is not None:
+            # the engine's stage-5 N_eff: per SNP, the probands' sum of the per-cell theta_perp
+            # (1 - tau2_cell / tau2_self) where the method imputed, and their number
+            from .._plan import accuracy
+            c = fin & valid[None, :]
+            wf = np.asarray(acc['snp_w'], dtype=np.float64)[st.fam_t][:, None]
+            _, tpc = accuracy(v, 1.0, np.asarray(acc['snp_t2s'])[st.fam_t][:, None])
+            acc['snp_theta'][block.pos] += np.where(c, wf * tpc, 0.0).sum(axis=0)
+            acc['snp_n'][block.pos] += np.where(c, wf, 0.0).sum(axis=0)
         B = getattr(block, 'betas', None)
         if B is not None:
             b2 = np.where(valid[:, None], np.asarray(B, dtype=np.float64) ** 2, 0.0)   # (b, k)

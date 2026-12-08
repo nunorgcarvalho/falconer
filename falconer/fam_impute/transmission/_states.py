@@ -21,6 +21,15 @@ What it does, all vectorized over states:
     configuration, design 2.3) of many states, deduplicated.
 Every candidate state tested against an observation counts as one search **step**; the chain
 bounds the steps (D-0079, as amended by the design session in 4.5.2).
+
+Links (TM-2c, design 3.4.2).  With link groups in the compiled pedigree, `founder_ids` applies
+the on values (the later end's founder allele becomes a copy of the earlier end's), and a
+state is **valid** when no group has two values on and no founder allele is made a copy of two
+different alleles; `consistent` rejects the others.  With `lazy=True` (the design's rule 3) a
+state with a group on is consistent only when the observation needs that group: the same state
+with the group off does not match.  So a link is off wherever the observed sharing does not
+require it, and the live set grows only where a link is in use.  `configurations(...,
+links=False)` gives the window's own partition (link values ignored).
 """
 import numpy as np
 
@@ -47,10 +56,19 @@ class StateSpace:
     """Vectorized states of a `CompiledPedigree` (module notes).
 
     cp      the compiled pedigree
-    fixed   {bit: value} bits held fixed (their events are never used)"""
+    fixed   {bit: value} bits held fixed (their events are never used)
+    lazy    links only where the observation needs them (module notes; no effect without
+            links)"""
 
-    def __init__(self, cp, fixed=None):
+    def __init__(self, cp, fixed=None, lazy=True):
         self.cp = cp
+        self.lazy = bool(lazy)
+        self.has_links = bool(getattr(cp, 'links', None))
+        if self.has_links:
+            # raw founder ids of each node's two sides (-1 where the side is not a founder allele)
+            self._raw = [np.array([sr[1] if sr[0] == _SRC_OWN else -1 for sr in cp._src[v]],
+                                  np.int64) for v in range(cp.n)]
+            self._group_bits = [np.array(G['bits'], np.int64) for G in cp.links]
         self.B = int(cp.B)
         self.nbytes = max(1, (self.B + 7) // 8)
         self.fixed = {int(b): int(v) for b, v in (fixed or {}).items()}
@@ -136,15 +154,50 @@ class StateSpace:
 
     # -- the state-to-observation function -----------------------------------------------
 
-    def founder_ids(self, packed, bits=None):
-        """(k, n, 2) int32 founder-allele id of every node's (maternal, paternal) allele."""
+    def resolve(self, bits):
+        """Founder-allele ids after the link values (module notes): (k, n_founder_alleles)
+        int32, raw id -> id, and (k,) bool valid."""
+        cp = self.cp
+        k = bits.shape[0]
+        F = np.tile(np.arange(cp.n_founder_alleles, dtype=np.int32), (k, 1))
+        valid = np.ones(k, bool)
+        for g in cp._link_order:
+            G = cp.links[g]
+            Bg = bits[:, self._group_bits[g]].astype(np.int64)
+            valid &= Bg.sum(axis=1) <= 1
+            for q, rws in enumerate(G['rewrites']):
+                sel = np.flatnonzero(Bg[:, q] == 1)
+                if not sel.size:
+                    continue
+                for lv, ls, la, ev, es, ea in rws:
+                    sl = (ls ^ bits[sel, la].astype(np.int64)) if la >= 0 else \
+                        np.full(sel.size, ls, np.int64)
+                    se = (es ^ bits[sel, ea].astype(np.int64)) if ea >= 0 else \
+                        np.full(sel.size, es, np.int64)
+                    lr, er = self._raw[lv][sl], self._raw[ev][se]
+                    new, cur = F[sel, er], F[sel, lr]
+                    bad = (cur != lr) & (cur != new)
+                    valid[sel[bad]] = False
+                    F[sel, lr] = new
+        return F, valid
+
+    def valid(self, packed):
+        """(k,) bool: valid states (always without links)."""
+        if not self.has_links:
+            return np.ones(packed.shape[0], bool)
+        return self.resolve(self.unpack(packed))[1]
+
+    def founder_ids(self, packed, bits=None, links=True):
+        """(k, n, 2) int32 founder-allele id of every node's (maternal, paternal) allele
+        (links=False: the link values ignored)."""
         bits = self.unpack(packed) if bits is None else bits
         k = bits.shape[0]
+        F = self.resolve(bits)[0] if (links and self.has_links) else None
         cm = np.empty((k, self.n, 2), dtype=np.int32)
         for v in range(self.n):
             for u, s in enumerate(self._src[v]):
                 if s[0] == _SRC_OWN:
-                    cm[:, v, u] = s[1]
+                    cm[:, v, u] = s[1] if F is None else F[:, s[1]]
                 elif s[0] == _SRC_PIN:
                     cm[:, v, u] = cm[:, s[1], 0]
                 else:
@@ -188,7 +241,28 @@ class StateSpace:
 
     def consistent(self, packed, codes, chunk=20000):
         """(k,) bool: states whose pair codes equal `codes` (n_pairs,), checked pair by pair
-        on the rows still alive; a negative code leaves its pair unconstrained."""
+        on the rows still alive; a negative code leaves its pair unconstrained.  With links:
+        valid states only, and with `lazy` only states whose on groups are all needed."""
+        ok = self._consistent(packed, codes, chunk)
+        if self.has_links:
+            ok &= self.valid(packed)
+            if self.lazy and ok.any():
+                bits = None
+                rows = np.flatnonzero(ok)
+                P = packed[rows]
+                bits = self.unpack(P)
+                for g, gb in enumerate(self._group_bits):
+                    on = np.flatnonzero(bits[:, gb].any(axis=1) & ok[rows])
+                    if not on.size:
+                        continue
+                    tw = P[on].copy()
+                    for b in gb.tolist():
+                        tw[:, b >> 3] &= np.uint8(0xFF ^ (1 << (b & 7)))
+                    need = ~self._consistent(tw, codes, chunk)
+                    ok[rows[on[~need]]] = False
+        return ok
+
+    def _consistent(self, packed, codes, chunk=20000):
         codes = np.asarray(codes, dtype=np.int8)
         k = packed.shape[0]
         ok = np.zeros(k, dtype=bool)
@@ -235,6 +309,8 @@ class StateSpace:
         steps = int(info.get('steps', 0))
         P = self.pack_ints(out)
         P, _ = self.unique(P)
+        if self.has_links and self.lazy and P.shape[0]:
+            P = P[self.consistent(P, codes)]
         return P, steps, stopped
 
     def closure(self, seeds, codes, events, budget=None, cap=None):
@@ -283,24 +359,25 @@ class StateSpace:
 
     # -- configurations -------------------------------------------------------------------
 
-    def slot_ids(self, packed):
+    def slot_ids(self, packed, links=True):
         """(k, S) founder ids of the slots of the joint partition: observed people (two per
         person: labels for the labeled, sides for the unlabeled) then the targets' alleles."""
         bits = self.unpack(packed)
-        cm = self.founder_ids(packed, bits)
+        cm = self.founder_ids(packed, bits, links)
         H = self.observed_ids(packed, bits, cm)
         T = cm[:, self.cp.targets, :]
         return np.concatenate([H.reshape(H.shape[0], -1), T.reshape(T.shape[0], -1)], axis=1)
 
-    def configurations(self, packed, weights=None):
+    def configurations(self, packed, weights=None, links=True):
         """The joint partitions (observed people and targets) of states: (list of distinct
         `Partition`, index (k,) of each state's).  With `weights` (k,), also the summed weight
-        of each partition (third value)."""
+        of each partition (third value).  links=False: the window's own partitions (link
+        values ignored)."""
         k = packed.shape[0]
         if k == 0:
             out = ([], np.zeros(0, np.int64))
             return out + (np.zeros(0),) if weights is not None else out
-        ids = self.slot_ids(packed)
+        ids = self.slot_ids(packed, links)
         S = ids.shape[1]
         # canonical labels: each slot takes the position of the first slot with its founder id
         order = np.argsort(ids, axis=1, kind='stable')

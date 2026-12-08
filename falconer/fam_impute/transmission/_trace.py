@@ -213,14 +213,15 @@ def _config_key(part, cp, ids, tids, side_coded=()):
 
 
 def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unoriented=(),
-                 orientation_prior=None, **kw):
+                 orientation_prior=None, links=(), **kw):
     """Stage B on a window (`couple_window` output), per chromosome: {chrom: ChromTrace}
     (`trace_pedigree`, whose keywords it takes).
 
     win        dict(nodes, mother, father, genotyped, sex, targets) of `couple_window`
     ids        (N,) person id (str) of each graph node
     unoriented couples (graph nodes) whose orientation is not known
-    orientation_prior  {(mother node, father node): P(the roles are the sexes)}"""
+    orientation_prior  {(mother node, father node): P(the roles are the sexes)}
+    links      `LinkInput`s in the window's local node indices (TM-2c; `outside_links`)"""
     from ._maps import LabelModel
     labels = labels or LabelModel()
     nodes = np.asarray(win['nodes'])
@@ -234,7 +235,7 @@ def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unorient
                             any(labels.prior(gid[i]) != 0.5 for i in np.flatnonzero(lab)))
     cp = compile_pedigree(win['mother'], win['father'], genotyped=gen, labeled=lab,
                           targets=win['targets'], sex=win['sex'], unoriented=uo,
-                          orientation='track' if track_o else 'exchangeable')
+                          orientation='track' if track_o else 'exchangeable', links=links)
     cpri = {}
     for (a, b), pr in (orientation_prior or {}).items():
         if int(a) in loc and int(b) in loc:
@@ -247,7 +248,7 @@ def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unorient
 
 def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constant_prior=None,
                    opts=None, tol_cm=0.0, kmax=2, edge_cm=1e-3, unconstrained=None,
-                   min_weight=1e-9, configs=True):
+                   min_weight=1e-9, configs=True, lazy=False, config_links=False):
     """Stage B on a compiled pedigree, per chromosome: {chrom: ChromTrace}.  No couple is
     assumed: the observed people are the compiled pedigree's genotyped ones and the targets
     may be empty (then configurations are the observed partition alone).  A chromosome over a
@@ -264,7 +265,11 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
     tol_cm, kmax  merging of breakpoints (`build_track`)
     edge_cm       segment ends this close to a chromosome end are moved there (`build_track`)
     unconstrained pairs of person ids left unconstrained (`build_track`)
-    min_weight configurations below it are left out of the map (mass in the diagnostics)"""
+    min_weight configurations below it are left out of the map (mass in the diagnostics)
+    lazy       links (TM-2c) only where the observation needs them, dormant values lumped
+               with off (`StateSpace`); default False, the exact link model
+    config_links  configurations with the link values applied (outside sharing merged into
+               the classes); default False: the window's own partition, as without links"""
     import time
     from ._maps import LabelModel
     labels = labels or LabelModel()
@@ -293,7 +298,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
             elif not shares[j] and (o < 0 or (not ev and p0 == 0.5)):
                 fixed[b] = 0                             # free: dropped, side-coded
                 own.append((pid, b))
-        sp = StateSpace(cp, fixed)
+        sp = StateSpace(cp, fixed, lazy=lazy)
         spec = ChainSpec.build(sp, maps, ch, labels, ids_obs, const_prior=constant_prior)
         try:
             tr = build_track(sp, ids_obs, segments, ch, L, tol_cm=tol_cm, kmax=kmax,
@@ -358,7 +363,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
             per = []
             dropped = 0.0
             for k in range(res.pos.size):
-                parts, _, w = sp.configurations(res.live[k], res.post[k])
+                parts, _, w = sp.configurations(res.live[k], res.post[k], links=config_links)
                 keep = w >= min_weight
                 dropped = max(dropped, float(w[~keep].sum()))
                 ix = []
@@ -381,6 +386,19 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
             ct.diagnostics['dropped_mass'] = dropped
         ct.diagnostics['B'] = int(cp.B)
         ct.diagnostics['fixed'] = len(fixed)
+        ct.diagnostics['links'] = len(cp.links)
+        ct.diagnostics['link_bits'] = int(sum(len(G['bits']) for G in cp.links))
+        if cp.links:
+            # mass on states with some link on, over the sites
+            on = []
+            for k in range(res.pos.size):
+                P = res.live[k]
+                m = np.zeros(P.shape[0], bool)
+                for G in cp.links:
+                    for b in G['bits']:
+                        m |= sp.bit(P, b).astype(bool)
+                on.append(float(res.post[k][m].sum()))
+            ct.diagnostics['link_on_mean'] = float(np.mean(on)) if on else 0.0
         ct.seconds = time.time() - t0
         out[ch] = ct
     return out
@@ -404,7 +422,7 @@ def outside_pairs(fam, win, ids, tol=1e-9):
 
 def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3,
                  fallback_degree=2, fallback_scope='chromosome', chroms=None,
-                 mask_outside=True, unconstrained=None, **kw):
+                 mask_outside=True, unconstrained=None, links=None, **kw):
     """Stage B on a couple (module notes): a `CoupleTrace`, or None when the couple has no
     window (no genotyped child, or no latent member).
 
@@ -418,6 +436,11 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
                     the window's (`outside_pairs`, design 3.4.1), recomputed per window
     unconstrained   more pairs of person ids to leave unconstrained (e.g. pairs pedImpute
                     reports as related at the degree level only)
+    links           None (TM-2's mask only) or a dict for `outside_links` (threshold,
+                    max_links, depth; TM-2c, design 3.4.2): pairs above the threshold whose
+                    outside relationship is linked are constrained again; with mask_outside.
+                    Each window's builder counts are in the chromosomes' diagnostics
+                    ('link_build').  Pass lazy=True for lazy links
     other keywords: `trace_window` / `trace_pedigree` (unoriented, orientation_prior, opts,
     tol_cm, kmax, edge_cm, min_weight, configs)"""
     if fallback_scope not in ('chromosome', 'couple'):
@@ -433,8 +456,24 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
     extra = [tuple(map(str, x)) for x in (unconstrained or [])]
 
     def mask(win):
-        return (outside_pairs(fam, win, ids) if mask_outside else []) + extra
-    first = trace_window(w, ids, segments, maps, labels, chroms=chs, unconstrained=mask(w), **kw)
+        """(unconstrained pairs, links, builder info) of a window."""
+        if not mask_outside:
+            return extra, [], None
+        if links is None:
+            return outside_pairs(fam, win, ids) + extra, [], None
+        from ._links import outside_links
+        L, unc, info = outside_links(fam, win, ids, **links)
+        return unc + extra, L, info
+
+    def run(win, chs_):
+        unc, L, info = mask(win)
+        out_ = trace_window(win, ids, segments, maps, labels, chroms=chs_, unconstrained=unc,
+                            links=L, **kw)
+        if info is not None:
+            for r in out_.values():
+                r.diagnostics['link_build'] = dict(info)
+        return out_
+    first = run(w, chs)
     over = [c for c in chs if first[c].status == 'over_limit']
     out = {}
     for c in chs:
@@ -443,8 +482,7 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
     redo = over if fallback_scope == 'chromosome' else (chs if over else [])
     if redo and fallback_degree is not None:
         w2 = couple_window(fam, couple, fallback_degree)
-        second = trace_window(w2, ids, segments, maps, labels, chroms=redo,
-                              unconstrained=mask(w2), **kw) if w2 else {}
+        second = run(w2, redo) if w2 else {}
         for c in redo:
             why = first[c].limit if first[c].status == 'over_limit' else 'scope'
             r = second.get(c)

@@ -70,21 +70,22 @@ $$\log\lambda(k)=\kappa\big(\eta^\top k-\tfrac12k^\top\Lambda k\big),\qquad
   J=\Sigma^{-1}-A^{-1}\ (\text{clipped to be positive semidefinite}),$$
 with $m$ the relatives-only mean and $\mu=2p$.  The prior is
 $\pi(a,b)\propto\mathrm{HWE}_p(a)\,\mathrm{HWE}_p(b)\,\lambda(a,b)$: always a valid law,
-Hardy-Weinberg when the relatives carry no information or at $\kappa=0$.  $\kappa=0.8$
-(`KAPPA`, design 2.4 and Appendix A2) tempers the message, which is sharper than the relatives'
+Hardy-Weinberg when the relatives carry no information or at $\kappa=0$.  $\kappa=0.7$
+(`KAPPA`, design 2.4 and Appendix A2; 0.8 until HB-4 found it slightly overconfident) tempers the message, which is sharper than the relatives'
 true likelihood.  A related couple has a joint $2\times2$ message; the Hardy-Weinberg base drops
 their prior correlation and an inbred parent's excess homozygosity (design 2.4: a small
 approximation; dividing by $A$ keeps a couple with no eligible relative exactly at snipar's
 prior).  A monomorphic SNP ($\sigma^2=0$) gets the Hardy-Weinberg point mass.
 
-Missing calls (`missing='exact'`, the default).  A relative whose call is missing at a SNP
+Missing calls (`missing='exact'`, an option; the default is `'fill'`, below).  A relative whose call is missing at a SNP
 carries no information there: the message at that SNP is the one from the called members of
 the conditioning set, once per pattern of missing calls in the block, by a block downdate of
 the kept $K^{-1}$ (`MessagePlan.kin`): with $m$ the missing members,
 $B'=B-B_{\cdot m}[(K^{-1})_{mm}]^{-1}(K^{-1})_{m\cdot}$ and
 $\Sigma'=\Sigma+B_{\cdot m}[(K^{-1})_{mm}]^{-1}B_{\cdot m}^\top$, at a cost of order $|m|\,n_O$.
 So a missing aunt leaves her child informative, and a family whose relatives are all missing
-gets Hardy-Weinberg.  `missing='fill'` uses glaive's
+gets Hardy-Weinberg.  `missing='fill'` (the default, as in glaive: HB-4 found the same accuracy and
+calibration, 25-85% faster) uses glaive's
 centered convention instead (the call is the mean $\mu$, the message keeps its precision); the
 precision form, which keeps no kinship block, always fills.  An MZ group is missing only when
 none of its members is called.
@@ -117,7 +118,7 @@ __all__ = ['MessagePlan', 'MixtureMessagePlan', 'Priors', 'message_plan', 'hwe',
            'tilt_single', 'KAPPA', 'SIDE_MESSAGE', 'SIDE_GIVEN', 'SIDE_NONE', 'SIDE_OBSERVED',
            'FORMS']
 
-KAPPA = 0.8                     # tempering of the Gaussian message (design 2.4)
+KAPPA = 0.7                     # tempering of the Gaussian message (design 2.4)
 SIDE_MESSAGE, SIDE_GIVEN, SIDE_NONE, SIDE_OBSERVED = 0, 1, 2, 3
 FORMS = ('covariance', 'precision')
 _W_EPS = 1e-12                  # weights at or below this are dropped from W (as glaive)
@@ -255,7 +256,7 @@ class MessagePlan:
     obs_col: np.ndarray
     n_relatives: np.ndarray
     solver: np.ndarray
-    missing: str = 'exact'
+    missing: str = 'fill'
     kin: list = None
     obs_cols: list = None
     kappa: float = KAPPA
@@ -936,7 +937,7 @@ def _ensemble_plan(ens, couples, degree, max_relatives, kappa, missing):
 
 
 def message_plan(fam, couples, *, form='covariance', degree=3, max_relatives=MAX_RELATIVES,
-                 kappa=KAPPA, missing='exact', kinship='expected'):
+                 kappa=KAPPA, missing='fill', kinship='expected'):
     r"""The relatives-only messages of `couples` (indices into `fam.couples()`; the MAP graph's
     for a FamilyEnsemble): a `MessagePlan` (a `MixtureMessagePlan` for an ensemble).  See the
     module docstring.
@@ -949,10 +950,10 @@ def message_plan(fam, couples, *, form='covariance', degree=3, max_relatives=MAX
                    3, glaive's cap); None: the whole pedigree component
     max_relatives  cap on a conditioning set, keeping a genotyped parent and the relatives of
                    highest kinship with the latent parents (default 200; None: no cap)
-    kappa          default tempering of the message (`KAPPA` = 0.8)
-    missing        'exact' (default): a relative's missing call removes her from the message
-                   at that SNP (covariance form); 'fill': the call is the mean (glaive's
-                   centered convention).  The precision form fills
+    kappa          default tempering of the message (`KAPPA` = 0.7)
+    missing        'fill' (default): the relative's call is the mean (glaive's centered
+                   convention); 'exact': her missing call removes her from the message
+                   at that SNP (covariance form).  The precision form always fills
     kinship        'expected' only (the messages use expected kinship in every input)"""
     if missing not in ('exact', 'fill'):
         raise ValueError("missing must be 'exact' or 'fill'")

@@ -41,4 +41,5 @@ class Observed(Method):
             theta=theta, theta_perp=theta_perp, tau2=tau2, var_target=var_t,
             status=np.zeros((probands.size, 2), dtype=np.int8),
             n_relatives=np.full(t, 2.0), eff_n_relatives=np.full(t, 2.0),
-            target_ids=np.array(['c%d' % c for c in uc]), count_filled=True)
+            target_ids=np.array(['c%d' % c for c in uc]), count_filled=True,
+            info_split=np.column_stack([theta_perp, np.zeros((t, 3))]))

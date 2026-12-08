@@ -160,8 +160,8 @@ term needs units and a bound in `search._Search` (`_update_units`, `credit`).
 
 Public names: MultiwayParams, Multiway, BlockEvidence, SibshipLibrary, HapLibrary, Structure,
 sibship_psi, log_psi, side_loglik, estimate_switch_rate, parent_offspring_pairs,
-resolve_switch_rate, rescore_block, side_probabilities, infer_pedigrees, sided_code,
-DEFAULT_SEARCH_DELTA, PSI_FLOOR, PSI_DF, MIN_PO_PAIRS, TERMS, DEFAULT_TERMS.
+resolve_switch_rate, rescore_block, layer3_block, side_probabilities, infer_pedigrees,
+sided_code, DEFAULT_SEARCH_DELTA, PSI_FLOOR, PSI_DF, MIN_PO_PAIRS, TERMS, DEFAULT_TERMS.
 """
 import copy
 import math
@@ -183,7 +183,8 @@ from . import types as T
 __all__ = ['MultiwayParams', 'Multiway', 'BlockEvidence', 'SibshipLibrary', 'HapLibrary',
            'Structure',
            'sibship_psi', 'log_psi', 'side_loglik', 'estimate_switch_rate', 'rescore_block',
-           'side_probabilities', 'infer_pedigrees', 'parent_offspring_pairs',
+           'side_probabilities', 'layer3_block', 'infer_pedigrees',
+           'parent_offspring_pairs',
            'resolve_switch_rate', 'sided_code', 'MIN_PO_PAIRS', 'DEFAULT_SEARCH_DELTA',
            'PSI_FLOOR', 'PSI_DF', 'TERMS', 'DEFAULT_TERMS']
 
@@ -1216,13 +1217,33 @@ def side_probabilities(br, a, b, c, structures=None):
     return out
 
 
+def layer3_block(L2, res, b, rows, mw, *, mode='rescore', delta=Se.DEFAULT_DELTA,
+                 search_delta=DEFAULT_SEARCH_DELTA, weights=None, **search_kw):
+    """One block's layer 3 with the multi-way terms of `mw` (None: pairwise only), in `mode`
+    'rescore' or 'search' (`infer_pedigrees`).  `L2` may be anything `search.search_block`
+    reads (a `skeleton.Layer2`, or the windows of `dense`).  Returns a `search.BlockResult`
+    with stats 'multiway_seconds'."""
+    if mode == 'search' and mw is not None:
+        br = Se.search_block(L2, res, b, rows=rows, delta=delta, evidence=mw.block(L2, b),
+                             weights=weights, search_delta=search_delta, **search_kw)
+        br.stats['multiway_seconds'] = br.stats['evidence_seconds']
+        return br
+    br = Se.search_block(L2, res, b, rows=rows, delta=search_delta, **search_kw)
+    ev = mw.block(L2, b) if mw is not None else None
+    return rescore_block(L2, res, br, ev, rows=rows, delta=delta,
+                         temperature=search_kw.get('temperature', 1.0),
+                         eps_cand=search_kw.get('eps_cand', Se.DEFAULT_EPS_CAND),
+                         weights=weights)
+
+
 def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
                     search_delta=DEFAULT_SEARCH_DELTA, weights=None, max_people=None,
                     verbose=False, switch_per_cm='auto', min_po_pairs=MIN_PO_PAIRS,
-                    mode='rescore', **search_kw):
-    """Layer 3 with the multi-way terms over the blocks (as `search.infer_pedigrees`).  `mw`
-    is a `Multiway`.  Other keyword arguments go to `search_block`.  Returns a
-    `search.Layer3` whose params record the multi-way settings.
+                    mode='rescore', driver='dense', dense_kw=None, **search_kw):
+    """Layer 3 with the multi-way terms over the blocks: pedImpute's default layer 3.  `mw`
+    is a `Multiway` (None: pairwise only).  Other keyword arguments go to `search_block`.
+    Returns a `search.Layer3` (a `dense.DenseLayer3` with the dense driver) whose params
+    record the multi-way settings and the driver.
 
     mode            'rescore' (default): the pairwise search at the wider `search_delta`,
                     its kept pedigrees re-scored by the terms and trimmed to `delta`
@@ -1230,40 +1251,68 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
                     are part of the search's score (`search.search_block` with the block's
                     evidence), so pedigrees that only the segments favor are found; it stops
                     at `search_delta` (a margin for its bound, which misses what arrives by
-                    implication) and keeps the pedigrees within `delta`.  With `mw` None: the pairwise layer 3 at
-                    `search_delta`, trimmed to `delta`.
+                    implication) and keeps the pedigrees within `delta`.  With `mw` None:
+                    the pairwise layer 3 at `search_delta`, trimmed to `delta`.
+
+    driver          'dense' (default, for every cohort, sparse or dense): the blocks go
+                    through `dense.infer_pedigrees_dense`, which searches a block within its
+                    budget exactly and splits or windows a block over it (cousin fallback,
+                    windows; `dense` module notes); each exact search and each window runs
+                    the `mode` above.  In a sparse cohort most blocks are within budget and
+                    the answer is the plain driver's, at lower cost where large sparse blocks
+                    are split (notes/fam_impute/pedImpute_density.md, section 5).  `dense_kw`
+                    goes to `infer_pedigrees_dense` (budget `max_people`, `max_uncertain`,
+                    `window_people`, `rounds`, `procs`, time limits, ...); a `time_limit` in
+                    the search arguments is its `block_time_limit`.  'plain': every block
+                    searched whole, as before (`max_people` skips larger blocks, which keep
+                    layer 1).
 
     switch_per_cm   the phaser's switch-error rate (`MultiwayParams.switch_per_cm`): a number
                     is used as given; 'auto' (default) uses a nonzero rate set in `mw.params`,
                     else estimates it from the parent-offspring pairs of the cohort and, with fewer
                     than `min_po_pairs` of them, turns the single-relative phase terms off with a
-                    warning (`resolve_switch_rate`).  The outcome is in `params['switch_rate']`."""
+                    warning (`resolve_switch_rate`).  The outcome is in `params['switch_rate']`.
+
+    The pair marginals to report are the floored ones (`search.Layer3.floored_post`,
+    `outputs.assemble`)."""
     if mode not in ('search', 'rescore'):
         raise ValueError("mode must be 'search' or 'rescore'")
+    if driver not in ('dense', 'plain'):
+        raise ValueError("driver must be 'dense' or 'plain'")
+    if driver == 'dense' and max_people is not None:
+        raise ValueError("max_people (skip larger blocks) is for driver 'plain'; the dense "
+                         "driver's budget is dense_kw['max_people']")
     sw_info = None
     if mw is not None:
         mw, sw_info = resolve_switch_rate(mw, res, switch_per_cm, min_pairs=min_po_pairs)
+    params = {'delta': delta, 'search_delta': search_delta, 'max_people': max_people,
+              'mode': mode, 'driver': driver,
+              'multiway': None if mw is None else dict(vars(mw.params), phased=mw.phased),
+              'switch_rate': sw_info,
+              **search_kw}
+    if driver == 'dense':
+        from . import dense as Dn
+        kw = dict(dense_kw or {})
+        skw = dict(search_kw)
+        if 'time_limit' in skw:
+            kw.setdefault('block_time_limit', skw.pop('time_limit'))
+        L3 = Dn.infer_pedigrees_dense(
+            L2, res, blocks=blocks, verbose=verbose,
+            multiway={'mw': mw, 'mode': mode, 'delta': delta, 'search_delta': search_delta,
+                      'weights': weights}, **kw, **skw)
+        L3.params = dict(params, dense=dict(L3.params))
+        return L3
     rows_by = Se._block_rows(L2, res)
     if blocks is None:
         blocks = [b.block for b in L2.blocks if b.uncertain.size or rows_by.get(b.block)]
     post = res.post.copy()
     searched = np.zeros(post.shape[0], dtype=bool)
     out = {}
-    T_ = search_kw.get('temperature', 1.0)
-    ec = search_kw.get('eps_cand', Se.DEFAULT_EPS_CAND)
     for b in blocks:
         if max_people is not None and L2.blocks[b].reps.size > max_people:
             continue
-        rows = rows_by.get(b, [])
-        if mode == 'search' and mw is not None:
-            br = Se.search_block(L2, res, b, rows=rows, delta=delta, evidence=mw.block(L2, b),
-                                 weights=weights, search_delta=search_delta, **search_kw)
-            br.stats['multiway_seconds'] = br.stats['evidence_seconds']
-        else:
-            br = Se.search_block(L2, res, b, rows=rows, delta=search_delta, **search_kw)
-            ev = mw.block(L2, b) if mw is not None else None
-            br = rescore_block(L2, res, br, ev, rows=rows, delta=delta, temperature=T_,
-                               eps_cand=ec, weights=weights)
+        br = layer3_block(L2, res, b, rows_by.get(b, []), mw, mode=mode, delta=delta,
+                          search_delta=search_delta, weights=weights, **search_kw)
         out[b] = br
         for r, p in br.pair_post.items():
             post[r] = p
@@ -1272,10 +1321,5 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
             print('block %d: %d people, %d kept, residual %.2g, %.2fs + %.2fs' % (
                 b, br.stats['n_people'], br.n_pedigrees, br.residual, br.stats['seconds'],
                 br.stats['multiway_seconds']), flush=True)
-    params = {'delta': delta, 'search_delta': search_delta, 'max_people': max_people,
-              'mode': mode,
-              'multiway': None if mw is None else dict(vars(mw.params), phased=mw.phased),
-              'switch_rate': sw_info,
-              **search_kw}
     return Se.Layer3(blocks=out, post=post, searched=searched, params=params, _res=res,
                      _L2=L2)

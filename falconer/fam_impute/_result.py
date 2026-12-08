@@ -45,8 +45,9 @@ def rdr_information(theta_perp, source, min_theta_perp=RDR_MIN_THETA_PERP):
     rows $R_{pp}$ is a copy of $R_{oo}$ (or lies in the span of the PCs) and nothing separates
     $v_o$ from $v_p$; $\theta^\perp$ is the share of the parental variance left after the
     proband's genotype that the imputation recovers, the quantity that identifies $v_p$.
-    A NaN $\theta^\perp$ (a block method run with `pcov=false`, or an old fileset) is kept:
-    the block methods cover only sibships and one-parent families, which are informative.
+    A NaN $\theta^\perp$ (only in filesets written before every method reported one; block
+    methods run with `pcov=false` now report the expected value) is kept: the block methods
+    cover only sibships and one-parent families, which are informative.
 
     Returns a dict: keep ((n_o,) bool: imputed and informative), min_theta_perp, n_imputed,
     n_kept, n_excluded, excluded_by_source ({source: count}), n_unknown (NaN, kept), message."""
@@ -117,10 +118,16 @@ class FamImputeResult(Result):
     source          (n_o,) str method key that imputed the proband (a cascade), '' if none
     theta, theta_perp, tau2
                     (t,) float per target: accuracy, identifying accuracy and posterior
-                    variance of the mean parent T (sigma^2 units); NaN for block methods
+                    variance of the mean parent T (sigma^2 units); for a block method run
+                    without posterior variances, their expected values (profile column
+                    theta_perp_from 'expected'); NaN only for targets nothing imputed
     target_ids      (t,) str name of each target (e.g. the couple), or None
     oriented        (n_o,) bool, False where the data cannot tell which parent is the mother
                     (pedImpute's unoriented couples); None = all oriented
+    profile         the per-target information profile (`_profile.InfoProfile`): how
+                    theta_perp was obtained, its split into nuclear family and other relatives
+                    (by degree), the mean model and the mean weight (the share of the imputed
+                    mean parent taken from the mean model); None for older filesets
     pcov            block-diagonal posterior covariance over targets (scipy CSR, sigma^2
                     units, mean-parent scale), on request, else None; for snipar targets the
                     posterior variance averaged over SNPs (diagonal)
@@ -153,6 +160,7 @@ class FamImputeResult(Result):
     oriented: np.ndarray = field(default=None, repr=False)
     target_ids: np.ndarray = field(default=None, repr=False)
     pcov: object = field(default=None, repr=False)
+    profile: object = field(default=None, repr=False)
     n_obs_alleles: np.ndarray = field(default=None, repr=False)
     gv: np.ndarray = field(default=None, repr=False)
     gv_var: np.ndarray = field(default=None, repr=False)
@@ -162,7 +170,8 @@ class FamImputeResult(Result):
 
     _dict_exclude = ('individuals', 'sites', 'target', 'target_par_sum', 'target_mother',
                      'target_father', 'parent_status', 'mother_row', 'father_row', 'source',
-                     'theta', 'theta_perp', 'tau2', 'oriented', 'target_ids', 'pcov', 'n_obs_alleles', 'gv',
+                     'theta', 'theta_perp', 'tau2', 'oriented', 'target_ids', 'pcov', 'profile',
+                     'n_obs_alleles', 'gv',
                      'gv_var', '_views')
 
     def __post_init__(self):
@@ -195,6 +204,8 @@ class FamImputeResult(Result):
             self.target_ids = np.asarray(self.target_ids).astype(str).reshape(-1)
             if self.target_ids.size != t:
                 raise ValueError('target_ids must have %d entries' % t)
+        if self.profile is not None and self.profile.n != t:
+            raise ValueError('profile must have %d targets, got %d' % (t, self.profile.n))
         for name in ('n_obs_alleles',):
             _check_2d(getattr(self, name), name, n, m)
         for name in ('gv', 'gv_var'):
@@ -261,7 +272,9 @@ class FamImputeResult(Result):
         """pandas DataFrame, one row per proband: FID IID (from fam, a DataFrame as
         falconer.geno.read_fam returns with one row per genotype row), row, target,
         source, mother_row, father_row, status_mother, status_father, oriented, theta,
-        theta_perp, tau2 (of the proband's target)."""
+        theta_perp, tau2 (of the proband's target), then the information profile's columns
+        (`_profile.PROFILE_COLUMNS`: theta_perp_from, tp_nuclear, tp_relatives, tp_deg2,
+        tp_deg3, tp_deg4, mean_model, mean_weight) when the result has one."""
         import pandas as pd
         cols = {}
         if fam is not None:
@@ -278,6 +291,8 @@ class FamImputeResult(Result):
                             else self.oriented)
         for name in ('theta', 'theta_perp', 'tau2'):
             cols[name] = getattr(self, name)[self.target]
+        if self.profile is not None:
+            cols.update(self.profile.columns(self.target))
         return pd.DataFrame(cols)
 
     def rdr_filter(self, min_theta_perp=RDR_MIN_THETA_PERP):

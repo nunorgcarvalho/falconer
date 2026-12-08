@@ -377,7 +377,7 @@ def test_tilt_equals_the_design_prototype():
 
 def test_monomorphic_and_missing_calls():
     fam, ix = canon(['K0', 'K1', 'A1M'])
-    mp = M.message_plan(fam, couple_of(fam, ix['PM'], ix['PF']))
+    mp = M.message_plan(fam, couple_of(fam, ix['PM'], ix['PF']), missing='exact')
     g = np.array([[2.0, 0.0, np.nan, 1.0]])
     mu = np.array([0.0, 2.0, 0.6, 0.6])
     pr = mp.priors(g, mu)
@@ -395,8 +395,9 @@ def test_missing_calls_leave_the_relative_out():
     fam, ix = canon(['K0', 'K1', 'A1M', 'C1M'])
     nophant, _ = canon(['K0', 'K1', 'C1M'])
     c = couple_of(fam, ix['PM'], ix['PF'])
-    mp = M.message_plan(fam, c)
-    ref = M.message_plan(nophant, c)
+    mp = M.message_plan(fam, c, missing='exact')
+    ref = M.message_plan(nophant, c, missing='exact')
+    assert M.message_plan(fam, c).missing == 'fill' and M.KAPPA == 0.7
     assert np.isclose(mp.r2[0, 0], 0.25) and np.isclose(ref.r2[0, 0], 1 / 16)
     g, mu = block(mp, 11, b=60)
     a1 = int(np.searchsorted(mp.rows, fam.row[ix['A1M']]))
@@ -408,7 +409,7 @@ def test_missing_calls_leave_the_relative_out():
     assert np.allclose(pr.pair[0, :20], want.pair[0])
     h = M.hwe(mu[20:30] / 2)
     assert np.allclose(pr.pair[0, 20:30], h[:, :, None] * h[:, None, :])
-    full = M.message_plan(fam, c).priors(g[:, 30:], mu[30:])
+    full = M.message_plan(fam, c, missing='exact').priors(g[:, 30:], mu[30:])
     assert np.allclose(pr.pair[0, 30:], full.pair[0])
     assert np.allclose(mp.means(g, mu)[0, :20, 0], ref.means(g[[c1]][:, :20], mu[:20])[0, :, 0])
     mf = M.message_plan(fam, c, missing='fill')
@@ -434,7 +435,7 @@ def test_missing_downdate_equals_a_direct_solve():
     """With many relatives missing at random, each cell's mean and message equal the BLUP from
     the called members alone, solved directly."""
     fam, _, cs = random_graph(8)
-    mp = M.message_plan(fam, cs, degree=None, max_relatives=None)
+    mp = M.message_plan(fam, cs, degree=None, max_relatives=None, missing='exact')
     g, mu = block(mp, 13, b=30, p_miss=0.3)
     x = mp.node_dosages(g) - mu[None, :]
     m = mp.means(g, mu)

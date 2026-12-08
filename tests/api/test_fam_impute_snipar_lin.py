@@ -301,18 +301,25 @@ def test_margins_side_specific_blocks_threads_and_grandchildren():
 
 @needs_fork
 def test_missing_fill_and_kappa_zero():
-    """`missing='fill'` runs and differs from 'exact' only where relatives' calls are missing;
-    kappa=0 switches the prior off (snipar with backup)."""
+    """`missing='fill'` (the default) differs from 'exact' only where relatives' calls are missing;
+    kappa=0 switches the prior off (snipar with backup).  Defaults: kappa 0.7, missing 'fill'."""
     cf = ((2, False, 'aunts2', 'aunt'),)
     sim = simulate_clans(3, m=200, configs=cf, n_per=10, miss=0.05)
-    ex = run_clans(sim, 'snipar_lin', block_snps=100)
-    fl = run_clans(sim, 'snipar_lin:missing=fill', block_snps=100)
+    o = fi.resolve('snipar_lin').options
+    assert o['kappa'] == 0.7 and o['missing'] == 'fill'
+    assert fi.resolve('snipar_lin:missing=exact,kappa=0.8').options['missing'] == 'exact'
+    ex = run_clans(sim, 'snipar_lin:missing=exact', block_snps=100)
+    fl = run_clans(sim, 'snipar_lin', block_snps=100)
+    fl2 = run_clans(sim, 'snipar_lin:missing=fill', block_snps=100)
+    assert np.array_equal(np.asarray(fl.target_par_sum), np.asarray(fl2.target_par_sum),
+                          equal_nan=True)
     k0 = run_clans(sim, 'snipar_lin:kappa=0', block_snps=100)
     sb = run_clans(sim, 'snipar:backup=true', block_snps=100)
     A, B, C, D = (np.asarray(x.target_par_sum, dtype=np.float64) for x in (ex, fl, k0, sb))
     assert not np.allclose(A, B, equal_nan=True) and np.allclose(A, B, atol=0.5, equal_nan=True)
     assert np.allclose(C, D, atol=1e-5, equal_nan=True)
     assert fl.diagnostics['snipar_lin']['missing'] == 'fill'
+    assert fl.diagnostics['snipar_lin']['kappa'] == 0.7
 
 
 # ---- 3. best ----------------------------------------------------------------------------------

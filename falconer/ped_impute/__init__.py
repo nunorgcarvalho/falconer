@@ -8,7 +8,15 @@ read from them), `result` (the result records; `FamilyStructure.from_pedigree`),
 `ages` (the birth-year model, pair form), `pairs` (pair posteriors, `infer_pairs`) and
 `learn` (the EM over the sample's own parameters); layer 2 `skeleton`, layer 3 `search`, and
 `outputs` (the result and the fam_impute hand-over built from the layers).  `infer`, the public
-entry point, comes later."""
+entry point, comes later.
+
+Defaults settled 2026-12-07 (notes/fam_impute/pedImpute_density.md): layer 3 is
+`multiway.infer_pedigrees` in mode 'rescore', run through the dense driver
+(`dense.infer_pedigrees_dense`) for every cohort; the reported pair marginals are floored,
+half layer 3 and half layer 1 (`search.DEFAULT_FLOOR`), the unfloored ones kept beside them;
+and R3, the mean number of relatives through the third degree per person
+(`density.density`), is the headline density measure (sparse below about 1, dense above
+about 2)."""
 from . import types, schema, slots, result, priors, ages, pairs, learn  # noqa: F401
 from . import skeleton, search, outputs  # noqa: F401
 from .result import PedImputeResult, FamilyStructure  # noqa: F401

@@ -4,8 +4,11 @@ r"""The outputs of pedImpute: pedigree sets, marginals and the hand-over to fam_
 `assemble(res, L2, L3)` turns the three layers (`pairs.PairResult`, `skeleton.Layer2`,
 `search.Layer3`) into a `result.PedImputeResult`:
 
-* `pairs`: the pair marginals over the kept pedigrees (`Layer3.pairs_table`; layer 1 when
-  there is no layer 3);
+* `pairs`: the pair marginals (`Layer3.pairs_table`).  The reported value `p` is the floored
+  one, $(1 - \varepsilon) P_3 + \varepsilon P_1$ with $P_3$ the marginal over the kept
+  pedigrees, $P_1$ layer 1 and $\varepsilon$ = `floor` (default 0.5, `search.DEFAULT_FLOOR`;
+  user decision 2026-12-07), which guards against layer 3's overconfidence; the unfloored
+  marginal stays in `p_layer3` and layer 1 in `p_pairwise`.  Layer 1 when there is no layer 3;
 * `skeleton`, `blocks` (residual and approximate flag per block), `components`;
 * `pedigrees` and `pedigree_weights`: for every block of at least two sampled rows, its kept
   pedigrees (most probable first) with the weights normalized over them; latent people are
@@ -13,7 +16,11 @@ r"""The outputs of pedImpute: pedigree sets, marginals and the hand-over to fam_
   appears as a sibling with the same parents;
 * `latent`: for every latent person that appears in some kept pedigree, the probability that
   it exists (the weight of the pedigrees that list it);
-* `moments`: the five second-moment tables of section 7.1, averaged over the same weights.
+* `moments`: the five second-moment tables of section 7.1, averaged over the same weights
+  (not floored);
+* `diagnostics['density']`: the cohort's density headline (`density.DensityResult.headline`),
+  R3 first, the headline measure of how densely related the sample is (sparse below about 1,
+  dense above about 2), with its regime; `params['floor']` the floor used.
 
 The moment tables
 -----------------
@@ -251,7 +258,8 @@ def _sorted_tables(parts):
     return out
 
 
-def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None):
+def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, floor=None,
+             density=True):
     r"""The `PedImputeResult` of layers 1 to 3 (module notes).
 
     res          pairs.PairResult
@@ -263,10 +271,15 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None):
     min_p        pairs with a probability below this (in both layers) are folded into the
                  'other' row
     params       a dict of the parameters used (merged with the layers' own)
+    floor        weight of layer 1 in the reported pair marginals `p` (default
+                 `search.DEFAULT_FLOOR`, 0.5; 0 reports the unfloored marginals)
+    density      add the density headline to the diagnostics (default True; taken from a
+                 `dense.DenseLayer3` when it has one, else computed from layers 1 and 2)
 
     Needs `search.Layer3` partitions (a `Hypothesis.partition` that was not dropped).
     """
-    from .search import Layer3
+    from .search import Layer3, DEFAULT_FLOOR
+    floor = DEFAULT_FLOOR if floor is None else float(floor)
     n = L2.n
     if individuals is not None:
         iids = np.asarray(individuals['iid']).astype(str)
@@ -373,12 +386,21 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None):
     p = dict(L3.params)
     p.update(params or {})
     p['moment_weights'] = 'kept pedigrees, normalized (the residual mass is not averaged in)'
-    return PedImputeResult(pairs=L3.pairs_table(min_p), skeleton=L2.skeleton_table(),
+    p['floor'] = floor
+    diag = {}
+    if density:
+        dens = getattr(L3, 'density', None)
+        if dens is None:
+            from .density import density as _density
+            dens = _density(res, layer2=L2).headline()
+        diag['density'] = dens
+    diag.update({'n_unsearched_blocks': len(unsearched), 'n_couples': int(offset)})
+    return PedImputeResult(pairs=L3.pairs_table(min_p, floor=floor),
+                           skeleton=L2.skeleton_table(),
                            pedigrees=pedigrees, pedigree_weights=weights, blocks=blocks,
                            components=comp, iids=iids, sex=sex, params=p,
                            moments=moments, latent=latent,
-                           diagnostics={'n_unsearched_blocks': len(unsearched),
-                                        'n_couples': int(offset)}).validate()
+                           diagnostics=diag).validate()
 
 
 def latent_table(result):

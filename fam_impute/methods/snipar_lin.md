@@ -39,12 +39,12 @@ $\sigma$ units: mean $m_p$ and variance $v_p=\sigma^2(V_p-c^\top K^{-1}c)$, with
 $R_p^2=c^\top K^{-1}c/V_p$ the share of her genotype variance the relatives explain (1/4 for one
 aunt or one grandparent, 1/2 for both grandparents, 1/16 for a cousin of the children). The
 Gaussian posterior divided by the Gaussian prior is the relatives' likelihood of $G_p$, tempered
-by $\kappa=0.8$ and multiplied into Hardy-Weinberg proportions:
+by $\kappa=0.7$ and multiplied into Hardy-Weinberg proportions:
 $$\pi_p(k)\propto\mathrm{HWE}_f(k)\,\exp\{\kappa(\eta_pk-\tfrac12\Lambda_pk^2)\},\qquad
 \Lambda_p=\frac1{v_p}-\frac1{V_p\sigma^2},\quad \eta_p=\frac{m_p}{v_p}-\frac{\mu_p}{V_p\sigma^2}.$$
 A related couple gets the joint $2\times2$ message on the $3\times3$ grid; a one-parent family
 gets the missing parent's prior given the genotyped parent. A relative whose call is missing at
-a SNP is left out of the message there (`missing='exact'`). On a pedImpute `FamilyStructure` or a
+a SNP counts as the mean $2p$ (`missing='fill'`, the default, as in glaive; `missing='exact'` leaves her out of the message there). On a pedImpute `FamilyStructure` or a
 mixture of pedigrees the same message comes from the moment tables (mixed over the pedigrees).
 
 **The posterior** (`_snipar_lik.py`, task HB-1) follows snipar's core branch by branch: the pairs of
@@ -115,11 +115,11 @@ res = fi.impute(geno, fam, 'best', ibd='infer', cm=cm)        # snipar_lin insid
 | parameter | default | meaning |
 |---|---|---|
 | `backup` | true | the no-IBD branch (D-0062); false leaves those SNPs NaN, as plain snipar |
-| `kappa` | 0.8 | tempering of the message; 0 switches the prior off (snipar with backup) |
+| `kappa` | 0.7 | tempering of the message; 0 switches the prior off (snipar with backup) |
 | `degree` | 3 | relatives within this degree of a latent parent; `none`: the pedigree component |
 | `form` | covariance | or `precision` (a pedigree known as a whole) |
 | `max_relatives` | 200 | cap on one couple's conditioning set |
-| `missing` | exact | a relative's missing call leaves her out at that SNP; `fill`: her call is $2p$ |
+| `missing` | fill | a relative's missing call is $2p$ (glaive's convention); `exact`: it leaves her out at that SNP |
 | `prior` | gauss | the relatives' prior: `gauss` (the tempered Gaussian message) or `peel` (exact, needs a pedigree; below) |
 | `max_width` | 7 | `prior=peel`: couples whose elimination needs a wider table keep the Gaussian prior |
 | `ancestors` | degree | `prior=peel`: the subpedigree's ancestry, `degree`, `all` or `auto` (above) |
@@ -189,6 +189,9 @@ error that `snipar_lin` removes; "ratio" realized over reported error (`pcov`).
 - Calibration: realized over reported error 1.00 to 1.03, except two aunts on each side (1.10):
   the tempered prior is still a little too sharp with several relatives per side. HB-4
   recalibrates $\kappa$ (design 2.4: a $\kappa(R^2)$ table if one value does not fit).
+  HB-4 result: $\kappa=0.7$ (now the default; this table was measured at 0.8) brings the realized
+  error to 1.011 times the reported one on average (1.036 at 0.8) with accuracy flat
+  (HB-4 report).
 - Phased (same data, `phased=`): every configuration gains 2.6% to 31% of snipar's error, ratio
   0.99 to 1.04, 1.10 again with two aunts per side.
 - `best` against `best_proband` on these clans (150 lone children with aunts go to glaive in

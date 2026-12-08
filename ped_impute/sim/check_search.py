@@ -83,6 +83,8 @@ def _run_check(b):
                 'dev_exhaustive_enumeration': max(
                     (float(np.abs(ex.pair_post_kept[k] - en.pair_post_kept[k]).max())
                      for k in en.pair_post), default=0.0),
+                'default_best_kept': bool(de.hypotheses and max(kc, key=kc.get) ==
+                                          de.hypotheses[0].partition.canonical_key()),
                 'dev_default_enumeration': max(
                     (float(np.abs(de.pair_post_kept[k] - en.pair_post_kept[k]).max())
                      for k in en.pair_post), default=0.0)})
@@ -364,6 +366,7 @@ def main(argv=None):
         rep['exactness'] = {
             'n_blocks': len(chk), 'n_enumerated': len(en),
             'same_set': int(sum(x['same_set'] for x in en)),
+            'default_best_kept': int(sum(x['default_best_kept'] for x in en)),
             'max_dscore': max((x['max_dscore'] for x in en), default=0.0),
             'max_dev_exhaustive_enumeration': max((x['dev_exhaustive_enumeration'] for x in en),
                                                   default=0.0),

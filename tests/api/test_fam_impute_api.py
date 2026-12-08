@@ -642,8 +642,18 @@ def test_v1_round_trip():
                          dtype=str, keep_default_na=False)
         assert list(pr.columns) == ['FID', 'IID', 'target', 'mother_iid', 'father_iid',
                                     'status_mother', 'status_father', 'oriented', 'source',
-                                    'theta', 'theta_perp', 'tau2', 'row']
+                                    'theta', 'theta_perp', 'tau2', 'row', 'theta_perp_from',
+                                    'tp_nuclear', 'tp_relatives', 'tp_deg2', 'tp_deg3', 'tp_deg4',
+                                    'mean_model', 'mean_weight']
         assert pr['FID'][0] == 'f' + pr['IID'][0]
+        # the information profile reads back as written
+        rp = fi.read_v1(os.path.join(tmp, 'sub', 'run_float32'), fam=bed.fam)
+        mem32 = fi.impute(bed, g, ['observed', 'uaf_pop'], targets=kids)
+        f1, f2 = rp.frame(), mem32.frame()
+        for c in ('theta_perp_from', 'mean_model'):
+            assert f1[c].tolist() == f2[c].tolist()
+        for c in ('tp_nuclear', 'tp_relatives', 'mean_weight'):
+            assert np.allclose(f1[c], f2[c], equal_nan=True)
         assert (pr['mother_iid'] == '0').sum() > 0 and (pr['mother_iid'] != '0').sum() > 0
         tg = pd.read_csv(os.path.join(tmp, 'sub', 'run_float32.targets.tsv'), sep='\t')
         assert list(tg.columns) == ['target', 'target_id', 'n_probands']

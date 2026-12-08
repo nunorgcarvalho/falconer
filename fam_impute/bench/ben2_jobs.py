@@ -28,7 +28,7 @@ sys.path.insert(0, HERE)
 import vs_popstatgensim as V  # noqa: E402
 
 DEFAULT = [m for m, _, _ in V.METHODS if m not in V.OPT_IN]
-NO_PRECISION = [m for m in DEFAULT if m != 'glaive[precision]']
+NO_PRECISION = [m for m in DEFAULT if m != 'glaive[precision]']  # (run() also drops it at sizes above small)
 CAP_METHODS = ['uaf_pop', 'glaive', 'glaive[pc]', 'snipar', 'snipar[phased]', 'best', 'best_pc',
                'lin_leq3[blup]'] + ['glaive[cap%d]' % k for k in V.CAPS] + \
               ['glaive[nocap]', 'glaive[deg4]', 'glaive[deg4-nocap]']

@@ -133,8 +133,9 @@ SUITE = (('rm', ('base', 'miss_r01', 'miss_r05', 'miss_r10', 'miss_b05', 'ped_tr
 BEST_PC = ['observed', 'snipar_pc:backup=false', 'glaive:mean=pc', 'lin_FS', 'lin_eq2', 'lin_eq3',
            'lin_eq4', 'uaf_pc', 'af_pc']
 CAPS = (10, 20, 50)
-# HB-4: the tempering of snipar_lin's Gaussian message (0.8, the default, is `snipar_lin`)
-KAPPAS = (0.4, 0.5, 0.6, 0.7, 0.9, 1.0)
+# HB-4: the tempering of snipar_lin's Gaussian message (0.7, the default since HB-4, is `snipar_lin`;
+# 0.8 was the default before)
+KAPPAS = (0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
 LIN = [('lin_FS', 'lin_FS')] + [('lin_eq%d' % k, 'lin_eq%d' % k) for k in (1, 2, 3, 4)] + \
       [('lin_leq%d' % k, 'lin_leq%d' % k) for k in (1, 2, 3, 4)]
 METHODS = ([('observed', 'observed', {}), ('af_pop', 'af_pop', {}), ('uaf_pop', 'uaf_pop', {}),
@@ -1383,8 +1384,11 @@ def _write(rows, path):
 
 def cmd_run(a):
     os.makedirs(a.work, exist_ok=True)
-    methods = ([m for m, _, _ in METHODS if m not in OPT_IN] if a.methods == 'all'
-               else a.methods.split(','))
+    # glaive[precision] is a default method at the small size only (BEN-2 F4: it did not finish
+    # one call in 4 h at medium)
+    methods = ([m for m, _, _ in METHODS if m not in OPT_IN
+                and not (m == 'glaive[precision]' and a.size != 'small')]
+               if a.methods == 'all' else a.methods.split(','))
     variants = a.variants.split(',')
     logf = open(os.path.join(a.work, 'log_%s_%s_s%d.txt' % (a.pop, a.size, a.seed)), 'a')
 

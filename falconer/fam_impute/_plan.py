@@ -71,6 +71,10 @@ class LinearPlan:
     mode        'centered' or 'renormalized'
     weights     weights mode recorded in the manifest ('blup', 'equal', or None)
     pcov        optional block-diagonal posterior covariance over targets (CSR)
+    info_split  optional (t, 4) theta_perp of each target split by source as successive
+                increments [nuclear family, degree-2, degree-3, degree-4+ relatives]
+                (`_profile`); None: the engine derives it where it can (glaive's
+                `theta_perp_by`), else NaN
     count_filled
                 the engine counts the target cells in which a member's call was missing
                 (diagnostic 'filled_cells'), costing one more decode per block
@@ -98,6 +102,7 @@ class LinearPlan:
     weights: str = None
     pcov: object = None
     count_filled: bool = False
+    info_split: np.ndarray = None
     diagnostics: dict = field(default_factory=dict)
     kind = 'linear'
 

@@ -438,9 +438,38 @@ class Lin(Method):
         diag.update(extra)
         if getattr(fam, 'pair_dist', None) is not None and self._cls.kind == 'deg':
             diag['membership'] = 'soft'
+        split = None
+        if kinship == 'expected':
+            split = self._info_split(fam, cp.mother[uc], cp.father[uc], uc, theta_perp)
         return LinearPlan(
             key=self.label, rows=rows_u, W=W, probands=probands, target=target, theta=theta,
             theta_perp=theta_perp, tau2=tau2, var_target=v_t, status=pp.status.copy(),
             n_relatives=np.diff(indptr).astype(np.float64),
             eff_n_relatives=_effective_n(indptr, w), target_ids=tids, mode='centered',
-            weights='blup', diagnostics=diag)
+            weights='blup', diagnostics=diag, info_split=split)
+
+    def _info_split(self, fam, mother, father, couples, total):
+        """(T, 4) theta_perp split [nuclear, deg2, deg3, deg4+] (`_profile`): nested BLUPs on
+        the couple's genotyped children and parents (the nuclear family), then the class's
+        relatives up to degree 2 and 3, as successive increments."""
+        from .._profile import split_from_cumulative
+        cls = self._cls
+        total = np.asarray(total, dtype=np.float64)
+
+        def tp_of(c):
+            ip, nd = _blup_sets(fam, couples, c)
+            _, t2, v_t, t2s, _ = _solve_sets(fam, mother, father, ip, nd, 'blup')
+            return accuracy(t2, v_t, t2s)[1]
+
+        if cls.kind == 'FS' or cls.hi <= 1:
+            return split_from_cumulative(np.column_stack([total] * 3), total)
+        nuc = tp_of(_Class('FS', 0, 0))
+        cum = [nuc]
+        for d in (2, 3):
+            if d >= cls.hi:
+                cum.append(total)
+            elif cls.lo == 1:
+                cum.append(tp_of(_Class('deg', 1, d)))
+            else:
+                cum.append(nuc)
+        return split_from_cumulative(np.column_stack(cum), total)

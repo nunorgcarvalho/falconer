@@ -380,6 +380,21 @@ def _run_block(b):
             out['exact'] = {'enumerated': True, 'same_set': ks == ke, 'max_dpair': dp,
                             'max_dhyp': dh, 'n_enumerated': len(en.hypotheses),
                             'kept': len(ke), 'seconds': time.perf_counter() - t0}
+            # the pairwise searches against the same enumeration, each at its own window:
+            # layer 3 at the default delta, and the wide search mode 'rescore' starts from
+            lse = [h.log_score for h in en.hypotheses]
+            top = max(lse)
+            for name, br, dl in (('layer3', l3, Se.DEFAULT_DELTA),
+                                 ('wide', wide, g['search_delta'])):
+                if br.approximate:
+                    out['exact'][name + '_same_set'] = None
+                    continue
+                kb = sorted(h.partition.canonical_key() for h in br.hypotheses)
+                kn = sorted(h.partition.canonical_key() for h in en.hypotheses
+                            if h.log_score >= top - dl)
+                out['exact'][name + '_same_set'] = kb == kn
+                out['exact'][name + '_best_kept'] = bool(
+                    br.hypotheses and abs(br.hypotheses[0].log_score - top) < 1e-6)
     sib_people = set(x for S_ in ev.sibs for x in S_)
     out['n_people'] = int(n)
     out['n_sibships'] = len(ev.sibs)
@@ -683,6 +698,12 @@ def stage_report(args):
                                                if b['exact'].get('enumerated')] + [0])),
                         'mean_enumerated': float(np.mean([e['n_enumerated'] for e in ex]))
                         if ex else 0.0}
+        for v in ('layer3', 'wide'):          # the pairwise searches (none before this check)
+            ev_ = [e for e in ex if e.get(v + '_same_set') is not None]
+            if ev_:
+                out['exact'][v] = {'n': len(ev_),
+                                   'same_set': int(sum(e[v + '_same_set'] for e in ev_)),
+                                   'best_kept': int(sum(e[v + '_best_kept'] for e in ev_))}
         rep[name] = out
     with open(os.path.join(args.out, 'report.json'), 'w') as f:
         json.dump(rep, f, indent=1, default=float)

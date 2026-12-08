@@ -61,6 +61,10 @@ covariance form computes it.
 
 ## Precision form (`glaive:form=precision`)
 
+It is an option, not part of the default method lists (the benchmark's default set runs it at the
+small size only: it did not finish one call in 4 hours at the medium size, BEN-2 F4). `impute_nodes`
+still uses it.
+
 For pedigrees known as a whole: simulated truth, registry pedigrees, the MAP pedigrees of sparse
 cohorts, and every arbitrary-node target. In $\sigma$ units the centered genotypes $x$ have
 $\mathrm{Var}(x)=A=2\Phi$, and Henderson's inverse is sparse:

@@ -31,17 +31,17 @@ family, or two or more genotyped sibs with no genotyped parent (with IBD in the 
 child with no genotyped parent is not covered (decision D-0062: glaive serves it; the Gaussian
 prior gains nothing over glaive there, design 6.2).
 
-Parameters (`snipar_lin:kappa=0.8,degree=3`):
+Parameters (`snipar_lin:kappa=0.7,degree=3`):
   backup        the no-IBD branch (default True, D-0062): with the relatives' prior it is the
                 exact single-locus posterior given the children and the relatives
-  kappa         tempering of the Gaussian message (default 0.8, design 2.4)
+  kappa         tempering of the Gaussian message (default 0.7, design 2.4; HB-4)
   degree        relatives within this degree of a latent parent enter the message (default 3;
                 'none': the pedigree component)
   form          'covariance' (default, any family input) or 'precision' (a pedigree known as
                 a whole; `_messages`)
   max_relatives cap on one couple's conditioning set (default 200)
-  missing       'exact' (default): a relative whose call is missing at a SNP is left out of
-                the message there; 'fill': her call is the mean 2p (glaive's convention)
+  missing       'fill' (default): a relative whose call is missing at a SNP counts as the mean
+                2p (glaive's convention); 'exact': she is left out of the message there
   prior         'gauss' (default): the tempered Gaussian message above; 'peel': the exact
                 single-locus prior of the relatives given a pedigree, by variable elimination
                 on each couple's relatives' subpedigree (`_peel`, design 2.5, task HB-5; no
@@ -114,9 +114,9 @@ def _relatives(mp):
 @register('snipar_lin')
 class SniparLin(Snipar):
     params = {k: v for k, v in Snipar.params.items() if k != 'mate_freqs'}
-    params.update({'backup': (_bool, True), 'kappa': (float, 0.8), 'degree': (_degree, 3),
+    params.update({'backup': (_bool, True), 'kappa': (float, 0.7), 'degree': (_degree, 3),
                    'form': (_choice('covariance', 'precision'), 'covariance'),
-                   'max_relatives': (int, 200), 'missing': (_choice('exact', 'fill'), 'exact')})
+                   'max_relatives': (int, 200), 'missing': (_choice('exact', 'fill'), 'fill')})
     # the relatives' prior: the tempered Gaussian message, or exact peeling on a pedigree (HB-5)
     params.update({'prior': (_choice('gauss', 'peel'), 'gauss'), 'max_width': (int, 7),
                    'ancestors': (_choice('degree', 'auto', 'all'), 'degree')})
@@ -169,6 +169,22 @@ class SniparLin(Snipar):
                                  'degree': None if deg is None else int(deg),
                                  'form': opt['form'], 'missing': opt['missing']})
         return plan
+
+    def profile_inputs(self, plan):
+        """As `Snipar.profile_inputs`, with each latent parent's relatives' message: its R^2
+        and the summed weights s of its relatives-only predictor (for a mixture of pedigrees,
+        the members' weighted means), and the run's kappa."""
+        out = super().profile_inputs(plan)
+        mp = plan.state.mp
+        T = out['n_kids'].size
+        r2, s = np.zeros((T, 2)), np.zeros((T, 2))
+        members = mp.members if hasattr(mp, 'members') else [(mp, 1.0, np.arange(T))]
+        for m, w, tgt in members:
+            rs = np.asarray(m.W.sum(axis=1), dtype=np.float64).reshape(-1, 2)
+            r2[tgt] += w * np.nan_to_num(np.asarray(m.r2, dtype=np.float64))
+            s[tgt] += w * np.where(np.isfinite(np.asarray(m.r2, dtype=np.float64)), rs, 0.0)
+        out.update(r2=r2, s=s, kappa=float(self.options['kappa']))
+        return out
 
     # ---- one block -----------------------------------------------------------------------------
 

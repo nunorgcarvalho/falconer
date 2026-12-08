@@ -54,8 +54,8 @@ per-parent 0..2 scale. The wrapper:
   ([best.md](best.md));
 - reports $\tau^2$ as the SNP average of the per-cell posterior variance ($P_{tt}$, below) and
   $\theta=1-\tau^2/\mathrm{Var}(T)$, $\theta^\perp=1-\tau^2/\tau^2_{\rm self}$ from it, as a linear
-  method reports them (no closed form: the engine fills them after the pass; NaN with
-  `pcov=false`), and the core's per-SNP statistics (`ratio_ibd0`, Mendelian error ratio, and
+  method reports them (no closed form: the engine fills them after the pass; with
+  `pcov=false`, their expected values for the family's configuration, [profile.md](profile.md)), and the core's per-SNP statistics (`ratio_ibd0`, Mendelian error ratio, and
   others) in `diagnostics`;
 - reports each target's **posterior variance** in `pcov` (below; `snipar:pcov=false` skips it).
 

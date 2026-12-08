@@ -51,7 +51,8 @@ class AFPC(Method):
             probands=probands, target=np.arange(p, dtype=np.int64), theta=theta,
             theta_perp=theta_perp, tau2=tau2, var_target=var_t,
             status=np.ones((p, 2), dtype=np.int8), n_relatives=np.zeros(p),
-            eff_n_relatives=np.zeros(p), target_ids=np.array(['p%d' % r for r in probands]))
+            eff_n_relatives=np.zeros(p), target_ids=np.array(['p%d' % r for r in probands]),
+            info_split=np.zeros((p, 4)))
         plan.mean_design = (D, D)
         return plan
 
@@ -76,6 +77,7 @@ class UAFPC(Method):
             probands=probands, target=np.arange(p, dtype=np.int64), theta=theta,
             theta_perp=theta_perp, tau2=tau2, var_target=var_t,
             status=np.ones((p, 2), dtype=np.int8), n_relatives=np.zeros(p),
-            eff_n_relatives=np.zeros(p), target_ids=np.array(['p%d' % r for r in probands]))
+            eff_n_relatives=np.zeros(p), target_ids=np.array(['p%d' % r for r in probands]),
+            info_split=np.zeros((p, 4)))
         plan.mean_design = (D, D)
         return plan

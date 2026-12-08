@@ -185,6 +185,49 @@ def stitch_stats(fam, c, ids, segs, maps, labels, opts, degree=3):
     return out
 
 
+def excess_kinship(pop_key, size, seed, n_couples, degree=3):
+    """Per sampled couple's window at `degree`: the excess kinship (full graph minus window)
+    of each masked pair, and the window's number of genotyped pairs (no chain is run)."""
+    _, _, fam, ids, gen, _, _, _, _ = setup(pop_key, size, seed)
+    cps = fam.couples()
+    ok = [c for c in range(cps.n) if gen[cps.children_of(c)].any()
+          and not (gen[cps.mother[c]] and gen[cps.father[c]])]
+    rng = np.random.default_rng(seed)
+    pick = rng.choice(ok, min(n_couples, len(ok)), replace=False).tolist()
+    out = []
+    for c in pick:
+        w = T.couple_window(fam, c, degree)
+        if w is None:
+            continue
+        nodes = np.asarray(w['nodes'])
+        g = np.flatnonzero(np.asarray(w['genotyped'], bool))
+        if g.size < 2:
+            out.append(dict(couple=int(c), pairs=0, excess=[]))
+            continue
+        full = fam.kinship_matrix(nodes[g])
+        loc = kinship_matrix(np.asarray(w['mother']), np.asarray(w['father']), g)
+        d = np.triu(full - loc, 1)
+        ex = d[np.triu(np.abs(full - loc) > 1e-9, 1)]
+        out.append(dict(couple=int(c), pairs=int(g.size * (g.size - 1) // 2),
+                        excess=[float(x) for x in ex]))
+    return out
+
+
+def kinship_report(pop_key, rows):
+    ex = np.concatenate([np.asarray(r['excess'], float) for r in rows]) if rows else np.zeros(0)
+    pairs = sum(r['pairs'] for r in rows)
+    print('%s: %d windows, %d genotyped pairs, %d masked (%.1f%%); min excess %.2e, negative %d'
+          % (pop_key, len(rows), pairs, ex.size, 100 * ex.size / max(1, pairs),
+             ex.min() if ex.size else float('nan'), int((ex < 0).sum())))
+    for k in (9, 7, 5):
+        t = 2.0 ** -k
+        per = np.array([np.sum(np.asarray(r['excess']) > t) for r in rows])
+        print('  excess > 2^-%d: %d pairs (%.1f%% of masked); windows with any %.1f%%; per window '
+              'median %g, p90 %g, max %d'
+              % (k, int((ex > t).sum()), 100 * (ex > t).sum() / max(1, ex.size),
+                 100 * (per > 0).mean(), np.median(per), np.percentile(per, 90), per.max()))
+
+
 def run(pop_key, preset, size, seed, n_couples, opts, log, budget=None, truth=False,
         n_stitch=40, stitch_only=False):
     t0 = time.time()
@@ -433,7 +476,14 @@ def main(argv=None):
                     help='couples with masked pairs whose stitched window is traced')
     ap.add_argument('--out')
     ap.add_argument('--report')
+    ap.add_argument('--kinship-only', action='store_true',
+                    help='only the masked pairs\' excess kinship (no chain)')
     a = ap.parse_args(argv)
+    if a.kinship_only:
+        bench._psgs()
+        for pk in a.pop.split(','):
+            kinship_report(pk, excess_kinship(pk, a.size, a.seed, a.couples))
+        return
     if a.report:
         report(a.report)
         return

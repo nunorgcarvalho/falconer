@@ -4,6 +4,7 @@
     res = he.fit([K1, K2], y, X)                     # -> HEResult
     res.get('h2', 'grm1'), res.get('var_e'), res.get('h2')
     res = he.fit(grms, y, X, se='jackknife', groups=family)
+    res = he.fit_streaming(bed, y, X)                # randomized, from genotypes (he_stream)
 
 Model and estimator
 -------------------
@@ -75,7 +76,7 @@ from .greml import _as_grmset
 from .results import Result
 from .threads import blas_threads
 
-__all__ = ['HEResult', 'fit']
+__all__ = ['HEResult', 'HEStreamResult', 'fit', 'fit_streaming']
 
 _CHUNK_DOUBLES = 1 << 22      # default size of an n-wide temporary: 4M doubles (32 MB)
 
@@ -465,3 +466,8 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
         say('  %-24s %12.6g  (se %.4g)' % (e.name, e.estimate, e.se))
     res.timing = dict(timing, total=time.time() - t_start)
     return res
+
+
+# randomized HE straight from genotypes (no n x n matrix); defined in he_stream, which
+# imports HEResult from here, so this import comes last
+from .he_stream import HEStreamResult, fit_streaming  # noqa: E402

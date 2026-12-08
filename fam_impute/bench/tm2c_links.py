@@ -328,18 +328,23 @@ def bench_summary(R):
     for m in modes:
         cs = {r['couple'] for r in R['rows'] if r['mode'] == m}
         done = cs if done is None else done & cs
-    # paired sites: (couple, chromosome) with the same number of sites in every mode
-    cnt = {}
+    # paired chromosomes: (couple, chromosome) with sites in every mode; the mask moves interval
+    # ends, so the sites differ between modes and the pairing is by chromosome (its mean)
+    have = {}
     for x in R['sites']:
         if len(x) > 5:
-            cnt.setdefault((x[0], x[5]), {}).setdefault(x[1], 0)
-            cnt[(x[0], x[5])][x[1]] += 1
-    paired = {k for k, v in cnt.items() if len(v) == len(modes) and len(set(v.values())) == 1}
+            have.setdefault((x[0], x[5]), set()).add(x[1])
+    paired = {k for k, v in have.items() if len(v) == len(modes)}
     for m in modes:
         rows = [r for r in R['rows'] if r['mode'] == m and r['couple'] in done]
         P_ = [x for x in R['sites'] if x[1] == m and len(x) > 5 and (x[0], x[5]) in paired]
         ptw = np.array([x[2] for x in P_])
         pmx = np.array([x[4] for x in P_])
+        ck = {}
+        for x in P_:
+            ck.setdefault((x[0], x[5]), []).append((x[2], x[4] > 0.99))
+        chrom_truth = float(np.mean([np.mean([t for t, _ in v]) for v in ck.values()])) if ck else np.nan
+        chrom_conf = float(np.mean([np.mean([c_ for _, c_ in v]) for v in ck.values()])) if ck else np.nan
         hit = ptw >= pmx - 1e-9
         calib = []
         for lo, hi in ((0.0, 0.5), (0.5, 0.9), (0.9, 0.99), (0.99, 1.01)):
@@ -356,7 +361,8 @@ def bench_summary(R):
         b = [r['build'] for r in okr if r.get('degree') == 3 and r['build']]
         out.append(dict(pop=R['pop'], preset=R['preset'], mode=m, max_links=R.get('max_links'),
                         couples=len(done), chroms=len(rows), sites=len(S),
-                        paired_sites=len(P_),
+                        paired_sites=len(P_), paired_chroms=len(ck),
+                        truth_chrom=chrom_truth, confident_chrom=chrom_conf,
                         truth_paired=float(ptw.mean()) if P_ else np.nan,
                         confident_paired=float((pmx > 0.99).mean()) if P_ else np.nan,
                         wrongc_paired=float(((pmx > 0.99) & (ptw < 0.01)).sum() / max(1, (pmx > 0.99).sum())),
@@ -385,16 +391,18 @@ def bench_summary(R):
                         build_masked=int(sum(x['masked'] for x in b)),
                         excess_err=float(max([x['excess_err'] for x in b], default=0.0)),
                         max_live_median=float(np.median([r['max_live'] for r in okr])) if okr else np.nan))
-    # recovery of the mask's cost on the paired sites: (mode - mask) / (off - mask)
+    # recovery of the mask's cost, (mode - mask) / (off - mask): on all sites (TM-2's measure)
+    # and on the chromosome means of the paired chromosomes
     by = {r['mode']: r for r in out}
     if 'off' in by and 'mask' in by:
-        cost = by['off']['truth_paired'] - by['mask']['truth_paired']
-        ccost = by['off']['confident_paired'] - by['mask']['confident_paired']
-        for r in out:
-            r['mask_cost'] = cost
-            r['recovered'] = (r['truth_paired'] - by['mask']['truth_paired']) / cost if cost else np.nan
-            r['recovered_confident'] = ((r['confident_paired'] - by['mask']['confident_paired'])
-                                        / ccost if ccost else np.nan)
+        for suf, tk, ck_ in (('', 'truth_mean', 'confident'), ('_chrom', 'truth_chrom', 'confident_chrom')):
+            cost = by['off'][tk] - by['mask'][tk]
+            ccost = by['off'][ck_] - by['mask'][ck_]
+            for r in out:
+                r['mask_cost' + suf] = cost
+                r['recovered' + suf] = (r[tk] - by['mask'][tk]) / cost if cost else np.nan
+                r['recovered_confident' + suf] = ((r[ck_] - by['mask'][ck_]) / ccost
+                                                  if ccost else np.nan)
     return out
 
 

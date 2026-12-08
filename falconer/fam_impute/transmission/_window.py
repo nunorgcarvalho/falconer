@@ -15,7 +15,8 @@ children and the great-aunts' and great-uncles' children.  The window keeps
 A couple without a genotyped child has no window here.
 
 **Compile once per shape.**  `ShapeCache` puts a window in a canonical node order (color
-refinement over roles, as `_peel._canonical`, with the genotyped, labeled, target and sex
+refinement over roles, as `_peel._canonical`, but with colors that are ranks of signatures, so
+that they do not depend on the input order; with the genotyped, labeled, target and sex
 attributes) and compiles each distinct canonical input once.  The key is the whole canonical
 input, so two windows share a compiled object only when they are the same pedigree with the
 same attributes; refinement ties broken by index can only cost sharing, never correctness.
@@ -53,26 +54,28 @@ def couple_window(fam, couple, degree):
 
 
 def _canonical(mo, fa, attr):
-    """A canonical node order by color refinement (initial colors from `attr` tuples and the
-    presence of parents; then the parents' colors and the children's colors with the role)."""
+    """A canonical node order by color refinement.  Colors are ranks of sorted signatures
+    (never of the order nodes are met), so relabeled copies of a pedigree get the same colors:
+    first the `attr` tuple and the presence of parents, then each round the node's color, her
+    parents' colors and the sorted (color, role) of her children.  Ties left at the end are
+    broken by index; between truly interchangeable nodes that gives the same arrays."""
     n = mo.size
-    palette = {}
     kids = [[] for _ in range(n)]
     for v in range(n):
         if mo[v] >= 0:
             kids[mo[v]].append((v, 0))
         if fa[v] >= 0:
             kids[fa[v]].append((v, 1))
-    col = [palette.setdefault(('init',) + tuple(attr[v]) + (bool(mo[v] >= 0), bool(fa[v] >= 0)),
-                              len(palette)) for v in range(n)]
+
+    def ranks(sig):
+        d = {x: r for r, x in enumerate(sorted(set(sig)))}
+        return [d[x] for x in sig]
+    col = ranks([tuple(attr[v]) + (bool(mo[v] >= 0), bool(fa[v] >= 0)) for v in range(n)])
     nc = len(set(col))
     for _ in range(n):
-        new = [palette.setdefault((col[v], col[mo[v]] if mo[v] >= 0 else -1,
-                                   col[fa[v]] if fa[v] >= 0 else -1,
-                                   tuple(sorted((col[c], r) for c, r in kids[v]))), len(palette))
-               for v in range(n)]
-        k = len(set(new))
-        col = new
+        col = ranks([(col[v], col[mo[v]] if mo[v] >= 0 else -1, col[fa[v]] if fa[v] >= 0 else -1,
+                      tuple(sorted((col[c], r) for c, r in kids[v]))) for v in range(n)])
+        k = len(set(col))
         if k == nc:
             break
         nc = k

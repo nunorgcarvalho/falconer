@@ -80,7 +80,10 @@ person $j$ (position in `observed`): a labeled person has slots $2j$ (haplotype 
   * `partition(state, targets=True)` adds the targets' alleles, slot codes
     $2n_O+2t+u$ for target $t$ and side $u$: the joint partition that fixes the targets' copy
     configuration $c$ (design 2.3; a target allele in a class without observed slots is
-    "unobserved", and two target alleles can share such a class).
+    "unobserved", and two target alleles can share such a class).  A target that is a founder
+    of the subpedigree (a latent parent whose own parents are outside it) has exchangeable
+    alleles: both get the code $2n_O+2t$, like an unlabeled person's, and her alleles are
+    told apart only by whom they are shared with (`target_exchangeable`).
   * `pairs(state)` is the pairwise summary a set of IBD segments gives (`PairObservation`), per
     pair of observed people $a<b$: two labeled people, the 2x2 sharing of their haplotypes
     (code $e_{00}+2e_{01}+4e_{10}+8e_{11}$, $e_{xy}$ = haplotype $x$ of $a$ IBD with
@@ -287,8 +290,9 @@ class CompiledPedigree:
     mother, father  (n,) local parents (-1: missing; that side is a fresh founder allele)
     genotyped, labeled  (n,) bool
     sex          (n,) int8 sex in the graph (role-filled)
-    targets      (t,) local target nodes
-    observed     (n_O,) local genotyped nodes, the order of the slot codes
+    targets      (t,) local target nodes, in the order of their input indices
+    observed     (n_O,) local genotyped nodes in the order of their input indices: the order of
+                 the slot codes and of the pairs
     B            number of tracked bits
     bit_kind     (B,) KIND_MEIOSIS / KIND_LABEL / KIND_ORIENTATION
     bit_person   (B,) the child of a meiosis, the labeled person, or -1 (orientation)
@@ -444,6 +448,7 @@ class CompiledPedigree:
                     events.append(Event(mask=mask, kind=KIND_LABEL, person=v))
         events.sort(key=lambda e: (e.kind, e.person, e.side, e.mask))
         observed = np.flatnonzero(gen).astype(np.int64)
+        observed = observed[np.argsort(nodes[observed], kind='stable')]   # by input index
         obs_pos = np.full(n, -1, dtype=np.int64)
         obs_pos[observed] = np.arange(observed.size)
         no = observed.size
@@ -575,8 +580,9 @@ class CompiledPedigree:
         if targets:
             base = 2 * self.observed.size
             for t, v in enumerate(self.targets.tolist()):
+                ex = self.mother[v] < 0 and self.father[v] < 0
                 for u in (0, 1):
-                    cls.setdefault(al[v][u], []).append(base + 2 * t + u)
+                    cls.setdefault(al[v][u], []).append(base + 2 * t + (0 if ex else u))
         return Partition(tuple(sorted(tuple(sorted(c)) for c in cls.values())))
 
     def partition(self, state, targets=False):
@@ -601,9 +607,18 @@ class CompiledPedigree:
             return self.partition(state)
         return self.pairs(state, self_ibd=like.self_ibd is not None)
 
+    @property
+    def target_exchangeable(self):
+        """(t,) bool: targets that are founders of the subpedigree, whose two alleles are
+        exchangeable (their sides have no meaning in the model)."""
+        v = self.targets
+        return (self.mother[v] < 0) & (self.father[v] < 0)
+
     def target_slot(self, t, u):
-        """Slot code of side u of target t (position in `targets`) in joint partitions."""
-        return 2 * int(self.observed.size) + 2 * int(t) + int(u)
+        """Slot code of side u of target t (position in `targets`) in joint partitions; one
+        code for both alleles of an exchangeable target."""
+        ex = bool(self.target_exchangeable[int(t)])
+        return 2 * int(self.observed.size) + 2 * int(t) + (0 if ex else int(u))
 
     # -- enumeration ----------------------------------------------------------------------
 
@@ -672,52 +687,97 @@ class CompiledPedigree:
         al = [None] * n
         ids = [None] * int(self.observed.size)
         ofree = [b for b in self._orient_bits if not (fm >> b) & 1]
+        # per observed node, the observed people processed before her (topological order)
+        before, done = {}, []
+        for v in range(n):
+            if obs_pos[v] >= 0:
+                before[v] = list(done)
+                done.append((int(obs_pos[v]), bool(lab[v])))
 
-        def rec(v, state):
-            if v == n:
-                if final is not None and self._canon(al, state, False) != final:
-                    return
-                for c in range(1 << len(ofree)):
-                    s = state
-                    for k, b in enumerate(ofree):
-                        if (c >> k) & 1:
-                            s |= 1 << b
-                    yield s
-                return
-            free = []
-            base = state
+        # per node: her free bits, her fixed bits' values, how her alleles are obtained, and
+        # the bit of her label state (-2: unlabeled, -1: labeled founder, sigma = 1)
+        free, fixv = [], []
+        for v in range(n):
+            fr, fx = [], 0
             for b in self._unit_bits[v]:
                 if (fm >> b) & 1:
-                    base |= fv & (1 << b)
+                    fx |= fv & (1 << b)
                 else:
-                    free.append(b)
-            j = obs_pos[v]
-            for c in range(1 << len(free)):
-                s = base
-                for k, b in enumerate(free):
+                    fr.append(1 << b)
+            combos = []
+            for c in range(1 << len(fr)):
+                x = fx
+                for k, mk in enumerate(fr):
                     if (c >> k) & 1:
-                        s |= 1 << b
-                a = self._person_alleles(v, s, al)
-                al[v] = a
-                if j >= 0:
-                    h = self._labeled_ids(v, a, s)
-                    if si is not None and int(h[0] == h[1]) != si[j]:
-                        continue
-                    lv = bool(lab[v])
-                    ok = True
-                    for jb in range(j):
-                        vb = self.observed[jb]
-                        if _pair_code(ids[jb], bool(lab[vb]), h, lv) != exp[(jb, j)]:
+                        x |= mk
+                combos.append(x)
+            free.append(combos)
+        src = self._src
+        sbit = [(-2 if not lab[v] else self.label_bit.get(v, -1)) for v in range(n)]
+        pos = [int(x) for x in obs_pos]
+        exp_l = [[None] * len(ids) for _ in range(len(ids))]
+        for (a, b), c in exp.items():
+            exp_l[a][b] = c
+        ocombos = []
+        for c in range(1 << len(ofree)):
+            x = 0
+            for k, b in enumerate(ofree):
+                if (c >> k) & 1:
+                    x |= 1 << b
+            ocombos.append(x)
+        start = fv & sum(1 << b for b in self._orient_bits) if self._orient_bits else 0
+        states = [start] * (n + 1)
+        nxt = [0] * (n + 1)
+        v = 0
+        while v >= 0:
+            if v == n:
+                st = states[n]
+                if final is None or self._canon(al, st, False) == final:
+                    for x in ocombos:
+                        yield st | x
+                v -= 1
+                continue
+            k = nxt[v]
+            cv = free[v]
+            if k >= len(cv):
+                nxt[v] = 0
+                v -= 1
+                continue
+            nxt[v] = k + 1
+            s = states[v] | cv[k]
+            a = []
+            for sr in src[v]:
+                if sr[0] == _SRC_OWN:
+                    a.append(sr[1])
+                elif sr[0] == _SRC_PIN:
+                    a.append(al[sr[1]][0])
+                else:
+                    a.append(al[sr[1]][(s >> sr[2]) & 1])
+            al[v] = a
+            j = pos[v]
+            if j >= 0:
+                sb = sbit[v]
+                if sb == -2 or sb == -1 or (s >> sb) & 1:
+                    h = (a[0], a[1])
+                else:
+                    h = (a[1], a[0])
+                if si is not None and int(h[0] == h[1]) != si[j]:
+                    continue
+                lv = sb != -2
+                ok = True
+                for jb, lb in before[v]:
+                    if jb < j:
+                        if _pair_code(ids[jb], lb, h, lv) != exp_l[jb][j]:
                             ok = False
                             break
-                    if not ok:
-                        continue
-                    ids[j] = h
-                yield from rec(v + 1, s)
-            al[v] = None
-        # orientation bits fixed by the caller enter the base state
-        start = fv & sum(1 << b for b in self._orient_bits) if self._orient_bits else 0
-        yield from rec(0, start)
+                    elif _pair_code(h, lv, ids[jb], lb) != exp_l[j][jb]:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                ids[j] = h
+            states[v + 1] = s
+            v += 1
 
     def compatible(self, obs, cap=None, fixed=None):
         """The compatible set of `obs` (`CompatibleSet`), at most `cap` states (None: all)."""

@@ -54,6 +54,7 @@ assumes, and names the functions that implement it.
 | imputed genetic values | [methods/genetic_values.md](methods/genetic_values.md) |
 | imputed parents in RDR: who is left out ($\theta^\perp$ threshold) | [methods/rdr.md](methods/rdr.md) |
 | the information profile: $\theta^\perp$ by source, the mean model and the mean weight | [methods/profile.md](methods/profile.md) |
+| effective sample size (N_eff) for family GWAS and RDR, calibration check (`fam_impute.neff`) | [methods/neff.md](methods/neff.md) |
 
 `snipar`, `snipar_pc` and `snipar_lin` need the in-memory API of the snipar fork:
 `pip install "snipar @ git+https://github.com/nunorgcarvalho/snipar@arrays"`.

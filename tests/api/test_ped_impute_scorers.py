@@ -267,16 +267,19 @@ def test_a_scorer_moves_the_weights_and_the_marginals():
 
 def test_infer_pedigrees_with_a_scorer_and_apply_scorers_agree():
     res, L2, b = _four()
-    base = Se.infer_pedigrees(L2, res)
-    mk = lambda: Sc.ExternalScorer(lambda h: h.genetic() + (3.0 if len(h.types) > 3 else 0.0))
-    via_hook = Se.infer_pedigrees(L2, res, scorer={b: mk()})
-    via_apply = Sc.apply_scorers(base, {b: mk()})
+    base = Se.infer_pedigrees(L2, res, delta=np.inf, beam=None)
+    hs = base.blocks[b].hypotheses
+    # reward the least likely pedigree whose pair types differ from the best one's
+    low = min((h for h in hs if h.types != hs[0].types), key=lambda h: h.p).key()
+    mk = lambda: Sc.ExternalScorer(lambda h: h.genetic() + (60.0 if h.key() == low else 0.0))
+    via_hook = Se.infer_pedigrees(L2, res, delta=np.inf, beam=None, scorer={b: mk()})
+    via_apply = Sc.apply_scorers(base, {b: mk()}, delta=np.inf)
     np.testing.assert_allclose(via_hook.post, via_apply.post, atol=1e-12)
     assert via_hook.params['scorer'] == 'external' and base.params['scorer'] == 'composite'
     assert via_hook.blocks[b].scorer == 'external'
     assert not np.allclose(via_hook.post, base.post)
     # a callable chooses per block; returning None keeps the composite score
-    none = Se.infer_pedigrees(L2, res, scorer=lambda blk, br: None)
+    none = Se.infer_pedigrees(L2, res, delta=np.inf, beam=None, scorer=lambda blk, br: None)
     np.testing.assert_allclose(none.post, base.post, atol=1e-15)
     assert none.blocks[b].scorer == 'composite'
     # the original is untouched

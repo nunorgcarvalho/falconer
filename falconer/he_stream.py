@@ -41,7 +41,8 @@ Standard errors
   the delete-one-block equations are the full sums minus one block's contribution
   (K_k^(-b) = (S_k - S_k^b) / (m_k - m_k^b)), solved with the same probes.  Block b of
   every component is removed together.  The per-block contributions are kept in memory when
-  they fit in `max_memory_gb`, otherwise recomputed in a second pass.
+  they fit in `max_memory_gb`; otherwise only the small projections Z_b' w are kept and
+  the products Z_b (Z_b' w) recomputed (one more matvec pass).
 * se=None: no standard errors (NaN), one pass.
 
 Generic form (for the follow-up RDR fit)
@@ -119,18 +120,18 @@ def _block_counts(ops, comps, n_blocks):
     return C
 
 
-def _piece(ops, comps, b, R, nv, need_diag):
-    """Contributions of site block b: SV (K, n, nv) = S_k^b R[:, :nv], rr (K,) = r' S_k^b r
-    (r the last column of R), tr (K,) = tr(S_k^b), d (K, n) = diag(S_k^b) or None."""
-    K, n = len(comps), R.shape[0]
+def _project(ops, comps, b, R):
+    """Z_l' R for every operator used, over site block b: {l: (m_b, ncol)}."""
     used = sorted({l for cp in comps for t in cp['terms'] for l in t[:2]})
-    U = {l: ops[l][b].rmatvec(R) for l in used}          # Z_l' R: (m_b, nv + 1)
-    rr = np.zeros(K)
-    for k, cp in enumerate(comps):
-        for l, l2, c in cp['terms']:
-            rr[k] += c * float(U[l][:, -1] @ U[l2][:, -1])
+    return {l: ops[l][b].rmatvec(R) for l in used}
+
+
+def _expand(ops, comps, b, U, n, nv):
+    """SV (K, n, nv) = S_k^b R[:, :nv] from the projections U of block b: one matvec per
+    operator, with the columns of every component that uses it on the left stacked."""
+    K = len(comps)
     SV = np.zeros((K, n, nv))
-    for l in used:                                        # one matvec of Z_l per block
+    for l in U:
         ks, cols = [], []
         for k, cp in enumerate(comps):
             V = None
@@ -144,6 +145,20 @@ def _piece(ops, comps, b, R, nv, need_diag):
             out = ops[l][b].matvec(np.hstack(cols))
             for i, k in enumerate(ks):
                 SV[k] += out[:, i * nv:(i + 1) * nv]
+    return SV
+
+
+def _piece(ops, comps, b, R, nv, need_diag):
+    """Contributions of site block b: SV (K, n, nv) = S_k^b R[:, :nv], rr (K,) = r' S_k^b r
+    (r the last column of R), tr (K,) = tr(S_k^b), d (K, n) = diag(S_k^b) or None; and the
+    projections U, from which SV can be recomputed by `_expand`."""
+    K, n = len(comps), R.shape[0]
+    U = _project(ops, comps, b, R)
+    rr = np.zeros(K)
+    for k, cp in enumerate(comps):
+        for l, l2, c in cp['terms']:
+            rr[k] += c * float(U[l][:, -1] @ U[l2][:, -1])
+    SV = _expand(ops, comps, b, U, n, nv)
     tr = np.zeros(K)
     d = np.zeros((K, n)) if need_diag else None
     for k, cp in enumerate(comps):
@@ -156,7 +171,7 @@ def _piece(ops, comps, b, R, nv, need_diag):
             tr[k] += c * float(dk.sum())
             if need_diag:
                 d[k] += c * dk
-    return dict(SV=SV, rr=rr, tr=tr, d=d)
+    return dict(SV=SV, rr=rr, tr=tr, d=d), U
 
 
 def _add(a, b, sign=1.0):
@@ -223,15 +238,15 @@ def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jac
     cnt = cnt_b.sum(axis=0)
     if np.any(cnt <= 0):
         raise ValueError('a component has no polymorphic site')
-    per_piece = 8.0 * K * n * (nv + (1 if need_diag else 0))
+    per_piece = 8.0 * K * n * nv                          # SV of one block
     store = jackknife and per_piece * nb <= max_memory_gb * (1 << 30)
     t0 = time.time()
     full, pieces = None, []
     for b in range(nb):
-        p = _piece(ops, comps, b, R, nv, need_diag)
+        p, U = _piece(ops, comps, b, R, nv, need_diag)
         full = p if full is None else _add(full, p)
-        if store:
-            pieces.append(p)
+        if jackknife:                       # the projections are small: m_b x (nv + 1)
+            pieces.append((p if store else dict(p, SV=None), U))
     timing = dict(passes=time.time() - t0)
     M, q = _moments(full, cnt, Q, r, B, diagonal)
     theta = np.linalg.solve(M, q)
@@ -239,11 +254,13 @@ def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jac
     if jackknife:
         t0 = time.time()
         if not store:
-            say('jackknife: recomputing the block contributions (%.2g GB > max_memory_gb)'
+            say('jackknife: recomputing the block products (%.2g GB > max_memory_gb)'
                 % (per_piece * nb / (1 << 30)))
         jk = np.empty((nb, K + 1))
         for b in range(nb):
-            p = pieces[b] if store else _piece(ops, comps, b, R, nv, need_diag)
+            p, U = pieces[b]
+            if p['SV'] is None:
+                p = dict(p, SV=_expand(ops, comps, b, U, n, nv))
             Mb, qb = _moments(_add(full, p, -1.0), cnt - cnt_b[b], Q, r, B, diagonal)
             jk[b] = np.linalg.solve(Mb, qb)
         timing['jackknife'] = time.time() - t0
@@ -306,8 +323,9 @@ def fit_streaming(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=5
     seed       seed of the probes (numpy default_rng)
     se         'jackknife' (default; over n_blocks blocks of sites) or None
     n_blocks   contiguous site blocks (the jackknife units, and the unit of work)
-    max_memory_gb  keep the per-block contributions for the jackknife when they fit,
-               otherwise recompute them (about twice the time)
+    max_memory_gb  keep the per-block products for the jackknife (n (n_probes + c) doubles
+               per block and component) when they fit, otherwise recompute them (one more
+               matvec pass)
     log        callable for the progress lines (all lines also go to result.messages)
     n_threads  threads of the genotype kernel (None: all available)
 

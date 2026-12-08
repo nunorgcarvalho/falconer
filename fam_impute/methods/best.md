@@ -54,6 +54,9 @@ nothing over glaive for them; design 6.2).
   over the SNPs (the block method's where it imputed, the fallback's where it filled;
   [snipar.md](snipar.md), "Posterior variance"), and its `tau2`, `theta` and `theta_perp` follow
   from that average. The number of filled cells is `diagnostics['cascade_fill']`.
+- **snipar_lin's defaults** (user decisions after HB-4): $\kappa=0.7$ (calibrated, accuracy flat
+  against 0.8) and `missing='fill'` (relatives' missing calls are the mean, as in glaive; same
+  accuracy and calibration as `'exact'`, 25-85% faster). Both stay options.
 - **snipar_lin and snipar need the fork.** Without `snipar.imputation.arrays` installed, the
   cascade skips them with a note.
 

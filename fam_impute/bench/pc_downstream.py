@@ -51,10 +51,22 @@ method's bias can be read against the true parents' on identical probands.  Diag
 threshold: n, n_excluded and excluded:<source> counts; per method the quantiles of
 $\theta^\perp$ over the covered probands.
 
+**The variance along the PCs (the non-direct re-scoring, falconer.rdr).**  Under the user's framing the
+parental components are a catch-all for non-direct variance, stratification included, so with PCs
+as fixed effects the variance they explain goes back into the non-direct total:
+`nondirect` $= v_p + c_{op} + $ `pc_var`, with `pc_var` the variance along the centered PCs beyond
+what the fitted components predict there.  HE: $(y'H_cy - \mathrm{tr}(H_c\hat V))/n$, exact in
+expectation for `he_exp` ($E[y'H_cy] = \mathrm{tr}(H_c\Sigma)$, and $\hat V$ is linear in
+$\hat\theta$); REML: $\hat\beta'S\hat\beta - \mathrm{tr}(S\,\mathrm{Cov}(\hat\beta))$ with the
+GLS effects.  `pc_var_raw` is the uncorrected sample variance of the fitted PC values.  With
+`--pc-random`, REML is also fitted with the PCs as a fourth variance component (covar `pcre`,
+kernel $(n/k)H_c$), whose component is `pc_var`.  Without PCs, `pc_var` = 0.
+
 Rows of the output table (`pcdown_<pop>_<size>_s<seed>.csv`): pop, size, seed, method,
 min_tp (the threshold label, 'none' = every covered proband),
 fit ('uncorr' / 'corr' / 'oracle'), covar ('none' / 'pcs'), pheno ('P0' / 'P1'), estimator ('he_exp',
-'he', 'reml'), draw, metric, value.  Metrics: v_o, v_p, c_op (2 Cov), v_e and, for REML, the
+'he', 'reml'), draw, metric, value.  Metrics: v_o, v_p, c_op (2 Cov), v_e, pc_var, pc_var_raw,
+nondirect and, for REML, the
 standard errors, convergence, iterations and log-likelihood; diagnostics per method (n, the
 condition number of HE's M, the correlations among the off-diagonals of the three matrices).
 
@@ -111,12 +123,22 @@ def _thresholds(spec):
 
 def _reml(a, lab, fit, covar, th_lab, KK, sub_loc, C_all, Y, idx, D, emit, log):
     """REML (falconer.greml.fit) on the `sub_loc` rows of the matrices KK, for the first
-    `reml_draws` draws of both phenotype models, with a wall-time limit per fit."""
+    `reml_draws` draws of both phenotype models, with a wall-time limit per fit.
+
+    covar 'none' (intercept only), 'pcs' (PCs as fixed effects; pc_var from their GLS effects
+    and covariance, `falconer.rdr.fixed_effect_variance`) or 'pcre' (PCs as a fourth variance
+    component with kernel (n/k) H_c, whose component is pc_var; `falconer.rdr`)."""
     from falconer import greml
-    Gs = greml.GRMSet.from_arrays(
-        [np.ascontiguousarray(K[np.ix_(sub_loc, sub_loc)], dtype=np.float32) for K in KK],
-        names=['o', 'p', 'op'])
+    from falconer.rdr import fixed_effect_variance
+    mats = [np.ascontiguousarray(K[np.ix_(sub_loc, sub_loc)], dtype=np.float32) for K in KK]
+    names = ['o', 'p', 'op']
     Cs = None if covar == 'none' else C_all[sub_loc]
+    if covar == 'pcre':
+        mats.append(_pc_kernel(Cs).astype(np.float32))
+        names.append('pc')
+        Cs = None
+    Gs = greml.GRMSet.from_arrays(mats, names=names)
+    del mats
     for ph in ('P0', 'P1'):
         for d in range(min(a.reml_draws, D)):
             t2 = time.time()
@@ -145,9 +167,25 @@ def _reml(a, lab, fit, covar, th_lab, KK, sub_loc, C_all, Y, idx, D, emit, log):
                     continue
                 emit(lab, fit, covar, ph, 'reml', d, 'init_fallback', fb, min_tp=th_lab)
                 v, se = np.asarray(r.var, float), np.asarray(r.var_se, float)
+                if covar == 'pcre':                  # o, p, op, pc, e
+                    pcv, pcse, raw = v[3], se[3], np.nan
+                    v, se = np.r_[v[:3], v[4]], np.r_[se[:3], se[4]]
+                elif covar == 'pcs':
+                    cn = list(r.covariates)
+                    j_ = [cn.index(x) for x in cn if x != 'intercept']
+                    cols = [int(cn[j][1:]) - 1 for j in j_]           # 'x3' -> column 2
+                    pcv, pcse, raw = fixed_effect_variance(
+                        Cs[:, cols], np.asarray(r.beta, float)[0, j_],
+                        np.asarray(r.beta_cov, float)[np.ix_(j_, j_)])
+                else:
+                    pcv, pcse, raw = 0.0, 0.0, 0.0
                 for j, c in enumerate(COMPS):
                     emit(lab, fit, covar, ph, 'reml', d, c, v[j], min_tp=th_lab)
                     emit(lab, fit, covar, ph, 'reml', d, c + '_se', se[j], min_tp=th_lab)
+                emit(lab, fit, covar, ph, 'reml', d, 'pc_var', pcv, min_tp=th_lab)
+                emit(lab, fit, covar, ph, 'reml', d, 'pc_var_se', pcse, min_tp=th_lab)
+                emit(lab, fit, covar, ph, 'reml', d, 'pc_var_raw', raw, min_tp=th_lab)
+                emit(lab, fit, covar, ph, 'reml', d, 'nondirect', v[1] + v[2] + pcv, min_tp=th_lab)
                 emit(lab, fit, covar, ph, 'reml', d, 'converged', float(r.converged), min_tp=th_lab)
                 emit(lab, fit, covar, ph, 'reml', d, 'n_iter', r.n_iter, min_tp=th_lab)
                 emit(lab, fit, covar, ph, 'reml', d, 'logL', r.logL, min_tp=th_lab)
@@ -165,6 +203,24 @@ def _basis(n, C):
     Q, R = np.linalg.qr(A)
     keep = np.abs(np.diag(R)) > 1e-10 * np.abs(R).max()
     return Q[:, keep]
+
+
+def _pc_basis(C):
+    """Orthonormal basis U (n, k) of the centered PC columns: H_c = U U'."""
+    Cc = C - C.mean(axis=0)
+    U, sv, _ = np.linalg.svd(Cc, full_matrices=False)
+    return U[:, sv > 1e-10 * sv.max()]
+
+
+def _pc_kernel(C):
+    """falconer.rdr's random-PC kernel (n/k) H_c: centered, unit mean diagonal."""
+    U = _pc_basis(C)
+    return (U @ U.T) * (U.shape[0] / U.shape[1])
+
+
+def _tr_hc(U, K):
+    """tr(H_c K) = tr(U'KU)."""
+    return float(np.einsum('ij,ij->', U, K @ U))
 
 
 class HEEquations:
@@ -445,16 +501,45 @@ def run(a):
                     Eq0 = sum(THETA[c] * he.tr_all(Rt_i[c]) for c in range(3) if THETA[c] != 0)
                     Eq0 = Eq0 + SIGMA_E * he.M[:, -1]
                     Eq1 = Eq0 - STRAT * he.M[:, -1] + STRAT * he.q_rank1(at_i)
+                    # the variance along the PCs (falconer.rdr, method='he'): E[y'H_c y] under
+                    # the true model, and tr(H_c V) of the fitted matrices
+                    if C is not None:
+                        U = _pc_basis(C)
+                        tr_true = np.array([_tr_hc(U, Rt_i[c]) for c in range(3)] + [U.shape[1]])
+                        tr_fit = np.array([_tr_hc(U, K) for K in KK] + [U.shape[1]])
+                        aU = float(np.sum((U.T @ at_i) ** 2))
                     for ph, Eq in (('P0', Eq0), ('P1', Eq1)):
                         th = he.solve(Eq)
                         for j, c in enumerate(COMPS):
                             emit(lab, fit, covar, ph, 'he_exp', -1, c, th[j], min_tp=th_lab)
+                        if C is None:
+                            pcv = raw = 0.0
+                        else:
+                            s_ = STRAT if ph == 'P1' else 0.0
+                            yHy = THETA @ tr_true[:3] + (SIGMA_E - s_) * tr_true[3] + s_ * aU
+                            raw = yHy / ni
+                            pcv = (yHy - th @ tr_fit) / ni
+                        emit(lab, fit, covar, ph, 'he_exp', -1, 'pc_var', pcv, min_tp=th_lab)
+                        emit(lab, fit, covar, ph, 'he_exp', -1, 'pc_var_raw', raw, min_tp=th_lab)
+                        emit(lab, fit, covar, ph, 'he_exp', -1, 'nondirect', th[1] + th[2] + pcv,
+                             min_tp=th_lab)
                         # phenotype draws
-                        q = he.q(Y[ph][idx])
+                        Yi = Y[ph][idx]
+                        q = he.q(Yi)
                         TH = np.linalg.solve(he.M, q)
+                        if C is None:
+                            PCV = RAW = np.zeros(D)
+                        else:
+                            Yc = Yi - Yi.mean(axis=0)
+                            RAW = np.sum((U.T @ Yc) ** 2, axis=0) / ni
+                            PCV = RAW - (tr_fit @ TH) / ni
                         for d in range(D):
                             for j, c in enumerate(COMPS):
                                 emit(lab, fit, covar, ph, 'he', d, c, TH[j, d], min_tp=th_lab)
+                            emit(lab, fit, covar, ph, 'he', d, 'pc_var', PCV[d], min_tp=th_lab)
+                            emit(lab, fit, covar, ph, 'he', d, 'pc_var_raw', RAW[d], min_tp=th_lab)
+                            emit(lab, fit, covar, ph, 'he', d, 'nondirect', TH[1, d] + TH[2, d] + PCV[d],
+                                 min_tp=th_lab)
                     del he
                     if fit == 'oracle':
                         continue
@@ -463,9 +548,12 @@ def run(a):
                             and (fit in a.reml_fits.split(',') or lab == 'true')
                             and (a.reml_thresholds == 'all'
                                  or th_lab in [t_ for t_, _ in _thresholds(a.reml_thresholds)])):
-                        _reml(a, lab, fit, covar, th_lab, KK, sub_loc, pcs[R0[idx]], Y, idx, D,
-                              emit, log)
-                        emit(lab, fit, covar, '', 'diag', -1, 'n_reml', sub.size, min_tp=th_lab)
+                        for cv in ([covar] + (['pcre'] if covar == 'pcs' and a.pc_random else [])):
+                            if cv not in a.reml_covars.split(','):
+                                continue
+                            _reml(a, lab, fit, cv, th_lab, KK, sub_loc, pcs[R0[idx]], Y, idx, D,
+                                  emit, log)
+                            emit(lab, fit, cv, '', 'diag', -1, 'n_reml', sub.size, min_tp=th_lab)
             _write(rows, out_csv)
             log('%-12s [%s] n=%5d  %.1f s  corr(oo,pp)=%.3f' % (lab, th_lab, ni, time.time() - t3,
                                                               cr[0, 1]))
@@ -498,7 +586,8 @@ def summary(a):
     df['min_tp'] = df['min_tp'].fillna('none')
     df.to_csv(os.path.join(a.work, 'pcdown_table.csv'), index=False)
     out = []
-    est = df[df.estimator.isin(['he_exp', 'he', 'reml']) & df.metric.isin(COMPS)]
+    est = df[df.estimator.isin(['he_exp', 'he', 'reml'])
+             & df.metric.isin(COMPS + ('pc_var', 'pc_var_raw', 'nondirect'))]
     g = est.groupby(['pop', 'method', 'min_tp', 'fit', 'covar', 'pheno', 'estimator', 'metric'])['value']
     t = g.agg(['mean', 'std', 'count']).reset_index()
     pd.set_option('display.width', 250)
@@ -529,6 +618,10 @@ def main(argv=None):
     p.add_argument('--reml-thresholds', default='all',
                    help="thresholds (labels as in --thresholds) at which REML is fitted, or 'all'")
     p.add_argument('--reml-fits', default='uncorr,corr', help='fits REML is run for')
+    p.add_argument('--reml-covars', default='none,pcs,pcre',
+                   help="covariate settings REML is run for: none, pcs (fixed), pcre (random PCs)")
+    p.add_argument('--pc-random', action='store_true',
+                   help="also fit REML with the PCs as a fourth variance component (covar 'pcre')")
     p.add_argument('--thresholds', default='none',
                    help="comma-separated min_theta_perp values of falconer's RDR information "
                         "rule ('none' = every covered proband): each distinct set of rows is fitted")

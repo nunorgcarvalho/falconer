@@ -140,6 +140,22 @@ class SniparLin(Snipar):
                                  'form': opt['form'], 'missing': opt['missing']})
         return plan
 
+    def profile_inputs(self, plan):
+        """As `Snipar.profile_inputs`, with each latent parent's relatives' message: its R^2
+        and the summed weights s of its relatives-only predictor (for a mixture of pedigrees,
+        the members' weighted means), and the run's kappa."""
+        out = super().profile_inputs(plan)
+        mp = plan.state.mp
+        T = out['n_kids'].size
+        r2, s = np.zeros((T, 2)), np.zeros((T, 2))
+        members = mp.members if hasattr(mp, 'members') else [(mp, 1.0, np.arange(T))]
+        for m, w, tgt in members:
+            rs = np.asarray(m.W.sum(axis=1), dtype=np.float64).reshape(-1, 2)
+            r2[tgt] += w * np.nan_to_num(np.asarray(m.r2, dtype=np.float64))
+            s[tgt] += w * np.where(np.isfinite(np.asarray(m.r2, dtype=np.float64)), rs, 0.0)
+        out.update(r2=r2, s=s, kappa=float(self.options['kappa']))
+        return out
+
     # ---- one block -----------------------------------------------------------------------------
 
     def _prior(self, plan, block):

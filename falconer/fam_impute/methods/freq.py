@@ -40,7 +40,7 @@ class AFPop(Method):
             probands=ctx.probands, target=np.zeros(p, dtype=np.int64), theta=theta,
             theta_perp=theta_perp, tau2=tau2, var_target=var_t,
             status=np.ones((p, 2), dtype=np.int8), n_relatives=[0.0], eff_n_relatives=[0.0],
-            target_ids=np.array(['pop']))
+            target_ids=np.array(['pop']), info_split=np.zeros((1, 4)))
 
 
 @register('uaf_pop')
@@ -62,4 +62,5 @@ class UAFPop(Method):
             probands=probands, target=np.arange(p, dtype=np.int64), theta=theta,
             theta_perp=theta_perp, tau2=tau2, var_target=var_t,
             status=np.ones((p, 2), dtype=np.int8), n_relatives=np.zeros(p),
-            eff_n_relatives=np.zeros(p), target_ids=np.array(['p%d' % r for r in probands]))
+            eff_n_relatives=np.zeros(p), target_ids=np.array(['p%d' % r for r in probands]),
+            info_split=np.zeros((p, 4)))

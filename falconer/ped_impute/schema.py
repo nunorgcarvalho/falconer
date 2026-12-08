@@ -233,9 +233,9 @@ SPECS = {s.name: s for s in [
         _c('id1', 'str', True), _c('id2', 'str', True), _c('type', 'str', True),
         _c('orientation', 'str', True, note="'' or path sexes of the u side, e.g. 'm', 'mf'"),
         _c('p', 'float', True, note='reported marginal: (1 - eps) p_layer3 + eps p_pairwise, '
-           'eps the floor (default 0.5)'),
+           'eps the pairwise weight (default 0.5)'),
         _c('p_pairwise', 'float', True, note='layer-1 value'),
-        _c('p_layer3', 'float', False, note='unfloored pedigree marginal (absent before '
+        _c('p_layer3', 'float', False, note='pure layer-3 pedigree marginal (absent before '
            'layer 3)'),
     ), key=('id1', 'id2', 'type', 'orientation'), unique=True,
         note="p >= 0.01 rows plus one 'other' row per pair"),

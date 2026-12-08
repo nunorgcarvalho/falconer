@@ -4,10 +4,10 @@ r"""The outputs of pedImpute: pedigree sets, marginals and the hand-over to fam_
 `assemble(res, L2, L3)` turns the three layers (`pairs.PairResult`, `skeleton.Layer2`,
 `search.Layer3`) into a `result.PedImputeResult`:
 
-* `pairs`: the pair marginals (`Layer3.pairs_table`).  The reported value `p` is the floored
+* `pairs`: the pair marginals (`Layer3.pairs_table`).  The reported value `p` is the blended
   one, $(1 - \varepsilon) P_3 + \varepsilon P_1$ with $P_3$ the marginal over the kept
-  pedigrees, $P_1$ layer 1 and $\varepsilon$ = `floor` (default 0.5, `search.DEFAULT_FLOOR`;
-  user decision 2026-12-07), which guards against layer 3's overconfidence; the unfloored
+  pedigrees, $P_1$ layer 1 and $\varepsilon$ = `pairwise_weight` (default 0.5, `search.DEFAULT_PAIRWISE_WEIGHT`;
+  user decision 2026-12-07), which guards against layer 3's overconfidence; the pure layer-3
   marginal stays in `p_layer3` and layer 1 in `p_pairwise`.  Layer 1 when there is no layer 3;
 * `skeleton`, `blocks` (residual and approximate flag per block), `components`;
 * `pedigrees` and `pedigree_weights`: for every block of at least two sampled rows, its kept
@@ -19,14 +19,14 @@ r"""The outputs of pedImpute: pedigree sets, marginals and the hand-over to fam_
 * `moments`: the five second-moment tables of section 7.1, averaged over the same weights.
   `kinship_expected` (the only table among two genotyped rows) follows the pair marginals'
   blend: `phi` = $(1-\varepsilon)\bar\phi_{\rm layer 3} + \varepsilon\phi_{\rm layer 1}$ with
-  the same $\varepsilon$ = `floor` (a mixture's moment is the mixture of its moments;
+  the same $\varepsilon$ = `pairwise_weight` (a mixture's moment is the mixture of its moments;
   $\phi_{\rm layer 1}(i,j)=\sum_c P_1(c)\phi_c$ over the pair's classes), the pure values in
   `phi_layer3` and `phi_pairwise`.  The other four tables involve a latent parent (a couple)
-  and have no layer-1 counterpart: they stay pedigree-only (`params['moment_floor']` and
+  and have no layer-1 counterpart: they stay pedigree-only (`params['moment_pairwise_weight']` and
   `params['moment_tables_blended']` record what was done);
 * `diagnostics['density']`: the cohort's density headline (`density.DensityResult.headline`),
   R3 first, the headline measure of how densely related the sample is (sparse below about 1,
-  dense above about 2), with its regime; `params['floor']` the floor used.
+  dense above about 2), with its regime; `params['pairwise_weight']` the pairwise weight used.
 
 The moment tables
 -----------------
@@ -203,7 +203,7 @@ def blend_kinship(ke, res, P3, eps, n):
     ke    the pedigree-averaged table (row1 <= row2, `phi`)
     res   `pairs.PairResult`; its classes' outbred kinships and layer-1 posterior
     P3    (m, K) the layer-3 pair marginals (`Layer3.post`), the same pairs and classes
-    eps   the weight of layer 1 in [0, 1] (the pair marginals' `floor`)
+    eps   the weight of layer 1 in [0, 1] (the pair marginals' `pairwise_weight`)
     n     number of rows
 
     Returns a table with `phi` = (1 - eps) phi_layer3 + eps phi_pairwise and the pure values
@@ -214,7 +214,7 @@ def blend_kinship(ke, res, P3, eps, n):
     With `eps` 0 `phi` equals `phi_layer3` exactly."""
     eps = float(eps)
     if not 0.0 <= eps <= 1.0:
-        raise ValueError('the floor must be in [0, 1]')
+        raise ValueError('the pairwise weight must be in [0, 1]')
     d = res.data
     kc = np.nan_to_num(T.kinship_array(res.codes), nan=0.0)
     phi1 = np.asarray(res.post, float) @ kc
@@ -312,7 +312,7 @@ def _sorted_tables(parts):
     return out
 
 
-def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, floor=None,
+def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pairwise_weight=None,
              density=True):
     r"""The `PedImputeResult` of layers 1 to 3 (module notes).
 
@@ -325,16 +325,17 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, flo
     min_p        pairs with a probability below this (in both layers) are folded into the
                  'other' row
     params       a dict of the parameters used (merged with the layers' own)
-    floor        weight of layer 1, in [0, 1], in the reported pair marginals `p` and in
-                 the moment table `kinship_expected` (default `search.DEFAULT_FLOOR`, 0.5;
-                 0: pedigree level only, 1: pair by pair only); recorded in `params['floor']`
+    pairwise_weight  weight of layer 1, in [0, 1], in the reported pair marginals `p` and in
+                 the moment table `kinship_expected` (default `search.DEFAULT_PAIRWISE_WEIGHT`, 0.5;
+                 0: pedigree level only, 1: pair by pair only); recorded in `params['pairwise_weight']`
     density      add the density headline to the diagnostics (default True; taken from a
                  `dense.DenseLayer3` when it has one, else computed from layers 1 and 2)
 
     Needs `search.Layer3` partitions (a `Hypothesis.partition` that was not dropped).
     """
-    from .search import Layer3, DEFAULT_FLOOR
-    floor = DEFAULT_FLOOR if floor is None else float(floor)
+    from .search import Layer3, DEFAULT_PAIRWISE_WEIGHT
+    pairwise_weight = (DEFAULT_PAIRWISE_WEIGHT if pairwise_weight is None
+                       else float(pairwise_weight))
     n = L2.n
     if individuals is not None:
         iids = np.asarray(individuals['iid']).astype(str)
@@ -418,7 +419,7 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, flo
         offset += no_block.size
     moments = _sorted_tables(parts)
     moments['kinship_expected'] = blend_kinship(moments['kinship_expected'], res, L3.post,
-                                                floor, n)
+                                                pairwise_weight, n)
     pedigrees = (S.validate_table('pedigrees', _concat(ped_tabs, ped_tabs[0].keys()))
                  if ped_tabs else None)
     weights = (S.validate_table('pedigree_weights', {
@@ -443,8 +444,8 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, flo
     p = dict(L3.params)
     p.update(params or {})
     p['moment_weights'] = 'kept pedigrees, normalized (the residual mass is not averaged in)'
-    p['floor'] = floor
-    p['moment_floor'] = floor
+    p['pairwise_weight'] = pairwise_weight
+    p['moment_pairwise_weight'] = pairwise_weight
     p['moment_tables_blended'] = ['kinship_expected']
     p['moment_tables_pedigree_only'] = ['couples', 'proband_couple', 'couple_relative',
                                         'couple_couple']
@@ -456,7 +457,7 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, flo
             dens = _density(res, layer2=L2).headline()
         diag['density'] = dens
     diag.update({'n_unsearched_blocks': len(unsearched), 'n_couples': int(offset)})
-    return PedImputeResult(pairs=L3.pairs_table(min_p, floor=floor),
+    return PedImputeResult(pairs=L3.pairs_table(min_p, pairwise_weight=pairwise_weight),
                            skeleton=L2.skeleton_table(),
                            pedigrees=pedigrees, pedigree_weights=weights, blocks=blocks,
                            components=comp, iids=iids, sex=sex, params=p,

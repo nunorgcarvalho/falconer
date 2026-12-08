@@ -9,8 +9,8 @@ every block whole (slightly better) at about 40% less time, because the few larg
 blocks are split rather than searched against a time limit; on dense cohorts the plain
 search cannot finish at all (notes/fam_impute/pedImpute_density.md, sections 3 and 5).  Called
 on its own, without `multiway`, it runs the pairwise search (`search.search_block`).  Its
-output, like any layer 3, is reported floored (`search.Layer3.floored_post`): windows on their
-own are overconfident, and the floor is what makes them safe.
+output, like any layer 3, is reported blended with layer 1 (`search.Layer3.blended_post`): windows on their
+own are overconfident, and the blend is what makes them safe.
 
 In a dense cohort the blocks of layer 2 grow into whole families of hundreds or thousands of
 people, and a best-first search over a block's uncertain pairs (`search.search_block`) runs out

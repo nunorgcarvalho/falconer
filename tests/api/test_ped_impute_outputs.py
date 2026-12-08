@@ -224,8 +224,8 @@ def _case_result(n_extra=40):
 
 def test_assemble_small_case():
     inp, res, L2, L3, _ = _case_result()
-    # the pure pedigree tables (floor 0); the blend is tested in test_ped_impute_defaults
-    r = O.assemble(res, L2, L3, individuals=inp.individuals, floor=0.0)
+    # the pure pedigree tables (pairwise_weight 0); the blend is tested in test_ped_impute_defaults
+    r = O.assemble(res, L2, L3, individuals=inp.individuals, pairwise_weight=0.0)
     n = len(inp.individuals['iid'])
     assert len(r.iids) == n and r.sex.dtype == np.int8
     # tables validate; weights sum to one per block; latent probabilities are probabilities

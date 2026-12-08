@@ -148,18 +148,18 @@ The terms are computed by multiway; this module only decides when to call them.
 pedigree enumerated and re-scored with the same candidates; `check_multiway.py` does the same
 on the enumerable blocks of simulated cohorts.
 
-**The reported pair marginals are floored** (user decision 2026-12-07; checkpoint 2):
+**The reported pair marginals are blended with layer 1** (user decision 2026-12-07; checkpoint 2):
 $(1 - \varepsilon) P_3 + \varepsilon P_1$ with $P_3$ the pedigree marginal, $P_1$ the
-layer-1 posterior and $\varepsilon$ = `DEFAULT_FLOOR` = 0.5 (`floor_posterior`,
-`Layer3.floored_post`), which guards against layer 3's overconfidence (windows of the dense
-driver most of all).  `Layer3.pairs_table` reports the floored value as `p` and keeps the
-unfloored marginal as `p_layer3`; `Layer3.post` stays unfloored.  The pairwise moment
+layer-1 posterior and $\varepsilon$ = `DEFAULT_PAIRWISE_WEIGHT` = 0.5 (`blend_posterior`,
+`Layer3.blended_post`), which guards against layer 3's overconfidence (windows of the dense
+driver most of all).  `Layer3.pairs_table` reports the blended value as `p` and keeps the
+pure layer-3 marginal as `p_layer3`; `Layer3.post` stays pure layer 3.  The pairwise moment
 table `kinship_expected` (`outputs`) gets the same blend, $\varepsilon$ and all; the moment tables
 of latent couples are pedigree averages only.
 
 Public names: Layer3, BlockResult, Hypothesis, infer_pedigrees, search_block,
-enumerate_block, floor_posterior, DEFAULT_DELTA, DEFAULT_BEAM, DEFAULT_EPS_CAND,
-DEFAULT_FLOOR.
+enumerate_block, blend_posterior, DEFAULT_DELTA, DEFAULT_BEAM, DEFAULT_EPS_CAND,
+DEFAULT_PAIRWISE_WEIGHT.
 """
 import heapq
 import itertools
@@ -177,15 +177,15 @@ from . import slots as Sl
 from . import types as T
 
 __all__ = ['Layer3', 'BlockResult', 'Hypothesis', 'infer_pedigrees', 'search_block',
-           'enumerate_block', 'floor_posterior', 'DEFAULT_DELTA', 'DEFAULT_BEAM',
-           'DEFAULT_EPS_CAND', 'DEFAULT_FLOOR']
+           'enumerate_block', 'blend_posterior', 'DEFAULT_DELTA', 'DEFAULT_BEAM',
+           'DEFAULT_EPS_CAND', 'DEFAULT_PAIRWISE_WEIGHT']
 
 DEFAULT_DELTA = math.log(1000.0)
 DEFAULT_BEAM = 2000
 DEFAULT_EPS_CAND = 1e-3
 DEFAULT_MAX_EXPAND = 200000
-#: Weight of layer 1 in the reported pair marginals (module notes, `floor_posterior`).
-DEFAULT_FLOOR = 0.5
+#: Weight of layer 1 in the reported pair marginals (module notes, `blend_posterior`).
+DEFAULT_PAIRWISE_WEIGHT = 0.5
 CAND_FLOOR = 1e-8           # candidate types of a candidate's degree need this layer-1 mass
 MAX_IMAGE_GROUPS = 6        # a state is expanded from at most 2**6 of its mirror images
 _UN, _CX = T.UNRELATED, T.COMPLEX
@@ -1753,12 +1753,12 @@ def _replay(M, H, types, roots):
 
 # ---- the whole cohort ----------------------------------------------------------------------
 
-def floor_posterior(P3, P1, eps=DEFAULT_FLOOR):
-    """The floored pair posterior (1 - eps) P3 + eps P1 (module notes): P3 the layer-3
+def blend_posterior(P3, P1, eps=DEFAULT_PAIRWISE_WEIGHT):
+    """The blended pair posterior (1 - eps) P3 + eps P1 (module notes): P3 the layer-3
     marginals, P1 the layer-1 posterior, eps in [0, 1] (0: P3 unchanged)."""
     eps = float(eps)
     if not 0.0 <= eps <= 1.0:
-        raise ValueError('the floor must be in [0, 1]')
+        raise ValueError('the pairwise weight must be in [0, 1]')
     P3 = np.asarray(P3, float)
     if eps == 0.0:
         return P3
@@ -1803,18 +1803,18 @@ class Layer3:
         t = dict(t, n_pedigrees=npd, entropy=ent)
         return S.validate_table('components', t)
 
-    def floored_post(self, eps=DEFAULT_FLOOR):
-        """(m, K) the reported pair posteriors: `floor_posterior` of `post` and layer 1."""
-        return floor_posterior(self.post, self._res.post, eps)
+    def blended_post(self, eps=DEFAULT_PAIRWISE_WEIGHT):
+        """(m, K) the reported pair posteriors: `blend_posterior` of `post` and layer 1."""
+        return blend_posterior(self.post, self._res.post, eps)
 
-    def pairs_table(self, min_p=0.01, floor=DEFAULT_FLOOR):
-        """The schema 'pairs' table: `p` the reported (floored) marginal, `p_layer3` the
-        unfloored pedigree marginal, `p_pairwise` layer 1.  `floor` 0 reports the unfloored
+    def pairs_table(self, min_p=0.01, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT):
+        """The schema 'pairs' table: `p` the reported (blended) marginal, `p_layer3` the
+        pure pedigree marginal, `p_pairwise` layer 1.  `pairwise_weight` 0 reports the pure layer-3
         marginal as `p`.  Rows are the types with at least `min_p` in layer 3 or layer 1, and
         one 'other' row per pair."""
         res = self._res
         P3, P1 = self.post, res.post
-        P = floor_posterior(P3, P1, floor)
+        P = blend_posterior(P3, P1, pairwise_weight)
         keep = (P3 >= min_p) | (P1 >= min_p)
         r, c = np.nonzero(keep)
         m = P.shape[0]

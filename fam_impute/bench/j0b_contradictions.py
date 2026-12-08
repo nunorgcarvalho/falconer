@@ -182,8 +182,9 @@ def call(T, cfg, people, maps, seed, couple, cname, phased, false_pairs=None):
     chroms = list(maps.chroms)
     L = {c: float(maps.length(c)) for c in chroms}
     pi = {p: q for q, p in enumerate(people)}
-    flip = rng.integers(0, 2, size=(len(people), len(chroms))) if phased else \
-        np.zeros((len(people), len(chroms)), np.int64)
+    # no random flip of the haplotype indices at the phased level: with origin prior 1/2 the
+    # problem is the same (TM-2's bench, --truth), and the truth check can read the labels
+    flip = np.zeros((len(people), len(chroms)), np.int64)
     ci = {c: q for q, c in enumerate(chroms)}
     rate = float(cfg.get('switch_per_cm', 0.0))
     sws = {}
@@ -249,6 +250,7 @@ def call(T, cfg, people, maps, seed, couple, cname, phased, false_pairs=None):
                 sw=np.r_[C['sw'], np.zeros(len(add), np.int64)])
     keep = (C['end_cm'] - C['start_cm']) >= max(float(cfg['min_cm']), 1e-9)
     C = {k: v[keep] for k, v in C.items()}
+    C['_switches'] = {(people[p], chroms[c]): x for (p, c), x in sws.items()}
     return C, truth
 
 
@@ -379,6 +381,7 @@ def census_couple(S, c, cname, cfg, preset, seed, opts, truth, chrom_seconds, rc
     T = subset(S['tab'], people, S['index'])
     phased = preset == 'phased'
     C, Tl = call(T, cfg, people, S['maps'], seed, c, cname, phased)
+    switches = C.pop('_switches')
     segs = SegmentIndex({k: v for k, v in C.items() if k not in ('src', 'sw')})
     gl = people if phased else []
     labels = LabelModel.preset('phased' if phased else 'unphased', gl,
@@ -477,16 +480,18 @@ def census_couple(S, c, cname, cfg, preset, seed, opts, truth, chrom_seconds, rc
     if truth and th is not None:
         for ct in cts:
             sites += truth_weights(th, S['pop'], S['gm'], S['fam'], S['ids'], ct, labels,
-                                   S['names'], S['nodes'])
+                                   S['names'], S['nodes'], switches)
     return dict(couple=int(c), rows=out, sites=sites, seconds=sec, n_people=len(people))
 
 
-def truth_weights(th, pop, gm, fam, ids, ct, labels, names, glob):
+def truth_weights(th, pop, gm, fam, ids, ct, labels, names, glob, switches=None):
     """Per site away from interval ends: (weight on the true configuration, sum of squared
     weights, max weight), as TM-2's truth check (`_truth_weights` of the chain tests), except
     that the true transmission is read at a map site inside the site's interval, at least 0.1 cM
     from its ends (the human-like map has about 0.9 cM between sites, so the nearest site can
-    lie past an interval end); sites with no such map site are skipped."""
+    lie past an interval end); sites with no such map site are skipped.  `switches` {(id,
+    chrom): positions} are the switch errors of the calls: past an odd number of them a
+    labeled person's haplotype 1 is her paternal one."""
     from falconer.fam_impute import transmission as TT
     from falconer.fam_impute.transmission._trace import _config_key
     site_cm, site_ch = np.asarray(gm.pos_cm), np.asarray(gm.chrom)
@@ -527,7 +532,13 @@ def truth_weights(th, pop, gm, fam, ids, ct, labels, names, glob):
                     if (v, u) in Fm.mbit:
                         S |= int(st[qq, u, i]) << Fm.mbit[(v, u)]
             for v in Fm.lpeople:
-                S |= (0 if ids[w['nodes'][v]] in r.side_coded else 1) << Fm.sbit[v]
+                pid = ids[w['nodes'][v]]
+                b = 0 if pid in r.side_coded else 1
+                if b and switches:
+                    xs = switches.get((pid, ch))
+                    if xs is not None:
+                        b ^= int(np.searchsorted(xs, site_cm[sites[i]]) % 2)
+                S |= b << Fm.sbit[v]
             key = _config_key(cp.partition(Fm.reduce(cp, S), targets=True), cp, ids_obs, tids,
                               set(r.side_coded))
             ix, ww = r.configs[k]
@@ -805,6 +816,7 @@ def cmd_snipar(a):
             continue
         C, _ = call(T, CALLS[cn], sorted({x for k in keys for x in k}), maps, a.seed, 'snipar',
                     cn, False, false_pairs=keys)
+        C.pop('_switches', None)
         arms[cn] = run('snipar_lin:prior=peel', ibd=site_states(C, pairs, imp, names))
     ok = np.ones(probands.size, bool)
     errs = {}

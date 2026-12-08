@@ -20,7 +20,8 @@ couple-chromosome the bench records the cap used, the limit reached at cap 3, th
 mass, the largest live set, the search steps, the time, the pairs and unconstrained pairs, the
 dropped spans and their length, and for dropped intervals the pairs whose observation alone
 makes them impossible (classified by their kinship in the window and in the full pedigree).
-For the first --stitch-couples couples, each masked pair's connecting path (`connecting_path`:
+For up to --stitch-couples couples with masked pairs (couples are visited in random order),
+each masked pair's connecting path (`connecting_path`:
 its common ancestors and the lines up to them) gives the latent people stitching would add, and
 the window with all of them added is traced once at the same limits, without fallback
 (`stitch_stats`), to estimate the share of masked pairs stitching could absorb.
@@ -178,7 +179,7 @@ def run(pop_key, preset, size, seed, n_couples, opts, log, budget=None, truth=Fa
     ok = [c for c in range(cps.n) if gen[cps.children_of(c)].any()
           and not (gen[cps.mother[c]] and gen[cps.father[c]])]
     rng = np.random.default_rng(seed)
-    pick = np.sort(rng.choice(ok, min(n_couples, len(ok)), replace=False)).tolist()
+    pick = rng.choice(ok, min(n_couples, len(ok)), replace=False).tolist()   # random order
     log('%s %s: %d candidate couples, %d sampled, %d segments, setup %.0f s'
         % (pop_key, preset, len(ok), len(pick), segs.n, time.time() - t0))
     rows, sites, stitch = [], [], []
@@ -213,7 +214,7 @@ def run(pop_key, preset, size, seed, n_couples, opts, log, budget=None, truth=Fa
                                  length=float(maps.length(ch)), culprits=cls,
                                  seconds=float(r.seconds)))
             rows[-1]['couple_seconds'] = time.time() - tc
-            if mask and len(stitch) < n_stitch:
+            if mask and sum(1 for x in stitch if x['masked']) < n_stitch:
                 ts = time.time()
                 stt = stitch_stats(fam, c, ids, segs, maps, labels, opts)
                 if stt is not None:
@@ -392,7 +393,7 @@ def main(argv=None):
                     help='seconds; couples beyond it are skipped')
     ap.add_argument('--truth', action='store_true')
     ap.add_argument('--stitch-couples', type=int, default=40,
-                    help='couples whose stitched window is traced (the first ones)')
+                    help='couples with masked pairs whose stitched window is traced')
     ap.add_argument('--out')
     ap.add_argument('--report')
     a = ap.parse_args(argv)

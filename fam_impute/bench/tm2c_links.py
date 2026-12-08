@@ -219,7 +219,8 @@ def check1(n_chroms, L=150.0, ratio=1.6, seed=1, log=print):
 # ---- the bench on popstatgensim populations -----------------------------------------------------
 
 MODES = {
-    # name: (links kwargs or None, lazy)
+    # name: (links kwargs or None, lazy); 'off' is TM-2's run without the mask
+    'off': ('off', False),
     'mask': (None, False),
     'link9': (dict(threshold=2.0 ** -9), False),
     'link7': (dict(threshold=2.0 ** -7), False),
@@ -275,10 +276,12 @@ def bench_run(pop_key, preset, size, seed, n_couples, modes, opts, max_links=Non
                 break
             for mode in modes:
                 lk, lazy = MODES[mode]
+                masked = lk != 'off'
+                lk = None if lk == 'off' else lk
                 if lk is not None and max_links is not None:
                     lk = dict(lk, max_links=int(max_links))
                 kw = dict(ids=ids, degree=3, fallback_degree=2, fallback_scope='chromosome',
-                          opts=opts, configs=True, mask_outside=True, links=lk, lazy=lazy)
+                          opts=opts, configs=True, mask_outside=masked, links=lk, lazy=lazy)
                 for ch in maps.chroms:
                     if chrom_seconds:
                         signal.setitimer(signal.ITIMER_REAL, float(chrom_seconds))
@@ -308,7 +311,7 @@ def bench_run(pop_key, preset, size, seed, n_couples, modes, opts, max_links=Non
                                      build=lb, discarded=float(d.get('discarded', np.nan))))
                     for tw, sq, mx, act in th._truth_weights(pop, gm, fam, ids, ct, labels,
                                                              names, glob=glob):
-                        sites.append((int(c), mode, tw, sq, mx))
+                        sites.append((int(c), mode, tw, sq, mx, ch))
             if on_couple is not None:
                 on_couple(dict(pop=pop_key, preset=preset, rows=rows, sites=sites,
                                max_links=max_links))
@@ -325,8 +328,24 @@ def bench_summary(R):
     for m in modes:
         cs = {r['couple'] for r in R['rows'] if r['mode'] == m}
         done = cs if done is None else done & cs
+    # paired sites: (couple, chromosome) with the same number of sites in every mode
+    cnt = {}
+    for x in R['sites']:
+        if len(x) > 5:
+            cnt.setdefault((x[0], x[5]), {}).setdefault(x[1], 0)
+            cnt[(x[0], x[5])][x[1]] += 1
+    paired = {k for k, v in cnt.items() if len(v) == len(modes) and len(set(v.values())) == 1}
     for m in modes:
         rows = [r for r in R['rows'] if r['mode'] == m and r['couple'] in done]
+        P_ = [x for x in R['sites'] if x[1] == m and len(x) > 5 and (x[0], x[5]) in paired]
+        ptw = np.array([x[2] for x in P_])
+        pmx = np.array([x[4] for x in P_])
+        hit = ptw >= pmx - 1e-9
+        calib = []
+        for lo, hi in ((0.0, 0.5), (0.5, 0.9), (0.9, 0.99), (0.99, 1.01)):
+            b_ = (pmx >= lo) & (pmx < hi)
+            if b_.any():
+                calib.append([lo, int(b_.sum()), float(pmx[b_].mean()), float(hit[b_].mean())])
         okr = [r for r in rows if r['status'] == 'ok']
         S = [x for x in R['sites'] if x[1] == m and x[0] in done]
         tw = np.array([x[2] for x in S])
@@ -337,6 +356,11 @@ def bench_summary(R):
         b = [r['build'] for r in okr if r.get('degree') == 3 and r['build']]
         out.append(dict(pop=R['pop'], preset=R['preset'], mode=m, max_links=R.get('max_links'),
                         couples=len(done), chroms=len(rows), sites=len(S),
+                        paired_sites=len(P_),
+                        truth_paired=float(ptw.mean()) if P_ else np.nan,
+                        confident_paired=float((pmx > 0.99).mean()) if P_ else np.nan,
+                        wrongc_paired=float(((pmx > 0.99) & (ptw < 0.01)).sum() / max(1, (pmx > 0.99).sum())),
+                        calibration=calib,
                         truth_mean=float(tw.mean()) if S else np.nan,
                         sq_mean=float(sq.mean()) if S else np.nan,
                         confident=float(conf.mean()) if S else np.nan,
@@ -361,6 +385,16 @@ def bench_summary(R):
                         build_masked=int(sum(x['masked'] for x in b)),
                         excess_err=float(max([x['excess_err'] for x in b], default=0.0)),
                         max_live_median=float(np.median([r['max_live'] for r in okr])) if okr else np.nan))
+    # recovery of the mask's cost on the paired sites: (mode - mask) / (off - mask)
+    by = {r['mode']: r for r in out}
+    if 'off' in by and 'mask' in by:
+        cost = by['off']['truth_paired'] - by['mask']['truth_paired']
+        ccost = by['off']['confident_paired'] - by['mask']['confident_paired']
+        for r in out:
+            r['mask_cost'] = cost
+            r['recovered'] = (r['truth_paired'] - by['mask']['truth_paired']) / cost if cost else np.nan
+            r['recovered_confident'] = ((r['confident_paired'] - by['mask']['confident_paired'])
+                                        / ccost if ccost else np.nan)
     return out
 
 
@@ -377,14 +411,30 @@ def main(argv=None):
     bp.add_argument('--size', default='small')
     bp.add_argument('--seed', type=int, default=1)
     bp.add_argument('--couples', type=int, default=20)
-    bp.add_argument('--modes', default='mask,link9,link7,lazy9,lazy7')
+    bp.add_argument('--modes', default='off,mask,link9,link7,lazy9,lazy7')
     bp.add_argument('--max-links', type=int, default=None)
     bp.add_argument('--max-live', type=int, default=10000)
     bp.add_argument('--max-steps', type=int, default=5_000_000)
     bp.add_argument('--chrom-seconds', type=float, default=300)
     bp.add_argument('--budget', type=float, default=None)
     bp.add_argument('--out')
+    sp_ = sub.add_parser('summary', help='merge bench outputs of the same population, preset '
+                         'and seed (e.g. modes run in separate jobs) and summarize')
+    sp_.add_argument('files', nargs='+')
     a = ap.parse_args(argv)
+    if a.cmd == 'summary':
+        R = None
+        for fn in a.files:
+            with open(fn) as f:
+                x = json.load(f)
+            if R is None:
+                R = x
+            else:
+                R['rows'] += x['rows']
+                R['sites'] += x['sites']
+        for r in bench_summary(R):
+            print(json.dumps(r), flush=True)
+        return
     if a.cmd == 'bench':
         opts = ChainOptions(max_live=a.max_live, max_steps=a.max_steps)
 

@@ -78,8 +78,8 @@ isotropic: its variance is spread equally over all $k$ PC directions, each with 
 so the directions without excess variance pin it near zero (REML), however large the excess along
 the one or two PCs that carry the stratification.  And it leaves the relationship matrices whole,
 whose between-ancestry blocks are nearly collinear with it (HE).  On BEN-2's two-deme population
-the PC component was zero to within 0.007 in all 970 REML fits, ancestry environment or not
-(standard error about 0.002), and the fits matched those without PCs.  In exact expected HE the
+the PC component was within 0.007 of zero in 99% of 1,250 REML fits (largest 0.026), ancestry
+environment or not (standard error about 0.002), and the fits matched those without PCs.  In exact expected HE the
 environment went into $v_p$, scaled up as above.
 
 Rows: individuals with a missing phenotype, covariate or PC are dropped before anything else.

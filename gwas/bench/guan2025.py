@@ -55,7 +55,7 @@ g/2 + f per parent.
 Metrics per estimator (one tidy row each): n, the variance components, mean Z^2 and the
 nonsampling variance with jackknife SEs (fgwas.bias_summary; Guan et al. Eq. 2), the
 trio-equivalent N_eff (harmonic mean over SNPs of fgwas.trio_equivalent_neff) and the a-priori
-Model 1 value from the imputation's theta_perp (fgwas.neff_model1), the mean sampling variance
+Model 1 value from the imputation's theta_perp (falconer.fam_impute.neff.pooled_m1), the mean sampling variance
 (for the relative effective sample size against sib-difference), and for 'ige' the slopes.
 
 Usage (popstatgensim from PSGS_SRC):
@@ -554,9 +554,10 @@ def run(a):
                 used = np.zeros(n, dtype=bool)
                 used[r.individuals] = True
                 tp = np.where(np.isfinite(imps[lab]['theta_perp']), imps[lab]['theta_perp'], 0.0)
-                pred = fgwas.neff_model1(tp[used])
-                emit(pname, est, 'neff_pred_model1', pred['direct'])
-                emit(pname, est, 'neff_pred_stratified', fgwas.neff_stratified(tp[used]))
+                from falconer.fam_impute import neff as _neff
+                tpu = np.clip(tp[used], 0.0, None)
+                emit(pname, est, 'neff_pred_model1', _neff.pooled_m1(tpu.size, tpu.sum())['delta'])
+                emit(pname, est, 'neff_pred_stratified', _neff.neff_stratified_sum(tpu))
             if pname == 'ige':
                 eff = sim['effects']
                 Z = np.column_stack([np.ones(m), eff['direct'], eff['parental'], eff['grandparental']])

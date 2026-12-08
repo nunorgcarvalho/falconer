@@ -106,14 +106,14 @@ the mother); Table 1's coefficient is the one on t (their [0] + [2]).  It also s
 any of the four groups is empty.  This module fits Table 1 as written; the test
 `test_snipar_robust_gap` keeps the difference documented.
 
-Effective sample size (`neff`, per SNP), in the trio-equivalent unit settled by task 014201:
-N_eff = 2 sigma2 / (V_j SE(delta_j)^2) with V_j = 2 f_j (1 - f_j) and sigma2 = sigma2_s +
-sigma2_e the null model's residual variance, so n unrelated trios count n (Tan et al.'s
-unrelated-equivalent unit is about half; ratios agree).  `neff=` takes another function of the
-result.  A-priori values from the imputation's theta_perp (task 014201): `neff_model1` (Model 1,
-pooled: Young et al. and unified), `neff_stratified` (per-proband stratified, the robust-type
-bound) and `neff_sib_difference`.  Guan et al.'s relative effective sample size of estimator a
-against b is Var(b) / Var(a): `relative_neff(b, a)`.
+Effective sample size (`neff`, per SNP), in trio units (task 014201, decision D-0084):
+`falconer.fam_impute.neff.neff_from_se`, 2 sigma2 / (V_j SE_j^2) for the direct effect and
+sigma2 / (V_j SE_j^2) for the population effect, V_j = 2 f_j (1 - f_j), sigma2 = sigma2_s +
+sigma2_e the null model's residual variance; n unrelated trios count n for each.  `neff=` takes
+another function of the result.  The a-priori values from the imputation's theta_perp are
+`falconer.fam_impute.neff` (`pooled_m1`, `pooled_m2`, `neff_direct`, `neff_stratified_sum`,
+`neff_sibdiff`; keys delta, alpha, beta).  Guan et al.'s relative effective sample size of
+estimator a against b is Var(b) / Var(a): `relative_neff(b, a)`.
 
 Conventions: as `falconer.gwas`: the counted allele is A1 for packed input (00 = two copies),
 whatever a dense matrix holds otherwise; a missing call (NaN, negative, PLINK 01) is filled with
@@ -131,8 +131,7 @@ from .results import Result
 
 __all__ = ['DESIGNS', 'NT_NONE', 'NT_BOTH', 'NT_ONE', 'NT_PATERNAL', 'NT_MATERNAL',
            'LINEAR_SOURCES', 'FGWASResult', 'fit', 'reml_sibship', 'nt_groups',
-           'parents_from_fam_impute', 'trio_equivalent_neff', 'neff_model1', 'neff_stratified',
-           'neff_sib_difference', 'relative_neff', 'bias_summary']
+           'parents_from_fam_impute', 'trio_equivalent_neff', 'relative_neff', 'bias_summary']
 
 DESIGNS = ('population', 'sib_difference', 'trio', 'young', 'unified', 'nt', 'robust')
 NT_NONE, NT_BOTH, NT_ONE, NT_PATERNAL, NT_MATERNAL = 0, 1, 2, 3, 4
@@ -239,43 +238,14 @@ class FGWASResult(Result):
 # summaries
 # --------------------------------------------------------------------------
 def trio_equivalent_neff(res):
-    """(m,) N_eff = 2 sigma2 / (V SE^2), V = 2 f (1 - f), sigma2 = sigma2_s + sigma2_e (task
-    014201's trio-equivalent unit: n unrelated trios with no sibship component give n).  The
-    default `neff` of `fit`."""
+    """(m,) realized N_eff in trio units from the fit's standard errors, through
+    `falconer.fam_impute.neff.neff_from_se` with sigma2 = sigma2_s + sigma2_e: 2 sigma2 / (V SE^2)
+    for the direct effect, sigma2 / (V SE^2) for the population effect (design 'population'),
+    V = 2 f (1 - f).  A trio counts 1 for each.  The default `neff` of `fit`."""
+    from .fam_impute import neff as _neff
     s2 = res.varcomp['sigma2_s'] + res.varcomp['sigma2_e']
-    V = 2.0 * res.freq * (1.0 - res.freq)
-    with np.errstate(divide='ignore', invalid='ignore'):
-        return 2.0 * s2 / (V * res.se ** 2)
-
-
-def neff_model1(theta_perp):
-    """A-priori trio-equivalent N_eff of Model 1 (y ~ g + S_hat; Young et al., unified) on N
-    unrelated individuals with uncorrelated residuals, from each one's theta_perp (0 for a
-    linearly imputed singleton, 1 for a trio; task 014201, exact under calibrated imputation):
-    direct 2 N Theta / (N + Theta) with Theta = sum theta_perp; average NTC Theta; population
-    effect delta + alpha: N, in the unrelated-equivalent unit sigma2 / (V SE^2) (2 N in the
-    trio-equivalent unit of `trio_equivalent_neff`).
-    Reproduces Guan et al. SI 2.1 (e.g. phased sib pairs: theta_perp = 1/2)."""
-    t = np.asarray(theta_perp, dtype=np.float64).reshape(-1)
-    t = t[np.isfinite(t)]
-    N, Th = float(t.size), float(t.sum())
-    return {'population': N, 'alpha': Th, 'direct': 2 * N * Th / (N + Th) if N + Th > 0 else 0.0}
-
-
-def neff_stratified(theta_perp):
-    """A-priori trio-equivalent N_eff of the per-proband stratified estimator:
-    sum 2 theta_perp / (1 + theta_perp) (<= neff_model1's direct value; the gap is Guan et
-    al.'s unified gain; task 014201)."""
-    t = np.asarray(theta_perp, dtype=np.float64).reshape(-1)
-    t = t[np.isfinite(t)]
-    return float(np.sum(2 * t / (1 + t)))
-
-
-def neff_sib_difference(sizes, r=0.0):
-    """A-priori trio-equivalent N_eff of the sib-difference estimator over sibships of the
-    given sizes with sibling residual correlation r: sum (n_f - 1) / (1 - r) (task 014201)."""
-    s = np.asarray(sizes, dtype=np.float64)
-    return float(np.sum(np.maximum(s - 1, 0)) / (1.0 - r))
+    target = 'beta' if res.design == 'population' else 'delta'
+    return np.asarray(_neff.neff_from_se(res.se, res.freq, s2, target=target), dtype=np.float64)
 
 
 def relative_neff(ref, other):

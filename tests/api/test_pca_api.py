@@ -152,6 +152,33 @@ def test_individuals_and_fallback():
     assert np.allclose(d.values, e.values, rtol=1e-10) and np.allclose(d.vectors, e.vectors, atol=1e-7)
 
 
+def test_project():
+    """Projecting the rows used reproduces their scores (missing calls included); a new row
+    is standardized by the fit's frequencies; mid-parent dosages project to the parents' mean."""
+    G = structured(300, 700)
+    rows = np.arange(0, 300, 2)
+    r = pca.pca(geno.Bed.from_dosage(G), 4, 'exact', individuals=rows)
+    assert np.allclose(r.project(G[rows]), r.scores, atol=1e-9)
+    _, mp = standardized(G, rows)
+    X = G.astype(np.float64)
+    X[X < 0] = np.nan
+    new = X[1::2][:20]
+    p = r.freq
+    ok = (r.n_obs > 0) & (p > 0) & (p < 1)
+    Zn = np.where(ok, (new - 2 * p) / np.sqrt(np.where(ok, 2 * p * (1 - p), 1.0)), 0.0)
+    Zn[np.isnan(Zn)] = 0.0
+    assert np.allclose(r.project(new), Zn @ r.loadings / np.sqrt(mp), atol=1e-9)
+    a, b = np.where(np.isnan(X[1]), 2 * p, X[1]), np.where(np.isnan(X[3]), 2 * p, X[3])
+    assert np.allclose(r.project((a + b) / 2), (r.project(a) + r.project(b)) / 2, atol=1e-9)
+    assert r.project(X[5]).shape == (1, 4)
+    try:
+        r.project(X[:, :10])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('no error for the wrong number of SNPs')
+
+
 def test_views_and_errors():
     G = structured(200, 400)
     r = pca.pca(G, 3, 'auto')

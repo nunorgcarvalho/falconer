@@ -5,6 +5,7 @@ relationship matrix, exactly or by a randomized block Krylov method, from packed
     r = pca.pca(G, k=10)                          # G: (n, m) dosages, Bed or (packed, n)
     r.vectors, r.values, r.loadings               # (n, k) eigenvectors, (k,) eigenvalues, (m, k)
     r.scores, r.explained, r.trace                # U sqrt(values), values / trace, trace(K)
+    r.project(X)                                  # scores of new rows (dense dosages)
     r = pca.pca(G, k=10, method='exact')          # or 'randomized'; 'auto' picks by size
     r.frame(fam), r.table(), r.to_dict()
     Z = pca.Standardized(G)                       # the standardized matrix as an operator
@@ -399,6 +400,33 @@ class PCAResult(Result):
     def explained(self):
         """(k,) share of trace(K) explained by each component."""
         return self.values / self.trace
+
+    def project(self, X, block=4096):
+        """(q, k) scores of new rows on these components: Z_new V / sqrt(n_sites), with Z_new
+        standardized by the fit's own frequencies, as `scores` are for the rows used (projecting
+        them reproduces `scores`).  X is a dense (q, m) array of dosages over the SNPs of the
+        input, in copies of the counted allele, and may hold non-integer values (e.g. a
+        mid-parent dosage, an imputed parental sum / 2).  NaN (or a negative value) counts as
+        missing and is replaced by the fit's mean (Z = 0), as is every SNP monomorphic in the
+        fit.  Plain projection, without a correction for its shrinkage."""
+        X = np.asarray(X)
+        X = X[None, :] if X.ndim == 1 else X
+        m = self.loadings.shape[0]
+        if X.shape[1] != m:
+            raise ValueError('X must have one column per SNP of the input (%d), got %d'
+                             % (m, X.shape[1]))
+        p = np.asarray(self.freq, dtype=np.float64)
+        poly = (np.asarray(self.n_obs) > 0) & (p > 0) & (p < 1)
+        mu = np.where(poly, 2.0 * p, 0.0)
+        inv = np.where(poly, 1.0 / np.sqrt(2.0 * np.where(poly, p * (1.0 - p), 1.0)), 0.0)
+        L = np.asarray(self.loadings, dtype=np.float64) / np.sqrt(self.n_sites)
+        out = np.zeros((X.shape[0], self.k))
+        for lo in range(0, m, int(block)):
+            hi = min(m, lo + int(block))
+            D = np.asarray(X[:, lo:hi], dtype=np.float64)
+            D = np.where(np.isfinite(D) & (D >= 0), D, mu[lo:hi])
+            out += ((D - mu[lo:hi]) * inv[lo:hi]) @ L[lo:hi]
+        return out
 
     def _params(self):
         for j in range(self.k):

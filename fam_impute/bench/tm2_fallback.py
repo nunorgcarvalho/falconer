@@ -153,14 +153,35 @@ def stitch_stats(fam, c, ids, segs, maps, labels, opts, degree=3):
                B=None)
     if not masked:
         return out
-    w2 = stitched_window(fam, w, extra)
-    left = outside_pairs(fam, w2, ids)
-    tr = trace_window(w2, ids, segs, maps, labels, unconstrained=left, opts=opts, configs=False)
-    st = [r.status for r in tr.values()]
-    out.update(status='ok' if all(x == 'ok' for x in st) else
-               ('over_limit' if 'over_limit' in st else 'failed'),
-               absorbed=len(masked) - len(left),
-               B=max(int(r.diagnostics.get('B', -1)) for r in tr.values()))
+    def attempt(ex):
+        w2 = stitched_window(fam, w, ex)
+        left = outside_pairs(fam, w2, ids)
+        tr = trace_window(w2, ids, segs, maps, labels, unconstrained=left, opts=opts,
+                          configs=False)
+        st = [r.status for r in tr.values()]
+        return ('ok' if all(x == 'ok' for x in st) else
+                ('over_limit' if 'over_limit' in st else 'failed')), left, \
+            max(int(r.diagnostics.get('B', -1)) for r in tr.values())
+    status, left, B = attempt(extra)
+    out.update(status=status, absorbed=len(masked) - len(left), B=B)
+    # greedy: add the masked pairs' paths shortest first while the window stays under the limits
+    paths = sorted((len(connecting_path(fam, node_of[a], node_of[b]) - inw),
+                    connecting_path(fam, node_of[a], node_of[b]) - inw) for a, b in masked)
+    cur, absorbed, people = set(), 0, 0
+    if status == 'ok':
+        absorbed, people = len(masked) - len(left), len(extra)
+    else:
+        for _, pth in paths:
+            if pth <= cur:
+                continue
+            st2, left2, _ = attempt(cur | pth)
+            if st2 != 'ok':
+                break
+            cur |= pth
+            absorbed, people = len(masked) - len(left2), len(cur)
+        if not cur:
+            absorbed = 0
+    out.update(greedy_absorbed=int(absorbed), greedy_people=int(people))
     return out
 
 
@@ -257,6 +278,9 @@ def _stitch_summary(st):
                 extra_median=float(np.median([x['extra'] for x in withm])) if withm else
                 float('nan'),
                 stitched_ok=len(ok) / max(1, len(withm)),
+                greedy_share=sum(x.get('greedy_absorbed', 0) for x in withm) / max(1, tot),
+                greedy_windows=float(np.mean([x.get('greedy_absorbed', 0) > 0 for x in withm]))
+                if withm else float('nan'),
                 absorbed_share=sum(x['absorbed'] for x in ok) / max(1, tot),
                 B_median=float(np.median([x['B'] for x in withm])) if withm else float('nan'))
 
@@ -358,16 +382,19 @@ def report(paths):
         print('| population | preset | windows (with masked pairs) | masked pairs | latent '
               'people a masked pair\'s connecting path adds: quantiles 10, 25, 50, 75, 90, max '
               '(mean) | people added per window (median) | stitched windows under the limits '
-              '| masked pairs absorbed under the limits | B of stitched windows (median) |')
-        print('|' + '---|' * 9)
+              '| masked pairs absorbed under the limits | B of stitched windows (median) '
+              '| masked pairs absorbed adding paths shortest first under the limits (windows '
+              'with any) |')
+        print('|' + '---|' * 10)
         for r in st_rows:
             t = r['stitch']
-            print('| %s | %s | %d (%d) | %d | %s (%.1f) | %g | %.1f%% | %.1f%% | %g |'
+            print('| %s | %s | %d (%d) | %d | %s (%.1f) | %g | %.1f%% | %.1f%% | %g | %.1f%% (%.1f%%) |'
                   % (r['pop'], r['preset'] + (' (stitch-only run)' if r['only'] else ''),
                      t['windows'], t['windows_masked'], t['masked'],
                      ', '.join('%g' % x for x in t['added_q']), t['added_mean'],
                      t['extra_median'], 100 * t['stitched_ok'], 100 * t['absorbed_share'],
-                     t['B_median']))
+                     t['B_median'], 100 * t.get('greedy_share', float('nan')),
+                     100 * t.get('greedy_windows', float('nan'))))
     if any(r['truth'] for r in rows):
         print()
         print('| population | preset | masked | sites | mean weight on truth | mean sum of '

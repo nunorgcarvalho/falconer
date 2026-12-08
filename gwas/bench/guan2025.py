@@ -56,7 +56,13 @@ Metrics per estimator (one tidy row each): n, the variance components, mean Z^2 
 nonsampling variance with jackknife SEs (fgwas.bias_summary; Guan et al. Eq. 2), the
 trio-equivalent N_eff (harmonic mean over SNPs of fgwas.trio_equivalent_neff) and the a-priori
 Model 1 value from the imputation's theta_perp (falconer.fam_impute.neff.pooled_m1), the mean sampling variance
-(for the relative effective sample size against sib-difference), and for 'ige' the slopes.
+(for the relative effective sample size against sib-difference), and for 'ige' the slopes.  The
+fit's N_eff columns (fgwas.NEFF_COLUMNS: neff_dir, neff_ntc, neff_pop, neff_dir_pred,
+neff_dir_tan) as medians and harmonic means over SNPs (`<col>_med`, `<col>_harm`), and the
+predicted-vs-realized check: `pred_ratio_med` (median over SNPs of neff_dir / neff_dir_pred,
+the prediction at the fitted sibling correlation `r_fitted` from each row's theta_perp and, for
+Model 2, Omega~), `pred_ratio_harm` (ratio of the harmonic means) and `pred_r0` (the design
+value at r = 0).
 
 Usage (popstatgensim from PSGS_SRC):
 
@@ -325,9 +331,14 @@ def phased_oracle(sim, pairs, ibd, st_obs, trans, G, f):
         unk[r] = 1.0
     rel = np.isfinite(S).all(axis=1)
     tp = np.where(rel, 1.0 - np.nanmean(np.where(np.isfinite(unk), unk, np.nan), axis=1) / 2, 0.0)
+    # Omega~ (pp, pm, mm) for Model 2: one parent observed, the other from phase (neff.OMEGA);
+    # sib-pair rows have no per-parent values (Model 2 fills both with g/2 + f: Omega~ 0)
+    om = np.zeros((n, 3))
+    if one.any():
+        om[r] = np.where(obs_is_mo[:, None], [0.25, -0.25, 0.75], [0.75, -0.25, 0.25])
     st = np.where(rel[:, None], 1, -1).repeat(2, 1).astype(np.int8)
     return dict(par_sum=S, mother=mo if one.any() else None, father=fa if one.any() else None,
-                related=rel, parent_status=st, theta_perp=tp, pair_only=not one.any())
+                related=rel, parent_status=st, theta_perp=tp, omega=om, pair_only=not one.any())
 
 
 def impute(sim, key, threads, log, phased=False, pc=False, sites=None, pcs=None):
@@ -364,8 +375,9 @@ def fit_halves(fgwas, G, y, fam, kw, U):
     ev = np.arange(m) % 2 == 0
     r0 = fgwas.fit(G, y, U[0], family=fam, **kw)
     r1 = fgwas.fit(G, y, U[1], family=fam, **kw)
-    out = SimpleNamespace(n=r0.n, varcomp=r0.varcomp, individuals=r0.individuals)
-    for k in ('beta', 'se', 'neff', 'beta_population', 'se_population'):
+    out = SimpleNamespace(n=r0.n, varcomp=r0.varcomp, individuals=r0.individuals,
+                          diagnostics=r0.diagnostics)
+    for k in ('beta', 'se', 'neff', 'beta_population', 'se_population') + fgwas.NEFF_COLUMNS:
         a0, a1 = getattr(r0, k, None), getattr(r1, k, None)
         setattr(out, k, None if a0 is None else np.where(ev, a0, a1))
     return out
@@ -410,12 +422,7 @@ def run(a):
     imps = {}
 
     def add_imp(label, res):
-        d = fgwas.parents_from_fam_impute(res, n)
-        tp = np.full(n, np.nan)
-        rws = np.asarray(res.individuals)
-        tp[rws] = np.asarray(res.theta_perp)[np.asarray(res.target)]
-        d['theta_perp'] = tp
-        imps[label] = d
+        imps[label] = fgwas.parents_from_fam_impute(res, n)     # with theta_perp and omega
 
     G = unpack(packed, n)
     # oracle parents for the probands that have a genotyped first-degree relative (or all, ped)
@@ -500,12 +507,13 @@ def run(a):
         for lab, d in imps.items():
             for design in ('young', 'unified'):
                 kw = dict(design=design, par_sum=d['par_sum'], related=d['related'],
-                          parent_status=d['parent_status'])
+                          parent_status=d['parent_status'], theta_perp=d.get('theta_perp'))
                 fits.append(('%s[%s]' % (design, lab), kw))
                 if a.pop in ('po', 'ped') and d.get('mother') is not None and lab != 'true':
                     fits.append(('%s2[%s]' % (design, lab),
                                  dict(design=design, mother=d['mother'], father=d['father'],
                                       related=d['related'], parent_status=d['parent_status'],
+                                      theta_perp=d.get('theta_perp'), omega=d.get('omega'),
                                       parsum=False)))
         # PCs as covariates: standard GWAS (Guan et al. Fig. 3) and the unified estimator, whose
         # singletons then inform delta + alpha within ancestry (see the module docstring).
@@ -522,7 +530,7 @@ def run(a):
                 d = imps[lab]
                 fits.append(('unified_pc%d[%s]' % (kk, lab),
                              dict(design='unified', X=kk, par_sum=d['par_sum'], related=d['related'],
-                                  parent_status=d['parent_status'])))
+                                  parent_status=d['parent_status'], theta_perp=d.get('theta_perp'))))
         for est, kw in filter(None, fits):
             t = time.time()
             kw = dict(kw)
@@ -545,6 +553,22 @@ def run(a):
             ok = np.isfinite(r.se)
             emit(pname, est, 'mean_var', float(np.mean(r.se[ok] ** 2)))
             emit(pname, est, 'neff_harm', float(1.0 / np.mean(1.0 / r.neff[np.isfinite(r.neff)])))
+            # the N_eff columns: medians, harmonic means, and realized / predicted
+            from falconer.fam_impute import neff as _neff
+            for col in fgwas.NEFF_COLUMNS:
+                sm = _neff.summarize(getattr(r, col))
+                if sm['n_snps']:
+                    emit(pname, est, col + '_med', sm['median'])
+                    emit(pname, est, col + '_harm', sm['harmonic_mean'])
+            if np.isfinite(r.neff_dir_pred).any():
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    sm = _neff.summarize(r.neff_dir / r.neff_dir_pred)
+                emit(pname, est, 'pred_ratio_med', sm['median'])
+                hp = _neff.summarize(r.neff_dir_pred)['harmonic_mean']
+                emit(pname, est, 'pred_ratio_harm',
+                     _neff.summarize(r.neff_dir)['harmonic_mean'] / hp if hp > 0 else np.nan)
+                emit(pname, est, 'pred_r0', r.diagnostics['neff'].get('neff_dir_pred_r0', np.nan))
+                emit(pname, est, 'r_fitted', r.diagnostics['neff']['r'])
             if r.beta_population is not None:
                 bp = fgwas.bias_summary(r.beta_population, r.se_population)
                 emit(pname, est, 'pop_mean_z2', bp['mean_z2'])
@@ -609,7 +633,9 @@ def report(a):
             wide['rel_neff_vs_sibdiff'] = [sd.get(f, np.nan) / v for (f, _), v in
                                            zip(wide.index, wide['mean_var'])]
         cols = [c for c in ('n', 'mean_z2', 'se_mean_z2', 'bias_rel', 'se_bias_rel', 'neff_harm',
-                            'neff_pred_model1', 'neff_pred_stratified', 'rel_neff_vs_sibdiff',
+                            'neff_pred_model1', 'neff_pred_stratified', 'neff_dir_med',
+                            'neff_dir_pred_med', 'pred_ratio_med', 'pred_ratio_harm', 'r_fitted',
+                            'neff_ntc_med', 'neff_pop_med', 'neff_dir_tan_med', 'rel_neff_vs_sibdiff',
                             'slope_direct', 'se_slope_direct', 'slope_parental',
                             'slope_grandparental', 'se_slope_grandparental', 'sigma2_s')
                 if c in wide.columns]
@@ -619,7 +645,7 @@ def report(a):
             return '' if not np.isfinite(v) else (fmt % v) + ('' if not np.isfinite(e) else ' (%s)' % (fmt % e))
         # compact: estimators x Fst, mean Z^2 (SE) and nonsampling variance (SE)
         for met, se_, fmt in (('mean_z2', 'se_mean_z2', '%.3f'), ('nonsampling', 'se_nonsampling', '%.2g'),
-                              ('rel_neff_vs_sibdiff', None, '%.2f')):
+                              ('rel_neff_vs_sibdiff', None, '%.2f'), ('pred_ratio_med', None, '%.3f')):
             if met not in wide.columns:
                 continue
             t = {}

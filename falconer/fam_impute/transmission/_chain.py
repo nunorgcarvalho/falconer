@@ -29,7 +29,17 @@ every step, the lightest states whose total weight is at most `prune` (their mas
 reported); then the backward messages inward on the same live sets.  The root's posterior is
 $\pi\,e\,L\,R$; the posterior at every other site is a re-run of the filter from the root with
 the other branch's message folded in, on the stored operators.  The normalizer is
-$Z_H=\Pr(\text{segments}\mid H)$ (a density in the positions of the point breakpoints).
+$Z_H=\Pr(\text{segments}\mid H)$: a density of the observed segments, complete and comparable
+between pedigrees: the start weight is $2^{-B}$ over the tracked states (fixed bits have
+prior mass 1 on their value; constant bits take their prior), the survival between breakpoints
+is in the restricted exponential, and each point breakpoint contributes its event's local rate
+as a density per Morgan (of sex-averaged position); no constant is dropped.  A merged window
+(tolerance > 0) contributes the probability of its events over the window instead, the same
+for every pedigree given the segments.  `log_z_const` is $\log Z_H$ given each value of the
+constant bits (the orientation bits), without their prior.  After a restart, $\log Z_H$ is the
+sum over the pieces between restarts, each with its own start weight: it is reported, with the
+restarts' count and positions, but it is **not comparable between pedigrees** (a pedigree that
+needs a restart is not penalized for the contradiction).
 
 **Limits (D-0079 with 4.5.2).**  The live states after pruning are bounded by `max_live`, and
 the search steps (candidate states tested against an observation: enumeration at the root,
@@ -78,7 +88,8 @@ class ChainOptions:
     start_steps search steps per candidate root enumeration
     knot_cm     largest distance between sites inside an interval
     dense_max   live sets up to this size use a dense matrix exponential
-    closure_cap a closure larger than this many states stops the chain ('live')"""
+    closure_cap a closure larger than this many states stops the chain ('live')
+    on_contradiction  'restart' (default, design 3.4) or 'fail' (raise `ChainError`)"""
     max_live: int = 10000
     max_steps: int = 5_000_000
     prune: float = 1e-6
@@ -87,6 +98,7 @@ class ChainOptions:
     knot_cm: float = 5.0
     dense_max: int = 300
     closure_cap: int = 100000
+    on_contradiction: str = 'restart'
 
 
 @dataclass
@@ -99,16 +111,27 @@ class ChainSpec:
     ev_orient  (E,) orientation bit that swaps a meiosis event's sex (-1 none)
     evidence   list of (position cM, label bit, orientation bit or -1, prob): likelihood
                factors prob / 1 - prob on "haplotype 1 maternal" (sigma xor o)
-    n_fixed    fixed bits (prior mass 1 on their value)"""
+    n_fixed    fixed bits (prior mass 1 on their value)
+    const_prior  the prior of the constant bits (the orientation bits, which no event flips):
+               a table {tuple of values in `const_bits` order: probability} over their joint
+               values (missing combinations have probability 0), or {bit: P(bit = 1)} for
+               independent bits; default uniform"""
     sp: object
     maps: list
     ev_base: np.ndarray
     ev_orient: np.ndarray
     evidence: list = field(default_factory=list)
     n_fixed: int = 0
+    const_prior: dict = field(default_factory=dict)
+
+    @property
+    def const_bits(self):
+        """The free constant bits (orientation bits not fixed)."""
+        return [int(b) for b in self.sp.cp._orient_bits if int(b) not in self.sp.fixed]
 
     @classmethod
-    def build(cls, sp, sexmaps, chrom, labels=None, ids=None, label_maps=None):
+    def build(cls, sp, sexmaps, chrom, labels=None, ids=None, label_maps=None,
+              const_prior=None):
         """A spec for one chromosome: `sexmaps` (`SexMaps`), the `LabelModel` and the ids of
         the observed people (for the labels' switch maps and evidence).  label_maps: {node:
         PiecewiseMap} to override."""
@@ -154,20 +177,48 @@ class ChainSpec:
                     evid.append((0.0, b, o, p0))
                 for x, pr in labels.evidence(pid, chrom):
                     evid.append((x, b, o, pr))
-        return cls(sp, maps, base, orient, evid, len(sp.fixed))
+        cpri = {}
+        for k, v in (const_prior or {}).items():
+            cpri[tuple(int(x) for x in k) if isinstance(k, tuple) else int(k)] = float(v)
+        return cls(sp, maps, base, orient, evid, len(sp.fixed), cpri)
+
+    def const_weight(self, P):
+        """(k,) prior of the constant bits' values of states P."""
+        cb = self.const_bits
+        out = np.ones(P.shape[0])
+        if not cb:
+            return out
+        cv = np.stack([self.sp.bit(P, b) for b in cb], axis=1).astype(np.int64)
+        joint = {k: v for k, v in self.const_prior.items() if isinstance(k, tuple)}
+        if joint:
+            if any(len(k) != len(cb) for k in joint):
+                raise ValueError('a joint prior needs one value per constant bit %s' % cb)
+            code = cv @ (1 << np.arange(len(cb)))
+            tab = np.zeros(1 << len(cb))
+            for k, v in joint.items():
+                tab[int(np.dot(k, 1 << np.arange(len(cb))))] = v
+            return tab[code]
+        for q, b in enumerate(cb):
+            p1 = self.const_prior.get(b, 0.5)
+            out *= np.where(cv[:, q] == 1, p1, 1.0 - p1)
+        return out
 
 
 @dataclass
 class ChainResult:
     """One chromosome's chain.
 
-    log_z        log Z_H (natural log); NaN when the chain restarted (then it is the sum over
-                 its pieces)
+    log_z        log Z_H (natural log): the density of the observed segments (module notes);
+                 after a restart, the sum over the pieces between restarts
+    log_z_const  {values of the constant bits (tuple, in `const_bits` order): log Z_H given
+                 them} (one entry, key (), without constant bits)
+    const_bits   the constant bits
     pos          (K,) site positions (cM); interval (K,) their intervals
     live, post   per site: the live states (packed) and their posterior weights
     orientation  {orientation bit: P(bit = 1)}
     diagnostics  dict: root, root_size, candidates, steps, max_live, discarded, restarts,
-                 states (sum of live sizes over sites)"""
+                 restart_pos [(lo, hi)], restart_skipped_cm, states (sum of live sizes over
+                 sites), limits (max_live, max_steps, prune)"""
     log_z: float
     pos: np.ndarray
     interval: np.ndarray
@@ -175,6 +226,8 @@ class ChainResult:
     post: list
     orientation: dict
     diagnostics: dict
+    log_z_const: dict = None
+    const_bits: list = None
 
 
 def two_state_posterior(pos, switch_map, prior, evidence):
@@ -300,7 +353,9 @@ class _Runner:
         self.E = E
         self.free = np.array([sp.event_free[k] and sp.cp.events[k].mask != 0
                               for k in range(E)], bool) if E else np.zeros(0, bool)
-        self.log_prior = -np.log(2.0) * (sp.B - spec.n_fixed)
+        self.const = spec.const_bits
+        self.log_prior = -np.log(2.0) * (sp.B - spec.n_fixed - len(self.const))
+        self.restart_pos = []
         # sites
         pos, itv = [], []
         for j in range(track.J):
@@ -349,6 +404,10 @@ class _Runner:
                 t = t ^ sp.bit(P, o)
             out *= np.where(t == 1, pr, 1.0 - pr)
         return out
+
+    def _pi(self, P):
+        """Start weights: 1/2 per tracked bit, the prior of each constant bit."""
+        return np.exp(self.log_prior) * self.spec.const_weight(P)
 
     def _budget(self):
         return self.o.max_steps - self.steps
@@ -467,7 +526,9 @@ class _Runner:
         op = _Mat(M)
         return op, U[ok], np.maximum(op.fwd(alpha), 0.0)
 
-    def _restart(self, src, j_next):
+    def _restart(self, src, j_next, where=None):
+        if self.o.on_contradiction == 'fail':
+            raise ChainError('no compatible state is reached at %s' % (where,))
         P, st, stopped = self._enumerate(j_next, cap=self.o.max_live,
                                          max_steps=max(1, min(self.o.start_steps, self._budget())))
         self._count(st)
@@ -476,8 +537,9 @@ class _Runner:
         if P.shape[0] == 0:
             raise ChainError('no state matches the observation of interval %d' % j_next)
         self.restarts += 1
-        pi = np.full(P.shape[0], np.exp(self.log_prior))
-        return _Restart(src.shape[0], pi), P
+        if where is not None:
+            self.restart_pos.append(where)
+        return _Restart(src.shape[0], self._pi(P)), P
 
     def _step(self, k, kn, src, alpha):
         """The operator from site k to site kn (kn = k +- 1), the dst live set and the
@@ -494,7 +556,7 @@ class _Runner:
         else:
             r = self._jump(k, src, alpha, jn, float(tr.lo[j]))
         if r is None:
-            op, P = self._restart(src, jn)
+            op, P = self._restart(src, jn, (float(tr.lo[j]), float(tr.hi[j])))
             return op, P, op.fwd(alpha)
         return r
 
@@ -525,7 +587,8 @@ class _Runner:
             an = an * self._emit(kn, P)
             s = an.sum()
             if not s > 0:
-                op, P = self._restart(live[k], int(self.itv[kn]))
+                op, P = self._restart(live[k], int(self.itv[kn]), (float(self.pos[min(k, kn)]),
+                                                                  float(self.pos[max(k, kn)])))
                 an = op.fwd(a) * self._emit(kn, P)
                 s = an.sum()
                 if not s > 0:
@@ -602,7 +665,7 @@ class _Runner:
         j0, root = best
         k0 = int(np.flatnonzero(self.itv == j0)[0])
         self.max_live = root.shape[0]
-        pi = np.full(root.shape[0], np.exp(self.log_prior))
+        pi = self._pi(root)
         e0 = self._emit(k0, root)
         liveR, opsR = self.filter(k0, root, pi * e0, +1)
         liveL, opsL = self.filter(k0, root, pi * e0, -1)
@@ -611,6 +674,18 @@ class _Runner:
         w0 = pi * e0 * msgR[k0] * msgL[k0]
         z0 = w0.sum()
         log_z = np.log(z0) + lsR + lsL if z0 > 0 else -np.inf
+        # log Z given the constant bits: the root's states split by their values
+        lzc = {}
+        if self.const:
+            cv = np.stack([sp.bit(root, b) for b in self.const], axis=1)
+            # Z given the values: the uniform start weight over the other bits, no prior
+            base = np.exp(self.log_prior) * e0 * msgR[k0] * msgL[k0]
+            for vals in {tuple(int(x) for x in r) for r in cv}:
+                m = np.all(cv == np.array(vals), axis=1)
+                zc = base[m].sum()
+                lzc[vals] = float(np.log(zc) + lsR + lsL) if zc > 0 else -np.inf
+        else:
+            lzc[()] = float(log_z)
         postR = self.rerun(k0, liveR, opsR, pi * e0 * msgL[k0], msgR, +1)
         postL = self.rerun(k0, liveL, opsL, pi * e0 * msgR[k0], msgL, -1)
         live = [None] * self.K
@@ -630,11 +705,16 @@ class _Runner:
         diag = dict(root=int(j0), root_size=int(root.shape[0]), candidates=tried,
                     steps=int(self.steps), max_live=int(self.max_live),
                     discarded=float(self.discarded), restarts=int(self.restarts),
+                    restart_pos=list(self.restart_pos),
+                    restart_skipped_cm=float(sum(h - l for l, h in self.restart_pos)),
+                    limits=dict(max_live=int(o.max_live), max_steps=int(o.max_steps),
+                                prune=float(o.prune)),
                     states=int(sum(x.shape[0] for x in live)), sites=int(self.K),
                     intervals=int(tr.J))
         if self.restarts:
             diag['log_z_pieces'] = True
-        return ChainResult(float(log_z), self.pos, self.itv, live, post, orient, diag)
+        return ChainResult(float(log_z), self.pos, self.itv, live, post, orient, diag, lzc,
+                           list(self.const))
 
 
 def run_chain(spec, track, opts=None):

@@ -42,6 +42,9 @@ parents from:
     best          'ped' only: falconer's default cascade (observed, snipar_lin, glaive, ...,
                   uaf_pop): relatives of any degree
     glaive        'ped' only: glaive for every proband with a genotyped relative
+    best_pc       'best' with fam_impute's PC mean (10 PCs at most): lone probands get uaf_pc
+                  (the PC-predicted frequency) in place of g/2 + f, so 'unified' adds them with
+                  a structure-aware linear imputation
 and, for `po`, 'robust_snipar': snipar's robust_est regression in the parent groups
 (y ~ g + g_obs + t, the coefficient on g; see falconer.fgwas) in place of Table 1's.  'young'
 uses rows whose imputation is not linear in the proband alone; 'unified' adds everyone else with
@@ -314,10 +317,12 @@ def phased_oracle(sim, pairs, ibd, st_obs, trans, G, f):
                 related=rel, parent_status=st, theta_perp=tp, pair_only=not one.any())
 
 
-def impute(sim, key, threads, log, phased=False):
+def impute(sim, key, threads, log, phased=False, pc=False):
     import falconer.fam_impute as fi
     inp = sim['inp']
     kw = dict(chrom=inp.chrom, pos=inp.pos, cm=inp.cm, n_threads=threads)
+    if pc:
+        kw.update(mean='pc', mean_options={'max_pcs': 10})
     if key not in ('observed', 'uaf_pop') and 'glaive' != key:
         kw['ibd'] = inp.true_ibd().arrays()
     if phased:
@@ -389,13 +394,13 @@ def run(a):
     imps['true'] = dict(par_sum=S_true, related=rel_true,
                         parent_status=np.where(rel_true[:, None], 0, -1).repeat(2, 1).astype(np.int8),
                         theta_perp=np.where(rel_true, 1.0, 0.0))
-    keys = [('snipar', 'snipar', False), ('snipar_lin', 'snipar_lin', False)]
+    keys = [('snipar', 'snipar', False), ('snipar_lin', 'snipar_lin', False), ('best_pc', 'best', True)]
     if a.pop == 'ped':
         keys += [('guan', ['observed', 'snipar', 'uaf_pop'], False), ('best', 'best', False),
                  ('glaive', ['observed', 'glaive', 'uaf_pop'], False)]
-    for label, key, ph in keys:
+    for label, key, pc in keys:
         try:
-            add_imp(label, impute(sim, key, a.threads, log, phased=ph))
+            add_imp(label, impute(sim, key, a.threads, log, pc=pc))
         except Exception as e:                                       # noqa: BLE001
             log('impute %s ERROR %r' % (label, e))
             log(traceback.format_exc(limit=4))
@@ -436,16 +441,24 @@ def run(a):
                                  dict(design=design, mother=d['mother'], father=d['father'],
                                       related=d['related'], parent_status=d['parent_status'],
                                       parsum=False)))
-        if a.pop == 'k100' and pname == 'strat':
+        # PCs as covariates: standard GWAS (Guan et al. Fig. 3) and the unified estimator, whose
+        # singletons then inform delta + alpha within ancestry (see the module docstring)
+        if 'U' not in sim:
             from falconer import pca
             t = time.time()
-            pc = pca.pca(geno, k=99, n_threads=a.threads)
-            U = getattr(pc, 'scores', None)
-            if U is None:
-                U = getattr(pc, 'U')
-            log('PCA: 99 PCs, %.0f s' % (time.time() - t))
-            for kk in (20, 50, 99):
-                fits.append(('population_pc%d' % kk, dict(design='population', X=U[:, :kk])))
+            sim['U'] = np.asarray(pca.pca(geno, k=99 if a.pop == 'k100' else 10,
+                                          n_threads=a.threads).vectors)
+            log('PCA: %d PCs, %.0f s' % (sim['U'].shape[1], time.time() - t))
+        U = sim['U']
+        for kk in ((20, 50, 99) if a.pop == 'k100' else (10,)):
+            fits.append(('population_pc%d' % kk, dict(design='population', X=U[:, :kk])))
+        kk = U.shape[1]
+        for lab in ('true', 'snipar', 'phased', 'best', 'best_pc'):
+            if lab in imps:
+                d = imps[lab]
+                fits.append(('unified_pc%d[%s]' % (kk, lab),
+                             dict(design='unified', X=U, par_sum=d['par_sum'], related=d['related'],
+                                  parent_status=d['parent_status'])))
         for est, kw in filter(None, fits):
             t = time.time()
             kw = dict(kw)
@@ -470,7 +483,7 @@ def run(a):
                 emit(pname, est, 'pop_mean_z2', bp['mean_z2'])
                 emit(pname, est, 'pop_nonsampling', bp['nonsampling'])
             lab = est[est.find('[') + 1:-1] if '[' in est else None
-            if lab in imps and est.startswith(('young[', 'unified[')):
+            if lab in imps and est.startswith(('young[', 'unified')) and '2[' not in est:
                 used = np.zeros(n, dtype=bool)
                 used[r.individuals] = True
                 tp = np.where(np.isfinite(imps[lab]['theta_perp']), imps[lab]['theta_perp'], 0.0)

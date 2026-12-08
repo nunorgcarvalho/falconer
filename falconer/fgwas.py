@@ -69,6 +69,15 @@ frequency `uaf_pop` imputes with; `freq=` overrides it (an (m,) array or a unifo
 Rows with parental values that are linear imputations themselves (`uaf_pop`, `uaf_pc`, from a
 cascade) enter 'unified' as given and are left out of 'young' (`related`).
 
+Structure and the unified estimator.  Singletons inform delta + alpha (the population effect),
+so under population stratification they bias the direct effect (Guan et al. Fig. 2d).  Passing
+the leading PCs as covariates removes that: given the PCs, a singleton's g + 2f is g plus a
+constant.  A per-individual linear mean (`uaf_pc`, a PC-predicted frequency) must not be used
+*without* the PCs as covariates: then g_par - g = 2 f_i varies with ancestry, the coefficient
+on g_par absorbs the phenotype's ancestry differences as a parental effect, and the direct
+effect moves by minus that amount (gwas/bench/guan2025.py, population 'sib' at Fst 0.1: mean
+Z^2 245 with `uaf_pc` singletons and no covariates, about 1.2 with 10 PCs as covariates).
+
 NT groups (Guan et al. Table 1, Extended Data Fig. 2), per individual and SNP (`nt_group`,
 see `nt_groups`): BOTH (both non-transmitted parental alleles observed: trios, sib pairs in
 IBD0), ONE (one, parent unknown: sib pairs in IBD1 without a genotyped parent), PATERNAL (the

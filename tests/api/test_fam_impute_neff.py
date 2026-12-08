@@ -156,6 +156,68 @@ def test_sibship_gls_matches_brute_force():
     assert close(a['delta'], b['delta']) and close(a['alpha'], b['alpha'])
 
 
+def test_own_fill_members_brute_force():
+    """Sibships whose members carry their own linear fill g/2 + f (n_own): the closed form equals
+    the explicit sum_ab Sigma^-1_ab E[x_a x_b'] with x_b = L g_b for an own member (L = (1, 1/2,
+    1/2)), Cov(g_a, g_b) = V/2 between sibs and Cov(h_hat_k, g_b) = ((Omega~ + J/4) 1)_k / 2
+    between the shared imputation and an own member; at r = 0 own members are singletons at
+    theta_perp 0 (neff_design.md 2.2); a sibship of own members only informs delta + alpha."""
+    rng = np.random.default_rng(4)
+    L = np.array([1.0, 0.5, 0.5])
+    for n in (2, 3, 4):
+        for o in range(n + 1):
+            for r in (0.0, 0.3, -0.2):
+                u, b = rng.uniform(0, 1, 2)
+                P = u * np.array([[0.75, -0.25], [-0.25, 0.75]]) + (1 - u) * np.diag([b, 1 - b]) / 2
+                om = ne.omega_from_pcov(P)
+                vh = om + 0.25
+                q = np.r_[0.5, 0.5 * vh.sum(axis=1)]
+                Si = np.linalg.inv(np.full((n, n), r) + (1 - r) * np.eye(n))
+                own = np.arange(n) >= n - o
+                E = np.zeros((3, 3))
+                for a in range(n):
+                    for c in range(n):
+                        gg = 1.0 if a == c else 0.5
+                        if not own[a] and not own[c]:
+                            C = np.array([[gg, .5, .5], [.5, vh[0, 0], vh[0, 1]],
+                                          [.5, vh[1, 0], vh[1, 1]]])
+                        elif own[a] and own[c]:
+                            C = gg * np.outer(L, L)
+                        elif own[c]:
+                            C = np.outer(q, L)
+                        else:
+                            C = np.outer(L, q)
+                        E += Si[a, c] * C
+                T = np.array([[1, 0, 0], [0, 1, 1]], float)
+                E1 = T @ E @ T.T
+                tp = float(om.sum())
+                got2 = ne._family_info(np.array([tp]), om[None], np.array([float(n)]), np.ones(1),
+                                       np.ones(1), r, 'm2', np.array([float(o)]))[0]
+                got1 = ne._family_info(np.array([tp]), None, np.array([float(n)]), np.ones(1),
+                                       np.ones(1), r, 'm1', np.array([float(o)]))[0]
+                assert close(got2, E, rtol=1e-10, atol=1e-12), (n, o, r)
+                assert close(got1, E1, rtol=1e-10, atol=1e-12), (n, o, r)
+    # r = 0: own members are exactly singletons with theta_perp 0
+    a = ne.neff_direct([0.5, 0.0], family_size=[2, 3], count=[500, 200], n_own=[0, 3])
+    b = ne.neff_direct([0.5, 0.0], family_size=[2, 1], count=[500, 600])
+    assert close(a['delta'], b['delta']) and close(a['Theta'], b['Theta'])
+    # r > 0: an own-only sibship gives no within-family information on delta (rank one), so it
+    # predicts less than the shared-imputation model at theta_perp 0
+    a = ne.neff_direct([0.5, 0.0], family_size=[2, 3], count=[500, 200], n_own=[0, 3], r=0.4)
+    b = ne.neff_direct([0.5, 0.0], family_size=[2, 3], count=[500, 200], r=0.4)
+    assert a['delta'] < 0.95 * b['delta']
+    E = ne._family_info(np.zeros(1), None, np.array([3.0]), np.ones(1), np.ones(1), 0.4, 'm1',
+                        np.array([3.0]))[0]
+    assert abs(np.linalg.det(E)) < 1e-12 and close(E, E[0, 0] * np.ones((2, 2)))
+    assert ne.neff_direct([0.0], family_size=[3], n_own=[3], r=0.4)['delta'] == 0.0
+    try:
+        ne.neff_direct([0.5], family_size=[2], n_own=[3])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('n_own > family_size accepted')
+
+
 # --------------------------------------------------------------------------
 # Guan et al. 2025, SN 2.1-2.2
 # --------------------------------------------------------------------------

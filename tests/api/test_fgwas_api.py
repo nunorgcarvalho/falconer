@@ -564,6 +564,64 @@ def test_neff_pred_per_snp():
     assert abs(r3.diagnostics['neff']['pred_ratio_median'] - 1) < 0.03
 
 
+def test_neff_pred_own_fill_sibships():
+    """Sibships whose members have no parental values (fit fills each with its own g/2 + f) do
+    not share an imputation: at r > 0 the prediction gives them the moments of their own fills
+    (neff.neff_direct's n_own), so realized and predicted agree within 3% for sibships of
+    observed parents, of fills only, and of both (two sibs with observed parents, one filled),
+    where the shared-imputation model would overstate N_eff by more than 3%; Model 2 too."""
+    from falconer.fam_impute import neff
+    rng = np.random.default_rng(21)
+    F, m, f, rr = 1500, 200, 0.3, 0.4
+    kinds = np.repeat([0, 1, 2], F)                      # 0 parents observed, 1 fills, 2 mixed
+    nf = kinds.size
+    hp = rng.binomial(1, f, (nf, 2, m))
+    hm = rng.binomial(1, f, (nf, 2, m))
+    S = (hp.sum(1) + hm.sum(1)).astype(float)
+    kids = []
+    for _ in range(3):
+        a = rng.integers(0, 2, (nf, m))
+        b = rng.integers(0, 2, (nf, m))
+        kids.append(np.take_along_axis(hp, a[:, None], 1)[:, 0] +
+                    np.take_along_axis(hm, b[:, None], 1)[:, 0])
+    G = np.vstack(kids).astype(float)                    # sib s of family i at row s * nf + i
+    fam = np.tile(np.arange(nf), 3)
+    kind = np.tile(kinds, 3)
+    sib = np.repeat(np.arange(3), nf)
+    has_par = (kind == 0) | ((kind == 2) & (sib < 2))
+    par = np.where(has_par[:, None], np.tile(S, (3, 1)), np.nan)
+    st = np.where(has_par[:, None], 0, -1).repeat(2, 1).astype(np.int8)
+    u = rng.standard_normal(nf) * np.sqrt(rr)
+    y = np.tile(u, 3) + rng.standard_normal(3 * nf) * np.sqrt(1 - rr)
+    for model in ('m1', 'm2'):
+        lines = []
+        if model == 'm1':
+            kw = dict(par_sum=par)
+        else:
+            kw = dict(mother=np.where(has_par[:, None], np.tile(hm.sum(1), (3, 1)), np.nan),
+                      father=np.where(has_par[:, None], np.tile(hp.sum(1), (3, 1)), np.nan))
+        r = fgwas.fit(G, y, design='unified', family=fam, parent_status=st, log=lines.append,
+                      **kw)
+        nd = r.diagnostics['neff']
+        assert abs(nd['pred_ratio_median'] - 1) < 0.03, (model, nd)
+        assert any('own linear fill' in x for x in lines)
+        own_f = np.r_[np.zeros(F), np.full(F, 3.0), np.ones(F)]
+        om = np.where((kinds == 1)[:, None], 0.0, np.array([[0.75, -0.25, 0.75]]))
+        h = nd['r']
+        if model == 'm1':
+            tp = np.where(kinds == 1, 0.0, 1.0)
+            new = neff.neff_direct(tp, family_size=np.full(nf, 3), r=h, n_own=own_f)['delta']
+            old = neff.neff_direct(tp * np.where(kinds == 2, 2 / 3, 1.0),
+                                   family_size=np.full(nf, 3), r=h)['delta']
+        else:
+            new = neff.neff_direct(omega=om, family_size=np.full(nf, 3), r=h, model='m2',
+                                   n_own=own_f)['delta']
+            old = neff.neff_direct(omega=om * np.where(kinds == 2, 2 / 3, 1.0)[:, None],
+                                   family_size=np.full(nf, 3), r=h, model='m2')['delta']
+        assert abs(r.neff_dir_pred[0] / new - 1) < 1e-9
+        assert old > 1.03 * new, (model, old, new)
+
+
 def test_neff_model2_and_defaults():
     """Mother-child pairs: with the father imputed from phase (Omega~ duo_mother_observed,
     theta_perp 1/2) Model 1 predicts 2/3 and Model 2 1/2 per individual; with the father left

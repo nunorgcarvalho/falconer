@@ -318,27 +318,49 @@ def _sib_weights(n, r):
     return s_all, s_d
 
 
-def _family_info(tp, om, n, w, s2, r, model):
+def _family_info(tp, om, n, w, s2, r, model, own=None):
     """(F, p, p) expected GLS information per family row (V / sigma2_ref units), weighted by
     count / sigma2.  Model 1 columns (g, S_hat), Model 2 (g, h_p, h_m).
 
-    A family is n phenotyped full sibs sharing one imputation of their parents: second moments
-    Var(g_a) = V, Cov(g_a, g_b) = V/2, Cov(g_a, h_hat_k) = V/2 (Lemma, C1-C2),
-    Var(h_hat) = (Omega~ + J/4) V, residuals exchangeable with correlation r."""
-    s_all, s_d = _sib_weights(n, r)
-    k = w / s2
-    gg = 0.5 * (s_all + s_d)
+    A family is n phenotyped full sibs, residuals exchangeable with correlation r.  Its
+    n - own members share one imputation of their parents: Var(g_a) = V, Cov(g_a, g_b) = V/2,
+    Cov(g_a, h_hat_k) = V/2 (Lemma, C1-C2), Var(h_hat) = (Omega~ + J/4) V.  Its `own` members
+    (default 0) carry their own linear fill instead, h_hat_k = g_b/2 + f per parent (a singleton's
+    imputation: theta_perp 0, not shared), so x_b = L g_b with L = (1, 1) (Model 1) or
+    (1, 1/2, 1/2) (Model 2).  An own member is outside the shared imputation's conditioning set,
+    so Cov(h_hat_k, g_b) = Cov(h_hat_k, h_p + h_m) / 2 = ((Omega~ + J/4) 1)_k V / 2.  With
+    W = Sigma^-1 = (I - c J) / (1 - r), c = r / (1 + (n - 1) r), the information is
+    (sum_a Cov(x_a) - c sum_ab Cov(x_a, x_b)) / (1 - r)."""
+    F = tp.size
+    o = np.zeros(F) if own is None else np.asarray(own, dtype=np.float64)
+    k = n - o
+    c = r / (1.0 + (n - 1.0) * r)
     if model == 'm1':
-        E = np.empty((tp.size, 2, 2))
-        E[:, 0, 0] = gg
-        E[:, 0, 1] = E[:, 1, 0] = s_all
-        E[:, 1, 1] = s_all * (1.0 + tp)
+        p = 2
+        H = (1.0 + tp)[:, None, None]                        # Var(S_hat) / V
+        L = np.array([1.0, 1.0])
+        h1 = (1.0 + tp)[:, None]                             # Cov(S_hat, S) / V
     else:
-        E = np.empty((tp.size, 3, 3))
-        E[:, 0, 0] = gg
-        E[:, 0, 1:] = E[:, 1:, 0] = 0.5 * s_all[:, None]
-        E[:, 1:, 1:] = s_all[:, None, None] * (om + _J2 / 4)
-    return E * k[:, None, None]
+        p = 3
+        H = om + _J2 / 4                                     # Var(h_hat) / V
+        L = np.array([1.0, 0.5, 0.5])
+        h1 = H.sum(axis=2)                                   # Cov(h_hat_k, h_p + h_m) / V
+    # one shared member, its own second moments (Ms) and with another shared member (Mx)
+    Ms = np.zeros((F, p, p))
+    Ms[:, 0, 0] = 1.0
+    Ms[:, 0, 1:] = Ms[:, 1:, 0] = 1.0 if model == 'm1' else 0.5
+    Ms[:, 1:, 1:] = H
+    Mx = Ms.copy()
+    Mx[:, 0, 0] = 0.5
+    LL = np.outer(L, L)
+    q = np.concatenate([np.full((F, 1), 0.5), 0.5 * h1], axis=1)   # Cov(x_a shared, g_b own)
+    QL = q[:, :, None] * L[None, None, :]
+    D = k[:, None, None] * Ms + o[:, None, None] * LL
+    T = (k[:, None, None] * Ms + (k * (k - 1.0))[:, None, None] * Mx
+         + (o + 0.5 * o * (o - 1.0))[:, None, None] * LL
+         + (k * o)[:, None, None] * (QL + np.transpose(QL, (0, 2, 1))))
+    E = (D - c[:, None, None] * T) / (1.0 - r)
+    return E * (w / s2)[:, None, None]
 
 
 def _contrast(E, Ep, c):
@@ -358,7 +380,7 @@ def _schur_first(E):
 
 
 def neff_direct(theta_perp=None, *, omega=None, family_size=None, count=None, r=0.0,
-                model='m1', estimator='pooled', strata=None, sigma2=None):
+                model='m1', estimator='pooled', strata=None, sigma2=None, n_own=None):
     """A-priori N_eff (trio units) of a family GWAS estimator, from the imputation's theta_perp
     (Model 1) or Omega~ (Model 2) per family (neff_design.md sections 2.2-2.5).
 
@@ -372,6 +394,14 @@ def neff_direct(theta_perp=None, *, omega=None, family_size=None, count=None, r=
     omega        (F, 2, 2) or (F, 3) Omega~ = (I - J/4) - pcov per family; needed for Model 2
                  (theta_perp then defaults to 1' Omega~ 1)
     family_size  (F,) phenotyped sibs per family (default 1)
+    n_own        (F,) how many of those sibs carry their own linear fill g/2 + f per parent
+                 (a singleton's imputation, theta_perp 0, e.g. `uaf_pop` or fgwas' fill of
+                 missing parents) instead of the family's shared imputation (default 0).  At
+                 r = 0 this changes nothing; at r != 0 it matters, because the fills differ
+                 between sibs (S_hat_a - S_hat_b = g_a - g_b), so such a sibship has none of the
+                 within-family information on delta that a shared imputation leaves.  The
+                 family's theta_perp (or Omega~) is that of its shared members; a family of own
+                 members only ignores it
     count        (F,) multiplicity of each row (default 1)
     r            sibling residual correlation (exchangeable within a sibship, fitted by GLS as
                  snipar and Guan et al. do); 0 is the phenotype-free design value that headlines
@@ -414,6 +444,13 @@ def neff_direct(theta_perp=None, *, omega=None, family_size=None, count=None, r=
         raise ValueError("estimator must be 'pooled', 'stratified' or 'sibdiff'")
     tp, om, n, w, s2, keep = _families(theta_perp, omega, family_size, count, sigma2, model)
     n_drop = int((~keep).sum())
+    own = None
+    if n_own is not None:
+        own = _as_rows(n_own, keep.size, 'n_own', 0)[keep]
+        if np.any(own < 0) or np.any(own > n) or np.any(own != np.round(own)):
+            raise ValueError('n_own must be integers in [0, family_size]')
+        if not own.any():
+            own = None
     if strata is not None:
         strata = np.asarray(strata).reshape(-1)
         if strata.size != keep.size:
@@ -425,7 +462,7 @@ def neff_direct(theta_perp=None, *, omega=None, family_size=None, count=None, r=
     else:
         tp_m = tp
     N = float((w * n).sum())
-    Theta = float((w * n * tp_m).sum())
+    Theta = float((w * (n if own is None else n - own) * tp_m).sum())
     out = {'estimator': estimator, 'model': model, 'r': r, 'N': N, 'Theta': Theta,
            'n_families': float(w.sum()), 'n_dropped': n_drop}
     nan = math.nan
@@ -436,7 +473,7 @@ def neff_direct(theta_perp=None, *, omega=None, family_size=None, count=None, r=
                    cov_delta_alpha=nan, estimable={'delta': info > 0, 'alpha': False, 'beta': False},
                    params=('delta',), cov=None)
     elif estimator == 'stratified':
-        E = _family_info(tp, om, n, w, s2, r, model)
+        E = _family_info(tp, om, n, w, s2, r, model, own)
         labels = np.arange(n.size) if strata is None else strata
         Id = 0.0
         for lab in np.unique(labels):
@@ -447,7 +484,7 @@ def neff_direct(theta_perp=None, *, omega=None, family_size=None, count=None, r=
                    estimable={'delta': Id > 0, 'alpha': False, 'beta': False},
                    params=('delta',), cov=None)
     else:
-        E = _family_info(tp, om, n, w, s2, r, model).sum(0)
+        E = _family_info(tp, om, n, w, s2, r, model, own).sum(0)
         Ep = np.linalg.pinv(E, rcond=_RCOND, hermitian=True)
         if model == 'm1':
             cd, ca, cb = np.array([1.0, 0.0]), np.array([0.0, 1.0]), np.array([1.0, 1.0])

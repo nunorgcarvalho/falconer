@@ -61,7 +61,10 @@ can be near zero. snipar and snipar_lin are nonlinear: their `pcov` holds each f
 variance averaged over SNPs, the same correction for $R_{pp}$ ([snipar.md](snipar.md), "Posterior
 variance"), and their $\tau^2$ is that average, with $\theta$ and $\theta^\perp$ from it, so every
 method's accuracies are on one scale (`best` included; a proband whose SNPs two methods share
-gets the SNP average).
+gets the SNP average). Without `pcov` they report the expected values. Each result also carries
+an **information profile** per proband: $\theta^\perp$ split between the nuclear family and the
+other relatives, the mean model, and the **mean weight**, the share of $\hat T$ taken from the mean
+model rather than from genotypes ([profile.md](profile.md)).
 
 ### Berkson versus classical error
 

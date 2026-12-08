@@ -45,8 +45,9 @@ def rdr_information(theta_perp, source, min_theta_perp=RDR_MIN_THETA_PERP):
     rows $R_{pp}$ is a copy of $R_{oo}$ (or lies in the span of the PCs) and nothing separates
     $v_o$ from $v_p$; $\theta^\perp$ is the share of the parental variance left after the
     proband's genotype that the imputation recovers, the quantity that identifies $v_p$.
-    A NaN $\theta^\perp$ (a block method run with `pcov=false`, or an old fileset) is kept:
-    the block methods cover only sibships and one-parent families, which are informative.
+    A NaN $\theta^\perp$ (only in filesets written before every method reported one; block
+    methods run with `pcov=false` now report the expected value) is kept: the block methods
+    cover only sibships and one-parent families, which are informative.
 
     Returns a dict: keep ((n_o,) bool: imputed and informative), min_theta_perp, n_imputed,
     n_kept, n_excluded, excluded_by_source ({source: count}), n_unknown (NaN, kept), message."""

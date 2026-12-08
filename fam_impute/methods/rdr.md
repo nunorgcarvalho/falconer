@@ -55,9 +55,11 @@ $\theta^\perp$ weighs each source by what it actually knows, is on one scale for
 snipar_lin; [best.md](best.md), "Accuracies on one scale"), and is already in every result and
 fileset.
 
-A proband with no $\theta^\perp$ (a block method run with `pcov=false`, or an older fileset) is
-kept and counted: those methods cover only sibships and one-parent families, which are
-informative.
+Every covered proband has a $\theta^\perp$: a block method run with `pcov=false` reports its
+expected value ([profile.md](profile.md)). A proband with none (a fileset written before that)
+is kept and counted: those methods cover only sibships and one-parent families, which are
+informative. Whether the rule should read more than $\theta^\perp$ (the source of the information
+and how much of the imputation rests on the mean model) is in [profile.md](profile.md).
 
 ## Calibration of the default
 

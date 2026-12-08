@@ -23,7 +23,8 @@ geno = np.random.default_rng(0).binomial(2, 0.3, size=(2, 1000)).astype(float)
 
 res = fi.impute(geno, fam, method='best')      # or 'glaive', 'lin_FS', 'snipar', ...
 res.par_sum                                     # (probands, SNPs) imputed G_m + G_f on 0..4
-res.frame()                                     # per proband: target, source, theta, theta_perp, tau2
+res.frame()                                     # per proband: target, source, theta, theta_perp, tau2,
+                                                # and the information profile (profile.md)
 fi.plan(fam, 'lin_FS').theta_perp               # accuracies without genotypes
 fi.methods()                                    # the registry
 ```
@@ -52,6 +53,7 @@ assumes, and names the functions that implement it.
 | `best` (allele-level cascade), `best_proband` | [methods/best.md](methods/best.md) |
 | imputed genetic values | [methods/genetic_values.md](methods/genetic_values.md) |
 | imputed parents in RDR: who is left out ($\theta^\perp$ threshold) | [methods/rdr.md](methods/rdr.md) |
+| the information profile: $\theta^\perp$ by source, the mean model and the mean weight | [methods/profile.md](methods/profile.md) |
 
 `snipar`, `snipar_pc` and `snipar_lin` need the in-memory API of the snipar fork:
 `pip install "snipar @ git+https://github.com/nunorgcarvalho/snipar@arrays"`.

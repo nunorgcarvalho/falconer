@@ -10,8 +10,29 @@ TM-1, the pedigree compiler (`_compile`, `_window`):
     `transitions`).  No rates, priors or map values: stage B (TM-2) supplies the numbers.
   * `couple_window`, `ShapeCache`: a couple's window at a degree cap, compiled once per
     pedigree shape.
+
+TM-2, stage B: the chain over transmission states (design 4.5.2):
+  * `SexMaps`, `PiecewiseMap`: female and male maps as functions of the sex-averaged map
+    (from popstatgensim genome maps; no rates compiled in); `LabelModel`: label states, origin
+    priors and evidence, switch-error maps (presets 'unphased', 'phased', 'origin').
+  * `StateSpace`: the state set behind one interface (packed bits, vectorized consistency
+    check, closure from live states, configurations); `LimitExceeded`.
+  * `Track`, `build_track`: a chromosome's intervals from a SegmentIndex (points, or merged
+    windows within a tolerance).
+  * `ChainSpec`, `ChainOptions`, `run_chain` -> `ChainResult`: rooted two-way forward-backward
+    with pruning; log Z per chromosome is a complete density, comparable between pedigrees
+    unless restarts occurred (reported); `ChainError`.
+  * `trace_pedigree`, `trace_window`, `trace_couple` -> `ChromTrace`, `CoupleTrace`: the
+    transmission map of a couple at degree cap 3 with fallback to 2 per chromosome (D-0086) or
+    per couple, or an over-limit status instead of a fallback.
 Not yet a fam_impute method: nothing here is registered or changes a default."""
 from ._compile import (compile_pedigree, CompiledPedigree, Partition, PairObservation,  # noqa: F401
                        CompatibleSet, Event, KIND_MEIOSIS, KIND_LABEL, KIND_ORIENTATION,
                        KIND_NAMES)
 from ._window import couple_window, ShapeCache  # noqa: F401
+from ._maps import PiecewiseMap, SexMaps, LabelModel  # noqa: F401,E402
+from ._states import StateSpace, LimitExceeded  # noqa: F401,E402
+from ._track import Track, build_track, POINT, WINDOW  # noqa: F401,E402
+from ._chain import ChainOptions, ChainSpec, ChainResult, ChainError, run_chain  # noqa: F401,E402
+from ._trace import (ChromTrace, CoupleTrace, trace_pedigree, trace_window,  # noqa: F401,E402
+                     trace_couple)

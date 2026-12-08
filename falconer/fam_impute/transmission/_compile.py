@@ -147,7 +147,9 @@ class Partition:
 class PairObservation:
     """The pairwise IBD summary of the observed people (module notes).
 
-    codes     tuple, one code per pair (a, b), a < b, in the order of `CompiledPedigree.pair_index`
+    codes     tuple, one code per pair (a, b), a < b, in the order of `CompiledPedigree.pair_index`;
+              a negative code leaves the pair unconstrained (TM-2: a pair whose sharing comes
+              through people outside the window)
     self_ibd  tuple of 0/1 per observed person (her two alleles IBD), or None: not observed"""
     codes: tuple
     self_ibd: tuple = None
@@ -714,7 +716,7 @@ class CompiledPedigree:
 
     def _search(self, obs, fixed, max_steps, info):
         """The depth-first search of `iter_compatible`; sets info['stopped'] = 'steps' when it
-        ends at `max_steps`."""
+        ends at `max_steps`, and counts the search steps in info['steps']."""
         exp, si, final = self._expectations(obs)
         budget = -1 if max_steps is None else int(max_steps)
         fm, fv = self._fixed(fixed)
@@ -786,6 +788,7 @@ class CompiledPedigree:
                 info['stopped'] = 'steps'
                 return
             budget -= 1
+            info['steps'] = info.get('steps', 0) + 1
             nxt[i] = k + 1
             s = states[i] | cv[k]
             a = []
@@ -810,12 +813,15 @@ class CompiledPedigree:
                 ok = True
                 for jb, lb in before[v]:
                     if jb < j:
-                        if _pair_code(ids[jb], lb, h, lv) != exp_l[jb][j]:
+                        e = exp_l[jb][j]
+                        if e >= 0 and _pair_code(ids[jb], lb, h, lv) != e:
                             ok = False
                             break
-                    elif _pair_code(h, lv, ids[jb], lb) != exp_l[j][jb]:
-                        ok = False
-                        break
+                    else:
+                        e = exp_l[j][jb]
+                        if e >= 0 and _pair_code(h, lv, ids[jb], lb) != e:
+                            ok = False
+                            break
                 if not ok:
                     continue
                 ids[j] = h

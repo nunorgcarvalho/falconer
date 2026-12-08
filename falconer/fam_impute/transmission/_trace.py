@@ -1,0 +1,460 @@
+r"""Stage B per couple: windows, chromosomes, the fallback, and the transmission map (TM-2;
+design `descent_design.md` 3.2, 4.3, 4.5.2, 6.1; decisions D-0079 and D-0086).
+
+`trace_couple(fam, couple, segments, maps, labels)` traces a couple's window
+(`couple_window`, degree cap `degree`, default 3) chromosome by chromosome with `run_chain`.
+When a chromosome reaches a limit of the chain (live states after pruning, or search steps), the
+couple falls back to the degree cap `fallback_degree` (default 2):
+  * `fallback_scope='chromosome'` (the default, D-0086): only the chromosomes over the limit
+    are redone at cap 2; chromosomes are independent, so this is exact on every chromosome
+    for its cap;
+  * `fallback_scope='couple'` (D-0079's wording): every chromosome of the couple is redone at
+    cap 2.
+A chromosome still over the limit at cap 2, or whose observation no state matches, is
+'failed' (no transmission map; the method then falls back to `snipar_lin`, TM-4).
+
+Per chromosome (`trace_window`): labeled people who share no segment with the window there have
+a free label; their label bit is fixed and their label posterior comes from their own evidence
+(4.5.2 point 4).  A label known exactly (origin prior 0 or 1, no switches, no orientation bit)
+is fixed too.  The couple's orientation bit is tracked only when something can tell the
+orientations apart (sex-specific maps, or label evidence); otherwise the compile is
+'exchangeable' (TM-1).
+
+**The transmission map** (`CoupleTrace.tables`, schema of 6.1, as dicts of arrays ready for
+Parquet): `sites` (chromosome, degree, site position cM, its interval's start and end cM,
+configuration id, posterior weight; configurations below `min_weight` are left out and their
+mass is in the diagnostics) and `configurations` (configuration id, class, target allele or
+observed haplotype, person id, label).  A configuration is the joint IBD partition of the
+window's genotyped people and the couple's alleles (design 2.3): one row per member of each
+class; a target allele whose class has no genotyped member copies nobody's observed allele,
+and two target alleles in one such class share an unobserved allele.  Labels: 0 and 1 are a
+labeled person's haplotypes 1 and 2, -1 an allele of an unlabeled person, and 2 and 3 the
+graph-maternal and graph-paternal allele of a person whose free label was dropped on that
+chromosome (`ChromTrace.side_coded`; her `label_post` maps them to her haplotypes).  A target's two
+alleles are numbered 0 and 1 in class order, not by side: which of her own parents each came
+from is not part of the configuration (stage C does not need it, and it is often not
+identifiable); the live states keep it if a later output needs it.
+"""
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from ._compile import compile_pedigree
+from ._window import couple_window
+from ._states import StateSpace, LimitExceeded
+from ._track import build_track, people_with_segments, unconstrained_mask
+from ._chain import ChainSpec, ChainOptions, run_chain, two_state_posterior, ChainError
+
+__all__ = ['trace_couple', 'trace_window', 'trace_pedigree', 'CoupleTrace', 'ChromTrace']
+
+
+@dataclass
+class ChromTrace:
+    """Stage B on one chromosome of a couple.
+
+    chrom, degree   the chromosome and the degree cap of the window traced
+    status          'ok'; 'over_limit' (a limit of the chain was reached: `limit`; only when
+                    no fallback is applied); or 'failed' (`reason`: an impossible observation
+                    with on_contradiction='fail', or the fallback also over the limit)
+    limit           the limit reached on this window: 'live', 'steps', 'start', or None
+    first_reason    why the first cap failed when this is a fallback (None otherwise)
+    log_z           log Z_H on this chromosome: the density of the observed segments given
+                    the pedigree (start weight 1/2^B, survival between breakpoints, local
+                    rates per Morgan at breakpoints; after restarts, over the pieces)
+    log_z_const     {values of the constant bits: log Z_H given them}; const_names names
+                    the constant bits (the person ids of each orientation group)
+    discarded       mass pruned by the chain (sum over steps of the normalized mass dropped)
+    pos, interval, interval_start, interval_end   (K,) the sites
+    configs         per site: (configuration keys list index array, weights)
+    keys            list of configuration keys (frozenset of classes; module notes)
+    label_post      {person id: (K,) P(haplotype 1 maternal)}
+    side_coded      ids of labeled people with a free label here (dropped from the chain):
+                    configurations name their alleles by side (labels 2, 3)
+    orientation     {(mother id, father id) members: P(the graph's roles are the sexes)}
+    unconstrained   pairs of observed ids left unconstrained (design 3.4.1: kinship differs
+                    between the full pedigree and the window, or given by the caller)
+    skipped         spans [(lo, hi)] (cM) dropped as matching no state (`run_chain`): no site
+                    falls inside; stage C fills them with the single-locus readout (TM-4)
+    diagnostics     the chain's, plus 'dropped_mass' (configurations below min_weight)"""
+    chrom: str
+    degree: int
+    status: str
+    reason: str = None
+    limit: str = None
+    first_reason: str = None
+    log_z: float = float('nan')
+    log_z_const: dict = None
+    const_names: list = None
+    discarded: float = float('nan')
+    pos: np.ndarray = None
+    interval: np.ndarray = None
+    interval_start: np.ndarray = None
+    interval_end: np.ndarray = None
+    configs: list = None
+    keys: list = None
+    label_post: dict = None
+    orientation: dict = None
+    side_coded: list = field(default_factory=list)
+    unconstrained: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)
+    diagnostics: dict = field(default_factory=dict)
+    seconds: float = 0.0
+
+
+@dataclass
+class CoupleTrace:
+    """Stage B on a couple: per chromosome a `ChromTrace`; `targets` the ids of the latent
+    couple members traced; `scope` the fallback scope used."""
+    couple: int
+    targets: list
+    chroms: dict
+    scope: str
+
+    @property
+    def n_fallback(self):
+        return sum(1 for c in self.chroms.values() if c.first_reason is not None)
+
+    @property
+    def log_z(self):
+        return float(sum(c.log_z for c in self.chroms.values() if c.status == 'ok'))
+
+    def tables(self, family=None, candidate=0):
+        """The transmission map as two tables (module notes)."""
+        kid = {}
+        S = {k: [] for k in ('family', 'candidate', 'chrom', 'degree', 'pos_cm', 'start_cm',
+                             'end_cm', 'config', 'weight')}
+        C = {k: [] for k in ('config', 'cls', 'member', 'person', 'label', 'allele')}
+        for ch in self.chroms.values():
+            if ch.status != 'ok':
+                continue
+            for k in range(ch.pos.size):
+                ix, w = ch.configs[k]
+                for i, wt in zip(ix.tolist(), w.tolist()):
+                    key = ch.keys[i]
+                    c = kid.get(key)
+                    if c is None:
+                        c = kid[key] = len(kid)
+                        nal = {}
+                        for q, cls in enumerate(sorted(key)):
+                            for kind, pid, lab in cls:
+                                al = -1
+                                if kind == 'target':
+                                    al = nal.get(pid, -1) + 1
+                                    nal[pid] = al
+                                C['config'].append(c)
+                                C['cls'].append(q)
+                                C['member'].append(kind)
+                                C['person'].append(pid)
+                                C['label'].append(lab)
+                                C['allele'].append(al)
+                    S['family'].append(-1 if family is None else family)
+                    S['candidate'].append(candidate)
+                    S['chrom'].append(ch.chrom)
+                    S['degree'].append(ch.degree)
+                    S['pos_cm'].append(float(ch.pos[k]))
+                    S['start_cm'].append(float(ch.interval_start[k]))
+                    S['end_cm'].append(float(ch.interval_end[k]))
+                    S['config'].append(c)
+                    S['weight'].append(float(wt))
+        sites = {k: np.asarray(v) for k, v in S.items()}
+        configs = {k: np.asarray(v) for k, v in C.items()}
+        return sites, configs
+
+    def gaps(self, family=None, candidate=0):
+        """Spans with no configuration, as a table (family, candidate, chrom, degree, start_cm,
+        end_cm, why): 'skipped' (dropped as matching no state), or the chromosome's status
+        when it has no map ('failed', 'over_limit').  Stage C fills them from the
+        single-locus readout (design 3.4.1; TM-4)."""
+        G = {k: [] for k in ('family', 'candidate', 'chrom', 'degree', 'start_cm', 'end_cm',
+                             'why')}
+
+        def add(ch, a, b, why):
+            G['family'].append(-1 if family is None else family)
+            G['candidate'].append(candidate)
+            G['chrom'].append(ch.chrom)
+            G['degree'].append(ch.degree)
+            G['start_cm'].append(float(a))
+            G['end_cm'].append(float(b))
+            G['why'].append(why)
+        for ch in self.chroms.values():
+            if ch.status != 'ok':
+                add(ch, 0.0, float('nan'), ch.status)
+                continue
+            for a, b in ch.skipped:
+                add(ch, a, b, 'skipped')
+        return {k: np.asarray(v) for k, v in G.items()}
+
+
+def _config_key(part, cp, ids, tids, side_coded=()):
+    """A configuration key in person ids: frozenset of classes, each a sorted tuple of members
+    ('obs', person id, label) or ('target', person id, -1); label 2 + side for the people in
+    `side_coded` (dropped free labels: her graph-maternal (2) or graph-paternal (3) allele;
+    her label posterior says which haplotype that is).  A target's two alleles are not
+    told apart by side (which of her parents each came from): stage C does not need it, and
+    it is often not identifiable (module notes)."""
+    no = int(cp.observed.size)
+    lab = cp.labeled[cp.observed]
+    out = []
+    for cls in part.classes:
+        mem = []
+        for code in cls:
+            if code < 2 * no:
+                j = code // 2
+                if not lab[j]:
+                    mem.append(('obs', ids[j], -1))
+                elif ids[j] in side_coded:               # label state fixed at 0: label l
+                    mem.append(('obs', ids[j], 2 + (1 - int(code % 2))))   # holds side 1 - l
+                else:
+                    mem.append(('obs', ids[j], int(code % 2)))
+            else:
+                mem.append(('target', tids[(code - 2 * no) // 2], -1))
+        out.append(tuple(sorted(mem)))
+    return frozenset(out)
+
+
+def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unoriented=(),
+                 orientation_prior=None, **kw):
+    """Stage B on a window (`couple_window` output), per chromosome: {chrom: ChromTrace}
+    (`trace_pedigree`, whose keywords it takes).
+
+    win        dict(nodes, mother, father, genotyped, sex, targets) of `couple_window`
+    ids        (N,) person id (str) of each graph node
+    unoriented couples (graph nodes) whose orientation is not known
+    orientation_prior  {(mother node, father node): P(the roles are the sexes)}"""
+    from ._maps import LabelModel
+    labels = labels or LabelModel()
+    nodes = np.asarray(win['nodes'])
+    gid = [str(ids[v]) for v in nodes.tolist()]
+    gen = np.asarray(win['genotyped'], bool)
+    lab = np.array([gen[i] and labels.is_labeled(gid[i]) for i in range(nodes.size)], bool)
+    loc = {int(v): i for i, v in enumerate(nodes.tolist())}
+    uo = [(loc[int(a)], loc[int(b)]) for a, b in unoriented if int(a) in loc and int(b) in loc]
+    track_o = bool(uo) and (maps.sex_specific or bool(labels.origin_evidence) or
+                            bool(orientation_prior) or
+                            any(labels.prior(gid[i]) != 0.5 for i in np.flatnonzero(lab)))
+    cp = compile_pedigree(win['mother'], win['father'], genotyped=gen, labeled=lab,
+                          targets=win['targets'], sex=win['sex'], unoriented=uo,
+                          orientation='track' if track_o else 'exchangeable')
+    cpri = {}
+    for (a, b), pr in (orientation_prior or {}).items():
+        if int(a) in loc and int(b) in loc:
+            la = int(np.flatnonzero(cp.nodes == loc[int(a)])[0]) if (cp.nodes == loc[int(a)]).any() else -1
+            if la >= 0 and cp.orient_of[la] >= 0:
+                cpri[int(cp.orient_of[la])] = 1.0 - float(pr)
+    return trace_pedigree(cp, gid, segments, maps, labels, chroms=chroms,
+                          constant_prior=cpri, **kw)
+
+
+def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constant_prior=None,
+                   opts=None, tol_cm=0.0, kmax=2, edge_cm=1e-3, unconstrained=None,
+                   min_weight=1e-9, configs=True):
+    """Stage B on a compiled pedigree, per chromosome: {chrom: ChromTrace}.  No couple is
+    assumed: the observed people are the compiled pedigree's genotyped ones and the targets
+    may be empty (then configurations are the observed partition alone).  A chromosome over a
+    limit comes back with status 'over_limit' and its `limit`: the caller decides (pedigree
+    scoring compares candidates at one common cap; `trace_couple` falls back).
+
+    cp         `CompiledPedigree`
+    ids        person id (str) of each input node of the compile (`cp.nodes` indexes it)
+    segments   `SegmentIndex` (segments among the observed people; others are ignored)
+    maps       `SexMaps`;  labels: `LabelModel` (default: nobody labeled)
+    chroms     chromosomes (default every chromosome of `maps`)
+    constant_prior  {constant bit: P(bit = 1)} (orientation bits; default 1/2)
+    opts       `ChainOptions` (limits, pruning, on_contradiction)
+    tol_cm, kmax  merging of breakpoints (`build_track`)
+    edge_cm       segment ends this close to a chromosome end are moved there (`build_track`)
+    unconstrained pairs of person ids left unconstrained (`build_track`)
+    min_weight configurations below it are left out of the map (mass in the diagnostics)"""
+    import time
+    from ._maps import LabelModel
+    labels = labels or LabelModel()
+    opts = opts or ChainOptions()
+    gid = [str(x) for x in ids]
+    ids_obs = [gid[int(cp.nodes[v])] for v in cp.observed.tolist()]
+    tids = [gid[int(cp.nodes[v])] for v in cp.targets.tolist()]
+    cnames = {int(b): tuple(gid[int(cp.nodes[m])] for m in mem)
+              for mem, b in cp.orientation_groups if b >= 0}
+    out = {}
+    for ch in (maps.chroms if chroms is None else [str(c) for c in chroms]):
+        t0 = time.time()
+        L = maps.length(ch)
+        shares = people_with_segments(StateSpace(cp), ids_obs, segments, ch)
+        fixed, own = {}, []
+        for j, v in enumerate(cp.observed.tolist()):
+            b = cp.label_bit.get(v)
+            if b is None:
+                continue
+            pid = ids_obs[j]
+            o = int(cp.label_orientation.get(b, -1))
+            ev = labels.evidence(pid, ch)
+            p0 = labels.prior(pid)
+            if o < 0 and p0 in (0.0, 1.0) and not ev and not labels.has_switches(pid, ch):
+                fixed[b] = int(p0)                       # known exactly
+            elif not shares[j] and (o < 0 or (not ev and p0 == 0.5)):
+                fixed[b] = 0                             # free: dropped, side-coded
+                own.append((pid, b))
+        sp = StateSpace(cp, fixed)
+        spec = ChainSpec.build(sp, maps, ch, labels, ids_obs, const_prior=constant_prior)
+        try:
+            tr = build_track(sp, ids_obs, segments, ch, L, tol_cm=tol_cm, kmax=kmax,
+                             edge_cm=edge_cm, unconstrained=unconstrained)
+            res = run_chain(spec, tr, opts)
+        except LimitExceeded as e:
+            out[ch] = ChromTrace(chrom=ch, degree=-1, status='over_limit', limit=e.what,
+                                 reason=str(e), seconds=time.time() - t0,
+                                 diagnostics=dict(B=int(cp.B)))
+            continue
+        except ChainError as e:
+            out[ch] = ChromTrace(chrom=ch, degree=-1, status='failed', reason=str(e),
+                                 seconds=time.time() - t0, diagnostics=dict(B=int(cp.B)))
+            continue
+        ct = ChromTrace(chrom=ch, degree=-1, status='ok', log_z=res.log_z, pos=res.pos,
+                        interval=res.interval, interval_start=res.track.start[res.interval],
+                        interval_end=res.track.end[res.interval], diagnostics=dict(res.diagnostics),
+                        discarded=float(res.diagnostics['discarded']))
+        ct.const_names = [cnames.get(b, ()) for b in res.const_bits]
+        ct.skipped = list(res.diagnostics.get('skipped', []))
+        free = unconstrained_mask(sp, ids_obs, unconstrained)
+        ct.unconstrained = [(ids_obs[int(sp.pair_a[p])], ids_obs[int(sp.pair_b[p])])
+                            for p in np.flatnonzero(free).tolist()]
+        ct.diagnostics['skipped_pairs'] = [
+            (a, b, [(ids_obs[int(sp.pair_a[p])], ids_obs[int(sp.pair_b[p])]) for p in c])
+            for a, b, c in res.diagnostics.get('skipped_pairs', [])]
+        ct.diagnostics['pairs'] = int(sp.n_pairs)
+        ct.diagnostics['pairs_unconstrained'] = int(free.sum())
+        # label posteriors
+        lp = {}
+        for j, v in enumerate(cp.observed.tolist()):
+            b = cp.label_bit.get(v)
+            if b is None or b in fixed:
+                continue
+            o = int(cp.label_orientation.get(b, -1))
+            arr = np.empty(res.pos.size)
+            for k in range(res.pos.size):
+                P = res.live[k]
+                t = sp.bit(P, b)
+                if o >= 0:
+                    t = t ^ sp.bit(P, o)
+                arr[k] = float(res.post[k][t == 1].sum())
+            lp[ids_obs[j]] = arr
+        ll_own = 0.0
+        for pid, b in own:
+            arr, ll = two_state_posterior(res.pos, labels.switch_map(pid, ch, L),
+                                          labels.prior(pid), labels.evidence(pid, ch))
+            lp[pid] = arr
+            ll_own += ll
+        for j, v in enumerate(cp.observed.tolist()):
+            b = cp.label_bit.get(v)
+            if b is not None and b in fixed and ids_obs[j] not in lp:
+                lp[ids_obs[j]] = np.full(res.pos.size, float(fixed[b]))
+        ct.label_post = lp
+        ct.log_z = res.log_z + ll_own
+        ct.log_z_const = {k: v + ll_own for k, v in res.log_z_const.items()}
+        ct.orientation = {cnames[b]: 1.0 - v for b, v in res.orientation.items()}
+        side_coded = {pid for pid, _ in own}
+        ct.side_coded = sorted(side_coded)
+        if configs:
+            keys, kidx = [], {}
+            per = []
+            dropped = 0.0
+            for k in range(res.pos.size):
+                parts, _, w = sp.configurations(res.live[k], res.post[k])
+                keep = w >= min_weight
+                dropped = max(dropped, float(w[~keep].sum()))
+                ix = []
+                for p in np.flatnonzero(keep).tolist():
+                    key = _config_key(parts[p], cp, ids_obs, tids, side_coded)
+                    q = kidx.get(key)
+                    if q is None:
+                        q = kidx[key] = len(keys)
+                        keys.append(key)
+                    ix.append(q)
+                ix = np.array(ix, np.int64)
+                ww = w[keep]
+                # equal keys (exchangeable relabelings) are merged
+                if ix.size != np.unique(ix).size:
+                    u, inv = np.unique(ix, return_inverse=True)
+                    ww = np.bincount(inv.ravel(), weights=ww)
+                    ix = u
+                per.append((ix, ww))
+            ct.configs, ct.keys = per, keys
+            ct.diagnostics['dropped_mass'] = dropped
+        ct.diagnostics['B'] = int(cp.B)
+        ct.diagnostics['fixed'] = len(fixed)
+        ct.seconds = time.time() - t0
+        out[ch] = ct
+    return out
+
+
+def outside_pairs(fam, win, ids, tol=1e-9):
+    """Pairs of the window's genotyped members (as id pairs) whose kinship in the full
+    pedigree `fam` differs from their kinship in the window: their sharing may come through
+    people outside the window, so the chain leaves them unconstrained (design 3.4.1)."""
+    from .._kinship import kinship_matrix
+    nodes = np.asarray(win['nodes'])
+    g = np.flatnonzero(np.asarray(win['genotyped'], bool))
+    if g.size < 2:
+        return []
+    full = fam.kinship_matrix(nodes[g])
+    loc = kinship_matrix(np.asarray(win['mother']), np.asarray(win['father']), g)
+    a, b = np.nonzero(np.triu(np.abs(full - loc) > tol, 1))
+    return [(str(ids[int(nodes[g[i]])]), str(ids[int(nodes[g[j]])]))
+            for i, j in zip(a.tolist(), b.tolist())]
+
+
+def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3,
+                 fallback_degree=2, fallback_scope='chromosome', chroms=None,
+                 mask_outside=True, unconstrained=None, **kw):
+    """Stage B on a couple (module notes): a `CoupleTrace`, or None when the couple has no
+    window (no genotyped child, or no latent member).
+
+    fam       FamilyGraph;  couple: index into `fam.couples()`
+    segments  `SegmentIndex` of the genotyped people (ids as `ids`)
+    maps      `SexMaps`;  labels: `LabelModel`
+    ids       (N,) person id of each graph node (default: `fam.labels`, else the node index)
+    fallback_scope  'chromosome' (default, D-0086) or 'couple'
+    fallback_degree None: no fallback; chromosomes over a limit come back 'over_limit'
+    mask_outside    leave unconstrained the genotyped pairs whose kinship in `fam` differs from
+                    the window's (`outside_pairs`, design 3.4.1), recomputed per window
+    unconstrained   more pairs of person ids to leave unconstrained (e.g. pairs pedImpute
+                    reports as related at the degree level only)
+    other keywords: `trace_window` / `trace_pedigree` (unoriented, orientation_prior, opts,
+    tol_cm, kmax, edge_cm, min_weight, configs)"""
+    if fallback_scope not in ('chromosome', 'couple'):
+        raise ValueError("fallback_scope must be 'chromosome' or 'couple'")
+    if ids is None:
+        lb = getattr(fam, 'labels', None)
+        ids = np.asarray(lb).astype(str) if lb is not None else np.arange(fam.n_nodes).astype(str)
+    chs = maps.chroms if chroms is None else [str(c) for c in chroms]
+    w = couple_window(fam, couple, degree)
+    if w is None:
+        return None
+    tids = [str(ids[int(w['nodes'][t])]) for t in np.asarray(w['targets']).tolist()]
+    extra = [tuple(map(str, x)) for x in (unconstrained or [])]
+
+    def mask(win):
+        return (outside_pairs(fam, win, ids) if mask_outside else []) + extra
+    first = trace_window(w, ids, segments, maps, labels, chroms=chs, unconstrained=mask(w), **kw)
+    over = [c for c in chs if first[c].status == 'over_limit']
+    out = {}
+    for c in chs:
+        first[c].degree = int(degree)
+        out[c] = first[c]
+    redo = over if fallback_scope == 'chromosome' else (chs if over else [])
+    if redo and fallback_degree is not None:
+        w2 = couple_window(fam, couple, fallback_degree)
+        second = trace_window(w2, ids, segments, maps, labels, chroms=redo,
+                              unconstrained=mask(w2), **kw) if w2 else {}
+        for c in redo:
+            why = first[c].limit if first[c].status == 'over_limit' else 'scope'
+            r = second.get(c)
+            if r is None:
+                r = ChromTrace(chrom=c, degree=int(fallback_degree), status='failed',
+                               reason='no window')
+            r.degree = int(fallback_degree)
+            r.first_reason = why
+            if r.status == 'over_limit':
+                r.status = 'failed'
+                r.reason = 'over the limit at the fallback cap too: ' + str(r.reason)
+            out[c] = r
+    return CoupleTrace(int(couple), tids, {c: out[c] for c in chs}, fallback_scope)

@@ -42,7 +42,17 @@ the source's detection limit for degrees 4 to 6 (exact segments of at least 3 cM
 fourth- and fifth-degree relatives; KING `--degree 4` stops at the fourth); degrees 1 to 3 are
 found by every source.
 
-Public names: DensityResult, density, degrees_from_kinship, BANDS.
+**R3 is the headline** (user decision 2026-12-07): the one number that says how dense a
+cohort is, reported first in the logs and outputs of layer 3 (`dense.DenseLayer3.density`,
+`outputs.assemble`'s diagnostics).  A cohort is *sparse* below `SPARSE_R3` = 1 and *dense*
+above `DENSE_R3` = 2; in between the sample percolates (the giant family appears), the
+*intermediate* regime (`regime`).  In the simulations, all ages sampled give $R_3 \approx 23 f$
+at sampling fraction $f$; UK Biobank (0.44) and All of Us (about 0.3) are sparse, FinnGen
+release 5 sits at the threshold, the Estonian Biobank is dense
+(notes/fam_impute/pedImpute_density.md).
+
+Public names: DensityResult, density, degrees_from_kinship, regime, BANDS, SPARSE_R3,
+DENSE_R3.
 """
 from dataclasses import dataclass, field
 
@@ -52,11 +62,22 @@ from scipy.sparse import csgraph
 
 from . import types as T
 
-__all__ = ['DensityResult', 'density', 'degrees_from_kinship', 'BANDS']
+__all__ = ['DensityResult', 'density', 'degrees_from_kinship', 'regime', 'BANDS',
+           'SPARSE_R3', 'DENSE_R3']
 
 #: Degree bands of the relative counts: label -> (lowest, highest degree).
 BANDS = {'0': (0, 0), '1': (1, 1), '2-3': (2, 3), '4-6': (4, 6)}
 QUANTILES = (0.5, 0.9, 0.99)
+#: R3 below this: a sparse cohort; above DENSE_R3: a dense one (module notes).
+SPARSE_R3 = 1.0
+DENSE_R3 = 2.0
+
+
+def regime(r3):
+    """'sparse' (R3 below `SPARSE_R3`), 'dense' (above `DENSE_R3`) or 'intermediate' (the
+    percolation range in between)."""
+    r3 = float(r3)
+    return 'sparse' if r3 < SPARSE_R3 else ('dense' if r3 > DENSE_R3 else 'intermediate')
 
 
 def degrees_from_kinship(phi):
@@ -110,7 +131,8 @@ class DensityResult:
     def summary(self):
         """The measures as a dict of aggregates (no individual-level values)."""
         n = max(self.n, 1)
-        out = {'n': int(self.n), 'R3': self.R3, 'giant_family_fraction': self.giant,
+        out = {'R3': self.R3, 'regime': regime(self.R3), 'n': int(self.n),
+               'giant_family_fraction': self.giant,
                'params': dict(self.params), 'relatives': {}}
         for b, c in self.counts.items():
             out['relatives'][b] = _dist(c)
@@ -137,11 +159,12 @@ class DensityResult:
         return out
 
     def headline(self):
-        """The few numbers that place a cohort: R3, the fraction with any relative through
-        the third degree, mean K, the giant family's fraction, the fraction in a family of at
-        least 10, and (with blocks) the largest block."""
+        """The few numbers that place a cohort: R3 (the headline) and its `regime`, the
+        fraction with any relative through the third degree, mean K, the giant family's
+        fraction, the fraction in a family of at least 10, and (with blocks) the largest
+        block."""
         s = self.summary()
-        h = {'n': s['n'], 'R3': s['R3'], 'any_1_3': s['relatives']['1-3']['any'],
+        h = {'R3': s['R3'], 'regime': regime(s['R3']), 'n': s['n'], 'any_1_3': s['relatives']['1-3']['any'],
              'any_1_2': s['relatives'].get('1-2', {}).get('any'),
              'R1': s['relatives']['1']['mean'], 'R2_3': s['relatives']['2-3']['mean'],
              'R4_6': s['relatives']['4-6']['mean'], 'K': s['kin_mass']['mean'],
@@ -251,7 +274,8 @@ def density(pairs, universe=None, *, degree=None, kinship=None, max_degree=6, fa
         r1, r2 = np.asarray(d.row1, np.int64), np.asarray(d.row2, np.int64)
         n = int(universe) if isinstance(universe, (int, np.integer)) else int(d.n_people)
         dp, labels = res.degree_probs()
-        top = np.array([int(x) if x != 'UN' else -1 for x in labels])[dp.argmax(axis=1)]
+        # 'UN' and the distant class 'DS' (beyond the explicit degrees) are not counted
+        top = np.array([int(x) if x.isdigit() else -1 for x in labels])[dp.argmax(axis=1)]
         phi = res.post @ np.array([T.kinship(c) if T.degree(c) is not None else 0.0
                                    for c in res.codes])
         deg, src = top, 'layer1_map_degree'

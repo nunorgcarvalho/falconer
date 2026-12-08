@@ -148,8 +148,17 @@ The terms are computed by multiway; this module only decides when to call them.
 pedigree enumerated and re-scored with the same candidates; `check_multiway.py` does the same
 on the enumerable blocks of simulated cohorts.
 
+**The reported pair marginals are floored** (user decision 2026-12-07; checkpoint 2):
+$(1 - \varepsilon) P_3 + \varepsilon P_1$ with $P_3$ the pedigree marginal, $P_1$ the
+layer-1 posterior and $\varepsilon$ = `DEFAULT_FLOOR` = 0.5 (`floor_posterior`,
+`Layer3.floored_post`), which guards against layer 3's overconfidence (windows of the dense
+driver most of all).  `Layer3.pairs_table` reports the floored value as `p` and keeps the
+unfloored marginal as `p_layer3`; `Layer3.post` stays unfloored.  The moment tables
+(`outputs`) are averages over the kept pedigrees and are not floored.
+
 Public names: Layer3, BlockResult, Hypothesis, infer_pedigrees, search_block,
-enumerate_block, DEFAULT_DELTA, DEFAULT_BEAM, DEFAULT_EPS_CAND.
+enumerate_block, floor_posterior, DEFAULT_DELTA, DEFAULT_BEAM, DEFAULT_EPS_CAND,
+DEFAULT_FLOOR.
 """
 import heapq
 import itertools
@@ -167,12 +176,15 @@ from . import slots as Sl
 from . import types as T
 
 __all__ = ['Layer3', 'BlockResult', 'Hypothesis', 'infer_pedigrees', 'search_block',
-           'enumerate_block', 'DEFAULT_DELTA', 'DEFAULT_BEAM', 'DEFAULT_EPS_CAND']
+           'enumerate_block', 'floor_posterior', 'DEFAULT_DELTA', 'DEFAULT_BEAM',
+           'DEFAULT_EPS_CAND', 'DEFAULT_FLOOR']
 
 DEFAULT_DELTA = math.log(1000.0)
 DEFAULT_BEAM = 2000
 DEFAULT_EPS_CAND = 1e-3
 DEFAULT_MAX_EXPAND = 200000
+#: Weight of layer 1 in the reported pair marginals (module notes, `floor_posterior`).
+DEFAULT_FLOOR = 0.5
 CAND_FLOOR = 1e-8           # candidate types of a candidate's degree need this layer-1 mass
 MAX_IMAGE_GROUPS = 6        # a state is expanded from at most 2**6 of its mirror images
 _UN, _CX = T.UNRELATED, T.COMPLEX
@@ -1740,9 +1752,22 @@ def _replay(M, H, types, roots):
 
 # ---- the whole cohort ----------------------------------------------------------------------
 
+def floor_posterior(P3, P1, eps=DEFAULT_FLOOR):
+    """The floored pair posterior (1 - eps) P3 + eps P1 (module notes): P3 the layer-3
+    marginals, P1 the layer-1 posterior, eps in [0, 1] (0: P3 unchanged)."""
+    eps = float(eps)
+    if not 0.0 <= eps <= 1.0:
+        raise ValueError('the floor must be in [0, 1]')
+    P3 = np.asarray(P3, float)
+    if eps == 0.0:
+        return P3
+    return (1.0 - eps) * P3 + eps * np.asarray(P1, float)
+
+
 @dataclass
 class Layer3:
-    """Output of `infer_pedigrees`.
+    """Output of `infer_pedigrees` (and of the default layer 3,
+    `multiway.infer_pedigrees`).
 
     blocks      {block id: BlockResult} for the searched blocks
     post        (m, K) pair posteriors over `PairResult.codes`: the pedigree marginals for
@@ -1777,24 +1802,33 @@ class Layer3:
         t = dict(t, n_pedigrees=npd, entropy=ent)
         return S.validate_table('components', t)
 
-    def pairs_table(self, min_p=0.01):
-        """The schema 'pairs' table: `p` the pedigree marginal, `p_pairwise` layer 1."""
+    def floored_post(self, eps=DEFAULT_FLOOR):
+        """(m, K) the reported pair posteriors: `floor_posterior` of `post` and layer 1."""
+        return floor_posterior(self.post, self._res.post, eps)
+
+    def pairs_table(self, min_p=0.01, floor=DEFAULT_FLOOR):
+        """The schema 'pairs' table: `p` the reported (floored) marginal, `p_layer3` the
+        unfloored pedigree marginal, `p_pairwise` layer 1.  `floor` 0 reports the unfloored
+        marginal as `p`.  Rows are the types with at least `min_p` in layer 3 or layer 1, and
+        one 'other' row per pair."""
         res = self._res
-        P, P1 = self.post, res.post
-        keep = (P >= min_p) | (P1 >= min_p)
+        P3, P1 = self.post, res.post
+        P = floor_posterior(P3, P1, floor)
+        keep = (P3 >= min_p) | (P1 >= min_p)
         r, c = np.nonzero(keep)
-        rest = 1.0 - np.bincount(r, weights=P[r, c], minlength=P.shape[0])
-        rest1 = 1.0 - np.bincount(r, weights=P1[r, c], minlength=P.shape[0])
         m = P.shape[0]
+
+        def col(X):
+            rest = 1.0 - np.bincount(r, weights=X[r, c], minlength=m)
+            return np.r_[X[r, c], np.maximum(rest, 0.0)]
         rr = np.r_[r, np.arange(m)]
         ty = np.r_[np.array(res.codes, dtype=object)[c], np.full(m, S.OTHER, dtype=object)]
-        pp = np.r_[P[r, c], np.maximum(rest, 0.0)]
-        p1 = np.r_[P1[r, c], np.maximum(rest1, 0.0)]
         order = np.lexsort((np.r_[c, np.full(m, len(res.codes))], rr))
         d = res.data
         t = {'id1': d.id1[rr][order], 'id2': d.id2[rr][order], 'type': ty[order].astype(str),
-             'orientation': np.full(order.size, ''), 'p': np.clip(pp[order], 0, 1),
-             'p_pairwise': np.clip(p1[order], 0, 1)}
+             'orientation': np.full(order.size, ''), 'p': np.clip(col(P)[order], 0, 1),
+             'p_layer3': np.clip(col(P3)[order], 0, 1),
+             'p_pairwise': np.clip(col(P1)[order], 0, 1)}
         return S.validate_table('pairs', t)
 
     def summary(self):

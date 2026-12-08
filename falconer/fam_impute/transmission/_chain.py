@@ -66,7 +66,7 @@ from scipy.sparse.linalg import expm_multiply
 
 from ._compile import KIND_MEIOSIS
 from ._states import LimitExceeded
-from ._track import WINDOW
+from ._track import WINDOW, RESTART
 
 __all__ = ['ChainOptions', 'ChainSpec', 'ChainResult', 'run_chain', 'two_state_posterior',
            'ChainError']
@@ -89,7 +89,8 @@ class ChainOptions:
     knot_cm     largest distance between sites inside an interval
     dense_max   live sets up to this size use a dense matrix exponential
     closure_cap a closure larger than this many states stops the chain ('live')
-    on_contradiction  'restart' (default, design 3.4) or 'fail' (raise `ChainError`)"""
+    on_contradiction  'restart' (default, design 3.4) or 'fail' (raise `ChainError`)
+    root        force the root interval (tests: the result does not depend on it)"""
     max_live: int = 10000
     max_steps: int = 5_000_000
     prune: float = 1e-6
@@ -99,6 +100,7 @@ class ChainOptions:
     dense_max: int = 300
     closure_cap: int = 100000
     on_contradiction: str = 'restart'
+    root: int = None
 
 
 @dataclass
@@ -213,12 +215,17 @@ class ChainResult:
     log_z_const  {values of the constant bits (tuple, in `const_bits` order): log Z_H given
                  them} (one entry, key (), without constant bits)
     const_bits   the constant bits
-    pos          (K,) site positions (cM); interval (K,) their intervals
+    pos          (K,) site positions (cM); interval (K,) their intervals, in `track`
+    track        the track the sites refer to: the input, or the input without the intervals
+                 no state can explain (`run_chain`)
     live, post   per site: the live states (packed) and their posterior weights
     orientation  {orientation bit: P(bit = 1)}
     diagnostics  dict: root, root_size, candidates, steps, max_live, discarded, restarts,
-                 restart_pos [(lo, hi)], restart_skipped_cm, states (sum of live sizes over
-                 sites), limits (max_live, max_steps, prune)"""
+                 restart_pos [(lo, hi)], restart_skipped_cm, skipped [(lo, hi)] (spans
+                 dropped as impossible), skipped_cm, skipped_pairs [(start, end, pairs)]
+                 (for up to 20 impossible intervals, the pairs whose observation alone makes
+                 them impossible), states (sum of live sizes over sites),
+                 limits (max_live, max_steps, prune)"""
     log_z: float
     pos: np.ndarray
     interval: np.ndarray
@@ -228,6 +235,7 @@ class ChainResult:
     diagnostics: dict
     log_z_const: dict = None
     const_bits: list = None
+    track: object = None
 
 
 def two_state_posterior(pos, switch_map, prior, evidence):
@@ -322,6 +330,60 @@ class _Sparse(_Op):
 
     def restrict(self, kept):
         self.kept = self.kept[kept]
+
+
+class _Window(_Op):
+    """A merged window: the product over the active events e of F_e = (1 - p_e) I + p_e X_e
+    (X_e flips event e's bits; Haldane p_e from the window's length on e's map), keeping at most
+    kmax events in all when kmax >= 0.  The F_e commute and are symmetric (an event never flips
+    an orientation bit, so p_e(s) = p_e(s ^ mask_e)), so fwd and back are the same expansion run
+    from either end.  Vectors are pushed through the events one at a time over (state, count)
+    entries, so no (source, state) table is formed; the entries are capped at `cap`."""
+
+    def __init__(self, runner, src, lens, act, kmax, dst, cap):
+        self.r, self.src, self.lens, self.act = runner, src, lens, act
+        self.kmax, self.dst, self.cap = kmax, dst, cap
+
+    def push(self, S, w):
+        """(states, weights) after the events, from (states, weights) before them."""
+        sp, kmax = self.r.sp, self.kmax
+        c = np.zeros(S.shape[0], np.int64)
+        for e in self.act:
+            p = 0.5 * (1.0 - np.exp(-2.0 * self.lens[self.r._mapidx(S)[:, e]]))
+            go = p > 0
+            if kmax >= 0:
+                go &= c < kmax
+            S = np.concatenate([S, S[go] ^ sp.event_masks[e]])
+            w = np.concatenate([w * (1.0 - p), w[go] * p[go]])
+            c = np.concatenate([c, c[go] + 1])
+            if kmax >= 0:
+                key = np.concatenate([S, c.astype('<i8').view(np.uint8).reshape(-1, 8)], axis=1)
+            else:
+                key = S
+            kk = np.ascontiguousarray(key).view(np.dtype((np.void, key.shape[1]))).ravel()
+            _, first, inv = np.unique(kk, return_index=True, return_inverse=True)
+            w = np.bincount(inv.ravel(), weights=w, minlength=first.size)
+            S, c = S[first], c[first]
+            if S.shape[0] > self.cap:
+                raise LimitExceeded('live', 'window expansion')
+        return S, w
+
+    def _to(self, S, w, target):
+        U, inv = self.r.sp.unique(S)
+        wu = np.bincount(inv, weights=w, minlength=U.shape[0])
+        out = np.zeros(target.shape[0])
+        i = self.r.sp.lookup(U, target)
+        out[i >= 0] = wu[i[i >= 0]]
+        return out
+
+    def fwd(self, v):
+        return self._to(*self.push(self.src, np.asarray(v, float)), self.dst)
+
+    def back(self, v):
+        return self._to(*self.push(self.dst, np.asarray(v, float)), self.src)
+
+    def restrict(self, kept):
+        self.dst = self.dst[kept]
 
 
 class _Restart(_Op):
@@ -450,8 +512,13 @@ class _Runner:
         vals = np.concatenate(vals + [-ell.sum(axis=1)])
         A = sps.csr_matrix((vals, (rows, cols)), shape=(n, n))
         src_idx = sp.lookup(S, src)
+        if not np.isfinite(vals).all():
+            raise ChainError('non-finite map length between %.6g and %.6g cM'
+                             % (self.pos[k], self.pos[k + 1]))
         if n <= self.o.dense_max:
-            w, V = scipy.linalg.eigh(A.toarray())
+            # numpy's eigh (LAPACK syevd): scipy's default driver (syevr) has failed with
+            # "Internal Error" on some valid symmetric generators here
+            w, V = np.linalg.eigh(A.toarray())
             Ex = (V * np.exp(w)) @ V.T
             np.maximum(Ex, 0.0, out=Ex)
             op = _Dense(Ex, src_idx)
@@ -488,43 +555,16 @@ class _Runner:
         """A merged window [lo, hi]: up to kmax events (Haldane probabilities)."""
         sp = self.sp
         lens = np.array([(m.at(hi) - m.at(lo)) / 100.0 for m in self.spec.maps])
-        act = self._active(lens)
-        n0 = src.shape[0]
-        ent_s = src.copy()
-        ent_i = np.arange(n0)
-        ent_c = np.zeros(n0, np.int64)
-        ent_w = np.ones(n0)
-        mi_all = self._mapidx(src)
-        for e in act.tolist():
-            p = 0.5 * (1.0 - np.exp(-2.0 * lens[mi_all[ent_i, e]]))
-            stay_w = ent_w * (1.0 - p)
-            go = (ent_c < kmax) if kmax >= 0 else np.ones(ent_c.size, bool)
-            go &= p > 0
-            ent_s = np.concatenate([ent_s, ent_s[go] ^ sp.event_masks[e]])
-            ent_i = np.concatenate([ent_i, ent_i[go]])
-            ent_c = np.concatenate([ent_c, ent_c[go] + 1])
-            ent_w = np.concatenate([stay_w, ent_w[go] * p[go]])
-            # merge equal (source, state, count) entries
-            key = np.concatenate([ent_s, ent_i.astype('<i8').view(np.uint8).reshape(-1, 8),
-                                  (ent_c if kmax >= 0 else 0 * ent_c).astype('<i8')
-                                  .view(np.uint8).reshape(-1, 8)], axis=1)
-            kk = np.ascontiguousarray(key).view(np.dtype((np.void, key.shape[1]))).ravel()
-            _, first, inv = np.unique(kk, return_index=True, return_inverse=True)
-            inv = inv.ravel()
-            ent_w = np.bincount(inv, weights=ent_w, minlength=first.size)
-            ent_s, ent_i, ent_c = ent_s[first], ent_i[first], ent_c[first]
-            if ent_s.shape[0] > self.o.closure_cap:
-                raise LimitExceeded('live', 'window expansion')
-        U, inv = sp.unique(ent_s)
+        act = self._active(lens).tolist()
+        op = _Window(self, src, lens, act, kmax, None, self.o.closure_cap)
+        S, _ = op.push(src, np.ones(src.shape[0]))
+        U, _ = sp.unique(S)
         self._count(U.shape[0])
         ok = sp.consistent(U, self.track.codes[j_next])
         if not ok.any():
             return None
-        newi = np.cumsum(ok) - 1
-        m = ok[inv]
-        M = sps.csr_matrix((ent_w[m], (ent_i[m], newi[inv[m]])), shape=(n0, int(ok.sum())))
-        op = _Mat(M)
-        return op, U[ok], np.maximum(op.fwd(alpha), 0.0)
+        op.dst = U[ok]
+        return op, op.dst, np.maximum(op.fwd(alpha), 0.0)
 
     def _restart(self, src, j_next, where=None):
         if self.o.on_contradiction == 'fail':
@@ -551,6 +591,9 @@ class _Runner:
         j = int(self.itv[lo_k])                       # transition j -> j+1
         jn = int(self.itv[kn])
         tr = self.track
+        if tr.kind[j] == RESTART:
+            op, P = self._restart(src, jn, (float(tr.lo[j]), float(tr.hi[j])))
+            return op, P, op.fwd(alpha)
         if tr.kind[j] == WINDOW:
             r = self._window(k, src, alpha, jn, tr.lo[j], tr.hi[j], int(tr.kmax[j]))
         else:
@@ -649,7 +692,7 @@ class _Runner:
         tr, o, sp = self.track, self.o, self.sp
         # the root: the smallest compatible set among the intervals with most active segments
         order = np.lexsort((-(tr.end - tr.start), -tr.n_active))
-        cands = order[:max(1, o.n_start)].tolist()
+        cands = order[:max(1, o.n_start)].tolist() if o.root is None else [int(o.root)]
         best = None
         tried = []
         for j in cands:
@@ -717,8 +760,55 @@ class _Runner:
                            list(self.const))
 
 
+def impossible_intervals(sp, track, max_steps=500_000):
+    """(J,) bool: intervals whose observation no state matches (the search for one state ends
+    empty; a search stopped by `max_steps` counts as possible), and the search steps."""
+    bad = np.zeros(track.J, bool)
+    steps = 0
+    for j in range(track.J):
+        P, st, stopped = sp.start(track.codes[j], cap=1, max_steps=max_steps)
+        steps += int(st)
+        bad[j] = P.shape[0] == 0 and stopped is None
+    return bad, steps
+
+
 def run_chain(spec, track, opts=None):
-    """Run the chain of one chromosome (module notes): a `ChainResult`.  Raises
-    `LimitExceeded` when a limit is reached and `ChainError` when an observation is
-    impossible."""
-    return _Runner(spec, track, opts or ChainOptions()).run()
+    """Run the chain of one chromosome (module notes): a `ChainResult`.
+
+    An interval whose observation no state matches (segments the window's pedigree cannot
+    explain: relatedness through people outside the window, or contradictory calls) cannot be
+    restarted into.  With on_contradiction='restart' such intervals are dropped: the chain
+    restarts at the next interval it can explain, the dropped spans are reported (diagnostics
+    'skipped', 'skipped_cm', and in 'restart_pos' with their length), and the sites refer to
+    the reduced track (`ChainResult.track`).  With 'fail' they raise `ChainError`.  Raises
+    `LimitExceeded` when a limit is reached."""
+    opts = opts or ChainOptions()
+    ms = max(1, min(opts.start_steps, opts.max_steps))
+    bad, st = impossible_intervals(spec.sp, track, ms)
+    spans = []
+    culprits = []
+    for j in np.flatnonzero(bad)[:20].tolist():
+        # pairs whose observation alone makes the interval impossible
+        c = []
+        for p in np.flatnonzero(track.codes[j] >= 0).tolist():
+            codes = track.codes[j].copy()
+            codes[p] = -1
+            P, s_, stopped = spec.sp.start(codes, cap=1, max_steps=ms)
+            st += int(s_)
+            if P.shape[0] or stopped is not None:
+                c.append(int(p))
+        culprits.append((float(track.start[j]), float(track.end[j]), c))
+    if bad.any():
+        if opts.on_contradiction == 'fail':
+            raise ChainError('%d of %d intervals match no state' % (int(bad.sum()), track.J))
+        if bad.all():
+            raise ChainError('no interval matches any state')
+        track, spans = track.drop(bad)
+    r = _Runner(spec, track, opts)
+    r.steps = int(st)
+    res = r.run()
+    res.track = track
+    res.diagnostics['skipped'] = spans
+    res.diagnostics['skipped_pairs'] = culprits
+    res.diagnostics['skipped_cm'] = float(sum(h - l for l, h in spans))
+    return res

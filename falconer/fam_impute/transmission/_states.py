@@ -188,7 +188,7 @@ class StateSpace:
 
     def consistent(self, packed, codes, chunk=20000):
         """(k,) bool: states whose pair codes equal `codes` (n_pairs,), checked pair by pair
-        on the rows still alive."""
+        on the rows still alive; a negative code leaves its pair unconstrained."""
         codes = np.asarray(codes, dtype=np.int8)
         k = packed.shape[0]
         ok = np.zeros(k, dtype=bool)
@@ -199,6 +199,7 @@ class StateSpace:
             return ok
         # pairs that reject most first: pairs sharing something are rarer
         order = np.argsort(codes == 0, kind='stable')
+        order = order[codes[order] >= 0]
         for a in range(0, k, chunk):
             P = packed[a:a + chunk]
             H = self.observed_ids(P)

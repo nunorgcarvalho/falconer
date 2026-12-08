@@ -147,7 +147,9 @@ class Partition:
 class PairObservation:
     """The pairwise IBD summary of the observed people (module notes).
 
-    codes     tuple, one code per pair (a, b), a < b, in the order of `CompiledPedigree.pair_index`
+    codes     tuple, one code per pair (a, b), a < b, in the order of `CompiledPedigree.pair_index`;
+              a negative code leaves the pair unconstrained (TM-2: a pair whose sharing comes
+              through people outside the window)
     self_ibd  tuple of 0/1 per observed person (her two alleles IBD), or None: not observed"""
     codes: tuple
     self_ibd: tuple = None
@@ -811,12 +813,15 @@ class CompiledPedigree:
                 ok = True
                 for jb, lb in before[v]:
                     if jb < j:
-                        if _pair_code(ids[jb], lb, h, lv) != exp_l[jb][j]:
+                        e = exp_l[jb][j]
+                        if e >= 0 and _pair_code(ids[jb], lb, h, lv) != e:
                             ok = False
                             break
-                    elif _pair_code(h, lv, ids[jb], lb) != exp_l[j][jb]:
-                        ok = False
-                        break
+                    else:
+                        e = exp_l[j][jb]
+                        if e >= 0 and _pair_code(h, lv, ids[jb], lb) != e:
+                            ok = False
+                            break
                 if not ok:
                     continue
                 ids[j] = h

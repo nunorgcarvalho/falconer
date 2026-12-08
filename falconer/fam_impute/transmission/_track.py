@@ -20,15 +20,23 @@ is label $h$, label 0 being "haplotype 1"):
     haplotype $x$ (distinct haplotypes of $b$, or segments when $b$'s are unknown);
   * neither: the IBD count, the largest one-to-one matching of the active haplotype pairs for
     phased segments, or the sum of `ibd_type` (1 or 2) for unphased ones, at most 2.
+Segment ends within `edge_cm` (default 0.001 cM) of the chromosome's ends are moved to them:
+segment callers report a segment as far as the first or last marker, and the map may run a
+little beyond, which would leave a sliver where nobody shares, which no pedigree with a
+parent-child pair can explain.  Keep it small: a larger value moves real segment ends near a
+chromosome end and creates such contradictions instead.
+A pair may be left **unconstrained** (code -1; `unconstrained`): any state matches it.  This is
+for a pair whose sharing comes through a path outside the window (open design point T6), so that
+the pair is excluded rather than whole intervals dropped (`run_chain`).
 `Track.manual` builds a track from given intervals (tests, and the prototype's loci).
 """
 from dataclasses import dataclass
 
 import numpy as np
 
-__all__ = ['Track', 'build_track']
+__all__ = ['Track', 'build_track', 'unconstrained_mask', 'POINT', 'WINDOW', 'RESTART']
 
-POINT, WINDOW = 0, 1
+POINT, WINDOW, RESTART = 0, 1, 2
 
 
 @dataclass
@@ -39,7 +47,8 @@ class Track:
     length   sex-averaged length (cM)
     start, end   (J,) interval bounds (cM)
     codes    (J, n_pairs) int8 pair codes of each interval
-    kind     (J-1,) POINT or WINDOW: the transition from interval j to j+1
+    kind     (J-1,) POINT, WINDOW or RESTART: the transition from interval j to j+1 (RESTART:
+             intervals between them were dropped as impossible, `drop`)
     lo, hi   (J-1,) its position (lo == hi for a point)
     kmax     (J-1,) most events in a window (-1: no limit, exact)
     n_active (J,) active segments per interval (to choose the start)
@@ -59,6 +68,37 @@ class Track:
     @property
     def J(self):
         return int(self.start.size)
+
+    def drop(self, bad):
+        """The track without the intervals marked in `bad` ((J,) bool), and the dropped spans
+        [(lo, hi)].  Where kept intervals are separated by dropped ones, the transition becomes
+        a RESTART over the gap (from the end of the one to the start of the other)."""
+        bad = np.asarray(bad, bool)
+        keep = np.flatnonzero(~bad)
+        if keep.size == 0:
+            raise ValueError('every interval dropped')
+        spans = []
+        j = 0
+        while j < self.J:
+            if bad[j]:
+                i = j
+                while j < self.J and bad[j]:
+                    j += 1
+                spans.append((float(self.start[i]), float(self.end[j - 1])))
+            else:
+                j += 1
+        kind, lo, hi, km = [], [], [], []
+        for a, b in zip(keep[:-1], keep[1:]):
+            if b == a + 1:
+                kind.append(self.kind[a]), lo.append(self.lo[a]), hi.append(self.hi[a])
+                km.append(self.kmax[a])
+            else:
+                kind.append(RESTART), lo.append(self.end[a]), hi.append(self.start[b])
+                km.append(-1)
+        tr = Track(self.chrom, self.length, self.start[keep], self.end[keep], self.codes[keep],
+                   np.array(kind, np.int8), np.array(lo, float), np.array(hi, float),
+                   np.array(km, np.int64), self.n_active[keep], self.tol_cm)
+        return tr, spans
 
     @classmethod
     def manual(cls, chrom, starts, ends, codes, kind=None, kmax=None, n_active=None):
@@ -115,7 +155,8 @@ def _codes_for_pair(kind, s, e, ha, hb, ty, mids):
     return np.minimum(2, (act * ty[:, None]).sum(axis=0))
 
 
-def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2):
+def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2, edge_cm=1e-3,
+                unconstrained=None):
     """The `Track` of a chromosome (module notes).
 
     sp        `StateSpace` of the window (its observed people and pair order)
@@ -124,21 +165,27 @@ def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2):
     chrom     chromosome name (as in `segments.chroms`)
     length    the chromosome's sex-averaged length (cM)
     tol_cm    breakpoints closer than this are merged into a window
-    kmax      most events in a merged window"""
+    kmax      most events in a merged window
+    edge_cm   segment ends this close to 0 or `length` are moved there
+    unconstrained  pairs left unconstrained (code -1 on the whole chromosome): a (n_pairs,) bool
+              mask, or pairs of person ids (any order); their segments add no breakpoints"""
     chrom = str(chrom)
     L = float(length)
     cc = np.flatnonzero(np.asarray(segments.chroms).astype(str) == chrom)
     code = int(cc[0]) if cc.size else -1
+    free = unconstrained_mask(sp, ids, unconstrained)
     per = []
     for p in range(sp.n_pairs):
         a, b = int(sp.pair_a[p]), int(sp.pair_b[p])
-        if code < 0:
+        if code < 0 or free[p]:
             continue
         ps = segments.pair(ids[a], ids[b])
         m = ps.chrom == code
         if not m.any():
             continue
         s, e = np.clip(ps.start[m], 0, L), np.clip(ps.end[m], 0, L)
+        s = np.where(s < edge_cm, 0.0, s)
+        e = np.where(e > L - edge_cm, L, e)
         ok = e > s
         if not ok.any():
             continue
@@ -170,7 +217,22 @@ def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2):
     for p, s, e, ha, hb, ty in per:
         codes[:, p] = _codes_for_pair(int(sp.pair_kind[p]), s, e, ha, hb, ty, mids)
         nact += ((s[:, None] <= mids[None, :]) & (mids[None, :] < e[:, None])).sum(axis=0)
+    codes[:, free] = -1
     return Track(chrom, L, st, en, codes, kind, lo, hi, km, nact, float(tol_cm))
+
+
+def unconstrained_mask(sp, ids, unconstrained):
+    """(n_pairs,) bool from `build_track`'s `unconstrained` argument."""
+    if unconstrained is None:
+        return np.zeros(sp.n_pairs, bool)
+    u = np.asarray(unconstrained) if not isinstance(unconstrained, (set, frozenset)) else None
+    if u is not None and u.dtype == bool:
+        if u.shape != (sp.n_pairs,):
+            raise ValueError('unconstrained mask must have one entry per pair')
+        return u.copy()
+    want = {frozenset((str(x), str(y))) for x, y in unconstrained}
+    return np.array([frozenset((str(ids[int(sp.pair_a[p])]), str(ids[int(sp.pair_b[p])]))) in want
+                     for p in range(sp.n_pairs)], bool)
 
 
 def people_with_segments(sp, ids, segments, chrom):

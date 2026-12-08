@@ -1,0 +1,821 @@
+r"""Family-based GWAS of direct genetic effects: the designs compared by Guan et al. (2025, Nat
+Genet 57:1044, "Family-based genome-wide association study designs for increased power and
+robustness") in one entry point, on observed or imputed parental genotypes.
+
+    from falconer import fgwas
+    r = fgwas.fit(G, y, X, design='unified', mother=Gm, father=Gf, family=sibship)
+    r.beta, r.se, r.z, r.p            # (m,) direct effect (population effect for 'population')
+    r.alpha, r.se_alpha               # average non-transmitted coefficient (Model 1)
+    r.beta_population                 # delta + alpha: the population effect (Guan et al.)
+    r.neff                            # trio-equivalent effective sample size per SNP
+    fgwas.relative_neff(r_sibdiff, r) # Guan et al.'s relative effective sample size
+    fgwas.bias_summary(r.beta, r.se)  # mean Z^2 and the nonsampling variance (their Eq. 2)
+
+How this relates to the other GWAS code.  `falconer.gwas.assoc` is the fast per-SNP OLS of
+three designs (population, sib_difference with family fixed effects, trio with observed parents)
+on packed genotypes, many phenotypes in one pass, reproducing popstatgensim's native GWAS;
+popstatgensim's `cohort/gwas.py` (`gwas_arrays`, `TrioSumStats`) runs it as its default backend.
+This module is the family-GWAS layer on top: imputed parents, singletons, the sibship variance
+component, and the group-wise NT and robust estimators, one phenotype per call, decoding blocks
+of SNPs in NumPy.  It does not repeat `gwas.assoc`'s kernel; with observed parents, no sibship
+component and no covariates other than the intercept, design 'trio' gives `gwas.assoc`'s trio
+estimates (the standard errors differ only through the residual variance: fixed from the null
+model here, per SNP there).
+
+Model
+-----
+Every design is generalized least squares of the phenotype on a few genotype regressors per SNP
+plus the covariates (intercept implied), with the phenotype covariance of the null model
+
+    V = sigma2_e I + sigma2_s Z Z'          Z: sibship indicators (`family` labels)
+
+(the sibship component of Young et al. 2022 and Guan et al. 2025, without their sparse GRM).
+`varcomp='sibship'` estimates (sigma2_s, sigma2_e) by REML on the null model (covariates only)
+over the design's individuals; 'ols' sets sigma2_s = 0 (sigma2_e: the null model's residual
+variance); a tuple (sigma2_s, sigma2_e) fixes them.  As in snipar, the variance components stay
+fixed across SNPs: the sampling covariance of a SNP's coefficients is (X~' V^-1 X~)^-1.  V is
+block diagonal with compound-symmetric blocks, so V^(-1/2) is a quasi-demeaning within each
+sibship of size n_f: a -> (a - lambda_f mean_f(a)) / sigma_e with
+lambda_f = 1 - sqrt(sigma2_e / (sigma2_e + n_f sigma2_s)); GLS is OLS on the transformed data,
+the covariates are projected out once (Frisch-Waugh-Lovell).
+
+Designs (g: the individual's genotype; g_p, g_m: paternal and maternal genotypes, observed or
+imputed; g_par = g_p + g_m; Guan et al.'s Model 1: y ~ g + g_par, Model 2: y ~ g + g_p + g_m;
+`parsum=True` fits Model 1, False Model 2):
+
+    population      y ~ g                                     standard GWAS: the population effect
+    sib_difference  y ~ g + gbar_sib                          Guan et al. SI Eq. 8 (equivalent
+                    individuals with at least one genotyped   to sib differences, SI 2.5); gbar_sib
+                    sibling (`family` labels)                  the mean genotype of the sibship's
+                                                              genotyped members
+    trio            Model 1 / 2 on observed parents only      rows whose two parents are observed
+    young           Model 1 / 2, observed or imputed parents  Young et al. 2022: the 'related
+                                                              sample' (`related`, default: rows
+                                                              with parental values)
+    unified         Model 1 / 2 on every individual           Guan et al.'s unified estimator: a
+                                                              row with no parental value is
+                                                              imputed linearly, g/2 + f per parent
+                                                              (g + 2f for the sum; their Eq. 1)
+    nt              per NT group (below), Table 1's NT regressions, then an inverse-variance
+                    meta-analysis of the direct effects
+    robust          per NT group, Table 1's robust regressions, then the same meta-analysis
+
+Imputed parents come from `falconer.fam_impute` (stage 5; `parents_from_fam_impute`).  A
+parental cell that is NaN in an analysed row is filled with g/2 + f (snipar's rule for a missing
+parent, `gtarray._impute_missing`); in 'unified' that is the whole linear imputation of a
+singleton.  f is the in-sample allele frequency over all genotype rows, computed by
+`falconer.grm.allele_freq`, the same computation as `fam_impute.MeanModel.pop` and so the same
+frequency `uaf_pop` imputes with; `freq=` overrides it (an (m,) array or a uniform MeanModel).
+Rows with parental values that are linear imputations themselves (`uaf_pop`, `uaf_pc`, from a
+cascade) enter 'unified' as given and are left out of 'young' (`related`).
+
+NT groups (Guan et al. Table 1, Extended Data Fig. 2), per individual and SNP (`nt_group`,
+see `nt_groups`): BOTH (both non-transmitted parental alleles observed: trios, sib pairs in
+IBD0), ONE (one, parent unknown: sib pairs in IBD1 without a genotyped parent), PATERNAL (the
+father's: father-child pairs), MATERNAL; NONE rows are not used at that SNP.  Groups must be
+family-level (all members of a sibship in the same group at a SNP), so the groups' estimates
+are independent under V and the meta-analysis weights are the inverse variances.  Each group's
+regression has its own intercept (covariates are projected out once over all rows; snipar
+projects them within each group).  Regressions per group:
+
+    group      nt                           robust
+    BOTH       y ~ g + g_par                y ~ g + g_par
+    ONE        y ~ g + g_par (imputed)      y ~ g + gbar_sib
+    PATERNAL   y ~ g + g_p + g_m (m imp.)   y ~ t + g_p      t: the allele the father transmitted
+    MATERNAL   y ~ g + g_p + g_m (p imp.)   y ~ t + g_m      t: the allele the mother transmitted
+
+(with `par_sum=` only, PATERNAL/MATERNAL use Model 1 in 'nt').  `transmitted` gives t, the
+allele the observed parent transmitted (phase needed when parent and child are heterozygous).
+
+A note on snipar's robust estimator (snipar.slmm.LinearMixedModel.robust_est, upstream and
+fork): its paternal group regresses y on [g, g_p, g - floor(g_m_hat)] = [g, g_p, t] and keeps
+the coefficient on g.  With t in the model that coefficient is identified by the allele from
+the *unobserved* mother, so it estimates delta + alpha_m (and is open to stratification through
+the mother); Table 1's coefficient is the one on t (their [0] + [2]).  It also skips a SNP when
+any of the four groups is empty.  This module fits Table 1 as written; the test
+`test_snipar_robust_gap` keeps the difference documented.
+
+Effective sample size (`neff`, per SNP): by default trio-equivalent,
+N_eff = (sigma2_s + sigma2_e) / (f (1 - f) Var(delta_hat)), so n unrelated trios with no
+sibship component give N_eff = n (Var(g | parents) = f(1-f)); `neff=` takes another function
+of the result, for the definition being settled in task 014201.  Guan et al.'s relative
+effective sample size of estimator a against b is Var(b) / Var(a): `relative_neff(b, a)`.
+
+Conventions: as `falconer.gwas`: the counted allele is A1 for packed input (00 = two copies),
+whatever a dense matrix holds otherwise; a missing call (NaN, negative, PLINK 01) is filled with
+the mean over the analysed rows; one phenotype per call; z = beta / se with a normal p-value
+(GLS with fixed variance components, as snipar)."""
+import math
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .gwas import _LUT, _Source, _labels
+from .results import Result
+
+__all__ = ['DESIGNS', 'NT_NONE', 'NT_BOTH', 'NT_ONE', 'NT_PATERNAL', 'NT_MATERNAL',
+           'LINEAR_SOURCES', 'FGWASResult', 'fit', 'reml_sibship', 'nt_groups',
+           'parents_from_fam_impute', 'trio_equivalent_neff', 'relative_neff', 'bias_summary']
+
+DESIGNS = ('population', 'sib_difference', 'trio', 'young', 'unified', 'nt', 'robust')
+NT_NONE, NT_BOTH, NT_ONE, NT_PATERNAL, NT_MATERNAL = 0, 1, 2, 3, 4
+_GROUP_NAMES = ('both', 'one', 'paternal', 'maternal')
+# fam_impute sources whose parental values are linear in the proband's own genotype
+LINEAR_SOURCES = ('uaf_pop', 'uaf_pc', 'af_pop', 'af_pc')
+_BLOCK_BYTES = 1 << 27
+_DET_TOL = 1e-9
+
+
+# --------------------------------------------------------------------------
+# result
+# --------------------------------------------------------------------------
+@dataclass
+class FGWASResult(Result):
+    """The result of `fit`.  Per-SNP arrays have one entry per input SNP.
+
+    design, parsum      the design and whether Model 1 (parental sum) was fitted
+    beta, se, z, p      (m,) direct effect (population effect for 'population'), its standard
+                        error, z = beta / se and the two-sided normal p-value
+    alpha, se_alpha     (m,) Model 1: coefficient on g_par (average NTC); else None
+    alpha_paternal, alpha_maternal, se_alpha_paternal, se_alpha_maternal
+                        (m,) Model 2; else None
+    coef, cov, coef_names
+                        (m, k), (m, k, k): every genotype coefficient and its sampling
+                        covariance (designs with one regression; None for nt / robust)
+    beta_population, se_population
+                        (m,) delta + alpha (Model 2: + (alpha_p + alpha_m) / 2) for the
+                        designs with parental terms
+    neff                (m,) effective sample size (trio-equivalent by default)
+    freq                (m,) frequency of the counted allele among the analysed rows
+    freq_impute         (m,) frequency used for the linear imputation, or None
+    n, n_sibships       individuals analysed, sibships with two or more of them
+    varcomp             {'sigma2_s', 'sigma2_e', 'h', 'method'}
+    n_by_group          (m, 4) nt / robust: individuals per group (both, one, paternal,
+                        maternal) at each SNP; else None
+    individuals         (n,) rows of the input analysed, ascending"""
+    design: str
+    parsum: bool
+    n: int
+    n_sibships: int
+    varcomp: dict
+    beta: np.ndarray
+    se: np.ndarray
+    z: np.ndarray
+    p: np.ndarray
+    freq: np.ndarray
+    neff: np.ndarray = None
+    alpha: np.ndarray = None
+    se_alpha: np.ndarray = None
+    alpha_paternal: np.ndarray = None
+    alpha_maternal: np.ndarray = None
+    se_alpha_paternal: np.ndarray = None
+    se_alpha_maternal: np.ndarray = None
+    beta_population: np.ndarray = None
+    se_population: np.ndarray = None
+    coef: np.ndarray = field(default=None, repr=False)
+    cov: np.ndarray = field(default=None, repr=False)
+    coef_names: list = None
+    freq_impute: np.ndarray = field(default=None, repr=False)
+    n_by_group: np.ndarray = field(default=None, repr=False)
+    individuals: np.ndarray = field(default=None, repr=False)
+
+    _dict_exclude = ('beta', 'se', 'z', 'p', 'freq', 'neff', 'alpha', 'se_alpha',
+                     'alpha_paternal', 'alpha_maternal', 'se_alpha_paternal',
+                     'se_alpha_maternal', 'beta_population', 'se_population', 'coef', 'cov',
+                     'freq_impute', 'n_by_group', 'individuals')
+
+    @property
+    def m(self):
+        return self.beta.shape[0]
+
+    def _params(self):
+        lab = 'population' if self.design == 'population' else 'direct'
+        b = bias_summary(self.beta, self.se)
+        yield 'mean_z2', lab, (), b['mean_z2'], b['se_mean_z2']
+        if self.neff is not None:
+            v = self.neff[np.isfinite(self.neff)]
+            yield 'neff_mean', lab, (), float(np.mean(v)) if v.size else math.nan, None
+        for k in ('sigma2_s', 'sigma2_e'):
+            yield k, None, (), float(self.varcomp.get(k, math.nan)), None
+
+    def frame(self, bim=None):
+        """pandas DataFrame, one row per SNP (with bim: CHR SNP BP A1 A2 first)."""
+        import pandas as pd
+        cols = {}
+        if bim is not None:
+            if len(bim) != self.m:
+                raise ValueError('bim must have one row per SNP (%d)' % self.m)
+            for c in ('CHR', 'SNP', 'BP', 'A1', 'A2'):
+                cols[c] = np.asarray(bim[c])
+        cols.update(FREQ=self.freq, BETA=self.beta, SE=self.se, Z=self.z, P=self.p)
+        for nm, a in (('ALPHA', self.alpha), ('SE_ALPHA', self.se_alpha),
+                      ('ALPHA_PAT', self.alpha_paternal), ('SE_ALPHA_PAT', self.se_alpha_paternal),
+                      ('ALPHA_MAT', self.alpha_maternal), ('SE_ALPHA_MAT', self.se_alpha_maternal),
+                      ('BETA_POP', self.beta_population), ('SE_POP', self.se_population),
+                      ('NEFF', self.neff)):
+            if a is not None:
+                cols[nm] = a
+        return pd.DataFrame(cols)
+
+
+# --------------------------------------------------------------------------
+# summaries
+# --------------------------------------------------------------------------
+def trio_equivalent_neff(res):
+    """(m,) N_eff = (sigma2_s + sigma2_e) / (f (1 - f) se^2): n unrelated trios with no
+    sibship component give n.  The default `neff` of `fit`."""
+    s2 = res.varcomp['sigma2_s'] + res.varcomp['sigma2_e']
+    f = res.freq
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return s2 / (f * (1.0 - f) * res.se ** 2)
+
+
+def relative_neff(ref, other):
+    """Guan et al.'s relative effective sample size of `other` against `ref` (results or
+    (m,) standard-error arrays): per SNP Var(ref) / Var(other).  Returns a dict with the
+    per-SNP ratios, their mean and median over the SNPs where both are finite, and the ratio
+    of the mean variances."""
+    a = np.asarray(getattr(ref, 'se', ref), dtype=np.float64) ** 2
+    b = np.asarray(getattr(other, 'se', other), dtype=np.float64) ** 2
+    with np.errstate(divide='ignore', invalid='ignore'):
+        r = a / b
+    ok = np.isfinite(r)
+    return {'ratio': r, 'mean': float(np.mean(r[ok])) if ok.any() else math.nan,
+            'median': float(np.median(r[ok])) if ok.any() else math.nan,
+            'ratio_of_means': float(np.mean(a[ok]) / np.mean(b[ok])) if ok.any() else math.nan,
+            'n_snps': int(ok.sum())}
+
+
+def bias_summary(beta, se):
+    """Guan et al.'s measures of stratification bias over SNPs (Methods, Eq. 2): the mean of
+    Z^2 = beta^2 / se^2 and the nonsampling variance B^2 = mean(beta^2) - mean(se^2), each with
+    its delete-one jackknife standard error over SNPs (for a mean, sd / sqrt(L))."""
+    b = np.asarray(beta, dtype=np.float64)
+    s = np.asarray(se, dtype=np.float64)
+    ok = np.isfinite(b) & np.isfinite(s) & (s > 0)
+    b, s = b[ok], s[ok]
+    L = b.size
+    if L < 2:
+        return {'mean_z2': math.nan, 'se_mean_z2': math.nan, 'nonsampling': math.nan,
+                'se_nonsampling': math.nan, 'n_snps': L}
+    z2 = (b / s) ** 2
+    d = b ** 2 - s ** 2
+    return {'mean_z2': float(z2.mean()), 'se_mean_z2': float(z2.std(ddof=1) / math.sqrt(L)),
+            'nonsampling': float(d.mean()), 'se_nonsampling': float(d.std(ddof=1) / math.sqrt(L)),
+            'n_snps': int(L)}
+
+
+# --------------------------------------------------------------------------
+# inputs from other stages
+# --------------------------------------------------------------------------
+def parents_from_fam_impute(res, n_rows, *, linear_sources=LINEAR_SOURCES):
+    """Stage-5 imputed parents (`falconer.fam_impute.FamImputeResult`) as `fit`'s inputs on
+    genotype rows 0..n_rows-1 (rows that are not probands get NaN / STATUS_NONE).
+
+    Returns a dict: par_sum (n_rows, m) float32, mother and father (n_rows, m) when the result
+    is per parent (else None), parent_status (n_rows, 2) int8 [mother, father] (0 observed, 1
+    imputed, -1 none) and related (n_rows,) bool: imputed or observed by a method that is not a
+    linear function of the proband alone (`linear_sources`) and with theta_perp > 0 or a
+    genotyped parent.  Pass the arrays through as `fit(..., **parents)` keyword arguments."""
+    rows = np.asarray(res.individuals, dtype=np.int64)
+    m = len(res.sites)
+    par = np.full((n_rows, m), np.nan, dtype=np.float32)
+    par[rows] = np.asarray(res.par_sum, dtype=np.float32)
+    mo = fa = None
+    if getattr(res, 'target_mother', None) is not None:
+        mo = np.full((n_rows, m), np.nan, dtype=np.float32)
+        fa = np.full((n_rows, m), np.nan, dtype=np.float32)
+        mo[rows] = np.asarray(res.mother, dtype=np.float32)
+        fa[rows] = np.asarray(res.father, dtype=np.float32)
+    st = np.full((n_rows, 2), -1, dtype=np.int8)
+    st[rows] = np.asarray(res.parent_status, dtype=np.int8)
+    src = np.asarray(res.source).astype(str)
+    lin = np.zeros(rows.size, dtype=bool)
+    for s in linear_sources:
+        lin |= (src == s)
+    tp = np.asarray(res.theta_perp, dtype=np.float64)[np.asarray(res.target)]
+    obs = (np.asarray(res.parent_status) == 0).any(axis=1)
+    with np.errstate(invalid='ignore'):
+        informative = obs | ~(tp <= 0)
+    rel = np.zeros(n_rows, dtype=bool)
+    rel[rows] = (src != '') & ~lin & informative
+    return {'par_sum': par, 'mother': mo, 'father': fa, 'parent_status': st, 'related': rel}
+
+
+def nt_groups(n_rows, m, *, parent_status=None, sib_pairs=None, ibd_state=None):
+    """(n_rows, m) int8 NT-group codes (Guan et al. Table 1) from what is known by family.
+
+    parent_status  (n_rows, 2) [mother, father], 0 = genotyped (observed); None: no parents
+    sib_pairs      (P, 2) genotype rows of full-sib pairs (each individual in at most one
+                   pair; larger sibships: pass the codes yourself)
+    ibd_state      (P, m) IBD state 0 / 1 / 2 of each pair at each SNP
+
+    Rules: two genotyped parents -> BOTH; one genotyped parent -> PATERNAL (father) or
+    MATERNAL, and for a sib pair with one genotyped parent BOTH where the pair is IBD0 (all
+    four parental alleles seen), else that parent's group (conservative: at IBD1 the shared
+    allele's origin decides, which unphased IBD states do not give); a sib pair without
+    parents: IBD0 -> BOTH, IBD1 -> ONE, IBD2 -> NONE; anyone else NONE."""
+    out = np.zeros((n_rows, m), dtype=np.int8)
+    obs = np.zeros((n_rows, 2), dtype=bool)
+    if parent_status is not None:
+        obs = np.asarray(parent_status) == 0
+    one_par = obs.sum(axis=1) == 1
+    out[obs.all(axis=1)] = NT_BOTH
+    out[one_par & obs[:, 1]] = NT_PATERNAL
+    out[one_par & obs[:, 0]] = NT_MATERNAL
+    if sib_pairs is not None:
+        sp = np.asarray(sib_pairs, dtype=np.int64).reshape(-1, 2)
+        st = np.asarray(ibd_state)
+        if st.shape != (sp.shape[0], m):
+            raise ValueError('ibd_state must be (n_pairs, m) = (%d, %d)' % (sp.shape[0], m))
+        for k in (0, 1):
+            r = sp[:, k]
+            no_par = ~obs[r].any(axis=1)
+            one = one_par[r]
+            code = np.where(st == 0, NT_BOTH, np.where(st == 1, NT_ONE, NT_NONE)).astype(np.int8)
+            out[r[no_par]] = code[no_par]
+            if one.any():
+                own = out[r[one]]                      # the observed parent's group
+                out[r[one]] = np.where(st[one] == 0, NT_BOTH, own).astype(np.int8)
+    return out
+
+
+# --------------------------------------------------------------------------
+# variance components
+# --------------------------------------------------------------------------
+def _group_mean(A, starts):
+    size = np.diff(starts)
+    gm = np.add.reduceat(A, starts[:-1], axis=0) / (size[:, None] if A.ndim == 2 else size)
+    return np.repeat(gm, size, axis=0)
+
+
+def _whiten(A, lam_row, starts, scale):
+    """(A - lambda_f mean_f(A)) / scale over the sorted rows (groups contiguous)."""
+    out = A - (lam_row[:, None] if A.ndim == 2 else lam_row) * _group_mean(A, starts)
+    out /= scale
+    return out
+
+
+def _lambda(sizes, s2s, s2e):
+    if s2s <= 0:
+        return np.zeros(sizes.size)
+    return 1.0 - np.sqrt(s2e / (s2e + sizes * s2s))
+
+
+def reml_sibship(y, C, starts):
+    """REML for y ~ C (C includes the intercept) with V = sigma2_e I + sigma2_s Z Z', rows sorted
+    so that each sibship is the contiguous block starts[k]:starts[k+1].  The ratio
+    h = sigma2_s / (sigma2_s + sigma2_e) is optimized on [0, 0.999] with the total variance
+    profiled out.  Returns {'sigma2_s', 'sigma2_e', 'h', 'loglik'}."""
+    from scipy.optimize import minimize_scalar
+    y = np.asarray(y, dtype=np.float64)
+    C = np.asarray(C, dtype=np.float64)
+    sizes = np.diff(starts).astype(np.float64)
+    N = y.size
+
+    def nll(h):
+        lam = 1.0 - np.sqrt((1.0 - h) / (1.0 - h + sizes * h))
+        lr = np.repeat(lam, sizes.astype(np.int64))
+        sc = math.sqrt(1.0 - h)
+        Ct = _whiten(C, lr, starts, sc)
+        yt = _whiten(y, lr, starts, sc)
+        Q, R = np.linalg.qr(Ct)
+        d = np.abs(np.diag(R))
+        keep = d > 1e-10 * max(d.max(initial=0.0), 1.0)
+        p = int(keep.sum())
+        Q = Q[:, keep]
+        r = yt - Q @ (Q.T @ yt)
+        rss = float(r @ r)
+        ldw = float(np.sum((sizes - 1) * math.log(1.0 - h) + np.log(1.0 - h + sizes * h)))
+        ll = -0.5 * ((N - p) * math.log(rss / (N - p)) + ldw + 2 * np.sum(np.log(d[keep])))
+        return -ll, rss / (N - p)
+
+    if np.all(sizes <= 1):
+        f0, s2 = nll(0.0)
+        return {'sigma2_s': 0.0, 'sigma2_e': s2, 'h': 0.0, 'loglik': -f0}
+    opt = minimize_scalar(lambda h: nll(h)[0], bounds=(0.0, 0.999), method='bounded',
+                          options={'xatol': 1e-6})
+    h = float(opt.x)
+    f0 = nll(0.0)[0]
+    if f0 <= opt.fun:
+        h = 0.0
+    f, s2 = nll(h)
+    return {'sigma2_s': h * s2, 'sigma2_e': (1.0 - h) * s2, 'h': h, 'loglik': -f}
+
+
+# --------------------------------------------------------------------------
+# per-SNP regressions
+# --------------------------------------------------------------------------
+def _solve_batch(S, t):
+    """Per SNP solve of the (w, k, k) systems S with right-hand sides (w, k); NaN where S is
+    singular.  Returns (coef (w, k), inverse (w, k, k))."""
+    w, k, _ = S.shape
+    coef = np.full((w, k), np.nan)
+    inv = np.full((w, k, k), np.nan)
+    if w == 0:
+        return coef, inv
+    diag = np.einsum('wii->wi', S)
+    with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+        det = np.linalg.det(S)
+        good = np.all(diag > 0, axis=1) & np.isfinite(det) & \
+            (det > _DET_TOL * np.prod(np.where(diag > 0, diag, 1.0), axis=1))
+    if good.any():
+        Si = np.linalg.inv(S[good])
+        inv[good] = Si
+        coef[good] = np.einsum('wij,wj->wi', Si, t[good])
+    return coef, inv
+
+
+def _cross(cols, y, mask=None, iota=None):
+    """Cross-products of the (n, w) columns (and the (n,) group intercept iota) under the
+    (n, w) row mask: S (w, k, k) and t (w, k)."""
+    Z = list(cols)
+    k = len(Z) + (iota is not None)
+    w = Z[0].shape[1]
+    S = np.empty((w, k, k))
+    t = np.empty((w, k))
+    if mask is not None:
+        Mf = mask.astype(np.float64)
+        Z = [z * Mf for z in Z]
+        if iota is not None:
+            Z.append(Mf * iota[:, None])
+    elif iota is not None:
+        Z.append(np.broadcast_to(iota[:, None], Z[0].shape))
+    for a in range(k):
+        t[:, a] = y @ Z[a]
+        for b in range(a, k):
+            S[:, a, b] = S[:, b, a] = np.einsum('ij,ij->j', Z[a], Z[b])
+    return S, t
+
+
+# --------------------------------------------------------------------------
+# the entry point
+# --------------------------------------------------------------------------
+def _dense_parent(a, name, n, m):
+    if a is None:
+        return None
+    if a.ndim != 2 or a.shape != (n, m):
+        raise ValueError('%s must be an (n, m) = (%d, %d) array of dosages, got %s'
+                         % (name, n, m, np.shape(a)))
+    return a
+
+
+def _decode(src, rows, lo, hi):
+    """(len(rows), hi - lo) float64 dosages, NaN where missing."""
+    if src.packed is not None:
+        g = _LUT[src.packed[lo:hi]].reshape(hi - lo, -1)[:, :src.n]
+        g = g.T if rows is None else g[:, rows].T
+        return np.array(g, dtype=np.float64)
+    g = src.dense[:, lo:hi] if rows is None else src.dense[rows, lo:hi]
+    g = np.array(g, dtype=np.float64)
+    g[~(g >= 0)] = np.nan
+    return g
+
+
+def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=None,
+        parent_status=None, related=None, family=None, nt_group=None, transmitted=None,
+        freq=None, parsum=True, varcomp=None, covariate_names=None, block_snps=None, neff=None,
+        log=None):
+    """Family-based GWAS of one phenotype (see the module docstring for the designs, the model
+    and the conventions).  Returns an FGWASResult.
+
+    geno        (n, m) dosages (NaN or negative = missing), a falconer.geno.Bed or
+                (packed, n): the individuals' own genotypes
+    y           (n,) phenotype, NaN = missing;  X  (n, c) covariates or None (intercept implied)
+    design      one of DESIGNS
+    mother, father
+                (n, m) parental dosages per individual (observed or imputed, 0..2), NaN where
+                none (Model 2, nt's parent groups); or
+    par_sum     (n, m) parental sums (0..4), NaN where none (Model 1 only)
+    parent_status  (n, 2) int [mother, father]: 0 observed, 1 imputed, -1 none (default:
+                observed where the row has any finite value)
+    related     (n,) bool: rows whose parental values are not linear in the individual's own
+                genotype (default: rows with any parental value); 'young' uses these
+    family      (n,) sibship labels (integers, -1 = none; or strings, '' = none): the sibship
+                variance component, sib_difference, robust's ONE group
+    nt_group    (n, m) int NT_* codes (nt, robust; see `nt_groups`)
+    transmitted (n, m) allele (0 / 1) the observed parent transmitted (robust's PATERNAL and
+                MATERNAL groups)
+    freq        (m,) frequency for the linear imputation, or a uniform fam_impute MeanModel;
+                default the in-sample frequency over all genotype rows
+    parsum      Model 1 (True) or Model 2 (False)
+    varcomp     'sibship' (REML; the default with `family`), 'ols' (the default without) or
+                (sigma2_s, sigma2_e)
+    neff        callable(result) -> (m,) for `result.neff` (default trio_equivalent_neff)
+    block_snps  SNPs per block (default: about 128 MB of working arrays)
+    log         callable for progress lines (all lines also go to result.messages)"""
+    t_start = time.time()
+    msgs = []
+
+    def say(*a):
+        line = ' '.join(str(x) for x in a)
+        msgs.append(line)
+        if log is not None:
+            log(line)
+
+    if design not in DESIGNS:
+        raise ValueError('design must be one of %s, got %r' % (DESIGNS, design))
+    src = _Source(geno)
+    n_all, m = src.n, src.m
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    if y.shape != (n_all,):
+        raise ValueError('y must have one value per genotype row (%d)' % n_all)
+    if X is None:
+        X = np.zeros((n_all, 0))
+    X = np.asarray(X, dtype=np.float64)
+    if X.ndim == 1:
+        X = X[:, None]
+    if X.shape[0] != n_all:
+        raise ValueError('X must have one row per genotype row (%d)' % n_all)
+    ok = np.isfinite(y) & np.all(np.isfinite(X), axis=1)
+
+    # family labels: sibships
+    fam_code = np.full(n_all, -1, dtype=np.int64)
+    if family is not None:
+        lab, labelled = _labels(family, n_all)
+        if labelled.any():
+            _, inv = np.unique(lab[labelled], return_inverse=True)
+            fam_code[labelled] = inv.reshape(-1)
+    n_fam = int(fam_code.max()) + 1 if (fam_code >= 0).any() else 0
+    fam_size_all = np.bincount(fam_code[fam_code >= 0], minlength=n_fam) if n_fam else np.zeros(0)
+
+    # parental inputs
+    per_parent = mother is not None or father is not None
+    if per_parent and par_sum is not None:
+        raise ValueError('give mother and father, or par_sum, not both')
+    if per_parent and (mother is None or father is None):
+        raise ValueError('mother and father go together')
+    mo = _dense_parent(mother, 'mother', n_all, m)
+    fa = _dense_parent(father, 'father', n_all, m)
+    ps = _dense_parent(par_sum, 'par_sum', n_all, m)
+    needs_par = design in ('trio', 'young', 'unified', 'nt', 'robust')
+    if needs_par and design != 'unified' and not (per_parent or ps is not None):
+        raise ValueError("design %r needs mother/father or par_sum" % design)
+    if not parsum and not per_parent and design in ('trio', 'young', 'unified'):
+        raise ValueError('Model 2 (parsum=False) needs mother and father')
+    if parent_status is None:
+        st = np.full((n_all, 2), -1, dtype=np.int8)
+        if per_parent:
+            st[np.isfinite(mo).any(axis=1), 0] = 0
+            st[np.isfinite(fa).any(axis=1), 1] = 0
+        elif ps is not None:
+            st[np.isfinite(ps).any(axis=1)] = 0
+    else:
+        st = np.asarray(parent_status, dtype=np.int8)
+        if st.shape != (n_all, 2):
+            raise ValueError('parent_status must be (n, 2)')
+    if related is None:
+        rel = (st >= 0).all(axis=1)
+    else:
+        rel = np.asarray(related, dtype=bool).reshape(-1)
+        if rel.shape != (n_all,):
+            raise ValueError('related must have one entry per genotype row')
+
+    # the rows of the design
+    if design == 'sib_difference':
+        if family is None:
+            raise ValueError("design='sib_difference' needs family= labels")
+        has_sib = np.zeros(n_all, dtype=bool)
+        lb = fam_code >= 0
+        has_sib[lb] = fam_size_all[fam_code[lb]] >= 2
+        use = ok & has_sib
+    elif design == 'trio':
+        use = ok & (st == 0).all(axis=1)
+    elif design == 'young':
+        use = ok & rel & (st >= 0).all(axis=1)
+    elif design in ('nt', 'robust'):
+        if nt_group is None:
+            raise ValueError("design=%r needs nt_group= codes (see nt_groups)" % design)
+        ntg = np.asarray(nt_group)
+        if ntg.shape != (n_all, m):
+            raise ValueError('nt_group must be (n, m)')
+        if design == 'robust':
+            if family is None and (ntg == NT_ONE).any():
+                raise ValueError("robust's ONE group needs family= labels (the sibship mean)")
+            if transmitted is None and ((ntg == NT_PATERNAL) | (ntg == NT_MATERNAL)).any():
+                raise ValueError("robust's PATERNAL / MATERNAL groups need transmitted=")
+        if design == 'nt' and (per_parent is False and ps is None):
+            raise ValueError("design='nt' needs parental values")
+        use = ok & (ntg != NT_NONE).any(axis=1)
+    else:
+        use = ok
+    rows = np.flatnonzero(use)
+    n = rows.size
+    if n < 3:
+        raise ValueError('fewer than 3 individuals to analyse')
+
+    # GLS groups: sibships among the analysed rows (unlabelled rows alone)
+    gid = np.where(fam_code[rows] >= 0, fam_code[rows], n_fam + np.arange(n))
+    order = np.argsort(gid, kind='stable')
+    rows, gid = rows[order], gid[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(gid)) + 1, n].astype(np.int64)
+    sizes = np.diff(starts)
+    n_sib = int(np.sum(sizes >= 2))
+
+    C = np.column_stack([np.ones(n), X[rows]])
+    if varcomp is None:
+        varcomp = 'sibship' if family is not None else 'ols'
+    if isinstance(varcomp, str):
+        if varcomp == 'sibship':
+            vc = reml_sibship(y[rows], C, starts)
+            vc['method'] = 'reml_sibship'
+        elif varcomp == 'ols':
+            vc = reml_sibship(y[rows], C, np.arange(n + 1))
+            vc = {'sigma2_s': 0.0, 'sigma2_e': vc['sigma2_e'], 'h': 0.0, 'method': 'ols'}
+        else:
+            raise ValueError("varcomp must be 'sibship', 'ols' or (sigma2_s, sigma2_e)")
+    else:
+        s2s, s2e = (float(v) for v in varcomp)
+        vc = {'sigma2_s': s2s, 'sigma2_e': s2e,
+              'h': s2s / (s2s + s2e) if s2s + s2e > 0 else 0.0, 'method': 'given'}
+    say('variance components (%s): sigma2_s = %.4g, sigma2_e = %.4g'
+        % (vc['method'], vc['sigma2_s'], vc['sigma2_e']))
+    lam_row = np.repeat(_lambda(sizes.astype(np.float64), vc['sigma2_s'], vc['sigma2_e']), sizes)
+    sc = math.sqrt(vc['sigma2_e'])
+    Ct = _whiten(C, lam_row, starts, sc)
+    Q, R = np.linalg.qr(Ct)
+    d = np.abs(np.diag(R))
+    keep = d > max(Ct.shape) * np.finfo(float).eps * max(d.max(initial=0.0), 1e-300)
+    if (~keep).any():
+        say('dropped %d covariate(s) linearly dependent on the others' % int((~keep).sum()))
+    Q = np.ascontiguousarray(Q[:, keep])
+    iota = Ct[:, 0].copy()                  # whitened intercept (the groups' own intercepts)
+    yt = _whiten(y[rows], lam_row, starts, sc)
+    yt -= Q @ (Q.T @ yt)
+
+    # frequency of the linear imputation (uaf_pop's: falconer.grm.allele_freq over all rows)
+    f_imp = None
+    if needs_par:
+        if freq is None:
+            from .grm import allele_freq
+            f_imp = allele_freq(geno)[0]
+        else:
+            f_imp = np.asarray(getattr(freq, 'freq', freq), dtype=np.float64).reshape(-1)
+            if getattr(freq, 'uniform', True) is False:
+                raise ValueError('freq: only a uniform mean model (pop, given) is supported; '
+                                 'pass a PC-mean imputation as parental values instead')
+            if f_imp.size != m:
+                raise ValueError('freq must have one entry per SNP (%d)' % m)
+
+    # sibling means: over all genotype rows of the sibship (phenotyped or not)
+    need_sib = design == 'sib_difference' or (design == 'robust' and (ntg == NT_ONE).any())
+    if need_sib:
+        import scipy.sparse as sp
+        lb = np.flatnonzero(fam_code >= 0)
+        Sm = sp.csr_matrix((np.ones(lb.size), (fam_code[lb], lb)), shape=(n_fam, n_all))
+        inv_size = 1.0 / np.maximum(fam_size_all, 1)
+
+    trio_like = design in ('trio', 'young', 'unified')
+    k = 1 if design == 'population' else (2 if design == 'sib_difference' or parsum else 3)
+    if trio_like or design in ('population', 'sib_difference'):
+        names = ['direct'] if design != 'population' else ['population']
+        if design == 'sib_difference':
+            names.append('sib_mean')
+        elif trio_like:
+            names += ['parental_sum'] if parsum else ['paternal', 'maternal']
+    else:
+        names = None
+    n_arr = 8
+    w = int(block_snps) if block_snps else int(max(16, min(4096, _BLOCK_BYTES // (8 * n_arr * max(n_all, 1)))))
+    w = max(1, min(w, m))
+    beta = np.full(m, np.nan)
+    se = np.full(m, np.nan)
+    fq = np.full(m, np.nan)
+    coef = cov = nbg = None
+    if names is not None:
+        coef = np.full((m, k), np.nan)
+        cov = np.full((m, k, k), np.nan)
+    else:
+        nbg = np.zeros((m, 4), dtype=np.int64)
+    decode_all = need_sib
+    for lo in range(0, m, w):
+        hi = min(m, lo + w)
+        G = _decode(src, None if decode_all else rows, lo, hi)
+        Gu = G[rows] if decode_all else G
+        with np.errstate(invalid='ignore'):
+            mu = np.nanmean(Gu, axis=0)
+        fq[lo:hi] = mu / 2.0
+        if decode_all:
+            miss = np.isnan(G)
+            if miss.any():
+                G[miss] = np.take(mu, np.nonzero(miss)[1])
+            Gu = G[rows]
+        else:
+            miss = np.isnan(Gu)
+            if miss.any():
+                Gu[miss] = np.take(mu, np.nonzero(miss)[1])
+        if need_sib:
+            gbar = np.asarray(Sm @ G) * inv_size[:, None]
+            gsib = np.where(fam_code[rows][:, None] >= 0, gbar[np.maximum(fam_code[rows], 0)], Gu)
+
+        def par_cols():
+            """parental regressors of the analysed rows, NaN cells filled with g/2 + f."""
+            fill = Gu / 2.0 + f_imp[lo:hi]
+            if per_parent:
+                P = np.array(fa[rows, lo:hi], dtype=np.float64)
+                M = np.array(mo[rows, lo:hi], dtype=np.float64)
+                P = np.where(np.isfinite(P), P, fill)
+                M = np.where(np.isfinite(M), M, fill)
+                return P, M, P + M
+            if ps is not None:
+                S = np.array(ps[rows, lo:hi], dtype=np.float64)
+            else:
+                S = np.full(Gu.shape, np.nan)
+            return None, None, np.where(np.isfinite(S), S, 2.0 * fill)
+
+        def prep(A):
+            A = _whiten(A, lam_row, starts, sc)
+            A -= Q @ (Q.T @ A)
+            return A
+
+        if names is not None:
+            if design == 'population':
+                cols = [Gu]
+            elif design == 'sib_difference':
+                cols = [Gu, gsib]
+            else:
+                P, M, S = par_cols()
+                cols = [Gu, S] if parsum else [Gu, P, M]
+            cols = [prep(c) for c in cols]
+            S_, t_ = _cross(cols, yt)
+            cf, iv = _solve_batch(S_, t_)
+            coef[lo:hi], cov[lo:hi] = cf, iv
+            beta[lo:hi] = cf[:, 0]
+            se[lo:hi] = np.sqrt(iv[:, 0, 0])
+            continue
+        # nt / robust: one regression per group, then the meta-analysis
+        grp = np.asarray(ntg[rows, lo:hi])
+        P, M, S = par_cols() if (per_parent or ps is not None) else (None, None, None)
+        g_w = prep(Gu)
+        cache = {}
+
+        def wc(key, A):
+            if key not in cache:
+                cache[key] = prep(A)
+            return cache[key]
+
+        num = np.zeros(hi - lo)
+        den = np.zeros(hi - lo)
+        for q, gname in zip((NT_BOTH, NT_ONE, NT_PATERNAL, NT_MATERNAL), _GROUP_NAMES):
+            mask = grp == q
+            cnt = mask.sum(axis=0)
+            nbg[lo:hi, q - 1] = cnt
+            if not cnt.any():
+                continue
+            if q == NT_BOTH or (q == NT_ONE and design == 'nt'):
+                cols = [g_w, wc('S', S)]
+            elif q == NT_ONE:
+                cols = [g_w, wc('sib', gsib)]
+            elif design == 'nt':
+                cols = [g_w, wc('P', P), wc('M', M)] if per_parent else [g_w, wc('S', S)]
+            else:
+                t = np.array(transmitted[rows, lo:hi], dtype=np.float64)
+                t = np.where(np.isfinite(t), t, 0.0)
+                cols = [wc('t', t), wc('P', P) if q == NT_PATERNAL else wc('M', M)] if per_parent \
+                    else None
+                if cols is None:
+                    raise ValueError("robust's parent groups need mother= and father=")
+            S_, t_ = _cross(cols, yt, mask=mask, iota=iota)
+            cf, iv = _solve_batch(S_, t_)
+            v = iv[:, 0, 0]
+            good = np.isfinite(cf[:, 0]) & np.isfinite(v) & (v > 0) & (cnt >= len(cols) + 2)
+            num[good] += cf[good, 0] / v[good]
+            den[good] += 1.0 / v[good]
+        with np.errstate(divide='ignore', invalid='ignore'):
+            beta[lo:hi] = np.where(den > 0, num / den, np.nan)
+            se[lo:hi] = np.where(den > 0, 1.0 / np.sqrt(den), np.nan)
+
+    from scipy.special import ndtr
+    with np.errstate(divide='ignore', invalid='ignore'):
+        z = beta / se
+    p = 2.0 * ndtr(-np.abs(z))
+    extra = {}
+    if trio_like:
+        if parsum:
+            extra['alpha'] = coef[:, 1]
+            extra['se_alpha'] = np.sqrt(cov[:, 1, 1])
+            a = np.array([1.0, 1.0])
+        else:
+            extra['alpha_paternal'], extra['alpha_maternal'] = coef[:, 1], coef[:, 2]
+            extra['se_alpha_paternal'] = np.sqrt(cov[:, 1, 1])
+            extra['se_alpha_maternal'] = np.sqrt(cov[:, 2, 2])
+            a = np.array([1.0, 0.5, 0.5])
+        extra['beta_population'] = coef @ a
+        extra['se_population'] = np.sqrt(np.einsum('i,wij,j->w', a, cov, a))
+    res = FGWASResult(design=design, parsum=bool(parsum), n=int(n), n_sibships=n_sib, varcomp=vc,
+                      beta=beta, se=se, z=z, p=p, freq=fq, coef=coef, cov=cov, coef_names=names,
+                      freq_impute=f_imp, n_by_group=nbg, individuals=np.sort(rows),
+                      messages=msgs, **extra,
+                      diagnostics=dict(n_snps=int(m), block_snps=int(w),
+                                       n_snps_undefined=int(np.sum(~np.isfinite(beta)))))
+    res.neff = (neff or trio_equivalent_neff)(res)
+    say('family GWAS (%s%s): %d individuals, %d sibships of 2+, %d SNPs'
+        % (design, '' if design in ('population', 'sib_difference', 'nt', 'robust') else
+           (', Model 1' if parsum else ', Model 2'), n, n_sib, m))
+    if nbg is not None:
+        tot = nbg.mean(axis=0)
+        say('mean individuals per SNP by NT group: ' +
+            ', '.join('%s %.0f' % (g, v) for g, v in zip(_GROUP_NAMES, tot)))
+    res.timing = dict(total=time.time() - t_start)
+    return res

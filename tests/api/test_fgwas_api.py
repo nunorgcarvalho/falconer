@@ -191,6 +191,14 @@ def test_unified_gain_sibs_theory():
     gain = fgwas.relative_neff(ry, ru)['ratio_of_means']
     theory = 1 + n1 / (6 * n0 + 2 * n1)
     assert abs(gain / theory - 1) < 0.03, (gain, theory)
+    # task 014201's a-priori N_eff: phased sib pairs have theta_perp = 1/2, singletons 0
+    for r, tp in ((ry, np.full(2 * n0, 0.5)), (ru, np.r_[np.full(2 * n0, 0.5), np.zeros(n1)])):
+        pred = fgwas.neff_model1(tp)
+        realized = 1.0 / np.mean(1.0 / r.neff)
+        assert abs(realized / pred['direct'] - 1) < 0.03, (realized, pred)
+        # population effect: N in the unrelated-equivalent unit sigma2 / (V SE^2)
+        pop = 1.0 / np.mean(2 * r.freq * (1 - r.freq) * r.se_population ** 2 / r.varcomp['sigma2_e'])
+        assert abs(pop / pred['population'] - 1) < 0.03, (pop, pred)
 
 
 def test_unified_gain_parent_offspring_theory():

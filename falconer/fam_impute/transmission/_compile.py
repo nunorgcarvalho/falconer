@@ -714,7 +714,7 @@ class CompiledPedigree:
 
     def _search(self, obs, fixed, max_steps, info):
         """The depth-first search of `iter_compatible`; sets info['stopped'] = 'steps' when it
-        ends at `max_steps`."""
+        ends at `max_steps`, and counts the search steps in info['steps']."""
         exp, si, final = self._expectations(obs)
         budget = -1 if max_steps is None else int(max_steps)
         fm, fv = self._fixed(fixed)
@@ -786,6 +786,7 @@ class CompiledPedigree:
                 info['stopped'] = 'steps'
                 return
             budget -= 1
+            info['steps'] = info.get('steps', 0) + 1
             nxt[i] = k + 1
             s = states[i] | cv[k]
             a = []

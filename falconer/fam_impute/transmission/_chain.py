@@ -1,0 +1,644 @@
+r"""Stage B of `transmission`: the chain over transmission states on the crossover scale
+(TM-2; design `descent_design.md` 3.2-3.5, 4.3, 4.5.2).
+
+**The model.**  Along a chromosome the tracked states $\mathbf s$ of a compiled pedigree move
+by events (`CompiledPedigree.events`): a crossover in a meiosis at rate 1 per Morgan of its
+transmitting parent's map (female or male; the orientation bit of an unoriented couple swaps
+them), a label switch at the person's switch rate.  Events are independent Poisson processes
+(Haldane, D-0078), so the chain is reversible with the uniform law over the compiled states as
+its stationary law.  The data are the observation track (`Track`): the pair codes of the
+genotyped people per interval between breakpoints.  Inside interval $j$ the state may move only
+within the compatible set $C_j$ (hidden moves), at a breakpoint exactly one event happens
+(weight: its local rate), in a merged window up to `kmax` events (weights: Haldane
+probabilities over the window):
+$$\alpha^+_j=\alpha_j\exp(\ell_j Q_{C_jC_j}),\qquad
+  \alpha_{j+1}(\mathbf s')=\sum_{\mathbf s\to\mathbf s'}\alpha^+_j(\mathbf s)\,\lambda_e(b_{j+1}).$$
+$Q_{CC}$ is the generator restricted to the compatible set: off-diagonal entries are the
+events' lengths over the interval (each on its own map), and the diagonal loses the length of
+every event, so the mass lost is the probability that something observable happened.  Over an
+interval the generator uses each map's integrated length (exact when the maps are
+proportional along the interval; the exact time-ordered product differs only through the
+variation of the female-to-male ratio inside one interval).
+
+**Rooted forward-backward (4.5.2).**  The full compatible set is enumerated only at the root,
+the interval with the smallest compatible set among the `n_start` intervals with the most
+active segments.  Since the chain is reversible, the chromosome is a two-branch tree at the
+root.  Per branch: a filter outward from the root that reaches new states only by `closure`
+(one-event moves inside the compatible set) and by the events at breakpoints, and prunes, after
+every step, the lightest states whose total weight is at most `prune` (their mass is
+reported); then the backward messages inward on the same live sets.  The root's posterior is
+$\pi\,e\,L\,R$; the posterior at every other site is a re-run of the filter from the root with
+the other branch's message folded in, on the stored operators.  The normalizer is
+$Z_H=\Pr(\text{segments}\mid H)$ (a density in the positions of the point breakpoints).
+
+**Limits (D-0079 with 4.5.2).**  The live states after pruning are bounded by `max_live`, and
+the search steps (candidate states tested against an observation: enumeration at the root,
+closures, breakpoint successors) by `max_steps`; reaching either raises `LimitExceeded`, and the
+caller falls back (degree cap 2).  **Restart (3.4):** when no compatible state is reached at a
+breakpoint, the chain restarts there from the stationary law on the new compatible set and the
+event is counted.
+
+**Label evidence (3.3).**  `origin_prior` is a likelihood at the chromosome's start and
+`origin_evidence` at its records' midpoints, on "haplotype 1 is truly maternal"
+$=\sigma_i\oplus o$; switches are events.  A labeled person who shares no segment with the
+window on a chromosome has a free label there: her bit is fixed and her label posterior comes
+from her own evidence (`two_state_posterior`).
+
+Sites.  Every interval has a site at its start and its end, and knots at most `knot_cm` apart
+inside; posteriors (and the transmission map) are reported at the sites.
+"""
+from dataclasses import dataclass, field
+
+import numpy as np
+import scipy.linalg
+import scipy.sparse as sps
+from scipy.sparse.linalg import expm_multiply
+
+from ._compile import KIND_MEIOSIS
+from ._states import LimitExceeded
+from ._track import WINDOW
+
+__all__ = ['ChainOptions', 'ChainSpec', 'ChainResult', 'run_chain', 'two_state_posterior',
+           'ChainError']
+
+
+class ChainError(Exception):
+    """The chain cannot run: an interval whose observation no state matches."""
+
+
+@dataclass
+class ChainOptions:
+    """Options of the chain (module notes).
+
+    max_live    live states per site after pruning (D-0079's limit)
+    max_steps   search steps per chromosome
+    prune       per step, the lightest states whose total normalized weight is at most this
+                are dropped (0: exact)
+    n_start     candidate root intervals (the most active segments)
+    start_steps search steps per candidate root enumeration
+    knot_cm     largest distance between sites inside an interval
+    dense_max   live sets up to this size use a dense matrix exponential
+    closure_cap a closure larger than this many states stops the chain ('live')"""
+    max_live: int = 10000
+    max_steps: int = 5_000_000
+    prune: float = 1e-6
+    n_start: int = 5
+    start_steps: int = 500_000
+    knot_cm: float = 5.0
+    dense_max: int = 300
+    closure_cap: int = 100000
+
+
+@dataclass
+class ChainSpec:
+    """What the chain needs besides the track.
+
+    sp         `StateSpace` (with its fixed bits)
+    maps       list of `PiecewiseMap`: 0 female, 1 male, then one per label-switch process
+    ev_base    (E,) map of each event (meiosis: its parent's sex in the graph; label: its map)
+    ev_orient  (E,) orientation bit that swaps a meiosis event's sex (-1 none)
+    evidence   list of (position cM, label bit, orientation bit or -1, prob): likelihood
+               factors prob / 1 - prob on "haplotype 1 maternal" (sigma xor o)
+    n_fixed    fixed bits (prior mass 1 on their value)"""
+    sp: object
+    maps: list
+    ev_base: np.ndarray
+    ev_orient: np.ndarray
+    evidence: list = field(default_factory=list)
+    n_fixed: int = 0
+
+    @classmethod
+    def build(cls, sp, sexmaps, chrom, labels=None, ids=None, label_maps=None):
+        """A spec for one chromosome: `sexmaps` (`SexMaps`), the `LabelModel` and the ids of
+        the observed people (for the labels' switch maps and evidence).  label_maps: {node:
+        PiecewiseMap} to override."""
+        cp = sp.cp
+        L = sexmaps.length(chrom)
+        maps = [sexmaps.sex_map(chrom, 0), sexmaps.sex_map(chrom, 1)]
+        node_id = {}
+        if ids is not None:
+            for j, v in enumerate(cp.observed.tolist()):
+                node_id[v] = ids[j]
+        lmap = {}
+        ev = cp.events
+        base = np.zeros(len(ev), np.int64)
+        orient = np.full(len(ev), -1, np.int64)
+        from ._maps import PiecewiseMap
+        for k, e in enumerate(ev):
+            if e.kind == KIND_MEIOSIS:
+                base[k] = int(e.sex0) if e.sex0 >= 0 else 0
+                orient[k] = int(e.orient)
+            else:
+                v = int(e.person)
+                if v not in lmap:
+                    if label_maps is not None and v in label_maps:
+                        pm = label_maps[v]
+                    elif labels is not None and v in node_id:
+                        pm = labels.switch_map(node_id[v], chrom, L)
+                    else:
+                        pm = PiecewiseMap([0, L], [0, 0])
+                    lmap[v] = len(maps)
+                    maps.append(pm)
+                base[k] = lmap[v]
+        evid = []
+        if labels is not None and ids is not None:
+            for v, b in cp.label_bit.items():
+                if b in sp.fixed:
+                    continue
+                pid = node_id.get(v)
+                if pid is None:
+                    continue
+                o = int(cp.label_orientation.get(b, -1))
+                p0 = labels.prior(pid)
+                if p0 != 0.5:
+                    evid.append((0.0, b, o, p0))
+                for x, pr in labels.evidence(pid, chrom):
+                    evid.append((x, b, o, pr))
+        return cls(sp, maps, base, orient, evid, len(sp.fixed))
+
+
+@dataclass
+class ChainResult:
+    """One chromosome's chain.
+
+    log_z        log Z_H (natural log); NaN when the chain restarted (then it is the sum over
+                 its pieces)
+    pos          (K,) site positions (cM); interval (K,) their intervals
+    live, post   per site: the live states (packed) and their posterior weights
+    orientation  {orientation bit: P(bit = 1)}
+    diagnostics  dict: root, root_size, candidates, steps, max_live, discarded, restarts,
+                 states (sum of live sizes over sites)"""
+    log_z: float
+    pos: np.ndarray
+    interval: np.ndarray
+    live: list
+    post: list
+    orientation: dict
+    diagnostics: dict
+
+
+def two_state_posterior(pos, switch_map, prior, evidence):
+    """P(sigma = 1) at positions `pos` (sorted, cM) of a two-state label with flips on
+    `switch_map`, P(sigma = 1) = `prior` at 0 and `evidence` [(x, prob)] (applied at the
+    nearest site at or before x); also the log-likelihood of the evidence."""
+    pos = np.asarray(pos, float)
+    K = pos.size
+    em = np.ones((K, 2))
+    em[0] *= (1 - prior, prior)
+    for x, pr in evidence:
+        k = int(np.clip(np.searchsorted(pos, x, side='right') - 1, 0, K - 1))
+        em[k] *= (1 - pr, pr)
+    cum = switch_map.at(pos) / 100.0
+    pf = 0.5 * (1 - np.exp(-2 * np.diff(cum)))
+    a = np.zeros((K, 2))
+    ll = 0.0
+    v = em[0].copy()
+    for k in range(K):
+        if k:
+            v = np.array([v[0] * (1 - pf[k - 1]) + v[1] * pf[k - 1],
+                          v[1] * (1 - pf[k - 1]) + v[0] * pf[k - 1]]) * em[k]
+        s = v.sum()
+        ll += np.log(s)
+        v = v / s
+        a[k] = v
+    b = np.ones(2)
+    out = np.zeros(K)
+    for k in range(K - 1, -1, -1):
+        g = a[k] * b
+        out[k] = g[1] / g.sum()
+        if k:
+            bb = b * em[k]
+            b = np.array([bb[0] * (1 - pf[k - 1]) + bb[1] * pf[k - 1],
+                          bb[1] * (1 - pf[k - 1]) + bb[0] * pf[k - 1]])
+            b /= b.sum()
+    return out, ll
+
+
+# ---- operators ------------------------------------------------------------------------------
+
+class _Op:
+    """A step of the chain from the live states of one site (src) to the next (dst).
+    fwd(v) maps a vector on src to dst; back(v) a vector on dst to src."""
+
+    def restrict(self, kept):
+        raise NotImplementedError
+
+
+class _Mat(_Op):
+    def __init__(self, M):
+        self.M = M.tocsr()
+
+    def fwd(self, v):
+        return self.M.T @ v
+
+    def back(self, v):
+        return self.M @ v
+
+    def restrict(self, kept):
+        self.M = self.M[:, kept].tocsr()
+
+
+class _Dense(_Op):
+    def __init__(self, E, src_idx):
+        self.E = E[src_idx]                           # rows: src, columns: the closure set
+
+    def fwd(self, v):
+        return v @ self.E
+
+    def back(self, v):
+        return self.E @ v
+
+    def restrict(self, kept):
+        self.E = np.ascontiguousarray(self.E[:, kept])
+
+
+class _Sparse(_Op):
+    def __init__(self, A, src_idx, n):
+        self.A, self.src_idx, self.n = A, src_idx, n
+        self.kept = np.arange(n)
+
+    def fwd(self, v):
+        x = np.zeros(self.n)
+        x[self.src_idx] = v
+        return expm_multiply(self.A, x)[self.kept]
+
+    def back(self, v):
+        x = np.zeros(self.n)
+        x[self.kept] = v
+        return expm_multiply(self.A, x)[self.src_idx]
+
+    def restrict(self, kept):
+        self.kept = self.kept[kept]
+
+
+class _Restart(_Op):
+    def __init__(self, n_src, pi):
+        self.n_src, self.pi = n_src, pi
+
+    def fwd(self, v):
+        return v.sum() * self.pi
+
+    def back(self, v):
+        return np.full(self.n_src, float(self.pi @ v))
+
+    def restrict(self, kept):
+        self.pi = self.pi[kept]
+
+
+# ---- the chain ------------------------------------------------------------------------------
+
+class _Runner:
+    def __init__(self, spec, track, opts):
+        self.spec, self.track, self.o = spec, track, opts
+        self.sp = spec.sp
+        sp = self.sp
+        self.steps = 0
+        self.restarts = 0
+        self.discarded = 0.0
+        self.max_live = 0
+        E = len(sp.cp.events)
+        self.E = E
+        self.free = np.array([sp.event_free[k] and sp.cp.events[k].mask != 0
+                              for k in range(E)], bool) if E else np.zeros(0, bool)
+        self.log_prior = -np.log(2.0) * (sp.B - spec.n_fixed)
+        # sites
+        pos, itv = [], []
+        for j in range(track.J):
+            a, b = float(track.start[j]), float(track.end[j])
+            n = max(1, int(np.ceil((b - a) / opts.knot_cm))) if b > a else 0
+            xs = [a] if n == 0 else list(np.linspace(a, b, n + 1))
+            pos += xs
+            itv += [j] * len(xs)
+        self.pos = np.array(pos)
+        self.itv = np.array(itv, np.int64)
+        self.K = self.pos.size
+        self.first = np.r_[True, self.itv[1:] != self.itv[:-1]]
+        # evidence per site: at the start site of the interval holding the position
+        self.site_ev = [[] for _ in range(self.K)]
+        starts = np.flatnonzero(self.first)
+        for x, b, o, pr in spec.evidence:
+            j = int(np.clip(np.searchsorted(track.start, x, side='right') - 1, 0, track.J - 1))
+            self.site_ev[int(starts[j])].append((b, o, pr))
+        self.cum = np.array([m.at(self.pos) for m in spec.maps]) / 100.0     # (n_maps, K)
+
+    # -- helpers --------------------------------------------------------------------------
+
+    def _mapidx(self, P):
+        """(k, E) map index of every event for states P."""
+        sp, spec = self.sp, self.spec
+        mi = np.broadcast_to(spec.ev_base, (P.shape[0], self.E)).copy()
+        for ob in np.unique(spec.ev_orient[spec.ev_orient >= 0]).tolist():
+            sel = spec.ev_orient == ob
+            mi[:, sel] ^= sp.bit(P, ob)[:, None].astype(np.int64)
+        return mi
+
+    def _active(self, vals):
+        """Events usable with per-map values `vals` (any state's map value positive)."""
+        spec = self.spec
+        ok = vals[spec.ev_base] > 0
+        o = spec.ev_orient >= 0
+        ok[o] |= vals[spec.ev_base[o] ^ 1] > 0
+        return np.flatnonzero(self.free & ok)
+
+    def _emit(self, k, P):
+        out = np.ones(P.shape[0])
+        sp = self.sp
+        for b, o, pr in self.site_ev[k]:
+            t = sp.bit(P, b)
+            if o >= 0:
+                t = t ^ sp.bit(P, o)
+            out *= np.where(t == 1, pr, 1.0 - pr)
+        return out
+
+    def _budget(self):
+        return self.o.max_steps - self.steps
+
+    def _count(self, n):
+        self.steps += int(n)
+        if self.steps > self.o.max_steps:
+            raise LimitExceeded('steps')
+
+    def _enumerate(self, j, cap=None, max_steps=None):
+        P, st, stopped = self.sp.start(self.track.codes[j], cap=cap, max_steps=max_steps)
+        return P, st, stopped
+
+    # -- operators ------------------------------------------------------------------------
+
+    def _hidden(self, k, src, alpha):
+        """Hidden moves from site k to k+1 (same interval)."""
+        sp = self.sp
+        lens = self.cum[:, k + 1] - self.cum[:, k]
+        act = self._active(lens)
+        j = int(self.itv[k])
+        if act.size == 0:
+            return _Mat(sps.identity(src.shape[0], format='csr')), src, alpha.copy()
+        S, st = sp.closure(src, self.track.codes[j], act, budget=self._budget(),
+                           cap=self.o.closure_cap)
+        self._count(st)
+        n = S.shape[0]
+        mi = self._mapidx(S)[:, act]
+        ell = lens[mi]
+        rows, cols, vals = [], [], []
+        idx = np.arange(n)
+        for q, e in enumerate(act.tolist()):
+            part = sp.lookup(S, S ^ sp.event_masks[e])
+            sel = part >= 0
+            rows.append(idx[sel])
+            cols.append(part[sel])
+            vals.append(ell[sel, q])
+        rows = np.concatenate(rows + [idx])
+        cols = np.concatenate(cols + [idx])
+        vals = np.concatenate(vals + [-ell.sum(axis=1)])
+        A = sps.csr_matrix((vals, (rows, cols)), shape=(n, n))
+        src_idx = sp.lookup(S, src)
+        if n <= self.o.dense_max:
+            w, V = scipy.linalg.eigh(A.toarray())
+            Ex = (V * np.exp(w)) @ V.T
+            np.maximum(Ex, 0.0, out=Ex)
+            op = _Dense(Ex, src_idx)
+        else:
+            op = _Sparse(A, src_idx, n)
+        return op, S, np.maximum(op.fwd(alpha), 0.0)
+
+    def _jump(self, k, src, alpha, j_next, x):
+        """A point breakpoint at x: exactly one event, into interval j_next."""
+        sp = self.sp
+        rates = np.array([m.slope(x) for m in self.spec.maps], float)
+        act = self._active(rates)
+        if act.size == 0 or src.shape[0] == 0:
+            return None
+        mi = self._mapidx(src)[:, act]
+        lam = rates[mi]                                                # (k, Ea)
+        cand = (src[:, None, :] ^ sp.event_masks[act][None, :, :]).reshape(-1, sp.nbytes)
+        w = lam.reshape(-1)
+        si = np.repeat(np.arange(src.shape[0]), act.size)
+        keep = w > 0
+        cand, w, si = cand[keep], w[keep], si[keep]
+        U, inv = sp.unique(cand)
+        self._count(U.shape[0])
+        ok = sp.consistent(U, self.track.codes[j_next])
+        if not ok.any():
+            return None
+        newi = np.cumsum(ok) - 1
+        m = ok[inv]
+        M = sps.csr_matrix((w[m], (si[m], newi[inv[m]])), shape=(src.shape[0], int(ok.sum())))
+        op = _Mat(M)
+        return op, U[ok], np.maximum(op.fwd(alpha), 0.0)
+
+    def _window(self, k, src, alpha, j_next, lo, hi, kmax):
+        """A merged window [lo, hi]: up to kmax events (Haldane probabilities)."""
+        sp = self.sp
+        lens = np.array([(m.at(hi) - m.at(lo)) / 100.0 for m in self.spec.maps])
+        act = self._active(lens)
+        n0 = src.shape[0]
+        ent_s = src.copy()
+        ent_i = np.arange(n0)
+        ent_c = np.zeros(n0, np.int64)
+        ent_w = np.ones(n0)
+        mi_all = self._mapidx(src)
+        for e in act.tolist():
+            p = 0.5 * (1.0 - np.exp(-2.0 * lens[mi_all[ent_i, e]]))
+            stay_w = ent_w * (1.0 - p)
+            go = (ent_c < kmax) if kmax >= 0 else np.ones(ent_c.size, bool)
+            go &= p > 0
+            ent_s = np.concatenate([ent_s, ent_s[go] ^ sp.event_masks[e]])
+            ent_i = np.concatenate([ent_i, ent_i[go]])
+            ent_c = np.concatenate([ent_c, ent_c[go] + 1])
+            ent_w = np.concatenate([stay_w, ent_w[go] * p[go]])
+            # merge equal (source, state, count) entries
+            key = np.concatenate([ent_s, ent_i.astype('<i8').view(np.uint8).reshape(-1, 8),
+                                  (ent_c if kmax >= 0 else 0 * ent_c).astype('<i8')
+                                  .view(np.uint8).reshape(-1, 8)], axis=1)
+            kk = np.ascontiguousarray(key).view(np.dtype((np.void, key.shape[1]))).ravel()
+            _, first, inv = np.unique(kk, return_index=True, return_inverse=True)
+            inv = inv.ravel()
+            ent_w = np.bincount(inv, weights=ent_w, minlength=first.size)
+            ent_s, ent_i, ent_c = ent_s[first], ent_i[first], ent_c[first]
+            if ent_s.shape[0] > self.o.closure_cap:
+                raise LimitExceeded('live', 'window expansion')
+        U, inv = sp.unique(ent_s)
+        self._count(U.shape[0])
+        ok = sp.consistent(U, self.track.codes[j_next])
+        if not ok.any():
+            return None
+        newi = np.cumsum(ok) - 1
+        m = ok[inv]
+        M = sps.csr_matrix((ent_w[m], (ent_i[m], newi[inv[m]])), shape=(n0, int(ok.sum())))
+        op = _Mat(M)
+        return op, U[ok], np.maximum(op.fwd(alpha), 0.0)
+
+    def _restart(self, src, j_next):
+        P, st, stopped = self._enumerate(j_next, cap=self.o.max_live,
+                                         max_steps=max(1, min(self.o.start_steps, self._budget())))
+        self._count(st)
+        if stopped is not None:
+            raise LimitExceeded('live' if stopped == 'cap' else 'steps', 'restart')
+        if P.shape[0] == 0:
+            raise ChainError('no state matches the observation of interval %d' % j_next)
+        self.restarts += 1
+        pi = np.full(P.shape[0], np.exp(self.log_prior))
+        return _Restart(src.shape[0], pi), P
+
+    def _step(self, k, kn, src, alpha):
+        """The operator from site k to site kn (kn = k +- 1), the dst live set and the
+        propagated (not yet emitted) weights."""
+        lo_k, hi_k = min(k, kn), max(k, kn)
+        if self.itv[lo_k] == self.itv[hi_k]:
+            # hidden moves: the operator is symmetric, so the same in both directions
+            return self._hidden_dir(lo_k, src, alpha)
+        j = int(self.itv[lo_k])                       # transition j -> j+1
+        jn = int(self.itv[kn])
+        tr = self.track
+        if tr.kind[j] == WINDOW:
+            r = self._window(k, src, alpha, jn, tr.lo[j], tr.hi[j], int(tr.kmax[j]))
+        else:
+            r = self._jump(k, src, alpha, jn, float(tr.lo[j]))
+        if r is None:
+            op, P = self._restart(src, jn)
+            return op, P, op.fwd(alpha)
+        return r
+
+    def _hidden_dir(self, lo_k, src, alpha):
+        return self._hidden(lo_k, src, alpha)
+
+    def _prune(self, a):
+        """Indices kept after pruning a normalized vector, and the mass dropped."""
+        if self.o.prune <= 0 or a.size <= 1:
+            return np.flatnonzero(a > 0) if a.size > 1 else np.arange(a.size), \
+                float(a[a <= 0].sum()) if a.size > 1 else 0.0
+        o = np.argsort(a, kind='stable')
+        c = np.cumsum(a[o])
+        nd = int(np.searchsorted(c, self.o.prune, side='right'))
+        nd = min(nd, a.size - 1)
+        keep = np.sort(o[nd:])
+        return keep, float(c[nd - 1]) if nd > 0 else 0.0
+
+    def filter(self, k0, root, a0, direction):
+        """Filter outward from site k0 (direction +1 or -1): live sets, operators, weights."""
+        live = {k0: root}
+        ops = {}
+        a = a0 / a0.sum()
+        k = k0
+        while 0 <= k + direction < self.K:
+            kn = k + direction
+            op, P, an = self._step(k, kn, live[k], a)
+            an = an * self._emit(kn, P)
+            s = an.sum()
+            if not s > 0:
+                op, P = self._restart(live[k], int(self.itv[kn]))
+                an = op.fwd(a) * self._emit(kn, P)
+                s = an.sum()
+                if not s > 0:
+                    raise ChainError('no weight after a restart')
+            an = an / s
+            keep, dropped = self._prune(an)
+            if keep.size < an.size:
+                op.restrict(keep)
+                P = P[keep]
+                an = an[keep] / an[keep].sum()
+                self.discarded += dropped
+            if P.shape[0] > self.o.max_live:
+                raise LimitExceeded('live', '%d states at site %d' % (P.shape[0], kn))
+            self.max_live = max(self.max_live, P.shape[0])
+            live[kn] = P
+            ops[k] = op
+            a = an
+            k = kn
+        return live, ops
+
+    def backward(self, k0, live, ops, direction):
+        """Messages toward the root: msg[k] = P(data beyond k | s_k) (scaled), and the sum of
+        the log scales."""
+        ks = sorted(live, reverse=(direction > 0))       # from the far end to the root
+        msg = {ks[0]: np.ones(live[ks[0]].shape[0])}
+        logs = 0.0
+        for k in ks[1:]:
+            kn = k + direction
+            v = ops[k].back(self._emit(kn, live[kn]) * msg[kn])
+            s = v.max() if v.size else 0.0
+            if not s > 0:
+                v = np.ones_like(v)
+                s = 1.0
+            logs += np.log(s)
+            msg[k] = v / s
+        return msg, logs
+
+    def rerun(self, k0, live, ops, init, msg, direction):
+        """Posterior at every site of one branch: the filter from the root with `init`
+        (normalized), on the stored operators, times the branch's messages."""
+        post = {}
+        a = init / init.sum()
+        g = a * msg[k0]
+        post[k0] = g / g.sum()
+        k = k0
+        while (k + direction) in live:
+            kn = k + direction
+            a = ops[k].fwd(a) * self._emit(kn, live[kn])
+            s = a.sum()
+            a = a / s if s > 0 else a
+            g = a * msg[kn]
+            gs = g.sum()
+            post[kn] = g / gs if gs > 0 else g
+            k = kn
+        return post
+
+    def run(self):
+        tr, o, sp = self.track, self.o, self.sp
+        # the root: the smallest compatible set among the intervals with most active segments
+        order = np.lexsort((-(tr.end - tr.start), -tr.n_active))
+        cands = order[:max(1, o.n_start)].tolist()
+        best = None
+        tried = []
+        for j in cands:
+            P, st, stopped = self._enumerate(j, cap=o.max_live, max_steps=o.start_steps)
+            self._count(st)
+            tried.append((int(j), int(P.shape[0]), stopped))
+            if stopped is None and P.shape[0] and (best is None or P.shape[0] < best[1].shape[0]):
+                best = (j, P)
+        if best is None:
+            if all(t[1] == 0 and t[2] is None for t in tried):
+                raise ChainError('no state matches the observation at the start')
+            raise LimitExceeded('start', str(tried))
+        j0, root = best
+        k0 = int(np.flatnonzero(self.itv == j0)[0])
+        self.max_live = root.shape[0]
+        pi = np.full(root.shape[0], np.exp(self.log_prior))
+        e0 = self._emit(k0, root)
+        liveR, opsR = self.filter(k0, root, pi * e0, +1)
+        liveL, opsL = self.filter(k0, root, pi * e0, -1)
+        msgR, lsR = self.backward(k0, liveR, opsR, +1)
+        msgL, lsL = self.backward(k0, liveL, opsL, -1)
+        w0 = pi * e0 * msgR[k0] * msgL[k0]
+        z0 = w0.sum()
+        log_z = np.log(z0) + lsR + lsL if z0 > 0 else -np.inf
+        postR = self.rerun(k0, liveR, opsR, pi * e0 * msgL[k0], msgR, +1)
+        postL = self.rerun(k0, liveL, opsL, pi * e0 * msgR[k0], msgL, -1)
+        live = [None] * self.K
+        post = [None] * self.K
+        for k in range(self.K):
+            if k >= k0:
+                live[k], post[k] = liveR[k], postR[k]
+            else:
+                live[k], post[k] = liveL[k], postL[k]
+        g0 = post[k0]
+        orient = {}
+        for b in sp.cp._orient_bits:
+            if b in sp.fixed:
+                orient[b] = float(sp.fixed[b])
+            else:
+                orient[b] = float(g0[sp.bit(root, b) == 1].sum())
+        diag = dict(root=int(j0), root_size=int(root.shape[0]), candidates=tried,
+                    steps=int(self.steps), max_live=int(self.max_live),
+                    discarded=float(self.discarded), restarts=int(self.restarts),
+                    states=int(sum(x.shape[0] for x in live)), sites=int(self.K),
+                    intervals=int(tr.J))
+        if self.restarts:
+            diag['log_z_pieces'] = True
+        return ChainResult(float(log_z), self.pos, self.itv, live, post, orient, diag)
+
+
+def run_chain(spec, track, opts=None):
+    """Run the chain of one chromosome (module notes): a `ChainResult`.  Raises
+    `LimitExceeded` when a limit is reached and `ChainError` when an observation is
+    impossible."""
+    return _Runner(spec, track, opts or ChainOptions()).run()

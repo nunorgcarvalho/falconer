@@ -14,7 +14,7 @@ import pandas as pd
 from hb4_report import NUC, load, md, pooled_mse, section, val
 
 SNP, GAU, PEEL = 'snipar[backup]', 'snipar_lin[k0.70]', 'snipar_lin[peel]'
-PH = ('snipar[phased]', 'snipar_lin[k0.70,phased]', 'snipar_lin[peel,phased]')
+PH = ('snipar[phased]', 'snipar_lin[k0.70_phased]', 'snipar_lin[peel_phased]')
 
 
 def class_table(base, methods, pops=None):

@@ -168,9 +168,9 @@ METHODS = ([('observed', 'observed', {}), ('af_pop', 'af_pop', {}), ('uaf_pop', 
               for k in KAPPAS]
            # HB-5: the exact relatives' prior by peeling the pedigree, against the Gaussian one
            + [('snipar_lin[peel]', 'snipar_lin:prior=peel', {'ibd': 'true'}),
-              ('snipar_lin[peel,phased]', 'snipar_lin:prior=peel',
+              ('snipar_lin[peel_phased]', 'snipar_lin:prior=peel',
                {'ibd': 'true', 'phased': True}),
-              ('snipar_lin[k0.70,phased]', 'snipar_lin:kappa=0.7',
+              ('snipar_lin[k0.70_phased]', 'snipar_lin:kappa=0.7',
                {'ibd': 'true', 'phased': True})])
 # run only when named in --methods: snipar's IBD HMM costs minutes even at the small size; the
 # neighborhood caps are for the dense cohort; the kappa grid and missing=fill are for HB-4
@@ -178,7 +178,7 @@ OPT_IN = (('snipar[infer]',) + tuple('glaive[cap%d]' % k for k in CAPS)
           + ('glaive[nocap]', 'glaive[deg4]', 'glaive[deg4-nocap]')
           + ('snipar_lin[fill]', 'snipar_lin[infer]')
           + tuple('snipar_lin[k%.2f]' % k for k in KAPPAS)
-          + ('snipar_lin[peel]', 'snipar_lin[peel,phased]', 'snipar_lin[k0.70,phased]'))
+          + ('snipar_lin[peel]', 'snipar_lin[peel_phased]', 'snipar_lin[k0.70_phased]'))
 # pedigree-error variants: the methods that read the graph's relationships
 S5_METHODS = ('uaf_pop', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq2[blup]', 'lin_leq3[blup]',
               'lin_leq3[equal]', 'glaive', 'snipar', 'best')

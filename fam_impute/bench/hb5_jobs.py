@@ -20,7 +20,7 @@ import os
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 METHODS = ['uaf_pop', 'snipar[backup]', 'snipar_lin[k0.70]', 'snipar_lin[peel]']
-PHASED = ['snipar[phased]', 'snipar_lin[k0.70,phased]', 'snipar_lin[peel,phased]']
+PHASED = ['snipar[phased]', 'snipar_lin[k0.70_phased]', 'snipar_lin[peel_phased]']
 POPS = ('rm', 'am6', 'bn05', 'mig05', 'dense', 'bn05_sparse')
 
 # (cpus, mem, time) per group: each within the standing approval (<= 9 h, <= 128 GB)

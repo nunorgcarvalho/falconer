@@ -63,6 +63,43 @@ pooled frequency (random mating, no structure). In a one-parent family at a SNP 
 parent's call is missing, the core uses the no-parent branch; her side's prior there is
 Hardy-Weinberg.
 
+## The exact prior (`prior='peel'`)
+
+The Gaussian message is a linear summary of the relatives, and $\kappa$ exists only because it
+is too sharp: a relative's true information about a parent is a mixture over the IBD states she
+shares with that parent, which a Gaussian cannot represent. With a known pedigree the prior can
+be computed exactly instead (`_peel.py`, design section 2.5, task HB-5). At one locus,
+$\Pr(G_M,G_F,D_{\rm rel})$ is a pedigree likelihood: Hardy-Weinberg founders, Mendelian
+transmissions, and the relatives' calls as evidence. Summing out the latent relatives by
+variable elimination (Elston-Stewart on a tree, a small junction tree on a loop) gives the
+$3\times3$ prior with no approximation and no $\kappa$.
+
+- **Which relatives.** The same as the Gaussian prior's: genotyped relatives within `degree` of a
+  latent parent, without the couple's genotyped children and their descendants. A genotyped
+  parent of a one-parent family is not evidence (she is in $L$): the prior is the joint table of
+  both parents, which the posterior conditions on her call, or uses as is where her call is
+  missing.
+- **The subpedigree.** The ancestors of the couple and of the evidence, restricted to nodes within
+  `degree` of a latent parent (a parent cut off by the restriction counts as an unrelated
+  founder). Latent founders with one child are summed out, and nodes not connected to the couple
+  dropped; both are exact.
+- **Exact where the Gaussian prior approximates.** Missing calls (a relative's evidence is all
+  ones at that SNP), an inbred parent, a related couple (their correlation comes out of the
+  pedigree), MZ twins (one node, the members' calls multiplied).
+- **Cost.** Per couple and block, one elimination over its subpedigree (24 nodes and 11
+  relatives on average in the psgs populations), vectorized over the block's SNPs. Couples with
+  identical subpedigrees are batched, but in a real population almost every couple's is unique,
+  so the cost is a Python loop over couples. A tree has width 3; loops widen it; a couple wider
+  than `max_width` (7) keeps the Gaussian prior (`diagnostics['snipar_lin']['peel']
+  ['n_fallback']`).
+- **Mendelian errors.** If the relatives' calls cannot all be true at a SNP, the prior there is
+  Hardy-Weinberg (counted, `inconsistent_cells`); there is no genotyping-error model.
+- **Input.** A pedigree: `from_pedigree`, `from_parents`, `from_table`, or `from_pairs` (whose
+  latent nodes are pedigree nodes). Moment tables (`from_structure`) and ensembles are refused:
+  use `prior='gauss'` there.
+
+Measured: see "Measured" below (HB-5).
+
 ## Use
 
 ```python
@@ -79,6 +116,8 @@ res = fi.impute(geno, fam, 'best', ibd='infer', cm=cm)        # snipar_lin insid
 | `form` | covariance | or `precision` (a pedigree known as a whole) |
 | `max_relatives` | 200 | cap on one couple's conditioning set |
 | `missing` | exact | a relative's missing call leaves her out at that SNP; `fill`: her call is $2p$ |
+| `prior` | gauss | the relatives' prior: `gauss` (the tempered Gaussian message) or `peel` (exact, needs a pedigree; below) |
+| `max_width` | 7 | `prior=peel`: couples whose elimination needs a wider table keep the Gaussian prior |
 | `phased`, `half_window`, `ibd_threshold`, `pcov` | as snipar | |
 
 Coverage and run inputs are snipar's ([snipar.md](snipar.md)): one parent genotyped, or two or

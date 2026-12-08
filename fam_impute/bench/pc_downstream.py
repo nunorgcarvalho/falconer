@@ -79,7 +79,11 @@ parents' and to the probands' (`corr_par_true:PC1`, `corr_par_pro:PC1`, `seg_sha
 Var(proband - mid-parent) / Var(proband)).  REML also records `pc_var_ols`: the PC variance
 from the OLS effects at REML's fitted covariance, which separates GLS weighting from the
 components in the REML-HE gap.  `--n-chrom` overrides the genome's number of 1-Morgan
-chromosomes (the `pop` label gets `_c<n>`).
+chromosomes (the `pop` label gets `_c<n>`).  For `both`, the parts of the PC variance
+(`falconer.rdr.pc_part_matrices`): `pc_direct`, `pc_parental`, `pc_cross` and their total, and
+the deviation parts with the probands' PCs as $D = C - P$ (`pc_seg_direct` $= b^2$Var(D),
+`pc_seg_parental`, `pc_seg_cross`); REML adds a standard error to each (`<metric>_se`).
+`bothms` is `both` with the diagnostic `min_segregation` rule (`--min-seg`).
 
 Rows of the output table (`pcdown_<pop>_<size>_s<seed>.csv`): pop, size, seed, method,
 min_tp (the threshold label, 'none' = every covered proband),
@@ -145,23 +149,27 @@ def _thresholds(spec):
 
 
 def _pc_set(covar, n_pcs):
-    """('pcs' | 'ppcs' | 'both', number of PCs) of a covariate label such as 'ppcs' or 'both20'
-    (None for 'none' / 'pcre')."""
-    m_ = re.fullmatch(r'(pcs|ppcs|both)(\d*)', covar)
+    """('pcs' | 'ppcs' | 'both' | 'bothms', number of PCs) of a covariate label such as 'ppcs' or
+    'both20' (None for 'none' / 'pcre').  'bothms' is 'both' with falconer.rdr's diagnostic
+    min_segregation rule (--min-seg) applied to the probands' PCs."""
+    m_ = re.fullmatch(r'(pcs|ppcs|bothms|both)(\d*)', covar)
     if m_ is None:
         return None
     return m_.group(1), int(m_.group(2) or n_pcs)
 
 
 def _design(covar, n_pcs, pro, par):
-    """(C, isdir) of a covariate set over some rows: the probands' PCs `pro`, the mid-parent
-    PCs `par` (n, K each), or both (parental first; isdir marks the probands' columns)."""
+    """(C, isdir, pair) of a covariate set over some rows: the probands' PCs `pro`, the
+    mid-parent PCs `par` (n, K each), or both (parental first; isdir marks the probands' columns,
+    pair gives each probands' column the position of the parental column on the same axis, for
+    the deviation parts of falconer.rdr.pc_part_matrices; None for one set)."""
     kind, k = _pc_set(covar, n_pcs)
     if kind == 'pcs':
-        return pro[:, :k], np.zeros(k, dtype=bool)
+        return pro[:, :k], np.zeros(k, dtype=bool), None
     if kind == 'ppcs':
-        return par[:, :k], np.zeros(k, dtype=bool)
-    return np.column_stack([par[:, :k], pro[:, :k]]), np.r_[np.zeros(k, bool), np.ones(k, bool)]
+        return par[:, :k], np.zeros(k, dtype=bool), None
+    return (np.column_stack([par[:, :k], pro[:, :k]]), np.r_[np.zeros(k, bool), np.ones(k, bool)],
+            np.r_[np.full(k, -1), np.arange(k)])
 
 
 def _r2(y, C):
@@ -171,20 +179,20 @@ def _r2(y, C):
     return float(1.0 - np.var(y - A @ b) / np.var(y))
 
 
-def _pc_terms(C, isdir, KK):
+def _pc_terms(C, isdir, KK, pair=None):
     r"""The pieces of the PC variances of HE (falconer.rdr, method='he') for the PC columns C
     (n, k) with isdir marking the probands' own: Lt = L' with L the OLS map y -> PC effects
     (intercept fitted), S the covariance of the centered columns, the matrices M of the parts
-    ('tot' = S, 'dir' = S_D, 'nd' = S - S_D), tr(M L K_c L') for the fitted matrices and the
-    error (the correction is linear in the components), and L L'."""
+    (falconer.rdr.pc_part_matrices: 'tot' = S, 'dir' = S_C, 'nd' = S - S_C, 'par', 'cross', and
+    with `pair` the deviation parts 'sdir', 'spar', 'scross'), tr(M L K_c L') for the fitted
+    matrices and the error (the correction is linear in the components), and L L'."""
+    from falconer.rdr import pc_part_matrices
     n = C.shape[0]
     A_ = np.column_stack([np.ones(n), C])
     Lt = np.linalg.pinv(A_)[1:].T
     Cc = C - C.mean(axis=0)
     Sx = Cc.T @ Cc / n
-    Md = np.where(np.outer(isdir, isdir), Sx, 0.0)
-    Mp = np.where(np.outer(~isdir, ~isdir), Sx, 0.0) if isdir.any() else Sx
-    Ms = {'tot': Sx, 'dir': Md, 'nd': Sx - Md, 'par': Mp, 'cross': Sx - Md - Mp}
+    Ms = pc_part_matrices(Sx, isdir, pair)
     LL = Lt.T @ Lt
     tK = [Lt.T @ (K @ Lt) for K in KK] + [LL]
     trK = {k_: np.array([np.trace(M_ @ T_) for T_ in tK]) for k_, M_ in Ms.items()}
@@ -197,6 +205,9 @@ def _pc_draws(Lt, Sx, Ms, trK, Y, TH):
     Bh = Lt.T @ Y
     PV = {k_: np.einsum('kd,kl,ld->d', Bh, M_, Bh) - trK[k_] @ TH for k_, M_ in Ms.items()}
     return PV, np.einsum('kd,kl,ld->d', Bh, Sx, Bh)
+
+
+SEG_PARTS = (('sdir', 'pc_seg_direct'), ('spar', 'pc_seg_parental'), ('scross', 'pc_seg_cross'))
 
 
 def _emit_pc(emit, lab, fit, covar, ph, est, d, th, pv, raw, th_lab):
@@ -212,6 +223,9 @@ def _emit_pc(emit, lab, fit, covar, ph, est, d, th, pv, raw, th_lab):
     if 'par' in pv:
         emit(lab, fit, covar, ph, est, d, 'pc_parental', pv['par'], min_tp=th_lab)
         emit(lab, fit, covar, ph, est, d, 'pc_cross', pv['cross'], min_tp=th_lab)
+    for k_, nm in SEG_PARTS:
+        if k_ in pv:
+            emit(lab, fit, covar, ph, est, d, nm, pv[k_], min_tp=th_lab)
     emit(lab, fit, covar, ph, est, d, 'pc_var_raw', raw, min_tp=th_lab)
     emit(lab, fit, covar, ph, est, d, 'nondirect', th[1] + th[2] + pv['nd'], min_tp=th_lab)
     emit(lab, fit, covar, ph, est, d, 'direct', th[0] + pv['dir'], min_tp=th_lab)
@@ -236,7 +250,7 @@ def _ancestry_diag(emit, lab, th_lab, at_i, ut_i, pro, par, par_true, ks):
              np.var(pro[:, j] - par[:, j]) / np.var(pro[:, j]), min_tp=th_lab)
 
 
-def _reml(a, lab, fit, covar, th_lab, KK, sub_loc, C_all, isdir, Y, idx, D, emit, log):
+def _reml(a, lab, fit, covar, th_lab, KK, sub_loc, C_all, isdir, Y, idx, D, emit, log, pair=None):
     """REML (falconer.greml.fit) on the `sub_loc` rows of the matrices KK, for the first
     `reml_draws` draws of each phenotype model, with a wall-time limit per fit.
 
@@ -248,7 +262,7 @@ def _reml(a, lab, fit, covar, th_lab, KK, sub_loc, C_all, isdir, Y, idx, D, emit
     computed from the OLS effects at REML's fitted covariance (`pc_var_ols`, the total), the
     quantity HE uses, to separate the effect of GLS weighting from that of the components."""
     from falconer import greml
-    from falconer.rdr import _quad_variance
+    from falconer.rdr import _quad_corr, _quad_variance, pc_part_matrices
     mats = [np.ascontiguousarray(K[np.ix_(sub_loc, sub_loc)], dtype=np.float32) for K in KK]
     names = ['o', 'p', 'op']
     Cs = None if covar == 'none' else C_all[sub_loc]
@@ -265,7 +279,6 @@ def _reml(a, lab, fit, covar, th_lab, KK, sub_loc, C_all, isdir, Y, idx, D, emit
         Lols = (AtA_inv @ A_.T)[1:]
         Cc_ = Cs - Cs.mean(axis=0)
         Sx = Cc_.T @ Cc_ / ns
-        dmask = np.outer(isdir, isdir)
     Gs = greml.GRMSet.from_arrays(mats, names=names)
     del mats
     for ph in a.phenos.split(','):
@@ -306,17 +319,21 @@ def _reml(a, lab, fit, covar, th_lab, KK, sub_loc, C_all, isdir, Y, idx, D, emit
                     b_ = np.asarray(r.beta, float)[0, j_]
                     Sb_ = np.asarray(r.beta_cov, float)[np.ix_(j_, j_)]
                     Sk = Sx[np.ix_(cols, cols)]
-                    Md = np.where(dmask[np.ix_(cols, cols)], Sk, 0.0)
                     raw = float(b_ @ Sk @ b_)
-                    pdir, pdirse = _quad_variance(Md, b_, Sb_) if Md.any() else (0.0, 0.0)
-                    pcv, pcse = _quad_variance(Sk - Md, b_, Sb_)
-                    if Md.any():
-                        Mp = np.where(np.outer(~isdir[cols], ~isdir[cols]), Sk, 0.0)
-                        ppar = _quad_variance(Mp, b_, Sb_)[0]
-                    else:
-                        ppar = pcv
-                    emit(lab, fit, covar, ph, 'reml', d, 'pc_parental', ppar, min_tp=th_lab)
-                    emit(lab, fit, covar, ph, 'reml', d, 'pc_cross', pcv - ppar, min_tp=th_lab)
+                    pr_ = None if (pair is None or len(cols) < len(isdir)) else pair
+                    Ms_ = pc_part_matrices(Sk, isdir[cols], pr_)
+                    parts = {k_: _quad_variance(M_, b_, Sb_) for k_, M_ in Ms_.items()}
+                    if isdir[cols].any():
+                        emit(lab, fit, covar, ph, 'reml', d, 'pc_split_corr',
+                             _quad_corr(Ms_['dir'], Ms_['nd'], b_, Sb_), min_tp=th_lab)
+                    pdir, pdirse = parts['dir']
+                    pcv, pcse = parts['nd']
+                    for k_, nm in (('par', 'pc_parental'), ('cross', 'pc_cross'), ('tot', 'pc_total'))\
+                            + SEG_PARTS:
+                        if k_ in parts:
+                            emit(lab, fit, covar, ph, 'reml', d, nm, parts[k_][0], min_tp=th_lab)
+                            emit(lab, fit, covar, ph, 'reml', d, nm + '_se', parts[k_][1],
+                                 min_tp=th_lab)
                     # the OLS total at REML's covariance (what HE's pc_var computes)
                     VA = v[3] * np.column_stack([np.ones(len(sub_loc)), Cs])
                     for c_ in range(3):
@@ -669,9 +686,9 @@ def run(a):
             for fit, KK in fits:
                 for covar in covars:
                     if covar == 'none':
-                        C, isdir = None, None
+                        C, isdir, pair = None, None, None
                     else:
-                        C, isdir = _design(covar, a.n_pcs, pro[idx], extra['par'])
+                        C, isdir, pair = _design(covar, a.n_pcs, pro[idx], extra['par'])
                         if isdir.any():
                             # falconer.rdr's rule: a proband PC that hardly varies within
                             # families (given the parental PCs) is left out of the direct set
@@ -681,11 +698,12 @@ def run(a):
                                 for j_, v_ in enumerate(sh[:3]):
                                     emit(lab, '', covar, '', 'diag', -1, 'wf_share:PC%d' % (j_ + 1), v_,
                                          min_tp=th_lab)
-                            drop = np.flatnonzero(isdir)[sh < a.min_seg]
+                            drop = (np.flatnonzero(isdir)[sh < a.min_seg]
+                                    if _pc_set(covar, a.n_pcs)[0] == 'bothms' else np.zeros(0, int))
                             emit(lab, fit, covar, '', 'diag', -1, 'n_direct_pcs',
                                  int(isdir.sum()) - drop.size, min_tp=th_lab)
                             keep_c = np.setdiff1d(np.arange(C.shape[1]), drop)
-                            C, isdir = C[:, keep_c], isdir[keep_c]
+                            C, isdir, pair = C[:, keep_c], isdir[keep_c], pair[keep_c]
                     Q = _basis(ni, C)
                     he = HEEquations(KK, Q)
                     emit(lab, fit, covar, '', 'diag', -1, 'cond_M', np.linalg.cond(he.M), min_tp=th_lab)
@@ -699,7 +717,7 @@ def run(a):
                     # tr(M L V L') at the fitted components (V linear in them), for M = S (the
                     # total), S_D (the probands' own PCs of 'both': pc_direct) and S - S_D
                     if C is not None:
-                        Lt, Sx, Ms, trK, LL = _pc_terms(C, isdir, KK)
+                        Lt, Sx, Ms, trK, LL = _pc_terms(C, isdir, KK, pair)
                         SigL = sum(THETA[c] * (Rt_i[c] @ Lt) for c in range(3) if THETA[c] != 0)
                         LSL0 = Lt.T @ SigL
                     for ph in phenos:
@@ -741,7 +759,7 @@ def run(a):
                             if cv not in a.reml_covars.split(','):
                                 continue
                             _reml(a, lab, fit, cv, th_lab, KK, sub_loc, C, isdir, Y, idx, D,
-                                  emit, log)
+                                  emit, log, pair)
                             emit(lab, fit, cv, '', 'diag', -1, 'n_reml', sub.size, min_tp=th_lab)
             _write(rows, out_csv)
             log('%-12s [%s] n=%5d  %.1f s  corr(oo,pp)=%.3f' % (lab, th_lab, ni, time.time() - t3,
@@ -818,11 +836,12 @@ def main(argv=None):
                    help="covariate sets of the HE fits (and the candidates for REML): none, pcs "
                         "(the probands' PCs), ppcs (the mid-parents', from the true or imputed "
                         "parental sums), both (parental then the probands', whose variance is "
-                        "pc_direct); a number of PCs may follow, e.g. pcs40 (default --n-pcs)")
+                        "pc_direct), bothms (both with the --min-seg rule); a number of PCs may "
+                        "follow, e.g. pcs40 (default --n-pcs)")
     p.add_argument('--n-pcs', type=int, default=10, help='PCs of a covariate set without a number')
     p.add_argument('--min-seg', type=float, default=0.01,
-                   help="falconer.rdr's min_segregation for the probands' PCs of 'both' "
-                        "(0 keeps them all)")
+                   help="falconer.rdr's diagnostic min_segregation, applied to the probands' "
+                        "PCs of 'bothms' only")
     p.add_argument('--phenos', default='P0,P1',
                    help='phenotype models: P0 (none), P1 (environment of ancestry), P2 (direct '
                         'effect along ancestry), P3 (both)')

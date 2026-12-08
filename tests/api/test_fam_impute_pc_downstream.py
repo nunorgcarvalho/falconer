@@ -91,10 +91,10 @@ def test_pc_parts_match_rdr_fit():
     par = 0.8 * pro + 0.6 * rng.standard_normal((n, 3))
     y = rng.standard_normal(n) + 0.3 * pro[:, 0]
     for covar in ('pcs2', 'ppcs', 'both'):
-        C, isdir = pcd._design(covar, 3, pro, par)
+        C, isdir, pair = pcd._design(covar, 3, pro, par)
         eq = pcd.HEEquations(Ks, pcd._basis(n, C))
         th = eq.solve(eq.q(y[:, None])[:, 0])
-        Lt, Sx, Ms, trK, LL = pcd._pc_terms(C, isdir, Ks)
+        Lt, Sx, Ms, trK, LL = pcd._pc_terms(C, isdir, Ks, pair)
         PV, RAW = pcd._pc_draws(Lt, Sx, Ms, trK, y[:, None], th[:, None])
         if covar == 'both':
             r = rdr.fit(Ks, y, C[:, ~isdir], direct_pcs=C[:, isdir], method='he', diagonal=False)
@@ -106,10 +106,20 @@ def test_pc_parts_match_rdr_fit():
         assert abs(PV['par'][0] + PV['cross'][0] - PV['nd'][0]) < 1e-10
         assert abs(PV['par'][0] - r.pc_parental) < 1e-8 and abs(PV['cross'][0] - r.pc_cross) < 1e-8
         assert abs(RAW[0] - r.pc_var_raw) < 1e-8
+        if covar == 'both':
+            # the deviation parts (probands' PCs as C - P) of the bench and of falconer.rdr
+            assert pair.tolist() == [-1, -1, -1, 0, 1, 2]
+            for k_, nm in (('sdir', 'pc_seg_direct'), ('spar', 'pc_seg_parental'),
+                           ('scross', 'pc_seg_cross')):
+                assert abs(PV[k_][0] - getattr(r, nm)) < 1e-8, (k_, PV[k_][0], getattr(r, nm))
+            assert abs(PV['sdir'][0] + PV['spar'][0] + PV['scross'][0] - PV['tot'][0]) < 1e-10
+        else:
+            assert pair is None and 'sdir' not in PV
         # the expected form at Sigma = y y'
         LSL = np.outer(Lt.T @ y, Lt.T @ y)
         assert abs(np.trace(Ms['dir'] @ LSL) - trK['dir'] @ th - PV['dir'][0]) < 1e-10
     assert pcd._pc_set('none', 10) is None and pcd._pc_set('both20', 10) == ('both', 20)
+    assert pcd._pc_set('bothms5', 10) == ('bothms', 5)
 
 
 if __name__ == '__main__':

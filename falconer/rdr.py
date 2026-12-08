@@ -83,24 +83,29 @@ effects along the probands' PCs beyond what $v_oR_{oo}$ predicts there (selectio
 cross term between the parental and the probands' parts goes with the non-direct side, as
 $v_{op}$ does.  `pc_parental` (the parental PCs alone) and `pc_cross` (the cross term) split
 `pc_var`, so that another attribution of the cross term is a relabeling.  Every part has a
-standard error, and so does their sum `pc_total`.
+standard error, and so does their sum `pc_total`; `pc_split_corr` is the correlation of the
+`pc_direct` and `pc_var` estimates.
 
 `pc_direct` scales the within-family effect $\gamma$ by the whole variance of the probands' PCs,
-between families included.  It is identified from their segregation variance alone, so where
-that is small (discrete demes; PCs that hardly vary within families) it is noisy: the parental
-and the probands' PCs are nearly collinear, and the split between `pc_direct` and the cross term
-has large standard errors (their sum does not).  The deviation parametrization shows the same
-fit another way: with $P$ and $C$ on the same axes (column $j$ of `direct_pcs` is axis $j$ of
-`pcs`) and $a = \hat\alpha$, $b = \hat\gamma$, $aP + bC = (a + b)P + bD$ with $D = C - P$,
-the segregation term under true parents, nearly uncorrelated with $P$.  Then `pc_seg_direct` $= b^2
-\mathrm{Var}(D)$ (the within-family direct part), `pc_seg_parental` $= (a + b)^2
-\mathrm{Var}(P)$ and `pc_seg_cross` (the rest, small under Mendel), each trace-corrected and
-with a standard error; the three add up to `pc_total`.  They are reported, not used in
-`v_direct`.  `min_segregation` (off by default) is a diagnostic: it leaves out the probands'
-PCs with less than that share of their variance left after regressing them on the parental PCs
-(`within_family_share`).  With imputed parents the gap $D = C - \hat P$ also holds the
-imputation error, which follows ancestry under a pooled mean: then $b$ is no longer purely
-direct.
+between families included, as $v_o$ scales the direct effects by $R_{oo}$ (the default, the user,
+2026-12-08).  Its noise term $\mathrm{tr}(S_C\,\mathrm{Cov}(\hat\gamma))$ is subtracted, so it
+is unbiased when that covariance is right, and it can be negative (it is not clipped).  It is
+identified from the segregation variance of the probands' PCs alone, so where that is small
+(discrete demes; PCs that hardly vary within families) its standard error is large and it is
+strongly negatively correlated with `pc_var`: the expected consequence of almost no segregation
+along such a PC, while their sum stays precise.
+
+The deviation parametrization shows the same fit another way: with $P$ and $C$ on the same axes
+(column $j$ of `direct_pcs` is axis $j$ of `pcs`) and $a = \hat\alpha$, $b = \hat\gamma$,
+$aP + bC = (a + b)P + bD$ with $D = C - P$, the segregation term under true parents, nearly
+uncorrelated with $P$.  Then `pc_seg_direct` $= b^2\mathrm{Var}(D)$ (the within-family direct
+part, a secondary quantity), `pc_seg_parental` $= (a + b)^2\mathrm{Var}(P)$ and `pc_seg_cross`
+(the rest, small under Mendel), each trace-corrected and with a standard error; the three add up
+to `pc_total`.  They are reported, not used in `v_direct`.  With imputed parents the gap
+$D = C - \hat P$ also holds the imputation error, which follows ancestry under a pooled mean:
+then $b$ is no longer purely direct.  `min_segregation` (off by default) is a diagnostic: it
+leaves out the probands' PCs with less than that share of their variance left after regressing
+them on the parental PCs (`within_family_share`).
 
 Standard errors: $\mathrm{Var}(\texttt{pc\_var}) \approx 4\hat\beta'S\Sigma S\hat\beta +
 2\,\mathrm{tr}(S\Sigma S\Sigma)$ with $\Sigma = \widehat{\mathrm{Cov}}(\hat\beta)$ (Gaussian
@@ -154,6 +159,8 @@ class RDRResult(Result):
                                   and the cross term between the two sets (pc_var = their sum),
                                   so that the cross term can be moved to the direct side
         pc_total                  pc_var + pc_direct: the whole variance along the PCs
+        (pc_split_corr: the correlation of the pc_direct and pc_var estimates, strongly
+        negative where the probands' PCs hardly vary within families; not in table())
         pc_seg_direct, pc_seg_parental, pc_seg_cross
                                   with direct_pcs paired with pcs axis by axis: the same total
                                   split with the probands' PCs as deviations from the parental
@@ -193,6 +200,7 @@ class RDRResult(Result):
     pc_seg_parental_se: float = np.nan
     pc_seg_cross: float = np.nan
     pc_seg_cross_se: float = np.nan
+    pc_split_corr: float = np.nan       # correlation of the pc_direct and pc_var estimates
     var: np.ndarray = None                    # (K + 1,) the variance components (GRMs, then var_e)
     var_se: np.ndarray = None
     total: float = np.nan
@@ -285,6 +293,19 @@ def pc_part_matrices(S, isdir, pair=None):
         sp = Ai.T @ np.where(np.outer(~isdir, ~isdir), Sd, 0.0) @ Ai
         out.update(sdir=sd, spar=sp, scross=S - sd - sp)
     return out
+
+
+def _quad_corr(M1, M2, beta, beta_cov):
+    """The correlation of the two estimates beta'M1 beta - tr(M1 Sig) and beta'M2 beta -
+    tr(M2 Sig) (Gaussian quadratic forms: Cov = 4 b'M1 Sig M2 b + 2 tr(M1 Sig M2 Sig)); NaN if
+    either variance is not positive."""
+    b = np.asarray(beta, dtype=np.float64).reshape(-1)
+    Sig = np.asarray(beta_cov, dtype=np.float64)
+
+    def cov(A, B):
+        return 4.0 * float(b @ A @ Sig @ B @ b) + 2.0 * float(np.trace(A @ Sig @ B @ Sig))
+    v1, v2 = cov(M1, M1), cov(M2, M2)
+    return cov(M1, M2) / np.sqrt(v1 * v2) if v1 > 0 and v2 > 0 else np.nan
 
 
 def parental_pcs(pca_result, parental_sum):
@@ -462,6 +483,7 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
     pc_dir = pc_dir_se = 0.0
     pc_par = pc_x = None
     parts = {}
+    split_corr = np.nan
     fitter = greml.fit if method == 'reml' else he.fit
     pc_beta = pc_beta_cov = None
     raw = np.nan
@@ -525,6 +547,7 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
                 pc_dir, pc_dir_se = parts['dir']
                 pc, pc_se = parts['nd']
                 pc_par, pc_x = parts['par'][0], parts['cross'][0]
+                split_corr = _quad_corr(Ms['dir'], Ms['nd'], pc_beta, pc_beta_cov)
                 say('direct PCs: %d of %d PC columns are the probands\' own; pc_direct %.5g '
                     '(se %.3g)' % (int(dsel.sum()), len(cols), pc_dir, pc_dir_se))
         v_nd_par = float(var[nondirect].sum())
@@ -550,7 +573,7 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
                     pc_seg_parental=parts.get('spar', nan2)[0],
                     pc_seg_parental_se=parts.get('spar', nan2)[1],
                     pc_seg_cross=parts.get('scross', nan2)[0], pc_seg_cross_se=parts.get('scross', nan2)[1],
-                    n_direct_pcs=int(l_), var=var_out, var_se=se_out, total=total,
+                    pc_split_corr=float(split_corr), n_direct_pcs=int(l_), var=var_out, var_se=se_out, total=total,
                     fit=r, pc_beta=pc_beta, pc_beta_cov=pc_beta_cov, individuals=used, messages=msgs,
                     diagnostics=dict(r.diagnostics))
     if Dp is not None:

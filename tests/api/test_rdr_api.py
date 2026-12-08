@@ -288,8 +288,10 @@ def test_min_segregation():
     assert np.isfinite(r.pc_seg_direct)
     r0 = rdr.fit(Ks, y, mid, direct_pcs=pro, method='he')
     assert r0.n_direct_pcs == 2
-    # unidentified, not cut off: the deme PC's direct part has a large standard error
+    # unidentified, not cut off: the deme PC's direct part has a large standard error, and it
+    # is strongly negatively correlated with the non-direct part
     assert r0.pc_direct_se > 5 * r0.pc_seg_direct_se, (r0.pc_direct_se, r0.pc_seg_direct_se)
+    assert r0.pc_split_corr < -0.5, r0.pc_split_corr
     _, _, _, pro2, mid2, _, _ = _admixed(300, 300, 33)
     assert (rdr.within_family_share(pro2[:, :2], mid2[:, :2]) > 0.01).all()
 

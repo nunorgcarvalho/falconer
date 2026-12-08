@@ -55,7 +55,8 @@ def load(dirs):
 def wide(df):
     est = df[df.estimator.isin(['he_exp', 'he', 'reml'])]
     w = est.pivot_table(index=KEYS, columns='metric', values='value', aggfunc='first').reset_index()
-    for c in ('pc_var', 'pc_direct', 'pc_var_total', 'pc_var_ols', 'converged', 'timeout', 'error'):
+    for c in ('pc_var', 'pc_direct', 'pc_var_total', 'pc_var_ols', 'pc_parental', 'pc_cross',
+              'converged', 'timeout', 'error'):
         if c not in w:
             w[c] = np.nan
     nopc = w.covar == 'none'
@@ -155,7 +156,8 @@ def table_pc_parts(w, out):
     out.append('## 4. The PC variance parts: pc_var (non-direct) and pc_direct, mean over seeds / fits\n')
     for est in ('he_exp', 'reml'):
         x = pick(w[(w.estimator == est) & (w.covar != 'none')])
-        g = x.groupby(['pop', 'method', 'covar', 'pheno'])[['pc_var', 'pc_direct', 'v_o', 'direct']].mean()
+        g = x.groupby(['pop', 'method', 'covar', 'pheno'])[['pc_var', 'pc_parental', 'pc_cross',
+                                                             'pc_direct', 'v_o', 'direct']].mean()
         g = g.unstack('pheno')
         out.append('### %s\n' % est)
         for pop in g.index.get_level_values(0).unique():
@@ -179,6 +181,28 @@ def table_gap(w, out):
     out.append(r.join(h).to_string(float_format=lambda v: '%.4f' % v) + '\n')
 
 
+def table_removed(w, out):
+    out.append('## 6. The direct signal along ancestry kept in the direct total: (direct in P2 - '
+               'direct in P0) / 0.05, on the same draws (1 = all of it, 0 = all moved to non-direct), '
+               'and the shift of the direct total in P0 against no PCs (PC adjustment taking direct '
+               'variance without stratification).\n')
+    rows = []
+    for est in ('he_exp', 'reml'):
+        x = pick(w[w.estimator == est])
+        g = x.groupby(['pop', 'method', 'covar', 'pheno']).direct.mean().unstack('pheno')
+        if 'P2' not in g or 'P0' not in g:
+            continue
+        kept = ((g['P2'] - g['P0']) / 0.05).rename('kept_' + est)
+        rows.append(kept)
+        d0 = g['P0']
+        base = d0.xs('none', level='covar')
+        shift = (d0 - base.reindex(d0.index.droplevel('covar')).values).rename('P0_direct_vs_none_' + est)
+        rows.append(shift)
+    if rows:
+        t = pd.concat(rows, axis=1)
+        out.append(t.to_string(float_format=lambda v: '%.3f' % v) + '\n')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('dirs', nargs='+')
@@ -195,6 +219,7 @@ def main(argv=None):
     table_bias(w, 'reml', out, '3. REML on phenotype draws')
     table_pc_parts(w, out)
     table_gap(w, out)
+    table_removed(w, out)
     text = '\n'.join(out)
     if a.out:
         with open(a.out, 'w') as f:

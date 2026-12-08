@@ -166,11 +166,18 @@ def test_sandwich_from_probes():
     assert isinstance(r.se_seed, int) and 'random probes' in ' '.join(r.messages)
     again = he.fit([Ka, Kb], y, C, n_probes=7, seed=r.se_seed)
     close(again.cov, r.cov, 1e-12, 'same seed, same covariance')
+    # The GRM products run in single precision and their rounding depends on the width of
+    # the block (about 1e-7 relative), so batch invariance is checked against the scale of
+    # the covariance; other probes (another seed) move it by orders of magnitude more.
+    ref = he.fit([Ka, Kb], y, C, n_probes=7, seed=11).cov
+    scale = np.max(np.abs(ref))
+    other = he.fit([Ka, Kb], y, C, n_probes=7, seed=12).cov
+    assert np.max(np.abs(other - ref)) > 1e-2 * scale, 'another seed should give other probes'
     saved = he._CHUNK_DOUBLES
     try:
         he._CHUNK_DOUBLES = 90                            # one probe per batch
-        close(he.fit([Ka, Kb], y, C, n_probes=7, seed=r.se_seed).cov, r.cov, 1e-6,
-              'probes do not depend on the batch size')
+        close(he.fit([Ka, Kb], y, C, n_probes=7, seed=11).cov, ref, 0.0,
+              'probes do not depend on the batch size', atol=1e-6 * scale)
     finally:
         he._CHUNK_DOUBLES = saved
     for kw, msg in ((dict(n_probes=0), 'positive integer'), (dict(n_probes=2.5), 'positive integer'),

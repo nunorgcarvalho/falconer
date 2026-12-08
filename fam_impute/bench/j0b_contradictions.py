@@ -531,6 +531,9 @@ def truth_weights(th, pop, gm, fam, ids, ct, labels, names, glob):
             key = _config_key(cp.partition(Fm.reduce(cp, S), targets=True), cp, ids_obs, tids,
                               set(r.side_coded))
             ix, ww = r.configs[k]
+            if ww.size == 0 or not np.isfinite(ww).all():
+                out.append((np.nan, np.nan, np.nan))     # no posterior at the site (counted)
+                continue
             m = np.array([r.keys[j] == key for j in ix], bool)
             out.append((float(ww[m].sum()), float((ww ** 2).sum()), float(ww.max())))
     return out
@@ -627,12 +630,15 @@ def summarize(R):
                 items[k][1] += h
         S = np.array([s for x in cps for s in x['sites']], float).reshape(-1, 3)
         tr = {}
+        bad = ~np.isfinite(S).all(axis=1) if S.size else np.zeros(0, bool)
+        S = S[~bad]
         if S.size:
             tw, sq, mx = S[:, 0], S[:, 1], S[:, 2]
             conf = mx > 0.99
             tr = dict(sites=int(S.shape[0]), truth_mean=float(tw.mean()), sq_mean=float(sq.mean()),
                       confident=float(conf.mean()),
-                      confident_wrong=float((conf & (tw < 0.01)).mean()))
+                      confident_wrong=float((conf & (tw < 0.01)).mean()),
+                      no_posterior=int(bad.sum()))
         out.append(dict(
             pop=R['pop'], preset=R['preset'], call=cn, couples=len(cps), chroms=len(rows),
             status={s: sum(1 for r in rows if r['status'] == s) for s in
@@ -695,14 +701,16 @@ def report_lines(runs):
     if any(r['truth'] for r in rows):
         L.append('')
         L.append('| population | level | calls | sites | mean weight on the truth | mean sum of '
-                 'squared weights | confident (max > 0.99) | confident and wrong |')
-        L.append('|---|---|---|---|---|---|---|---|')
+                 'squared weights | confident (max > 0.99) | confident and wrong | sites with no '
+                 'posterior |')
+        L.append('|---|---|---|---|---|---|---|---|---|')
         for r in rows:
             t = r['truth']
             if t:
-                L.append('| %s | %s | %s | %d | %.3f | %.3f | %.1f%% | %.2f%% |'
+                L.append('| %s | %s | %s | %d | %.3f | %.3f | %.1f%% | %.2f%% | %d |'
                          % (r['pop'], r['preset'], r['call'], t['sites'], t['truth_mean'],
-                            t['sq_mean'], 100 * t['confident'], 100 * t['confident_wrong']))
+                            t['sq_mean'], 100 * t['confident'], 100 * t['confident_wrong'],
+                            t.get('no_posterior', 0)))
     return L
 
 

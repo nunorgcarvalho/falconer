@@ -12,8 +12,10 @@ entry point, comes later.
 
 Defaults settled 2026-12-07 (notes/fam_impute/pedImpute_density.md): layer 3 is
 `multiway.infer_pedigrees` in mode 'rescore', run through the dense driver
-(`dense.infer_pedigrees_dense`) for every cohort; the reported pair marginals are floored,
-half layer 3 and half layer 1 (`search.DEFAULT_FLOOR`), the unfloored ones kept beside them;
+(`dense.infer_pedigrees_dense`) for every cohort; the reported pair marginals are blended with layer 1,
+half layer 3 and half layer 1 (`search.DEFAULT_PAIRWISE_WEIGHT`), the pure layer-3 ones kept beside them, and the pairwise
+moment table `kinship_expected` follows the same blend (`pairwise_weight=` of `outputs.assemble`; the tables
+of latent couples stay pedigree-only);
 and R3, the mean number of relatives through the third degree per person
 (`density.density`), is the headline density measure (sparse below about 1, dense above
 about 2)."""

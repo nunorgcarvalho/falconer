@@ -308,12 +308,12 @@ def test_missing_fill_and_kappa_zero():
     o = fi.resolve('snipar_lin').options
     assert o['kappa'] == 0.7 and o['missing'] == 'fill'
     assert fi.resolve('snipar_lin:missing=exact,kappa=0.8').options['missing'] == 'exact'
-    ex = run_clans(sim, 'snipar_lin:missing=exact', block_snps=100)
-    fl = run_clans(sim, 'snipar_lin', block_snps=100)
-    fl2 = run_clans(sim, 'snipar_lin:missing=fill', block_snps=100)
+    ex = run_clans(sim, 'snipar_lin:prior=gauss,missing=exact', block_snps=100)
+    fl = run_clans(sim, 'snipar_lin:prior=gauss', block_snps=100)
+    fl2 = run_clans(sim, 'snipar_lin:prior=gauss,missing=fill', block_snps=100)
     assert np.array_equal(np.asarray(fl.target_par_sum), np.asarray(fl2.target_par_sum),
                           equal_nan=True)
-    k0 = run_clans(sim, 'snipar_lin:kappa=0', block_snps=100)
+    k0 = run_clans(sim, 'snipar_lin:prior=gauss,kappa=0', block_snps=100)
     sb = run_clans(sim, 'snipar:backup=true', block_snps=100)
     A, B, C, D = (np.asarray(x.target_par_sum, dtype=np.float64) for x in (ex, fl, k0, sb))
     assert not np.allclose(A, B, equal_nan=True) and np.allclose(A, B, atol=0.5, equal_nan=True)

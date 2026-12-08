@@ -238,7 +238,24 @@ def test_refuses_moment_tables_and_ensembles():
     assert raises(NotImplementedError, P.peel_plan, ens, [0])
     assert raises(ValueError, P.peel_plan, fam, [0], max_width=1)
     assert raises(ValueError, fi.resolve, 'snipar_lin:prior=exact')
-    assert fi.resolve('snipar_lin').options['prior'] == 'gauss'
+    assert fi.resolve('snipar_lin').options['prior'] == 'auto'
+    assert fi.resolve('snipar_lin:prior=gauss').options['prior'] == 'gauss'
+
+
+@needs_fork
+def test_default_prior_is_peel_on_pedigrees_gauss_otherwise():
+    """prior='auto' (the default): exact peeling on a pedigree, the Gaussian prior on a moment
+    table or an ensemble with no error; explicit 'peel' there still raises."""
+    sim = tl.simulate_clans(2, m=120, configs=((2, False, 'aunt', 'none'),), n_per=6)
+    a = tl.run_clans(sim, 'snipar_lin', block_snps=60)
+    b = tl.run_clans(sim, 'snipar_lin:prior=peel', block_snps=60)
+    c = tl.run_clans(sim, 'snipar_lin:prior=gauss', block_snps=60)
+    assert a.diagnostics['snipar_lin']['prior'] == 'peel'
+    assert c.diagnostics['snipar_lin']['prior'] == 'gauss'
+    assert np.array_equal(np.asarray(a.target_par_sum), np.asarray(b.target_par_sum),
+                          equal_nan=True)
+    assert not np.array_equal(np.asarray(a.target_par_sum), np.asarray(c.target_par_sum),
+                              equal_nan=True)
 
 
 # ---- snipar_lin:prior=peel ----------------------------------------------------------------------
@@ -269,7 +286,7 @@ def test_peel_on_clans():
     on each side), equals snipar where none has relatives, and its pcov is calibrated."""
     sim = tl.simulate_clans(1, m=400, n_per=40)
     pe = tl.run_clans(sim, 'snipar_lin:prior=peel', block_snps=150)
-    ga = tl.run_clans(sim, 'snipar_lin:kappa=0.7', block_snps=150)
+    ga = tl.run_clans(sim, 'snipar_lin:prior=gauss,kappa=0.7', block_snps=150)
     sn = tl.run_clans(sim, 'snipar:backup=true', block_snps=150)
     E, G, S = (tl.by_config(sim, r) for r in (pe, ga, sn))
     d = pe.diagnostics['snipar_lin']
@@ -296,7 +313,7 @@ def test_peel_fallback_blocks_and_grandchildren():
     cf = ((2, False, 'aunt', 'none'), (1, True, 'gp', 'none'), (2, False, 'none', 'cousin'))
     sim = tl.simulate_clans(2, m=240, configs=cf, n_per=12, miss=0.02, grandchild=True)
     fb = tl.run_clans(sim, 'snipar_lin:prior=peel,max_width=2', block_snps=80)
-    ga = tl.run_clans(sim, 'snipar_lin', block_snps=80)
+    ga = tl.run_clans(sim, 'snipar_lin:prior=gauss', block_snps=80)
     assert fb.diagnostics['snipar_lin']['peel']['n_fallback'] == 36
     assert np.array_equal(np.asarray(fb.target_par_sum), np.asarray(ga.target_par_sum),
                           equal_nan=True)

@@ -27,7 +27,7 @@ method that served it, and `source` says which.
 
 | | `best_proband` | `best` |
 |---|---|---|
-| sibships and one-parent families (with IBD) | snipar: unrevealed alleles at the frequency | snipar_lin: unrevealed alleles from the relatives' prior, given the revealed ones |
+| sibships and one-parent families (with IBD) | snipar: unrevealed alleles at the frequency | snipar_lin: unrevealed alleles from the relatives' prior (exact peeling when a pedigree is given, the Gaussian message for moment tables and ensembles), given the revealed ones |
 | SNPs without IBD information | NaN in snipar, filled by glaive (`snipar+glaive`) | snipar_lin's backup: the exact single-locus posterior given the children and the relatives |
 | a proband's estimator | snipar, or snipar and glaive mixed SNP by SNP | one estimator and one posterior variance per covered couple |
 | couples without genotyped relatives | snipar | the same values (snipar_lin equals snipar with backup there) |

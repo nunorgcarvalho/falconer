@@ -1273,7 +1273,7 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
                     than `min_po_pairs` of them, turns the single-relative phase terms off with a
                     warning (`resolve_switch_rate`).  The outcome is in `params['switch_rate']`.
 
-    The pair marginals to report are the floored ones (`search.Layer3.floored_post`,
+    The pair marginals to report are the blended ones (`search.Layer3.blended_post`,
     `outputs.assemble`)."""
     if mode not in ('search', 'rescore'):
         raise ValueError("mode must be 'search' or 'rescore'")

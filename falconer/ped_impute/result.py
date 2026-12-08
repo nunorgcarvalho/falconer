@@ -278,8 +278,8 @@ def moment_tables(mother, father, row_node, couple_mother, couple_father, *, row
 class PedImputeResult(Result):
     """Output of pedImpute (design section 6.3).
 
-    pairs             table 'pairs': id1, id2, type, orientation, p (the reported, floored
-                      marginal), p_pairwise (layer 1), p_layer3 (unfloored, after layer 3)
+    pairs             table 'pairs': id1, id2, type, orientation, p (the reported, blended
+                      marginal), p_pairwise (layer 1), p_layer3 (pure layer 3)
     skeleton          table 'skeleton': family, mother_row, father_row, twin_of, p_skeleton
                       (by row of the sampled people)
     pedigrees, pedigree_weights, blocks    pedigree sets per block (schema tables), or None
@@ -356,7 +356,7 @@ class PedImputeResult(Result):
 
     def pair_probs(self, i, j):
         """{type code: p} for the pair (i, j), read from i's point of view, from the
-        reported (floored) marginals (`p`); includes 'other'.  Types are reversed when i > j (the table
+        reported (blended) marginals (`p`); includes 'other'.  Types are reversed when i > j (the table
         is canonical).  Empty dict if the pair has no rows."""
         i, j = str(i), str(j)
         flip = i > j

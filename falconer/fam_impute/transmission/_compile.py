@@ -336,6 +336,7 @@ class CompiledPedigree:
     _unit_bits: list = field(repr=False, default=None)
     _obs_pos: np.ndarray = field(repr=False, default=None)
     _orient_bits: list = field(repr=False, default=None)
+    _enum_order: list = field(repr=False, default=None)
 
     # -- construction ---------------------------------------------------------------------
 
@@ -454,6 +455,29 @@ class CompiledPedigree:
         no = observed.size
         pair_index = [(a, b) for a in range(no) for b in range(a + 1, no)]
         B = len(bit_kind)
+        # the enumeration's order: a topological order that reaches observed people as soon
+        # as possible.  Greedily, the unplaced observed person whose unplaced ancestors carry
+        # the fewest bits is placed next, after those ancestors (in topological order), so a
+        # branch is checked as soon as few bits have been chosen; the rest follows
+        anc = []
+        for v in range(n):
+            a = {v}
+            for p in (mo[v], fa[v]):
+                if p >= 0:
+                    a |= anc[p]
+            anc.append(a)
+        nb = [len(unit_bits[v]) for v in range(n)]
+        placed = [False] * n
+        eo = []
+        todo = [v for v in range(n) if gen[v]]
+        while todo:
+            o = min(todo, key=lambda x: (sum(nb[a] for a in anc[x] if not placed[a]), x))
+            todo.remove(o)
+            for a in sorted(anc[o]):
+                if not placed[a]:
+                    placed[a] = True
+                    eo.append(a)
+        eo += [v for v in range(n) if not placed[v]]
         return cls(nodes=np.asarray(nodes, dtype=np.int64), mother=np.asarray(mo, np.int64),
                    father=np.asarray(fa, np.int64), genotyped=np.asarray(gen, bool),
                    labeled=np.asarray(lab, bool), sex=np.asarray(sx, np.int8),
@@ -467,7 +491,7 @@ class CompiledPedigree:
                    label_orientation=label_orientation, orientation_groups=ogroups,
                    orient_of=orient_of, events=events, silent=silent, n_founder_alleles=nid,
                    pair_index=pair_index, _src=src, _unit_bits=unit_bits, _obs_pos=obs_pos,
-                   _orient_bits=obits)
+                   _orient_bits=obits, _enum_order=eo)
 
     # -- sizes and metadata ---------------------------------------------------------------
 
@@ -687,9 +711,10 @@ class CompiledPedigree:
         al = [None] * n
         ids = [None] * int(self.observed.size)
         ofree = [b for b in self._orient_bits if not (fm >> b) & 1]
-        # per observed node, the observed people processed before her (topological order)
+        eo = self._enum_order
+        # per observed node, the observed people processed before her (enumeration order)
         before, done = {}, []
-        for v in range(n):
+        for v in eo:
             if obs_pos[v] >= 0:
                 before[v] = list(done)
                 done.append((int(obs_pos[v]), bool(lab[v])))
@@ -728,23 +753,24 @@ class CompiledPedigree:
         start = fv & sum(1 << b for b in self._orient_bits) if self._orient_bits else 0
         states = [start] * (n + 1)
         nxt = [0] * (n + 1)
-        v = 0
-        while v >= 0:
-            if v == n:
+        i = 0
+        while i >= 0:
+            if i == n:
                 st = states[n]
                 if final is None or self._canon(al, st, False) == final:
                     for x in ocombos:
                         yield st | x
-                v -= 1
+                i -= 1
                 continue
-            k = nxt[v]
+            v = eo[i]
+            k = nxt[i]
             cv = free[v]
             if k >= len(cv):
-                nxt[v] = 0
-                v -= 1
+                nxt[i] = 0
+                i -= 1
                 continue
-            nxt[v] = k + 1
-            s = states[v] | cv[k]
+            nxt[i] = k + 1
+            s = states[i] | cv[k]
             a = []
             for sr in src[v]:
                 if sr[0] == _SRC_OWN:
@@ -776,8 +802,8 @@ class CompiledPedigree:
                 if not ok:
                     continue
                 ids[j] = h
-            states[v + 1] = s
-            v += 1
+            states[i + 1] = s
+            i += 1
 
     def compatible(self, obs, cap=None, fixed=None):
         """The compatible set of `obs` (`CompatibleSet`), at most `cap` states (None: all)."""

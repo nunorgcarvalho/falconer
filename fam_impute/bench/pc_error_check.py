@@ -74,6 +74,53 @@ def _cov(A, B):
     return Ac.T @ Bc / A.shape[0]
 
 
+def segregation_var_sibs(pcs, sibships, exact_parental_pcs=None):
+    """(V, n_units): the mean segregation covariance of the PCs, E[Var(D | parents)] with
+    D = C - P, estimated from full sibs and from individuals whose parents' PCs are exact.
+
+    pcs         (n, k) PC scores (projected as the parents' are)
+    sibships    (n,) int labels: rows with the same label >= 0 are full sibs (-1: none); each
+                pair within a sibship gives (C_1 - C_2)(C_1 - C_2)' / 2, since C_1 - C_2 =
+                D_1 - D_2 and the two segregation terms are independent given the parents
+    exact_parental_pcs
+                optional (n, k) mid-parent PCs from observed parents (NaN rows: not observed);
+                each such row gives D D'
+    Linkage between SNPs is included (the estimate is empirical).  n_units counts the pairs
+    and the rows with observed parents; V is None when there are none."""
+    C = np.asarray(pcs, dtype=np.float64)
+    C = C[:, None] if C.ndim == 1 else C
+    acc = np.zeros((C.shape[1], C.shape[1]))
+    units = 0
+    if sibships is not None:
+        lab = np.asarray(sibships).reshape(-1)
+        if lab.size != C.shape[0]:
+            raise ValueError('sibships must have one entry per row of pcs')
+        ok = (lab >= 0) & np.all(np.isfinite(C), axis=1)
+        rows = np.flatnonzero(ok)
+        order = rows[np.argsort(lab[rows], kind='stable')]
+        ls = lab[order]
+        starts = np.flatnonzero(np.r_[True, ls[1:] != ls[:-1]]) if ls.size else np.zeros(0, int)
+        ends = np.r_[starts[1:], ls.size]
+        for s, e in zip(starts, ends):
+            if e - s < 2:
+                continue
+            g = C[order[s:e]]
+            i, j = np.triu_indices(e - s, 1)
+            d = g[i] - g[j]
+            acc += d.T @ d / 2.0
+            units += d.shape[0]
+    if exact_parental_pcs is not None:
+        P = np.asarray(exact_parental_pcs, dtype=np.float64)
+        P = P[:, None] if P.ndim == 1 else P
+        if P.shape != C.shape:
+            raise ValueError('exact_parental_pcs must have the shape of pcs')
+        ok = np.all(np.isfinite(P), axis=1) & np.all(np.isfinite(C), axis=1)
+        d = C[ok] - P[ok]
+        acc += d.T @ d
+        units += d.shape[0]
+    return (acc / units if units else None), int(units)
+
+
 def corrections(Ph, C, P, Sig_bar, VD, PhD_emp=None, selfw=None):
     """{name: (W, Sx)}: the estimates of Z'X / n and X'X / n of each correction (module
     docstring) for Z = [Ph, C], X = [P, C] (n, k each).  VD: {source: (k, k)}.  selfw: the mean
@@ -344,54 +391,52 @@ def main(argv=None):
             Ks = [Gm.columns(kk, np.arange(ni)).astype(np.float64) for kk in range(3)]
             del Gm
         Rt_i = [K[np.ix_(idx, idx)] for K in Rt] if key is not None else Rt
+        at_i, ut_i = at[idx], ut[idx]
         Z = np.column_stack([Ph, C])
         Zc = Z - Z.mean(0)
-        Q = _basis(ni, Z)
-        he = HEEquations(Ks, Q)
-        Eq0 = sum(THETA[cc] * he.tr_all(Rt_i[cc]) for cc in range(3) if THETA[cc] != 0) + SIGMA_E * he.M[:, -1]
-        A_ = np.column_stack([np.ones(ni), Z])
-        Lt0 = np.linalg.pinv(A_)[1:].T                          # beta_ols = Lt0' y
         Szz = Zc.T @ Zc / ni
-        SigL0 = sum(THETA[cc] * (Rt_i[cc] @ Lt0) for cc in range(3) if THETA[cc] != 0)
-        KL0 = [Kk @ Lt0 for Kk in Ks]
-        at_i, ut_i = at[idx], ut[idx]
+        variants = []
         for cname, (Wn, Sx) in cors.items():
             try:
-                T = np.linalg.solve(Wn, Szz)                     # beta_tilde = T beta_ols
+                variants.append((cname, np.linalg.solve(Wn, Szz), Sx))   # beta_X = T beta_ols
             except np.linalg.LinAlgError:
                 say('%s %s: W singular' % (lab, cname))
-                continue
-            Lt = Lt0 @ T.T
-            Ms = part_matrices(Sx, k)
-            LL = Lt.T @ Lt
-            tK = [T @ (Lt0.T @ KL) @ T.T for KL in KL0] + [LL]
-            trK = {k_: np.array([np.trace(M_ @ T_) for T_ in tK]) for k_, M_ in Ms.items()}
-            LSL0 = T @ (Lt0.T @ SigL0) @ T.T
-            for ph in phenos:
-                s_, s2_ = PHENOS[ph]
-                svv = np.sqrt(s_) * at_i + np.sqrt(s2_) * ut_i
-                th = he.solve(Eq0 - (s_ + s2_) * he.M[:, -1] + he.q_rank1(svv))
-                svL = svv @ Lt
-                LSL = LSL0 + (SIGMA_E - s_ - s2_) * LL + np.outer(svL, svL)
-                pv = {k_: float(np.trace(M_ @ LSL)) - float(trK[k_] @ th) for k_, M_ in Ms.items()}
-                Yi = Y[ph][idx]
-                TH = np.linalg.solve(he.M, he.q(Yi))
-                Bh = Lt.T @ Yi
-                pdd = np.einsum('kd,kl,ld->d', Bh, Ms['dir'], Bh) - trK['dir'] @ TH
-                pnd = np.einsum('kd,kl,ld->d', Bh, Ms['nd'], Bh) - trK['nd'] @ TH
-                results.append(dict(method=lab, corr=cname, pheno=ph, n=ni,
-                                    pc_direct=pv['dir'], pc_var=pv['nd'], pc_total=pv['tot'],
-                                    direct=th[0] + pv['dir'], nondirect=th[1] + th[2] + pv['nd'],
-                                    d_mean=float(np.mean(TH[0] + pdd)), d_sd=float(np.std(TH[0] + pdd, ddof=1)),
-                                    nd_mean=float(np.mean(TH[1] + TH[2] + pnd)),
-                                    nd_sd=float(np.std(TH[1] + TH[2] + pnd, ddof=1))))
-        del he, Ks, KL0, SigL0
+        _evaluate(results, lab, ni, Z, variants, Ks, Rt_i, at_i, ut_i, Y, idx, phenos, k)
+        # ---- the within-family variant: b from exact within-family variation only ----------
+        exact = tau2 <= 1e-12
+        pr = par_of[R0[idx]]
+        okp = (pr[:, 0] >= 0) & (pr[:, 1] >= 0) & ~exact
+        keyp_i = np.where(okp, pr[:, 0].astype(np.int64) * (ind.n + 1) + pr[:, 1], -1)
+        Dw = np.zeros_like(C)
+        Dw[exact] = C[exact] - Ph[exact]
+        uk, inv_, cnt = np.unique(keyp_i, return_inverse=True, return_counts=True)
+        sib = (keyp_i >= 0) & (cnt[inv_] >= 2)
+        n_pairs = int(sum(c_ * (c_ - 1) // 2 for u_, c_ in zip(uk, cnt) if u_ >= 0 and c_ >= 2))
+        if sib.any():
+            sums = np.zeros((uk.size, k))
+            np.add.at(sums, inv_[sib], C[sib])
+            Dw[sib] = C[sib] - sums[inv_[sib]] / cnt[inv_[sib]][:, None]
+        lab_s = np.where(sib, inv_, -1)
+        Vw, units = segregation_var_sibs(C, lab_s, np.where(exact[:, None], Ph, np.nan))
+        say('within-family variant: %d probands with observed parents, %d sib pairs (%d probands in '
+            'sibships without observed parents), %d probands with no exact within-family variation'
+            % (int(exact.sum()), n_pairs, int(sib.sum()), int((~exact & ~sib).sum())))
+        if Vw is not None and units >= 20:
+            Zw = np.column_stack([Ph, Dw])
+            R = np.block([[np.eye(k), -np.eye(k)], [np.zeros((k, k)), np.eye(k)]])
+            Sp = Szz[k:, k:] - Vw
+            Sxw = np.block([[Sp, Sp], [Sp, Szz[k:, k:]]])
+            _evaluate(results, lab, ni, Zw, [('within', R, Sxw)], Ks, Rt_i, at_i, ut_i, Y, idx, phenos, k)
+        for r_ in results:
+            if r_['method'] == lab:
+                r_.update(n_trios=int(exact.sum()), n_sib_pairs=n_pairs)
+        del Ks
         say('%s: HE done (%.0f s)' % (lab, time.time() - t1))
         _table(results, lab, say)
         flush()
     import csv
     with open(os.path.join(a.out, 'pcerr_%s.csv' % tag), 'w', newline='') as fh:
-        w = csv.DictWriter(fh, fieldnames=list(results[0]))
+        w = csv.DictWriter(fh, fieldnames=list(dict.fromkeys(k_ for r in results for k_ in r)))
         w.writeheader()
         for r in results:
             w.writerow(r)
@@ -399,10 +444,57 @@ def main(argv=None):
     flush()
 
 
+def _evaluate(results, lab, ni, Zfit, variants, Ks, Rt_i, at_i, ut_i, Y, idx, phenos, k):
+    """Expected HE and HE draws for fits on the columns Zfit, each variant (name, G, Sx) mapping
+    the OLS effects to the target ones (beta_X = G beta_ols) with Sx the moments of the parts.
+    Per draw also the standard error of pc_direct from the fitted covariance (falconer.rdr's
+    formula), for its calibration against the SD over draws."""
+    from falconer.rdr import _quad_cov
+    Q = _basis(ni, Zfit)
+    he = HEEquations(Ks, Q)
+    Eq0 = sum(THETA[cc] * he.tr_all(Rt_i[cc]) for cc in range(3) if THETA[cc] != 0) + SIGMA_E * he.M[:, -1]
+    A_ = np.column_stack([np.ones(ni), Zfit])
+    Lt0 = np.linalg.pinv(A_)[1:].T                          # beta_ols = Lt0' y
+    SigL0 = sum(THETA[cc] * (Rt_i[cc] @ Lt0) for cc in range(3) if THETA[cc] != 0)
+    KL0 = [Kk @ Lt0 for Kk in Ks]
+    for cname, T, Sx in variants:
+        Lt = Lt0 @ T.T
+        Ms = part_matrices(Sx, k)
+        LL = Lt.T @ Lt
+        tK = [T @ (Lt0.T @ KL) @ T.T for KL in KL0] + [LL]
+        trK = {k_: np.array([np.trace(M_ @ T_) for T_ in tK]) for k_, M_ in Ms.items()}
+        LSL0 = T @ (Lt0.T @ SigL0) @ T.T
+        for ph in phenos:
+            s_, s2_ = PHENOS[ph]
+            svv = np.sqrt(s_) * at_i + np.sqrt(s2_) * ut_i
+            th = he.solve(Eq0 - (s_ + s2_) * he.M[:, -1] + he.q_rank1(svv))
+            svL = svv @ Lt
+            LSL = LSL0 + (SIGMA_E - s_ - s2_) * LL + np.outer(svL, svL)
+            pv = {k_: float(np.trace(M_ @ LSL)) - float(trK[k_] @ th) for k_, M_ in Ms.items()}
+            Yi = Y[ph][idx]
+            TH = np.linalg.solve(he.M, he.q(Yi))
+            Bh = Lt.T @ Yi
+            pdd = np.einsum('kd,kl,ld->d', Bh, Ms['dir'], Bh) - trK['dir'] @ TH
+            pnd = np.einsum('kd,kl,ld->d', Bh, Ms['nd'], Bh) - trK['nd'] @ TH
+            ses = []
+            for d in range(Yi.shape[1]):
+                Cb = sum(TH[c_, d] * tK[c_] for c_ in range(len(tK)))
+                ses.append(np.sqrt(max(_quad_cov(Ms['dir'], Ms['dir'], Bh[:, d], Cb), 0.0)))
+            ses = np.array(ses)
+            results.append(dict(method=lab, corr=cname, pheno=ph, n=ni,
+                                pc_direct=pv['dir'], pc_var=pv['nd'], pc_total=pv['tot'],
+                                direct=th[0] + pv['dir'], nondirect=th[1] + th[2] + pv['nd'],
+                                d_mean=float(np.mean(TH[0] + pdd)), d_sd=float(np.std(TH[0] + pdd, ddof=1)),
+                                nd_mean=float(np.mean(TH[1] + TH[2] + pnd)),
+                                nd_sd=float(np.std(TH[1] + TH[2] + pnd, ddof=1)),
+                                pcd_mean=float(np.mean(pdd)), pcd_sd=float(np.std(pdd, ddof=1)),
+                                pcd_se_med=float(np.median(ses)), pcd_se_rms=float(np.sqrt(np.mean(ses ** 2)))))
+
+
 def _table(results, lab, say):
     """Expected-HE biases (direct / non-direct against the truths) of one method."""
     say('expected HE bias, direct / non-direct (truth: direct 0.4 + s2, non-direct 0.1 + s), and '
-        'pc_direct; [draws: mean direct bias (SD)]')
+        'pc_direct; [draws: mean direct bias (SD of pc_direct) se median/rms of pc_direct]')
     rows = [r for r in results if r['method'] == lab]
     for cname in dict.fromkeys(r['corr'] for r in rows):
         cells = []
@@ -412,9 +504,9 @@ def _table(results, lab, say):
                 continue
             r = r[0]
             s_, s2_ = PHENOS[ph]
-            cells.append('%s %+.3f / %+.3f pcd %.3f [%+.3f (%.3f)]' % (
+            cells.append('%s %+.3f / %+.3f pcd %.3f [%+.3f (%.3f) se %.3f/%.3f]' % (
                 ph, r['direct'] - 0.4 - s2_, r['nondirect'] - 0.1 - s_, r['pc_direct'],
-                r['d_mean'] - 0.4 - s2_, r['d_sd']))
+                r['d_mean'] - 0.4 - s2_, r['pcd_sd'], r['pcd_se_med'], r['pcd_se_rms']))
         say('  %-20s %s' % (cname, ' | '.join(cells)))
 
 

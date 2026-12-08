@@ -126,9 +126,12 @@ NaN ('population' has only neff_pop; 'sib_difference', 'nt' and 'robust' only ne
 `neff=` takes another function of the result.
 
 The prediction (tiers A/B of the note) is `neff.neff_direct` (pooled Model 1, or Model 2 with
-Omega~) over the analyzed rows' sibships (the GLS groups; a sibship enters with its members' mean
-theta_perp) at the fitted sibling residual correlation r = sigma2_s / (sigma2_s + sigma2_e), so it
-predicts this fit's standard errors; the design value at r = 0 (the phenotype-free headline,
+Omega~) over the analyzed rows' sibships (the GLS groups; a sibship enters with the mean
+theta_perp of its members that share an imputation, and, for 'unified', its unrelated members at
+theta_perp 0, filled with g/2 + f or a linear source, as members with their own fill: `n_own`,
+since such fills differ between sibs and leave no within-family information) at the fitted
+sibling residual correlation r = sigma2_s / (sigma2_s + sigma2_e), so it predicts this fit's
+standard errors; the design value at r = 0 (the phenotype-free headline,
 D-0084 choice 3) is in `diagnostics['neff']`.  Per row, theta_perp comes from `theta_perp=`
 ((n,), or (n, m) for per-SNP values such as snipar's IBD-dependent ones; then exact per SNP
 through the affine dependence of the information on theta_perp) and, for Model 2, Omega~ from

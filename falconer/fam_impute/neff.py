@@ -434,10 +434,11 @@ def neff_direct(theta_perp=None, *, omega=None, family_size=None, count=None, r=
 
     Exactness: under C1-C3 the information is the expected Gram matrix of the GLS fit, exact
     to O(p/N) (pilot: 0.3% at N = 2,000).  At r = 0, pooled Model 1 reduces to `pooled_m1`
-    whatever the relatedness; at r != 0 only sibships sharing an imputation are modeled, and
-    residual correlations between other relatives (cousins in the sample) are taken as zero
-    (error of order that correlation times their share of pairs, neff_design.md 2.4).  The
-    regression intercept(s) are left out (O(1/N))."""
+    whatever the relatedness; at r != 0 only sibships are modeled (members sharing one
+    imputation, or with their own linear fill: `n_own`), and residual correlations between
+    other relatives (cousins in the sample) are taken as zero (error of order that correlation
+    times their share of pairs, neff_design.md 2.4).  The regression intercept(s) are left out
+    (O(1/N))."""
     if model not in ('m1', 'm2'):
         raise ValueError("model must be 'm1' or 'm2'")
     if estimator not in ('pooled', 'stratified', 'sibdiff'):

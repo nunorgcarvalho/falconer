@@ -108,14 +108,24 @@ Conventions:
 | column | what | from |
 |---|---|---|
 | `neff_dir` | realized direct effect | the fit's SE, `neff_from_se` |
-| `neff_ntc` | realized average NTC | SE of $lpha$ (Model 2: of $(lpha_p+lpha_m)/2$) |
-| `neff_pop` | realized population effect $\delta+lpha$ | SE of the population effect |
-| `neff_dir_pred` | a-priori direct effect | `neff_direct` from each row's $	heta^\perp$ (Model 2: $	ilde\Omega$) at the fitted sibling correlation |
+| `neff_ntc` | realized average NTC | SE of $\alpha$ (Model 2: of $(\alpha_p+\alpha_m)/2$) |
+| `neff_pop` | realized population effect $\delta+\alpha$ | SE of the population effect |
+| `neff_dir_pred` | a-priori direct effect | `neff_direct` from each row's $\theta^\perp$ (Model 2: $\tilde\Omega$) at the fitted sibling correlation |
 | `neff_dir_tan` | `neff_dir` in Tan et al.'s unit | `to_tan` with the phenotype's variance |
 
 - `fgwas.parents_from_fam_impute` returns each row's `theta_perp` and `omega`, so
   `fit(..., **parents)` predicts without further input. Rows with no value take the one the
   parent status implies: two genotyped parents 1, none (the $g/2+f$ fill) 0.
+- A sibship enters as one family. Its members with an imputation share it; in the unified
+  estimator its unrelated members ($\theta^\perp=0$: the $g/2+f$ fill, or a linear source such
+  as `uaf_pop`) each carry their *own* fill (`neff_direct(..., n_own=)`). The difference matters
+  only at $r\ne0$: own fills differ between sibs ($\hat S_a-\hat S_b=g_a-g_b$), so such a sibship
+  has none of the within-family information on $\delta$ that a shared imputation leaves, and
+  modeling it as sharing one imputation at $\theta^\perp=0$ overstates the prediction. (Found on
+  the `gwas/bench/guan2025.py` benchmark, `ped` at $F_{ST}=0$: `unified[snipar]` filled the children of trios,
+  which snipar alone does not cover, with $g/2+f$; their 919 sibships of 2+ put realized /
+  predicted at 0.947 at $r=0.50$ and 0.970 at $r=0.22$, and 0.995 at $r=0$. With own fills
+  modeled: 0.997 and 0.996.)
 - The prediction is at the fitted $r=\sigma^2_s/(\sigma^2_s+\sigma^2_e)$, so it predicts this
   fit's SEs. The phenotype-free design value at $r=0$ is in `diagnostics['neff']`.
 - **The check.** The log line `N_eff check, realized (from the SE) / predicted ...` gives the
@@ -133,8 +143,9 @@ Conventions:
 - (C3) outbred, random-mating parents in Hardy-Weinberg equilibrium.
 
 The GWAS formulas are large-sample exact (error $O(p/N)$, 0.3% at $N=2{,}000$) for any mix of
-methods and any relatedness among probands at $r=0$; at $r\ne0$ only sibships sharing an
-imputation are modeled. The RDR formulas assume unrelated probands and the null; a true signal
+methods and any relatedness among probands at $r=0$; at $r\ne0$ only sibships are modeled
+(members sharing one imputation, or carrying their own linear fill), and residual correlations
+between other relatives are taken as zero. The RDR formulas assume unrelated probands and the null; a true signal
 inflates the variances (0-5% for $v_p$, up to about 50% for $v_o$), so predicted SEs need the
 fitted covariance, while N_eff stays defined under the null.
 

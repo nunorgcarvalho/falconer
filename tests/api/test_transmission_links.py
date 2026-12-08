@@ -290,6 +290,74 @@ def test_chain_exact():
                         (c[0], lazy, seed, merge, root, res.log_z, lz)
 
 
+# ---- the builder --------------------------------------------------------------------------------
+
+def _builder_family(paternal):
+    """Full pedigree (FamilyGraph) and a hand-made window of a latent couple and two genotyped
+    children: the children's first cousin (through a latent aunt) is a window founder, and with
+    `paternal` their half first cousin (through the father's latent half brother) too."""
+    from falconer.fam_impute import FamilyGraph
+    # 0 GM, 1 GF, 2 M, 3 aunt, 4 aunt's husband, 5 cousin, 6 F, 7 and 8 children
+    mo = [-1, -1, 0, 0, -1, 3, -1, 2, 2]
+    fa = [-1, -1, 1, 1, -1, 4, -1, 6, 6]
+    sex = [0, 1, 0, 0, 1, 0, 1, 0, 1]
+    gen = [False] * 5 + [True, False, True, True]
+    nodes = [2, 6, 5, 7, 8]
+    if paternal:
+        # 9 PGM, 10 PGF (F's parents), 11 F's half brother (another mother), 12 his wife,
+        # 13 their daughter
+        fa[6], mo[6] = 10, 9
+        mo += [-1, -1, -1, -1, 12]
+        fa += [-1, -1, 10, -1, 11]
+        sex += [0, 1, 1, 0, 0]
+        gen += [False, False, False, False, True]
+        nodes = nodes + [13]
+    gen = np.array(gen)
+    row = np.where(gen, np.cumsum(gen) - 1, -1)
+    fam = FamilyGraph.from_pedigree(np.array(mo), np.array(fa), row,
+                                    sex=np.array(sex, dtype=np.int8))
+    nodes = np.array(nodes)
+    pos = {int(v): k for k, v in enumerate(nodes)}
+    wm = np.array([pos.get(int(mo[v]), -1) if v in (7, 8) else -1 for v in nodes])
+    wf = np.array([pos.get(int(fa[v]), -1) if v in (7, 8) else -1 for v in nodes])
+    win = dict(nodes=nodes, mother=wm, father=wf, genotyped=gen[nodes],
+               sex=np.array(sex, dtype=np.int8)[nodes], targets=np.array([0, 1]))
+    ids = np.array(['p%d' % k for k in range(len(mo))])
+    return fam, win, ids
+
+
+def test_builder():
+    """outside_links: the allele-pair probabilities reproduce every window pair's excess
+    kinship; the law of the cousin link is the hand-computed one; thresholds mask; one link
+    per pair of founder units; the cap keeps the links that explain the most excess."""
+    from falconer.fam_impute.transmission._links import outside_links
+    fam, win, ids = _builder_family(False)
+    L, unc, info = outside_links(fam, win, ids)
+    assert info['excess_err'] < 1e-12 and info['masked'] == 2 and info['above'] == 2
+    assert len(L) == 1 and info['unmasked'] == 2 and unc == []
+    lk = L[0]
+    assert {lk.a, lk.b} == {0, 2}
+    law = lk.meta
+    assert sorted(round(x.p, 12) for x in law.pairs) == [0.25, 0.25]
+    rates = sorted((x.n_female, x.n_male) for x in law.pairs)
+    assert np.allclose(rates, [(0.5, 2.0), (2.5, 0.0)]), rates
+    assert law.switch and all(np.allclose(v, (0.5, 0.0)) for v in law.switch.values())
+    # the cousin-child excess is 2^-4: masked at a threshold above it, and with no link kept
+    for kw in (dict(threshold=2.0 ** -3), dict(max_links=0)):
+        L2, unc2, info2 = outside_links(fam, win, ids, **kw)
+        assert L2 == [] and len(unc2) == 2 and info2['unmasked'] == 0
+    # two outside relationships: the first cousin explains more excess (2^-4 with each child)
+    # than the half first cousin (2^-5), so a cap of one keeps the first cousin's link
+    fam, win, ids = _builder_family(True)
+    L, unc, info = outside_links(fam, win, ids)
+    assert info['excess_err'] < 1e-12 and len(L) == 2 and unc == []
+    assert info['candidates'] == 2
+    L1, unc1, info1 = outside_links(fam, win, ids, max_links=1)
+    assert len(L1) == 1 and {L1[0].a, L1[0].b} == {0, 2}
+    half = str(ids[13])
+    assert len(unc1) == 2 and all(half in pr for pr in unc1)
+
+
 if __name__ == '__main__':
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith('test_')]
     for name, fn in tests:

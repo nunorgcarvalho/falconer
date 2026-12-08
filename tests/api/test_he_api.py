@@ -145,6 +145,45 @@ def test_sandwich_matches_dense_reference():
         assert r.se_method == 'sandwich' and r.n_blocks == 0 and r.jackknife is None
 
 
+
+def test_sandwich_from_probes():
+    """n_probes=B estimates the traces of the sandwich from B random probes: unbiased for the
+    exact covariance (mean over seeds within Monte Carlo error), reproducible from the recorded
+    seed whatever the probe batches, and the default stays exact."""
+    Ka, Kb, y, C = small()
+    for diagonal in (False, True):
+        ex = he.fit([Ka, Kb], y, C, diagonal=diagonal)
+        assert ex.se_probes == 0 and ex.se_seed is None
+        covs = np.array([he.fit([Ka, Kb], y, C, diagonal=diagonal, n_probes=50, seed=s).cov
+                         for s in range(100)])
+        z = (covs.mean(axis=0) - ex.cov) / (covs.std(axis=0, ddof=1) / math.sqrt(len(covs)))
+        assert np.max(np.abs(z)) < 4.5, z
+        r = he.fit([Ka, Kb], y, C, diagonal=diagonal, n_probes=1000, seed=3)
+        close(r.var_se, ex.var_se, 0.03, 'diagonal=%s: SEs from 1000 probes' % diagonal)
+        close(r.var, ex.var, 1e-12, 'probes leave the estimates alone')
+        assert r.se_method == 'sandwich' and r.se_probes == 1000 and r.se_seed == 3
+    r = he.fit([Ka, Kb], y, C, n_probes=7)
+    assert isinstance(r.se_seed, int) and 'random probes' in ' '.join(r.messages)
+    again = he.fit([Ka, Kb], y, C, n_probes=7, seed=r.se_seed)
+    close(again.cov, r.cov, 1e-12, 'same seed, same covariance')
+    saved = he._CHUNK_DOUBLES
+    try:
+        he._CHUNK_DOUBLES = 90                            # one probe per batch
+        close(he.fit([Ka, Kb], y, C, n_probes=7, seed=r.se_seed).cov, r.cov, 1e-6,
+              'probes do not depend on the batch size')
+    finally:
+        he._CHUNK_DOUBLES = saved
+    for kw, msg in ((dict(n_probes=0), 'positive integer'), (dict(n_probes=2.5), 'positive integer'),
+                    (dict(n_probes=True), 'positive integer'),
+                    (dict(n_probes=10, se='jackknife'), "use it with se='sandwich'"),
+                    (dict(seed=1), 'use it with n_probes=')):
+        try:
+            he.fit([Ka, Kb], y, C, **kw)
+        except ValueError as e:
+            assert msg in str(e), (kw, e)
+        else:
+            raise AssertionError('no error for %s' % kw)
+
 def test_names_and_views():
     Ka, Kb, y, C = small()
     r = he.fit([Ka, Kb], y, C, grm_names=['snp', 'pedigree'])

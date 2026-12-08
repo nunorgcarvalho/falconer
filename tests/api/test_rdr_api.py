@@ -13,7 +13,12 @@ Checks (simulated data only):
   * in expectation over phenotype draws (HE, two demes, an environment that follows ancestry),
     pc_var recovers the environmental variance and is about zero without it, while pc_var_raw
     also holds genetic variance along the PCs;
-  * fixed_effect_variance on a hand example; input errors.
+  * direct_pcs (the probands' own PCs next to parental ones): the split into pc_direct and
+    pc_var adds up to the total, HE's pc_direct is the dense formula, and over draws a direct
+    effect along ancestry lands in pc_direct while an environment of the parents' ancestry
+    lands in pc_var; parental_pcs projects the mid-parent genotypes;
+  * fixed_effect_variance on a hand example, and its standard error calibrated over draws;
+    input errors.
 
     python3 tests/api/test_rdr_api.py        (or: pytest tests/api)
 """
@@ -173,12 +178,193 @@ def test_expectation_recovers_environment():
     assert raw0 > m0 + 0.02 and raw1 > m1 + 0.02, out   # genetic variance along the PCs
 
 
+def _admixed(n, m, seed, fst=0.2):
+    """RDR matrices of an admixed sample: each parent has its own ancestry share q in (0, 1)
+    between two source populations, so the probands' PC positions vary within families
+    (segregation).  Returns the matrices, the PC axes' scores of the probands and of the
+    mid-parents (on the probands' axes and standardization), a direct ancestry score of the
+    probands (their genotypes on the allele-frequency difference) and the parents' mean q."""
+    rng = np.random.default_rng(seed)
+    p0 = rng.uniform(0.2, 0.8, m)
+    d = rng.normal(0, np.sqrt(fst * p0 * (1 - p0)), m)
+    pa, pb = np.clip(p0 + d, 0.02, 0.98), np.clip(p0 - d, 0.02, 0.98)
+    qm, qf = rng.uniform(0, 1, n), rng.uniform(0, 1, n)
+    mo = rng.binomial(2, qm[:, None] * pa + (1 - qm[:, None]) * pb).astype(float)
+    fa = rng.binomial(2, qf[:, None] * pa + (1 - qf[:, None]) * pb).astype(float)
+    xo = (rng.binomial(1, mo / 2) + rng.binomial(1, fa / 2)).astype(float)
+    g = mo + fa
+    po, pp = xo.mean(0) / 2, g.mean(0) / 4
+    sd = np.sqrt(2 * po * (1 - po))
+    Zo = (xo - 2 * po) / sd
+    Zp = (g - 4 * pp) / np.sqrt(2 * pp * (1 - pp))
+    Ks = [Zo @ Zo.T / m, Zp @ Zp.T / (2 * m), (Zo @ Zp.T + Zp @ Zo.T) / (2 * m)]
+    _, _, Vt = np.linalg.svd(Zo - Zo.mean(0), full_matrices=False)
+    L = Vt.T / np.sqrt(m)
+    pro, mid = Zo @ L, ((g / 2 - 2 * po) / sd) @ L
+    u = Zo @ (pa - pb)
+    return Ks, Zo, Zp, pro, mid, (u - u.mean()) / u.std(), (qm + qf) / 2
+
+
+def test_direct_pcs_dense():
+    """With direct_pcs, the PC variance splits into pc_direct (the probands' PCs alone) and
+    pc_var (the rest), which add up to the total of a fit with all the PC columns as pcs; HE's
+    pc_direct is the dense OLS formula; v_direct and v_nondirect take the two parts."""
+    n = 300
+    Ks, Zo, Zp, pro, mid, u, q = _admixed(n, 400, 21)
+    rng = np.random.default_rng(22)
+    y = (Zo @ rng.normal(0, np.sqrt(0.4 / 400), 400) + 0.3 * u + 0.25 * (q - q.mean()) / q.std()
+         + rng.normal(0, 0.7, n))
+    C, D = mid[:, :3], pro[:, :3]
+    for method, kw in (('he', {}), ('reml', dict(solver='direct', double=True))):
+        r = rdr.fit(Ks, y, C, direct_pcs=D, method=method, **kw)
+        t = rdr.fit(Ks, y, np.column_stack([C, D]), method=method, **kw)
+        np.testing.assert_allclose(r.var, t.var, rtol=1e-6, atol=1e-8)
+        assert abs(r.pc_direct + r.pc_var - t.pc_var) < 1e-6 * max(1.0, abs(t.pc_var)), method
+        assert abs(r.v_direct - (r.var[0] + r.pc_direct)) < 1e-12
+        assert abs(r.v_nondirect - (r.var[1] + r.var[2] + r.pc_var)) < 1e-12
+        assert r.n_direct_pcs == 3 and r.n_pcs == 3 and r.pc_direct_se > 0
+        assert r.get('pc_direct').estimate == r.pc_direct
+        if method == 'he':
+            A = np.column_stack([np.ones(n), C, D])
+            Ai = np.linalg.inv(A.T @ A)
+            b = Ai @ A.T @ y
+            V = sum(r.var[k] * Ks[k] for k in range(3)) + r.var[3] * np.eye(n)
+            Sb = (Ai @ A.T @ V @ A @ Ai)[4:, 4:]
+            Dc = D - D.mean(0)
+            S = Dc.T @ Dc / n
+            want = b[4:] @ S @ b[4:] - np.trace(S @ Sb)
+            assert abs(r.pc_direct - want) < 1e-6 * max(1.0, abs(want)), (r.pc_direct, want)
+
+
+def test_direct_pcs_expectation():
+    """Over phenotype draws (HE, admixed sample): a direct effect along ancestry (the probands'
+    genotypes on the allele-frequency difference) is returned to the direct total through
+    pc_direct, while an environment of the parents' ancestry goes to pc_var, not pc_direct."""
+    n, m, D = 400, 400, 120
+    Ks, Zo, Zp, pro, mid, u, q = _admixed(n, m, 23)
+    a = (q - q.mean()) / q.std()
+    C, Dp = mid[:, :2], pro[:, :2]
+    rng = np.random.default_rng(24)
+    out = {}
+    for lab, sd, se_ in (('direct', 0.05, 0.0), ('env', 0.0, 0.05)):
+        pd_, pv = [], []
+        for _ in range(D):
+            y = (Zo @ rng.normal(0, np.sqrt(0.4 / m), m) + Zp @ rng.normal(0, np.sqrt(0.1 / (2 * m)), m)
+                 + np.sqrt(sd) * u + np.sqrt(se_) * a + rng.normal(0, np.sqrt(0.5 - sd - se_), n))
+            r = rdr.fit(Ks, y, C, direct_pcs=Dp, method='he')
+            pd_.append(r.pc_direct)
+            pv.append(r.pc_var)
+        out[lab] = (np.mean(pd_), np.std(pd_) / np.sqrt(D), np.mean(pv), np.std(pv) / np.sqrt(D))
+    md, sed, mv, sev = out['direct']
+    assert abs(md - 0.05) < 4 * sed + 0.01 and abs(mv) < 4 * sev + 0.01, out
+    md, sed, mv, sev = out['env']
+    assert abs(md) < 4 * sed + 0.01 and abs(mv - 0.05) < 4 * sev + 0.01, out
+
+
+def test_min_segregation():
+    """The diagnostic option min_segregation (off by default): a proband PC that hardly varies
+    within families (two discrete demes: the deme PC) is left out of direct_pcs, its variance
+    staying parental; admixed PCs are kept."""
+    n, m = 300, 400
+    rng = np.random.default_rng(31)
+    deme = (np.arange(n) % 2).astype(float)
+    p0 = rng.uniform(0.2, 0.8, m)
+    d = rng.normal(0, np.sqrt(0.1 * p0 * (1 - p0)), m)
+    p = np.clip(p0[None, :] + np.where(deme[:, None] > 0, d, -d), 0.02, 0.98)
+    mo, fa = rng.binomial(2, p).astype(float), rng.binomial(2, p).astype(float)
+    xo = (rng.binomial(1, mo / 2) + rng.binomial(1, fa / 2)).astype(float)
+    po = xo.mean(0) / 2
+    sd = np.sqrt(2 * po * (1 - po))
+    Zo = (xo - 2 * po) / sd
+    _, _, Vt = np.linalg.svd(Zo - Zo.mean(0), full_matrices=False)
+    L = Vt[:2].T / np.sqrt(m)
+    pro, mid = Zo @ L, (((mo + fa) / 2 - 2 * po) / sd) @ L
+    share = rdr.within_family_share(pro, mid)
+    assert share[0] < 0.01 and share[1] > 0.1, share
+    Ks, _, _, _ = _structured(n, m, 32)
+    y = rng.standard_normal(n) + deme
+    r = rdr.fit(Ks, y, mid, direct_pcs=pro, method='he', min_segregation=0.01)
+    assert r.n_direct_pcs == 1 and any('left out' in x for x in r.messages), r.messages
+    # the second probands' column is the second PC axis: the deviation parts still pair it
+    assert np.isfinite(r.pc_seg_direct)
+    r0 = rdr.fit(Ks, y, mid, direct_pcs=pro, method='he')
+    assert r0.n_direct_pcs == 2
+    # unidentified, not cut off: the deme PC's direct part has a large standard error, and it
+    # is strongly negatively correlated with the non-direct part
+    assert r0.pc_direct_se > 5 * r0.pc_seg_direct_se, (r0.pc_direct_se, r0.pc_seg_direct_se)
+    assert r0.pc_split_corr < -0.5, r0.pc_split_corr
+    _, _, _, pro2, mid2, _, _ = _admixed(300, 300, 33)
+    assert (rdr.within_family_share(pro2[:, :2], mid2[:, :2]) > 0.01).all()
+
+
+def test_deviation_parts():
+    """The deviation parametrization (pc_seg_*) equals the fit with the probands' PCs replaced
+    by C - P (same column space, so the same total), its parts add up to pc_total, and every part
+    has a standard error."""
+    Ks, _, _, pro, mid, _, _ = _admixed(300, 300, 41)
+    rng = np.random.default_rng(42)
+    y = rng.standard_normal(300) + 2 * mid[:, 0] + pro[:, 1]
+    for method in ('he', 'reml'):
+        r = rdr.fit(Ks, y, mid[:, :2], direct_pcs=pro[:, :2], method=method)
+        r2 = rdr.fit(Ks, y, mid[:, :2], direct_pcs=pro[:, :2] - mid[:, :2], method=method)
+        np.testing.assert_allclose(r.pc_total, r2.pc_total, rtol=1e-6, atol=1e-9)
+        np.testing.assert_allclose(r.pc_seg_direct, r2.pc_direct, rtol=1e-5, atol=1e-8)
+        np.testing.assert_allclose(r.pc_seg_parental, r2.pc_parental, rtol=1e-5, atol=1e-8)
+        np.testing.assert_allclose(r.pc_seg_cross, r2.pc_cross, rtol=1e-5, atol=1e-8)
+        np.testing.assert_allclose(r.pc_seg_direct_se, r2.pc_direct_se, rtol=1e-5, atol=1e-8)
+        np.testing.assert_allclose(r.pc_seg_direct + r.pc_seg_parental + r.pc_seg_cross,
+                                   r.pc_total, rtol=1e-9, atol=1e-12)
+        np.testing.assert_allclose(r.pc_var + r.pc_direct, r.pc_total, rtol=1e-9, atol=1e-12)
+        np.testing.assert_allclose(r.pc_parental + r.pc_cross, r.pc_var, rtol=1e-9, atol=1e-12)
+        # (a standard error is 0 where the fitted covariance of the effects is indefinite, as
+        # with HE's negative components on this small sample)
+        for nm in ('pc_parental_se', 'pc_cross_se', 'pc_total_se', 'pc_seg_direct_se',
+                   'pc_seg_parental_se', 'pc_seg_cross_se'):
+            assert np.isfinite(getattr(r, nm)) and getattr(r, nm) >= 0, nm
+        assert r.pc_seg_direct_se > 0 and r.pc_direct_se > 0
+        assert 'pc_seg_direct' in [e.name for e in r.table()]
+    # more probands' columns than parental ones: no pairing, no deviation parts
+    r3 = rdr.fit(Ks, y, mid[:, :1], direct_pcs=pro[:, :2], method='he')
+    assert np.isnan(r3.pc_seg_direct) and np.isfinite(r3.pc_direct)
+
+
+def test_parental_pcs():
+    """parental_pcs projects the parental sum / 2 onto the PCA's components."""
+    from falconer import pca
+    rng = np.random.default_rng(25)
+    G = rng.binomial(2, rng.uniform(0.1, 0.9, 300), (120, 300)).astype(float)
+    r = pca.pca(G, 3, 'exact')
+    S = G[:40] + G[40:80]
+    np.testing.assert_allclose(rdr.parental_pcs(r, S), r.project(S / 2), atol=1e-12)
+    np.testing.assert_allclose(rdr.parental_pcs(r, S), (r.scores[:40] + r.scores[40:80]) / 2, atol=1e-9)
+
+
 def test_fixed_effect_variance_hand():
     C = np.array([[0.0], [1.0], [2.0], [3.0]])
     est, se, raw = rdr.fixed_effect_variance(C, [2.0], [[0.25]])
     S = 1.25                                    # population variance of 0..3
     assert abs(raw - 4 * S) < 1e-12 and abs(est - (4 * S - 0.25 * S)) < 1e-12
-    assert abs(se - np.sqrt(4 * 2 * S * 0.25 * S * 2 + 2 * (S * 0.25) ** 2)) < 1e-12
+    noise = (S * 0.25) ** 2                     # tr(S Sig S Sig)
+    signal = 2 * S * 0.25 * S * 2 - noise       # b'S Sig S b, estimated without bias
+    assert abs(se - np.sqrt(4 * signal + 2 * noise)) < 1e-12
+
+
+def test_fixed_effect_variance_se_calibrated():
+    """Over draws of beta-hat ~ N(beta, Sig): at beta = 0 the median standard error is the
+    sampling SD (the plug-in was sqrt(3) times too large there); with a clear signal the
+    root-mean-square standard error is the sampling SD."""
+    rng = np.random.default_rng(3)
+    C = rng.standard_normal((400, 3)) @ np.diag([1.0, 0.5, 0.2])
+    Cc = C - C.mean(axis=0)
+    S = Cc.T @ Cc / len(C)
+    Sig = np.diag([0.04, 0.09, 0.25])
+    for beta, stat in ((np.zeros(3), np.median), (np.array([1.0, 0.5, 0.3]),
+                                                  lambda x: np.sqrt(np.mean(x ** 2)))):
+        sd = np.sqrt(4 * beta @ S @ Sig @ S @ beta + 2 * np.trace(S @ Sig @ S @ Sig))
+        b = beta + rng.multivariate_normal(np.zeros(3), Sig, size=4000)
+        out = np.array([rdr.fixed_effect_variance(C, bi, Sig) for bi in b])
+        assert abs(out[:, 0].std() / sd - 1) < 0.06
+        assert abs(stat(out[:, 1]) / sd - 1) < 0.06, (stat(out[:, 1]), sd)
 
 
 def test_errors():
@@ -198,6 +384,15 @@ def test_errors():
         pass
     else:
         raise AssertionError('no error for misaligned pcs')
+    C = _pcs(Zo, 2)
+    for args, kw in (((None,), dict(direct_pcs=C)), ((C,), dict(direct_pcs=C[:-1])),
+                     ((C,), dict(direct_pcs=C, pc_effect='random'))):
+        try:
+            rdr.fit(Ks, y, *args, **kw)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('no error for direct_pcs %s' % sorted(kw))
 
 
 if __name__ == '__main__':

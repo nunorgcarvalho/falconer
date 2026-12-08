@@ -213,19 +213,30 @@ def ige_phenotype(pop, idx, inp, pheno, m, seed, log):
 # ---- groups and imputations ---------------------------------------------------------------------
 
 def pair_states(inp, pairs, m):
-    """(P, m) IBD states of the pairs from the true segments (unlinked: one site each)."""
-    ibd = inp.true_ibd(pairs)
-    pos = np.asarray(inp.pos)
-    chrom = np.asarray(inp.chrom)
-    key = {(int(c), int(p)): j for j, (c, p) in enumerate(zip(chrom, pos))}
-    order = {(int(r1), int(r2)): k for k, (r1, r2) in enumerate(pairs)}
+    """(P, m) IBD states of the pairs from the true segments (-1 where no segment covers a site)."""
+    r1, r2, ch, s0, s1, v = (np.asarray(x) for x in inp.true_ibd(pairs).arrays())
+    pos = np.asarray(inp.pos, dtype=np.int64)
+    chrom = np.asarray(inp.chrom).astype(str)
+    labs, cs = np.unique(np.concatenate([chrom, ch.astype(str)]), return_inverse=True)
+    c_site, c_seg = cs[:m].astype(np.int64), cs[m:].astype(np.int64)
+    key = c_site << 40 | pos
+    order = np.argsort(key, kind='stable')
+    ks = key[order]
+    lo = np.searchsorted(ks, c_seg << 40 | s0.astype(np.int64), 'left')
+    hi = np.searchsorted(ks, c_seg << 40 | s1.astype(np.int64), 'right')
+    n_ = int(max(pairs.max(), r1.max(), r2.max())) + 1 if len(pairs) else 1
+    pk = pairs[:, 0].astype(np.int64) * n_ + pairs[:, 1]
+    po = np.argsort(pk)
+    sk = r1.astype(np.int64) * n_ + r2
+    j = np.searchsorted(pk[po], sk)
+    j = np.minimum(j, len(pk) - 1)
+    ok = (pk[po][j] == sk) & (hi > lo)
+    k, lo, hi, v = po[j][ok], lo[ok], hi[ok], v[ok]
+    ln = hi - lo
+    seg = np.repeat(np.arange(k.size), ln)
+    off = np.arange(seg.size) - np.repeat(np.cumsum(ln) - ln, ln)
     st = np.full((len(pairs), m), -1, dtype=np.int8)
-    for r1, r2, ch, s, e, v in zip(*ibd.arrays()):
-        k = order.get((int(r1), int(r2)))
-        if k is None:
-            continue
-        sel = (chrom == ch) & (pos >= s) & (pos <= e)
-        st[k, sel] = v
+    st[k[seg], order[lo[seg] + off]] = v[seg]
     return st
 
 
@@ -511,6 +522,17 @@ def run(a):
 
 # ---- report -------------------------------------------------------------------------------------
 
+def _md(df):
+    """A DataFrame as a markdown table (no tabulate dependency)."""
+    idx = [' / '.join(map(str, i)) if isinstance(i, tuple) else str(i) for i in df.index]
+    head = '| %s | %s |' % (' / '.join(str(n) for n in df.index.names if n) or '',
+                           ' | '.join(map(str, df.columns)))
+    rows = ['| %s | %s |' % (i, ' | '.join('' if (isinstance(v, float) and not np.isfinite(v))
+                                           else str(v) for v in r))
+            for i, r in zip(idx, df.itertuples(index=False))]
+    return '\n'.join([head, '|' + '---|' * (df.shape[1] + 1)] + rows)
+
+
 def report(a):
     import pandas as pd
     fs = sorted(glob.glob(os.path.join(a.work, 'guan_*.csv')))
@@ -534,7 +556,22 @@ def report(a):
                             'slope_direct', 'se_slope_direct', 'slope_parental',
                             'slope_grandparental', 'se_slope_grandparental', 'sigma2_s')
                 if c in wide.columns]
-        out.append('## %s, phenotype %s\n\n%s\n' % (pop, pheno, wide[cols].round(4).to_markdown()))
+        out.append('## %s, phenotype %s: all metrics\n\n%s\n' % (pop, pheno, _md(wide[cols].round(4))))
+
+        def cell(v, e, fmt):
+            return '' if not np.isfinite(v) else (fmt % v) + ('' if not np.isfinite(e) else ' (%s)' % (fmt % e))
+        # compact: estimators x Fst, mean Z^2 (SE) and nonsampling variance (SE)
+        for met, se_, fmt in (('mean_z2', 'se_mean_z2', '%.3f'), ('nonsampling', 'se_nonsampling', '%.2g'),
+                              ('rel_neff_vs_sibdiff', None, '%.2f')):
+            if met not in wide.columns:
+                continue
+            t = {}
+            for (fst, est), r in wide.iterrows():
+                t.setdefault(est, {})[fst] = cell(r[met], r[se_] if se_ else np.nan, fmt)
+            tab = pd.DataFrame(t).T
+            tab = tab[sorted(tab.columns)]
+            tab.columns = ['Fst %g' % c for c in tab.columns]
+            out.append('### %s, %s: %s\n\n%s\n' % (pop, pheno, met, _md(tab)))
     path = os.path.join(a.work, 'guan2025_summary.md')
     with open(path, 'w') as f:
         f.write('\n'.join(out))

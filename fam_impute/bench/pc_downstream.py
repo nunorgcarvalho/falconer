@@ -655,6 +655,7 @@ def run(a):
             emit(lab, '', '', '', 'diag', -1, 'corr_pp_op', cr[1, 2], min_tp=th_lab)
             Rt_i = [K[np.ix_(idx, idx)] for K in Rt]
             at_i, ut_i = at[idx], ut[idx]
+            emit(lab, '', '', '', 'diag', -1, 'corr_anc_dir', np.corrcoef(at_i, ut_i)[0, 1], min_tp=th_lab)
             _ancestry_diag(emit, lab, th_lab, at_i, ut_i, pro[idx], extra['par'], par_true[idx],
                            sorted({_pc_set(c, a.n_pcs)[1] for c in covars if _pc_set(c, a.n_pcs)}
                                   | {a.n_pcs}))
@@ -677,7 +678,8 @@ def run(a):
                     # expected estimate: E[q] under the true model, plus the rank-one terms
                     Eq0 = sum(THETA[c] * he.tr_all(Rt_i[c]) for c in range(3) if THETA[c] != 0)
                     Eq0 = Eq0 + SIGMA_E * he.M[:, -1]
-                    qa, qu = he.q_rank1(at_i), he.q_rank1(ut_i)
+                    # the stratified terms form one vector, sqrt(s) a + sqrt(s2) u, so their
+                    # covariance (P3) is a rank-one term with the cross products included
                     # the variance along the PCs (falconer.rdr, method='he'): with L the OLS map
                     # y -> PC effects, E[b'Mb] = tr(M L Sigma L') under the true model, less
                     # tr(M L V L') at the fitted components (V linear in them), for M = S (the
@@ -686,19 +688,17 @@ def run(a):
                         Lt, Sx, Ms, trK, LL = _pc_terms(C, isdir, KK)
                         SigL = sum(THETA[c] * (Rt_i[c] @ Lt) for c in range(3) if THETA[c] != 0)
                         LSL0 = Lt.T @ SigL
-                        aL, uL = at_i @ Lt, ut_i @ Lt
                     for ph in phenos:
                         s_, s2_ = PHENOS[ph]
-                        Eq = Eq0 - (s_ + s2_) * he.M[:, -1] + s_ * qa + s2_ * qu
+                        sv = np.sqrt(s_) * at_i + np.sqrt(s2_) * ut_i
+                        Eq = Eq0 - (s_ + s2_) * he.M[:, -1] + he.q_rank1(sv)
                         th = he.solve(Eq)
-                        for j, c in enumerate(COMPS):
-                            emit(lab, fit, covar, ph, 'he_exp', -1, c, th[j], min_tp=th_lab)
                         if C is None:
                             pv = dict(tot=0.0, dir=0.0, nd=0.0, par=0.0, cross=0.0)
                             raw = 0.0
                         else:
-                            LSL = (LSL0 + (SIGMA_E - s_ - s2_) * LL + s_ * np.outer(aL, aL)
-                                   + s2_ * np.outer(uL, uL))
+                            svL = sv @ Lt
+                            LSL = LSL0 + (SIGMA_E - s_ - s2_) * LL + np.outer(svL, svL)
                             pv = {k_: float(np.trace(M_ @ LSL)) - float(trK[k_] @ th)
                                   for k_, M_ in Ms.items()}
                             raw = float(np.trace(Sx @ LSL))

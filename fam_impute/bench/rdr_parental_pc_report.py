@@ -7,7 +7,10 @@ P0,P1,P2,P3` under the user's framing: the non-direct total ($v_p + c_{op}$ + th
 variance `pc_var`) is a catch-all for all non-direct variance, PC-explained variance included,
 and the direct total is $v_o$ + `pc_direct` (the probands' own PCs given the parents', 'both'
 only).  Truths: direct $0.4 + s_2$, non-direct $0.1 + s$, with $s$ the environment of ancestry
-(P1, P3) and $s_2$ the direct effect along ancestry (P2, P3), each 0.05.
+(P1, P3) and $s_2$ the direct effect along ancestry (P2, P3), each 0.05.  In P3 the two terms
+covary: $2\sqrt{s s_2}\rho$, $\rho$ the correlation of ancestry and the direct ancestry score
+over the probands (from the run's log).  Like $c_{op}$, a covariance between a direct and a
+non-direct term, it goes to the non-direct truth (decision D-0071 puts the PC cross term there).
 
 PC sets: `pcs` the probands' PCs, `ppcs` the mid-parents' (projected from the true or imputed
 parental sums), `both` parental then the probands' (Sotoudeh et al. 2026); a number gives the
@@ -52,7 +55,26 @@ def load(dirs):
     return pd.concat(out, ignore_index=True)
 
 
-def wide(df):
+def rhos(dirs):
+    """{(pop, seed): corr(ancestry, direct ancestry score)} from the runs' logs."""
+    import re
+    out = {}
+    for d in dirs:
+        for f in glob.glob(os.path.join(d, 'pcdown_log_*.txt')):
+            pop = seed = None
+            for line in open(f):
+                m = re.match(r'== (\S+) size \S+ seed (\d+):', line)
+                if m:
+                    pop, seed = m.group(1), int(m.group(2))
+                m = re.match(r'direct ancestry score: corr with ancestry ([-0-9.]+)', line)
+                if m and pop is not None:
+                    tag = os.path.basename(f)
+                    c = re.search(r'_c(\d+)\.txt$', tag)
+                    out[(pop + ('_c%s' % c.group(1) if c else ''), seed)] = float(m.group(1))
+    return out
+
+
+def wide(df, rho=None):
     est = df[df.estimator.isin(['he_exp', 'he', 'reml'])]
     w = est.pivot_table(index=KEYS, columns='metric', values='value', aggfunc='first').reset_index()
     for c in ('pc_var', 'pc_direct', 'pc_var_total', 'pc_var_ols', 'pc_parental', 'pc_cross',
@@ -66,7 +88,8 @@ def wide(df):
     s = w.pheno.map(lambda p: PHENOS[p][0])
     s2 = w.pheno.map(lambda p: PHENOS[p][1])
     w['d_truth'] = V_O + s2
-    w['nd_truth'] = V_P + s
+    r = np.array([(rho or {}).get((p_, int(sd_)), np.nan) for p_, sd_ in zip(w['pop'], w['seed'])])
+    w['nd_truth'] = V_P + s + 2.0 * np.sqrt(s * s2) * np.where(np.isfinite(r), r, 0.0)
     w['direct'] = w.v_o + w.pc_direct
     w['nondirect'] = w.v_p + w.c_op + w.pc_var
     w['b_d'] = w.direct - w.d_truth
@@ -209,13 +232,29 @@ def main(argv=None):
     ap.add_argument('--out', default=None)
     a = ap.parse_args(argv)
     df = load(a.dirs)
-    w = wide(df)
+    rho = rhos(a.dirs)
+    w = wide(df, rho)
+    # runs before the expected-HE fix (no corr_anc_dir diagnostic) left out P3's covariance of
+    # the environment and the direct score: their he_exp P3 rows are dropped (HE draws are right)
+    fixed = set(map(tuple, df[df.metric == 'corr_anc_dir'][['pop', 'seed']].drop_duplicates().values))
+    old = (w.estimator == 'he_exp') & (w.pheno == 'P3') & ~pd.Series(
+        [(p_, s_) in fixed for p_, s_ in zip(w['pop'], w['seed'])], index=w.index)
+    if old.any():
+        out_note = 'expected-HE P3 dropped for %d fits of runs before the fix; see HE draws' % int(old.sum())
+        w = w[~old]
+    else:
+        out_note = ''
     pd.set_option('display.width', 250)
     pd.set_option('display.max_columns', 60)
     pd.set_option('display.max_rows', 5000)
     out = ['# RDR with parental PCs: tables (pc_downstream runs: %s)\n' % ', '.join(a.dirs)]
+    out.append('corr(ancestry, direct ancestry score) per run: %s\n'
+               % ', '.join('%s s%d %.3f' % (k[0], k[1], v) for k, v in sorted(rho.items())))
     table_ancestry(df, out)
+    if out_note:
+        out.append(out_note + '\n')
     table_bias(w, 'he_exp', out, '2. Expected HE')
+    table_bias(w, 'he', out, '2b. HE on phenotype draws')
     table_bias(w, 'reml', out, '3. REML on phenotype draws')
     table_pc_parts(w, out)
     table_gap(w, out)

@@ -175,6 +175,28 @@ def _rescale(op, mu, inv):
         op.tab = np.ascontiguousarray(tab)
 
 
+def _repack(geno_block, rows, n_threads):
+    """A packed (packed, n) block restricted to `rows` (in order, repeats allowed) as its own
+    SNP-major packed matrix, through the transposition kernel of falconer.pca (twice), so that
+    Z'U runs over those rows only and not over every row of the input.  Dense input, or no C
+    kernel: returned as it is (with rows still to be selected)."""
+    from . import build, pca
+    if not isinstance(geno_block, tuple) or rows is None:
+        return geno_block, rows
+    lib = pca._lib()
+    if lib is None:
+        return geno_block, rows
+    packed = np.ascontiguousarray(geno_block[0], dtype=np.uint8)
+    m, bps = packed.shape
+    rows = np.ascontiguousarray(rows, dtype=np.int64)
+    n, bpt = len(rows), (m + 3) // 4
+    pt = np.empty((n, bpt), dtype=np.uint8)
+    lib.fsg_pca_transpose(build.ptr(packed), bps, m, build.ptr(rows), n, build.ptr(pt), bpt, n_threads)
+    out = np.empty((m, (n + 3) // 4), dtype=np.uint8)
+    lib.fsg_pca_transpose(build.ptr(pt), bpt, n, None, m, build.ptr(out), (n + 3) // 4, n_threads)
+    return (out, n), None
+
+
 def _slicer(geno):
     """(n, m, sub) of a genotype input: sub(lo, hi) the input restricted to sites lo..hi-1,
     in a form pca.Standardized takes."""
@@ -315,14 +337,14 @@ def operators(geno, mother=None, father=None, *, parental_sum=None, rows=None, f
     with np.errstate(divide='ignore', invalid='ignore'):
         for b in range(n_blocks):
             lo, hi = int(edges[b]), int(edges[b + 1])
-            oo = Standardized(sub(lo, hi), individuals=oind, n_threads=nt)
+            oo = Standardized(*_repack(sub(lo, hi), oind, nt), n_threads=nt)
             if kind == 'index':
-                bases = [Standardized(sub(lo, hi), individuals=prows, n_threads=nt)]
+                bases = [Standardized(*_repack(sub(lo, hi), prows, nt), n_threads=nt)]
                 fold = 2
                 p_p = bases[0].freq
             elif kind == 'pair':
-                bases = [Standardized(msub(lo, hi), individuals=oind, n_threads=nt),
-                         Standardized(fsub(lo, hi), individuals=oind, n_threads=nt)]
+                bases = [Standardized(*_repack(msub(lo, hi), oind, nt), n_threads=nt),
+                         Standardized(*_repack(fsub(lo, hi), oind, nt), n_threads=nt)]
                 fold = 1
                 s = sum(2.0 * np.where(o.n_obs > 0, o.freq, 0.0) * o.n_obs for o in bases)
                 p_p = s / (2.0 * (bases[0].n_obs + bases[1].n_obs))

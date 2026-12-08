@@ -44,6 +44,18 @@ like those just below D, so 'DS' and 'UN' are told apart by little more than the
 `d_distant=None` gives the type space before D-0063 (no 'DS'; every degree beyond d_max is
 'UN').
 
+Pre-filter (`prefilter`, `infer_pairs(min_kinship=...)`, default `MIN_KINSHIP_DEFAULT` =
+0.002).  On dense cohorts most listed pairs are degree 7 or more and only come out as 'DS' or
+'UN', yet layer 1 holds and scores every one.  Rows with kinship below the threshold are
+dropped before layer 1 and treated exactly as pairs the tool never listed: the inclusion
+rule becomes 'kinship>=x', so every listing probability (the library's `p_included`, the
+KING 'DS' truncation, the segment background truncated at IBD1 >= 4x) and the pedigree
+layer's absent-pair term follow it.  At 0.002 (about 28 cM of total sharing) in simulated
+6-generation cohorts it drops about 63% of listed pairs, 5% of true degree-6 pairs and 0.1%
+of degree-5 pairs, none of degrees 1 to 4; the dropped degree-6 pairs had a mean
+probability of 0.02 on their true class without the filter.  `None` turns it off; a KING
+table already thresholded above x (KING's --degree 4) is unchanged.
+
 Background ('UN') for segment profiles.  The library has no density for unrelated pairs that
 share segments by distant relatedness (S3 section 4.4).  `Background` supplies one, in the
 ERSA form (Huff et al. 2011): a mixture of theory components for the degrees just beyond
@@ -63,7 +75,7 @@ independent, so layer 1 scores the rows of one profile: by default the richest p
 ('segments' > 'king_seg' > 'king_kin').
 
 Public names: PairData, Background, PairResult, infer_pairs, type_space, loglik_matrix,
-D_DISTANT_DEFAULT,
+D_DISTANT_DEFAULT, MIN_KINSHIP_DEFAULT, prefilter, filter_rule, row_kinship,
 prior_matrix, absent_logp, truth_class, distant_count_shape, member_map, member_log_weights,
 class_member_logliks, mix_class_columns, degree_labels, degree_label_order.
 """
@@ -81,12 +93,13 @@ from . import types as T
 
 __all__ = ['PairData', 'Background', 'PairResult', 'infer_pairs', 'type_space',
            'loglik_matrix', 'prior_matrix', 'absent_logp', 'truth_class', 'D_MAX_DEFAULT',
-           'D_DISTANT_DEFAULT',
+           'D_DISTANT_DEFAULT', 'MIN_KINSHIP_DEFAULT', 'prefilter', 'filter_rule', 'row_kinship',
            'distant_count_shape', 'member_map', 'member_log_weights', 'class_member_logliks',
            'mix_class_columns', 'degree_labels', 'degree_label_order']
 
 D_MAX_DEFAULT = {'segments': 6, 'king_seg': 4, 'king_kin': 4}
 D_DISTANT_DEFAULT = 12       # D: pairs of a higher degree are called unrelated (D-0063)
+MIN_KINSHIP_DEFAULT = 0.002  # the pre-filter's kinship threshold (`prefilter`); None: off
 IBD2_SD_FLOOR = 5e-4         # smallest learned half-normal scale of IBD2 at zero
 _PRIORITY = ('segments', 'king_seg', 'king_kin')
 
@@ -263,6 +276,12 @@ class Background:
     prior       with `split` ('count'), the prior weights
                 $v^0_d \\propto N_d\\,P(\\text{listed} \\mid d)$ of the distant degrees, for
                 reference
+    cut         the pre-filter's threshold on IBD1 (proportion; 0: none).  Rows are kept only
+                when their kinship is at least `min_kinship` (`prefilter`), so each component
+                is truncated there: its density is divided by its probability of IBD1 above
+                `cut` = 4 `min_kinship` (IBD2 is negligible beyond degree d_max).  The weights
+                are then shares among the rows kept, and the class densities integrate to 1
+                over them, as the rates of 'DS' and 'UN' (rates among the rows) assume.
     """
     kind: str
     lam: float = 1.2
@@ -279,6 +298,7 @@ class Background:
     beyond_w: tuple = ()
     beyond_phis: tuple = ()
     prior: tuple = ()
+    cut: float = 0.0
 
     def to_dict(self):
         return {'kind': self.kind, 'lam': self.lam, 'shape_mult': self.shape_mult,
@@ -288,7 +308,7 @@ class Background:
                 'split': bool(self.split), 'prior': [float(x) for x in self.prior],
                 'beyond_degrees': [d for d, _ in self.beyond],
                 'beyond_weights': [float(w) for w in self.beyond_w],
-                'beyond_phis': [float(x) for x in self.beyond_phis]}
+                'beyond_phis': [float(x) for x in self.beyond_phis], 'cut': float(self.cut)}
 
     # -- count model components -------------------------------------------------------
 
@@ -320,7 +340,29 @@ class Background:
         if only_n.any():
             k = np.maximum(np.rint(nn[only_n]), 1.0)
             out[only_n] = _zt_count_logpmf(k, lam, phi)
+        if self.cut > 0:
+            out -= self._log_pass(lam, shape_mult, scale, phi)
         return out
+
+    def _degree_log_pass(self, comps, phis):
+        """(k,) log P(IBD1 >= `cut` | listed) of theory components ((degree, members), ...)."""
+        out = []
+        for q, (_, mem) in enumerate(comps):
+            phi = phis[q] if phis else self.phi
+            lp = [math.log(wm) + self._log_pass(lam, 1.0, sc, phi) for lam, sc, wm in mem]
+            out.append(float(special.logsumexp(lp)))
+        return np.array(out)
+
+    def _log_pass(self, lam, shape_mult, scale, phi=0.0):
+        """log P(IBD1 >= `cut` | n >= 1) of one count component (the truncation of `cut`)."""
+        g = self.genome_cm
+        lam = max(lam, 1e-9)
+        hi = int(lam + 12 * math.sqrt(lam * (1 + phi)) + 40)
+        k = np.arange(1, hi + 1, dtype=float)
+        lp = _zt_count_logpmf(k, lam, phi)
+        ls = stats.gamma.logsf(np.maximum(g * self.cut - k * self.min_cm, 0.0),
+                               shape_mult * k, scale=scale)
+        return max(float(special.logsumexp(lp + ls)), -700.0)
 
     def _components(self, stats_):
         """(C, n) log densities of the count model's components (distant degrees, then the
@@ -340,6 +382,16 @@ class Background:
             phi = phis[q] if phis else self.phi
             sub = [math.log(wm) + self._comp_logpdf(lam, 1.0, sc, nn, ibd1, has_n, has_l, phi)
                    for lam, sc, wm in mem]
+            if self.cut > 0:
+                # the degree's mixture truncated as a whole: members weighted by their
+                # probability of passing, so the fixed member weights stay shares among
+                # listed pairs (each member's density is already divided by its own)
+                lp = np.array([self._log_pass(lam, 1.0, sc, phi) for lam, sc, _ in mem])
+                lw = np.log([wm for _, _, wm in mem])
+                sub = [x + lp[m] for m, x in enumerate(sub)]
+                rows.append(special.logsumexp(np.array(sub), axis=0)
+                            - special.logsumexp(lw + lp))
+                continue
             rows.append(special.logsumexp(np.array(sub), axis=0))
         if not rows:
             return np.zeros((0, np.asarray(ibd1).size))
@@ -353,7 +405,8 @@ class Background:
         nn = np.asarray(stats_.get('n_seg_merged', np.full(ibd1.size, np.nan)), float)
         h = hashlib.blake2b(ibd1.tobytes(), digest_size=16)
         h.update(nn.tobytes())
-        key = (comps, phis, self.phi, self.min_cm, self.genome_cm, ibd1.size, h.hexdigest())
+        key = (comps, phis, self.phi, self.min_cm, self.genome_cm, self.cut, ibd1.size,
+               h.hexdigest())
         out = _THEORY_ROWS.get(key)
         if out is None:
             out = self._theory_rows(comps, phis, nn, ibd1, np.isfinite(nn), np.isfinite(ibd1))
@@ -389,6 +442,11 @@ class Background:
         out = self._ibd2_logpdf(stats_, n)
         if self.split:
             lw = np.log(np.maximum(np.asarray(self.beyond_w, float), 1e-300))
+            if self.cut > 0:
+                # fixed weights among listed pairs, so the truncated mixture weighs each
+                # degree by its probability of passing as well
+                lw = lw + self._degree_log_pass(self.beyond, self.beyond_phis)
+                lw = lw - special.logsumexp(lw)
             return out + special.logsumexp(
                 self._theory_components(stats_, self.beyond, self.beyond_phis) + lw[:, None],
                 axis=0)
@@ -396,6 +454,9 @@ class Background:
             ok = np.isfinite(ibd1)
             out[ok] += stats.gamma.logpdf(np.maximum(ibd1[ok], 1e-12), self.shape_mult,
                                           scale=self.scale)
+            if self.cut > 0:
+                out[ok] -= max(float(stats.gamma.logsf(self.cut, self.shape_mult,
+                                                       scale=self.scale)), -700.0)
             return out
         lw = np.log(np.maximum(np.asarray(self.weights, float), 1e-300))
         return out + special.logsumexp(self._components(stats_) + lw[:, None], axis=0)
@@ -432,8 +493,10 @@ class Background:
         if self.kind == 'gamma':
             m = np.average(ibd1[ok], weights=w[ok])
             v = np.average((ibd1[ok] - m) ** 2, weights=w[ok])
-            return replace(self, shape_mult=m * m / max(v, 1e-12), scale=max(v, 1e-12) / m,
-                           ibd2_sd=ibd2_sd)
+            shape, scale = m * m / max(v, 1e-12), max(v, 1e-12) / m
+            if self.cut > 0:
+                shape, scale = self._truncated_gamma_fit(ibd1[ok], w[ok], shape, scale)
+            return replace(self, shape_mult=shape, scale=scale, ibd2_sd=ibd2_sd)
         nn = np.asarray(stats_['n_seg_merged'], float)
         ok &= np.isfinite(nn) & (nn >= 1)
         if w[ok].sum() < 5:
@@ -457,7 +520,73 @@ class Background:
         kt = float((wf * ex).sum() / (wf * k).sum())
         kt2 = float(np.average((ex - kt * k) ** 2 / k, weights=wf))
         theta = max(kt2 / kt, 1e-3)
+        if self.cut > 0:
+            lam, kappa, theta = self._truncated_count_fit(k, ex, wf, lam, kt / theta, theta)
+            return replace(out, lam=lam, shape_mult=kappa, scale=theta)
         return replace(out, lam=lam, shape_mult=kt / theta, scale=theta)
+
+    def _truncated_count_fit(self, k, ex, w, lam, kappa, theta):
+        """The free component's (lambda, kappa, theta) by weighted maximum likelihood under the
+        truncation at `cut`: the moment estimates describe the rows kept, which are the
+        component's sharing above the cut, and truncating them again would put too much of
+        its mass in the kept region.  The likelihood depends on the rows through per-count
+        sums (weights, sums of the excess length and of its logarithm), so each evaluation
+        is cheap."""
+        from scipy import optimize
+        kk = np.rint(k).astype(int)
+        ks = np.unique(kk)
+        W = np.array([w[kk == q].sum() for q in ks])
+        A = np.array([(w * np.log(ex))[kk == q].sum() for q in ks])
+        B = np.array([(w * ex)[kk == q].sum() for q in ks])
+        kf = ks.astype(float)
+        tot = W.sum()
+
+        def nll(x):
+            l, a, t = np.exp(x)
+            ll = (W * _zt_count_logpmf(kf, l, 0.0)).sum()
+            sh = a * kf
+            ll += ((sh - 1) * A - B / t - W * (special.gammaln(sh) + sh * math.log(t))).sum()
+            return -(ll - tot * self._log_pass(l, a, t)) / tot
+
+        x0 = np.log([max(lam, 1e-3), max(kappa, 1e-3), max(theta, 1e-3)])
+        try:
+            r = optimize.minimize(nll, x0, method='Nelder-Mead',
+                                  options={'xatol': 1e-4, 'fatol': 1e-7, 'maxiter': 400})
+            x = r.x if np.isfinite(r.fun) and r.fun <= nll(x0) else x0
+        except (ValueError, FloatingPointError):
+            x = x0
+        l, a, t = np.exp(np.clip(x, -12, 12))
+        return float(l), float(a), float(t)
+
+    def _truncated_gamma_fit(self, x, w, shape, scale):
+        """The gamma ('gamma' kind) by weighted maximum likelihood truncated at `cut` (see
+        `_truncated_count_fit`), with the shape at least 1.  Below the cut the rows say
+        nothing about the density's form near zero, and unconstrained the shape runs to 0 (a
+        density diverging at zero): on KING segments (window design) that moved a third of
+        the true degree-4 pairs' probability to 'DS' (layer-1 log score of degrees 1-4 from
+        -0.39 to -0.54), while a shape of 1 reproduced the unfiltered scores."""
+        from scipy import optimize
+        W, A, B = w.sum(), (w * np.log(np.maximum(x, 1e-12))).sum(), (w * x).sum()
+
+        def nll(p):
+            a, t = np.exp(p)
+            ll = (a - 1) * A - B / t - W * (special.gammaln(a) + a * math.log(t))
+            return -(ll - W * max(float(stats.gamma.logsf(self.cut, a, scale=t)), -700.0)) / W
+
+        p0 = np.log([max(shape, 1e-3), max(scale, 1e-9)])
+        try:
+            r = optimize.minimize(nll, p0, method='Nelder-Mead',
+                                  options={'xatol': 1e-4, 'fatol': 1e-7, 'maxiter': 400})
+            p = r.x if np.isfinite(r.fun) and r.fun <= nll(p0) else p0
+        except (ValueError, FloatingPointError):
+            p = p0
+        a, t = np.exp(np.clip(p, -25, 12))
+        if a < 1.0:
+            r = optimize.minimize_scalar(lambda lt: nll(np.array([0.0, lt])),
+                                         bounds=(math.log(1e-6), math.log(1.0)),
+                                         method='bounded')
+            a, t = 1.0, math.exp(r.x)
+        return float(a), float(t)
 
     def _ibd2_sd_fit(self, stats_, w):
         """The half-normal scale of IBD2 from pairs weighted by w (see `fit`)."""
@@ -506,7 +635,7 @@ class Background:
 
     @classmethod
     def initial(cls, kind, stats_, lib, min_cm, d_max, n_distant=6, split=False, family=None,
-                n_beyond=6):
+                n_beyond=6, cut=0.0):
         """A starting value.  Count model: theory components for degrees d_max + 1 to
         d_max + n_distant (ERSA means scaled and overdispersed as the library's deepest
         degree class, `distant_count_shape`) and a free component started from the pairs
@@ -521,14 +650,17 @@ class Background:
         Weir variance (`distant.sharing_shape`, thinned at the threshold:
         $\\varphi_t = \\varphi\\,e^{-m t / 100}$); a pair is taken as listed when it has one
         segment above the threshold, which approximates KING's own rule (a segment of at
-        least 10 Mb)."""
+        least 10 Mb).
+
+        `cut`: the pre-filter's IBD1 threshold (see the class notes; 0 for none)."""
         min_cm = float(min_cm or 0.0)
+        cut = float(cut or 0.0)
         ibd1 = np.asarray(stats_['ibd1'], float)
         low = np.isfinite(ibd1) & (ibd1 < 2.0 ** (1 - (d_max + 2)))
         d_top = int(d_max) + int(n_distant)
         if kind != 'segments':
             bg = cls('gamma', shape_mult=1.0, scale=2.0 ** (1 - (d_max + 2)), min_cm=min_cm,
-                     genome_cm=lib.genome_cm)
+                     genome_cm=lib.genome_cm, cut=cut)
             if low.sum() >= 20:
                 bg = bg.fit(stats_, low.astype(float))
             if split:
@@ -552,7 +684,7 @@ class Background:
         distant, prior, _ = cls._distant_theory(lib, d_max, n_distant, min_cm, ratio, family)
         k = len(distant) + 1
         bg = cls('count', min_cm=min_cm, genome_cm=lib.genome_cm, distant=distant,
-                 weights=tuple([1.0 / k] * k), phi=phi)
+                 weights=tuple([1.0 / k] * k), phi=phi, cut=cut)
         if split:
             beyond, bw, _ = cls._distant_theory(lib, d_top, n_beyond, min_cm, ratio, family)
             bg = replace(bg, split=True, prior=prior, beyond=beyond, beyond_w=bw,
@@ -805,6 +937,11 @@ class PairResult:
     history     list of dicts per EM iteration (marginal log likelihood, rates, ...)
     library     the Library used
     d_distant   D, the last degree of the distant class 'DS' (None: no 'DS')
+    rows        (n,) int: the input pair_summary row of each result row (the profile's rows
+                that passed the pre-filter), or None
+    n_input     number of rows of the input pair_summary (all profiles, before the
+                pre-filter)
+    min_kinship the pre-filter's threshold (None: off)
     """
     codes: list
     data: PairData
@@ -815,6 +952,9 @@ class PairResult:
     history: list = field(default_factory=list)
     library: object = None
     d_distant: object = None
+    rows: object = None
+    n_input: object = None
+    min_kinship: object = None
 
     @property
     def degrees(self):
@@ -887,9 +1027,68 @@ def _library_rule(rule):
     return ''
 
 
+def row_kinship(ps, kind=None):
+    """Kinship of each row of a pair table: the 'kinship' column for KING kinship rows,
+    else $\\mathrm{ibd1}/4 + \\mathrm{ibd2}/2$ (IBD2 taken as 0 where absent); NaN where a
+    row has neither."""
+    n = len(ps['id1'])
+    ibd1 = np.asarray(ps['ibd1'], float) if 'ibd1' in ps else np.full(n, np.nan)
+    ibd2 = np.asarray(ps['ibd2'], float) if 'ibd2' in ps else np.zeros(n)
+    k = 0.25 * ibd1 + 0.5 * np.nan_to_num(ibd2, nan=0.0)
+    if 'kinship' in ps:
+        kk = np.asarray(ps['kinship'], float)
+        k = np.where(np.isfinite(kk), kk, k) if kind != 'segments' else np.where(
+            np.isfinite(k), k, kk)
+    return k
+
+
+def filter_rule(rule, min_kinship):
+    """The inclusion rule of a table after the pre-filter: 'kinship>=x' with x the larger of
+    `min_kinship` and the table's own kinship threshold ('degree<=d' or 'kinship>=y'), if any.
+    The tool's own listing stays in the library's `p_listed`."""
+    from . import distant as Di
+    thr = Di.listing_threshold(rule)
+    x = max(float(min_kinship), thr or 0.0)
+    return 'kinship>=%.6g' % x
+
+
+def prefilter(inp, min_kinship=MIN_KINSHIP_DEFAULT):
+    """Drop the pair-table rows whose kinship (`row_kinship`) is below `min_kinship`, before
+    layer 1 (task: layer 1's cost on dense cohorts).
+
+    The pre-filter is a stricter listing rule, not a deletion: a dropped pair is treated
+    exactly as a pair the tool never listed.  Each profile's `inclusion_rule` becomes
+    `filter_rule(rule, min_kinship)`, so the listing probabilities of the library's types
+    (`library.p_included`: the rates' exposures in `learn` and the absent-pair term of the
+    pedigree layer), the distant class 'DS' (`distant.KinshipDistant`, truncated at the
+    threshold) and the segment profiles' 'DS' and 'UN' (`Background`, truncated at
+    `cut` = 4 `min_kinship`) are all conditioned on it.  Rows with no kinship are kept.
+
+    Returns (PedInput, kept) with kept the (n,) boolean mask over the input's pair_summary
+    rows; `min_kinship` None or 0 returns the input unchanged (all kept)."""
+    inp = inp if isinstance(inp, S.PedInput) else S.PedInput(**inp)
+    ps = inp.pair_summary
+    if ps is None or not min_kinship:
+        return inp, np.ones(0 if ps is None else len(ps['id1']), bool)
+    n = len(ps['id1'])
+    keys = np.asarray(ps['profile']) if 'profile' in ps else np.full(n, '')
+    kept = np.ones(n, bool)
+    profiles = dict(inp.profiles)
+    for key in dict.fromkeys(keys.tolist()):
+        if key not in profiles:
+            continue
+        ep = profiles[key]
+        sel = keys == key
+        k = row_kinship({c: np.asarray(v)[sel] for c, v in ps.items()}, _library_kind(ep))
+        kept[sel] = ~(np.isfinite(k) & (k < float(min_kinship)))
+        profiles[key] = replace(ep, inclusion_rule=filter_rule(ep.inclusion_rule, min_kinship))
+    out = {c: np.asarray(v)[kept] for c, v in ps.items()}
+    return replace(inp, pair_summary=out, profiles=profiles), kept
+
+
 def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, library=None,
                 n_iter=30, tol=1e-6, verbose=False, age_weighted_classes=True,
-                d_distant=D_DISTANT_DEFAULT):
+                d_distant=D_DISTANT_DEFAULT, min_kinship=MIN_KINSHIP_DEFAULT):
     """Layer-1 pair posteriors with the sample's parameters learned by EM.
 
     Parameters
@@ -919,12 +1118,19 @@ def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, libra
         unrelated ('UN'), decision D-0063 (default `D_DISTANT_DEFAULT`).  None, or a value
         not above d_max, gives the type space without 'DS' (every degree beyond d_max is
         'UN').
+    min_kinship : float or None
+        The pre-filter (`prefilter`): rows with kinship below this are dropped before layer 1
+        and treated as unlisted (default `MIN_KINSHIP_DEFAULT`); None or 0 turns it off.
+        `PairResult.rows` maps the result's rows back to the input's pair_summary rows.
 
     Returns
     -------
     PairResult
     """
     from . import learn as Le
+    inp = inp if isinstance(inp, S.PedInput) else S.PedInput(**inp)
+    n_in = 0 if inp.pair_summary is None else len(inp.pair_summary['id1'])
+    inp, kept = prefilter(inp, min_kinship)
     pd = PairData.from_input(inp, profile)
     lib = Lb.load(pd.profile) if library is None else library
     if d_max is None:
@@ -941,6 +1147,11 @@ def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, libra
                                    tol=tol, d_max=d_max, verbose=verbose,
                                    age_weighted_classes=age_weighted_classes,
                                    d_distant=d_distant)
+    ps = inp.pair_summary
+    keys = np.asarray(ps['profile']) if 'profile' in ps else np.full(len(ps['id1']), '')
+    rows = np.flatnonzero(kept)[keys == pd.key] if kept.size else np.flatnonzero(keys == pd.key)
     return PairResult(codes=codes, data=pd, post=post, loglik=L, logprior=lp, params=sp,
                       history=hist, library=lib,
-                      d_distant=None if d_distant is None else int(d_distant))
+                      d_distant=None if d_distant is None else int(d_distant),
+                      rows=rows, n_input=n_in,
+                      min_kinship=float(min_kinship) if min_kinship else None)

@@ -209,8 +209,9 @@ def _fitted():
         lib = L.load('king_kin')
         inp, truth = _simulate(4000, rng, lib, PROBS, ibs0_scale=0.06)
         # the synthetic cohort has no distant relatives (its 'UN' pairs are KING's noise
-        # alone): the type space before the distant class of D-0063
-        res = Pa.infer_pairs(inp, d_max=4, d_distant=None)
+        # alone): the type space before the distant class of D-0063; and a table of every
+        # pair, so no pre-filter (min_kinship=None, as in every fit of this file)
+        res = Pa.infer_pairs(inp, min_kinship=None, d_max=4, d_distant=None)
         _CACHE['res'] = (res, truth, inp, lib)
     return _CACHE['res']
 
@@ -261,7 +262,7 @@ def test_age_fit_corrects_for_the_recruitment_window():
     probs = {'UN': 0.05, 'u1v0a1': 0.45, 'u0v1a1': 0.45, 'u1v1a2': 0.05}
     inp, truth = _simulate(8000, rng, lib, probs, window=(1940.0, 1970.0))
     assert np.isin(truth, ['u1v0a1', 'u0v1a1']).sum() > 2500
-    res = Pa.infer_pairs(inp, d_max=4, learn=('rates', 'ages', 'nuisance'))
+    res = Pa.infer_pairs(inp, min_kinship=None, d_max=4, learn=('rates', 'ages', 'nuisance'))
     ap = res.params.ages
     po = np.isin(truth, ['u1v0a1', 'u0v1a1'])
     gap = np.abs(res.data.b2 - res.data.b1)[po]
@@ -281,7 +282,7 @@ def test_age_fit_conditions_on_the_parent():
     probs = {'UN': 0.05, 'u1v0a1': 0.45, 'u0v1a1': 0.45, 'u1v1a2': 0.05}
     inp, truth = _simulate(8000, rng, lib, probs, window=(1940.0, 1970.0),
                            parent_years=(1930.0, 6.0))
-    res = Pa.infer_pairs(inp, d_max=4, learn=('rates', 'ages', 'nuisance'))
+    res = Pa.infer_pairs(inp, min_kinship=None, d_max=4, learn=('rates', 'ages', 'nuisance'))
     ap = res.params.ages
     true_mid = 0.5 * (TRUE_AGES.mean_mother + TRUE_AGES.mean_father)
     assert abs(0.5 * (ap.mean_mother + ap.mean_father) - true_mid) < 0.75, ap
@@ -308,7 +309,7 @@ def test_cohort_without_birth_years_has_no_age_factor():
     ind = {k: v for k, v in inp0.individuals.items() if k != 'birth_year'}
     inp = S.PedInput(individuals=ind, pair_summary=inp0.pair_summary,
                      profiles=inp0.profiles).validate()
-    res = Pa.infer_pairs(inp, d_max=4, d_distant=None)
+    res = Pa.infer_pairs(inp, min_kinship=None, d_max=4, d_distant=None)
     assert not res.data.ages_known
     sp = res.params
     ref = np.array([math.log(sp.rates[Le.group_of(c)]) + math.log(sp.enrich.get(c, 1.0))
@@ -327,7 +328,7 @@ def test_user_values_are_kept():
     rng = np.random.default_rng(3)
     lib = L.load('king_kin')
     inp, _ = _simulate(800, rng, lib, PROBS)
-    res = Pa.infer_pairs(inp, d_max=4, d_distant=None,
+    res = Pa.infer_pairs(inp, min_kinship=None, d_max=4, d_distant=None,
                          params={'ages': {'mean_mother': 25.0},
                                  'nuisance': {'noise_scale': 1.3}})
     assert res.params.ages.mean_mother == 25.0
@@ -335,7 +336,7 @@ def test_user_values_are_kept():
     assert res.params.nuisance['noise_scale'] == 1.3
     assert res.params.provenance['nuisance.noise_scale'] == 'user'
     # learn=False keeps every default
-    res0 = Pa.infer_pairs(inp, d_max=4, learn=False)
+    res0 = Pa.infer_pairs(inp, min_kinship=None, d_max=4, learn=False)
     assert res0.params.ages == A.AgeParams.default()
     assert all(v == 'default' for v in res0.params.provenance.values())
     assert np.allclose(res0.post.sum(axis=1), 1.0)
@@ -523,7 +524,7 @@ def test_segments_profile_with_background():
                      pair_summary=ps,
                      profiles={'seg': S.EvidenceProfile(tool='simulated', mode='exact',
                                                         min_cm=3.0)}).validate()
-    res = Pa.infer_pairs(inp, d_distant=None)
+    res = Pa.infer_pairs(inp, min_kinship=None, d_distant=None)
     assert res.codes[-1] == 'UN' and 'deg6' in res.codes
     top, _ = res.top()
     assert (top[90:] == 'UN').mean() > 0.95
@@ -531,7 +532,7 @@ def test_segments_profile_with_background():
     assert res.params.provenance['background'].startswith('learned')
     # with the distant class (D-0063) the background is 'DS': sharing of a few short
     # segments is a distant relative's, and theory beyond degree D rarely wins
-    res = Pa.infer_pairs(inp)
+    res = Pa.infer_pairs(inp, min_kinship=None)
     assert 'DS' in res.codes and res.codes[-1] == 'UN'
     top, _ = res.top()
     assert np.isin(top[90:], ['DS', 'UN']).mean() > 0.95 and (top[90:] == 'DS').mean() > 0.5

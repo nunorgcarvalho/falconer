@@ -308,6 +308,18 @@ def fig_landscape(res, max_points=40000, seed=0, title=''):
     return fig
 
 
+def _scored_rows(res, values):
+    """A per-pair array aligned with the input's pair_summary, restricted to the rows `res`
+    scored (`PairResult.rows`) when it is longer (pre-filter, several profiles)."""
+    if values is None:
+        return None
+    values = np.asarray(values)
+    rows = getattr(res, 'rows', None)
+    if rows is not None and values.shape[0] != res.post.shape[0]:
+        return values[rows]
+    return values
+
+
 def fig_population(res, truth_deg=None, title=''):
     """Population-level summaries: (a) expected number of relatives per person by degree
     (summed posterior over the pairs a person is in, over the people of the cohort), (b) the
@@ -418,10 +430,14 @@ def save_all(outdir, tag, ev=None, res=None, truth_class=None, truth_deg=None, d
              fmt='png'):
     """Write the standard figures into `outdir`; returns {name: path}.  `ev` is a
     `validate.evaluate` dict, `res` a PairResult, `truth_class` the scored true class per
-    listed pair, `truth_deg` the true degree labels ('1', ..., 'UN') per listed pair."""
+    listed pair, `truth_deg` the true degree labels ('1', ..., 'UN') per listed pair (either
+    per scored row or per input row, then restricted to `res.rows`)."""
     plt = _plt()
     os.makedirs(outdir, exist_ok=True)
     made = {}
+    if res is not None:
+        truth_class = _scored_rows(res, truth_class)
+        truth_deg = _scored_rows(res, truth_deg)
 
     def put(name, fig):
         path = os.path.join(outdir, '%s_%s.%s' % (tag, name, fmt))

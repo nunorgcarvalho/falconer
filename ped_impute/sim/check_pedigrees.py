@@ -242,7 +242,8 @@ def layers_and_truth(pop, idx, inp, design, name, args):
     """Layers 1 and 2 on one input and the truth of its listed pairs and blocks; writes the
     cache and returns its summary."""
     t1 = time.time()
-    res = Pa.infer_pairs(inp, n_iter=args.n_iter, d_distant=args.d_distant)
+    res = Pa.infer_pairs(inp, min_kinship=None, n_iter=args.n_iter,
+                         d_distant=args.d_distant)
     t2 = time.time()
     L2 = Sk.build(res, inp.individuals)
     d_max = int(max(T.degree_array(res.codes)))

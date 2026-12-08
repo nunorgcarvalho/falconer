@@ -473,8 +473,36 @@ class Library:
             if not m:
                 raise ValueError('unsupported inclusion rule %r' % rule)
             stat, x = m.group(1), float(m.group(3))
+        e = self._entry(code)
+        cm = e.get('count_model')
+        if cm and stat in (cm['length'], 'kinship'):
+            return p * self._count_model_sf(e, cm, stat, x, self._nuis(nuisance))
         mu, var = self._linear_moments(code, stat, nuisance)
         return p * float(stats.norm.sf(x, mu, math.sqrt(max(var, 1e-300))))
+
+    def _count_model_sf(self, e, cm, stat, x, nu):
+        """P(length > x, or kinship > x, | listed) of a degree class with a count model, from
+        the compound count-length model itself rather than a normal: the class's total
+        sharing is skewed (most listed distant pairs share one short segment), so the normal
+        approximation misplaces its lower tail, which is where a kinship cutoff sits.  For
+        kinship, IBD2 enters at its mean (degree classes share almost no IBD2)."""
+        if stat == 'kinship':
+            st, mu, _ = self._gauss(e, nu)
+            ibd2 = float(mu[list(st).index('ibd2')]) if 'ibd2' in st else 0.0
+            y = 4.0 * (x - 0.5 * max(ibd2, 0.0))
+        else:
+            y = x
+        g, t = self.genome_cm, cm['min_cm']
+        num = den = 0.0
+        for c in cm['components']:
+            dist = self._comp_dist(c, nu)
+            hi = int(c['mean'] + 12 * math.sqrt(c['mean'] + self._comp_extra_var(c, nu)) + 30)
+            k = np.arange(1, hi + 1, dtype=float)
+            sf = stats.gamma.sf(np.maximum(g * y - k * t, 0.0), c['shape_mult'] * k,
+                                scale=c['scale_cm'])
+            num += c['weight'] * float((dist.pmf(k) * sf).sum())
+            den += c['weight'] * float(dist.sf(0.0))
+        return min(max(num / max(den, 1e-300), 0.0), 1.0)
 
     def _linear_moments(self, code, stat, nuisance):
         e, nu = self._entry(code), self._nuis(nuisance)

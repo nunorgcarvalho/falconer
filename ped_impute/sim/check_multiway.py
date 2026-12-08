@@ -252,7 +252,7 @@ def stage_prepare(args):
     log('cohort %d (%d enriched), %d listed pairs, %d segments' % (
         idx.size, int(sc.enriched.sum()), len(inp.pair_summary['id1']), len(inp.segments['id1'])))
     t1 = time.time()
-    res = Pa.infer_pairs(inp, n_iter=60)
+    res = Pa.infer_pairs(inp, min_kinship=None, n_iter=60)
     L2 = Sk.build(res, inp.individuals)
     d_max = int(max(T.degree_array(res.codes)))
     tcl = V.scored_truth(truth, d_max)

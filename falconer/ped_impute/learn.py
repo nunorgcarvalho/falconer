@@ -404,8 +404,11 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
     bg = dist = None
     if not lib.has(T.UNRELATED):
         n_distant = (int(d_distant) - d_max) if has_ds else 6
+        from . import distant as Di
+        thr = Di.listing_threshold(Pa._library_rule(pd.profile.inclusion_rule))
         bg = Pa.Background.initial(kind, pd.stats, lib, lib.profile.get('min_cm'), d_max,
-                                   n_distant=n_distant, split=has_ds, family=fam)
+                                   n_distant=n_distant, split=has_ds, family=fam,
+                                   cut=4.0 * thr if thr else 0.0)
     elif has_ds:
         from . import distant as Di
         dist = Di.KinshipDistant.initial(lib, d_max, d_distant,

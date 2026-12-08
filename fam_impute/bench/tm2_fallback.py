@@ -11,7 +11,8 @@ Per population (`vs_popstatgensim.simulate`, the true pedigree `inp.fam`, as TM-
 latent member and a genotyped child, and three data levels (design 3.3):
   * unphased: nobody labeled;
   * phased: everyone labeled, haplotype indices flipped at random per person and chromosome
-    (`randomize_phase`, no switch errors), switch rate 0;
+    (`randomize_phase`, no switch errors), switch rate 0; with --truth the true indices with
+    origin prior 1/2 (the same problem: the prior is symmetric), so the truth is known;
   * origin: the true haplotype indices with origin prior 1 (labels fixed).
 Each couple is traced with `trace_couple` (degree 3, fallback to 2, `fallback_scope=
 'chromosome'`), once with `mask_outside=False` and once with `mask_outside=True`.  Per
@@ -19,6 +20,10 @@ couple-chromosome the bench records the cap used, the limit reached at cap 3, th
 mass, the largest live set, the search steps, the time, the pairs and unconstrained pairs, the
 dropped spans and their length, and for dropped intervals the pairs whose observation alone
 makes them impossible (classified by their kinship in the window and in the full pedigree).
+For the first --stitch-couples couples, each masked pair's connecting path (`connecting_path`:
+its common ancestors and the lines up to them) gives the latent people stitching would add, and
+the window with all of them added is traced once at the same limits, without fallback
+(`stitch_stats`), to estimate the share of masked pairs stitching could absorb.
 With --truth, at sites away from interval ends (as the tests), the weight on the true
 configuration, the sum of squared weights, the max weight, and whether a pair with sharing
 through people outside the window has a segment there: a confident wrong configuration (max
@@ -89,11 +94,81 @@ def _pair_class(fam, w, ids, a, b):
                                             kw, kf)
 
 
-def run(pop_key, preset, size, seed, n_couples, opts, log, budget=None, truth=False):
+def _anc(fam, v):
+    """Ancestors of graph node v, v included."""
+    out, todo = set(), [int(v)]
+    while todo:
+        x = todo.pop()
+        if x < 0 or x in out:
+            continue
+        out.add(x)
+        todo += [int(fam.mother[x]), int(fam.father[x])]
+    return out
+
+
+def connecting_path(fam, a, b):
+    """Graph nodes the kinship of a and b depends on: their common ancestors and the people on
+    the lines from a and b up to them (the pedigree on these nodes gives the full kinship)."""
+    A, B = _anc(fam, a), _anc(fam, b)
+    ca = A & B
+    if not ca:
+        return set()
+    return {x for x in A | B if _anc(fam, x) & ca}
+
+
+def stitched_window(fam, w, extra):
+    """The window `w` with the graph nodes `extra` added as latent people (parent links kept
+    where both ends are in the new window)."""
+    nodes = np.unique(np.concatenate([np.asarray(w['nodes']), np.asarray(sorted(extra), np.int64)]))
+    loc = {int(v): i for i, v in enumerate(nodes.tolist())}
+    mo = np.array([loc.get(int(fam.mother[v]), -1) for v in nodes], np.int64)
+    fa = np.array([loc.get(int(fam.father[v]), -1) for v in nodes], np.int64)
+    old = {int(v): i for i, v in enumerate(np.asarray(w['nodes']).tolist())}
+    gen = np.zeros(nodes.size, bool)
+    for v, i in old.items():
+        gen[loc[v]] = bool(w['genotyped'][i])
+    tg = np.array([loc[int(w['nodes'][t])] for t in np.asarray(w['targets']).tolist()], np.int64)
+    return dict(nodes=nodes, mother=mo, father=fa, genotyped=gen,
+                sex=np.asarray(fam.sex, dtype=np.int8)[nodes], targets=tg)
+
+
+def stitch_stats(fam, c, ids, segs, maps, labels, opts, degree=3):
+    """For the couple's window at `degree`: per masked pair the number of latent people its
+    connecting path adds, and whether the window with every masked pair's path added still
+    runs under the limits (no fallback) and how many masked pairs it absorbs."""
+    from falconer.fam_impute.transmission._trace import outside_pairs, trace_window
+    w = T.couple_window(fam, c, degree)
+    if w is None:
+        return None
+    node_of = {str(ids[v]): int(v) for v in np.asarray(w['nodes']).tolist()}
+    inw = set(int(v) for v in np.asarray(w['nodes']).tolist())
+    masked = outside_pairs(fam, w, ids)
+    add, extra = [], set()
+    for a, b in masked:
+        pth = connecting_path(fam, node_of[a], node_of[b]) - inw
+        add.append(len(pth))
+        extra |= pth
+    out = dict(masked=len(masked), added=add, extra=len(extra), status=None, absorbed=0,
+               B=None)
+    if not masked:
+        return out
+    w2 = stitched_window(fam, w, extra)
+    left = outside_pairs(fam, w2, ids)
+    tr = trace_window(w2, ids, segs, maps, labels, unconstrained=left, opts=opts, configs=False)
+    st = [r.status for r in tr.values()]
+    out.update(status='ok' if all(x == 'ok' for x in st) else
+               ('over_limit' if 'over_limit' in st else 'failed'),
+               absorbed=len(masked) - len(left),
+               B=max(int(r.diagnostics.get('B', -1)) for r in tr.values()))
+    return out
+
+
+def run(pop_key, preset, size, seed, n_couples, opts, log, budget=None, truth=False,
+        n_stitch=40):
     t0 = time.time()
     pop, gm, fam, ids, gen, tab, maps, names, glob = setup(pop_key, size, seed)
-    if preset == 'phased':
-        tab = randomize_phase(tab, seed=seed)
+    if preset == 'phased' and not truth:
+        tab = randomize_phase(tab, seed=seed)       # with --truth: true indices, prior 1/2
     segs = SegmentIndex(tab)
     labels = LabelModel.preset(preset, ids[gen])
     th = None
@@ -106,7 +181,7 @@ def run(pop_key, preset, size, seed, n_couples, opts, log, budget=None, truth=Fa
     pick = np.sort(rng.choice(ok, min(n_couples, len(ok)), replace=False)).tolist()
     log('%s %s: %d candidate couples, %d sampled, %d segments, setup %.0f s'
         % (pop_key, preset, len(ok), len(pick), segs.n, time.time() - t0))
-    rows, sites = [], []
+    rows, sites, stitch = [], [], []
     t1 = time.time()
     for c in pick:
         if budget is not None and time.time() - t1 > budget:
@@ -138,18 +213,43 @@ def run(pop_key, preset, size, seed, n_couples, opts, log, budget=None, truth=Fa
                                  length=float(maps.length(ch)), culprits=cls,
                                  seconds=float(r.seconds)))
             rows[-1]['couple_seconds'] = time.time() - tc
+            if mask and len(stitch) < n_stitch:
+                ts = time.time()
+                stt = stitch_stats(fam, c, ids, segs, maps, labels, opts)
+                if stt is not None:
+                    stt['couple'] = int(c)
+                    stt['seconds'] = time.time() - ts
+                    stitch.append(stt)
             if truth:
                 for tw, sq, mx, act in th._truth_weights(pop, gm, fam, ids, ct, labels, names,
                                                          segs=segs, glob=glob):
                     sites.append((int(c), int(mask), tw, sq, mx, int(act)))
     log('  %d couple-chromosome runs in %.0f s' % (len(rows), time.time() - t1))
     return dict(pop=pop_key, preset=preset, size=size, seed=seed, n_candidates=len(ok),
-                rows=rows, sites=sites,
+                rows=rows, sites=sites, stitch=stitch,
                 opts=dict(max_live=opts.max_live, max_steps=opts.max_steps, prune=opts.prune))
 
 
 def _pct(x, q):
     return float(np.percentile(x, q)) if len(x) else float('nan')
+
+
+def _stitch_summary(st):
+    if not st:
+        return {}
+    add = np.concatenate([np.asarray(x['added'], float) for x in st]) if st else np.zeros(0)
+    tot = sum(x['masked'] for x in st)
+    withm = [x for x in st if x['masked']]
+    ok = [x for x in withm if x['status'] == 'ok']
+    return dict(windows=len(st), windows_masked=len(withm), masked=int(tot),
+                added_q=[float(np.percentile(add, q)) for q in (10, 25, 50, 75, 90, 100)]
+                if add.size else [],
+                added_mean=float(add.mean()) if add.size else float('nan'),
+                extra_median=float(np.median([x['extra'] for x in withm])) if withm else
+                float('nan'),
+                stitched_ok=len(ok) / max(1, len(withm)),
+                absorbed_share=sum(x['absorbed'] for x in ok) / max(1, tot),
+                B_median=float(np.median([x['B'] for x in withm])) if withm else float('nan'))
 
 
 def summarize(runs):
@@ -209,7 +309,8 @@ def summarize(runs):
                             sec_max=float(sec.max()),
                             pairs_masked=unc / max(1, pairs), skipped_chrom=float(sk.mean())
                             if sk.size else np.nan, skipped_cm_share=skcm / max(tot, 1e-12),
-                            culprits=cul, truth=tr))
+                            culprits=cul, truth=tr,
+                            stitch=_stitch_summary(R.get('stitch', [])) if mask else {}))
     return out
 
 
@@ -242,6 +343,22 @@ def report(paths):
         print('| %s | %s | %s | %.2f%% | %.2f%% | %.3f%% | %d | %s |'
               % (r['pop'], r['preset'], 'yes' if r['mask'] else 'no', 100 * r['pairs_masked'],
                  100 * r['skipped_chrom'], 100 * r['skipped_cm_share'], r['restarts'], cul))
+    if any(r['stitch'] for r in rows):
+        print()
+        print('| population | preset | windows (with masked pairs) | masked pairs | latent '
+              'people a masked pair\'s connecting path adds: quantiles 10, 25, 50, 75, 90, max '
+              '(mean) | people added per window (median) | stitched windows under the limits '
+              '| masked pairs absorbed under the limits | B of stitched windows (median) |')
+        print('|' + '---|' * 9)
+        for r in rows:
+            t = r['stitch']
+            if not t:
+                continue
+            print('| %s | %s | %d (%d) | %d | %s (%.1f) | %g | %.1f%% | %.1f%% | %g |'
+                  % (r['pop'], r['preset'], t['windows'], t['windows_masked'], t['masked'],
+                     ', '.join('%g' % x for x in t['added_q']), t['added_mean'],
+                     t['extra_median'], 100 * t['stitched_ok'], 100 * t['absorbed_share'],
+                     t['B_median']))
     if any(r['truth'] for r in rows):
         print()
         print('| population | preset | masked | sites | mean weight on truth | mean sum of '
@@ -274,6 +391,8 @@ def main(argv=None):
     ap.add_argument('--budget', type=float, default=None,
                     help='seconds; couples beyond it are skipped')
     ap.add_argument('--truth', action='store_true')
+    ap.add_argument('--stitch-couples', type=int, default=40,
+                    help='couples whose stitched window is traced (the first ones)')
     ap.add_argument('--out')
     ap.add_argument('--report')
     a = ap.parse_args(argv)
@@ -285,7 +404,8 @@ def main(argv=None):
     def log(*x):
         print(*x, flush=True)
     opts = ChainOptions(max_live=a.max_live, max_steps=a.max_steps, prune=a.prune)
-    R = run(a.pop, a.preset, a.size, a.seed, a.couples, opts, log, a.budget, a.truth)
+    R = run(a.pop, a.preset, a.size, a.seed, a.couples, opts, log, a.budget, a.truth,
+            a.stitch_couples)
     if a.out:
         with open(a.out, 'w') as f:
             json.dump(dict(runs=[R]), f)

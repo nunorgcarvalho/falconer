@@ -45,6 +45,8 @@ parents from:
     best_pc       'best' with fam_impute's PC mean (10 PCs at most): lone probands get uaf_pc
                   (the PC-predicted frequency) in place of g/2 + f, so 'unified' adds them with
                   a structure-aware linear imputation
+    pc_cascade    'ped' only: observed, snipar_pc, glaive:mean=pc, uaf_pc (the PC mean for every
+                  method that can use it; snipar_lin has no PC variant)
 and, for `po`, 'robust_snipar': snipar's robust_est regression in the parent groups
 (y ~ g + g_obs + t, the coefficient on g; see falconer.fgwas) in place of Table 1's.  'young'
 uses rows whose imputation is not linear in the proband alone; 'unified' adds everyone else with
@@ -328,13 +330,17 @@ def phased_oracle(sim, pairs, ibd, st_obs, trans, G, f):
                 related=rel, parent_status=st, theta_perp=tp, pair_only=not one.any())
 
 
-def impute(sim, key, threads, log, phased=False, pc=False):
+def impute(sim, key, threads, log, phased=False, pc=False, sites=None, pcs=None):
     import falconer.fam_impute as fi
     inp = sim['inp']
     kw = dict(chrom=inp.chrom, pos=inp.pos, cm=inp.cm, n_threads=threads)
     if pc:
         kw.update(mean='pc', mean_options={'max_pcs': 10})
-    if key not in ('observed', 'uaf_pop') and 'glaive' != key:
+        if pcs is not None:
+            kw['pcs'] = pcs
+    if sites is not None:
+        kw['sites'] = sites
+    if key not in ('observed', 'uaf_pop') and key != 'glaive':
         kw['ibd'] = inp.true_ibd().arrays()
     if phased:
         h = sim['pop'].genome.haplotypes(sim['cohort'].idx, inp.sites)
@@ -423,10 +429,44 @@ def run(a):
     keys = [('snipar', 'snipar', False), ('snipar_lin', 'snipar_lin', False), ('best_pc', 'best', True)]
     if a.pop == 'ped':
         keys += [('guan', ['observed', 'snipar', 'uaf_pop'], False), ('best', 'best', False),
-                 ('glaive', ['observed', 'glaive', 'uaf_pop'], False)]
+                 ('glaive', ['observed', 'glaive', 'uaf_pop'], False),
+                 ('pc_cascade', ['observed', 'snipar_pc', 'glaive:mean=pc', 'uaf_pc'], True)]
+    # leave-half-out PCs, for the PC covariates and the PC mean of the imputations alike
+    from falconer import pca
+    t = time.time()
+    k_pc = 99 if a.pop == 'k100' else 10
+    sim['U'] = [np.asarray(pca.pca((np.ascontiguousarray(packed[h::2]), n), k=k_pc,
+                                   n_threads=a.threads).vectors) for h in (1, 0)]
+    log('PCA: %d PCs from each half of the SNPs, %.0f s' % (k_pc, time.time() - t))
+
+    def impute_pc_halves(key):
+        """A PC-mean imputation whose PCs never contain the imputed SNP: even SNPs with the
+        PCs of the odd ones and vice versa (fam_impute's own PC mean would use all SNPs)."""
+        out = None
+        tps = []
+        for h in (0, 1):
+            cols = np.arange(h, m, 2)
+            res = impute(sim, key, a.threads, log, pc=True, sites=cols, pcs=sim['U'][h][:, :10])
+            d = fgwas.parents_from_fam_impute(res, n)
+            if out is None:
+                out = {k_: (None if v is None else (np.full((n, m), np.nan, np.float32)
+                                                    if np.ndim(v) == 2 and np.shape(v)[1] == cols.size
+                                                    else v)) for k_, v in d.items()}
+            for k_ in ('par_sum', 'mother', 'father'):
+                if d.get(k_) is not None:
+                    out[k_][:, cols] = d[k_]
+            tp = np.full(n, np.nan)
+            tp[np.asarray(res.individuals)] = np.asarray(res.theta_perp)[np.asarray(res.target)]
+            tps.append(tp)
+        out['theta_perp'] = np.nanmean(np.column_stack(tps), axis=1)
+        return out
+
     for label, key, pc in keys:
         try:
-            add_imp(label, impute(sim, key, a.threads, log, pc=pc))
+            if pc:
+                imps[label] = impute_pc_halves(key)
+            else:
+                add_imp(label, impute(sim, key, a.threads, log, pc=pc))
         except Exception as e:                                       # noqa: BLE001
             log('impute %s ERROR %r' % (label, e))
             log(traceback.format_exc(limit=4))
@@ -473,18 +513,11 @@ def run(a):
         # with PCs from the odd ones and vice versa.  PCs that contain the tested SNP carry its
         # Mendelian noise, which then predicts the residual ancestry effect and biases every
         # within-family estimator when n >> m (mean Z^2 ~10 with true parents in a pilot).
-        if 'U' not in sim:
-            from falconer import pca
-            t = time.time()
-            k_pc = 99 if a.pop == 'k100' else 10
-            sim['U'] = [np.asarray(pca.pca((np.ascontiguousarray(packed[h::2]), n), k=k_pc,
-                                           n_threads=a.threads).vectors) for h in (1, 0)]
-            log('PCA: %d PCs from each half of the SNPs, %.0f s' % (k_pc, time.time() - t))
         U = sim['U']                      # U[0] from odd SNPs (tests even), U[1] from even
         for kk in ((20, 50, 99) if a.pop == 'k100' else (10,)):
             fits.append(('population_pc%d' % kk, dict(design='population', X=kk)))
         kk = U[0].shape[1]
-        for lab in ('true', 'snipar', 'phased', 'best', 'best_pc'):
+        for lab in ('true', 'snipar', 'phased', 'best', 'best_pc', 'guan', 'pc_cascade'):
             if lab in imps:
                 d = imps[lab]
                 fits.append(('unified_pc%d[%s]' % (kk, lab),

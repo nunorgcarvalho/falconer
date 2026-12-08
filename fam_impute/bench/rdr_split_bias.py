@@ -82,7 +82,16 @@ def main(argv=None):
     Zo_s, Zp_s = Zo[sub].astype(np.float64), Zp[sub].astype(np.float64)
     Rt = [Zo_s @ Zo_s.T / M_, Zp_s @ Zp_s.T / (2 * M_)]
     Rt.append((Zo_s @ Zp_s.T + Zp_s @ Zo_s.T) / (2 * M_))
-    del Zo, Zp, Zo_s, Zp_s, X0, S0
+    # HE's OLS effects on every proband: their exact covariance under the true model (P0),
+    # Sigma = sum_c theta_c B R_c B' + sigma_e B B' with B the OLS map, without forming R
+    Cf, isdir_f, pair_f = pdn._design(a.covar, k, pro, par)
+    Bf = np.linalg.pinv(np.column_stack([np.ones(n0), Cf]))[1:]
+    BZo, BZp = Bf @ Zo.astype(np.float64), Bf @ Zp.astype(np.float64)
+    Sig_he = (pdn.THETA[0] * BZo @ BZo.T / M_ + pdn.THETA[1] * BZp @ BZp.T / (2 * M_)
+              + pdn.SIGMA_E * Bf @ Bf.T)
+    Ccf = Cf - Cf.mean(axis=0)
+    Ms_he = pc_part_matrices(Ccf.T @ Ccf / n0, isdir_f, pair_f)
+    del Zo, Zp, Zo_s, Zp_s, X0, S0, BZo, BZp, Bf
     ns = sub.size
     C, isdir, pair = pdn._design(a.covar, k, pro[sub], par[sub])
     X = np.column_stack([np.ones(ns), C])
@@ -156,6 +165,43 @@ def main(argv=None):
                                                      zip(keys, np.mean(pred_all, axis=0))))
         pt, _ = parts_bias(Vt, Vt)
         say('at the true V: %s' % '  '.join('%s %.2g' % (names[k_], pt[k_]) for k_ in keys))
+
+    # the sampling distribution of each part at the true model: with the effects ~ N(beta,
+    # Sigma), a part at beta = 0 is sum_i w_i (chi2_1 - 1) with w the eigenvalues of
+    # Sigma^1/2 M Sigma^1/2; one dominant w makes it a scaled chi2_1 - 1, so that most draws
+    # fall below 0 and a few far above (mean 0, median about -0.55 w)
+    def dist(Sig, Msx, obs, n_draws, label):
+        ev, U = np.linalg.eigh(Sig)
+        R = U * np.sqrt(np.clip(ev, 0, None)) @ U.T
+        rng = np.random.default_rng(5)
+        say('\n## %s: the part at beta = 0 under the true model (exact), against the run\'s %d '
+            'draws' % (label, n_draws))
+        for k_ in ('dir', 'cross', 'nd', 'sdir', 'tot'):
+            if k_ not in Msx or k_ not in obs:
+                continue
+            w = np.linalg.eigvalsh(R @ Msx[k_] @ R)
+            sims = (rng.chisquare(1, (100000, w.size)) - 1.0) @ w
+            means = sims[:(sims.size // n_draws) * n_draws].reshape(-1, n_draws).mean(1)
+            o = obs[k_]
+            say('%-16s weights (top 3) %s; SD %.3f, median %+.3f, P(< 0) %.2f; observed mean of %d '
+                'draws %+.3f, P(mean <= observed) %.3f' % (
+                    names[k_], ' '.join('%.3f' % v for v in sorted(w, key=abs)[::-1][:3]),
+                    sims.std(), np.median(sims), (sims < 0).mean(), n_draws, o,
+                    (means <= o).mean()))
+
+    d_all = pd.read_csv(a.csv)
+    d_all = d_all[(d_all.method == 'true') & (d_all.covar == a.covar) & (d_all.pheno == 'P0')]
+    for est, Sig, Msx, label in (('reml', gls_cov(Vmat(th_true))[0][1:, 1:], Ms,
+                                  'REML subset, GLS at the true V'),
+                                 ('he', Sig_he, Ms_he, 'HE, every proband, OLS')):
+        x = d_all[d_all.estimator == est]
+        if x.empty:
+            continue
+        obs = {k_: x[x.metric == names[k_]].value.mean() for k_ in keys
+               if (x.metric == names[k_]).any()}
+        if 'tot' not in obs and (x.metric == 'pc_var_total').any():
+            obs['tot'] = x[x.metric == 'pc_var_total'].value.mean()
+        dist(Sig, Msx, obs, int(x.draw.nunique()), label)
     say('\n== done in %.0f s' % (time.time() - t0))
     with open(a.out, 'w') as fh:
         fh.write('\n'.join(lines) + '\n')

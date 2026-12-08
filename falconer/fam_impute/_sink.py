@@ -16,7 +16,9 @@ Dtypes.
     prefix.par_sum.npy    (m, t) float32 or uint16, SNP-major, target columns
     prefix.bim            the SNPs of the rows, source .bim format (A1 = counted allele)
     prefix.probands.tsv   FID IID target mother_iid father_iid status_mother status_father
-                          oriented source theta theta_perp tau2 row   (one row per proband;
+                          oriented source theta theta_perp tau2 row, then the information
+                          profile (theta_perp_from tp_nuclear tp_relatives tp_deg2 tp_deg3
+                          tp_deg4 mean_model mean_weight)   (one row per proband;
                           `row` is the genotype row the run used, an addition at the end;
                           mother_iid / father_iid are '0' when the parent is not genotyped)
     prefix.targets.tsv    target target_id n_probands
@@ -185,7 +187,7 @@ def write_v1(result, prefix, bim=None, ids=None, manifest=None, skip_array=False
         return np.where(rows >= 0, rowid[np.maximum(rows, 0)], '0')
 
     oriented = (np.ones(result.n, dtype=bool) if result.oriented is None else result.oriented)
-    pd.DataFrame({
+    cols = {
         'FID': fid, 'IID': iid, 'target': result.target,
         'mother_iid': parent_iid(result.mother_row), 'father_iid': parent_iid(result.father_row),
         'status_mother': result.parent_status[:, 0], 'status_father': result.parent_status[:, 1],
@@ -193,7 +195,13 @@ def write_v1(result, prefix, bim=None, ids=None, manifest=None, skip_array=False
                                                              result.source),
         'theta': result.theta[result.target], 'theta_perp': result.theta_perp[result.target],
         'tau2': result.tau2[result.target], 'row': result.individuals,
-    }).to_csv(prefix + '.probands.tsv', sep='\t', index=False, na_rep='NA')
+    }
+    if getattr(result, 'profile', None) is not None:
+        prof = result.profile.columns(result.target)
+        for c in ('theta_perp_from', 'mean_model'):
+            prof[c] = np.where(prof[c] == '', 'NA', prof[c])
+        cols.update(prof)
+    pd.DataFrame(cols).to_csv(prefix + '.probands.tsv', sep='\t', index=False, na_rep='NA')
     tid = result.target_ids
     t = result.n_targets
     pd.DataFrame({
@@ -291,6 +299,20 @@ def read_v1(prefix, fam=None, mmap=True):
     def perT(c):
         v = pr[c].to_numpy(dtype=np.float64)
         return np.where(first >= 0, v[np.maximum(first, 0)], np.nan)
+
+    profile = None
+    if 'mean_weight' in pr:                       # filesets written before the profile: None
+        from ._profile import InfoProfile, PROFILE_COLUMNS
+        pc = {}
+        for c in PROFILE_COLUMNS:
+            if c not in pr:
+                continue
+            if c in ('theta_perp_from', 'mean_model'):
+                v = np.where(pr[c].isna(), '', pr[c].astype(str)).astype(str)
+                pc[c] = np.where(first >= 0, v[np.maximum(first, 0)], '')
+            else:
+                pc[c] = perT(c)
+        profile = InfoProfile.from_columns(pc, t)
     res = FamImputeResult(
         method=man['method'], individuals=rows, sites=np.arange(int(man['n_snps'])),
         target=pr['target'].to_numpy(dtype=np.int64), target_par_sum=view,
@@ -298,6 +320,7 @@ def read_v1(prefix, fam=None, mmap=True):
         mother_row=mrow, father_row=frow, source=sources,
         theta=perT('theta'), theta_perp=perT('theta_perp'), tau2=perT('tau2'),
         target_ids=tg['target_id'].to_numpy(), oriented=pr['oriented'].to_numpy(dtype=bool), n_rows=n_rows,
+        profile=profile,
         options=dict(man.get('options', {}), dtype=man['dtype'], weights=man.get('weights'),
                      mean_model=man.get('mean_model'), kinship=man.get('kinship')))
     res.diagnostics = {'bim': bim, 'source_bim_sha1': man.get('source_bim_sha1')}

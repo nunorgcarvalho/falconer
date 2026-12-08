@@ -320,6 +320,151 @@ def _block_gv_var(var, items, offsets, aux, aux_rel, R_s, R_f, R_d, fill_gv):
     return done
 
 
+def _plan_profile(mth, p, fam, pp_rep, theta_perp, tau2, theta, pc_run, single, v_pairs):
+    r"""The information profile of one plan's targets (`_profile`), as a dict of (t,) arrays
+    (split (t, 4)), and for a block plan without posterior variances the expected tau2,
+    theta and theta_perp written into the given (t,) slices in place.
+
+    pp_rep  (mother, father) nodes of each target's couple (for Var(T) and tau2_self)."""
+    from ._plan import parent_moments, accuracy
+    from . import _profile as P
+    t = p.n_targets
+    out = {}
+    uses_pc_mean = ('pcs' in mth.requires) if p.kind == 'block' else (
+        pc_run and not bool(getattr(p, 'pooled', False)))
+    if p.kind == 'linear':
+        m = P.linear_mean_weight(p)
+        split = getattr(p, 'info_split', None)
+        if split is None and getattr(p, 'theta_perp_by', None) is not None:
+            cats = list(p.categories)
+            cum = np.column_stack([p.theta_perp_by[:, cats.index('deg_leq%d' % k)]
+                                   for k in (1, 2, 3)])
+            split = P.split_from_cumulative(cum, theta_perp)
+        if split is None:
+            split = np.full((t, 4), np.nan)
+        else:
+            split = P._rescale(np.asarray(split, dtype=np.float64), theta_perp)
+        frm = np.full(t, 'mse' if p.weights == 'equal' else 'closed_form', dtype=object)
+    else:
+        info = mth.profile_inputs(p) if hasattr(mth, 'profile_inputs') else None
+        split = np.full((t, 4), np.nan)
+        m = np.full(t, np.nan)
+        frm = np.full(t, 'posterior', dtype=object)
+        if info is None:
+            frm[~np.isfinite(theta_perp)] = ''
+        else:
+            var_t, t2s, _ = parent_moments(fam, pp_rep[0], pp_rep[1])
+            v = v_pairs['phased' if info['phased'] else 'unphased']
+            t2_nuc = P.expected_snipar_tau2(info['n_kids'], info['one_parent'], v)
+            vf, mf = P.relatives_factors(info['r2'], info['s'], info['kappa'])
+            share = np.asarray(info['share'], dtype=np.float64)
+            t2_tot = t2_nuc * (share * vf).sum(axis=1)
+            tp_nuc_th = accuracy(t2_nuc, var_t, t2s)[1]
+            tp_tot_th = accuracy(t2_tot, var_t, t2s)[1]
+            nan = ~np.isfinite(theta_perp)
+            if nan.any():
+                tau2[nan] = t2_tot[nan]
+                th, tp = accuracy(t2_tot[nan], var_t[nan], t2s[nan])
+                theta[nan], theta_perp[nan] = th, tp
+                frm[nan] = 'expected'
+            with np.errstate(invalid='ignore', divide='ignore'):
+                ratio = np.where(tp_tot_th > 0, np.clip(tp_nuc_th / tp_tot_th, 0.0, 1.0), 1.0)
+            tp_nuc = theta_perp * ratio
+            split = np.column_stack([tp_nuc, theta_perp - tp_nuc, np.full((t, 2), np.nan)])
+            split[:, 1] = np.maximum(split[:, 1], 0.0)
+            # mean weight: the nuclear part lies on the line m = 1 - theta (an allele is read or
+            # filled at the frequency); the relatives then shrink each parent's share
+            t2n = t2s * (1.0 - tp_nuc)
+            m = (t2n / var_t) * (share * mf).sum(axis=1)
+            out['rel_lumped'] = True
+    mm = np.where(m <= 1e-12, 'none', 'pc' if uses_pc_mean else 'pooled').astype(object)
+    mm[~np.isfinite(m)] = ''
+    out.update(split=split, mean_weight=m, theta_perp_from=frm, mean_model=mm)
+    return out
+
+
+def _assemble_profile(fam, pp, target, items, offsets, aux, aux_rel, R_s, R_f, R_d, fill_cnt,
+                      n_valid, t_total, null_t, theta, theta_perp, tau2, mu, single):
+    r"""The result's `InfoProfile` over its target columns (`_profile`), after the pass and
+    `_block_accuracy`.  Block targets without posterior variances get their expected tau2,
+    theta and theta_perp here (`theta_perp_from` 'expected').  A block target whose NaN SNPs
+    a cascade's fallback filled mixes the two methods' profiles by the share of SNPs each
+    served, scaled to the target's theta_perp."""
+    from . import _profile as P
+    prof = P.InfoProfile.empty(t_total)
+    pc_run = getattr(mu, 'kind', None) == 'pc'
+    freq = (mu.pooled() if pc_run else mu).freq
+    v_pairs = {'unphased': None, 'phased': P.pair_variances(freq, phased=True)}
+    if any(p.kind == 'block' for _, _, p in list(items) + list(aux)):
+        v_pairs['unphased'] = P.pair_variances(freq)
+    def rep_parents(p, o, sel):
+        first = np.full(p.n_targets, -1, dtype=np.int64)
+        loc = np.asarray(p.target)
+        first[loc[::-1]] = np.asarray(sel)[::-1]
+        ok = first >= 0
+        mo = np.full(p.n_targets, -1, dtype=np.int64)
+        fa = np.full(p.n_targets, -1, dtype=np.int64)
+        mo[ok], fa[ok] = pp.mother[first[ok]], pp.father[first[ok]]
+        return mo, fa
+
+    def fill(dst, d):
+        prof.theta_perp_from[dst] = d['theta_perp_from']
+        prof.tp_nuclear[dst] = d['split'][:, 0]
+        rel = (d['split'][:, 1] if d.get('rel_lumped')
+               else np.nansum(d['split'][:, 1:], axis=1))
+        prof.tp_relatives[dst] = np.where(np.isfinite(d['split'][:, 0]), rel, np.nan)
+        for k, c in enumerate(('tp_deg2', 'tp_deg3', 'tp_deg4')):
+            getattr(prof, c)[dst] = np.nan if d.get('rel_lumped') else d['split'][:, k + 1]
+        prof.mean_model[dst] = d['mean_model']
+        prof.mean_weight[dst] = d['mean_weight']
+
+    for (mth, sel, p), o in zip(items, offsets):
+        sl = slice(o, o + p.n_targets)
+        d = _plan_profile(mth, p, fam, rep_parents(p, o, sel), theta_perp[sl], tau2[sl],
+                          theta[sl], pc_run, single, v_pairs)
+        fill(np.arange(o, o + p.n_targets), d)
+    if R_s.size:
+        afp = []
+        for (mth, pos, p), a0 in zip(aux, aux_rel):
+            afp.append((a0, p.n_targets, _plan_profile(
+                mth, p, fam, rep_parents(p, a0, pos), np.asarray(p.theta_perp, float).copy(),
+                np.asarray(p.tau2, float).copy(), np.asarray(p.theta, float).copy(), pc_run,
+                single, v_pairs)))
+        base = prof.columns()
+        base = {k: v.copy() for k, v in base.items()}
+
+        def fb_of(f):
+            for a0, n, d in afp:
+                if a0 <= f < a0 + n:
+                    return d, f - a0
+            return None, -1
+
+        for r in range(R_s.size):
+            s_, d_, f_ = int(R_s[r]), int(R_d[r]), int(R_f[r])
+            a = float(fill_cnt[r]) / max(int(n_valid), 1)
+            for c in P.PROFILE_COLUMNS:
+                getattr(prof, c)[d_] = base[c][s_]
+            if a <= 0:
+                continue
+            fd, k = fb_of(f_)
+            if fd is None:
+                continue
+            bs = np.array([base['tp_nuclear'][s_], base['tp_relatives'][s_], 0.0, 0.0])
+            fs = fd['split'][k]
+            fs = np.array([fs[0], np.nansum(fs[1:]), 0.0, 0.0])
+            mix = P._rescale(((1 - a) * np.nan_to_num(bs) + a * np.nan_to_num(fs))[None],
+                             theta_perp[d_:d_ + 1])[0]
+            prof.tp_nuclear[d_], prof.tp_relatives[d_] = mix[0], mix[1]
+            prof.tp_deg2[d_] = prof.tp_deg3[d_] = prof.tp_deg4[d_] = np.nan
+            prof.mean_weight[d_] = (1 - a) * base['mean_weight'][s_] + a * fd['mean_weight'][k]
+            if fd['mean_model'][k] not in ('', 'none', base['mean_model'][s_]):
+                prof.mean_model[d_] = 'mixed'
+    if null_t >= 0:
+        prof.theta_perp_from[null_t] = ''
+        prof.mean_model[null_t] = ''
+    return prof
+
+
 def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None, ibd=None):
     """The plan(s) of `method` for the probands `targets` (default: every genotyped node with
     a known parent), without genotypes: weights, theta, theta_perp and tau2 can be tabulated
@@ -778,6 +923,12 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         say('genetic values: %d trait(s); %d imputed SNP cell(s) of covered targets were NaN '
             'and add nothing' % (gvacc.k, int(n_nan[np.arange(t_total) != null_t].sum())))
 
+    # the information profile; block targets without posterior variances get their expected
+    # accuracies here (after the genetic values, whose error variances stay NaN for them)
+    n_valid = int((~np.asarray(mu.invalid, dtype=bool)).sum())
+    profile = _assemble_profile(fam, pp, target, items, offsets, aux, aux_rel, R_s, R_f, R_d,
+                                fill_cnt, n_valid, t_total, null_t, theta, theta_perp, tau2, mu,
+                                not isinstance(casc, Cascade))
     wm = weights.pop() if len(weights) == 1 else None
     options = {'mean_model': mu.to_dict(), 'weights': wm, 'kinship': kinship, 'dtype': dtype,
                'block_snps': w, 'n_threads': nt, 'store': bool(store)}
@@ -799,7 +950,7 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         parent_status=status, mother_row=pp.mother_row, father_row=pp.father_row,
         source=source.astype(str), theta=theta, theta_perp=theta_perp, tau2=tau2,
         target_ids=tid.astype(str), pcov=pcov, n_rows=src.n, options=options,
-        target_mother=Mo, target_father=Fa, gv=gv, gv_var=gv_var)
+        target_mother=Mo, target_father=Fa, gv=gv, gv_var=gv_var, profile=profile)
     res.messages, res.timing, res.diagnostics = msgs, timing, diag
     if out is not None and store:
         write_v1(res, str(out), bim=bim, ids=ids, skip_array=True)

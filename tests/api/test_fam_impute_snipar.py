@@ -826,6 +826,16 @@ def test_pcov_off_and_nan_cells():
     assert res.pcov is None and 'pcov' not in res.diagnostics['snipar']
     segs = [x for x in sim['segs'] if x[5] != 1]                 # no IBD1 segments
     full = run_wrapper(sim)
+    # without pcov every covered proband still gets theta_perp: its expected value, which
+    # matches the posterior's average per family kind (information profile)
+    cv = res.source != ''
+    fr, ff = res.frame()[cv], full.frame()[cv]
+    assert np.isfinite(fr['theta_perp']).all() and (fr['theta_perp_from'] == 'expected').all()
+    assert (ff['theta_perp_from'] == 'posterior').all()
+    assert np.allclose(fr['tp_nuclear'], fr['theta_perp']) and (fr['tp_relatives'] == 0).all()
+    # (expected against posterior: test_fam_impute_profile.py)
+    # snipar's mean weight is 1 - theta (an allele is read or filled at the frequency)
+    assert np.allclose(ff['mean_weight'], 1 - ff['theta'])
     holey = run_wrapper(sim, ibd=seg_arrays(segs))
     cov = np.unique(holey.target[holey.source != ''])           # the snipar targets
     S = np.asarray(holey.target_par_sum, dtype=np.float64)[cov]

@@ -285,6 +285,23 @@ class Snipar(Method):
                          diagnostics=diag, halo=hw if use_phased else 0, split_chrom=True,
                          min_snps=4 * hw if use_phased else 0, pcov_sums=pcov_sums)
 
+    def profile_inputs(self, plan):
+        """What the information profile's theory needs per target (`_profile`): the number of
+        genotyped children (an MZ group counts once), whether a parent is genotyped, whether the
+        run is phased, and per side [mother, father] the relatives' message (none for snipar:
+        r2 0, s 0) and the share of the nuclear family's unobserved alleles (a sibship: half
+        each; a one-parent family: all the missing parent's)."""
+        st = plan.state
+        T = int(st.n_targets)
+        n_kids = np.bincount(np.asarray(st.kid_t, dtype=np.int64), minlength=T)
+        mo, fa = np.asarray(st.mo_row) >= 0, np.asarray(st.fa_row) >= 0
+        one = mo | fa
+        share = np.full((T, 2), 0.5)
+        share[mo & ~fa] = (0.0, 1.0)
+        share[fa & ~mo] = (1.0, 0.0)
+        return {'n_kids': n_kids, 'one_parent': one, 'phased': st.phased is not None,
+                'r2': np.zeros((T, 2)), 's': np.zeros((T, 2)), 'kappa': 0.0, 'share': share}
+
     @staticmethod
     def _segments(ibd, rows, has_chrom):
         """{chromosome label or '*': (id1, id2, start, end, state)} of the segments between

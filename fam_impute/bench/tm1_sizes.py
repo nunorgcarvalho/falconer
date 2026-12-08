@@ -12,7 +12,8 @@ children, `transmission.couple_window`):
   * the compatible-set size at a position: the window's state is drawn from its stationary law
     (uniform over the tracked states), the pairwise IBD summary of the genotyped people is
     computed (`pairs`, what segments give), and the compatible set of that summary is
-    enumerated up to `--cap` states (sets at the cap are counted as over it).  The mean over
+    enumerated up to `--cap` states and `--max-steps` search steps (a set stopped by either
+    limit is counted as over it; the share stopped by the step limit is reported too).  The mean over
     draws estimates the expected size at a random position; the max is over draws and couples.
 Every couple is compiled through one `ShapeCache` per preset, so the number of distinct shapes
 is reported too.  Simulated data only; aggregates only.
@@ -45,8 +46,9 @@ from falconer.fam_impute import transmission as T  # noqa: E402
 PRESETS = ('unphased', 'phased', 'origin')
 
 
-def window_sizes(fam, couple, d, caches, rng, draws, cap):
-    """Per preset: dict(B, nodes, genotyped, sizes (draws,), over (draws,) bool, seconds)."""
+def window_sizes(fam, couple, d, caches, rng, draws, cap, max_steps=None):
+    """Per preset: dict(B, nodes, genotyped, sizes (draws,), over (draws,) bool, steps (draws,)
+    bool: stopped by the step limit, seconds)."""
     w = T.couple_window(fam, couple, d)
     if w is None:
         return None
@@ -56,21 +58,22 @@ def window_sizes(fam, couple, d, caches, rng, draws, cap):
         cp, _ = caches[preset != 'unphased'].get(w['mother'], w['father'], genotyped=w['genotyped'],
                                                  labeled=lab, sex=w['sex'], targets=w['targets'])
         lbits = sorted(cp.label_bit.values())
-        sizes, over = [], []
+        sizes, over, steps = [], [], []
         t0 = time.time()
         for _ in range(draws):
             s = int(sum(int(b) << j for j, b in enumerate(rng.integers(0, 2, cp.B))))
             fixed = {b: (s >> b) & 1 for b in lbits} if preset == 'origin' else None
-            cs = cp.compatible(cp.pairs(s), cap=cap, fixed=fixed)
+            cs = cp.compatible(cp.pairs(s), cap=cap, fixed=fixed, max_steps=max_steps)
             sizes.append(len(cs))
             over.append(not cs.complete)
+            steps.append(cs.stopped == 'steps')
         out[preset] = dict(B=cp.B - (len(lbits) if preset == 'origin' else 0),
-                           nodes=cp.n, genotyped=int(cp.observed.size), sizes=sizes, over=over,
+                           nodes=cp.n, genotyped=int(cp.observed.size), sizes=sizes, over=over, steps=steps,
                            seconds=time.time() - t0)
     return out
 
 
-def run_pop(pop, size, seed, degrees, n_couples, draws, cap, log, budget=None):
+def run_pop(pop, size, seed, degrees, n_couples, draws, cap, log, budget=None, max_steps=None):
     t0 = time.time()
     sim = bench.simulate(pop, size, seed)
     fam = sim['inp'].fam
@@ -95,7 +98,7 @@ def run_pop(pop, size, seed, degrees, n_couples, draws, cap, log, budget=None):
             if budget is not None and time.time() - t1 > budget:
                 stopped = True                   # the couples left are not visited
                 break
-            r = window_sizes(fam, c, d, caches, rng, draws, cap)
+            r = window_sizes(fam, c, d, caches, rng, draws, cap, max_steps)
             if r is not None:
                 rows.append(r)
         res[d] = dict(rows=rows, shapes=[len(caches[0]), len(caches[1])],
@@ -119,6 +122,7 @@ def summarize(runs, cap):
                 per = np.array([np.mean(x['sizes']) for x in rows])          # per couple mean
                 allsz = np.concatenate([x['sizes'] for x in rows])
                 over = np.array([any(x['over']) for x in rows])
+                stp = np.array([any(x.get('steps', ())) for x in rows])
                 out.append(dict(pop=run['pop'], degree=int(d), preset=preset, couples=len(rows),
                                 genotyped_mean=float(g.mean()),
                                 B_mean=float(B.mean()), B_median=float(np.median(B)),
@@ -126,7 +130,7 @@ def summarize(runs, cap):
                                 C_mean=float(allsz.mean()), C_median=float(np.median(per)),
                                 C_p90=float(np.percentile(per, 90)), C_p99=float(np.percentile(per, 99)),
                                 C_max=int(allsz.max()),
-                                over_cap=float(over.mean()), cap=cap,
+                                over_cap=float(over.mean()), over_steps=float(stp.mean()), cap=cap,
                                 seconds_per_window=float(np.mean([x['seconds'] for x in rows]))))
     return out
 
@@ -141,15 +145,15 @@ def report(paths):
     rows = summarize(runs, cap)
     J = dict(cap=cap)
     hdr = ('| population | cap | preset | couples | genotyped in window, mean | B mean (median, p90, max) '
-           '| compatible, mean (couple median, p90, p99; max) | share of couples over %d |'
-           % J['cap'])
+           '| compatible, mean (couple median, p90, p99; max) | share of couples over %d '
+           '(by the step limit) |' % J['cap'])
     print(hdr)
     print('|' + '---|' * 8)
     for r in rows:
-        print('| %s | %d | %s | %d | %.1f | %.1f (%g, %g, %d) | %.1f (%.1f, %.1f, %.1f; %d) | %.1f%% |'
+        print('| %s | %d | %s | %d | %.1f | %.1f (%g, %g, %d) | %.1f (%.1f, %.1f, %.1f; %d) | %.1f%% (%.1f%%) |'
               % (r['pop'], r['degree'], r['preset'], r['couples'], r['genotyped_mean'],
                  r['B_mean'], r['B_median'], r['B_p90'], r['B_max'], r['C_mean'], r['C_median'],
-                 r['C_p90'], r['C_p99'], r['C_max'], 100 * r['over_cap']))
+                 r['C_p90'], r['C_p99'], r['C_max'], 100 * r['over_cap'], 100 * r['over_steps']))
     return rows
 
 
@@ -164,6 +168,8 @@ def main(argv=None):
     ap.add_argument('--cap', type=int, default=20000)
     ap.add_argument('--budget', type=float, default=None,
                     help='seconds per degree; couples beyond it are not visited')
+    ap.add_argument('--max-steps', type=int, default=None,
+                    help='search steps per enumeration (CompiledPedigree.compatible)')
     ap.add_argument('--out')
     ap.add_argument('--report', help='comma-separated JSON outputs to tabulate')
     a = ap.parse_args(argv)
@@ -177,10 +183,10 @@ def main(argv=None):
     runs = []
     for pop in a.pops.split(','):
         runs.append(run_pop(pop, a.size, a.seed, [int(x) for x in a.degrees.split(',')],
-                            a.couples, a.draws, a.cap, log, a.budget))
+                            a.couples, a.draws, a.cap, log, a.budget, a.max_steps))
         if a.out:
             with open(a.out, 'w') as f:
-                json.dump(dict(cap=a.cap, draws=a.draws, runs=runs), f)
+                json.dump(dict(cap=a.cap, max_steps=a.max_steps, draws=a.draws, runs=runs), f)
     for r in summarize(runs, a.cap):
         log(json.dumps(r))
 

@@ -37,6 +37,26 @@ The model, the conventions (counted allele, missing calls, which individuals eac
 uses, dropped covariates, undefined SNPs) and the arguments are in the docstrings of
 `falconer/gwas.py`.
 
+### Family-based designs with imputed parents: `falconer.fgwas`
+
+`gwas.assoc` covers observed parents and sibling fixed effects.  For imputed parents (from
+`falconer.fam_impute`), singletons, a sibship variance component, and the NT and robust group
+estimators of Guan et al. (2025), use `falconer.fgwas` (one phenotype per call):
+
+```python
+from falconer import fgwas
+d = fgwas.parents_from_fam_impute(res, n)          # a fam_impute result -> parental inputs
+r = fgwas.fit(G, y, X_pcs, design='unified', family=sibship, **d)
+r.beta, r.se, r.neff, r.alpha, r.beta_population
+fgwas.bias_summary(r.beta, r.se); fgwas.relative_neff(r_sibdiff, r)
+```
+
+Designs: population, sib_difference, trio, young, unified, nt, robust (Model 1 or 2).
+Under population structure pass the PCs as covariates: they remove the unified estimator's
+stratification bias, and a PC-mean linear imputation (`uaf_pc`) must not be used without them
+(`fit` warns).  `gwas/bench/guan2025.py` replicates Guan et al.'s simulations with
+popstatgensim; tests in `tests/api/test_fgwas_api.py`.
+
 ## In plain words
 
 For every variant, the trait is regressed on the number of copies of one allele, together
@@ -127,12 +147,13 @@ start-up, reading the tables, writing four 50,000-row tables) is not optimized.
 ```bash
 python3 gwas/tests/selfcheck.py       # the command (population, sibships, trios, --keep) against the API and explicit fits
 python3 tests/api/test_gwas_api.py    # falconer.gwas: every design and input form, the kernel against NumPy, against explicit least squares
+python3 tests/api/test_fgwas_api.py   # falconer.fgwas: designs against dense GLS / REML, Guan et al.'s theory, NT / robust, the snipar robust_est gap
 ```
 
 ## Not implemented
 
 Binary traits (logistic regression, PLINK's `--glm` firth / logistic), mixed models
-(relatedness beyond the family fixed effects, leave-one-chromosome-out polygenic
-adjustment as in BOLT-LMM or REGENIE), `.pgen` / BGEN input, and per-trait missing
+beyond `fgwas`'s sibship component (a sparse GRM as in snipar, leave-one-chromosome-out
+polygenic adjustment as in BOLT-LMM or REGENIE), `.pgen` / BGEN input, and per-trait missing
 individuals within one run (individuals missing any trait are dropped; run such traits
 separately).

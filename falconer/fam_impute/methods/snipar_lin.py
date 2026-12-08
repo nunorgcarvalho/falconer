@@ -42,6 +42,14 @@ Parameters (`snipar_lin:kappa=0.7,degree=3`):
   max_relatives cap on one couple's conditioning set (default 200)
   missing       'fill' (default): a relative whose call is missing at a SNP counts as the mean
                 2p (glaive's convention); 'exact': she is left out of the message there
+  prior         'gauss' (default): the tempered Gaussian message above; 'peel': the exact
+                single-locus prior of the relatives given a pedigree, by variable elimination
+                on each couple's relatives' subpedigree (`_peel`, design 2.5, task HB-5; no
+                kappa; missing calls exact).  Needs a pedigree (not moment tables or an
+                ensemble); couples wider than `max_width` keep the Gaussian prior
+  max_width     prior='peel': the widest elimination table, in variables (default 7)
+  ancestors     prior='peel': the subpedigree's ancestry, 'degree' (default; nodes within
+                `degree` of a latent parent), 'all', or 'auto' (see `_peel`)
   phased, half_window, ibd_threshold, pcov   as `snipar`
 `mate_freqs` does not exist here: a one-parent family's missing parent gets her own prior.
 
@@ -52,6 +60,9 @@ mean parent, as snipar's), and, from it, `tau2`, `theta` and `theta_perp` per ta
 engine fills them for every block method after the pass), and `gv_var` per cell.
 `diagnostics['snipar_lin']['relatives']`: per target the messages' $R^2$ of each side
 (`r2`, NaN for a genotyped side) and the number of relatives used (`n_relatives`), with counts.
+With prior='peel', `diagnostics['snipar_lin']['peel']`: couples peeled, without connected
+relatives, falling back to the Gaussian prior, the widths, the distinct shapes, and the cells
+where the relatives' calls are Mendelian-inconsistent (Hardy-Weinberg there).
 
 Approximations (design 2.3): the prior is Gaussian (tempered), kinship-mode (expected kinship,
 no local IBD with the relatives), Hardy-Weinberg base at the run's pooled frequency.  In a
@@ -106,6 +117,9 @@ class SniparLin(Snipar):
     params.update({'backup': (_bool, True), 'kappa': (float, 0.7), 'degree': (_degree, 3),
                    'form': (_choice('covariance', 'precision'), 'covariance'),
                    'max_relatives': (int, 200), 'missing': (_choice('exact', 'fill'), 'fill')})
+    # the relatives' prior: the tempered Gaussian message, or exact peeling on a pedigree (HB-5)
+    params.update({'prior': (_choice('gauss', 'peel'), 'gauss'), 'max_width': (int, 7),
+                   'ancestors': (_choice('degree', 'auto', 'all'), 'degree')})
 
     # ---- the plan ----------------------------------------------------------------------------
 
@@ -120,8 +134,23 @@ class SniparLin(Snipar):
                           missing=opt['missing'])
         r2, nrel, info = _relatives(mp)
         st.mp = mp
-        st.rel_t = np.flatnonzero(info)                     # targets whose prior is not HWE
+        st.pp = None
+        st.gauss_t = np.flatnonzero(info)                   # targets with the Gaussian prior
         rows = np.union1d(st.rows, mp.rows).astype(np.int64)
+        if opt['prior'] == 'peel':
+            from .._peel import peel_plan
+            pp = peel_plan(ctx.fam, st.couple_ids, degree=None if deg is None else int(deg),
+                           max_relatives=int(opt['max_relatives']),
+                           max_width=int(opt['max_width']), ancestors=opt['ancestors'])
+            st.pp = pp
+            # couples too wide to peel keep the Gaussian prior
+            st.gauss_t = np.intersect1d(st.gauss_t, pp.fallback_t)
+            rows = np.union1d(rows, pp.rows).astype(np.int64)
+            st.peel_loc = np.searchsorted(rows, pp.rows)
+            plan.diagnostics['peel'] = dict(pp.diagnostics, inconsistent_cells=0)
+        # targets whose prior is not HWE
+        st.rel_t = (st.gauss_t if st.pp is None
+                    else np.union1d(st.gauss_t, st.pp.peel_t).astype(np.int64))
         st.core_loc = np.searchsorted(rows, st.rows)
         st.msg_loc = np.searchsorted(rows, mp.rows)
         plan.rows = rows
@@ -135,6 +164,7 @@ class SniparLin(Snipar):
             if (np.nan_to_num(r2) > _R2_EPS).any() else float('nan'),
             'kind': {k: int(np.sum(kinds == k)) for k in ('pair', 'single', 'none')},
             'r2': r2, 'n_relatives': nrel, 'messages': mp.diagnostics}
+        plan.diagnostics['prior'] = opt['prior']
         plan.diagnostics.update({'kappa': float(opt['kappa']),
                                  'degree': None if deg is None else int(deg),
                                  'form': opt['form'], 'missing': opt['missing']})
@@ -173,17 +203,31 @@ class SniparLin(Snipar):
         H = hwe(0.5 * mu)[None]                              # (1, b, 3)
         if not st.rel_t.size:
             return ParentPrior(H, H)
-        g = np.asarray(block.g)[st.msg_loc][:, block.core].astype(np.float64)
-        pr = st.mp.priors(g, mu, targets=st.rel_t)
-        joint = np.where(np.isnan(pr.pair), 0.0, pr.pair)    # (t_rel, b, 3, 3)
-        isg = np.flatnonzero(pr.kind == 'single')
-        if isg.size:
-            fm = pr.free_side[isg] == 0                      # the mother is the missing parent
-            q = pr.single[isg]                               # (k, b, 3)
-            joint[isg] = np.where(fm[:, None, None, None],
-                                  q[:, :, :, None] * H[0][None, :, None, :],
-                                  H[0][None, :, :, None] * q[:, :, None, :])
-        return ParentPrior(H, H, joint=joint, joint_rows=st.fam_of_t[st.rel_t])
+        joints, tgts = [], []
+        if st.gauss_t.size:
+            g = np.asarray(block.g)[st.msg_loc][:, block.core].astype(np.float64)
+            pr = st.mp.priors(g, mu, targets=st.gauss_t)
+            joint = np.where(np.isnan(pr.pair), 0.0, pr.pair)    # (t_gauss, b, 3, 3)
+            isg = np.flatnonzero(pr.kind == 'single')
+            if isg.size:
+                fm = pr.free_side[isg] == 0                  # the mother is the missing parent
+                q = pr.single[isg]                           # (k, b, 3)
+                joint[isg] = np.where(fm[:, None, None, None],
+                                      q[:, :, :, None] * H[0][None, :, None, :],
+                                      H[0][None, :, :, None] * q[:, :, None, :])
+            joints.append(joint)
+            tgts.append(st.gauss_t)
+        if st.pp is not None and st.pp.peel_t.size:
+            # the exact prior: the joint law of both parents given the relatives (a genotyped
+            # parent's call conditions it in the posterior; where it is missing the joint is used)
+            g = np.asarray(block.g)[st.peel_loc][:, block.core].astype(np.float64)
+            joint, n_bad = st.pp.priors(g, mu)
+            plan.diagnostics['peel']['inconsistent_cells'] += int(n_bad)
+            joints.append(joint)
+            tgts.append(st.pp.peel_t)
+        t = np.concatenate(tgts)
+        return ParentPrior(H, H, joint=np.concatenate(joints, axis=0),
+                           joint_rows=st.fam_of_t[t])
 
     def impute_block(self, plan, block):
         from .._snipar_lik import block_posterior

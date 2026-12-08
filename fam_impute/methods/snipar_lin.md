@@ -63,6 +63,47 @@ pooled frequency (random mating, no structure). In a one-parent family at a SNP 
 parent's call is missing, the core uses the no-parent branch; her side's prior there is
 Hardy-Weinberg.
 
+## The exact prior (`prior='peel'`)
+
+The Gaussian message is a linear summary of the relatives, and $\kappa$ exists only because it
+is too sharp: a relative's true information about a parent is a mixture over the IBD states she
+shares with that parent, which a Gaussian cannot represent. With a known pedigree the prior can
+be computed exactly instead (`_peel.py`, design section 2.5, task HB-5). At one locus,
+$\Pr(G_M,G_F,D_{\rm rel})$ is a pedigree likelihood: Hardy-Weinberg founders, Mendelian
+transmissions, and the relatives' calls as evidence. Summing out the latent relatives by
+variable elimination (Elston-Stewart on a tree, a small junction tree on a loop) gives the
+$3\times3$ prior with no approximation and no $\kappa$.
+
+- **Which relatives.** The same as the Gaussian prior's: genotyped relatives within `degree` of a
+  latent parent, without the couple's genotyped children and their descendants. A genotyped
+  parent of a one-parent family is not evidence (she is in $L$): the prior is the joint table of
+  both parents, which the posterior conditions on her call, or uses as is where her call is
+  missing.
+- **The subpedigree.** The ancestors of the couple and of the evidence, restricted to nodes within
+  `degree` of a latent parent (`ancestors='degree'`, the default). A parent outside that set
+  stays in as a founder whose own parents are not visited, so her children remain full sibs;
+  what the restriction drops is relatedness through ancestors beyond `degree` (background
+  kinship, distant loops), which the evidence set leaves out too. `ancestors='all'` takes the
+  whole ancestry; `'auto'` checks the restricted subpedigree's implied kinships against the
+  graph's and takes the whole ancestry where they differ. Latent founders with one child are
+  summed out, and nodes not connected to the couple dropped; both are exact.
+- **Exact where the Gaussian prior approximates.** Missing calls (a relative's evidence is all
+  ones at that SNP), an inbred parent, a related couple (their correlation comes out of the
+  pedigree), MZ twins (one node, the members' calls multiplied).
+- **Cost.** Per couple and block, one elimination over its subpedigree (26 nodes and 11
+  relatives on average in the psgs populations), vectorized over the block's SNPs. Couples with
+  identical subpedigrees are batched, but in a real population almost every couple's is unique,
+  so the cost is a Python loop over couples. A tree has width 3; loops widen it; a couple wider
+  than `max_width` (7) keeps the Gaussian prior (`diagnostics['snipar_lin']['peel']
+  ['n_fallback']`).
+- **Mendelian errors.** If the relatives' calls cannot all be true at a SNP, the prior there is
+  Hardy-Weinberg (counted, `inconsistent_cells`); there is no genotyping-error model.
+- **Input.** A pedigree: `from_pedigree`, `from_parents`, `from_table`, or `from_pairs` (whose
+  latent nodes are pedigree nodes). Moment tables (`from_structure`) and ensembles are refused:
+  use `prior='gauss'` there.
+
+Measured: see "Measured" below (HB-5).
+
 ## Use
 
 ```python
@@ -79,6 +120,9 @@ res = fi.impute(geno, fam, 'best', ibd='infer', cm=cm)        # snipar_lin insid
 | `form` | covariance | or `precision` (a pedigree known as a whole) |
 | `max_relatives` | 200 | cap on one couple's conditioning set |
 | `missing` | fill | a relative's missing call is $2p$ (glaive's convention); `exact`: it leaves her out at that SNP |
+| `prior` | gauss | the relatives' prior: `gauss` (the tempered Gaussian message) or `peel` (exact, needs a pedigree; below) |
+| `max_width` | 7 | `prior=peel`: couples whose elimination needs a wider table keep the Gaussian prior |
+| `ancestors` | degree | `prior=peel`: the subpedigree's ancestry, `degree`, `all` or `auto` (above) |
 | `phased`, `half_window`, `ibd_threshold`, `pcov` | as snipar | |
 
 Coverage and run inputs are snipar's ([snipar.md](snipar.md)): one parent genotyped, or two or
@@ -158,6 +202,89 @@ backup and `pcov` 6.6 s, snipar_lin 25 s (phased: 15 s and 47 s). Profiled at a 
 one-time message plan (the relatives' kinship), then per block the relatives' priors (the 3x3
 tilt), HB-1's posterior and the core in comparable shares, so about two to three times snipar
 with `pcov` per SNP. Peak memory of the check job 1.9 GB.
+
+### The exact prior (HB-5)
+
+**Clans** (the data above; `notes/fam_impute/hb5/hb5_clans.py` in thesisMgr): $\theta$ of snipar,
+the Gaussian prior at $\kappa$ 0.7 (the value HB-4 chose) and the exact prior, and realized over
+reported error.
+
+| nuclear family | relatives | snipar | gauss | peel | ratio gauss | ratio peel | phased: gauss | peel | ratio peel |
+|---|---|---|---|---|---|---|---|---|---|
+| two children | none | 0.726 | 0.726 | 0.726 | 0.998 | 0.998 | 0.746 | 0.746 | 0.998 |
+| two children | cousin, cousin | 0.723 | 0.729 | 0.730 | 1.001 | 1.003 | 0.751 | 0.752 | 1.002 |
+| two children | aunt, none | 0.731 | 0.745 | 0.747 | 1.002 | 1.001 | 0.765 | 0.766 | 1.000 |
+| two children | aunt, aunt | 0.739 | 0.767 | 0.771 | 1.014 | 1.014 | 0.784 | 0.787 | 1.015 |
+| two children | two aunts, two aunts | 0.734 | 0.769 | 0.780 | 1.060 | 1.016 | 0.786 | 0.797 | 1.013 |
+| two children | grandparents, none | 0.741 | 0.769 | 0.777 | 1.004 | 1.005 | 0.785 | 0.792 | 1.012 |
+| two children | grandparents, grandparents | 0.725 | 0.802 | 0.825 | 0.986 | 1.001 | 0.814 | 0.834 | 1.000 |
+| three children | aunt, aunt | 0.845 | 0.865 | 0.868 | 0.976 | 0.969 | 0.880 | 0.882 | 0.968 |
+| three children | grandparents, grandparents | 0.849 | 0.890 | 0.903 | 0.987 | 1.002 | 0.899 | 0.910 | 1.003 |
+| one child + father | cousin (mother's side) | 0.704 | 0.716 | 0.717 | 0.995 | 1.002 | 0.755 | 0.756 | 1.003 |
+| one child + father | aunt | 0.705 | 0.760 | 0.766 | 0.966 | 0.976 | 0.787 | 0.792 | 0.981 |
+| one child + father | two aunts | 0.704 | 0.768 | 0.780 | 1.025 | 1.006 | 0.792 | 0.804 | 1.007 |
+| one child + father | grandparents | 0.703 | 0.811 | 0.830 | 0.978 | 1.007 | 0.826 | 0.848 | 1.005 |
+| two children + father | aunt | 0.837 | 0.867 | 0.870 | 0.968 | 0.968 | 0.899 | 0.902 | 0.966 |
+| two children + father | grandparents | 0.821 | 0.886 | 0.899 | 0.976 | 1.006 | 0.906 | 0.917 | 1.012 |
+
+- The exact prior is at least as accurate as the Gaussian one in every configuration, most
+  where several relatives inform one parent: grandparents (both pairs: 28% to 36% of snipar's
+  error removed) and two aunts per side, the cases where one Gaussian $\kappa$ cannot fit.
+- Calibration 0.97 to 1.02 everywhere with no tuning, against up to 1.06 for $\kappa$ 0.7.
+- Cost on these trees (width 3, 8 distinct shapes): 80 s against 75 s for the Gaussian prior.
+
+**psgs populations** (`fam_impute/bench/vs_popstatgensim.py`, small size, six populations
+(rm, am6, bn05, mig05, dense, bn05_sparse) times three seeds, 23,358 snipar-covered probands
+with relatives; `fam_impute/bench/hb5_report.py`). Pooled over populations; a class's "closest
+relative" is the strongest one on the better-informed side (the bench's relative classes):
+
+| probands | snipar | gauss ($\kappa$ 0.7) | peel | removed gauss | removed peel | predicted | calib. gauss | calib. peel |
+|---|---|---|---|---|---|---|---|---|
+| all with relatives, unphased | 0.824 | 0.848 | 0.855 | 13.3% | 17.3% | 13.0% | 1.011 | 1.002 |
+| one parent genotyped | 0.839 | 0.866 | 0.873 | 16.4% | 20.6% | 14.2% | 1.009 | 1.002 |
+| two or more genotyped sibs, no parent | 0.903 | 0.914 | 0.918 | 10.9% | 15.2% | 12.8% | 1.015 | 1.003 |
+| one genotyped sib, no parent | 0.726 | 0.755 | 0.765 | 10.7% | 14.2% | 11.1% | 1.011 | 1.003 |
+| two or more sibs; closest relative a grandparent; both sides informed | 0.900 | 0.913 | 0.918 | 12.2% | 17.5% | 17.2% | 1.023 | 0.993 |
+| two or more sibs; closest relatives two aunts or uncles; both sides informed | 0.926 | 0.934 | 0.938 | 11.4% | 16.6% | 17.0% | 1.046 | 1.030 |
+| all with relatives, phased | 0.847 | 0.865 | 0.871 | 11.6% | 15.8% | 13.0% | 1.018 | 1.005 |
+
+- The exact prior removes about 30% more of snipar's error than the Gaussian one, and reaches
+  the design's prediction in the classes where the Gaussian prior fell short (sibships with
+  grandparents: 12% against 17% predicted; HB-4).
+- Calibration improves in every population; the Gaussian prior's worst ones (bn05, mig05: 1.022)
+  go to 1.001. In RDR the cross-family covariance missed (cousins' nuclear families) falls from
+  0.012-0.016 to 0.005-0.006 of a true 0.12-0.17 (0.044 to 0.035 in bn05_sparse), and the
+  corrected expected biases are as small or smaller.
+- `ancestors`: 'degree' (the default) beats the whole ancestry ('all', and 'auto', which extends
+  almost every couple on these pedigrees): $\theta$ 0.855 against 0.854, calibration 1.002 against
+  1.004, no fallback against up to 162 couples of 667 in dense, and two thirds of the time.
+- Cost (seconds per call, two threads, mean over seeds): rm 6.2 against 4.1 for the Gaussian
+  prior (1.5x), dense 15.4 against 9.2 (1.7x), bn05_sparse 1.1 against 1.0; snipar with backup
+  2.4 and 4.0. Extra memory unchanged (0.2-0.5 GB). Widths 3 to 5, no fallback, no inconsistent
+  cells; about 26 subpedigree nodes and 11 relatives per couple (dense 59 and 34); almost every
+  couple's shape is distinct, so the work is a Python loop over couples.
+
+**Medium size** (one seed, two threads; 11,828 probands with relatives in rm, 19,168 in dense):
+
+| population | snipar | gauss | peel | calib. gauss | calib. peel | seconds: snipar, gauss, peel | peak extra GB: gauss, peel |
+|---|---|---|---|---|---|---|---|
+| rm | 0.798 | 0.825 | 0.832 | 0.997 | 0.999 | 173, 432, 494 (peel 1.14x gauss) | 2.0, 2.0 |
+| dense | 0.909 | 0.924 | 0.929 | 1.000 | 1.001 | 348, 770, 1170 (1.52x) | 1.75, 2.2 |
+
+No fallback and no inconsistent cells at this size either (widths 3 to 5; 5,901 and 5,533
+distinct shapes for 6,240 and 5,598 couples). The cost ratio stays near the small size's, so
+the exact prior scales like the Gaussian one, linearly in couples and SNPs.
+
+**Recommendation.** Where a pedigree is known (`from_pedigree`, `from_parents`, `from_table`,
+`from_pairs`), `prior='peel'` is more accurate and better calibrated than the Gaussian prior in
+every population and class measured, needs no $\kappa$, and costs 1.1x to 1.7x the Gaussian
+prior's time (2.6x to 3.8x snipar with backup) with the same memory. Drawbacks: it needs an
+explicit pedigree (no moment tables or ensembles); a couple whose subpedigree is wider than
+`max_width` keeps the Gaussian prior (none on these populations at the default `degree`);
+there is no genotyping-error model (Mendelian-inconsistent cells get Hardy-Weinberg, none in
+simulation, but real data have errors); and the per-couple Python loop is the cost driver in
+dense pedigrees. The default stays `gauss` here, because the choice of default is the user's.
+
 
 ## Code
 

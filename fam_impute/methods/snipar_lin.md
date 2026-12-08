@@ -261,7 +261,27 @@ relative" is the strongest one on the better-informed side (the bench's relative
   cells; about 26 subpedigree nodes and 11 relatives per couple (dense 59 and 34); almost every
   couple's shape is distinct, so the work is a Python loop over couples.
 
-<!-- HB5_MEDIUM -->
+**Medium size** (one seed, two threads; 11,828 probands with relatives in rm, 19,168 in dense):
+
+| population | snipar | gauss | peel | calib. gauss | calib. peel | seconds: snipar, gauss, peel | peak extra GB: gauss, peel |
+|---|---|---|---|---|---|---|---|
+| rm | 0.798 | 0.825 | 0.832 | 0.997 | 0.999 | 173, 432, 494 (peel 1.14x gauss) | 2.0, 2.0 |
+| dense | 0.909 | 0.924 | 0.929 | 1.000 | 1.001 | 348, 770, 1170 (1.52x) | 1.75, 2.2 |
+
+No fallback and no inconsistent cells at this size either (widths 3 to 5; 5,901 and 5,533
+distinct shapes for 6,240 and 5,598 couples). The cost ratio stays near the small size's, so
+the exact prior scales like the Gaussian one, linearly in couples and SNPs.
+
+**Recommendation.** Where a pedigree is known (`from_pedigree`, `from_parents`, `from_table`,
+`from_pairs`), `prior='peel'` is more accurate and better calibrated than the Gaussian prior in
+every population and class measured, needs no $\kappa$, and costs 1.1x to 1.7x the Gaussian
+prior's time (2.6x to 3.8x snipar with backup) with the same memory. Drawbacks: it needs an
+explicit pedigree (no moment tables or ensembles); a couple whose subpedigree is wider than
+`max_width` keeps the Gaussian prior (none on these populations at the default `degree`);
+there is no genotyping-error model (Mendelian-inconsistent cells get Hardy-Weinberg, none in
+simulation, but real data have errors); and the per-couple Python loop is the cost driver in
+dense pedigrees. The default stays `gauss` here, because the choice of default is the user's.
+
 
 ## Code
 

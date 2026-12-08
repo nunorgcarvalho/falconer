@@ -261,8 +261,9 @@ def test_direct_pcs_expectation():
 
 
 def test_min_segregation():
-    """A proband PC that hardly varies within families (two discrete demes: the deme PC) is left
-    out of direct_pcs, its variance staying parental; admixed PCs are kept."""
+    """The diagnostic option min_segregation (off by default): a proband PC that hardly varies
+    within families (two discrete demes: the deme PC) is left out of direct_pcs, its variance
+    staying parental; admixed PCs are kept."""
     n, m = 300, 400
     rng = np.random.default_rng(31)
     deme = (np.arange(n) % 2).astype(float)
@@ -281,12 +282,47 @@ def test_min_segregation():
     assert share[0] < 0.01 and share[1] > 0.1, share
     Ks, _, _, _ = _structured(n, m, 32)
     y = rng.standard_normal(n) + deme
-    r = rdr.fit(Ks, y, mid, direct_pcs=pro, method='he')
+    r = rdr.fit(Ks, y, mid, direct_pcs=pro, method='he', min_segregation=0.01)
     assert r.n_direct_pcs == 1 and any('left out' in x for x in r.messages), r.messages
-    r0 = rdr.fit(Ks, y, mid, direct_pcs=pro, method='he', min_segregation=0.0)
+    # the second probands' column is the second PC axis: the deviation parts still pair it
+    assert np.isfinite(r.pc_seg_direct)
+    r0 = rdr.fit(Ks, y, mid, direct_pcs=pro, method='he')
     assert r0.n_direct_pcs == 2
+    # unidentified, not cut off: the deme PC's direct part has a large standard error
+    assert r0.pc_direct_se > 5 * r0.pc_seg_direct_se, (r0.pc_direct_se, r0.pc_seg_direct_se)
     _, _, _, pro2, mid2, _, _ = _admixed(300, 300, 33)
     assert (rdr.within_family_share(pro2[:, :2], mid2[:, :2]) > 0.01).all()
+
+
+def test_deviation_parts():
+    """The deviation parametrization (pc_seg_*) equals the fit with the probands' PCs replaced
+    by C - P (same column space, so the same total), its parts add up to pc_total, and every part
+    has a standard error."""
+    Ks, _, _, pro, mid, _, _ = _admixed(300, 300, 41)
+    rng = np.random.default_rng(42)
+    y = rng.standard_normal(300) + 2 * mid[:, 0] + pro[:, 1]
+    for method in ('he', 'reml'):
+        r = rdr.fit(Ks, y, mid[:, :2], direct_pcs=pro[:, :2], method=method)
+        r2 = rdr.fit(Ks, y, mid[:, :2], direct_pcs=pro[:, :2] - mid[:, :2], method=method)
+        np.testing.assert_allclose(r.pc_total, r2.pc_total, rtol=1e-6, atol=1e-9)
+        np.testing.assert_allclose(r.pc_seg_direct, r2.pc_direct, rtol=1e-5, atol=1e-8)
+        np.testing.assert_allclose(r.pc_seg_parental, r2.pc_parental, rtol=1e-5, atol=1e-8)
+        np.testing.assert_allclose(r.pc_seg_cross, r2.pc_cross, rtol=1e-5, atol=1e-8)
+        np.testing.assert_allclose(r.pc_seg_direct_se, r2.pc_direct_se, rtol=1e-5, atol=1e-8)
+        np.testing.assert_allclose(r.pc_seg_direct + r.pc_seg_parental + r.pc_seg_cross,
+                                   r.pc_total, rtol=1e-9, atol=1e-12)
+        np.testing.assert_allclose(r.pc_var + r.pc_direct, r.pc_total, rtol=1e-9, atol=1e-12)
+        np.testing.assert_allclose(r.pc_parental + r.pc_cross, r.pc_var, rtol=1e-9, atol=1e-12)
+        # (a standard error is 0 where the fitted covariance of the effects is indefinite, as
+        # with HE's negative components on this small sample)
+        for nm in ('pc_parental_se', 'pc_cross_se', 'pc_total_se', 'pc_seg_direct_se',
+                   'pc_seg_parental_se', 'pc_seg_cross_se'):
+            assert np.isfinite(getattr(r, nm)) and getattr(r, nm) >= 0, nm
+        assert r.pc_seg_direct_se > 0 and r.pc_direct_se > 0
+        assert 'pc_seg_direct' in [e.name for e in r.table()]
+    # more probands' columns than parental ones: no pairing, no deviation parts
+    r3 = rdr.fit(Ks, y, mid[:, :1], direct_pcs=pro[:, :2], method='he')
+    assert np.isnan(r3.pc_seg_direct) and np.isfinite(r3.pc_direct)
 
 
 def test_parental_pcs():

@@ -68,28 +68,39 @@ Parental PCs, and the direct signal along the PCs (`direct_pcs`)
 imputed, projected onto the same components; the mid-parent PCs of Sotoudeh et al. 2026, PNAS,
 "Quantifying direct genetic signal captured by principal component adjustment").  A proband's PC
 position is the mid-parent's plus a Mendelian segregation term, which is independent of ancestry
-and environment given the parents.  So when the probands' own PCs $D$ are fitted next to the
-parental PCs $C$ (`direct_pcs=D`), their effects $\gamma$ are identified within families and are
-direct, as in Sotoudeh et al.'s within-family PC models.  The PC variance then splits with
-$\hat\beta = (\hat\alpha, \hat\gamma)$, $S$ the covariance of the centered columns $[C, D]$ and
-$S_D$ its $D$ block (zero elsewhere):
+and environment given the parents.  So when the probands' own PCs $C$ are fitted next to the
+parental PCs $P$ (`direct_pcs=C`, `pcs=P`), their effects $\gamma$ are identified within
+families and are direct, as in Sotoudeh et al.'s within-family PC models.  The PC variance then splits with
+$\hat\beta = (\hat\alpha, \hat\gamma)$, $S$ the covariance of the centered columns $[P, C]$ and
+$S_C$ its $C$ block (zero elsewhere):
 
-$$\texttt{pc\_direct} = \hat\gamma'S_{DD}\hat\gamma - \mathrm{tr}(S_D\,\widehat{\mathrm{Cov}}(\hat\beta)),\qquad
-\texttt{pc\_var} = \hat\beta'(S - S_D)\hat\beta - \mathrm{tr}((S - S_D)\,\widehat{\mathrm{Cov}}(\hat\beta)),$$
+$$\texttt{pc\_direct} = \hat\gamma'S_{CC}\hat\gamma - \mathrm{tr}(S_C\,\widehat{\mathrm{Cov}}(\hat\beta)),\qquad
+\texttt{pc\_var} = \hat\beta'(S - S_C)\hat\beta - \mathrm{tr}((S - S_C)\,\widehat{\mathrm{Cov}}(\hat\beta)),$$
 
 and `v_direct` $= v_o +$ `pc_direct`, `v_nondirect` $= v_p + v_{op} +$ `pc_var`.  The two add up to
 the `pc_var` of a fit with all the columns as `pcs`.  `pc_direct` is the variance of the direct
 effects along the probands' PCs beyond what $v_oR_{oo}$ predicts there (selection, say); the
 cross term between the parental and the probands' parts goes with the non-direct side, as
 $v_{op}$ does.  `pc_parental` (the parental PCs alone) and `pc_cross` (the cross term) split
-`pc_var`, so that another attribution of the cross term is a relabeling.  It is estimated from the segregation variance of the PC positions alone, so it is
-noisy where that is small (discrete demes; few PCs that vary within families): with the
-parental and the probands' PCs nearly collinear, the split between `pc_direct` and the cross term
-is unstable (their sum is not).  So a proband PC enters only if at least `min_segregation`
-(0.01) of its variance is left after regressing it on the parental PCs (`within_family_share`);
-in a two-deme population the deme PC has a share of about 0.001 and stays parental.  With imputed
-parents the gap $D - C$ also holds the imputation error, which follows ancestry under a pooled
-mean: then $\gamma$ is no longer purely direct.
+`pc_var`, so that another attribution of the cross term is a relabeling.  Every part has a
+standard error, and so does their sum `pc_total`.
+
+`pc_direct` scales the within-family effect $\gamma$ by the whole variance of the probands' PCs,
+between families included.  It is identified from their segregation variance alone, so where
+that is small (discrete demes; PCs that hardly vary within families) it is noisy: the parental
+and the probands' PCs are nearly collinear, and the split between `pc_direct` and the cross term
+has large standard errors (their sum does not).  The deviation parametrization shows the same
+fit another way: with $P$ and $C$ on the same axes (column $j$ of `direct_pcs` is axis $j$ of
+`pcs`) and $a = \hat\alpha$, $b = \hat\gamma$, $aP + bC = (a + b)P + bD$ with $D = C - P$,
+the segregation term under true parents, nearly uncorrelated with $P$.  Then `pc_seg_direct` $= b^2
+\mathrm{Var}(D)$ (the within-family direct part), `pc_seg_parental` $= (a + b)^2
+\mathrm{Var}(P)$ and `pc_seg_cross` (the rest, small under Mendel), each trace-corrected and
+with a standard error; the three add up to `pc_total`.  They are reported, not used in
+`v_direct`.  `min_segregation` (off by default) is a diagnostic: it leaves out the probands'
+PCs with less than that share of their variance left after regressing them on the parental PCs
+(`within_family_share`).  With imputed parents the gap $D = C - \hat P$ also holds the
+imputation error, which follows ancestry under a pooled mean: then $b$ is no longer purely
+direct.
 
 Standard errors: $\mathrm{Var}(\texttt{pc\_var}) \approx 4\hat\beta'S\Sigma S\hat\beta +
 2\,\mathrm{tr}(S\Sigma S\Sigma)$ with $\Sigma = \widehat{\mathrm{Cov}}(\hat\beta)$ (Gaussian
@@ -123,8 +134,7 @@ import numpy as np
 
 from .results import Result
 
-__all__ = ['RDRResult', 'fit', 'fixed_effect_variance', 'parental_pcs', 'within_family_share',
-           'MIN_SEGREGATION']
+__all__ = ['RDRResult', 'fit', 'fixed_effect_variance', 'parental_pcs', 'within_family_share']
 
 
 @dataclass
@@ -143,6 +153,13 @@ class RDRResult(Result):
         pc_parental, pc_cross     with direct_pcs: pc_var split into the parental PCs alone
                                   and the cross term between the two sets (pc_var = their sum),
                                   so that the cross term can be moved to the direct side
+        pc_total                  pc_var + pc_direct: the whole variance along the PCs
+        pc_seg_direct, pc_seg_parental, pc_seg_cross
+                                  with direct_pcs paired with pcs axis by axis: the same total
+                                  split with the probands' PCs as deviations from the parental
+                                  ones, D = C - P (a P + b C = (a + b) P + b D): b^2 Var(D)
+                                  (the within-family direct part), (a + b)^2 Var(P) and the
+                                  rest; reported, not added to either total
         var[<grm>], var_e         every variance component of the underlying fit
         h2_direct, h2_nondirect   shares of the total (sum of the variance components + pc_var);
                                   no standard error
@@ -166,6 +183,16 @@ class RDRResult(Result):
     n_direct_pcs: int = 0
     pc_parental: float = 0.0            # pc_var split (direct_pcs only): the parental PCs alone,
     pc_cross: float = 0.0               # and the parental-by-proband cross term (else pc_var, 0)
+    pc_parental_se: float = 0.0
+    pc_cross_se: float = 0.0
+    pc_total: float = 0.0               # pc_var + pc_direct
+    pc_total_se: float = 0.0
+    pc_seg_direct: float = np.nan       # the deviation parametrization (direct_pcs paired with
+    pc_seg_direct_se: float = np.nan    # pcs; else NaN): b^2 Var(C - P), (a + b)^2 Var(P), and
+    pc_seg_parental: float = np.nan     # the cross term; they add up to pc_total
+    pc_seg_parental_se: float = np.nan
+    pc_seg_cross: float = np.nan
+    pc_seg_cross_se: float = np.nan
     var: np.ndarray = None                    # (K + 1,) the variance components (GRMs, then var_e)
     var_se: np.ndarray = None
     total: float = np.nan
@@ -182,8 +209,12 @@ class RDRResult(Result):
         yield 'pc_var', None, (), self.pc_var, self.pc_var_se
         yield 'pc_var_raw', None, (), self.pc_var_raw, np.nan
         yield 'pc_direct', None, (), self.pc_direct, self.pc_direct_se
-        yield 'pc_parental', None, (), self.pc_parental, np.nan
-        yield 'pc_cross', None, (), self.pc_cross, np.nan
+        yield 'pc_parental', None, (), self.pc_parental, self.pc_parental_se
+        yield 'pc_cross', None, (), self.pc_cross, self.pc_cross_se
+        yield 'pc_total', None, (), self.pc_total, self.pc_total_se
+        yield 'pc_seg_direct', None, (), self.pc_seg_direct, self.pc_seg_direct_se
+        yield 'pc_seg_parental', None, (), self.pc_seg_parental, self.pc_seg_parental_se
+        yield 'pc_seg_cross', None, (), self.pc_seg_cross, self.pc_seg_cross_se
         for i, nm in enumerate(self.components):
             yield 'var', nm, (), self.var[i], self.var_se[i]
         yield 'var_e', None, (), self.var[-1], self.var_se[-1]
@@ -227,6 +258,35 @@ def _quad_variance(M, beta, beta_cov):
     return est, float(np.sqrt(max(var, 0.0)))
 
 
+def pc_part_matrices(S, isdir, pair=None):
+    """The matrices M of the parts of the variance along the PCs, beta'M beta, for the
+    covariance S (k, k) of the centered PC columns [parental, probands'] with `isdir` (k,) marking
+    the probands' own: 'tot' = S, 'dir' = S_C (pc_direct), 'nd' = S - S_C (pc_var), 'par' (the
+    parental PCs alone) and 'cross' (pc_var - par).
+
+    pair   optional (k,) int: for each probands' column the position of the parental column on
+           the same PC axis (-1 for the rest).  Then also 'sdir', 'spar', 'scross': the parts of
+           the deviation parametrization, the probands' columns replaced by C - P.  With
+           X_dev = X A (A = I less the pairing), theta = A^-1 beta and S_dev = A'S A, each is
+           A^-T M_theta A^-1 for the block M_theta of S_dev; the three add up to S."""
+    S = np.asarray(S, dtype=np.float64)
+    isdir = np.asarray(isdir, dtype=bool)
+    Md = np.where(np.outer(isdir, isdir), S, 0.0)
+    Mp = np.where(np.outer(~isdir, ~isdir), S, 0.0) if isdir.any() else S
+    out = {'tot': S, 'dir': Md, 'nd': S - Md, 'par': Mp, 'cross': S - Md - Mp}
+    if pair is not None and isdir.any():
+        pair = np.asarray(pair, dtype=np.int64)
+        A = np.eye(len(isdir))
+        for c in np.flatnonzero(isdir & (pair >= 0)):
+            A[pair[c], c] = -1.0
+        Ai = np.linalg.inv(A)
+        Sd = A.T @ S @ A
+        sd = Ai.T @ np.where(np.outer(isdir, isdir), Sd, 0.0) @ Ai
+        sp = Ai.T @ np.where(np.outer(~isdir, ~isdir), Sd, 0.0) @ Ai
+        out.update(sdir=sd, spar=sp, scross=S - sd - sp)
+    return out
+
+
 def parental_pcs(pca_result, parental_sum):
     """(n, k) mid-parent PC scores: the parental sums / 2 (true or imputed, (n, m) dosages
     over the SNPs of the PCA's input, NaN = missing) projected onto the components of
@@ -247,9 +307,6 @@ def _dense_grms(G, n_threads):
     return [np.asarray(K, dtype=np.float32) for K in G], None
 
 
-MIN_SEGREGATION = 0.01
-
-
 def within_family_share(direct_pcs, pcs):
     """(l,) share of the variance of each column of `direct_pcs` (the probands' PCs) left after
     regressing it on [1, pcs] (the parental PCs): the variance that identifies its direct effect
@@ -265,7 +322,7 @@ def within_family_share(direct_pcs, pcs):
     return np.where(v > 0, R.var(axis=0) / np.where(v > 0, v, 1.0), 0.0)
 
 
-def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=MIN_SEGREGATION,
+def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
         method='reml', pc_effect='fixed',
         grm_names=None, direct=(0,), nondirect=None, covariate_names=None, log=None, n_threads=1,
         **fit_kw):
@@ -282,13 +339,16 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=MIN_SEGRE
                 from `parental_pcs`) as fixed effects; given the parental PCs their effects are
                 direct (Mendelian segregation), so the variance along them (pc_direct) is added
                 to v_direct, and the rest of the PC variance, cross terms included, to
-                v_nondirect (see the module docstring).  Needs `pcs`; fixed effects only.
+                v_nondirect (see the module docstring).  Needs `pcs`; fixed effects only.  If
+                it has no more columns than `pcs`, its j-th column is taken to be the same PC
+                axis as the j-th column of `pcs` (as from one PCA), and the deviation parts
+                pc_seg_* are reported too.
     min_segregation
-                a column of direct_pcs is used only if at least this share of its variance is
-                left after regressing it on the parental PCs (`within_family_share`; default
-                0.01).  Below it the direct effect along that PC is not identified (a PC that
-                separates discrete demes hardly varies within families) and the split is
-                unstable; the PC's variance then stays with the parental PCs (non-direct).
+                diagnostic only, off by default (None): a column of direct_pcs is used only if
+                at least this share of its variance is left after regressing it on the parental
+                PCs (`within_family_share`).  Tried as a default and rejected (the user,
+                2026-12-08): the cutoff has no theoretical grounding, and where the direct
+                effect along a PC is not identified the standard errors of the parts show it.
     method      'reml' (falconer.greml.fit) or 'he' (falconer.he.fit)
     pc_effect   'fixed' (default): PCs as fixed effects, pc_var from their fitted effects;
                 'random': PCs as an extra variance component with kernel (n/k) H_c
@@ -389,7 +449,9 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=MIN_SEGRE
     Dk = None if Dp is None else Dp[used]
     if Dk is not None:
         share = within_family_share(Dk, C[used])
-        keep_d = share >= float(min_segregation)
+        keep_d = (share >= float(min_segregation) if min_segregation is not None
+                  else np.ones(len(share), dtype=bool))
+        d_axis = np.flatnonzero(keep_d)              # the PC axis of each probands' column kept
         if not keep_d.all():
             say('direct PCs: %d of %d left out, their within-family share below %g (%s)'
                 % (int((~keep_d).sum()), len(keep_d), float(min_segregation),
@@ -399,6 +461,7 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=MIN_SEGRE
     l_ = 0 if Dk is None else Dk.shape[1]
     pc_dir = pc_dir_se = 0.0
     pc_par = pc_x = None
+    parts = {}
     fitter = greml.fit if method == 'reml' else he.fit
     pc_beta = pc_beta_cov = None
     raw = np.nan
@@ -454,12 +517,14 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=MIN_SEGRE
                 # the total (the parental PCs and the cross terms)
                 Cc = Cu - Cu.mean(axis=0)
                 Sx = Cc.T @ Cc / Cc.shape[0]
-                Md = np.where(np.outer(dsel, dsel), Sx, 0.0)
-                pc_dir, pc_dir_se = _quad_variance(Md, pc_beta, pc_beta_cov)
-                pc, pc_se = _quad_variance(Sx - Md, pc_beta, pc_beta_cov)
-                Mp = np.where(np.outer(~dsel, ~dsel), Sx, 0.0)
-                pc_par = _quad_variance(Mp, pc_beta, pc_beta_cov)[0]
-                pc_x = pc - pc_par
+                pair = None
+                if Dp.shape[1] <= k and len(cols) == k + l_:
+                    pair = np.r_[np.full(k, -1), d_axis]
+                Ms = pc_part_matrices(Sx, dsel, pair)
+                parts = {k_: _quad_variance(M_, pc_beta, pc_beta_cov) for k_, M_ in Ms.items()}
+                pc_dir, pc_dir_se = parts['dir']
+                pc, pc_se = parts['nd']
+                pc_par, pc_x = parts['par'][0], parts['cross'][0]
                 say('direct PCs: %d of %d PC columns are the probands\' own; pc_direct %.5g '
                     '(se %.3g)' % (int(dsel.sum()), len(cols), pc_dir, pc_dir_se))
         v_nd_par = float(var[nondirect].sum())
@@ -469,13 +534,23 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=MIN_SEGRE
         total = float(var.sum()) + pc + pc_dir
     v_d = float(var[direct].sum()) + pc_dir
     v_d_se = float(np.sqrt(max(cov[np.ix_(direct, direct)].sum() + pc_dir_se ** 2, 0.0)))
+    nan2 = (np.nan, np.nan)
+    tot = parts.get('tot', (float(pc), float(pc_se)))
     res = RDRResult(method=method, pc_effect=pc_effect, components=comps, direct=[comps[i] for i in direct],
                     nondirect=[comps[i] for i in nondirect], n=int(n), n_pcs=int(k), v_direct=v_d,
                     v_direct_se=v_d_se, v_nondirect=v_nd, v_nondirect_se=v_nd_se, pc_var=float(pc),
                     pc_var_se=float(pc_se), pc_var_raw=float(raw), pc_direct=float(pc_dir),
                     pc_direct_se=float(pc_dir_se),
                     pc_parental=float(pc if pc_par is None else pc_par),
-                    pc_cross=float(0.0 if pc_x is None else pc_x), n_direct_pcs=int(l_), var=var_out, var_se=se_out, total=total,
+                    pc_cross=float(0.0 if pc_x is None else pc_x),
+                    pc_parental_se=float(parts.get('par', (0, pc_se))[1]),
+                    pc_cross_se=float(parts.get('cross', (0, 0.0))[1]),
+                    pc_total=float(tot[0]), pc_total_se=float(tot[1]),
+                    pc_seg_direct=parts.get('sdir', nan2)[0], pc_seg_direct_se=parts.get('sdir', nan2)[1],
+                    pc_seg_parental=parts.get('spar', nan2)[0],
+                    pc_seg_parental_se=parts.get('spar', nan2)[1],
+                    pc_seg_cross=parts.get('scross', nan2)[0], pc_seg_cross_se=parts.get('scross', nan2)[1],
+                    n_direct_pcs=int(l_), var=var_out, var_se=se_out, total=total,
                     fit=r, pc_beta=pc_beta, pc_beta_cov=pc_beta_cov, individuals=used, messages=msgs,
                     diagnostics=dict(r.diagnostics))
     if Dp is not None:

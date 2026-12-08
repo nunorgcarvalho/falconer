@@ -465,19 +465,115 @@ def _assemble_profile(fam, pp, target, items, offsets, aux, aux_rel, R_s, R_f, R
     return prof
 
 
+def expected_block_accuracy(p, mth, fam, freq=None):
+    r"""(theta_perp, tau2) of a block plan's targets before genotypes: the plan's own values,
+    and where they are NaN the expected ones of the information profile's theory (`_profile`,
+    as `_plan_profile` gives a block plan run without posterior variances), from the graph
+    `fam` and the frequencies `freq` (needed unless the plan is phased).  Without either, or for
+    a block method with no theory (`profile_inputs`), the NaN stay."""
+    from . import _profile as P
+    tp = np.asarray(p.theta_perp, dtype=np.float64).copy()
+    t2 = np.asarray(p.tau2, dtype=np.float64).copy()
+    th = np.asarray(p.theta, dtype=np.float64).copy()
+    if fam is None or not hasattr(mth, 'profile_inputs') or np.all(np.isfinite(tp)):
+        return tp, t2
+    phased = bool(mth.profile_inputs(p)['phased'])
+    f = None if freq is None else np.asarray(freq, dtype=np.float64)
+    if f is not None:
+        f = f[np.isfinite(f) & (f > 0) & (f < 1)]
+        f = f if f.size else None
+    if f is None and not phased:
+        return tp, t2
+    v_pairs = {'phased': P.pair_variances(np.array([0.5]) if f is None else f, phased=True),
+               'unphased': None if phased else P.pair_variances(f)}
+    t = p.n_targets
+    first = np.full(t, -1, dtype=np.int64)
+    loc = np.asarray(p.target, dtype=np.int64)
+    first[loc[::-1]] = np.arange(loc.size)[::-1]
+    pp = fam.parents_of(p.probands)
+    ok = first >= 0
+    mo = np.full(t, -1, dtype=np.int64)
+    fa = np.full(t, -1, dtype=np.int64)
+    mo[ok], fa[ok] = pp.mother[first[ok]], pp.father[first[ok]]
+    _plan_profile(mth, p, fam, (mo, fa), tp, t2, th, False, True, v_pairs)
+    return tp, t2
+
+
+def _neff_setup(items, offsets, aux, aux_rel, fam, pp, target, status, theta_perp, tau2,
+                t_total, null_t, R_s, R_f, R_d, rule_n, m, calib_k):
+    """The stage-5 N_eff accumulator (`_neff_stage.Stage5Neff`) of a run, and the per-rule
+    weights of the cascade fills: (acc, fill_w_tp, fill_w_n, col_linear).  Block plans with
+    posterior variances get the per-cell hook in their `pcov_sums` ('snp_w', 'snp_t2s',
+    'snp_theta', 'snp_n'; see methods/snipar.py `_pcov_add`)."""
+    from . import _neff_stage as NS
+    from ._plan import parent_moments
+    col_kind = np.zeros(t_total, dtype=np.int8)          # 1 linear, 2 block
+    hooked = np.zeros(t_total, dtype=bool)
+    for (mth, sel, p), o in zip(items, offsets):
+        col_kind[o:o + p.n_targets] = 1 if p.kind == 'linear' else 2
+        if p.kind == 'block' and getattr(p, 'pcov_sums', None) is not None:
+            hooked[o:o + p.n_targets] = True
+            T = p.n_targets
+            first = np.full(T, -1, dtype=np.int64)
+            loc = np.asarray(p.target, dtype=np.int64)
+            first[loc[::-1]] = np.asarray(sel)[::-1]
+            okf = first >= 0
+            mo = np.full(T, -1, dtype=np.int64)
+            fa = np.full(T, -1, dtype=np.int64)
+            mo[okf], fa[okf] = pp.mother[first[okf]], pp.father[first[okf]]
+            _, t2s, _ = parent_moments(fam, mo, fa)
+            p.pcov_sums.update(snp_w=np.bincount(loc, minlength=T).astype(np.float64),
+                               snp_t2s=np.asarray(t2s, dtype=np.float64),
+                               snp_theta=np.zeros(m), snp_n=np.zeros(m))
+    for s, d in zip(R_s, R_d):                         # extra columns follow their source
+        if d != s:
+            col_kind[d], hooked[d] = col_kind[s], hooked[s]
+    tgt = np.asarray(target, dtype=np.int64)
+    okp = (tgt >= 0) & (tgt != null_t)
+    cnt = np.bincount(tgt[okp], minlength=t_total).astype(np.float64)
+    lin = col_kind == 1
+    with np.errstate(invalid='ignore'):
+        bad = lin & ~(np.isfinite(theta_perp) & (theta_perp >= 0))
+    cnt[bad] = 0.0                                     # theta_perp < 0 (af_*) or unknown
+    cnt[col_kind == 0] = 0.0
+    st_t = NS.rep_status(tgt, status, t_total)
+    om = NS.target_omega(st_t, tau2, theta_perp, np.ones(t_total, dtype=bool))
+    acc = NS.Stage5Neff(t_total, m, tgt, cnt, lin, np.where(lin, theta_perp, np.nan), om, hooked,
+                        calib_k)
+    # cascade fills of hooked block targets: the fallback's theta_perp on the filled cells
+    aux_tp = np.full(sum(p.n_targets for _, _, p in aux), np.nan)
+    for (mth, pos, p), a0 in zip(aux, aux_rel):
+        aux_tp[a0:a0 + p.n_targets] = p.theta_perp
+    hk = hooked[R_s] if R_s.size else np.zeros(0, dtype=bool)
+    ftp = aux_tp[R_f] if R_f.size else np.zeros(0)
+    with np.errstate(invalid='ignore'):
+        w_n = np.where(hk & np.isfinite(ftp) & (ftp >= 0), np.asarray(rule_n, dtype=np.float64), 0.0)
+    w_tp = w_n * np.nan_to_num(ftp)
+    return acc, w_tp, w_n, lin
+
+
 def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None, ibd=None):
     """The plan(s) of `method` for the probands `targets` (default: every genotyped node with
     a known parent), without genotypes: weights, theta, theta_perp and tau2 can be tabulated
     before a run.  Returns the LinearPlan (or BlockPlan) for a single method, a list of them
     (one per method that serves a proband, in cascade order) for a list or a cascade.
     `mean` (a MeanModel) is only needed by methods that read it; `ibd` only decides which
-    probands a method that needs IBD covers (snipar's sibships)."""
+    probands a method that needs IBD covers (snipar's sibships).
+
+    `plan.neff()` (or `plan_neff(plans)` for a list) tabulates the a-priori N_eff (tier A of
+    the N_eff design); a block method's expected theta_perp there needs `mean` (its
+    frequencies) unless the run is phased."""
     n_rows = fam.n_rows if n_rows is None else int(n_rows)
     probands = _proband_rows(targets, fam, n_rows)
     casc = resolve(method)
     ctx = Context(fam, probands, mean, n_rows, None, dict(options or {}), ibd)
     items = _build_plans(casc, ctx, probands, lambda *a: None)[0]
     plans = [p for _, _, p in items]
+    # what plan.neff() needs for a block method's expected theta_perp (`_neff_stage`)
+    freq = getattr(mean, 'freq', None)
+    for mth, _, p in items:
+        if p.kind == 'block':
+            p._neff_ctx = (mth, fam, freq)
     if isinstance(casc, Cascade):
         return plans
     if not plans:
@@ -488,7 +584,8 @@ def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None, ibd
 def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, freq_rows=None,
            sites=None, block_snps=None, out=None, dtype='float32', n_threads=1, log=None,
            ids=None, bim=None, ibd=None, phased=None, pcs=None, chrom=None, pos=None, cm=None,
-           kinship='expected', per_parent=False, betas=None, store=True, mean_options=None):
+           kinship='expected', per_parent=False, betas=None, store=True, mean_options=None,
+           neff=True, neff_snps=20000):
     """Impute the parental sums of probands from their family (design 10.1).
 
     geno      genotypes as in falconer.grm.build: a falconer.geno.Bed, a (packed, n) tuple,
@@ -537,6 +634,14 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
               result's `par_sum` is then a NaN placeholder and no fileset is written
     mean_options  dict of options of the PC mean (n_pcs, max_pcs, unrelated, missing, shrink,
               ...: MeanModel.pc) when it is built here
+    neff      True (default): the stage-5 N_eff (fam_impute/methods/neff.md): per SNP the
+              result's `neff_snp` (Theta, Omega_pp, Omega_pm, Omega_mm, n_covered), per proband
+              `theta_perp_emp` (the calibration statistic), `diagnostics['neff']` (the cohort
+              table of `result.neff()` and the calibration per method) and the headline log
+              lines.  False skips it
+    neff_snps the calibration statistic uses every k-th SNP of the run, k = ceil(m / neff_snps)
+              (default at most 20,000 SNPs: it decodes the probands' genotypes there); None
+              uses every SNP, 0 none
 
     Probands that no method covers get NaN and `source == ''`.  Returns a FamImputeResult."""
     t_start = time.time()
@@ -668,6 +773,22 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         if R_d[r] != R_s[r]:
             tid[R_d[r]] = '%s+%s' % (tid[R_s[r]], rule_label[r])
     pp = fam.parents_of(probands)
+
+    # stage-5 N_eff (`_neff_stage`): per-SNP Theta and Omega~, the probands' calibration sums
+    nacc = None
+    t_neff = 0.0
+    if neff:
+        rule_n = np.zeros(R_s.size)
+        if R_s.size:
+            r_of0 = rule_of_pair[pair_of]
+            rule_n = np.bincount(r_of0[r_of0 >= 0], minlength=R_s.size).astype(np.float64)
+        calib_k = (1 if neff_snps is None else
+                   (0 if int(neff_snps) <= 0 else max(1, -(-m // int(neff_snps)))))
+        nacc, fill_wtp, fill_wn, neff_lin = _neff_setup(
+            items, offsets, aux, aux_rel, fam, pp, target, status, theta_perp, tau2, t_total,
+            null_t, R_s, R_f, R_d, rule_n, m, calib_k)
+        neff_design = (mu.row_design(probands) if getattr(mu, 'kind', None) == 'pc'
+                       and hasattr(mu, 'row_design') else None)
 
     run_items = ([(mth, p, o) for (mth, _, p), o in zip(items, offsets)]
                  + [(mth, p, t_total + a0) for (mth, _, p), a0 in zip(aux, aux_rel)])
@@ -850,6 +971,8 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             Y[:, R_d] = np.where(nanm, Yf, Ys)
             hitf = nanm & ~np.isnan(Yf) & ~inv[:, None]
             fill_cnt += hitf.sum(axis=0)
+            if nacc is not None:
+                nacc.add_fill(a, hitf, fill_wtp, fill_wn)
             if fill_gv is not None and hitf.any():
                 w4 = 4.0 * mub * (1.0 - mub / 2.0)                    # 4 sigma^2 = 4 * 2p(1-p)
                 fill_gv += hitf.T.astype(np.float64) @ (gvacc.B[sl] ** 2 * w4[:, None])
@@ -860,6 +983,21 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
             if Mo is not None:
                 Mo[:, a + np.flatnonzero(inv)] = np.nan
                 Fa[:, a + np.flatnonzero(inv)] = np.nan
+        if nacc is not None:
+            tb = time.time()
+            sel = None
+            Gp = fq = None
+            if nacc.calib_k and n:
+                jj = a + np.arange(b)
+                sel = np.flatnonzero((jj % nacc.calib_k == 0) & ~inv)
+                if sel.size:
+                    Gp = np.empty((sel.size, n), dtype=np.float32)
+                    src.decode(probands, cols[sel], _fill.decode_luts(src, mub[sel], 'nan'), Gp,
+                               nt)
+                    fq = (mu.freq_block(neff_design, a + sel).T if neff_design is not None
+                          else mub[sel] / 2.0)
+            nacc.update(a, Y[:, :t_total], inv, Gp, fq, sel)
+            t_neff += time.time() - tb
         if gvacc is not None:
             gvacc.update(a, Y[:, :t_total])
         tb = time.time()
@@ -929,6 +1067,21 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     profile = _assemble_profile(fam, pp, target, items, offsets, aux, aux_rel, R_s, R_f, R_d,
                                 fill_cnt, n_valid, t_total, null_t, theta, theta_perp, tau2, mu,
                                 not isinstance(casc, Cascade))
+    neff_snp = theta_perp_emp = None
+    neff_notes = {}
+    if nacc is not None:
+        tb = time.time()
+        for mth, sel, p in items:
+            s = getattr(p, 'pcov_sums', None) if p.kind == 'block' else None
+            if s is not None and 'snp_theta' in s:
+                nacc.add_hook(s.pop('snp_theta'), s.pop('snp_n'))
+                s.pop('snp_w', None)
+                s.pop('snp_t2s', None)
+        from ._neff_stage import rep_status
+        neff_snp, theta_perp_emp, neff_notes = nacc.finish(
+            theta_perp, tau2, rep_status(target, status, t_total), neff_lin)
+        t_neff += time.time() - tb
+        timing['neff'] = t_neff
     wm = weights.pop() if len(weights) == 1 else None
     options = {'mean_model': mu.to_dict(), 'weights': wm, 'kinship': kinship, 'dtype': dtype,
                'block_snps': w, 'n_threads': nt, 'store': bool(store)}
@@ -950,8 +1103,15 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
         parent_status=status, mother_row=pp.mother_row, father_row=pp.father_row,
         source=source.astype(str), theta=theta, theta_perp=theta_perp, tau2=tau2,
         target_ids=tid.astype(str), pcov=pcov, n_rows=src.n, options=options,
-        target_mother=Mo, target_father=Fa, gv=gv, gv_var=gv_var, profile=profile)
+        target_mother=Mo, target_father=Fa, gv=gv, gv_var=gv_var, profile=profile,
+        neff_snp=neff_snp, theta_perp_emp=theta_perp_emp)
     res.messages, res.timing, res.diagnostics = msgs, timing, diag
+    if nacc is not None:
+        diag['neff'] = {'calibration_snps': int(nacc.n_calib_snps), 'notes': neff_notes}
+        tab = res.neff(log=say)
+        cal = res.calibration(log=say)
+        diag['neff']['table'] = tab.to_dict('records')
+        diag['neff']['calibration'] = None if cal is None else cal.to_dict('records')
     if out is not None and store:
         write_v1(res, str(out), bim=bim, ids=ids, skip_array=True)
         say('wrote fam_impute.v1 fileset %s.*' % out)

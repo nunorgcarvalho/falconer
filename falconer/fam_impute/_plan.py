@@ -160,6 +160,12 @@ class LinearPlan:
         s = slice(self.W.indptr[i], self.W.indptr[i + 1])
         return self.rows[self.W.indices[s]], self.W.data[s]
 
+    def neff(self, r=0.0, log=None):
+        """The a-priori cohort N_eff table of this plan (tier A of the N_eff design; see
+        `fam_impute.plan_neff`), as a pandas DataFrame; headline lines to `log`."""
+        from ._neff_stage import plan_table
+        return plan_table(self, r=r, log=log)
+
 
 @dataclass
 class BlockPlan:
@@ -226,6 +232,12 @@ class BlockPlan:
                        else np.asarray(self.source).astype(str).reshape(-1))
         if self.target_ids is not None:
             self.target_ids = np.asarray(self.target_ids).astype(str).reshape(-1)
+
+    def neff(self, r=0.0, log=None):
+        """The a-priori cohort N_eff table of this plan (tier A of the N_eff design; see
+        `fam_impute.plan_neff`), as a pandas DataFrame; headline lines to `log`."""
+        from ._neff_stage import plan_table
+        return plan_table(self, r=r, log=log)
 
 
 # ---- moments of the mean parent --------------------------------------------------------------

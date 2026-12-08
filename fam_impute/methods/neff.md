@@ -48,6 +48,58 @@ $\big((\hat S-4f)-(g-2f)\big)^2/V$; under calibration it equals the reported $\t
 `calibration` compares the two per method or configuration and flags a ratio off by more than
 5%. A gap means bias, not information.
 
+## In the pipeline: the plan and stage 5
+
+The stages call these functions; nothing below adds a formula.
+
+**Before genotypes (tier A).** `plan.neff()` on a `LinearPlan` or `BlockPlan`, or
+`fam_impute.plan_neff(plans)` for a cascade's list, gives the cohort table from each target's
+$\theta^\perp$: the closed form of a linear plan, and for a block method its expected value
+(the information profile's theory, [profile.md](profile.md)), which needs the frequencies
+(`fam_impute.plan(..., mean=MeanModel.given(...))`) unless the input is phased.
+
+**After imputation (tier B), `impute(..., neff=True)`, the default.**
+- `result.neff_snp`: per SNP, $\Theta_j=\sum_i\theta^\perp_{ij}$ over the probands imputed at
+  $j$, the summed $\tilde\Omega_j$ (`Omega_pp`, `Omega_pm`, `Omega_mm`, paternal first) and
+  `n_covered`. A linear target's $\theta^\perp$ is its plan value wherever it is imputed. A
+  block method with posterior variances (snipar, snipar_lin) reports each cell's own value
+  (IBD state and frequency), so $\Theta_j$ follows them. Cells a cascade's fallback filled take
+  the fallback's value. Missing calls of a linear target's relatives are not modeled per SNP.
+- `result.theta_perp_emp`: per proband, the calibration statistic (`theta_perp_empirical`)
+  over every $k$-th SNP, $k=\lceil m/$`neff_snps`$\rceil$ (at most 20,000 SNPs by default; it
+  decodes the probands' genotypes there). Under a PC mean it centers each proband at its own
+  frequency.
+- `result.neff(r=0)`: the cohort table (`neff_table`; columns estimator, target, N, Theta, neff,
+  neff_per_proband, neff_tan, r, estimable, exact). For pooled Model 1 (and Model 2), it adds the
+  median and harmonic mean over SNPs of the per-SNP value (`neff_median`, `neff_harmonic`,
+  `n_snps`). Families are the targets: sibs sharing an imputation are one family.
+- `result.calibration()`: `calibration` per method (`source`) and over all, with the realized
+  pooled direct N_eff that the empirical $\Theta$ implies (`neff_emp`). A method off by more
+  than 5% is flagged.
+- `frame()` and `probands.tsv` gain `nu_direct` ($\nu_i$) and `theta_perp_emp`. The fileset
+  gains `prefix.neff_snp.npy`, a structured array with the five per-SNP fields.
+  `diagnostics['neff']` holds the table, the calibration and the number of calibration SNPs.
+- Log lines, one per point, e.g.:
+  `after imputation: N_eff (trio units) direct 240 NTC 185 population 340; per proband 0.704
+  (pooled Model 1, r = 0; Tan et al. units: direct 120)`, then $\Theta$ with the stratified,
+  Model 2 and RDR $v_p$ values, the per-SNP median and harmonic mean, and
+  `calibration (empirical / reported theta_perp, ...): snipar 1.001; all 1.001`.
+
+Conventions:
+- A proband with $\theta^\perp<0$ (`af_*`) is left out, with a logged count. So is one with
+  no $\theta^\perp$.
+- A target the design does not identify has N_eff 0 and `estimable` False.
+- **Model 2 needs the per-parent covariance, which fam_impute does not report.** It reports
+  the mean parent's posterior variance per target. $\tilde P$ is set only where the result
+  defines the per-parent imputations:
+  - a genotyped parent passed through has variance 0, so the other parent carries $4\tau^2$;
+  - with no parent passed through, a method that gives only the sum splits it equally,
+    $\tilde\Omega=\tfrac14\theta^\perp J$, so only $\alpha_p+\alpha_m$ and $\delta$ are
+    identified;
+  - a block method with no genotyped parent leaves it unknown, and the Model 2 rows are left
+    out with a log line.
+- Every output is identical across `block_snps` and `n_threads`.
+
 ## Assumptions
 
 - (C1) calibration: each imputation is a conditional expectation given the data it uses;

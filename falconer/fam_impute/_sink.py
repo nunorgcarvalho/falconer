@@ -18,9 +18,12 @@ Dtypes.
     prefix.probands.tsv   FID IID target mother_iid father_iid status_mother status_father
                           oriented source theta theta_perp tau2 row, then the information
                           profile (theta_perp_from tp_nuclear tp_relatives tp_deg2 tp_deg3
-                          tp_deg4 mean_model mean_weight)   (one row per proband;
+                          tp_deg4 mean_model mean_weight), then nu_direct and, when the run
+                          computed it, theta_perp_emp (the stage-5 N_eff; one row per proband;
                           `row` is the genotype row the run used, an addition at the end;
                           mother_iid / father_iid are '0' when the parent is not genotyped)
+    prefix.neff_snp.npy   (m,) structured float64 array with fields Theta, Omega_pp, Omega_pm,
+                          Omega_mm, n_covered: the stage-5 N_eff sums per SNP (when computed)
     prefix.targets.tsv    target target_id n_probands
     prefix.json           the manifest: format, method, weights, mean_model, kinship, scale,
                           dtype, fixed_point_scale and missing_code (uint16 only),
@@ -201,7 +204,17 @@ def write_v1(result, prefix, bim=None, ids=None, manifest=None, skip_array=False
         for c in ('theta_perp_from', 'mean_model'):
             prof[c] = np.where(prof[c] == '', 'NA', prof[c])
         cols.update(prof)
+    from ._neff_stage import nu_direct, NEFF_SNP_FIELDS
+    cols['nu_direct'] = nu_direct(result.theta_perp[result.target])
+    if getattr(result, 'theta_perp_emp', None) is not None:
+        cols['theta_perp_emp'] = result.theta_perp_emp
     pd.DataFrame(cols).to_csv(prefix + '.probands.tsv', sep='\t', index=False, na_rep='NA')
+    snp = getattr(result, 'neff_snp', None)
+    if snp is not None:
+        rec = np.zeros(result.m, dtype=[(k, '<f8') for k in NEFF_SNP_FIELDS])
+        for k in NEFF_SNP_FIELDS:
+            rec[k] = snp[k]
+        np.save(prefix + '.neff_snp.npy', rec)
     tid = result.target_ids
     t = result.n_targets
     pd.DataFrame({
@@ -313,6 +326,11 @@ def read_v1(prefix, fam=None, mmap=True):
             else:
                 pc[c] = perT(c)
         profile = InfoProfile.from_columns(pc, t)
+    emp = pr['theta_perp_emp'].to_numpy(dtype=np.float64) if 'theta_perp_emp' in pr else None
+    neff_snp = None
+    if os.path.exists(prefix + '.neff_snp.npy'):
+        rec = np.load(prefix + '.neff_snp.npy')
+        neff_snp = {k: np.asarray(rec[k], dtype=np.float64) for k in rec.dtype.names}
     res = FamImputeResult(
         method=man['method'], individuals=rows, sites=np.arange(int(man['n_snps'])),
         target=pr['target'].to_numpy(dtype=np.int64), target_par_sum=view,
@@ -320,7 +338,7 @@ def read_v1(prefix, fam=None, mmap=True):
         mother_row=mrow, father_row=frow, source=sources,
         theta=perT('theta'), theta_perp=perT('theta_perp'), tau2=perT('tau2'),
         target_ids=tg['target_id'].to_numpy(), oriented=pr['oriented'].to_numpy(dtype=bool), n_rows=n_rows,
-        profile=profile,
+        profile=profile, theta_perp_emp=emp, neff_snp=neff_snp,
         options=dict(man.get('options', {}), dtype=man['dtype'], weights=man.get('weights'),
                      mean_model=man.get('mean_model'), kinship=man.get('kinship')))
     res.diagnostics = {'bim': bim, 'source_bim_sha1': man.get('source_bim_sha1')}

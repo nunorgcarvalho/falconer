@@ -40,6 +40,7 @@ import argparse
 import importlib.util
 import json
 import os
+import signal
 import sys
 import time
 
@@ -228,8 +229,45 @@ def kinship_report(pop_key, rows):
                  100 * (per > 0).mean(), np.median(per), np.percentile(per, 90), per.max()))
 
 
+class _ChromTimeout(Exception):
+    pass
+
+
+def _on_alarm(signum, frame):
+    raise _ChromTimeout()
+
+
+def _traced(fam, c, segs, maps, labels, ids, opts, truth, mask, chrom_seconds):
+    """trace_couple on couple `c`; with `chrom_seconds`, one chromosome per call (the same
+    result under fallback_scope='chromosome') with that wall-time cap on each.  Returns the
+    CoupleTraces and the chromosomes that hit the cap."""
+    kw = dict(ids=ids, degree=3, fallback_degree=2, fallback_scope='chromosome', opts=opts,
+              configs=truth, mask_outside=mask)
+    if not chrom_seconds:
+        ct = trace_couple(fam, c, segs, maps, labels, **kw)
+        return ([] if ct is None else [ct]), []
+    cts, timed_out = [], []
+    old = signal.signal(signal.SIGALRM, _on_alarm)
+    try:
+        for ch in maps.chroms:
+            signal.setitimer(signal.ITIMER_REAL, float(chrom_seconds))
+            try:
+                ct = trace_couple(fam, c, segs, maps, labels, chroms=[ch], **kw)
+            except _ChromTimeout:
+                timed_out.append(str(ch))
+                continue
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            if ct is None:
+                return [], []
+            cts.append(ct)
+    finally:
+        signal.signal(signal.SIGALRM, old)
+    return cts, timed_out
+
+
 def run(pop_key, preset, size, seed, n_couples, opts, log, budget=None, truth=False,
-        n_stitch=40, stitch_only=False):
+        n_stitch=40, stitch_only=False, chrom_seconds=None, on_couple=None):
     t0 = time.time()
     pop, gm, fam, ids, gen, tab, maps, names, glob = setup(pop_key, size, seed)
     if preset == 'phased' and not truth:
@@ -261,30 +299,36 @@ def run(pop_key, preset, size, seed, n_couples, opts, log, budget=None, truth=Fa
             continue
         for mask in (False, True):
             tc = time.time()
-            ct = trace_couple(fam, c, segs, maps, labels, ids=ids, degree=3, fallback_degree=2,
-                              fallback_scope='chromosome', opts=opts, configs=truth,
-                              mask_outside=mask)
-            if ct is None:
+            cts, timed_out = _traced(fam, c, segs, maps, labels, ids, opts, truth, mask,
+                                     chrom_seconds)
+            if not cts and not timed_out:
                 break
-            for ch, r in ct.chroms.items():
-                d = r.diagnostics
-                cls = []
-                if d.get('skipped_pairs'):
-                    w = T.couple_window(fam, c, r.degree)
-                    for _, _, prs in d['skipped_pairs']:
-                        cls.append([_pair_class(fam, w, ids, a, b) for a, b in prs])
-                rows.append(dict(couple=int(c), mask=mask, chrom=ch, degree=int(r.degree),
-                                 status=r.status, first=r.first_reason,
-                                 discarded=float(d.get('discarded', np.nan)),
-                                 max_live=int(d.get('max_live', -1)),
-                                 steps=int(d.get('steps', -1)),
-                                 restarts=int(d.get('restarts', 0)), B=int(d.get('B', -1)),
-                                 pairs=int(d.get('pairs', 0)),
-                                 pairs_unc=int(d.get('pairs_unconstrained', 0)),
-                                 skipped_cm=float(d.get('skipped_cm', 0.0)),
-                                 n_skipped=len(d.get('skipped', [])),
-                                 length=float(maps.length(ch)), culprits=cls,
-                                 seconds=float(r.seconds)))
+            for ch in timed_out:
+                rows.append(dict(couple=int(c), mask=mask, chrom=ch, degree=-1,
+                                 status='timeout', first=None, discarded=np.nan, max_live=-1,
+                                 steps=-1, restarts=0, B=-1, pairs=0, pairs_unc=0,
+                                 skipped_cm=0.0, n_skipped=0, length=float(maps.length(ch)),
+                                 culprits=[], seconds=float(chrom_seconds)))
+            for ct in cts:
+                for ch, r in ct.chroms.items():
+                    d = r.diagnostics
+                    cls = []
+                    if d.get('skipped_pairs'):
+                        w = T.couple_window(fam, c, r.degree)
+                        for _, _, prs in d['skipped_pairs']:
+                            cls.append([_pair_class(fam, w, ids, a, b) for a, b in prs])
+                    rows.append(dict(couple=int(c), mask=mask, chrom=ch, degree=int(r.degree),
+                                     status=r.status, first=r.first_reason,
+                                     discarded=float(d.get('discarded', np.nan)),
+                                     max_live=int(d.get('max_live', -1)),
+                                     steps=int(d.get('steps', -1)),
+                                     restarts=int(d.get('restarts', 0)), B=int(d.get('B', -1)),
+                                     pairs=int(d.get('pairs', 0)),
+                                     pairs_unc=int(d.get('pairs_unconstrained', 0)),
+                                     skipped_cm=float(d.get('skipped_cm', 0.0)),
+                                     n_skipped=len(d.get('skipped', [])),
+                                     length=float(maps.length(ch)), culprits=cls,
+                                     seconds=float(r.seconds)))
             rows[-1]['couple_seconds'] = time.time() - tc
             if mask and sum(1 for x in stitch if x['masked']) < n_stitch:
                 ts = time.time()
@@ -294,9 +338,15 @@ def run(pop_key, preset, size, seed, n_couples, opts, log, budget=None, truth=Fa
                     stt['seconds'] = time.time() - ts
                     stitch.append(stt)
             if truth:
-                for tw, sq, mx, act in th._truth_weights(pop, gm, fam, ids, ct, labels, names,
-                                                         segs=segs, glob=glob):
-                    sites.append((int(c), int(mask), tw, sq, mx, int(act)))
+                for ct in cts:
+                    for tw, sq, mx, act in th._truth_weights(pop, gm, fam, ids, ct, labels,
+                                                             names, segs=segs, glob=glob):
+                        sites.append((int(c), int(mask), tw, sq, mx, int(act)))
+        if on_couple is not None:
+            on_couple(dict(pop=pop_key, preset=preset, size=size, seed=seed,
+                           n_candidates=len(ok), rows=rows, sites=sites, stitch=stitch,
+                           opts=dict(max_live=opts.max_live, max_steps=opts.max_steps,
+                                     prune=opts.prune)))
     log('  %d couple-chromosome runs in %.0f s' % (len(rows), time.time() - t1))
     return dict(pop=pop_key, preset=preset, size=size, seed=seed, n_candidates=len(ok),
                 rows=rows, sites=sites, stitch=stitch,
@@ -337,7 +387,8 @@ def summarize(runs):
                 continue
             couples = sorted({r['couple'] for r in rows})
             fb = np.array([r['first'] is not None for r in rows])
-            failed = np.array([r['status'] != 'ok' for r in rows])
+            failed = np.array([r['status'] not in ('ok', 'timeout') for r in rows])
+            timeout = np.array([r['status'] == 'timeout' for r in rows])
             by_c = {c: any(r['first'] is not None for r in rows if r['couple'] == c)
                     for c in couples}
             ok = [r for r in rows if r['status'] == 'ok']
@@ -374,7 +425,8 @@ def summarize(runs):
             out.append(dict(pop=R['pop'], preset=R['preset'], mask=mask, couples=len(couples),
                             chroms=len(rows), fallback_chrom=float(fb.mean()),
                             fallback_couple=float(np.mean(list(by_c.values()))),
-                            failed=float(failed.mean()), why=why,
+                            failed=float(failed.mean()), timeout=float(timeout.mean()),
+                            why=why,
                             disc_mean=float(disc.mean()) if disc.size else np.nan,
                             disc_p99=_pct(disc, 99),
                             disc_max=float(disc.max()) if disc.size else np.nan,
@@ -474,6 +526,8 @@ def main(argv=None):
                     help='only the stitching sizes (no traces)')
     ap.add_argument('--stitch-couples', type=int, default=40,
                     help='couples with masked pairs whose stitched window is traced')
+    ap.add_argument('--chrom-seconds', type=float, default=None,
+                    help='wall-time cap per couple-chromosome trace (status timeout)')
     ap.add_argument('--out')
     ap.add_argument('--report')
     ap.add_argument('--kinship-only', action='store_true',
@@ -492,8 +546,16 @@ def main(argv=None):
     def log(*x):
         print(*x, flush=True)
     opts = ChainOptions(max_live=a.max_live, max_steps=a.max_steps, prune=a.prune)
+    def checkpoint(R):
+        # summary after each couple, so a run cut short still leaves its results
+        if a.out:
+            with open(a.out + '.partial', 'w') as f:
+                json.dump(dict(runs=[R]), f)
+            with open(a.out + '.summary.jsonl', 'w') as f:
+                for r in summarize([R]):
+                    f.write(json.dumps(r) + '\n')
     R = run(a.pop, a.preset, a.size, a.seed, a.couples, opts, log, a.budget, a.truth,
-            a.stitch_couples, a.stitch_only)
+            a.stitch_couples, a.stitch_only, a.chrom_seconds, checkpoint)
     if a.out:
         with open(a.out, 'w') as f:
             json.dump(dict(runs=[R]), f)

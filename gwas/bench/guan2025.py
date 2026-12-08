@@ -37,6 +37,9 @@ parents from:
                   from the simulator's haplotype origins (`phased_oracle`; fam_impute's phased
                   snipar matches haplotypes in windows, which unlinked sites do not have)
     snipar_lin    'snipar_lin' (the exact Mendelian peeling prior from relatives, D-0074)
+                  (neither covers a proband with both parents genotyped: in 'ped', 'young'
+                  leaves the children of trios out and 'unified' fills their parents with
+                  g/2 + f; 'guan' and 'best' observe them)
     guan          'ped' only: observed, snipar (first-degree relatives only) and linear for the
                   rest: what Guan et al. recommend
     best          'ped' only: falconer's default cascade (observed, snipar_lin, glaive, ...,

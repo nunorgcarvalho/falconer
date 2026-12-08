@@ -126,9 +126,12 @@ NaN ('population' has only neff_pop; 'sib_difference', 'nt' and 'robust' only ne
 `neff=` takes another function of the result.
 
 The prediction (tiers A/B of the note) is `neff.neff_direct` (pooled Model 1, or Model 2 with
-Omega~) over the analyzed rows' sibships (the GLS groups; a sibship enters with its members' mean
-theta_perp) at the fitted sibling residual correlation r = sigma2_s / (sigma2_s + sigma2_e), so it
-predicts this fit's standard errors; the design value at r = 0 (the phenotype-free headline,
+Omega~) over the analyzed rows' sibships (the GLS groups; a sibship enters with the mean
+theta_perp of its members that share an imputation, and, for 'unified', its unrelated members at
+theta_perp 0, filled with g/2 + f or a linear source, as members with their own fill: `n_own`,
+since such fills differ between sibs and leave no within-family information) at the fitted
+sibling residual correlation r = sigma2_s / (sigma2_s + sigma2_e), so it predicts this fit's
+standard errors; the design value at r = 0 (the phenotype-free headline,
 D-0084 choice 3) is in `diagnostics['neff']`.  Per row, theta_perp comes from `theta_perp=`
 ((n,), or (n, m) for per-SNP values such as snipar's IBD-dependent ones; then exact per SNP
 through the affine dependence of the information on theta_perp) and, for Model 2, Omega~ from
@@ -388,21 +391,18 @@ def _default_omega(st):
     return out
 
 
-def _family_mean(A, starts):
-    sizes = np.diff(starts)
-    return np.add.reduceat(A, starts[:-1], axis=0) / (sizes[:, None] if A.ndim == 2 else sizes)
-
-
-def _pred_m1_per_snp(tp_f, sizes, r):
+def _pred_m1_per_snp(tp_f, sizes, r, own_f=None):
     """Pooled Model 1 a-priori N_eff per SNP from per-family theta_perp (F, m) at sibling
-    residual correlation r: the expected GLS information of `neff.neff_direct` (model 'm1'),
-    which is affine in theta_perp, summed per SNP.  Returns dict delta, alpha, beta (m,)."""
+    residual correlation r: the expected GLS information of `neff.neff_direct` (model 'm1',
+    with `n_own` = own_f), which is affine in theta_perp, summed per SNP.  Returns dict delta,
+    alpha, beta (m,)."""
     from .fam_impute import neff as _neff
     n = sizes.astype(np.float64)
-    s_all, s_d = _neff._sib_weights(n, r)
-    A = float(np.sum(0.5 * (s_all + s_d)))
-    B = float(np.sum(s_all))
-    E22 = B + s_all @ tp_f
+    one = np.ones(n.size)
+    E0 = _neff._family_info(0.0 * one, None, n, one, one, r, 'm1', own_f)
+    dE = _neff._family_info(one, None, n, one, one, r, 'm1', own_f) - E0
+    E = E0.sum(0)[None] + np.einsum('fj,fab->jab', tp_f, dE)
+    A, B, E22 = E[:, 0, 0], E[:, 0, 1], E[:, 1, 1]
     det = A * E22 - B * B
     with np.errstate(divide='ignore', invalid='ignore'):
         est = det > 1e-9 * A * np.maximum(E22, 1e-300)
@@ -412,7 +412,8 @@ def _pred_m1_per_snp(tp_f, sizes, r):
     return out
 
 
-def _neff_columns(res, *, starts, sizes, st_rows, tp_rows, om_rows, per_parent, y_rows, say):
+def _neff_columns(res, *, starts, sizes, st_rows, tp_rows, om_rows, per_parent, y_rows, say,
+                  rel_rows=None):
     """Fill res.neff_dir, neff_ntc, neff_pop, neff_dir_pred, neff_dir_tan and
     res.diagnostics['neff'], and log the N_eff line and the predicted-vs-realized check."""
     from .fam_impute import neff as _neff
@@ -468,19 +469,35 @@ def _neff_columns(res, *, starts, sizes, st_rows, tp_rows, om_rows, per_parent, 
                    'the individual, condition C2; e.g. af_* methods)' % n_neg)
         else:
             tp = np.clip(tp, 0.0, None)
-            tp_f = _family_mean(tp, starts)
+            # rows carrying their own linear fill (not related, theta_perp 0: g/2 + f per parent,
+            # or a linear source such as uaf_pop) do not share the sibship's imputation
+            own = np.zeros(tp_row_mean.size, dtype=bool)
+            if rel_rows is not None and design == 'unified':
+                own = ~np.asarray(rel_rows, dtype=bool) & (np.abs(tp_row_mean) <= 1e-12)
+            own_f = np.add.reduceat(own.astype(np.float64), starts[:-1])
+            k_f = sizes - own_f
+            shared = ~own if tp.ndim == 1 else ~own[:, None]
+            with np.errstate(invalid='ignore', divide='ignore'):
+                tp_f = np.add.reduceat(np.where(shared, tp, 0.0), starts[:-1], axis=0) / \
+                    (np.maximum(k_f, 1.0) if tp.ndim == 1 else np.maximum(k_f, 1.0)[:, None])
             tpm_f = tp_f if tp_f.ndim == 1 else np.mean(tp_f, axis=1)
-            spread = np.maximum.reduceat(tp_row_mean, starts[:-1]) - \
-                np.minimum.reduceat(tp_row_mean, starts[:-1])
-            n_mixed = int(np.sum(spread > 1e-6))
+            spread = np.maximum.reduceat(np.where(own, -np.inf, tp_row_mean), starts[:-1]) - \
+                np.minimum.reduceat(np.where(own, np.inf, tp_row_mean), starts[:-1])
+            n_mixed = int(np.sum((k_f >= 2) & (spread > 1e-6)))
             if n_mixed:
                 say('N_eff prediction: %d sibships whose members differ in theta_perp enter with '
                     'their mean (neff_direct models a sibship as sharing one imputation)' % n_mixed)
+            n_own_sib = int(np.sum((own_f > 0) & (sizes >= 2)))
+            if n_own_sib:
+                say('N_eff prediction: %d sibships of 2+ have members with their own linear fill '
+                    '(g/2 + f, not shared; %d of them also have members with a shared imputation)'
+                    % (n_own_sib, int(np.sum((own_f > 0) & (k_f > 0) & (sizes >= 2)))))
+            own_arg = own_f if own.any() else None
             if res.parsum:
-                d = _neff.neff_direct(tpm_f, family_size=sizes, r=r, model='m1')
-                d0 = _neff.neff_direct(tpm_f, family_size=sizes, r=0.0, model='m1')
+                d = _neff.neff_direct(tpm_f, family_size=sizes, r=r, model='m1', n_own=own_arg)
+                d0 = _neff.neff_direct(tpm_f, family_size=sizes, r=0.0, model='m1', n_own=own_arg)
                 if tp_f.ndim == 2:
-                    pred = _pred_m1_per_snp(tp_f, sizes, r)['delta']
+                    pred = _pred_m1_per_snp(tp_f, sizes, r, own_arg)['delta']
                 else:
                     pred = np.full(m, d['delta'])
             else:
@@ -493,9 +510,12 @@ def _neff_columns(res, *, starts, sizes, st_rows, tp_rows, om_rows, per_parent, 
                            % int(np.sum(~np.isfinite(om).all(axis=1))))
                     d = d0 = None
                 else:
-                    om_f = _family_mean(om, starts)
-                    d = _neff.neff_direct(omega=om_f, family_size=sizes, r=r, model='m2')
-                    d0 = _neff.neff_direct(omega=om_f, family_size=sizes, r=0.0, model='m2')
+                    om_f = np.add.reduceat(np.where(own[:, None], 0.0, om), starts[:-1], axis=0) \
+                        / np.maximum(k_f, 1.0)[:, None]
+                    d = _neff.neff_direct(omega=om_f, family_size=sizes, r=r, model='m2',
+                                          n_own=own_arg)
+                    d0 = _neff.neff_direct(omega=om_f, family_size=sizes, r=0.0, model='m2',
+                                           n_own=own_arg)
                     pred = np.full(m, d['delta'])
                     diag['m2_estimable'] = bool(d['estimable']['delta'])
                     if not d['estimable']['delta']:
@@ -1154,7 +1174,7 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
     _neff_columns(res, starts=starts, sizes=sizes, st_rows=st[rows],
                   tp_rows=None if tp_in is None else tp_in[rows],
                   om_rows=None if om_in is None else om_in[rows], per_parent=per_parent,
-                  y_rows=y[rows], say=say)
+                  y_rows=y[rows], say=say, rel_rows=rel[rows])
     if nbg is not None:
         tot = nbg.mean(axis=0)
         say('mean individuals per SNP by NT group: ' +

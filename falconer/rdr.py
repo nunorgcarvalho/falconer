@@ -81,7 +81,8 @@ and `v_direct` $= v_o +$ `pc_direct`, `v_nondirect` $= v_p + v_{op} +$ `pc_var`.
 the `pc_var` of a fit with all the columns as `pcs`.  `pc_direct` is the variance of the direct
 effects along the probands' PCs beyond what $v_oR_{oo}$ predicts there (selection, say); the
 cross term between the parental and the probands' parts goes with the non-direct side, as
-$v_{op}$ does.  It is estimated from the segregation variance of the PC positions alone, so it is
+$v_{op}$ does.  `pc_parental` (the parental PCs alone) and `pc_cross` (the cross term) split
+`pc_var`, so that another attribution of the cross term is a relabeling.  It is estimated from the segregation variance of the PC positions alone, so it is
 noisy where that is small (discrete demes; few PCs that vary within families).  With imputed
 parents the gap $D - C$ also holds the imputation error, which follows ancestry under a pooled
 mean: then $\gamma$ is no longer purely direct.
@@ -134,6 +135,9 @@ class RDRResult(Result):
         pc_direct                 with direct_pcs: the variance along the probands' own PCs
                                   given the parental ones, beyond what the fit predicts
                                   (0 without direct_pcs)
+        pc_parental, pc_cross     with direct_pcs: pc_var split into the parental PCs alone
+                                  and the cross term between the two sets (pc_var = their sum),
+                                  so that the cross term can be moved to the direct side
         var[<grm>], var_e         every variance component of the underlying fit
         h2_direct, h2_nondirect   shares of the total (sum of the variance components + pc_var);
                                   no standard error
@@ -155,6 +159,8 @@ class RDRResult(Result):
     pc_direct: float = 0.0              # direct variance along the probands' PCs given the
     pc_direct_se: float = 0.0           # parental ones (direct_pcs only; else 0)
     n_direct_pcs: int = 0
+    pc_parental: float = 0.0            # pc_var split (direct_pcs only): the parental PCs alone,
+    pc_cross: float = 0.0               # and the parental-by-proband cross term (else pc_var, 0)
     var: np.ndarray = None                    # (K + 1,) the variance components (GRMs, then var_e)
     var_se: np.ndarray = None
     total: float = np.nan
@@ -171,6 +177,8 @@ class RDRResult(Result):
         yield 'pc_var', None, (), self.pc_var, self.pc_var_se
         yield 'pc_var_raw', None, (), self.pc_var_raw, np.nan
         yield 'pc_direct', None, (), self.pc_direct, self.pc_direct_se
+        yield 'pc_parental', None, (), self.pc_parental, np.nan
+        yield 'pc_cross', None, (), self.pc_cross, np.nan
         for i, nm in enumerate(self.components):
             yield 'var', nm, (), self.var[i], self.var_se[i]
         yield 'var_e', None, (), self.var[-1], self.var_se[-1]
@@ -352,6 +360,7 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, method='reml', pc_effect=
     k = 0 if Ck is None else Ck.shape[1]
     l_ = 0 if Dk is None else Dk.shape[1]
     pc_dir = pc_dir_se = 0.0
+    pc_par = pc_x = None
     fitter = greml.fit if method == 'reml' else he.fit
     pc_beta = pc_beta_cov = None
     raw = np.nan
@@ -410,6 +419,9 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, method='reml', pc_effect=
                 Md = np.where(np.outer(dsel, dsel), Sx, 0.0)
                 pc_dir, pc_dir_se = _quad_variance(Md, pc_beta, pc_beta_cov)
                 pc, pc_se = _quad_variance(Sx - Md, pc_beta, pc_beta_cov)
+                Mp = np.where(np.outer(~dsel, ~dsel), Sx, 0.0)
+                pc_par = _quad_variance(Mp, pc_beta, pc_beta_cov)[0]
+                pc_x = pc - pc_par
                 say('direct PCs: %d of %d PC columns are the probands\' own; pc_direct %.5g '
                     '(se %.3g)' % (int(dsel.sum()), len(cols), pc_dir, pc_dir_se))
         v_nd_par = float(var[nondirect].sum())
@@ -423,7 +435,9 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, method='reml', pc_effect=
                     nondirect=[comps[i] for i in nondirect], n=int(n), n_pcs=int(k), v_direct=v_d,
                     v_direct_se=v_d_se, v_nondirect=v_nd, v_nondirect_se=v_nd_se, pc_var=float(pc),
                     pc_var_se=float(pc_se), pc_var_raw=float(raw), pc_direct=float(pc_dir),
-                    pc_direct_se=float(pc_dir_se), n_direct_pcs=int(l_), var=var_out, var_se=se_out, total=total,
+                    pc_direct_se=float(pc_dir_se),
+                    pc_parental=float(pc if pc_par is None else pc_par),
+                    pc_cross=float(0.0 if pc_x is None else pc_x), n_direct_pcs=int(l_), var=var_out, var_se=se_out, total=total,
                     fit=r, pc_beta=pc_beta, pc_beta_cov=pc_beta_cov, individuals=used, messages=msgs,
                     diagnostics=dict(r.diagnostics))
     say('RDR (%s, PCs %s, k = %d, direct PCs %d): v_direct %.5g (se %.3g), v_nondirect %.5g (se %.3g), pc_var %.5g '

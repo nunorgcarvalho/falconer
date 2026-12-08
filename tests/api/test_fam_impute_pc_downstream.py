@@ -103,6 +103,8 @@ def test_pc_parts_match_rdr_fit():
         np.testing.assert_allclose(r.var, th, rtol=1e-6, atol=1e-8)
         assert abs(PV['dir'][0] - r.pc_direct) < 1e-8 and abs(PV['nd'][0] - r.pc_var) < 1e-8, covar
         assert abs(PV['tot'][0] - PV['dir'][0] - PV['nd'][0]) < 1e-10
+        assert abs(PV['par'][0] + PV['cross'][0] - PV['nd'][0]) < 1e-10
+        assert abs(PV['par'][0] - r.pc_parental) < 1e-8 and abs(PV['cross'][0] - r.pc_cross) < 1e-8
         assert abs(RAW[0] - r.pc_var_raw) < 1e-8
         # the expected form at Sigma = y y'
         LSL = np.outer(Lt.T @ y, Lt.T @ y)

@@ -183,7 +183,8 @@ def _pc_terms(C, isdir, KK):
     Cc = C - C.mean(axis=0)
     Sx = Cc.T @ Cc / n
     Md = np.where(np.outer(isdir, isdir), Sx, 0.0)
-    Ms = {'tot': Sx, 'dir': Md, 'nd': Sx - Md}
+    Mp = np.where(np.outer(~isdir, ~isdir), Sx, 0.0) if isdir.any() else Sx
+    Ms = {'tot': Sx, 'dir': Md, 'nd': Sx - Md, 'par': Mp, 'cross': Sx - Md - Mp}
     LL = Lt.T @ Lt
     tK = [Lt.T @ (K @ Lt) for K in KK] + [LL]
     trK = {k_: np.array([np.trace(M_ @ T_) for T_ in tK]) for k_, M_ in Ms.items()}
@@ -200,13 +201,17 @@ def _pc_draws(Lt, Sx, Ms, trK, Y, TH):
 
 def _emit_pc(emit, lab, fit, covar, ph, est, d, th, pv, raw, th_lab):
     """The components and the PC variances of one fit: pc_var (the non-direct part of the PC
-    variance), pc_direct (the probands' own PCs of 'both'), their total, and the direct and
+    variance), pc_direct (the probands' own PCs of 'both'), their total, the split of pc_var into
+    the parental PCs alone (pc_parental) and the cross term (pc_cross), and the direct and
     non-direct totals."""
     for j, c in enumerate(COMPS):
         emit(lab, fit, covar, ph, est, d, c, th[j], min_tp=th_lab)
     emit(lab, fit, covar, ph, est, d, 'pc_var', pv['nd'], min_tp=th_lab)
     emit(lab, fit, covar, ph, est, d, 'pc_direct', pv['dir'], min_tp=th_lab)
     emit(lab, fit, covar, ph, est, d, 'pc_var_total', pv['tot'], min_tp=th_lab)
+    if 'par' in pv:
+        emit(lab, fit, covar, ph, est, d, 'pc_parental', pv['par'], min_tp=th_lab)
+        emit(lab, fit, covar, ph, est, d, 'pc_cross', pv['cross'], min_tp=th_lab)
     emit(lab, fit, covar, ph, est, d, 'pc_var_raw', raw, min_tp=th_lab)
     emit(lab, fit, covar, ph, est, d, 'nondirect', th[1] + th[2] + pv['nd'], min_tp=th_lab)
     emit(lab, fit, covar, ph, est, d, 'direct', th[0] + pv['dir'], min_tp=th_lab)
@@ -305,6 +310,13 @@ def _reml(a, lab, fit, covar, th_lab, KK, sub_loc, C_all, isdir, Y, idx, D, emit
                     raw = float(b_ @ Sk @ b_)
                     pdir, pdirse = _quad_variance(Md, b_, Sb_) if Md.any() else (0.0, 0.0)
                     pcv, pcse = _quad_variance(Sk - Md, b_, Sb_)
+                    if Md.any():
+                        Mp = np.where(np.outer(~isdir[cols], ~isdir[cols]), Sk, 0.0)
+                        ppar = _quad_variance(Mp, b_, Sb_)[0]
+                    else:
+                        ppar = pcv
+                    emit(lab, fit, covar, ph, 'reml', d, 'pc_parental', ppar, min_tp=th_lab)
+                    emit(lab, fit, covar, ph, 'reml', d, 'pc_cross', pcv - ppar, min_tp=th_lab)
                     # the OLS total at REML's covariance (what HE's pc_var computes)
                     VA = v[3] * np.column_stack([np.ones(len(sub_loc)), Cs])
                     for c_ in range(3):
@@ -682,7 +694,7 @@ def run(a):
                         for j, c in enumerate(COMPS):
                             emit(lab, fit, covar, ph, 'he_exp', -1, c, th[j], min_tp=th_lab)
                         if C is None:
-                            pv = dict(tot=0.0, dir=0.0, nd=0.0)
+                            pv = dict(tot=0.0, dir=0.0, nd=0.0, par=0.0, cross=0.0)
                             raw = 0.0
                         else:
                             LSL = (LSL0 + (SIGMA_E - s_ - s2_) * LL + s_ * np.outer(aL, aL)
@@ -696,7 +708,7 @@ def run(a):
                         q = he.q(Yi)
                         TH = np.linalg.solve(he.M, q)
                         if C is None:
-                            PV = dict(tot=np.zeros(D), dir=np.zeros(D), nd=np.zeros(D))
+                            PV = {k_: np.zeros(D) for k_ in ('tot', 'dir', 'nd', 'par', 'cross')}
                             RAW = np.zeros(D)
                         else:
                             PV, RAW = _pc_draws(Lt, Sx, Ms, trK, Yi, TH)

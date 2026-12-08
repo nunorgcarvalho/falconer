@@ -90,7 +90,7 @@ $3\times3$ prior with no approximation and no $\kappa$.
 - **Exact where the Gaussian prior approximates.** Missing calls (a relative's evidence is all
   ones at that SNP), an inbred parent, a related couple (their correlation comes out of the
   pedigree), MZ twins (one node, the members' calls multiplied).
-- **Cost.** Per couple and block, one elimination over its subpedigree (24 nodes and 11
+- **Cost.** Per couple and block, one elimination over its subpedigree (26 nodes and 11
   relatives on average in the psgs populations), vectorized over the block's SNPs. Couples with
   identical subpedigrees are batched, but in a real population almost every couple's is unique,
   so the cost is a Python loop over couples. A tree has width 3; loops widen it; a couple wider
@@ -199,6 +199,69 @@ backup and `pcov` 6.6 s, snipar_lin 25 s (phased: 15 s and 47 s). Profiled at a 
 one-time message plan (the relatives' kinship), then per block the relatives' priors (the 3x3
 tilt), HB-1's posterior and the core in comparable shares, so about two to three times snipar
 with `pcov` per SNP. Peak memory of the check job 1.9 GB.
+
+### The exact prior (HB-5)
+
+**Clans** (the data above; `notes/fam_impute/hb5/hb5_clans.py` in thesisMgr): $\theta$ of snipar,
+the Gaussian prior at $\kappa$ 0.7 (the value HB-4 chose) and the exact prior, and realized over
+reported error.
+
+| nuclear family | relatives | snipar | gauss | peel | ratio gauss | ratio peel | phased: gauss | peel | ratio peel |
+|---|---|---|---|---|---|---|---|---|---|
+| two children | none | 0.726 | 0.726 | 0.726 | 0.998 | 0.998 | 0.746 | 0.746 | 0.998 |
+| two children | cousin, cousin | 0.723 | 0.729 | 0.730 | 1.001 | 1.003 | 0.751 | 0.752 | 1.002 |
+| two children | aunt, none | 0.731 | 0.745 | 0.747 | 1.002 | 1.001 | 0.765 | 0.766 | 1.000 |
+| two children | aunt, aunt | 0.739 | 0.767 | 0.771 | 1.014 | 1.014 | 0.784 | 0.787 | 1.015 |
+| two children | two aunts, two aunts | 0.734 | 0.769 | 0.780 | 1.060 | 1.016 | 0.786 | 0.797 | 1.013 |
+| two children | grandparents, none | 0.741 | 0.769 | 0.777 | 1.004 | 1.005 | 0.785 | 0.792 | 1.012 |
+| two children | grandparents, grandparents | 0.725 | 0.802 | 0.825 | 0.986 | 1.001 | 0.814 | 0.834 | 1.000 |
+| three children | aunt, aunt | 0.845 | 0.865 | 0.868 | 0.976 | 0.969 | 0.880 | 0.882 | 0.968 |
+| three children | grandparents, grandparents | 0.849 | 0.890 | 0.903 | 0.987 | 1.002 | 0.899 | 0.910 | 1.003 |
+| one child + father | cousin (mother's side) | 0.704 | 0.716 | 0.717 | 0.995 | 1.002 | 0.755 | 0.756 | 1.003 |
+| one child + father | aunt | 0.705 | 0.760 | 0.766 | 0.966 | 0.976 | 0.787 | 0.792 | 0.981 |
+| one child + father | two aunts | 0.704 | 0.768 | 0.780 | 1.025 | 1.006 | 0.792 | 0.804 | 1.007 |
+| one child + father | grandparents | 0.703 | 0.811 | 0.830 | 0.978 | 1.007 | 0.826 | 0.848 | 1.005 |
+| two children + father | aunt | 0.837 | 0.867 | 0.870 | 0.968 | 0.968 | 0.899 | 0.902 | 0.966 |
+| two children + father | grandparents | 0.821 | 0.886 | 0.899 | 0.976 | 1.006 | 0.906 | 0.917 | 1.012 |
+
+- The exact prior is at least as accurate as the Gaussian one in every configuration, most
+  where several relatives inform one parent: grandparents (both pairs: 28% to 36% of snipar's
+  error removed) and two aunts per side, the cases where one Gaussian $\kappa$ cannot fit.
+- Calibration 0.97 to 1.02 everywhere with no tuning, against up to 1.06 for $\kappa$ 0.7.
+- Cost on these trees (width 3, 8 distinct shapes): 80 s against 75 s for the Gaussian prior.
+
+**psgs populations** (`fam_impute/bench/vs_popstatgensim.py`, small size, six populations
+(rm, am6, bn05, mig05, dense, bn05_sparse) times three seeds, 23,358 snipar-covered probands
+with relatives; `fam_impute/bench/hb5_report.py`). Pooled over populations; a class's "closest
+relative" is the strongest one on the better-informed side (the bench's relative classes):
+
+| probands | snipar | gauss ($\kappa$ 0.7) | peel | removed gauss | removed peel | predicted | calib. gauss | calib. peel |
+|---|---|---|---|---|---|---|---|---|
+| all with relatives, unphased | 0.824 | 0.848 | 0.855 | 13.3% | 17.3% | 13.0% | 1.011 | 1.002 |
+| one parent genotyped | 0.839 | 0.866 | 0.873 | 16.4% | 20.6% | 14.2% | 1.009 | 1.002 |
+| two or more genotyped sibs, no parent | 0.903 | 0.914 | 0.918 | 10.9% | 15.2% | 12.8% | 1.015 | 1.003 |
+| one genotyped sib, no parent | 0.726 | 0.755 | 0.765 | 10.7% | 14.2% | 11.1% | 1.011 | 1.003 |
+| two or more sibs; closest relative a grandparent; both sides informed | 0.900 | 0.913 | 0.918 | 12.2% | 17.5% | 17.2% | 1.023 | 0.993 |
+| two or more sibs; closest relatives two aunts or uncles; both sides informed | 0.926 | 0.934 | 0.938 | 11.4% | 16.6% | 17.0% | 1.046 | 1.030 |
+| all with relatives, phased | 0.847 | 0.865 | 0.871 | 11.6% | 15.8% | 13.0% | 1.018 | 1.005 |
+
+- The exact prior removes about 30% more of snipar's error than the Gaussian one, and reaches
+  the design's prediction in the classes where the Gaussian prior fell short (sibships with
+  grandparents: 12% against 17% predicted; HB-4).
+- Calibration improves in every population; the Gaussian prior's worst ones (bn05, mig05: 1.022)
+  go to 1.001. In RDR the cross-family covariance missed (cousins' nuclear families) falls from
+  0.012-0.016 to 0.005-0.006 of a true 0.12-0.17 (0.044 to 0.035 in bn05_sparse), and the
+  corrected expected biases are as small or smaller.
+- `ancestors`: 'degree' (the default) beats the whole ancestry ('all', and 'auto', which extends
+  almost every couple on these pedigrees): $\theta$ 0.855 against 0.854, calibration 1.002 against
+  1.004, no fallback against up to 162 couples of 667 in dense, and two thirds of the time.
+- Cost (seconds per call, two threads, mean over seeds): rm 6.2 against 4.1 for the Gaussian
+  prior (1.5x), dense 15.4 against 9.2 (1.7x), bn05_sparse 1.1 against 1.0; snipar with backup
+  2.4 and 4.0. Extra memory unchanged (0.2-0.5 GB). Widths 3 to 5, no fallback, no inconsistent
+  cells; about 26 subpedigree nodes and 11 relatives per couple (dense 59 and 34); almost every
+  couple's shape is distinct, so the work is a Python loop over couples.
+
+<!-- HB5_MEDIUM -->
 
 ## Code
 

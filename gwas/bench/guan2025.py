@@ -350,6 +350,21 @@ def impute(sim, key, threads, log, phased=False, pc=False):
 
 # ---- the fits -------------------------------------------------------------------------------------
 
+def fit_halves(fgwas, G, y, fam, kw, U):
+    """fgwas.fit with leave-half-out PCs: even SNPs with U[0] (from the odd SNPs), odd SNPs with
+    U[1]; the per-SNP outputs stitched together (variance components from the first fit)."""
+    from types import SimpleNamespace
+    m = G.shape[1]
+    ev = np.arange(m) % 2 == 0
+    r0 = fgwas.fit(G, y, U[0], family=fam, **kw)
+    r1 = fgwas.fit(G, y, U[1], family=fam, **kw)
+    out = SimpleNamespace(n=r0.n, varcomp=r0.varcomp, individuals=r0.individuals)
+    for k in ('beta', 'se', 'neff', 'beta_population', 'se_population'):
+        a0, a1 = getattr(r0, k, None), getattr(r1, k, None)
+        setattr(out, k, None if a0 is None else np.where(ev, a0, a1))
+    return out
+
+
 def run(a):
     from falconer import fgwas
     os.makedirs(a.work, exist_ok=True)
@@ -453,29 +468,37 @@ def run(a):
                                       related=d['related'], parent_status=d['parent_status'],
                                       parsum=False)))
         # PCs as covariates: standard GWAS (Guan et al. Fig. 3) and the unified estimator, whose
-        # singletons then inform delta + alpha within ancestry (see the module docstring)
+        # singletons then inform delta + alpha within ancestry (see the module docstring).
+        # Leave-half-out PCs (the LOCO analogue for unlinked sites): SNPs of even index are tested
+        # with PCs from the odd ones and vice versa.  PCs that contain the tested SNP carry its
+        # Mendelian noise, which then predicts the residual ancestry effect and biases every
+        # within-family estimator when n >> m (mean Z^2 ~10 with true parents in a pilot).
         if 'U' not in sim:
             from falconer import pca
             t = time.time()
-            sim['U'] = np.asarray(pca.pca(geno, k=99 if a.pop == 'k100' else 10,
-                                          n_threads=a.threads).vectors)
-            log('PCA: %d PCs, %.0f s' % (sim['U'].shape[1], time.time() - t))
-        U = sim['U']
+            k_pc = 99 if a.pop == 'k100' else 10
+            sim['U'] = [np.asarray(pca.pca((np.ascontiguousarray(packed[h::2]), n), k=k_pc,
+                                           n_threads=a.threads).vectors) for h in (1, 0)]
+            log('PCA: %d PCs from each half of the SNPs, %.0f s' % (k_pc, time.time() - t))
+        U = sim['U']                      # U[0] from odd SNPs (tests even), U[1] from even
         for kk in ((20, 50, 99) if a.pop == 'k100' else (10,)):
-            fits.append(('population_pc%d' % kk, dict(design='population', X=U[:, :kk])))
-        kk = U.shape[1]
+            fits.append(('population_pc%d' % kk, dict(design='population', X=kk)))
+        kk = U[0].shape[1]
         for lab in ('true', 'snipar', 'phased', 'best', 'best_pc'):
             if lab in imps:
                 d = imps[lab]
                 fits.append(('unified_pc%d[%s]' % (kk, lab),
-                             dict(design='unified', X=U, par_sum=d['par_sum'], related=d['related'],
+                             dict(design='unified', X=kk, par_sum=d['par_sum'], related=d['related'],
                                   parent_status=d['parent_status'])))
         for est, kw in filter(None, fits):
             t = time.time()
             kw = dict(kw)
             X = kw.pop('X', None)
             try:
-                r = fgwas.fit(G, y, X, family=fam, **kw)
+                if X is None:
+                    r = fgwas.fit(G, y, None, family=fam, **kw)
+                else:
+                    r = fit_halves(fgwas, G, y, fam, kw, [u[:, :X] for u in sim['U']])
             except Exception as e:                                   # noqa: BLE001
                 log('fit %-24s ERROR %r' % (est, e))
                 log(traceback.format_exc(limit=4))

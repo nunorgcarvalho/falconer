@@ -432,7 +432,10 @@ def test_best_on_structure_graphs_expected_and_realized():
     r2 = fi.impute(G, sg, 'best', targets=targets, freq=p, block_snps=25)
     assert (r1.source != '').all() and (r2.source != '').all()
     assert np.array_equal(r1.source, r2.source)
-    assert np.allclose(np.asarray(r1.par_sum, float), np.asarray(r2.par_sum, float), atol=1e-5)
+    # the pedigree gets snipar_lin's exact prior (default), the structure graph (moment tables)
+    # the Gaussian one: close, not equal
+    a1, a2 = np.asarray(r1.par_sum, float), np.asarray(r2.par_sum, float)
+    assert np.nanmean(np.abs(a1 - a2)) < 0.15 and np.corrcoef(a1.ravel(), a2.ravel())[0, 1] > 0.98
     assert np.isfinite(np.asarray(r2.par_sum, float)).all()
     Z = np.where(np.isnan(G), 2 * p, G)
     Z = (Z - 2 * p) / np.sqrt(2 * p * (1 - p))

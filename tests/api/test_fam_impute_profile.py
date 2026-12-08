@@ -155,7 +155,7 @@ def test_snipar_lin_relatives_share():
     d = tl.simulate_clans(seed=4, m=600, configs=configs, n_per=20)
     kw = dict(targets=d['kids'], ibd=ts.seg_arrays(d['segs']), pos=d['pos'], chrom=d['chrom'],
               cm=d['cm'])
-    lin = fi.impute(d['G'], d['graph'], 'snipar_lin', **kw).frame()
+    lin = fi.impute(d['G'], d['graph'], 'snipar_lin:prior=gauss', **kw).frame()
     sn = fi.impute(d['G'], d['graph'], 'snipar', **kw).frame()
     cfg = d['cfg'][lin.row]
     none = cfg == 1
@@ -168,7 +168,7 @@ def test_snipar_lin_relatives_share():
         assert lin.mean_weight[s].mean() < sn.mean_weight[s].mean()
     assert lin.tp_deg2.isna().all()
     # without pcov: the expected values, close to the posterior's per configuration
-    ex = fi.impute(d['G'], d['graph'], 'snipar_lin:pcov=false', **kw).frame()
+    ex = fi.impute(d['G'], d['graph'], 'snipar_lin:prior=gauss,pcov=false', **kw).frame()
     assert (ex.theta_perp_from == 'expected').all()
     for c in range(3):
         s = cfg == c

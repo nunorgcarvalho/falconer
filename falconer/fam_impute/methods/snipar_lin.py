@@ -42,11 +42,13 @@ Parameters (`snipar_lin:kappa=0.7,degree=3`):
   max_relatives cap on one couple's conditioning set (default 200)
   missing       'fill' (default): a relative whose call is missing at a SNP counts as the mean
                 2p (glaive's convention); 'exact': she is left out of the message there
-  prior         'gauss' (default): the tempered Gaussian message above; 'peel': the exact
+  prior         'auto' (default): 'peel' when the input is a pedigree, else 'gauss' (moment
+                tables, ensembles; no error); 'gauss': the tempered Gaussian message above;
+                'peel': the exact
                 single-locus prior of the relatives given a pedigree, by variable elimination
                 on each couple's relatives' subpedigree (`_peel`, design 2.5, task HB-5; no
-                kappa; missing calls exact).  Needs a pedigree (not moment tables or an
-                ensemble); couples wider than `max_width` keep the Gaussian prior
+                kappa; missing calls exact).  Explicit 'peel' needs a pedigree (not moment tables or
+                an ensemble; it raises there); couples wider than `max_width` keep the Gaussian prior
   max_width     prior='peel': the widest elimination table, in variables (default 7)
   ancestors     prior='peel': the subpedigree's ancestry, 'degree' (default; nodes within
                 `degree` of a latent parent), 'all', or 'auto' (see `_peel`)
@@ -118,7 +120,7 @@ class SniparLin(Snipar):
                    'form': (_choice('covariance', 'precision'), 'covariance'),
                    'max_relatives': (int, 200), 'missing': (_choice('exact', 'fill'), 'fill')})
     # the relatives' prior: the tempered Gaussian message, or exact peeling on a pedigree (HB-5)
-    params.update({'prior': (_choice('gauss', 'peel'), 'gauss'), 'max_width': (int, 7),
+    params.update({'prior': (_choice('auto', 'gauss', 'peel'), 'auto'), 'max_width': (int, 7),
                    'ancestors': (_choice('degree', 'auto', 'all'), 'degree')})
 
     # ---- the plan ----------------------------------------------------------------------------
@@ -133,11 +135,18 @@ class SniparLin(Snipar):
                           max_relatives=int(opt['max_relatives']), kappa=float(opt['kappa']),
                           missing=opt['missing'])
         r2, nrel, info = _relatives(mp)
+        # 'auto': the exact prior whenever a single pedigree is given; moment tables and
+        # ensembles carry none and keep the Gaussian prior, silently
+        prior = opt['prior']
+        if prior == 'auto':
+            from .._ensemble import FamilyEnsemble
+            prior = ('gauss' if isinstance(ctx.fam, FamilyEnsemble)
+                     or getattr(ctx.fam, 'moments', None) is not None else 'peel')
         st.mp = mp
         st.pp = None
         st.gauss_t = np.flatnonzero(info)                   # targets with the Gaussian prior
         rows = np.union1d(st.rows, mp.rows).astype(np.int64)
-        if opt['prior'] == 'peel':
+        if prior == 'peel':
             from .._peel import peel_plan
             pp = peel_plan(ctx.fam, st.couple_ids, degree=None if deg is None else int(deg),
                            max_relatives=int(opt['max_relatives']),
@@ -164,7 +173,7 @@ class SniparLin(Snipar):
             if (np.nan_to_num(r2) > _R2_EPS).any() else float('nan'),
             'kind': {k: int(np.sum(kinds == k)) for k in ('pair', 'single', 'none')},
             'r2': r2, 'n_relatives': nrel, 'messages': mp.diagnostics}
-        plan.diagnostics['prior'] = opt['prior']
+        plan.diagnostics['prior'] = prior
         plan.diagnostics.update({'kappa': float(opt['kappa']),
                                  'degree': None if deg is None else int(deg),
                                  'form': opt['form'], 'missing': opt['missing']})

@@ -33,7 +33,8 @@ posterior variance, both exact given the prior. In plain terms:
 - with no eligible relative, $\pi$ is Hardy-Weinberg and `snipar_lin` equals snipar with backup,
   cell by cell.
 
-**The prior** (`_messages.py`, task HB-2). For each latent parent $p$, glaive's machinery gives the
+**The Gaussian prior** (`_messages.py`, task HB-2; the default only for inputs with no pedigree, see
+`prior` below). For each latent parent $p$, glaive's machinery gives the
 best linear predictor of her genotype from her eligible relatives within `degree` (default 3), in
 $\sigma$ units: mean $m_p$ and variance $v_p=\sigma^2(V_p-c^\top K^{-1}c)$, with
 $R_p^2=c^\top K^{-1}c/V_p$ the share of her genotype variance the relatives explain (1/4 for one
@@ -99,8 +100,10 @@ $3\times3$ prior with no approximation and no $\kappa$.
 - **Mendelian errors.** If the relatives' calls cannot all be true at a SNP, the prior there is
   Hardy-Weinberg (counted, `inconsistent_cells`); there is no genotyping-error model.
 - **Input.** A pedigree: `from_pedigree`, `from_parents`, `from_table`, or `from_pairs` (whose
-  latent nodes are pedigree nodes). Moment tables (`from_structure`) and ensembles are refused:
-  use `prior='gauss'` there.
+  latent nodes are pedigree nodes). Moment tables (`from_structure`) and ensembles carry no
+  single pedigree: the default `prior='auto'` (since 2026-12-07) gives them the Gaussian prior
+  with no error, while an explicit `prior='peel'` on them raises. `prior='gauss'` stays
+  available on a pedigree; `diagnostics['snipar_lin']['prior']` records the prior used.
 
 Measured: see "Measured" below (HB-5).
 
@@ -120,7 +123,7 @@ res = fi.impute(geno, fam, 'best', ibd='infer', cm=cm)        # snipar_lin insid
 | `form` | covariance | or `precision` (a pedigree known as a whole) |
 | `max_relatives` | 200 | cap on one couple's conditioning set |
 | `missing` | fill | a relative's missing call is $2p$ (glaive's convention); `exact`: it leaves her out at that SNP |
-| `prior` | gauss | the relatives' prior: `gauss` (the tempered Gaussian message) or `peel` (exact, needs a pedigree; below) |
+| `prior` | auto | the relatives' prior: `auto` is `peel` when a pedigree is given and `gauss` otherwise (moment tables, ensembles; silently); `gauss` (the tempered Gaussian message); `peel` (exact; an explicit `peel` on a moment table or ensemble raises; below) |
 | `max_width` | 7 | `prior=peel`: couples whose elimination needs a wider table keep the Gaussian prior |
 | `ancestors` | degree | `prior=peel`: the subpedigree's ancestry, `degree`, `all` or `auto` (above) |
 | `phased`, `half_window`, `ibd_threshold`, `pcov` | as snipar | |
@@ -283,7 +286,8 @@ explicit pedigree (no moment tables or ensembles); a couple whose subpedigree is
 `max_width` keeps the Gaussian prior (none on these populations at the default `degree`);
 there is no genotyping-error model (Mendelian-inconsistent cells get Hardy-Weinberg, none in
 simulation, but real data have errors); and the per-couple Python loop is the cost driver in
-dense pedigrees. The default stays `gauss` here, because the choice of default is the user's.
+dense pedigrees. The user made `peel` the default on 2026-12-07 (`prior='auto'`: exact peeling whenever an
+explicit pedigree is given, the Gaussian prior for moment tables and ensembles); `best` inherits it.
 
 
 ## Code

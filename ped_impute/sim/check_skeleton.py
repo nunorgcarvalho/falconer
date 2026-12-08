@@ -45,7 +45,7 @@ def stage1(args, design):
     idx = np.asarray(sc.cohort.idx)
     inp, truth = CP.cohort_input(pop, idx, args.min_cm, seed=args.seed + 3)
     t0 = time.time()
-    res = Pa.infer_pairs(inp, n_iter=args.n_iter)
+    res = Pa.infer_pairs(inp, min_kinship=None, n_iter=args.n_iter)
     ind = pop.individuals
     return {'inp': inp, 'res': res, 'idx': idx, 'mother': np.asarray(ind.mother)[idx],
             'father': np.asarray(ind.father)[idx], 'seconds_infer': time.time() - t0,

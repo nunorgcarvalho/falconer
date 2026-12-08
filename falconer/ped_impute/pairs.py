@@ -44,6 +44,18 @@ like those just below D, so 'DS' and 'UN' are told apart by little more than the
 `d_distant=None` gives the type space before D-0063 (no 'DS'; every degree beyond d_max is
 'UN').
 
+Pre-filter (`prefilter`, `infer_pairs(min_kinship=...)`, default `MIN_KINSHIP_DEFAULT` =
+0.002).  On dense cohorts most listed pairs are degree 7 or more and only come out as 'DS' or
+'UN', yet layer 1 holds and scores every one.  Rows with kinship below the threshold are
+dropped before layer 1 and treated exactly as pairs the tool never listed: the inclusion
+rule becomes 'kinship>=x', so every listing probability (the library's `p_included`, the
+KING 'DS' truncation, the segment background truncated at IBD1 >= 4x) and the pedigree
+layer's absent-pair term follow it.  At 0.002 (about 28 cM of total sharing) in simulated
+6-generation cohorts it drops about 63% of listed pairs, 5% of true degree-6 pairs and 0.1%
+of degree-5 pairs, none of degrees 1 to 4; the dropped degree-6 pairs had a mean
+probability of 0.02 on their true class without the filter.  `None` turns it off; a KING
+table already thresholded above x (KING's --degree 4) is unchanged.
+
 Background ('UN') for segment profiles.  The library has no density for unrelated pairs that
 share segments by distant relatedness (S3 section 4.4).  `Background` supplies one, in the
 ERSA form (Huff et al. 2011): a mixture of theory components for the degrees just beyond
@@ -87,7 +99,7 @@ __all__ = ['PairData', 'Background', 'PairResult', 'infer_pairs', 'type_space',
 
 D_MAX_DEFAULT = {'segments': 6, 'king_seg': 4, 'king_kin': 4}
 D_DISTANT_DEFAULT = 12       # D: pairs of a higher degree are called unrelated (D-0063)
-MIN_KINSHIP_DEFAULT = None   # the pre-filter's kinship threshold (`prefilter`); None: off
+MIN_KINSHIP_DEFAULT = 0.002  # the pre-filter's kinship threshold (`prefilter`); None: off
 IBD2_SD_FLOOR = 5e-4         # smallest learned half-normal scale of IBD2 at zero
 _PRIORITY = ('segments', 'king_seg', 'king_kin')
 

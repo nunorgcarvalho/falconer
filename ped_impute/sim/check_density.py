@@ -87,7 +87,7 @@ def run(args):
                                    for k in range(1, 7) if (rel & (deg_true == k)).any()}
         if args.layers and n <= args.layers_max_n:
             t1 = time.time()
-            res = Pa.infer_pairs(inp, n_iter=args.n_iter)
+            res = Pa.infer_pairs(inp, min_kinship=None, n_iter=args.n_iter)
             t2 = time.time()
             L2 = Sk.build(res, inp.individuals)
             t3 = time.time()

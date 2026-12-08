@@ -54,7 +54,7 @@ def run_small(out):
     paths = []
     for name, (sex, year, pairs) in small_cases().items():
         inp = TP.make_input(sex, year, pairs)
-        res = TP.Pa.infer_pairs(inp, learn=False)
+        res = TP.Pa.infer_pairs(inp, min_kinship=None, learn=False)
         L2 = Sk.build(res, inp.individuals)
         b = int(L2.block_of[0])
         L3 = Se.infer_pedigrees(L2, res, blocks=[b])

@@ -268,7 +268,8 @@ def main(argv=None):
 
 def run_design(args, report, d, inp, truth, idx, info, t0, t1, age_weighted):
     """Infer, evaluate and write one design's results under the key d."""
-    res = Pa.infer_pairs(inp, verbose=True, n_iter=60, age_weighted_classes=age_weighted)
+    res = Pa.infer_pairs(inp, min_kinship=None, verbose=True, n_iter=60,
+                         age_weighted_classes=age_weighted)
     t2 = time.time()
     d_max = int(max(T.degree_array(res.codes)))
     ev = evaluate(res, truth, d_max)

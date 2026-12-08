@@ -908,10 +908,12 @@ def test_popstatgensim_truth():
                           'config', 'weight'}
     assert set(configs) == {'config', 'cls', 'member', 'person', 'label', 'allele'}
     for ch in ct.chroms:
+        # a site is a position in an interval (a breakpoint ends one interval and starts the
+        # next, so two sites can share a position)
         m = sites['chrom'] == ch
-        for x in np.unique(sites['pos_cm'][m]):
-            mm = m & (sites['pos_cm'] == x)
-            assert sites['weight'][mm].sum() <= 1 + 1e-9
+        for x, a in {(x, a) for x, a in zip(sites['pos_cm'][m], sites['start_cm'][m])}:
+            mm = m & (sites['pos_cm'] == x) & (sites['start_cm'] == a)
+            assert 0.99 <= sites['weight'][mm].sum() <= 1 + 1e-9
     g = ct.gaps(family=7)
     assert set(g) == {'family', 'candidate', 'chrom', 'degree', 'start_cm', 'end_cm', 'why'}
     assert all(len(r.unconstrained) == r.diagnostics['pairs_unconstrained']

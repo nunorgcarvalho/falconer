@@ -157,7 +157,7 @@ pure layer-3 marginal as `p_layer3`; `Layer3.post` stays pure layer 3.  The pair
 table `kinship_expected` (`outputs`) gets the same blend, $\varepsilon$ and all; the moment tables
 of latent couples are pedigree averages only.
 
-Public names: Layer3, BlockResult, Hypothesis, infer_pedigrees, search_block,
+Public names: Layer3, BlockResult, Hypothesis, ScoreParts, infer_pedigrees, search_block,
 enumerate_block, blend_posterior, DEFAULT_DELTA, DEFAULT_BEAM, DEFAULT_EPS_CAND,
 DEFAULT_PAIRWISE_WEIGHT.
 """
@@ -171,13 +171,14 @@ import numpy as np
 from scipy import special
 
 from . import ages as A
+from . import keys as K
 from . import priors as Pr
 from . import schema as S
 from . import slots as Sl
 from . import types as T
 
-__all__ = ['Layer3', 'BlockResult', 'Hypothesis', 'infer_pedigrees', 'search_block',
-           'enumerate_block', 'blend_posterior', 'DEFAULT_DELTA', 'DEFAULT_BEAM',
+__all__ = ['Layer3', 'BlockResult', 'Hypothesis', 'ScoreParts', 'infer_pedigrees',
+           'search_block', 'enumerate_block', 'blend_posterior', 'DEFAULT_DELTA', 'DEFAULT_BEAM',
            'DEFAULT_EPS_CAND', 'DEFAULT_PAIRWISE_WEIGHT']
 
 DEFAULT_DELTA = math.log(1000.0)
@@ -296,38 +297,6 @@ class _Typer:
         return mrca, out[0], out[1]
 
 
-def _relabel_rows(L):
-    """Each row of an (I, N) label array renumbered by first appearance (the labels of
-    `slots._rgs_key`, row by row)."""
-    I, N = L.shape
-    C = int(L.max()) + 1
-    key = (np.arange(I, dtype=np.int64)[:, None] * C + L).ravel()
-    uk, first, inv = np.unique(key, return_index=True, return_inverse=True)
-    row_u = uk // C
-    order = np.argsort(first, kind='stable')         # row by row, by first position
-    rank = np.empty(uk.size, dtype=np.int64)
-    rank[order] = np.arange(uk.size)
-    start = np.searchsorted(np.sort(row_u), np.arange(I))
-    return (rank - start[row_u])[inv.ravel()].reshape(I, N)
-
-
-def _image_labels(P, flips):
-    """(I, N) slot labels of the mirror images of P that swap the parents of the classes
-    where flips (I, C) is True (`Partition._image`, all at once)."""
-    q, Ly = P.quotient(), P._L
-    I = flips.shape[0]
-    m = np.where(flips, q.father[None, :], q.mother[None, :])
-    f = np.where(flips, q.mother[None, :], q.father[None, :])
-    C = np.empty((I, P.n, P.S), dtype=np.int64)
-    C[:, :, 0] = q.node_of_row[None, :]
-    rows = np.arange(I)[:, None]
-    for k in Ly.inner_k:
-        x = C[:, :, k]
-        C[:, :, 2 * k + 1] = m[rows, x]
-        C[:, :, 2 * k + 2] = f[rows, x]
-    return C.reshape(I, -1)
-
-
 def _mirror_info(P):
     """(flip masks of the unoriented groups whose swap changes P, group index per class);
     the masks are those of `Partition.mirror_groups`."""
@@ -339,7 +308,7 @@ def _mirror_info(P):
             mk[list(c.children)] = True
     cand = [mk for g, mk in sorted(masks.items())]
     if cand:
-        lab = _relabel_rows(_image_labels(P, np.array(cand)))
+        lab = K.relabel_rows(K.image_labels(P, np.array(cand)))
         base = q.cls[None, :]
         cand = [mk for mk, r in zip(cand, lab) if (r != base[0]).any()]
     group = np.full(q.n_classes, -1, dtype=np.int64)
@@ -360,7 +329,7 @@ def _canonical_key(P, masks):
         return q.cls.astype('>i4').tobytes()
     bits = np.array(list(itertools.product((0, 1), repeat=len(masks))), dtype=np.int64)
     flips = (bits @ np.array(masks, dtype=np.int64)) % 2 == 1
-    lab = _relabel_rows(_image_labels(P, flips)).astype('>i4')
+    lab = K.relabel_rows(K.image_labels(P, flips)).astype('>i4')
     return min(r.tobytes() for r in lab)
 
 
@@ -444,6 +413,8 @@ class _Model:
             key = (min(a, c), max(a, c))
             self.rows_of.setdefault(key, []).append(int(r))
             self.first_lower[int(r)] = a < c
+        self.ids = self._person_ids(L2, res, rows, reps)
+        self._skel_rel = None
         self.flip = {}
         self.ell = {}
         self.ellD = {}
@@ -554,6 +525,49 @@ class _Model:
         self._map = {}
         self.root_cx = set()
         self._setup_units()
+
+    @staticmethod
+    def _person_ids(L2, res, rows, reps):
+        """The ids of the block's people (one per rep, in order) from the pair table's id
+        columns over the block's rows; of a twin group, the smallest id seen; a person no row
+        names is '#row'.  Stable under any order of the individuals table."""
+        rep, pd = np.asarray(L2.rep), res.data
+        best = {}
+        for col_r, col_i in ((pd.row1, pd.id1), (pd.row2, pd.id2)):
+            for r in rows:
+                g = int(rep[col_r[r]])
+                i = str(col_i[r])
+                if g not in best or i < best[g]:
+                    best[g] = i
+        return tuple(best.get(int(r), '#%d' % int(r)) for r in reps.tolist())
+
+    def skeleton_rel(self):
+        """{(a, b): raw code} of every related pair of the block's skeleton (cached)."""
+        if self._skel_rel is None:
+            q = self.P0.quotient()
+            ty = _Typer(q)
+            node = q.node_of_row.tolist()
+            rel = {}
+            for a in range(self.n):
+                for b in range(a + 1, self.n):
+                    c = ty.relationship(node[a], node[b])
+                    if c != _UN:
+                        rel[(a, b)] = c
+            self._skel_rel = rel
+        return self._skel_rel
+
+    def pair_terms(self, rel):
+        """{(a, b): composite genetic term of the pair under the relations `rel` ({pair: raw
+        code} of the related pairs) minus its term under the skeleton}, the pairs where they
+        differ, in order; their sum is the hypothesis's `evidence`."""
+        r0 = self.skeleton_rel()
+        out = {}
+        for k in sorted(rel.keys() | r0.keys()):
+            v = self.delta(k, self.mapped(rel.get(k, _UN))) - \
+                self.delta(k, self.mapped(r0.get(k, _UN)))
+            if v != 0.0:
+                out[k] = float(v)
+        return out
 
     # -- the multi-way evidence (module notes, "Multi-way evidence") ---------------------------
 
@@ -1354,6 +1368,22 @@ class Hypothesis:
     generators  number of generators asserted
     types       {(a, b): type-space code} of every related pair of people (a < b, from a's
                 view; 'UN' pairs are omitted)
+    pair_terms  {(a, b): the pair's composite genetic term under this pedigree, minus its
+                term under the block's skeleton} for the pairs where they differ (a < b,
+                local indices); `evidence` is their sum.  The term is the tempered layer-1
+                log likelihood relative to the pair's distant term (or the absent-pair
+                term), as `evidence` has always combined them
+    extra       the optional factors beyond the composite score (the multi-way terms,
+                weighted; 0 without them)
+    ids         the ids of the block's people, in local order (`BlockResult.ids`)
+    external, covered   set only by an external genetic scorer (`scorers.rescore_genetic`):
+                its log likelihood of this pedigree and the pairs it covers; `log_score` then
+                has the composite terms of those pairs replaced by `external`
+
+    The score in parts: `log_score` = `structure` + `ages` + `genetic()` + `extra` (the
+    constants of the skeleton's own terms aside; they are the same for every pedigree of the
+    block), with `genetic(covered)` replaced by `external` under an external scorer.  `parts`
+    returns them as a `ScoreParts`.
     """
     partition: object
     log_score: float
@@ -1363,6 +1393,70 @@ class Hypothesis:
     ages: float
     generators: int
     types: dict
+    pair_terms: dict = None
+    extra: float = 0.0
+    ids: tuple = None
+    external: float = None
+    covered: frozenset = None
+
+    def genetic(self, covered=None):
+        """The composite genetic term: the sum of `pair_terms` over the pairs `covered` (a
+        set of (a, b) with a < b; default every pair)."""
+        pt = self.pair_terms or {}
+        if covered is None:
+            return float(sum(pt.values()))
+        return float(sum(v for k, v in pt.items() if k in covered))
+
+    def parts(self):
+        """The score in parts, a `ScoreParts`."""
+        return ScoreParts(prior=self.structure, ages=self.ages,
+                          pairs=dict(self.pair_terms or {}), extra=self.extra,
+                          external=self.external, covered=self.covered)
+
+    def key(self, people=None):
+        """The canonical key of the pedigree (`keys.pedigree_key`): the same for mirror
+        images and for any order of the people (it uses the people's ids); with `people`
+        (local indices) the key of the pedigree restricted to them.  Needs the partition."""
+        if self.partition is None:
+            raise ValueError('the hypothesis has no partition (keep_partitions=False)')
+        return K.pedigree_key(self.partition, self.ids, people)
+
+
+@dataclass(frozen=True)
+class ScoreParts:
+    """The score of one pedigree in parts (J-1).
+
+    prior   the structure prior (the generators)
+    ages    the age term
+    pairs   {(a, b): composite genetic term of the pair, relative to the skeleton}
+    extra   the optional factors (multi-way terms)
+    external, covered   an external scorer's log likelihood and the pairs (a set, or None
+            for all) whose composite terms it replaces; `external` None: the composite score
+    """
+    prior: float
+    ages: float
+    pairs: dict
+    extra: float = 0.0
+    external: float = None
+    covered: frozenset = None
+
+    def genetic(self, covered=None):
+        """The composite terms summed over the pairs `covered` (default all)."""
+        if covered is None:
+            return float(sum(self.pairs.values()))
+        return float(sum(v for k, v in self.pairs.items() if k in covered))
+
+    def total(self):
+        """The log score: prior + ages + genetic term + extra, the genetic term being the
+        composite one, or the external one over the pairs it covers and the composite one
+        over the rest."""
+        if self.external is None:
+            g = self.genetic()
+        elif self.covered is None:
+            g = self.external
+        else:
+            g = self.genetic() - self.genetic(self.covered) + self.external
+        return self.prior + self.ages + g + self.extra
 
 
 @dataclass
@@ -1382,6 +1476,11 @@ class BlockResult:
     unlisted    {(a, b): {code: p}} for pairs with no row that some kept pedigree relates
     stats       search counts: n_people, n_uncertain, expanded, generated, deduplicated,
                 complete, kept, pruned_beam, seconds
+    ids         the ids of the people, in the order of `reps` and of the partitions' people
+                (the individuals' ids where the pair table has them, else the row as
+                '#row'); `Hypothesis.key` sorts by them
+    scorer      which genetic scorer produced the weights: 'composite' (default) or the
+                name of an external scorer (`scorers.rescore_genetic`)
     """
     block: int
     reps: np.ndarray
@@ -1392,6 +1491,8 @@ class BlockResult:
     unlisted: dict
     stats: dict
     pair_post_kept: dict = None
+    ids: tuple = None
+    scorer: str = 'composite'
 
     @property
     def n_pedigrees(self):
@@ -1404,22 +1505,29 @@ class BlockResult:
         return float(-(p * np.log(p)).sum())
 
 
-def _assemble(M, completes, residual_lse, approximate, stats, delta):
-    """BlockResult from complete states."""
-    best = max(s.score for s in completes)
-    kept = sorted([s for s in completes if s.score >= best - delta], key=lambda s: -s.score)
-    dropped = [s.score for s in completes if s.score < best - delta]
-    lse_kept = float(special.logsumexp([s.score for s in kept]))
+def _split(scores, residual_lse, delta):
+    """(indices of the kept scores, best first; log of their total mass; residual) for a list
+    of log scores: those within `delta` of the best are kept, the others and the discarded
+    mass `residual_lse` (log) make the residual, a fraction of the total."""
+    best = max(scores)
+    kept = sorted([i for i, x in enumerate(scores) if x >= best - delta],
+                  key=lambda i: -scores[i])
+    dropped = [x for x in scores if x < best - delta]
+    lse_kept = float(special.logsumexp([scores[i] for i in kept]))
     lse_out = float(special.logsumexp([residual_lse] + dropped)) if (dropped or
                                                                      residual_lse > -np.inf) \
         else -np.inf
     residual = float(math.exp(lse_out - np.logaddexp(lse_kept, lse_out))) \
         if lse_out > -np.inf else 0.0
+    return kept, lse_kept, residual
+
+
+def _assemble(M, completes, residual_lse, approximate, stats, delta):
+    """BlockResult from complete states."""
+    kept, lse_kept, residual = _split([s.score for s in completes], residual_lse, delta)
     hyps = []
-    K = len(M.codes)
-    acc = {key: np.zeros(K) for key in M.rows_of}
-    unl = {}
-    for s in kept:
+    for i in kept:
+        s = completes[i]
         p = math.exp(s.score - lse_kept)
         types = {}
         for k, raw in s.rel.items():
@@ -1427,7 +1535,21 @@ def _assemble(M, completes, residual_lse, approximate, stats, delta):
             if m != _UN:
                 types[k] = m
         hyps.append(Hypothesis(partition=s.P, log_score=s.score, p=p, evidence=s.E,
-                               structure=s.G, ages=s.A, generators=s.n_gen, types=types))
+                               structure=s.G, ages=s.A, generators=s.n_gen, types=types,
+                               pair_terms=M.pair_terms(s.rel),
+                               extra=getattr(s, 'X', 0.0) + getattr(s, 'W', 0.0),
+                               ids=M.ids))
+    return _block_result(M, hyps, residual, approximate, stats)
+
+
+def _block_result(M, hyps, residual, approximate, stats, scorer='composite'):
+    """BlockResult from the kept hypotheses (with their probabilities `p`) and the residual:
+    the pair marginals over them (`pair_post`, `pair_post_kept`, `unlisted`)."""
+    K = len(M.codes)
+    acc = {key: np.zeros(K) for key in M.rows_of}
+    unl = {}
+    for h in hyps:
+        p, types = h.p, h.types
         for key in M.rows_of:
             m = types.get(key, _UN)
             if m in (_UN, _CX):
@@ -1444,10 +1566,10 @@ def _assemble(M, completes, residual_lse, approximate, stats, delta):
             kp = acc[key] if M.first_lower[r] else acc[key][M.rev_idx]
             kept_post[r] = kp
             pair_post[r] = (1.0 - residual) * kp + residual * M.res.post[r]
-    stats = dict(stats, kept=len(kept))
+    stats = dict(stats, kept=len(hyps))
     return BlockResult(block=M.block, reps=M.reps, hypotheses=hyps, residual=residual,
                        approximate=approximate, pair_post=pair_post, unlisted=unl,
-                       stats=stats, pair_post_kept=kept_post)
+                       stats=stats, pair_post_kept=kept_post, ids=M.ids, scorer=scorer)
 
 
 def _block_rows(L2, res):
@@ -1853,13 +1975,18 @@ class Layer3:
 
 def infer_pedigrees(L2, res, *, blocks=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEAM,
                     eps_cand=DEFAULT_EPS_CAND, temperature=1.0, max_expand=DEFAULT_MAX_EXPAND,
-                    time_limit=None, max_people=None, birth_year_sd=None, verbose=False):
+                    time_limit=None, max_people=None, birth_year_sd=None, verbose=False,
+                    scorer=None):
     """Layer 3 over the blocks of layer 2 (module notes).
 
     L2          skeleton.Layer2;  res  the pairs.PairResult it was built from
     blocks      block ids to search (default every block with an uncertain pair, or with a
                 listed pair inside it)
     max_people  skip blocks with more people (they keep layer-1 values; default no limit)
+    scorer      the genetic scorer (`scorers`): None (default), the composite score; or an
+                external one for some blocks, a dict {block id: `scorers.ExternalScorer`} or a
+                callable(block id, `BlockResult`) -> ExternalScorer or None, applied to each
+                searched block by `scorers.rescore_genetic`
     Other arguments as `search_block`.  Returns `Layer3`.
     """
     rows_by = _block_rows(L2, res)
@@ -1874,6 +2001,11 @@ def infer_pedigrees(L2, res, *, blocks=None, delta=DEFAULT_DELTA, beam=DEFAULT_B
         br = search_block(L2, res, b, rows=rows_by.get(b, []), delta=delta, beam=beam,
                           eps_cand=eps_cand, temperature=temperature, max_expand=max_expand,
                           time_limit=time_limit, birth_year_sd=birth_year_sd)
+        if scorer is not None:
+            from . import scorers as Sc
+            sc = scorer(b, br) if callable(scorer) else scorer.get(b)
+            br = Sc.rescore_genetic(L2, res, br, sc, delta=delta, rows=rows_by.get(b, []),
+                                    temperature=temperature, eps_cand=eps_cand)
         out[b] = br
         for r, p in br.pair_post.items():
             post[r] = p
@@ -1886,5 +2018,6 @@ def infer_pedigrees(L2, res, *, blocks=None, delta=DEFAULT_DELTA, beam=DEFAULT_B
     return Layer3(blocks=out, post=post, searched=searched,
                   params={'delta': delta, 'beam': beam, 'eps_cand': eps_cand,
                           'temperature': temperature, 'max_expand': max_expand,
-                          'time_limit': time_limit, 'max_people': max_people},
+                          'time_limit': time_limit, 'max_people': max_people,
+                          'scorer': 'composite' if scorer is None else 'external'},
                   _res=res, _L2=L2)

@@ -1184,7 +1184,7 @@ def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, tempera
         x = sum(w.get(k, 1.0) * v for k, v in tv.items())
         rel = {k: c for k, c in st.rel.items() if k[0] < k[1]}
         s = SimpleNamespace(P=h.partition, rel=rel, E=h.evidence, G=h.structure, A=h.ages,
-                            n_gen=h.generators, score=h.log_score + x)
+                            n_gen=h.generators, score=h.log_score + x, X=h.extra + x, W=0.0)
         states.append(s)
         terms.append((tv, x, h.log_score))
     # the discarded mass: its pairwise bound, times the largest factor of a kept hypothesis

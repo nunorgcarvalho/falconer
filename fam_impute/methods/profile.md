@@ -106,12 +106,74 @@ also resolve which allele the genotyped parent transmitted).
 
 `fam_impute/bench/info_profile.py` attributes the expected Haseman-Elston bias of RDR exactly to
 the probands ($b_i=M^{-1}c_i$ with $c_{ia}=\sum_k(PA_aP)_{ik}\Delta\Sigma_{ik}$; the shares add up to
-the bias) and groups the shares by $\theta^\perp$ band and profile. Results:
-[the calibration section below](#results).
+the bias) and groups the shares by $\theta^\perp$ band and profile. In short: under pooled
+frequencies, yes, through the mean weight; under the PC mean, no. The rule stays $\theta^\perp$
+alone ([Results](#results)).
 
 ## Results
 
-(Filled in from the benchmark.)
+`pc_downstream`'s setup: `bn05_sparse` medium (seeds 1 and 2) and `mig05_sparse` medium (seed 1),
+4,000 probands each, phenotypes from the RDR model, the corrected fit ($R_{pp}+2P$), with and without
+10 PCs as covariates. Methods `best` (pooled frequencies), `best_pc`, `glaive` and `glaive[pc]`. The
+attributed shares add up to the direct solve in every fit (to $10^{-4}$).
+
+**Total bias at the rule ($\theta^\perp\ge0.02$, about 2,440 kept), `bn05_sparse`, mean of two seeds:**
+
+| method | $v_o$, no PCs | $v_p$, no PCs | $v_o$, PCs | $v_p$, PCs |
+|---|---|---|---|---|
+| `best` | $-0.012$ | $-0.244$ | $-0.025$ | $-0.035$ |
+| `best_pc` | $-0.028$ | $-0.040$ | $-0.007$ | $-0.008$ |
+| `glaive` | $-0.104$ | $-0.317$ | $-0.023$ | $-0.025$ |
+| `glaive[pc]` | $-0.014$ | $-0.010$ | $-0.015$ | $-0.014$ |
+
+**Does the bias at a fixed $\theta^\perp$ depend on the profile?** Within the kept set, regress each
+proband's share $n\,b_i$ of the $v_p$ bias on its profile (`bn05_sparse`, with PCs; $R^2$):
+
+| method | $\theta^\perp$ | + mean weight | + relatives' share |
+|---|---|---|---|
+| `best` (pooled) | 0.85 | 0.95 | 0.95 |
+| `best_pc` | 0.00 | 0.01 | 0.01 |
+| `glaive` (pooled) | 0.50 | 0.72 | 0.73 |
+| `glaive[pc]` | 0.03 | 0.03 | 0.03 |
+
+(Without PCs: `best` 0.48, 0.73, 0.83; `best_pc` 0.00, 0.01, 0.01.)
+
+- **Pooled frequencies: yes, through the mean weight.** The shares run from $-0.77$ for probands
+  with $m=0$ (trios) through $-0.42$ ($m\le0.2$) and $-0.10$ ($0.2$ to $0.3$) to $+0.12$ to $+0.18$
+  ($m>0.35$). The ancestry part of $R_{pp}$ is shrunk by $(1-m_i)(1-m_k)$ pair by pair, and one $v_p$
+  cannot fit pairs shrunk by different amounts. So the bias comes from the spread of $m$ in the
+  kept set, not from high-$m$ probands alone, and the two ends partly cancel. The HB-4 classes
+  show the same thing: with PCs, the shares of `best`'s kept probands go from $+0.12$ (degree-3
+  imputations) to $-0.76$ (trios).
+- **PC mean: no.** Under `best_pc` and `glaive[pc]` the shares are flat at about $-0.005$ in every
+  mean-weight band and every HB-4 class with more than a few probands. The profile explains at
+  most 1% of their variance, and $\theta^\perp$ explains nothing beyond the threshold.
+- `mig05_sparse` (weak structure): every method is within $\pm0.02$ at the rule, and the profile
+  explains at most 4% of the shares. There is nothing to fix.
+
+**Rules at equal kept counts** (bias in $v_p$, corrected fit, with PCs; seeds 1 and 2): a mean-weight
+cap on top of $\theta^\perp\ge0.02$ against the same number of probands with the highest $\theta^\perp$.
+
+| method | rule | kept | cap | top-$\theta^\perp$ set |
+|---|---|---|---|---|
+| `best` | $m\le0.4$ | 2,128 / 2,104 | $-0.029$ / $-0.026$ | $-0.031$ / $-0.027$ |
+| `best` | $m\le0.35$ | 1,391 / 1,383 | $-0.014$ / $-0.013$ | $-0.018$ / $-0.016$ |
+| `best` | $m\le0.3$ | 1,009 / 1,025 | $-0.008$ / $-0.009$ | $-0.010$ / $-0.010$ |
+| `best_pc` | none | 2,471 / 2,409 | $-0.009$ / $-0.008$ | |
+
+Under pooled frequencies the cap beats a stricter $\theta^\perp$ cut at equal counts in both seeds,
+but only by 0.001 to 0.004. Most of the gain comes from keeping fewer probands, whichever rule picks
+them. To get `best` down to `best_pc`'s level, the cap drops 60% of the kept probands. `best_pc`
+gets there with all of them. Under `best_pc` the cap is no better than a count-matched $\theta^\perp$
+set (without PCs it is worse).
+
+**Conclusion.** The rule stays one number: $\theta^\perp\ge0.02$. What else the bias depends on is
+the mean model, and the profile records it (`mean_model`, `mean_weight`). The fix is a mean model
+that tracks ancestry (`best_pc`, `glaive[pc]`), or PCs as fixed effects; it is not a second
+threshold. Use the profile as a diagnostic: kept probands whose `mean_model` is `pooled` and whose
+`mean_weight` varies widely mean the run's $v_p$ (and to a lesser degree $v_o$) carries this bias
+under population structure. Bench: `fam_impute/bench/info_profile.py`, about 1 CPU-h for the three
+runs.
 
 ## Code
 

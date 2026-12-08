@@ -58,8 +58,10 @@ fileset.
 Every covered proband has a $\theta^\perp$: a block method run with `pcov=false` reports its
 expected value ([profile.md](profile.md)). A proband with none (a fileset written before that)
 is kept and counted: those methods cover only sibships and one-parent families, which are
-informative. Whether the rule should read more than $\theta^\perp$ (the source of the information
-and how much of the imputation rests on the mean model) is in [profile.md](profile.md).
+informative. The rule reads $\theta^\perp$ alone. At a fixed $\theta^\perp$, the bias depends on how
+much of the imputation rests on the mean model (the mean weight), but only when that mean is
+pooled frequencies under population structure. There the fix is the PC mean (`best_pc`), not a
+second threshold ([profile.md](profile.md), Results).
 
 ## Calibration of the default
 

@@ -133,6 +133,10 @@ def test_free_component_fit_under_truncation():
     gb = Pa.Background('gamma', cut=0.006)
     a, sc = gb._truncated_gamma_fit(x[x >= 0.006], np.ones((x >= 0.006).sum()), 3.0, 0.004)
     assert abs(a - 1.5) < 0.15 and abs(sc - 0.004) < 0.0005, (a, sc)
+    # the shape is kept at 1 or more (a decreasing density above the cut gives 1)
+    y = rng.exponential(0.01, 100000)
+    a, sc = gb._truncated_gamma_fit(y[y >= 0.006], np.ones((y >= 0.006).sum()), 0.5, 0.01)
+    assert 1.0 <= a < 1.1 and abs(sc - 0.01) < 0.001, (a, sc)
 
 
 def test_layer1_with_prefilter():

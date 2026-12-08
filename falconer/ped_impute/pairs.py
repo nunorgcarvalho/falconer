@@ -548,7 +548,11 @@ class Background:
 
     def _truncated_gamma_fit(self, x, w, shape, scale):
         """The gamma ('gamma' kind) by weighted maximum likelihood truncated at `cut` (see
-        `_truncated_count_fit`)."""
+        `_truncated_count_fit`), with the shape at least 1.  Below the cut the rows say
+        nothing about the density's form near zero, and unconstrained the shape runs to 0 (a
+        density diverging at zero): on KING segments (window design) that moved a third of
+        the true degree-4 pairs' probability to 'DS' (layer-1 log score of degrees 1-4 from
+        -0.39 to -0.54), while a shape of 1 reproduced the unfiltered scores."""
         from scipy import optimize
         W, A, B = w.sum(), (w * np.log(np.maximum(x, 1e-12))).sum(), (w * x).sum()
 
@@ -565,6 +569,11 @@ class Background:
         except (ValueError, FloatingPointError):
             p = p0
         a, t = np.exp(np.clip(p, -25, 12))
+        if a < 1.0:
+            r = optimize.minimize_scalar(lambda lt: nll(np.array([0.0, lt])),
+                                         bounds=(math.log(1e-6), math.log(1.0)),
+                                         method='bounded')
+            a, t = 1.0, math.exp(r.x)
         return float(a), float(t)
 
     def _ibd2_sd_fit(self, stats_, w):

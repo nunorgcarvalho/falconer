@@ -551,30 +551,32 @@ def stage_impute(a):
 
     arms = {}
     arms['uaf'] = run(fam_true, 'uaf_pop')
-    arms['true'] = run(fam_true, 'snipar_lin:prior=peel', ibd=ibd)
-    runs = []
-    for k in range(K):
-        fam = pedimpute_graph(fi, n, sex_row, blocks, lambda b, k=k: k)
-        runs.append(run(fam, 'snipar_lin:prior=peel', ibd=ibd))
-    arms['ped_map'] = runs[0]
-    # pedImpute's weights: the mixture over its first K hypotheses (weights renormalized)
-    mix = runs[0].copy()
-    wsum = np.zeros(n)
-    acc = np.zeros_like(runs[0], dtype=np.float64)
-    for b in blocks:
-        w = np.array([h['p'] for h in b['hyps'][:K]])
-        w = w / w.sum()
-        for r in b['reps']:
-            wsum[r] = 1.0
-        for k in range(min(K, len(w))):
-            acc[b['reps']] += w[k] * runs[k][b['reps']]
-    inb = wsum > 0
-    mix[inb] = acc[inb]
-    arms['ped_mix'] = mix
-    # the truth's hypothesis where it is in the kept list, the top one elsewhere
-    fam = pedimpute_graph(fi, n, sex_row, blocks,
-                          lambda b: b['truth_index'] if b['truth_index'] >= 0 else 0)
-    arms['ped_truthpick'] = run(fam, 'snipar_lin:prior=peel', ibd=ibd)
+    # two imputers: snipar_lin with the exact (peeled) prior, which needs genotyped sibs or a
+    # parent, and glaive (the BLUP from the genotyped relatives), which also covers probands
+    # with only more distant relatives
+    for tag, key, o in (('lin', 'snipar_lin:prior=peel', dict(ibd=ibd)), ('gl', 'glaive', {})):
+        arms[tag + ':true'] = run(fam_true, key, **o)
+        runs = []
+        for k in range(K):
+            fam = pedimpute_graph(fi, n, sex_row, blocks, lambda b, k=k: k)
+            runs.append(run(fam, key, **o))
+        arms[tag + ':ped_map'] = runs[0]
+        # pedImpute's weights: the mixture over its first K hypotheses (weights renormalized)
+        mix = runs[0].copy()
+        acc = np.zeros_like(runs[0], dtype=np.float64)
+        inb = np.zeros(n, dtype=bool)
+        for b in blocks:
+            w = np.array([h['p'] for h in b['hyps'][:K]])
+            w = w / w.sum()
+            inb[b['reps']] = True
+            for k in range(min(K, len(w))):
+                acc[b['reps']] += w[k] * runs[k][b['reps']]
+        mix[inb] = acc[inb]
+        arms[tag + ':ped_mix'] = mix
+        # the truth's hypothesis where it is in the kept list, the top one elsewhere
+        fam = pedimpute_graph(fi, n, sex_row, blocks,
+                              lambda b: b['truth_index'] if b['truth_index'] >= 0 else 0)
+        arms[tag + ':ped_truthpick'] = run(fam, key, **o)
     # per proband bookkeeping
     cls = np.full(n, '', dtype=object)
     cls[probands] = bench.config_classes(fam_true, probands)
@@ -586,7 +588,7 @@ def stage_impute(a):
     for name, ps in arms.items():
         see, stt, cnt = sq_errors(imp, probands, ps[probands])
         out['arms'][name] = dict(see=see, stt=stt, cnt=cnt)
-        log('%-14s MSE/Var(T) %.4f' % (name, see.sum() / max(stt.sum(), 1e-300)))
+        log('%-18s MSE/Var(T) %.4f (%d probands covered)' % (name, see.sum() / max(stt.sum(), 1e-300), (cnt > 0).sum()))
     _dump(out, os.path.join(a.work, 'imp_result.pkl'))
 
 
@@ -661,41 +663,75 @@ def report_flat(works):
 
 
 def report_impute(works):
-    print('\n### Imputation error (MSE / Var(T) of the parental sum, snipar_lin with the exact prior)\n')
     arms = ('uaf', 'true', 'ped_truthpick', 'ped_mix', 'ped_map')
-    print('| population | probands | ' + ' | '.join(arms) + ' | gap map-true (share of uaf-true) '
-          '| gap mix-true | gap truthpick-true |')
-    print('|' + '---|' * (len(arms) + 5))
-    rows = []
-    for name, res in works:
-        sel = np.ones(len(res['rows']), dtype=bool)
-        for label, sel in (('all', sel), ('in a job with uncertain pairs', res['jinfo'][:, 1] >= 1),
-                           ('in an exact job, top-1 is the truth', (res['jinfo'][:, 0] == 1)
-                            & (res['jinfo'][:, 2] == 1)),
-                           ('in an exact job, top-1 is not the truth', (res['jinfo'][:, 0] == 1)
-                            & (res['jinfo'][:, 2] == 0))):
-            if not sel.any():
+    for tag, title in (('lin', 'snipar_lin with the exact prior (probands with a genotyped sib or parent)'),
+                       ('gl', 'glaive (BLUP from the genotyped relatives)')):
+        print('\n### Imputation error, MSE / Var(T) of the parental sum: %s\n' % title)
+        print('Probands covered by the true-pedigree run; "uaf" is the allele-frequency imputation on '
+              'the same probands.\n')
+        print('| population | subset | probands | ' + ' | '.join(arms) + ' | gap map-true (share of '
+              'uaf-true) | gap mix-true | gap truthpick-true |')
+        print('|' + '---|' * (len(arms) + 6))
+        for name, res in works:
+            A = res['arms']
+            if tag + ':true' not in A:
                 continue
-            v = {a: res['arms'][a]['see'][sel].sum() / res['arms'][a]['stt'][sel].sum()
-                 for a in arms}
-            den = v['uaf'] - v['true']
-            print('| %s, %s | %d | %s | %.4f (%s) | %.4f (%s) | %.4f (%s) |' % (
-                name, label, sel.sum(), ' | '.join('%.4f' % v[a] for a in arms),
-                v['ped_map'] - v['true'], _pct((v['ped_map'] - v['true']) / den) if den else '-',
-                v['ped_mix'] - v['true'], _pct((v['ped_mix'] - v['true']) / den) if den else '-',
-                v['ped_truthpick'] - v['true'],
-                _pct((v['ped_truthpick'] - v['true']) / den) if den else '-'))
-    print('\nBy configuration class of the proband (true graph), all probands:\n')
+            cov = np.ones(len(res['rows']), dtype=bool)
+            for k in ('true', 'ped_map', 'ped_mix', 'ped_truthpick'):
+                cov &= A[tag + ':' + k]['cnt'] > 0
+            for label, sel in (('all covered', cov),
+                               ('in an exact job with uncertain pairs',
+                                cov & (res['jinfo'][:, 0] == 1) & (res['jinfo'][:, 1] >= 1)),
+                               ('... top-1 is the truth', cov & (res['jinfo'][:, 0] == 1)
+                                & (res['jinfo'][:, 1] >= 1) & (res['jinfo'][:, 2] == 1)),
+                               ('... top-1 is not the truth', cov & (res['jinfo'][:, 0] == 1)
+                                & (res['jinfo'][:, 1] >= 1) & (res['jinfo'][:, 2] == 0))):
+                if sel.sum() < 10:
+                    continue
+                v = {}
+                for k in arms:
+                    d = A['uaf'] if k == 'uaf' else A[tag + ':' + k]
+                    v[k] = d['see'][sel].sum() / d['stt'][sel].sum()
+                den = v['uaf'] - v['true']
+                f = lambda x: '%.4f (%s)' % (x, _pct(x / den) if den else '-')      # noqa: E731
+                print('| %s | %s | %d | %s | %s | %s | %s |' % (
+                    name, label, sel.sum(), ' | '.join('%.4f' % v[a] for a in arms),
+                    f(v['ped_map'] - v['true']), f(v['ped_mix'] - v['true']),
+                    f(v['ped_truthpick'] - v['true'])))
+    print('\nBy configuration class of the proband (true graph), glaive, probands it covers:\n')
     print('| population | class | probands | ' + ' | '.join(arms) + ' |')
     print('|' + '---|' * (len(arms) + 3))
     for name, res in works:
+        A = res['arms']
+        if 'gl:true' not in A:
+            continue
         for c in sorted(set(res['cls'])):
-            sel = res['cls'] == c
+            sel = (res['cls'] == c) & (A['gl:true']['cnt'] > 0) & (A['gl:ped_map']['cnt'] > 0)
             if sel.sum() < 20:
                 continue
-            v = {a: res['arms'][a]['see'][sel].sum() / res['arms'][a]['stt'][sel].sum()
-                 for a in arms}
-            print('| %s | %s | %d | %s |' % (name, c, sel.sum(), ' | '.join('%.4f' % v[a] for a in arms)))
+            v = {k: (A['uaf'] if k == 'uaf' else A['gl:' + k])['see'][sel].sum()
+                 / (A['uaf'] if k == 'uaf' else A['gl:' + k])['stt'][sel].sum() for k in arms}
+            print('| %s | %s | %d | %s |' % (name, c, sel.sum(), ' | '.join('%.4f' % v[k] for k in arms)))
+
+
+def report_coverage(works):
+    print('\n### Share of true close pairs that sit together in one exactly searched job\n')
+    print('| population | degree | true pairs | in one exact job | in neither person\'s job | only in windows or fallback |')
+    print('|---|---|---|---|---|---|')
+    for name, ped, prep in works:
+        blk = np.full(ped['n'], -1)
+        for q, j in enumerate(ped['jobs']):
+            if j['kind'] == 'block' and 'reps' in j:
+                blk[j['reps']] = q
+        tr = prep['truth']
+        for d in (1, 2, 3):
+            m = tr['degree'] == d
+            i, j = tr['i'][m], tr['j'][m]
+            same = (blk[i] >= 0) & (blk[i] == blk[j])
+            neither = (blk[i] < 0) & (blk[j] < 0)
+            print('| %s | %d | %d | %s | %s | %s |' % (name, d, m.sum(), _pct(same.mean()),
+                                                      _pct(neither.mean()),
+                                                      _pct(1 - same.mean() - neither.mean())))
 
 
 def stage_report(a):
@@ -715,6 +751,8 @@ def stage_report(a):
             ped['summary'].get('method')))
     report_ranks(peds)
     report_flat(peds)
+    report_coverage([(nm, ped, _load(os.path.join(w, 'prep.pkl')))
+                     for (nm, ped), w in zip(peds, [w for w in names if os.path.exists(os.path.join(w, 'ped.pkl'))])])
     if imps:
         report_impute(imps)
 

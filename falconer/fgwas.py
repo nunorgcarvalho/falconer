@@ -131,7 +131,7 @@ from .gwas import _LUT, _Source, _labels
 from .results import Result
 
 __all__ = ['DESIGNS', 'NT_NONE', 'NT_BOTH', 'NT_ONE', 'NT_PATERNAL', 'NT_MATERNAL',
-           'LINEAR_SOURCES', 'FGWASResult', 'fit', 'reml_sibship', 'nt_groups',
+           'LINEAR_SOURCES', 'NEFF_COLUMNS', 'NEFF_PRED_TOL', 'FGWASResult', 'fit', 'reml_sibship', 'nt_groups',
            'parents_from_fam_impute', 'trio_equivalent_neff', 'relative_neff', 'bias_summary']
 
 DESIGNS = ('population', 'sib_difference', 'trio', 'young', 'unified', 'nt', 'robust')
@@ -139,6 +139,8 @@ NT_NONE, NT_BOTH, NT_ONE, NT_PATERNAL, NT_MATERNAL = 0, 1, 2, 3, 4
 _GROUP_NAMES = ('both', 'one', 'paternal', 'maternal')
 # fam_impute sources whose parental values are linear in the proband's own genotype
 LINEAR_SOURCES = ('uaf_pop', 'uaf_pc', 'af_pop', 'af_pc')
+NEFF_COLUMNS = ('neff_dir', 'neff_ntc', 'neff_pop', 'neff_dir_pred', 'neff_dir_tan')
+NEFF_PRED_TOL = 0.10    # neff_design.md section 6: flag predicted vs realized off by more than 10%
 _BLOCK_BYTES = 1 << 27
 _DET_TOL = 1e-9
 
@@ -162,7 +164,17 @@ class FGWASResult(Result):
     beta_population, se_population
                         (m,) delta + alpha (Model 2: + (alpha_p + alpha_m) / 2) for the
                         designs with parental terms
-    neff                (m,) effective sample size (trio-equivalent by default)
+    neff                (m,) effective sample size of `beta`'s estimand (trio-equivalent by
+                        default; `neff=` replaces it)
+    neff_dir, neff_ntc, neff_pop
+                        (m,) realized N_eff in trio units from the standard errors (tier C of
+                        neff_design.md): the direct effect, the average NTC and the population
+                        effect; NaN where the design does not estimate the target
+    neff_dir_pred       (m,) a-priori N_eff of the direct effect from the imputation's
+                        theta_perp at the fitted sibling residual correlation (tier A/B); NaN
+                        where it cannot be predicted (module docstring)
+    neff_dir_tan        (m,) neff_dir in Tan et al.'s unit (unrelated individuals in a standard
+                        GWAS)
     freq                (m,) frequency of the counted allele among the analysed rows
     freq_impute         (m,) frequency used for the linear imputation, or None
     n, n_sibships       individuals analysed, sibships with two or more of them
@@ -181,6 +193,11 @@ class FGWASResult(Result):
     p: np.ndarray
     freq: np.ndarray
     neff: np.ndarray = None
+    neff_dir: np.ndarray = None
+    neff_ntc: np.ndarray = None
+    neff_pop: np.ndarray = None
+    neff_dir_pred: np.ndarray = None
+    neff_dir_tan: np.ndarray = None
     alpha: np.ndarray = None
     se_alpha: np.ndarray = None
     alpha_paternal: np.ndarray = None
@@ -196,7 +213,8 @@ class FGWASResult(Result):
     n_by_group: np.ndarray = field(default=None, repr=False)
     individuals: np.ndarray = field(default=None, repr=False)
 
-    _dict_exclude = ('beta', 'se', 'z', 'p', 'freq', 'neff', 'alpha', 'se_alpha',
+    _dict_exclude = ('beta', 'se', 'z', 'p', 'freq', 'neff', 'neff_dir', 'neff_ntc', 'neff_pop',
+                     'neff_dir_pred', 'neff_dir_tan', 'alpha', 'se_alpha',
                      'alpha_paternal', 'alpha_maternal', 'se_alpha_paternal',
                      'se_alpha_maternal', 'beta_population', 'se_population', 'coef', 'cov',
                      'freq_impute', 'n_by_group', 'individuals')
@@ -212,6 +230,11 @@ class FGWASResult(Result):
         if self.neff is not None:
             v = self.neff[np.isfinite(self.neff)]
             yield 'neff_mean', lab, (), float(np.mean(v)) if v.size else math.nan, None
+        nd = self.diagnostics.get('neff') if isinstance(self.diagnostics, dict) else None
+        if nd:
+            for k in ('neff_dir_median', 'neff_dir_harmonic', 'neff_dir_pred', 'pred_ratio_median'):
+                if k in nd:
+                    yield k, None, (), float(nd[k]), None
         for k in ('sigma2_s', 'sigma2_e'):
             yield k, None, (), float(self.varcomp.get(k, math.nan)), None
 
@@ -230,6 +253,11 @@ class FGWASResult(Result):
                       ('ALPHA_MAT', self.alpha_maternal), ('SE_ALPHA_MAT', self.se_alpha_maternal),
                       ('BETA_POP', self.beta_population), ('SE_POP', self.se_population),
                       ('NEFF', self.neff)):
+            if a is not None:
+                cols[nm] = a
+        # N_eff columns under the field names of neff_design.md section 6 (decision D-0084)
+        for nm in NEFF_COLUMNS:
+            a = getattr(self, nm)
             if a is not None:
                 cols[nm] = a
         return pd.DataFrame(cols)
@@ -285,6 +313,210 @@ def bias_summary(beta, se):
 
 
 # --------------------------------------------------------------------------
+# N_eff columns (neff_design.md section 6, decision D-0084)
+# --------------------------------------------------------------------------
+_OMEGA_TRIO = (0.75, -0.25, 0.75)       # Omega~ (pp, pm, mm) of two genotyped parents: I - J/4
+
+
+def _default_theta_perp(st, per_parent):
+    """(k,) theta_perp of rows from their parent status alone (`fit` fills NaN cells of
+    `theta_perp=` with it): both parents observed 1; none (filled with g/2 + f per parent,
+    the linear imputation of a singleton) 0; with per-parent input, one observed and the
+    other missing (filled with g/2 + f) 3/4, the second moment of that fill: the filled
+    parent's D is 0 and the observed one's Var(h - g/2) = 3V/4 (it is not the calibrated
+    value 1/2 of an imputation from phase; the fill ignores the observed parent); anything
+    imputed NaN (unknown: pass `theta_perp=`)."""
+    st = np.asarray(st)
+    out = np.full(st.shape[0], np.nan)
+    obs, none = st == 0, st < 0
+    out[obs.all(axis=1)] = 1.0
+    out[none.all(axis=1)] = 0.0
+    if per_parent:
+        out[(obs[:, 0] & none[:, 1]) | (obs[:, 1] & none[:, 0])] = 0.75
+    return out
+
+
+def _default_omega(st):
+    """(k, 3) Omega~ (pp, pm, mm) from the parent status, as `_default_theta_perp` (NaN where
+    a parent is imputed).  st is [mother, father]."""
+    st = np.asarray(st)
+    out = np.full((st.shape[0], 3), np.nan)
+    obs, none = st == 0, st < 0
+    out[obs.all(axis=1)] = _OMEGA_TRIO
+    out[none.all(axis=1)] = 0.0
+    out[obs[:, 0] & none[:, 1]] = (0.0, 0.0, 0.75)      # mother observed, father filled
+    out[obs[:, 1] & none[:, 0]] = (0.75, 0.0, 0.0)      # father observed, mother filled
+    return out
+
+
+def _family_mean(A, starts):
+    sizes = np.diff(starts)
+    return np.add.reduceat(A, starts[:-1], axis=0) / (sizes[:, None] if A.ndim == 2 else sizes)
+
+
+def _pred_m1_per_snp(tp_f, sizes, r):
+    """Pooled Model 1 a-priori N_eff per SNP from per-family theta_perp (F, m) at sibling
+    residual correlation r: the expected GLS information of `neff.neff_direct` (model 'm1'),
+    which is affine in theta_perp, summed per SNP.  Returns dict delta, alpha, beta (m,)."""
+    from .fam_impute import neff as _neff
+    n = sizes.astype(np.float64)
+    s_all, s_d = _neff._sib_weights(n, r)
+    A = float(np.sum(0.5 * (s_all + s_d)))
+    B = float(np.sum(s_all))
+    E22 = B + s_all @ tp_f
+    det = A * E22 - B * B
+    with np.errstate(divide='ignore', invalid='ignore'):
+        est = det > 1e-9 * A * np.maximum(E22, 1e-300)
+        out = {'delta': np.where(est, 2.0 * det / E22, 0.0),
+               'alpha': np.where(est, det / A, 0.0),
+               'beta': np.where(est, det / (E22 - 2.0 * B + A), 0.0)}
+    return out
+
+
+def _neff_columns(res, *, starts, sizes, st_rows, tp_rows, om_rows, per_parent, y_rows, say):
+    """Fill res.neff_dir, neff_ntc, neff_pop, neff_dir_pred, neff_dir_tan and
+    res.diagnostics['neff'], and log the N_eff line and the predicted-vs-realized check."""
+    from .fam_impute import neff as _neff
+    m = res.m
+    nan = np.full(m, np.nan)
+    vc = res.varcomp
+    s2 = vc['sigma2_s'] + vc['sigma2_e']
+    r = float(vc.get('h', 0.0)) if vc['sigma2_s'] > 0 else 0.0
+    design = res.design
+    trio_like = design in ('trio', 'young', 'unified')
+
+    def from_se(se, target):
+        return np.asarray(_neff.neff_from_se(se, res.freq, s2, target=target), dtype=np.float64)
+
+    if design == 'population':
+        res.neff_dir, res.neff_pop, res.neff_ntc = nan.copy(), from_se(res.se, 'beta'), nan.copy()
+    else:
+        res.neff_dir = from_se(res.se, 'delta')
+        res.neff_ntc, res.neff_pop = nan.copy(), nan.copy()
+    if trio_like:
+        if res.parsum:
+            se_a = res.se_alpha
+        else:
+            c = np.array([0.0, 0.5, 0.5])
+            se_a = np.sqrt(np.einsum('i,wij,j->w', c, res.cov, c))
+        res.neff_ntc = from_se(se_a, 'alpha')
+        res.neff_pop = from_se(res.se_population, 'beta')
+    sigma2_y = float(np.var(y_rows, ddof=1)) if y_rows.size > 1 else math.nan
+    res.neff_dir_tan = np.asarray(_neff.to_tan(res.neff_dir, 'delta', sigma2_y=sigma2_y,
+                                               sigma2_eps=s2), dtype=np.float64)
+
+    # a priori (tiers A/B): the imputation's theta_perp at the fitted r
+    pred = nan.copy()
+    diag = {'r': r, 'sigma2_y': sigma2_y, 'sigma2': s2, 'n': int(res.n)}
+    why = None
+    pred_r0 = math.nan
+    if trio_like:
+        default = _default_theta_perp(st_rows, per_parent)
+        if tp_rows is None:
+            tp = default
+        elif tp_rows.ndim == 1:
+            tp = np.where(np.isfinite(tp_rows), tp_rows, default)
+        else:
+            tp = np.where(np.isfinite(tp_rows), tp_rows, default[:, None])
+        tp_row_mean = tp if tp.ndim == 1 else np.mean(tp, axis=1)
+        n_unknown = int(np.sum(~np.isfinite(tp_row_mean)))
+        n_neg = int(np.sum(tp_row_mean < -1e-6))
+        if n_unknown:
+            why = ('theta_perp unknown for %d analysed rows with imputed parents (pass '
+                   'theta_perp=, e.g. from parents_from_fam_impute)' % n_unknown)
+        elif n_neg:
+            why = ('%d analysed rows have theta_perp < 0 (the imputation does not condition on '
+                   'the individual, condition C2; e.g. af_* methods)' % n_neg)
+        else:
+            tp = np.clip(tp, 0.0, None)
+            tp_f = _family_mean(tp, starts)
+            tpm_f = tp_f if tp_f.ndim == 1 else np.mean(tp_f, axis=1)
+            spread = np.maximum.reduceat(tp_row_mean, starts[:-1]) - \
+                np.minimum.reduceat(tp_row_mean, starts[:-1])
+            n_mixed = int(np.sum(spread > 1e-6))
+            if n_mixed:
+                say('N_eff prediction: %d sibships whose members differ in theta_perp enter with '
+                    'their mean (neff_direct models a sibship as sharing one imputation)' % n_mixed)
+            if res.parsum:
+                d = _neff.neff_direct(tpm_f, family_size=sizes, r=r, model='m1')
+                d0 = _neff.neff_direct(tpm_f, family_size=sizes, r=0.0, model='m1')
+                if tp_f.ndim == 2:
+                    pred = _pred_m1_per_snp(tp_f, sizes, r)['delta']
+                else:
+                    pred = np.full(m, d['delta'])
+            else:
+                om = om_rows
+                dom = _default_omega(st_rows)
+                om = dom if om is None else np.where(np.isfinite(om).all(axis=1)[:, None], om, dom)
+                if not np.isfinite(om).all():
+                    why = ('Omega~ unknown for %d analysed rows with imputed parents (pass omega=, '
+                           'e.g. from parents_from_fam_impute)'
+                           % int(np.sum(~np.isfinite(om).all(axis=1))))
+                    d = d0 = None
+                else:
+                    om_f = _family_mean(om, starts)
+                    d = _neff.neff_direct(omega=om_f, family_size=sizes, r=r, model='m2')
+                    d0 = _neff.neff_direct(omega=om_f, family_size=sizes, r=0.0, model='m2')
+                    pred = np.full(m, d['delta'])
+                    diag['m2_estimable'] = bool(d['estimable']['delta'])
+                    if not d['estimable']['delta']:
+                        say('WARNING: Model 2: the direct effect is not estimable a priori from '
+                            'these imputations (their summed Omega~ does not separate the '
+                            'parents, e.g. relatives through one side only; neff_design.md 2.3); '
+                            'use Model 1 (parsum=True)')
+            if d is not None:
+                pred_r0 = float(d0['delta'])
+                diag.update(Theta=float(d['Theta']), neff_pred_ntc=float(d['alpha']),
+                            neff_pred_pop=float(d['beta']), neff_dir_pred_r0=pred_r0)
+    elif design == 'sib_difference':
+        pred = np.full(m, _neff.neff_sibdiff(sizes, r=r))
+        pred_r0 = _neff.neff_sibdiff(sizes, r=0.0)
+        diag['neff_dir_pred_r0'] = pred_r0
+    res.neff_dir_pred = pred
+    if why is not None:
+        say('N_eff prediction skipped: ' + why)
+
+    # summaries and the predicted-vs-realized check (flag above NEFF_PRED_TOL)
+    def med(a):
+        return _neff.summarize(a)
+
+    sd, sn, sp_, st_ = med(res.neff_dir), med(res.neff_ntc), med(res.neff_pop), med(res.neff_dir_tan)
+    sprd = med(pred)
+    diag.update(neff_dir_median=sd['median'], neff_dir_harmonic=sd['harmonic_mean'],
+                neff_ntc_median=sn['median'], neff_ntc_harmonic=sn['harmonic_mean'],
+                neff_pop_median=sp_['median'], neff_pop_harmonic=sp_['harmonic_mean'],
+                neff_dir_tan_median=st_['median'], neff_dir_tan_harmonic=st_['harmonic_mean'],
+                neff_dir_pred=sprd['median'], n_snps=sd['n_snps'] or sp_['n_snps'])
+    if design == 'population':
+        say('N_eff (trio units) population %s (median over %d SNPs; harmonic mean %s); per '
+            'individual %.3g' % (_neff._fmt(sp_['median']), sp_['n_snps'],
+                                 _neff._fmt(sp_['harmonic_mean']), sp_['median'] / max(res.n, 1)))
+    else:
+        line = _neff.log_line({'delta': sd['median'], 'alpha': sn['median'], 'beta': sp_['median'],
+                               'N': res.n},
+                              pred=sprd['median'] if np.isfinite(sprd['median']) else None)
+        say(line + ' (medians over %d SNPs; harmonic mean direct %s; Tan et al.\'s unit direct %s)'
+            % (sd['n_snps'], _neff._fmt(sd['harmonic_mean']), _neff._fmt(st_['median'])))
+    if np.isfinite(sprd['median']):
+        with np.errstate(divide='ignore', invalid='ignore'):
+            ratio = res.neff_dir / pred
+        sr = med(ratio)
+        hr = sd['harmonic_mean'] / sprd['harmonic_mean'] if sprd['harmonic_mean'] > 0 else math.nan
+        flag = bool(np.isfinite(sr['median']) and abs(sr['median'] - 1.0) > NEFF_PRED_TOL)
+        diag.update(pred_ratio_median=sr['median'], pred_ratio_harmonic=hr, pred_flag=flag)
+        msg = ('N_eff check, realized (from the SE) / predicted (from theta_perp at r = %.3g): median '
+               '%.3f over %d SNPs, ratio of harmonic means %.3f; design value at r = 0: %s'
+               % (r, sr['median'], sr['n_snps'], hr, _neff._fmt(pred_r0)))
+        if flag:
+            msg += ('. FLAG: off by more than %g%%: the imputation carries less (or more) than its '
+                    'theta_perp reports (miscalibration), or the model departs from the '
+                    'prediction (structure, inbreeding or assortative mating; covariates '
+                    'absorbing genotype variance)' % (100 * NEFF_PRED_TOL))
+        say(msg)
+    res.diagnostics['neff'] = diag
+
+
+# --------------------------------------------------------------------------
 # inputs from other stages
 # --------------------------------------------------------------------------
 def parents_from_fam_impute(res, n_rows, *, linear_sources=LINEAR_SOURCES):
@@ -295,7 +527,10 @@ def parents_from_fam_impute(res, n_rows, *, linear_sources=LINEAR_SOURCES):
     is per parent (else None), parent_status (n_rows, 2) int8 [mother, father] (0 observed, 1
     imputed, -1 none) and related (n_rows,) bool: imputed or observed by a method that is not a
     linear function of the proband alone (`linear_sources`) and with theta_perp > 0 or a
-    genotyped parent.  Pass the arrays through as `fit(..., **parents)` keyword arguments."""
+    genotyped parent; theta_perp (n_rows,) float, each proband's target value (NaN for rows
+    that are not probands or have nothing imputed), and omega (n_rows, 3) float, its Omega~
+    (pp, pm, mm; paternal first; NaN where unknown), for the a-priori N_eff (`neff_dir_pred`).
+    Pass the arrays through as `fit(..., **parents)` keyword arguments."""
     rows = np.asarray(res.individuals, dtype=np.int64)
     m = len(res.sites)
     par = np.full((n_rows, m), np.nan, dtype=np.float32)
@@ -318,7 +553,13 @@ def parents_from_fam_impute(res, n_rows, *, linear_sources=LINEAR_SOURCES):
         informative = obs | ~(tp <= 0)
     rel = np.zeros(n_rows, dtype=bool)
     rel[rows] = (src != '') & ~lin & informative
-    return {'par_sum': par, 'mother': mo, 'father': fa, 'parent_status': st, 'related': rel}
+    from .fam_impute._neff_stage import result_omega
+    tpr = np.full(n_rows, np.nan)
+    tpr[rows] = np.where(src != '', tp, np.nan)
+    omr = np.full((n_rows, 3), np.nan)
+    omr[rows] = np.where((src != '')[:, None], result_omega(res)[np.asarray(res.target)], np.nan)
+    return {'par_sum': par, 'mother': mo, 'father': fa, 'parent_status': st, 'related': rel,
+            'theta_perp': tpr, 'omega': omr}
 
 
 def nt_groups(n_rows, m, *, parent_status=None, sib_pairs=None, ibd_state=None):
@@ -494,7 +735,7 @@ def _decode(src, rows, lo, hi):
 def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=None,
         parent_status=None, related=None, family=None, nt_group=None, transmitted=None,
         freq=None, parsum=True, varcomp=None, covariate_names=None, block_snps=None, neff=None,
-        log=None):
+        theta_perp=None, omega=None, log=None):
     """Family-based GWAS of one phenotype (see the module docstring for the designs, the model
     and the conventions).  Returns an FGWASResult.
 
@@ -521,6 +762,10 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
     varcomp     'sibship' (REML; the default with `family`), 'ols' (the default without) or
                 (sigma2_s, sigma2_e)
     neff        callable(result) -> (m,) for `result.neff` (default trio_equivalent_neff)
+    theta_perp  (n,) or (n, m) theta_perp of each row's parental values (NaN: from the parent
+                status, see the module docstring), for the a-priori `neff_dir_pred`
+    omega       (n, 3) or (n, 2, 2) Omega~ per row (paternal first), for `neff_dir_pred` under
+                Model 2 (NaN rows: from the parent status)
     block_snps  SNPs per block (default: about 128 MB of working arrays)
     log         callable for progress lines (all lines also go to result.messages)"""
     t_start = time.time()
@@ -583,6 +828,18 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
         st = np.asarray(parent_status, dtype=np.int8)
         if st.shape != (n_all, 2):
             raise ValueError('parent_status must be (n, 2)')
+    tp_in = om_in = None
+    if theta_perp is not None:
+        tp_in = np.asarray(theta_perp, dtype=np.float64)
+        if tp_in.shape not in ((n_all,), (n_all, m)):
+            raise ValueError('theta_perp must be (n,) or (n, m) = (%d, %d), got %s'
+                             % (n_all, m, tp_in.shape))
+    if omega is not None:
+        om_in = np.asarray(omega, dtype=np.float64)
+        if om_in.shape == (n_all, 2, 2):
+            om_in = np.stack([om_in[:, 0, 0], om_in[:, 0, 1], om_in[:, 1, 1]], axis=1)
+        if om_in.shape != (n_all, 3):
+            raise ValueError('omega must be (n, 3) or (n, 2, 2), got %s' % (om_in.shape,))
     if related is None:
         rel = (st >= 0).all(axis=1)
     else:
@@ -855,6 +1112,10 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
     say('family GWAS (%s%s): %d individuals, %d sibships of 2+, %d SNPs'
         % (design, '' if design in ('population', 'sib_difference', 'nt', 'robust') else
            (', Model 1' if parsum else ', Model 2'), n, n_sib, m))
+    _neff_columns(res, starts=starts, sizes=sizes, st_rows=st[rows],
+                  tp_rows=None if tp_in is None else tp_in[rows],
+                  om_rows=None if om_in is None else om_in[rows], per_parent=per_parent,
+                  y_rows=y[rows], say=say)
     if nbg is not None:
         tot = nbg.mean(axis=0)
         say('mean individuals per SNP by NT group: ' +

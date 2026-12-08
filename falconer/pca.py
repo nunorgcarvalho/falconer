@@ -401,14 +401,17 @@ class PCAResult(Result):
         """(k,) share of trace(K) explained by each component."""
         return self.values / self.trace
 
-    def project(self, X, block=4096):
+    def project(self, X, block=4096, negative_missing=True):
         """(q, k) scores of new rows on these components: Z_new V / sqrt(n_sites), with Z_new
         standardized by the fit's own frequencies, as `scores` are for the rows used (projecting
         them reproduces `scores`).  X is a dense (q, m) array of dosages over the SNPs of the
         input, in copies of the counted allele, and may hold non-integer values (e.g. a
-        mid-parent dosage, an imputed parental sum / 2).  NaN (or a negative value) counts as
-        missing and is replaced by the fit's mean (Z = 0), as is every SNP monomorphic in the
-        fit.  Plain projection, without a correction for its shrinkage."""
+        mid-parent dosage, an imputed parental sum / 2).  NaN counts as missing and is replaced
+        by the fit's mean (Z = 0), as is every SNP monomorphic in the fit; so does a negative
+        value (a missing-genotype code) unless `negative_missing` is False, which projects
+        negative values as they are (expected dosages from an imputation, whose rounding can
+        leave values just below 0).  Plain projection, without a correction for its
+        shrinkage."""
         X = np.asarray(X)
         X = X[None, :] if X.ndim == 1 else X
         m = self.loadings.shape[0]
@@ -424,7 +427,8 @@ class PCAResult(Result):
         for lo in range(0, m, int(block)):
             hi = min(m, lo + int(block))
             D = np.asarray(X[:, lo:hi], dtype=np.float64)
-            D = np.where(np.isfinite(D) & (D >= 0), D, mu[lo:hi])
+            ok = np.isfinite(D) if not negative_missing else np.isfinite(D) & (D >= 0)
+            D = np.where(ok, D, mu[lo:hi])
             out += ((D - mu[lo:hi]) * inv[lo:hi]) @ L[lo:hi]
         return out
 

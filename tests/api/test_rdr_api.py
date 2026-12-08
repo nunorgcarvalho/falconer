@@ -339,6 +339,34 @@ def test_parental_pcs():
     np.testing.assert_allclose(rdr.parental_pcs(r, S), (r.scores[:40] + r.scores[40:80]) / 2, atol=1e-9)
 
 
+def test_parental_pcs_negative_rounding():
+    """An imputed parental sum is an expectation: rounding that leaves an exact 0 just below 0
+    must not turn the cell into a missing one (mean-imputed by PCAResult.project's default),
+    and a negative linear prediction is projected as it is (linearity); only NaN is missing."""
+    from falconer import pca
+    rng = np.random.default_rng(26)
+    G = rng.binomial(2, rng.uniform(0.05, 0.5, 300), (120, 300)).astype(float)
+    r = pca.pca(G, 3, 'exact')
+    S = G[:40] + G[40:80]
+    noisy = np.where(S == 0, -1e-7, S)                    # float rounding of exact zeros
+    assert (noisy < 0).sum() > 100
+    np.testing.assert_allclose(rdr.parental_pcs(r, noisy), rdr.parental_pcs(r, S), atol=1e-8)
+    # the default projection would mean-impute those cells: a visible error
+    assert np.abs(r.project(noisy / 2) - rdr.parental_pcs(r, S)).max() > 1e-3
+    # linear in the sum, negative values included
+    A = S - 0.3
+    np.testing.assert_allclose(rdr.parental_pcs(r, A),
+                               rdr.parental_pcs(r, S) - r.project(np.full((1, 300), 0.15),
+                                                                  negative_missing=False)
+                               + r.project(np.zeros((1, 300)), negative_missing=False), atol=1e-9)
+    # NaN is still missing: the cell contributes 0 (the fit mean)
+    Sn = S.copy()
+    Sn[0, 5] = np.nan
+    Sm = S.copy()
+    Sm[0, 5] = 2.0 * 2.0 * r.freq[5]                      # parental sum at the fit mean
+    np.testing.assert_allclose(rdr.parental_pcs(r, Sn), rdr.parental_pcs(r, Sm), atol=1e-12)
+
+
 def test_fixed_effect_variance_hand():
     C = np.array([[0.0], [1.0], [2.0], [3.0]])
     est, se, raw = rdr.fixed_effect_variance(C, [2.0], [[0.25]])

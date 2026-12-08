@@ -329,9 +329,12 @@ def parental_pcs(pca_result, parental_sum):
     over the SNPs of the PCA's input, NaN = missing) projected onto the components of
     `pca_result` (a falconer.pca.PCAResult), on the same scale as the probands' own scores
     (`PCAResult.project`).  This is the mid-parent genotype of Sotoudeh et al. (2026, PNAS),
-    projected; for a linear imputation it is the expected parental PC position given the data."""
+    projected; for a linear imputation it is the expected parental PC position given the data.
+    Only NaN counts as missing: an imputed sum is an expectation, and values just below 0
+    (rounding of an exact 0) or below it (a linear prediction) are projected as they are, not
+    replaced by the mean as `project` does by default."""
     S = np.asarray(parental_sum, dtype=np.float64)
-    return pca_result.project(S / 2.0)
+    return pca_result.project(S / 2.0, negative_missing=False)
 
 
 def _dense_grms(G, n_threads):

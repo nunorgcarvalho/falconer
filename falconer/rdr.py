@@ -6,6 +6,9 @@ r"""RDR fits that return the variance explained by PCs to the non-direct total.
     res.v_direct, res.v_nondirect, res.pc_var            # -> RDRResult
     res = rdr.fit(G, y, pcs, method='he')                # Haseman-Elston
     res = rdr.fit(G, y, pcs, pc_effect='random')         # PCs as a fourth variance component
+    ppc = rdr.parental_pcs(pca_res, S)                   # mid-parent PCs from (imputed) parents
+    res = rdr.fit(G, y, ppc, direct_pcs=pcs)             # parental PCs + the probands' own:
+    res.pc_direct                                        #   direct signal along the PCs
 
 Why
 ---
@@ -59,6 +62,30 @@ as non-direct.  Under drift alone the relationship matrices predict them, and no
 twice.  Adjusting for PCs of the *parents* (e.g. computed from imputed parental genotypes) instead
 of the probands' own targets this more narrowly; `pcs` takes any fixed-effect PC matrix.
 
+Parental PCs, and the direct signal along the PCs (`direct_pcs`)
+-----------------------------------------------------------------
+`pcs` may be the probands' PCs or their parents' (`parental_pcs`: the parental sum / 2, true or
+imputed, projected onto the same components; the mid-parent PCs of Sotoudeh et al. 2026, PNAS,
+"Quantifying direct genetic signal captured by principal component adjustment").  A proband's PC
+position is the mid-parent's plus a Mendelian segregation term, which is independent of ancestry
+and environment given the parents.  So when the probands' own PCs $D$ are fitted next to the
+parental PCs $C$ (`direct_pcs=D`), their effects $\gamma$ are identified within families and are
+direct, as in Sotoudeh et al.'s within-family PC models.  The PC variance then splits with
+$\hat\beta = (\hat\alpha, \hat\gamma)$, $S$ the covariance of the centered columns $[C, D]$ and
+$S_D$ its $D$ block (zero elsewhere):
+
+$$\texttt{pc\_direct} = \hat\gamma'S_{DD}\hat\gamma - \mathrm{tr}(S_D\,\widehat{\mathrm{Cov}}(\hat\beta)),\qquad
+\texttt{pc\_var} = \hat\beta'(S - S_D)\hat\beta - \mathrm{tr}((S - S_D)\,\widehat{\mathrm{Cov}}(\hat\beta)),$$
+
+and `v_direct` $= v_o +$ `pc_direct`, `v_nondirect` $= v_p + v_{op} +$ `pc_var`.  The two add up to
+the `pc_var` of a fit with all the columns as `pcs`.  `pc_direct` is the variance of the direct
+effects along the probands' PCs beyond what $v_oR_{oo}$ predicts there (selection, say); the
+cross term between the parental and the probands' parts goes with the non-direct side, as
+$v_{op}$ does.  It is estimated from the segregation variance of the PC positions alone, so it is
+noisy where that is small (discrete demes; few PCs that vary within families).  With imputed
+parents the gap $D - C$ also holds the imputation error, which follows ancestry under a pooled
+mean: then $\gamma$ is no longer purely direct.
+
 Standard errors: $\mathrm{Var}(\texttt{pc\_var}) \approx 4\hat\beta'S\Sigma S\hat\beta +
 2\,\mathrm{tr}(S\Sigma S\Sigma)$ with $\Sigma = \widehat{\mathrm{Cov}}(\hat\beta)$ (Gaussian
 quadratic form).  For a Gaussian phenotype $\hat\beta$ is uncorrelated with the HE estimates (a
@@ -91,7 +118,7 @@ import numpy as np
 
 from .results import Result
 
-__all__ = ['RDRResult', 'fit', 'fixed_effect_variance']
+__all__ = ['RDRResult', 'fit', 'fixed_effect_variance', 'parental_pcs']
 
 
 @dataclass
@@ -99,11 +126,14 @@ class RDRResult(Result):
     """The result of `fit`.
 
     table() estimates:
-        v_direct, v_nondirect     the direct component, and the non-direct total (parental
-                                  components + pc_var)
+        v_direct, v_nondirect     the direct total (direct components + pc_direct), and
+                                  the non-direct total (parental components + pc_var)
         pc_var, pc_var_raw        the variance along the PCs: model-corrected (added to the
                                   non-direct total) and the raw sample variance of the fitted
                                   PC values (fixed effects only)
+        pc_direct                 with direct_pcs: the variance along the probands' own PCs
+                                  given the parental ones, beyond what the fit predicts
+                                  (0 without direct_pcs)
         var[<grm>], var_e         every variance component of the underlying fit
         h2_direct, h2_nondirect   shares of the total (sum of the variance components + pc_var);
                                   no standard error
@@ -122,9 +152,12 @@ class RDRResult(Result):
     pc_var: float
     pc_var_se: float
     pc_var_raw: float
-    var: np.ndarray                     # (K + 1,) the variance components (GRMs, then var_e)
-    var_se: np.ndarray
-    total: float
+    pc_direct: float = 0.0              # direct variance along the probands' PCs given the
+    pc_direct_se: float = 0.0           # parental ones (direct_pcs only; else 0)
+    n_direct_pcs: int = 0
+    var: np.ndarray = None                    # (K + 1,) the variance components (GRMs, then var_e)
+    var_se: np.ndarray = None
+    total: float = np.nan
     fit: Result = field(default=None, repr=False)
     pc_beta: np.ndarray = None          # (k,) fixed PC effects (fixed only)
     pc_beta_cov: np.ndarray = None
@@ -137,6 +170,7 @@ class RDRResult(Result):
         yield 'v_nondirect', None, (), self.v_nondirect, self.v_nondirect_se
         yield 'pc_var', None, (), self.pc_var, self.pc_var_se
         yield 'pc_var_raw', None, (), self.pc_var_raw, np.nan
+        yield 'pc_direct', None, (), self.pc_direct, self.pc_direct_se
         for i, nm in enumerate(self.components):
             yield 'var', nm, (), self.var[i], self.var_se[i]
         yield 'var_e', None, (), self.var[-1], self.var_se[-1]
@@ -144,21 +178,50 @@ class RDRResult(Result):
         yield 'h2_nondirect', None, (), self.v_nondirect / self.total, np.nan
 
 
-def fixed_effect_variance(C, beta, beta_cov):
+def fixed_effect_variance(C, beta, beta_cov, part=None):
     """(pc_var, pc_var_se, pc_var_raw) for fixed effects `beta` (k,) of the columns C (n, k),
     with the sampling covariance `beta_cov` (k, k): beta'S beta - tr(S beta_cov), its standard
-    error, and beta'S beta, where S = C'C / n over C centered (see the module docstring)."""
+    error, and beta'S beta, where S = C'C / n over C centered (see the module docstring).
+
+    part   optional (k,) bool: the same for the columns of `part` alone (S restricted to them,
+           zero elsewhere): the variance of their fitted values C_part beta_part alone.  The
+           rest of the total, cross terms included, is the total minus it."""
     C = np.asarray(C, dtype=np.float64)
     C = C[:, None] if C.ndim == 1 else C
     b = np.asarray(beta, dtype=np.float64).reshape(-1)
     Sig = np.asarray(beta_cov, dtype=np.float64).reshape(len(b), len(b))
     Cc = C - C.mean(axis=0)
     S = Cc.T @ Cc / Cc.shape[0]
+    if part is not None:
+        part = np.asarray(part, dtype=bool).reshape(-1)
+        if part.size != len(b):
+            raise ValueError('part must have one entry per column')
+        S = np.where(np.outer(part, part), S, 0.0)
     raw = float(b @ S @ b)
     SS = S @ Sig
     est = raw - float(np.trace(SS))
     var = 4.0 * float(b @ SS @ S @ b) + 2.0 * float(np.trace(SS @ SS))
     return est, float(np.sqrt(max(var, 0.0))), raw
+
+
+def _quad_variance(M, beta, beta_cov):
+    """beta'M beta - tr(M beta_cov) and its standard error, for a symmetric M (the general
+    form of fixed_effect_variance)."""
+    b = np.asarray(beta, dtype=np.float64).reshape(-1)
+    MS = M @ beta_cov
+    est = float(b @ M @ b) - float(np.trace(MS))
+    var = 4.0 * float(b @ MS @ M @ b) + 2.0 * float(np.trace(MS @ MS))
+    return est, float(np.sqrt(max(var, 0.0)))
+
+
+def parental_pcs(pca_result, parental_sum):
+    """(n, k) mid-parent PC scores: the parental sums / 2 (true or imputed, (n, m) dosages
+    over the SNPs of the PCA's input, NaN = missing) projected onto the components of
+    `pca_result` (a falconer.pca.PCAResult), on the same scale as the probands' own scores
+    (`PCAResult.project`).  This is the mid-parent genotype of Sotoudeh et al. (2026, PNAS),
+    projected; for a linear imputation it is the expected parental PC position given the data."""
+    S = np.asarray(parental_sum, dtype=np.float64)
+    return pca_result.project(S / 2.0)
 
 
 def _dense_grms(G, n_threads):
@@ -171,8 +234,9 @@ def _dense_grms(G, n_threads):
     return [np.asarray(K, dtype=np.float32) for K in G], None
 
 
-def fit(grms, y, pcs=None, X=None, *, method='reml', pc_effect='fixed', grm_names=None,
-        direct=(0,), nondirect=None, covariate_names=None, log=None, n_threads=1, **fit_kw):
+def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, method='reml', pc_effect='fixed',
+        grm_names=None, direct=(0,), nondirect=None, covariate_names=None, log=None, n_threads=1,
+        **fit_kw):
     """RDR (or any multi-component) fit with PCs whose variance is returned to the non-direct
     total.  Returns an RDRResult (see the module docstring).
 
@@ -182,6 +246,11 @@ def fit(grms, y, pcs=None, X=None, *, method='reml', pc_effect='fixed', grm_name
     pcs         (n, k) PC matrix (any fixed-effect PCs: the probands', their parents', ...), or
                 None (then pc_var = 0 and the result is the plain fit)
     X           (n, c) other covariates, fitted as fixed effects but not counted anywhere
+    direct_pcs  (n, l) the probands' own PCs, fitted next to `pcs` (then the parents' PCs, e.g.
+                from `parental_pcs`) as fixed effects; given the parental PCs their effects are
+                direct (Mendelian segregation), so the variance along them (pc_direct) is added
+                to v_direct, and the rest of the PC variance, cross terms included, to
+                v_nondirect (see the module docstring).  Needs `pcs`; fixed effects only.
     method      'reml' (falconer.greml.fit) or 'he' (falconer.he.fit)
     pc_effect   'fixed' (default): PCs as fixed effects, pc_var from their fitted effects;
                 'random': PCs as an extra variance component with kernel (n/k) H_c
@@ -216,6 +285,19 @@ def fit(grms, y, pcs=None, X=None, *, method='reml', pc_effect='fixed', grm_name
             raise ValueError('pcs must have one row per individual (%d), got %s' % (n_all, C.shape))
         if C.shape[1] == 0:
             C = None
+    Dp = None if direct_pcs is None else np.asarray(direct_pcs, dtype=np.float64)
+    if Dp is not None:
+        Dp = Dp[:, None] if Dp.ndim == 1 else Dp
+        if Dp.shape[0] != n_all:
+            raise ValueError('direct_pcs must have one row per individual (%d), got %s'
+                             % (n_all, Dp.shape))
+        if C is None:
+            raise ValueError('direct_pcs needs pcs (the parental PCs): the probands\' PC '
+                             'effects are direct only given their parents\'')
+        if pc_effect != 'fixed':
+            raise ValueError("direct_pcs needs pc_effect='fixed'")
+        if Dp.shape[1] == 0:
+            Dp = None
     Xo = None if X is None else np.asarray(X, dtype=np.float64)
     if Xo is not None:
         Xo = Xo[:, None] if Xo.ndim == 1 else Xo
@@ -230,6 +312,8 @@ def fit(grms, y, pcs=None, X=None, *, method='reml', pc_effect='fixed', grm_name
         ok &= np.all(np.isfinite(Xo), axis=1)
     if C is not None:
         ok &= np.all(np.isfinite(C), axis=1)
+    if Dp is not None:
+        ok &= np.all(np.isfinite(Dp), axis=1)
     used = np.flatnonzero(ok)
     if len(used) < n_all:
         say('%d of %d individuals have the phenotype, every covariate and every PC' % (len(used), n_all))
@@ -264,7 +348,10 @@ def fit(grms, y, pcs=None, X=None, *, method='reml', pc_effect='fixed', grm_name
     yk = y[used]
     Xk = None if Xo is None else Xo[used]
     Ck = None if C is None else C[used]
+    Dk = None if Dp is None else Dp[used]
     k = 0 if Ck is None else Ck.shape[1]
+    l_ = 0 if Dk is None else Dk.shape[1]
+    pc_dir = pc_dir_se = 0.0
     fitter = greml.fit if method == 'reml' else he.fit
     pc_beta = pc_beta_cov = None
     raw = np.nan
@@ -290,10 +377,12 @@ def fit(grms, y, pcs=None, X=None, *, method='reml', pc_effect='fixed', grm_name
         se_out = np.r_[var_se[:K], var_se[K + 1]]
         total = float(var.sum())
     else:
-        pnames = ['pc%d' % (j + 1) for j in range(k)]
+        pnames = ['pc%d' % (j + 1) for j in range(k)] + ['dpc%d' % (j + 1) for j in range(l_)]
         if set(pnames) & set(xnames):
             raise ValueError('covariate names must differ from the PC names %s' % pnames)
-        A = Xk if Ck is None else (Ck if Xk is None else np.column_stack([Xk, Ck]))
+        Call = Ck if Dk is None else np.column_stack([Ck, Dk])
+        isdir = np.r_[np.zeros(k, dtype=bool), np.ones(l_, dtype=bool)]
+        A = Xk if Call is None else (Call if Xk is None else np.column_stack([Xk, Call]))
         cn = (xnames + pnames) or None
         r = fitter(G, yk, A, grm_names=comps, covariate_names=cn, log=say, n_threads=n_threads, **fit_kw)
         var, var_se, cov = np.asarray(r.var, float), np.asarray(r.var_se, float), np.asarray(r.cov, float)
@@ -304,36 +393,49 @@ def fit(grms, y, pcs=None, X=None, *, method='reml', pc_effect='fixed', grm_name
             if method == 'reml':
                 names = list(r.covariates)
                 keep = [names.index(p) for p in pnames if p in names]
-                if len(keep) < k:
-                    say('%d PC column(s) dropped as linearly dependent' % (k - len(keep)))
+                if len(keep) < k + l_:
+                    say('%d PC column(s) dropped as linearly dependent' % (k + l_ - len(keep)))
                 pc_beta = np.asarray(r.beta, float)[0, keep]
                 pc_beta_cov = np.asarray(r.beta_cov, float)[np.ix_(keep, keep)]
-                Cu = Ck[:, [pnames.index(names[j]) for j in keep]]
+                cols = [pnames.index(names[j]) for j in keep]
             else:
-                pc_beta, pc_beta_cov, Cu = _ols_pc_effects(G, yk, Xk, Ck, var, n_threads)
+                pc_beta, pc_beta_cov, cols = _ols_pc_effects(G, yk, Xk, Call, var, n_threads)
+            Cu, dsel = Call[:, cols], isdir[cols]
             pc, pc_se, raw = fixed_effect_variance(Cu, pc_beta, pc_beta_cov)
+            if l_:
+                # the direct part: the probands' own PCs alone; the non-direct part: the rest of
+                # the total (the parental PCs and the cross terms)
+                Cc = Cu - Cu.mean(axis=0)
+                Sx = Cc.T @ Cc / Cc.shape[0]
+                Md = np.where(np.outer(dsel, dsel), Sx, 0.0)
+                pc_dir, pc_dir_se = _quad_variance(Md, pc_beta, pc_beta_cov)
+                pc, pc_se = _quad_variance(Sx - Md, pc_beta, pc_beta_cov)
+                say('direct PCs: %d of %d PC columns are the probands\' own; pc_direct %.5g '
+                    '(se %.3g)' % (int(dsel.sum()), len(cols), pc_dir, pc_dir_se))
         v_nd_par = float(var[nondirect].sum())
         v_nd_par_var = float(cov[np.ix_(nondirect, nondirect)].sum())
         v_nd = v_nd_par + pc
         v_nd_se = float(np.sqrt(max(v_nd_par_var + pc_se ** 2, 0.0)))
-        total = float(var.sum()) + pc
-    v_d = float(var[direct].sum())
-    v_d_se = float(np.sqrt(max(cov[np.ix_(direct, direct)].sum(), 0.0)))
+        total = float(var.sum()) + pc + pc_dir
+    v_d = float(var[direct].sum()) + pc_dir
+    v_d_se = float(np.sqrt(max(cov[np.ix_(direct, direct)].sum() + pc_dir_se ** 2, 0.0)))
     res = RDRResult(method=method, pc_effect=pc_effect, components=comps, direct=[comps[i] for i in direct],
                     nondirect=[comps[i] for i in nondirect], n=int(n), n_pcs=int(k), v_direct=v_d,
                     v_direct_se=v_d_se, v_nondirect=v_nd, v_nondirect_se=v_nd_se, pc_var=float(pc),
-                    pc_var_se=float(pc_se), pc_var_raw=float(raw), var=var_out, var_se=se_out, total=total,
+                    pc_var_se=float(pc_se), pc_var_raw=float(raw), pc_direct=float(pc_dir),
+                    pc_direct_se=float(pc_dir_se), n_direct_pcs=int(l_), var=var_out, var_se=se_out, total=total,
                     fit=r, pc_beta=pc_beta, pc_beta_cov=pc_beta_cov, individuals=used, messages=msgs,
                     diagnostics=dict(r.diagnostics))
-    say('RDR (%s, PCs %s, k = %d): v_direct %.5g (se %.3g), v_nondirect %.5g (se %.3g), pc_var %.5g '
-        '(se %.3g; raw %.5g)' % (method, pc_effect, k, v_d, v_d_se, v_nd, v_nd_se, pc, pc_se, raw))
+    say('RDR (%s, PCs %s, k = %d, direct PCs %d): v_direct %.5g (se %.3g), v_nondirect %.5g (se %.3g), pc_var %.5g '
+        '(se %.3g; raw %.5g)' % (method, pc_effect, k, l_, v_d, v_d_se, v_nd, v_nd_se, pc, pc_se, raw))
     res.timing = dict(total=time.time() - t0)
     return res
 
 
 def _ols_pc_effects(G, y, X, C, var, n_threads):
-    """OLS effects of the PC columns in the regression on [1, X, C] (what HE projects out), and
-    their covariance (A'A)^-1 A'V A (A'A)^-1 at V = sum_k var_k K_k + var_e I."""
+    """OLS effects of the PC columns in the regression on [1, X, C] (what HE projects out),
+    their covariance (A'A)^-1 A'V A (A'A)^-1 at V = sum_k var_k K_k + var_e I, and the
+    positions of the PC columns kept (the rest are linearly dependent)."""
     n = len(y)
     A = np.column_stack([np.ones(n)] + ([] if X is None else [X]) + [C])
     Qa, Ra = np.linalg.qr(A)
@@ -350,4 +452,4 @@ def _ols_pc_effects(G, y, X, C, var, n_threads):
     covb = AtA_inv @ (A.T @ VA) @ AtA_inv
     pcs_set = set(pc_cols.tolist())
     sel = [i for i, c in enumerate(np.flatnonzero(keep)) if c in pcs_set]
-    return beta[sel], covb[np.ix_(sel, sel)], C[:, keep_pc]
+    return beta[sel], covb[np.ix_(sel, sel)], np.flatnonzero(keep_pc)

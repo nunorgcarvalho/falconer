@@ -1,0 +1,424 @@
+"""Randomized Haseman-Elston regression straight from genotypes: no n x n matrix is formed.
+
+    from falconer import he
+    res = he.fit_streaming(bed, y, X)                 # -> HEStreamResult (an HEResult)
+    res.get('h2', 'grm1'), res.get('var_e'), res.n_probes, res.seed
+    res = he.fit_streaming([bed_a, bed_b], y, X, grm_names=['a', 'b'], n_probes=100)
+
+Model and moment equations
+--------------------------
+The model and the moment equations are those of `falconer.he.fit` (see its module
+docstring), with each relationship matrix built from genotypes as in `falconer.pca`:
+K_k = Z_k Z_k' / m_k, Z_k the standardized genotypes of component k (frequencies from the
+individuals used, missing calls 0) and m_k its number of polymorphic sites.  With
+P = I - QQ' the projection off the covariates and r = P y, the equations need
+
+    r' K_a r              = ||Z_a' r||^2 / m_a                exactly, one pass
+    tr(P K_k)             = tr(K_k) - tr(Q' K_k Q)            exactly
+    diag(K_k)             = row sums of squares of Z_k / m_k  exactly (diagonal=False)
+    tr(P K_a P K_k)       ~ (1/B) sum_b (K_a w_b)' P (K_k w_b)    B random probes
+
+with w_b = P z_b for Rademacher vectors z_b (independent +-1 entries), so the covariates are
+projected out of the probes as well as the phenotype; E[w' K_a P K_k w] = tr(P K_a P K_k)
+exactly, and projecting the probes removes the large leading eigenvalues of K that the
+covariates (e.g. PCs) absorb from the Monte Carlo variance.  K w = Z (Z' w) / m is one
+rmatvec and one matvec of the packed-genotype operator `falconer.pca.Standardized`.  Only
+the probe traces are random: diagonal=False removes the diagonal pairs exactly, as in
+`he.fit`.  This is the randomized HE of Wu and Sankararaman (2018) and its multi-component
+form (RHE-mc, Pazokitoroudi et al. 2020).
+
+The estimate is unbiased for the exact moment estimate's expectation and carries extra
+Monte Carlo noise that shrinks as 1/sqrt(n_probes); `n_probes` and `seed` are kept in the
+result.  Cost: about n m (2 B + c + 1) operations for n individuals, m sites, B probes and
+c covariates (two passes over the genotypes per probe block), memory O(n (B + c)) plus one
+individual-major copy of the packed genotypes.
+
+Standard errors
+---------------
+* se='jackknife' (default): delete-one-block jackknife over **sites**, the published method
+  (RHE-mc).  The sites of each component are cut into n_blocks contiguous blocks (in the
+  order given, i.e. genome order for a .bed); every quantity above is a sum over blocks, so
+  the delete-one-block equations are the full sums minus one block's contribution
+  (K_k^(-b) = (S_k - S_k^b) / (m_k - m_k^b)), solved with the same probes.  Block b of
+  every component is removed together.  The per-block contributions are kept in memory when
+  they fit in `max_memory_gb`, otherwise recomputed in a second pass.
+* se=None: no standard errors (NaN), one pass.
+
+Generic form (for the follow-up RDR fit)
+----------------------------------------
+`_streaming_fit` works on any set of linear operators Z_l (one list of per-block operators
+each, with matvec, rmatvec and block like pca.Standardized) and components defined by
+terms: S_k = sum over terms (l, l2, coef) of coef Z_l Z_l2', normalized by the per-block
+site counts.  RDR's three matrices are terms [(o, o, 1)], [(p, p, 1)] and
+[(o, p, 1), (p, o, 1)]: the same two projections Z_o' w and Z_p' w serve all three, and
+the trace of the cross matrix is computed from the decoded blocks (it is not n).
+"""
+import time
+from dataclasses import dataclass
+
+import numpy as np
+
+from ._tools import import_tool
+from .he import HEResult, _sd, _shares
+from .pca import Standardized
+from .threads import available_cpus, blas_threads
+
+__all__ = ['HEStreamResult', 'fit_streaming']
+
+_DECODE_DOUBLES = 1 << 23          # decoded doubles per diagonal step: 64 MB
+
+
+@dataclass
+class HEStreamResult(HEResult):
+    """The result of `fit_streaming`: an HEResult (same estimates and table) plus the
+    randomization.  se_method is 'jackknife' (over blocks of sites) or 'none'."""
+    n_probes: int = 0
+    seed: object = None
+    n_sites: list = None                # polymorphic sites per component
+
+
+# --------------------------------------------------------------------------
+# generic engine: operators, components, per-block sums
+# --------------------------------------------------------------------------
+def _poly(op):
+    p = getattr(op, 'polymorphic', None)
+    return np.ones(op.m, dtype=bool) if p is None else np.asarray(p, dtype=bool)
+
+
+def _cross_diag(op1, op2):
+    """(n,) row sums of Z1 * Z2 (Z1 Z2' diagonal), from decoded column blocks."""
+    n, m = op1.n, op1.m
+    if op2 is not op1 and op2.m != m:
+        raise ValueError('a cross term needs operators over the same sites in every block')
+    w = int(max(1, min(m, _DECODE_DOUBLES // max(1, n))))
+    d = np.zeros(n)
+    for lo in range(0, m, w):
+        hi = min(m, lo + w)
+        A = op1.block(lo, hi)
+        if op2 is op1:
+            d += np.einsum('ij,ij->i', A, A)
+        else:
+            d += np.einsum('ij,ij->i', A, op2.block(lo, hi))
+    return d
+
+
+def _block_counts(ops, comps, n_blocks):
+    """(n_blocks, K) normalizing site counts: per block, the sites polymorphic in every
+    operator of a component's terms (unless the component gives its own `counts`)."""
+    C = np.zeros((n_blocks, len(comps)))
+    for k, cp in enumerate(comps):
+        if cp.get('counts') is not None:
+            C[:, k] = np.asarray(cp['counts'], dtype=np.float64)
+            continue
+        ls = sorted({l for t in cp['terms'] for l in t[:2]})
+        for b in range(n_blocks):
+            p = _poly(ops[ls[0]][b])
+            for l in ls[1:]:
+                p = p & _poly(ops[l][b])
+            C[b, k] = p.sum()
+    return C
+
+
+def _piece(ops, comps, b, R, nv, need_diag):
+    """Contributions of site block b: SV (K, n, nv) = S_k^b R[:, :nv], rr (K,) = r' S_k^b r
+    (r the last column of R), tr (K,) = tr(S_k^b), d (K, n) = diag(S_k^b) or None."""
+    K, n = len(comps), R.shape[0]
+    used = sorted({l for cp in comps for t in cp['terms'] for l in t[:2]})
+    U = {l: ops[l][b].rmatvec(R) for l in used}          # Z_l' R: (m_b, nv + 1)
+    rr = np.zeros(K)
+    for k, cp in enumerate(comps):
+        for l, l2, c in cp['terms']:
+            rr[k] += c * float(U[l][:, -1] @ U[l2][:, -1])
+    SV = np.zeros((K, n, nv))
+    for l in used:                                        # one matvec of Z_l per block
+        ks, cols = [], []
+        for k, cp in enumerate(comps):
+            V = None
+            for l1, l2, c in cp['terms']:
+                if l1 == l:
+                    V = c * U[l2][:, :nv] if V is None else V + c * U[l2][:, :nv]
+            if V is not None:
+                ks.append(k)
+                cols.append(V)
+        if ks:
+            out = ops[l][b].matvec(np.hstack(cols))
+            for i, k in enumerate(ks):
+                SV[k] += out[:, i * nv:(i + 1) * nv]
+    tr = np.zeros(K)
+    d = np.zeros((K, n)) if need_diag else None
+    for k, cp in enumerate(comps):
+        for l, l2, c in cp['terms']:
+            o1, o2 = ops[l][b], ops[l2][b]
+            if not need_diag and o1 is o2 and hasattr(o1, 'trace') and hasattr(o1, 'm_poly'):
+                tr[k] += c * (o1.trace * o1.m_poly if o1.m_poly else 0.0)
+                continue
+            dk = _cross_diag(o1, o2)
+            tr[k] += c * float(dk.sum())
+            if need_diag:
+                d[k] += c * dk
+    return dict(SV=SV, rr=rr, tr=tr, d=d)
+
+
+def _add(a, b, sign=1.0):
+    return {k: (None if a[k] is None else a[k] + sign * b[k]) for k in a}
+
+
+def _moments(S, cnt, Q, r, B, diagonal):
+    """The moment equations (M, q) from block sums S and the site counts cnt (K,)."""
+    K, n = S['SV'].shape[0], S['SV'].shape[1]
+    c = Q.shape[1]
+    M, q = np.zeros((K + 1, K + 1)), np.zeros(K + 1)
+    KW = [S['SV'][k][:, :B] / cnt[k] for k in range(K)]
+    KQ = [S['SV'][k][:, B:] / cnt[k] for k in range(K)]
+    QKW = [Q.T @ KW[k] for k in range(K)]
+    QKQ = [Q.T @ KQ[k] for k in range(K)]
+    for a in range(K):
+        for k in range(a, K):
+            t = (np.vdot(KW[a], KW[k]) - np.vdot(QKW[a], QKW[k])) / B
+            M[a, k] = M[k, a] = t
+    trPK = np.array([S['tr'][k] / cnt[k] - np.trace(QKQ[k]) for k in range(K)])
+    M[:K, K] = trPK
+    M[K, :K] = trPK
+    M[K, K] = n - c
+    q[:K] = S['rr'] / cnt
+    q[K] = float(r @ r)
+    if not diagonal:
+        # A_a = K_a - D_a: remove sum_i d_a,i (P B P)_ii from row a and sum_i d_a,i r_i^2 from q_a
+        dd = [S['d'][k] / cnt[k] for k in range(K)]
+        pdiag = [dd[k] - 2.0 * np.sum(Q * KQ[k], axis=1) + np.sum((Q @ QKQ[k]) * Q, axis=1)
+                 for k in range(K)] + [1.0 - np.sum(Q * Q, axis=1)]
+        rr2 = r * r
+        for a in range(K):
+            M[a] -= [dd[a] @ p for p in pdiag]
+            q[a] -= dd[a] @ rr2
+    return M, q
+
+
+def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jackknife=True,
+                   max_memory_gb=1.0, say=None):
+    """Randomized HE on operators.  ops: list over operators l of lists over site blocks b
+    (all of the same length; operators of one cross term cover the same sites in each block),
+    each with n, m, matvec, rmatvec, block (optional: polymorphic, trace, m_poly, as
+    pca.Standardized).  comps: list of dicts with 'terms' [(l, l2, coef), ...] (symmetric:
+    give both orders of a cross term) and optionally 'counts' (n_blocks,) normalizers.
+    Q (n, c) orthonormal covariates, y (n,) phenotype.
+
+    Returns dict(theta, M, q, cnt, jk (n_blocks, K + 1) or None, timing, stored)."""
+    say = say or (lambda *a: None)
+    nb = len(ops[0])
+    if any(len(o) != nb for o in ops):
+        raise ValueError('every operator needs the same number of site blocks')
+    n = ops[0][0].n
+    K, c, B = len(comps), Q.shape[1], int(n_probes)
+    if B < 1:
+        raise ValueError('n_probes must be positive')
+    rng = np.random.default_rng(seed)
+    Zp = rng.integers(0, 2, size=(n, B)).astype(np.float64) * 2.0 - 1.0
+    W = Zp - Q @ (Q.T @ Zp)                               # probes off the covariates
+    r = y - Q @ (Q.T @ y)
+    R = np.ascontiguousarray(np.column_stack([W, Q, r]))
+    nv = B + c
+    need_diag = not diagonal
+    cnt_b = _block_counts(ops, comps, nb)                 # (nb, K)
+    cnt = cnt_b.sum(axis=0)
+    if np.any(cnt <= 0):
+        raise ValueError('a component has no polymorphic site')
+    per_piece = 8.0 * K * n * (nv + (1 if need_diag else 0))
+    store = jackknife and per_piece * nb <= max_memory_gb * (1 << 30)
+    t0 = time.time()
+    full, pieces = None, []
+    for b in range(nb):
+        p = _piece(ops, comps, b, R, nv, need_diag)
+        full = p if full is None else _add(full, p)
+        if store:
+            pieces.append(p)
+    timing = dict(passes=time.time() - t0)
+    M, q = _moments(full, cnt, Q, r, B, diagonal)
+    theta = np.linalg.solve(M, q)
+    jk = None
+    if jackknife:
+        t0 = time.time()
+        if not store:
+            say('jackknife: recomputing the block contributions (%.2g GB > max_memory_gb)'
+                % (per_piece * nb / (1 << 30)))
+        jk = np.empty((nb, K + 1))
+        for b in range(nb):
+            p = pieces[b] if store else _piece(ops, comps, b, R, nv, need_diag)
+            Mb, qb = _moments(_add(full, p, -1.0), cnt - cnt_b[b], Q, r, B, diagonal)
+            jk[b] = np.linalg.solve(Mb, qb)
+        timing['jackknife'] = time.time() - t0
+    return dict(theta=theta, M=M, q=q, cnt=cnt, jk=jk, timing=timing, stored=bool(store))
+
+
+# --------------------------------------------------------------------------
+# public entry point
+# --------------------------------------------------------------------------
+def _blocks_of(geno, keep, n_blocks, n_threads):
+    """Per-block pca.Standardized operators over contiguous site blocks of one genotype
+    input (Bed, (packed, n) tuple or dense (n, m) dosages), rows `keep`."""
+    if isinstance(geno, tuple):
+        packed, n_all = geno
+        packed = np.asarray(packed)
+        m, sub = packed.shape[0], (lambda lo, hi: (packed[lo:hi], int(n_all)))
+    elif hasattr(geno, 'packed') and hasattr(geno, 'n'):
+        packed, n_all = geno.packed, int(geno.n)
+        m, sub = packed.shape[0], (lambda lo, hi: (packed[lo:hi], n_all))
+    else:
+        G = np.asarray(geno)
+        if G.ndim != 2:
+            raise ValueError('geno must be an (n, m) dosage matrix, a falconer.geno.Bed, or a '
+                             '(packed, n) tuple')
+        n_all, m = G.shape
+        sub = (lambda lo, hi: G[:, lo:hi])
+    if m < n_blocks:
+        raise ValueError('n_blocks (%d) exceeds the number of sites (%d)' % (n_blocks, m))
+    edges = np.linspace(0, m, n_blocks + 1).round().astype(np.int64)
+    ops = [Standardized(sub(edges[b], edges[b + 1]), individuals=keep, n_threads=n_threads)
+           for b in range(n_blocks)]
+    return ops, int(n_all), int(m)
+
+
+def _n_rows(geno):
+    if isinstance(geno, tuple):
+        return int(geno[1])
+    if hasattr(geno, 'packed') and hasattr(geno, 'n'):
+        return int(geno.n)
+    return int(np.shape(geno)[0])
+
+
+def fit_streaming(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=50, seed=0,
+                  se='jackknife', n_blocks=100, add_intercept=True, covariate_names=None,
+                  max_memory_gb=1.0, log=None, n_threads=1):
+    """Randomized Haseman-Elston regression from genotypes, without an n x n matrix.
+    Returns an HEStreamResult (see the module docstring of falconer.he_stream).
+
+    geno       genotypes of one component, or a list of them (one relationship matrix
+               each, e.g. SNP partitions): a falconer.geno.Bed, a (packed, n) tuple with
+               packed the (m, ceil(n/4)) uint8 SNP-major .bed body, or an (n, m) dosage
+               matrix (missing NaN or negative).  K_k = Z_k Z_k' / m_k as in falconer.pca
+    y          (n,) phenotype in original units; NaN = missing
+    X          (n, c) covariates (and PCs) or None; an intercept is put in front unless
+               add_intercept=False.  Linearly dependent columns are dropped
+    grm_names  labels of the components (default grm1, grm2, ...)
+    diagonal   False (default): distinct pairs only; True: also the squares (as he.fit)
+    n_probes   random probes for tr(P K_a P K_k); the Monte Carlo noise shrinks as
+               1/sqrt(n_probes)
+    seed       seed of the probes (numpy default_rng)
+    se         'jackknife' (default; over n_blocks blocks of sites) or None
+    n_blocks   contiguous site blocks (the jackknife units, and the unit of work)
+    max_memory_gb  keep the per-block contributions for the jackknife when they fit,
+               otherwise recompute them (about twice the time)
+    log        callable for the progress lines (all lines also go to result.messages)
+    n_threads  threads of the genotype kernel (None: all available)
+
+    Individuals with a missing phenotype or covariate are dropped before the genotypes are
+    standardized (frequencies from the individuals used); HEStreamResult.individuals gives
+    the rows used."""
+    t_start = time.time()
+    msgs = []
+
+    def say(*a):
+        line = ' '.join(str(x) for x in a)
+        msgs.append(line)
+        if log is not None:
+            log(line)
+
+    if se not in ('jackknife', None, 'none'):
+        raise ValueError("se must be 'jackknife' or None, got %r" % (se,))
+    jackknife = se == 'jackknife'
+    nt = int(n_threads) if n_threads else available_cpus()
+    genos = list(geno) if isinstance(geno, list) else [geno]
+    K = len(genos)
+    if K == 0:
+        raise ValueError('geno: no genotypes')
+    comps = ['grm%d' % (i + 1) for i in range(K)] if grm_names is None else [str(v) for v in grm_names]
+    if len(comps) != K:
+        raise ValueError('grm_names must name each component')
+    if len(set(comps)) != K:
+        raise ValueError('the component names must be distinct: %s' % comps)
+    n_all = _n_rows(genos[0])
+    if any(_n_rows(g) != n_all for g in genos):
+        raise ValueError('every genotype input must have the same individuals')
+    y = np.asarray(y, dtype=np.float64)
+    if y.ndim == 2 and y.shape[1] == 1:
+        y = y[:, 0]
+    if y.ndim != 1 or y.shape[0] != n_all:
+        raise ValueError('y must be (n,) with one value per individual (%d), got shape %s'
+                         % (n_all, y.shape))
+    if X is None:
+        X = np.zeros((n_all, 0))
+        cnames = []
+    else:
+        X = np.asarray(X, dtype=np.float64)
+        X = X[:, None] if X.ndim == 1 else X
+        if X.shape[0] != n_all:
+            raise ValueError('X must have one row per individual (%d), got %s' % (n_all, X.shape))
+        cnames = list(covariate_names) if covariate_names is not None else \
+            ['x%d' % (j + 1) for j in range(X.shape[1])]
+        if len(cnames) != X.shape[1]:
+            raise ValueError('covariate_names must name each column of X')
+    if add_intercept:
+        X = np.column_stack([np.ones(n_all), X])
+        cnames = ['intercept'] + cnames
+    if X.shape[1] == 0:
+        raise ValueError('no fixed effects: add_intercept=False needs covariates in X')
+    keep = np.flatnonzero(np.isfinite(y) & np.all(np.isfinite(X), axis=1))
+    if len(keep) < n_all:
+        say('%d of %d individuals have the phenotype and every covariate observed' % (len(keep), n_all))
+    if len(keep) < 10:
+        raise ValueError('there are <10 individuals in analysis.')
+    n_blocks = int(n_blocks)
+    if n_blocks < (2 if jackknife else 1):
+        raise ValueError('n_blocks must be at least 2 for the jackknife')
+    inout = import_tool('fastgreml', 'inout')
+    from scipy.linalg import qr
+
+    t0 = time.time()
+    ops, n_sites_all = [], []
+    for g in genos:
+        o, _, m = _blocks_of(g, keep, n_blocks, nt)
+        ops.append(o)
+        n_sites_all.append(m)
+    n = len(keep)
+    Xk, cnames = inout.independent_columns(X[keep], cnames, say)
+    Q, _ = qr(Xk, mode='economic')
+    yk = y[keep]
+    timing = dict(setup=time.time() - t0)
+    # the dense steps are small next to the passes over the genotypes; BLAS threads spinning
+    # between them would compete with the kernel's OpenMP threads (as in falconer.pca)
+    with blas_threads(1):
+        out = _streaming_fit(ops, [dict(terms=[(k, k, 1.0)]) for k in range(K)], Q, yk,
+                             diagonal=bool(diagonal), n_probes=n_probes, seed=seed,
+                             jackknife=jackknife, max_memory_gb=max_memory_gb, say=say)
+    timing.update(out['timing'])
+    theta, M, q, jk = out['theta'], out['M'], out['q'], out['jk']
+    shares = _shares(theta)
+    if jackknife:
+        f = (n_blocks - 1) / n_blocks
+
+        def jcov(Zj):
+            D = Zj - Zj.mean(axis=0)
+            return f * D.T @ D
+
+        cov, scov = jcov(jk), jcov(_shares(jk))
+    else:
+        cov, scov = np.full((K + 1, K + 1), np.nan), np.full((K + 2, K + 2), np.nan)
+    shares_se = _sd(scov)
+    n_sites = [int(v) for v in out['cnt']]
+    res = HEStreamResult(
+        components=comps, covariates=list(cnames), n=int(n), var=theta, var_se=_sd(cov), cov=cov,
+        pve=shares[:K + 1], pve_se=shares_se[:K + 1], pve_cov=scov[:K + 1, :K + 1],
+        h2=float(shares[K + 1]), h2_se=float(shares_se[K + 1]),
+        se_method='jackknife' if jackknife else 'none', diagonal=bool(diagonal), M=M, q=q,
+        n_blocks=n_blocks if jackknife else 0, jackknife=jk, individuals=keep, messages=msgs,
+        diagnostics=dict(condition=float(np.linalg.cond(M)), n_covariates=int(Q.shape[1]),
+                         kernel=bool(all(o.kernel for ol in ops for o in ol)),
+                         jackknife_stored=out['stored'], n_snps=n_sites_all),
+        n_probes=int(n_probes), seed=seed, n_sites=n_sites)
+    say('randomized Haseman-Elston regression (%s), n = %d, %d probes (seed %s), standard errors: %s'
+        % ('with the squares' if diagonal else 'distinct pairs', n, int(n_probes), seed,
+           'jackknife over %d blocks of sites' % n_blocks if jackknife else 'none'))
+    for e in res.table():
+        say('  %-24s %12.6g  (se %.4g)' % (e.name, e.estimate, e.se))
+    res.timing = dict(timing, total=time.time() - t_start)
+    return res

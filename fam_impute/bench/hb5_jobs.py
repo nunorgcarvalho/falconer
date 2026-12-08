@@ -24,7 +24,7 @@ PHASED = ['snipar[phased]', 'snipar_lin[k0.70,phased]', 'snipar_lin[peel,phased]
 POPS = ('rm', 'am6', 'bn05', 'mig05', 'dense', 'bn05_sparse')
 
 # (cpus, mem, time) per group: each within the standing approval (<= 9 h, <= 128 GB)
-RES = {'small': (2, '16G', '2:00:00'), 'medium': (4, '40G', '8:00:00'),
+RES = {'small': (2, '16G', '2:00:00'), 'medium': (2, '40G', '9:00:00'),
        'clans': (1, '8G', '2:00:00')}
 
 
@@ -39,7 +39,7 @@ def lines(group, work):
                            % (pop, s, ','.join(METHODS + PHASED)))
     elif group == 'medium':
         for pop in ('rm', 'dense'):
-            out.append(run % ('medium', 'medium', 4) + ' --pop %s --seed 1 --methods "%s"'
+            out.append(run % ('medium', 'medium', 2) + ' --pop %s --seed 1 --methods "%s"'
                        % (pop, ','.join(METHODS)))
     elif group == 'clans':
         K = os.path.join(work, 'hb5_clans.py')

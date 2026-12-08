@@ -216,6 +216,154 @@ def check1(n_chroms, L=150.0, ratio=1.6, seed=1, log=print):
     return rows
 
 
+# ---- the bench on popstatgensim populations -----------------------------------------------------
+
+MODES = {
+    # name: (links kwargs or None, lazy)
+    'mask': (None, False),
+    'link9': (dict(threshold=2.0 ** -9), False),
+    'link7': (dict(threshold=2.0 ** -7), False),
+    'lazy9': (dict(threshold=2.0 ** -9), True),
+    'lazy7': (dict(threshold=2.0 ** -7), True),
+}
+
+
+def _tm2():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        'tm2_fallback', os.path.join(ROOT, 'fam_impute', 'bench', 'tm2_fallback.py'))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def bench_run(pop_key, preset, size, seed, n_couples, modes, opts, max_links=None,
+              chrom_seconds=None, budget=None, on_couple=None, log=print):
+    """Per sampled couple (TM-2's sample: same seed, same order) and mode: trace_couple at cap
+    3 with the chromosome fallback, truth weights at sites away from interval ends (window
+    partition, as TM-2), costs, and the builder's counts."""
+    import signal
+    tm2 = _tm2()
+    tm2.bench._psgs()
+    from falconer.fam_impute.transmission import trace_couple, LabelModel
+    from falconer.ped_impute.segments import SegmentIndex, randomize_phase
+    t0 = time.time()
+    pop, gm, fam, ids, gen, tab, maps, names, glob = tm2.setup(pop_key, size, seed)
+    if preset == 'phased':
+        pass                                       # true indices with origin prior 1/2
+    segs = SegmentIndex(tab)
+    labels = LabelModel.preset(preset, ids[gen])
+    th = tm2._load('tm2_chain_tests', ('tests', 'api', 'test_transmission_chain.py'))
+    cps = fam.couples()
+    ok = [c for c in range(cps.n) if gen[cps.children_of(c)].any()
+          and not (gen[cps.mother[c]] and gen[cps.father[c]])]
+    rng = np.random.default_rng(seed)
+    pick = rng.choice(ok, min(n_couples, len(ok)), replace=False).tolist()
+    log('%s %s: %d couples sampled, setup %.0f s' % (pop_key, preset, len(pick), time.time() - t0))
+    rows, sites = [], []
+    t1 = time.time()
+
+    class _TO(Exception):
+        pass
+
+    def alarm(*_):
+        raise _TO()
+    old = signal.signal(signal.SIGALRM, alarm)
+    try:
+        for c in pick:
+            if budget is not None and time.time() - t1 > budget:
+                break
+            for mode in modes:
+                lk, lazy = MODES[mode]
+                if lk is not None and max_links is not None:
+                    lk = dict(lk, max_links=int(max_links))
+                kw = dict(ids=ids, degree=3, fallback_degree=2, fallback_scope='chromosome',
+                          opts=opts, configs=True, mask_outside=True, links=lk, lazy=lazy)
+                for ch in maps.chroms:
+                    if chrom_seconds:
+                        signal.setitimer(signal.ITIMER_REAL, float(chrom_seconds))
+                    ts = time.time()
+                    try:
+                        ct = trace_couple(fam, c, segs, maps, labels, chroms=[ch], **kw)
+                    except _TO:
+                        rows.append(dict(couple=int(c), mode=mode, chrom=ch, status='timeout',
+                                         seconds=float(chrom_seconds)))
+                        continue
+                    finally:
+                        signal.setitimer(signal.ITIMER_REAL, 0)
+                    if ct is None:
+                        break
+                    r = ct.chroms[ch]
+                    d = r.diagnostics
+                    lb = d.get('link_build') or {}
+                    rows.append(dict(couple=int(c), mode=mode, chrom=ch, status=r.status,
+                                     degree=int(r.degree), first=r.first_reason,
+                                     seconds=time.time() - ts, max_live=int(d.get('max_live', -1)),
+                                     restarts=int(d.get('restarts', 0)),
+                                     skipped_cm=float(d.get('skipped_cm', 0.0)),
+                                     pairs=int(d.get('pairs', 0)),
+                                     pairs_unc=int(d.get('pairs_unconstrained', 0)),
+                                     links=int(d.get('links', 0)),
+                                     link_on=float(d.get('link_on_mean', 0.0)),
+                                     build=lb, discarded=float(d.get('discarded', np.nan))))
+                    for tw, sq, mx, act in th._truth_weights(pop, gm, fam, ids, ct, labels,
+                                                             names, glob=glob):
+                        sites.append((int(c), mode, tw, sq, mx))
+            if on_couple is not None:
+                on_couple(dict(pop=pop_key, preset=preset, rows=rows, sites=sites,
+                               max_links=max_links))
+    finally:
+        signal.signal(signal.SIGALRM, old)
+    return dict(pop=pop_key, preset=preset, rows=rows, sites=sites, max_links=max_links)
+
+
+def bench_summary(R):
+    out = []
+    modes = sorted({r['mode'] for r in R['rows']}, key=list(MODES).index)
+    # sites of couples traced in every mode only (a fair comparison when a budget cuts in)
+    done = None
+    for m in modes:
+        cs = {r['couple'] for r in R['rows'] if r['mode'] == m}
+        done = cs if done is None else done & cs
+    for m in modes:
+        rows = [r for r in R['rows'] if r['mode'] == m and r['couple'] in done]
+        okr = [r for r in rows if r['status'] == 'ok']
+        S = [x for x in R['sites'] if x[1] == m and x[0] in done]
+        tw = np.array([x[2] for x in S])
+        sq = np.array([x[3] for x in S])
+        mx = np.array([x[4] for x in S])
+        conf = mx > 0.99
+        wrong = conf & (tw < 0.01)
+        b = [r['build'] for r in okr if r.get('degree') == 3 and r['build']]
+        out.append(dict(pop=R['pop'], preset=R['preset'], mode=m, max_links=R.get('max_links'),
+                        couples=len(done), chroms=len(rows), sites=len(S),
+                        truth_mean=float(tw.mean()) if S else np.nan,
+                        sq_mean=float(sq.mean()) if S else np.nan,
+                        confident=float(conf.mean()) if S else np.nan,
+                        wrong_given_confident=float(wrong.sum() / max(1, conf.sum())),
+                        fallback=float(np.mean([r.get('first') is not None for r in rows]))
+                        if rows else np.nan,
+                        timeout=float(np.mean([r['status'] == 'timeout' for r in rows]))
+                        if rows else np.nan,
+                        failed=float(np.mean([r['status'] == 'failed' for r in rows]))
+                        if rows else np.nan,
+                        sec_mean=float(np.mean([r['seconds'] for r in rows])) if rows else np.nan,
+                        sec_max=float(np.max([r['seconds'] for r in rows])) if rows else np.nan,
+                        restarts=int(sum(r.get('restarts', 0) for r in okr)),
+                        skipped_cm=float(sum(r.get('skipped_cm', 0.0) for r in okr)),
+                        pairs_masked=sum(r['pairs_unc'] for r in okr) / max(1, sum(r['pairs'] for r in okr)),
+                        links_mean=float(np.mean([r['links'] for r in okr])) if okr else np.nan,
+                        link_on=float(np.mean([r['link_on'] for r in okr if r['links']]))
+                        if any(r['links'] for r in okr) else np.nan,
+                        build_candidates_mean=float(np.mean([x['candidates'] for x in b])) if b else np.nan,
+                        build_candidates_p90=float(np.percentile([x['candidates'] for x in b], 90)) if b else np.nan,
+                        build_above=int(sum(x['above'] for x in b)), build_unmasked=int(sum(x['unmasked'] for x in b)),
+                        build_masked=int(sum(x['masked'] for x in b)),
+                        excess_err=float(max([x['excess_err'] for x in b], default=0.0)),
+                        max_live_median=float(np.median([r['max_live'] for r in okr])) if okr else np.nan))
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -223,7 +371,39 @@ def main(argv=None):
     c1.add_argument('--chroms', type=int, default=100)
     c1.add_argument('--seed', type=int, default=1)
     c1.add_argument('--out')
+    bp = sub.add_parser('bench')
+    bp.add_argument('--pop', default='rm')
+    bp.add_argument('--preset', default='origin')
+    bp.add_argument('--size', default='small')
+    bp.add_argument('--seed', type=int, default=1)
+    bp.add_argument('--couples', type=int, default=20)
+    bp.add_argument('--modes', default='mask,link9,link7,lazy9,lazy7')
+    bp.add_argument('--max-links', type=int, default=None)
+    bp.add_argument('--max-live', type=int, default=10000)
+    bp.add_argument('--max-steps', type=int, default=5_000_000)
+    bp.add_argument('--chrom-seconds', type=float, default=300)
+    bp.add_argument('--budget', type=float, default=None)
+    bp.add_argument('--out')
     a = ap.parse_args(argv)
+    if a.cmd == 'bench':
+        opts = ChainOptions(max_live=a.max_live, max_steps=a.max_steps)
+
+        def ck(R):
+            if a.out:
+                with open(a.out + '.partial', 'w') as f:
+                    json.dump(R, f)
+                with open(a.out + '.summary.jsonl', 'w') as f:
+                    for r in bench_summary(R):
+                        f.write(json.dumps(r) + '\n')
+        R = bench_run(a.pop, a.preset, a.size, a.seed, a.couples, a.modes.split(','), opts,
+                      a.max_links, a.chrom_seconds, a.budget, ck,
+                      log=lambda *x: print(*x, flush=True))
+        if a.out:
+            with open(a.out, 'w') as f:
+                json.dump(R, f)
+        for r in bench_summary(R):
+            print(json.dumps(r), flush=True)
+        return
     if a.cmd == 'check1':
         rows = check1(a.chroms, seed=a.seed)
         if a.out:

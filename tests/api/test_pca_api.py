@@ -171,6 +171,20 @@ def test_project():
     a, b = np.where(np.isnan(X[1]), 2 * p, X[1]), np.where(np.isnan(X[3]), 2 * p, X[3])
     assert np.allclose(r.project((a + b) / 2), (r.project(a) + r.project(b)) / 2, atol=1e-9)
     assert r.project(X[5]).shape == (1, 4)
+    # a negative value is a missing code by default (the fit mean); negative_missing=False
+    # projects it as a dosage
+    Xn = X[:3].astype(float).copy()
+    Xn[:, 0] = -0.5
+    Xm = X[:3].astype(float).copy()
+    Xm[:, 0] = 2.0 * r.freq[0]
+    assert np.allclose(r.project(Xn), r.project(Xm), atol=1e-12)
+    Xz = X[:3].astype(float).copy()
+    Xz[:, 0] = 0.0
+    assert ok[0]
+    lin = r.project(Xz, negative_missing=False) - r.project(Xn, negative_missing=False)
+    want = 0.5 / np.sqrt(2 * p[0] * (1 - p[0])) * r.loadings[0] / np.sqrt(mp)
+    assert np.allclose(lin, np.tile(want, (3, 1)), atol=1e-12)
+    assert not np.allclose(r.project(Xn, negative_missing=False), r.project(Xm), atol=1e-9)
     try:
         r.project(X[:, :10])
     except ValueError:

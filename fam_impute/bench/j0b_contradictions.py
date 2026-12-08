@@ -550,8 +550,36 @@ def truth_weights(th, pop, gm, fam, ids, ct, labels, names, glob, switches=None)
     return out
 
 
+def patch_merge_equal():
+    """Bench-only: make stage B merge consecutive intervals whose pair codes are all equal (a
+    breakpoint where nothing observable changes: one segment split into abutting pieces, or a
+    parent-child pair switching parental haplotype at a crossover the window does not track).
+    Unpatched, such a point demands exactly one event and the chain restarts when none fits."""
+    from falconer.fam_impute.transmission import _trace
+    from falconer.fam_impute.transmission._track import Track, POINT
+    orig = _trace.build_track
+
+    def build(*a, **k):
+        tr = orig(*a, **k)
+        if tr.J < 2:
+            return tr
+        same = (tr.codes[1:] == tr.codes[:-1]).all(axis=1) & (tr.kind == POINT)
+        if not same.any():
+            return tr
+        keep_t = np.flatnonzero(~same)                 # transitions kept
+        first = np.r_[0, keep_t + 1]                   # first interval of each merged run
+        last = np.r_[keep_t, tr.J - 1]
+        na = np.array([tr.n_active[a:b + 1].max() for a, b in zip(first, last)], np.int64)
+        return Track(tr.chrom, tr.length, tr.start[first], tr.end[last], tr.codes[first],
+                     tr.kind[keep_t], tr.lo[keep_t], tr.hi[keep_t], tr.kmax[keep_t], na,
+                     tr.tol_cm)
+    _trace.build_track = build
+
+
 def cmd_census(a):
     from falconer.fam_impute.transmission import ChainOptions
+    if a.merge_equal:
+        patch_merge_equal()
     S = setup(a.pop, a.seed, a.scale)
     fam, gen = S['fam'], S['gen']
     cps = fam.couples()
@@ -567,7 +595,7 @@ def cmd_census(a):
     th = _load('tm2_chain_tests', ('tests', 'api', 'test_transmission_chain.py')) if a.truth \
         else None
     calls = a.calls.split(',')
-    R = dict(pop=a.pop, preset=a.preset, seed=a.seed, scale=a.scale, n_candidates=len(ok),
+    R = dict(pop=a.pop, preset=a.preset + ('+merge' if a.merge_equal else ''), seed=a.seed, scale=a.scale, n_candidates=len(ok),
              calls={k: CALLS[k] for k in calls}, couples={k: [] for k in calls},
              opts=dict(max_live=opts.max_live, max_steps=opts.max_steps, prune=opts.prune,
                        chrom_seconds=a.chrom_seconds, eps_cm=EPS_CM, false_mean=FALSE_MEAN))
@@ -854,6 +882,8 @@ def main(argv=None):
     c.add_argument('--chrom-seconds', type=float, default=120.0)
     c.add_argument('--budget', type=float, default=None)
     c.add_argument('--truth', action='store_true')
+    c.add_argument('--merge-equal', action='store_true',
+                   help='merge consecutive intervals with equal codes (bench-only patch)')
     c.add_argument('--part', default='0/1', help='k/n: this job traces couples k, k+n, ...')
     c.add_argument('--out')
     sn = sub.add_parser('snipar')

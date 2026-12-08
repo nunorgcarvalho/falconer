@@ -203,6 +203,56 @@ def test_implied_type_is_refined():
         {h.partition.canonical_key() for h in br.hypotheses}
 
 
+def _bound_cases():
+    return [
+        ([1, 0, 1], [1990, 1960, 1962], [(0, 1, SECOND), (0, 2, SECOND)]),
+        ([1, 0, 1, 0], [1990, 1992, 1965, 1975],
+         [(0, 1, FS), (0, 2, SECOND), (1, 2, SECOND), (2, 3, 'u1v2a2')]),
+        ([1, 0, 1], [1960, 1958, 1957],
+         [(0, 1, '1C'), (0, 2, '1C'), (1, 2, {'ibd1': 0.4, 'ibd2': 0.0016,
+                                               'n_seg_merged': 36})]),
+        ([1, 0, 0], [1990, 1962, NAN], [(0, 1, PAR), (0, 2, SECOND), (1, 2, FS_NOSEG)]),
+    ]
+
+
+def test_bound_covers_every_completion():
+    """Admissibility, the joint ages aside (the bound leaves them out, so both sides are
+    compared without them): for every complete pedigree of an exhaustive search and every
+    depth, some state that made its decisions up to that depth has a bound at least its
+    score; and every type a pair takes in a child is reachable from its type in the parent
+    (`_Model.reachable`)."""
+    for sex, year, pairs in _bound_cases():
+        res, L2, b = case(sex, year, pairs)
+        log, bad = [], []
+        fin, child = Se._Search.finish, Se._Search.child
+
+        def rec(self, st):
+            fin(self, st)
+            log.append((st.decided, st.bound - st.A, st.score - st.A))
+            return st
+
+        def chk(self, st, *a, **k):
+            c = child(self, st, *a, **k)
+            if c is not None:
+                M = self.M
+                for key in set(st.rel) | set(c.rel):
+                    o = M.mapped(st.rel.get(key, Se._UN))
+                    n_ = M.mapped(c.rel.get(key, Se._UN))
+                    if o != n_ and n_ not in M.reachable(o):
+                        bad.append((o, n_))
+            return c
+        Se._Search.finish, Se._Search.child = rec, chk
+        try:
+            Se.search_block(L2, res, b, delta=np.inf, beam=None)
+        finally:
+            Se._Search.finish, Se._Search.child = fin, child
+        assert not bad, bad
+        U = max(len(d) for d, _, _ in log)
+        for dec, _, sc in [x for x in log if len(x[0]) == U]:
+            for dd in range(U):
+                assert max(bd for d, bd, _ in log if d == dec[:dd]) >= sc - 1e-9
+
+
 def test_search_equals_enumeration():
     cases = [
         ([1, 0], [1980, 1950], [(0, 1, SECOND)], 0.0),
@@ -226,6 +276,25 @@ def test_search_equals_enumeration():
         de = Se.search_block(L2, res, b, eps_cand=eps)
         dev = max(np.abs(de.pair_post_kept[r] - en.pair_post_kept[r]).max() for r in en.pair_post)
         assert dev <= de.residual + 1e-9
+
+
+def test_residual_close_to_the_missing_mass():
+    """A sibship of three and a second-degree relative of all three: the default search
+    keeps the enumeration's best pedigree, and its residual covers the mass the enumeration
+    holds outside the kept pedigrees without overshooting it (with each discarded state's
+    mass summed over every combination of candidate types, uncapped, the residual came out
+    14 times the missing mass)."""
+    res, L2, b = case([1, 0, 1, 0], [1990, 1992, 1994, 1962],
+                      [(0, 1, FS), (0, 2, FS), (1, 2, FS), (0, 3, SECOND), (1, 3, SECOND),
+                       (2, 3, SECOND)])
+    de = Se.search_block(L2, res, b)
+    en = Se.enumerate_block(L2, res, b)
+    kept = {h.partition.canonical_key() for h in de.hypotheses}
+    best = max(en.hypotheses, key=lambda h: h.log_score)
+    assert best.partition.canonical_key() in kept
+    miss = sum(h.p for h in en.hypotheses if h.partition.canonical_key() not in kept)
+    assert miss > 0
+    assert miss - 1e-9 <= de.residual <= 2 * miss, (de.residual, miss)
 
 
 def test_enumeration_counts_on_three_and_four_people():

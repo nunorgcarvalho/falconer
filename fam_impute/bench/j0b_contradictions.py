@@ -173,10 +173,11 @@ def subset(tab, people, index=None):
     return out
 
 
-def call(T, cfg, people, maps, seed, couple, cname, phased):
+def call(T, cfg, people, maps, seed, couple, cname, phased, false_pairs=None):
     """(called table, truth in label space): `T` the couple's true segments (`subset`), `cfg` a
     `CALLS` entry.  Both carry 'src' (the row of `T`; -1 for a false segment); the called one
-    also 'sw' (the piece was cut or relabeled by a switch error)."""
+    also 'sw' (the piece was cut or relabeled by a switch error).  False segments go on every
+    pair of `people`, or on `false_pairs` when given."""
     rng = _rng(seed, couple, cname)
     chroms = list(maps.chroms)
     L = {c: float(maps.length(c)) for c in chroms}
@@ -231,15 +232,16 @@ def call(T, cfg, people, maps, seed, couple, cname, phased):
     if fr > 0:
         lens = np.array([L[c] for c in chroms])
         add = []
-        for i in range(len(people)):
-            for j in range(i + 1, len(people)):
-                k = rng.poisson(fr)
-                for _ in range(k):
-                    c = int(rng.choice(len(chroms), p=lens / lens.sum()))
-                    ln = float(cfg['min_cm']) + rng.exponential(FALSE_MEAN)
-                    st = rng.uniform(0, max(lens[c] - ln, 0.0))
-                    add.append((people[i], people[j], int(rng.integers(2)), int(rng.integers(2)),
-                                chroms[c], st, min(st + ln, lens[c])))
+        fp = false_pairs if false_pairs is not None else \
+            [(x, y) for i, x in enumerate(people) for y in people[i + 1:]]
+        for x, y in fp:
+            k = rng.poisson(fr)
+            for _ in range(k):
+                c = int(rng.choice(len(chroms), p=lens / lens.sum()))
+                ln = float(cfg['min_cm']) + rng.exponential(FALSE_MEAN)
+                st = rng.uniform(0, max(lens[c] - ln, 0.0))
+                add.append((x, y, int(rng.integers(2)), int(rng.integers(2)), chroms[c], st,
+                            min(st + ln, lens[c])))
         if add:
             C = {k: np.r_[C[k], np.array(v, dtype=C[k].dtype)] for k, v in zip(
                 ('id1', 'id2', 'hap1', 'hap2', 'chrom', 'start_cm', 'end_cm'), zip(*add))} | dict(
@@ -711,6 +713,109 @@ def cmd_report(a):
         print(line)
 
 
+# ---- snipar_lin on called IBD (J-0's populations and arms) ---------------------------------------
+
+def site_states(C, pairs, imp, names):
+    """TrueIBD-style arrays (row1, row2, chrom, start_bp, end_bp, state) of the cohort-row pairs
+    `pairs` from the called haplotype segments `C` (ids are global indices), at J-0's sites."""
+    from falconer.fam_impute.transmission._track import _codes_for_pair
+    from popstatgensim.cohort.famimpute import _runs
+    chrom, cm, pos = np.asarray(imp['chrom']), np.asarray(imp['cm'], float), np.asarray(imp['pos'])
+    m = cm.size
+    rows = pair_rows(C)
+    st = np.zeros((len(pairs), m), np.int8)
+    for q, (k, key) in enumerate(pairs):
+        rr = rows.get(key)
+        if rr is None:
+            continue
+        for ch in np.unique(C['chrom'][rr]).tolist():
+            r2 = rr[C['chrom'][rr] == ch]
+            sel = np.flatnonzero(chrom == names.index(ch))
+            st[q, sel] = _codes_for_pair(3, C['start_cm'][r2], C['end_cm'][r2],
+                                         C['hap1'][r2].astype(np.int64),
+                                         C['hap2'][r2].astype(np.int64),
+                                         np.ones(r2.size, np.int64), cm[sel])
+    p, ch, s, e, state = _runs(st, chrom, pos)
+    pr = np.array([k for k, _ in pairs], np.int64).reshape(-1, 2)
+    return pr[p, 0], pr[p, 1], ch, s, e, state.astype(np.int8)
+
+
+def cmd_snipar(a):
+    """snipar_lin (prior='peel') on J-0's true pedigree with the IBD of its sib-candidate pairs
+    from called segments, against the exact IBD (J-0's `imp.pkl`), plus snipar's own inferred
+    IBD ('infer'); glaive takes no segments.  MSE / Var(T) of the parental sum."""
+    import j0_headroom as J0
+    from falconer import fam_impute as fi
+    from falconer.fam_impute.transmission import SexMaps
+    from popstatgensim.cohort.relatedness import ibd_segments_among
+    imp = J0._load(os.path.join(a.work, 'imp.pkl'))
+    prep = J0._load(os.path.join(a.work, 'prep.pkl'))
+    t0 = time.time()
+    pop, cohort, idx = J0.simulate(prep['pop'], prep['seed'], prep['scale'])
+    assert np.array_equal(np.asarray(idx), np.asarray(prep['idx'])), 'population differs from J-0'
+    cand = np.asarray(imp['ibd_pairs'])
+    people_rows = np.unique(cand)
+    hs = ibd_segments_among(pop, idx[people_rows])
+    gm = pop.genome.map
+    names = [str(c) for c in range(int(np.asarray(gm.chrom).max()) + 1)]
+    maps = SexMaps.from_genome_map(gm, names=names)
+    tab = dict(id1=hs.i.astype(str), id2=hs.j.astype(str), hap1=hs.hap_i.astype(np.int64),
+               hap2=hs.hap_j.astype(np.int64), chrom=np.array(names)[np.asarray(hs.chrom, int)],
+               start_cm=np.asarray(hs.start_cm, float), end_cm=np.asarray(hs.end_cm, float))
+    keys = [tuple(sorted((str(idx[i]), str(idx[j])))) for i, j in cand.tolist()]
+    pairs = list(zip(cand.tolist(), keys))
+    want = set(keys)
+    m = np.fromiter((tuple(sorted((x, y))) in want for x, y in
+                     zip(tab['id1'].tolist(), tab['id2'].tolist())), bool, count=tab['id1'].size)
+    T = subset({k: v[m] for k, v in tab.items()}, sorted({x for k in keys for x in k}))
+    log('%s: %d IBD pairs, %d true segments among them (%.0f s)'
+        % (prep['pop'], len(pairs), T['id1'].size, time.time() - t0))
+    n = imp['n']
+    arr = imp['arrays']
+    fam = fi.FamilyGraph.from_pedigree(arr['mother'], arr['father'], arr['row'], arr['sex'],
+                                       n_rows=n)
+    kw = dict(chrom=imp['chrom'], pos=imp['pos'], cm=imp['cm'], n_threads=a.threads)
+    geno = (imp['packed'], n)
+    probands = np.flatnonzero(np.isfinite(imp['S'][:, 0]))
+    arms = {}
+
+    def run(key, **o):
+        t1 = time.time()
+        r = fi.impute(geno, fam, key, **kw, **o)
+        rows = np.asarray(r.individuals, dtype=np.int64)
+        ps = np.full((n, imp['S'].shape[1]), np.nan, dtype=np.float32)
+        ps[rows] = np.asarray(r.par_sum, dtype=np.float32)
+        log('  %s: %d probands, %.0f s' % (key, rows.size, time.time() - t1))
+        return ps
+    arms['uaf'] = run('uaf_pop')
+    arms['exact (J-0)'] = run('snipar_lin:prior=peel', ibd=imp['ibd'])
+    for cn in a.calls.split(','):
+        if cn == 'infer':
+            arms['infer'] = run('snipar_lin:prior=peel', ibd='infer')
+            continue
+        C, _ = call(T, CALLS[cn], sorted({x for k in keys for x in k}), maps, a.seed, 'snipar',
+                    cn, False, false_pairs=keys)
+        arms[cn] = run('snipar_lin:prior=peel', ibd=site_states(C, pairs, imp, names))
+    ok = np.ones(probands.size, bool)
+    errs = {}
+    for name, ps in arms.items():
+        see, stt, cnt = J0.sq_errors(imp, probands, ps[probands])
+        errs[name] = (see, stt, cnt)
+        if name != 'uaf':
+            ok &= cnt > 0
+    out = dict(pop=prep['pop'], probands=int(ok.sum()), arms={})
+    for name, (see, stt, cnt) in errs.items():
+        out['arms'][name] = float(see[ok].sum() / max(stt[ok].sum(), 1e-300))
+    u, t = out['arms']['uaf'], out['arms']['exact (J-0)']
+    log('%s: %d probands covered by every arm' % (prep['pop'], out['probands']))
+    for name, v in out['arms'].items():
+        log('  %-12s MSE/Var(T) %.4f  loss vs exact %.4f (%.1f%% of uaf-exact)'
+            % (name, v, v - t, 100 * (v - t) / max(u - t, 1e-12)))
+    if a.out:
+        with open(a.out, 'w') as f:
+            json.dump(out, f)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -728,11 +833,19 @@ def main(argv=None):
     c.add_argument('--budget', type=float, default=None)
     c.add_argument('--truth', action='store_true')
     c.add_argument('--out')
+    sn = sub.add_parser('snipar')
+    sn.add_argument('--work', required=True, help="a J-0 work directory (prep.pkl, imp.pkl)")
+    sn.add_argument('--calls', default='true,thr2,thr4,end,false,switch,all,infer')
+    sn.add_argument('--seed', type=int, default=1)
+    sn.add_argument('--threads', type=int, default=1)
+    sn.add_argument('--out')
     r = sub.add_parser('report')
     r.add_argument('--inputs', required=True)
     a = ap.parse_args(argv)
     if a.cmd == 'census':
         cmd_census(a)
+    elif a.cmd == 'snipar':
+        cmd_snipar(a)
     else:
         cmd_report(a)
 

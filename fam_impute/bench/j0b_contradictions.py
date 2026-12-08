@@ -545,7 +545,9 @@ def cmd_census(a):
           and not (gen[cps.mother[c]] and gen[cps.father[c]])]
     rng = np.random.default_rng(a.seed)
     pick = rng.choice(ok, min(a.couples, len(ok)), replace=False).tolist()
-    log('%d candidate couples, %d sampled' % (len(ok), len(pick)))
+    k, n = (int(x) for x in a.part.split('/'))
+    pick = pick[k::n]
+    log('%d candidate couples, %d sampled (part %s)' % (len(ok), len(pick), a.part))
     opts = ChainOptions(max_live=a.max_live, max_steps=a.max_steps, prune=a.prune,
                         on_contradiction='restart')
     th = _load('tm2_chain_tests', ('tests', 'api', 'test_transmission_chain.py')) if a.truth \
@@ -832,6 +834,7 @@ def main(argv=None):
     c.add_argument('--chrom-seconds', type=float, default=120.0)
     c.add_argument('--budget', type=float, default=None)
     c.add_argument('--truth', action='store_true')
+    c.add_argument('--part', default='0/1', help='k/n: this job traces couples k, k+n, ...')
     c.add_argument('--out')
     sn = sub.add_parser('snipar')
     sn.add_argument('--work', required=True, help="a J-0 work directory (prep.pkl, imp.pkl)")

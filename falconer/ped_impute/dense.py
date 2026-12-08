@@ -1,5 +1,16 @@
-r"""Layer 3 for dense cohorts: blocks over budget are split or windowed (design section 3.5,
-task C1).
+r"""pedImpute's layer-3 driver, for every cohort: blocks over budget are split or windowed
+(design section 3.5, task C1).
+
+This is the default driver of layer 3 for sparse and dense cohorts alike (user decision
+2026-12-07): `multiway.infer_pedigrees`, the default layer 3, runs its blocks through
+`infer_pedigrees_dense` (its `driver='dense'`), each exact search and each window in that
+function's `mode` ('rescore' by default).  On sparse cohorts it was as accurate as searching
+every block whole (slightly better) at about 40% less time, because the few large sparse
+blocks are split rather than searched against a time limit; on dense cohorts the plain
+search cannot finish at all (notes/fam_impute/pedImpute_density.md, sections 3 and 5).  Called
+on its own, without `multiway`, it runs the pairwise search (`search.search_block`).  Its
+output, like any layer 3, is reported floored (`search.Layer3.floored_post`): windows on their
+own are overconfident, and the floor is what makes them safe.
 
 In a dense cohort the blocks of layer 2 grow into whole families of hundreds or thousands of
 people, and a best-first search over a block's uncertain pairs (`search.search_block`) runs out
@@ -80,11 +91,14 @@ class DenseLayer3(Se.Layer3):
     windows     per window searched: {'people', 'uncertain', 'targets', 'seconds',
                 'approximate', 'residual', 'round'}
     rounds      per round: counts and seconds
+    density     the cohort's density headline (`density.DensityResult.headline`: R3, the
+                headline measure, its regime, and the rest), or None
     """
     method: np.ndarray = None
     pieces: list = field(default_factory=list, repr=False)
     windows: list = field(default_factory=list, repr=False)
     rounds: list = field(default_factory=list)
+    density: dict = None
 
     def blocks_table(self):
         """The schema table 'blocks' over the exactly searched blocks and pieces (keyed by
@@ -111,6 +125,8 @@ class DenseLayer3(Se.Layer3):
 
     def summary(self):
         out = super().summary()
+        if self.density is not None:
+            out = {'R3': self.density['R3'], 'regime': self.density['regime'], **out}
         w = self.windows
         sec = np.array([x['seconds'] for x in w]) if w else np.zeros(0)
         out.update({'method': self.method_counts(), 'n_windows': len(w),
@@ -217,8 +233,15 @@ _JOBS = {}
 def _run(job):
     kind, key = job
     L2x, res, b, rows, kw = _JOBS[key]
-    br = Se.search_block(L2x, res, b, rows=rows,
-                         **{k: v for k, v in kw.items() if not k.startswith('_')})
+    skw = {k: v for k, v in kw.items() if not k.startswith('_')}
+    mws = kw.get('_multiway')
+    if mws is None:
+        br = Se.search_block(L2x, res, b, rows=rows, **skw)
+    else:
+        from . import multiway as MW
+        br = MW.layer3_block(L2x, res, b, rows, mws['mw'], mode=mws['mode'],
+                             delta=mws['delta'], search_delta=mws['search_delta'],
+                             weights=mws['weights'], **skw)
     if kind == 'window':
         return key, {'pair_post': br.pair_post, 'seconds': br.stats['seconds'],
                      'approximate': bool(br.approximate), 'residual': float(br.residual),
@@ -264,7 +287,7 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                           max_uncertain=DEFAULT_MAX_UNCERTAIN,
                           window_people=DEFAULT_WINDOW_PEOPLE, cousin_fallback=True,
                           eps_cousin=DEFAULT_EPS_COUSIN, fallback_evidence='flat', rounds=1,
-                          individuals=None,
+                          individuals=None, blocks=None, multiway=None, density=True,
                           block_time_limit=20.0, window_time_limit=5.0, procs=1,
                           keep_partitions=True, verbose=False, depth=Sl.DEFAULT_DEPTH,
                           min_gap=Sl.DEFAULT_MIN_GAP, **search_kw):
@@ -283,6 +306,15 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
     rounds           1 (default): no decimation; r > 1: r - 1 rounds of decimation
     individuals      the individuals table L2 was built from (only for rounds > 1; default
                      rebuilt from L2's sex and birth years)
+    blocks           block ids of L2 to process (default every block with an uncertain pair
+                     or a listed pair inside it)
+    multiway         None (default): each exact search and window is `search.search_block`
+                     with `search_kw`.  A dict {'mw', 'mode', 'delta', 'search_delta',
+                     'weights'}: each runs `multiway.layer3_block` with these settings (how
+                     `multiway.infer_pedigrees`, the default layer 3, calls this driver)
+    density          compute the cohort's density measures from layer 1 and layer 2
+                     (`density.density`; the headline, R3 first, in `DenseLayer3.density` and
+                     printed with `verbose`; default True)
     block_time_limit, window_time_limit   seconds per exact search and per window
     procs            processes (fork) for the searches
     keep_partitions  keep the pedigrees' partitions in the block results (memory)
@@ -291,6 +323,14 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
     Returns `DenseLayer3`.
     """
     t_all = time.perf_counter()
+    dens = None
+    if density:
+        from .density import density as _density
+        dens = _density(res, layer2=L2).headline()
+        if verbose:
+            print('cohort density: R3 %.2f (%s), giant family %.2f, largest block %s people'
+                  % (dens['R3'], dens['regime'], dens['giant'], dens.get('largest_block')),
+                  flush=True)
     m = res.post.shape[0]
     post = res.post.copy()
     method = np.zeros(m, dtype=np.int8)
@@ -299,6 +339,8 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
     kw_win = dict(search_kw, time_limit=window_time_limit, depth=depth, min_gap=min_gap)
     if not keep_partitions:
         kw_block['_drop_partitions'] = True
+    if multiway is not None:
+        kw_block['_multiway'] = kw_win['_multiway'] = dict(multiway)
     cur_res, cur_L2 = res, L2
     region = None                          # rows of people still to process (rounds > 1)
     for rnd in range(max(int(rounds), 1)):
@@ -306,6 +348,9 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
         rows_by = Se._block_rows(cur_L2, cur_res)
         blist = [blk.block for blk in cur_L2.blocks
                  if blk.uncertain.size or rows_by.get(blk.block)]
+        if rnd == 0 and blocks is not None:
+            keep_b = {int(x) for x in blocks}
+            blist = [b for b in blist if b in keep_b]
         if region is not None:
             blist = [b for b in blist if np.isin(rows_by.get(b, []), region).any()
                      or np.isin(cur_L2.blocks[b].uncertain, region).any()]
@@ -426,6 +471,7 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                                'rounds': rounds, 'block_time_limit': block_time_limit,
                                'window_time_limit': window_time_limit,
                                'seconds': time.perf_counter() - t_all,
+                               'density': dens,
                                **{k: v for k, v in search_kw.items()}},
                        _res=res, _L2=L2, method=method, pieces=pieces, windows=windows,
-                       rounds=round_stats)
+                       rounds=round_stats, density=dens)

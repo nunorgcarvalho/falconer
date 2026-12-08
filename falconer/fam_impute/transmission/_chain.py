@@ -56,6 +56,16 @@ from her own evidence (`two_state_posterior`).
 
 Sites.  Every interval has a site at its start and its end, and knots at most `knot_cm` apart
 inside; posteriors (and the transmission map) are reported at the sites.
+
+**Links (TM-2c, design 3.4.2).**  A link value bit flips at a rate that depends on its own
+value (entering or leaving), so each link event has a pair of maps, entering at an even index
+and leaving at the next, and the bit that says the direction plays the part of an orientation
+bit in choosing between them (`ev_orient`).  The stationary law is then the uniform law over
+the other bits times each group's law over its values (`link_weight`): the start weight, the
+restart weight and log Z use it, the dense exponential is taken of the symmetrized generator
+$D^{1/2}QD^{-1/2}$ ($D$ the stationary weights, the chain being reversible), the sparse one
+pushes forward with $Q^\top$, and a merged window's backward pass uses each event's
+probability at the state it leads to.
 """
 from dataclasses import dataclass, field
 
@@ -64,7 +74,7 @@ import scipy.linalg
 import scipy.sparse as sps
 from scipy.sparse.linalg import expm_multiply
 
-from ._compile import KIND_MEIOSIS
+from ._compile import KIND_MEIOSIS, KIND_LINK
 from ._states import LimitExceeded
 from ._track import WINDOW, RESTART
 
@@ -117,7 +127,9 @@ class ChainSpec:
     const_prior  the prior of the constant bits (the orientation bits, which no event flips):
                a table {tuple of values in `const_bits` order: probability} over their joint
                values (missing combinations have probability 0), or {bit: P(bit = 1)} for
-               independent bits; default uniform"""
+               independent bits; default uniform
+    links      per link group of the compiled pedigree: dict(bits (values' bits), pi_off,
+               pi (stationary weights of the values)); empty without links"""
     sp: object
     maps: list
     ev_base: np.ndarray
@@ -125,6 +137,22 @@ class ChainSpec:
     evidence: list = field(default_factory=list)
     n_fixed: int = 0
     const_prior: dict = field(default_factory=dict)
+    links: list = field(default_factory=list)
+
+    @property
+    def n_link_bits(self):
+        return int(sum(len(g['bits']) for g in self.links))
+
+    def link_weight(self, P):
+        """(k,) stationary weight of the link values of states P (1 without links)."""
+        out = np.ones(P.shape[0])
+        for g in self.links:
+            bits = np.stack([self.sp.bit(P, b) for b in g['bits']], axis=1).astype(bool)
+            w = np.full(P.shape[0], g['pi_off'])
+            for q in range(bits.shape[1]):
+                w = np.where(bits[:, q], g['pi'][q], w)
+            out *= w
+        return out
 
     @property
     def const_bits(self):
@@ -153,6 +181,8 @@ class ChainSpec:
             if e.kind == KIND_MEIOSIS:
                 base[k] = int(e.sex0) if e.sex0 >= 0 else 0
                 orient[k] = int(e.orient)
+            elif e.kind == KIND_LINK:
+                continue                         # below, after the label maps
             else:
                 v = int(e.person)
                 if v not in lmap:
@@ -165,6 +195,52 @@ class ChainSpec:
                     lmap[v] = len(maps)
                     maps.append(pm)
                 base[k] = lmap[v]
+        # link events (TM-2c): (enter, leave) maps at an even index, the direction bit
+        lgroups = []
+        if cp.links:
+            from ._links import group_law, leave_map, scaled
+            if len(maps) % 2:
+                maps.append(PiecewiseMap([0, L], [0, 0]))
+            pair_maps = {}
+            for g, G in enumerate(cp.links):
+                law = G['meta']
+                if law is None:
+                    raise ValueError('link %d has no law (LinkInput.meta)' % g)
+                pi_off, pi = group_law(law, G['doubles'])
+                lgroups.append(dict(bits=list(G['bits']), pi_off=float(pi_off), pi=pi))
+                npair = len(G['pairs'])
+            for k, e in enumerate(ev):
+                if e.kind != KIND_LINK:
+                    continue
+                G, gl = cp.links[e.link], lgroups[e.link]
+                law = G['meta']
+                npair = len(G['pairs'])
+                q = e.side                       # the value whose bit is the direction bit
+                if q < 0:                        # single k1 <-> single k2 (k1's bit)
+                    k1, k2 = G['switches'][-1 - q]
+                    key = (e.link, 'switch', k1, k2)
+                    if key not in pair_maps:
+                        pair_maps[key] = len(maps)
+                        maps += [leave_map(sexmaps, chrom, law.switch.get((k2, k1), (0.0, 0.0))),
+                                 leave_map(sexmaps, chrom, law.switch.get((k1, k2), (0.0, 0.0)))]
+                    base[k] = pair_maps[key]
+                    orient[k] = int(e.dirbit)
+                    continue
+                if q < npair:                    # off <-> single q
+                    ratio = gl['pi'][q] / gl['pi_off']
+                    lm_c = law.pairs[e.value]
+                else:                            # single (the other pair) <-> double
+                    k1, k2 = G['doubles'][q - npair]
+                    other = k1 if e.value == k2 else k2
+                    ratio = gl['pi'][q] / gl['pi'][other]
+                    lm_c = law.total(e.value)
+                key = (e.link, e.value, q, round(float(ratio), 15))
+                if key not in pair_maps:
+                    lm = leave_map(sexmaps, chrom, lm_c)
+                    pair_maps[key] = len(maps)
+                    maps += [scaled(lm, ratio), lm]
+                base[k] = pair_maps[key]
+                orient[k] = int(e.dirbit)
         evid = []
         if labels is not None and ids is not None:
             for v, b in cp.label_bit.items():
@@ -182,7 +258,7 @@ class ChainSpec:
         cpri = {}
         for k, v in (const_prior or {}).items():
             cpri[tuple(int(x) for x in k) if isinstance(k, tuple) else int(k)] = float(v)
-        return cls(sp, maps, base, orient, evid, len(sp.fixed), cpri)
+        return cls(sp, maps, base, orient, evid, len(sp.fixed), cpri, lgroups)
 
     def const_weight(self, P):
         """(k,) prior of the constant bits' values of states P."""
@@ -316,12 +392,13 @@ class _Dense(_Op):
 class _Sparse(_Op):
     def __init__(self, A, src_idx, n):
         self.A, self.src_idx, self.n = A, src_idx, n
+        self.AT = A.T.tocsr()
         self.kept = np.arange(n)
 
     def fwd(self, v):
         x = np.zeros(self.n)
         x[self.src_idx] = v
-        return expm_multiply(self.A, x)[self.kept]
+        return expm_multiply(self.AT, x)[self.kept]
 
     def back(self, v):
         x = np.zeros(self.n)
@@ -340,22 +417,47 @@ class _Window(_Op):
     from either end.  Vectors are pushed through the events one at a time over (state, count)
     entries, so no (source, state) table is formed; the entries are capped at `cap`."""
 
-    def __init__(self, runner, src, lens, act, kmax, dst, cap):
+    def __init__(self, runner, src, lens, act, kmax, dst, cap, reverse=False):
         self.r, self.src, self.lens, self.act = runner, src, lens, act
         self.kmax, self.dst, self.cap = kmax, dst, cap
+        # going leftward the operator is the time reversal of the left-to-right product: the
+        # same events in reverse order (the same as forward unless link events, whose flip
+        # probabilities depend on the state, make the factors not commute)
+        self.reverse = bool(reverse)
 
-    def push(self, S, w):
-        """(states, weights) after the events, from (states, weights) before them."""
+    def _p(self, S, e):
+        """Probability of event e's flip over the window from states S: a two-state chain
+        with the rate from S and the rate back (equal except for link events)."""
+        mi = self.r._mapidx(S)[:, e]
+        l1 = self.lens[mi]
+        if not self.r.link_ev[e]:
+            return 0.5 * (1.0 - np.exp(-2.0 * l1))
+        l2 = self.lens[mi ^ 1]
+        tot = l1 + l2
+        with np.errstate(invalid='ignore', divide='ignore'):
+            return np.where(tot > 0, l1 / np.where(tot > 0, tot, 1) * (1.0 - np.exp(-tot)), 0.0)
+
+    def push(self, S, w, transpose=False):
+        """(states, weights) after the events, from (states, weights) before them;
+        transpose=True applies the transposed operator (the backward pass: events in the
+        opposite order, each flip weighted by its probability at the state it leads to)."""
         sp, kmax = self.r.sp, self.kmax
         c = np.zeros(S.shape[0], np.int64)
-        for e in self.act:
-            p = 0.5 * (1.0 - np.exp(-2.0 * self.lens[self.r._mapidx(S)[:, e]]))
-            go = p > 0
+        order = self.act[::-1] if (transpose != self.reverse) else self.act
+        for e in order:
+            p = self._p(S, e)
+            pf = self._p(S ^ sp.event_masks[e], e) if (transpose and self.r.link_ev[e]) else p
+            go = pf > 0
             if kmax >= 0:
                 go &= c < kmax
-            S = np.concatenate([S, S[go] ^ sp.event_masks[e]])
-            w = np.concatenate([w * (1.0 - p), w[go] * p[go]])
-            c = np.concatenate([c, c[go] + 1])
+            Sn = S[go] ^ sp.event_masks[e]
+            wn, cn = w[go] * pf[go], c[go] + 1
+            if self.r.link_ev[e]:
+                ok = sp.valid(Sn)                # a link value never jumps to another
+                Sn, wn, cn = Sn[ok], wn[ok], cn[ok]
+            S = np.concatenate([S, Sn])
+            w = np.concatenate([w * (1.0 - p), wn])
+            c = np.concatenate([c, cn])
             if kmax >= 0:
                 key = np.concatenate([S, c.astype('<i8').view(np.uint8).reshape(-1, 8)], axis=1)
             else:
@@ -380,7 +482,7 @@ class _Window(_Op):
         return self._to(*self.push(self.src, np.asarray(v, float)), self.dst)
 
     def back(self, v):
-        return self._to(*self.push(self.dst, np.asarray(v, float)), self.src)
+        return self._to(*self.push(self.dst, np.asarray(v, float), transpose=True), self.src)
 
     def restrict(self, kept):
         self.dst = self.dst[kept]
@@ -416,7 +518,11 @@ class _Runner:
         self.free = np.array([sp.event_free[k] and sp.cp.events[k].mask != 0
                               for k in range(E)], bool) if E else np.zeros(0, bool)
         self.const = spec.const_bits
-        self.log_prior = -np.log(2.0) * (sp.B - spec.n_fixed - len(self.const))
+        self.log_prior = -np.log(2.0) * (sp.B - spec.n_fixed - len(self.const)
+                                         - spec.n_link_bits)
+        self.link_ev = np.array([e.kind == KIND_LINK for e in sp.cp.events], bool) if E else \
+            np.zeros(0, bool)
+        self.has_links = bool(spec.links)
         self.restart_pos = []
         # sites
         pos, itv = [], []
@@ -468,8 +574,9 @@ class _Runner:
         return out
 
     def _pi(self, P):
-        """Start weights: 1/2 per tracked bit, the prior of each constant bit."""
-        return np.exp(self.log_prior) * self.spec.const_weight(P)
+        """Start weights: 1/2 per tracked bit, the prior of each constant bit, the
+        stationary law of each link group."""
+        return np.exp(self.log_prior) * self.spec.const_weight(P) * self.spec.link_weight(P)
 
     def _budget(self):
         return self.o.max_steps - self.steps
@@ -499,6 +606,12 @@ class _Runner:
         n = S.shape[0]
         mi = self._mapidx(S)[:, act]
         ell = lens[mi]
+        if self.has_links:
+            # a link event into a state that is not valid (one value straight to another) is
+            # not a move of the chain: no rate
+            for q, e in enumerate(act.tolist()):
+                if self.link_ev[e]:
+                    ell[:, q] *= sp.valid(S ^ sp.event_masks[e])
         rows, cols, vals = [], [], []
         idx = np.arange(n)
         for q, e in enumerate(act.tolist()):
@@ -517,9 +630,17 @@ class _Runner:
                              % (self.pos[k], self.pos[k + 1]))
         if n <= self.o.dense_max:
             # numpy's eigh (LAPACK syevd): scipy's default driver (syevr) has failed with
-            # "Internal Error" on some valid symmetric generators here
-            w, V = np.linalg.eigh(A.toarray())
+            # "Internal Error" on some valid symmetric generators here.  With links the
+            # generator is reversible, not symmetric: symmetrize by the stationary weights
+            Ad = A.toarray()
+            if self.has_links:
+                d = np.sqrt(self.spec.link_weight(S))
+                Ad = Ad * d[:, None] / d[None, :]
+                Ad = 0.5 * (Ad + Ad.T)
+            w, V = np.linalg.eigh(Ad)
             Ex = (V * np.exp(w)) @ V.T
+            if self.has_links:
+                Ex = Ex / d[:, None] * d[None, :]
             np.maximum(Ex, 0.0, out=Ex)
             op = _Dense(Ex, src_idx)
         else:
@@ -540,6 +661,9 @@ class _Runner:
         si = np.repeat(np.arange(src.shape[0]), act.size)
         keep = w > 0
         cand, w, si = cand[keep], w[keep], si[keep]
+        if self.has_links and sp.lazy:
+            cand, w, si = self._composite(cand, w, si, np.repeat(act[None, :], src.shape[0],
+                                                                 axis=0).reshape(-1)[keep])
         U, inv = sp.unique(cand)
         self._count(U.shape[0])
         ok = sp.consistent(U, self.track.codes[j_next])
@@ -551,12 +675,48 @@ class _Runner:
         op = _Mat(M)
         return op, U[ok], np.maximum(op.fwd(alpha), 0.0)
 
-    def _window(self, k, src, alpha, j_next, lo, hi, kmax):
+    def _composite(self, cand, w, si, ev):
+        """Lazy links (`StateSpace.lazy`): a lazy chain holds a link off while it is not
+        needed, so *off* stands for "off, or on where nothing observed shows it" (the dormant
+        value lumped with off, as configurations are in design 4.5.3).  A window event can
+        then make a dormant value visible, or hide one: with each candidate after a window
+        event, the same state with one group turned on to value v (weight times
+        pi_v / pi_off: the lumped state's chance of being in v) or turned off (weight times 1).
+        The consistency check keeps only the moves the observation needs."""
+        sp, spec = self.sp, self.spec
+        base = ~self.link_ev[ev]
+        C, W, I = [cand], [w], [si]
+        bc, bw, bi = cand[base], w[base], si[base]
+        if not bc.shape[0]:
+            return cand, w, si
+        for g in spec.links:
+            bits = g['bits']
+            on = np.zeros(bc.shape[0], bool)
+            for b in bits:
+                on |= sp.bit(bc, b).astype(bool)
+            off = np.flatnonzero(~on)
+            for q, b in enumerate(bits):
+                t = bc[off].copy()
+                t[:, b >> 3] |= np.uint8(1 << (b & 7))
+                C.append(t)
+                W.append(bw[off] * (g['pi'][q] / g['pi_off']))
+                I.append(bi[off])
+            onr = np.flatnonzero(on)
+            if onr.size:
+                t = bc[onr].copy()
+                for b in bits:
+                    t[:, b >> 3] &= np.uint8(0xFF ^ (1 << (b & 7)))
+                C.append(t)
+                W.append(bw[onr])
+                I.append(bi[onr])
+        return np.concatenate(C), np.concatenate(W), np.concatenate(I)
+
+    def _window(self, k, src, alpha, j_next, lo, hi, kmax, reverse=False):
         """A merged window [lo, hi]: up to kmax events (Haldane probabilities)."""
         sp = self.sp
         lens = np.array([(m.at(hi) - m.at(lo)) / 100.0 for m in self.spec.maps])
         act = self._active(lens).tolist()
-        op = _Window(self, src, lens, act, kmax, None, self.o.closure_cap)
+        op = _Window(self, src, lens, act, kmax, None, self.o.closure_cap, reverse)
         S, _ = op.push(src, np.ones(src.shape[0]))
         U, _ = sp.unique(S)
         self._count(U.shape[0])
@@ -595,7 +755,7 @@ class _Runner:
             op, P = self._restart(src, jn, (float(tr.lo[j]), float(tr.hi[j])))
             return op, P, op.fwd(alpha)
         if tr.kind[j] == WINDOW:
-            r = self._window(k, src, alpha, jn, tr.lo[j], tr.hi[j], int(tr.kmax[j]))
+            r = self._window(k, src, alpha, jn, tr.lo[j], tr.hi[j], int(tr.kmax[j]), kn < k)
         else:
             r = self._jump(k, src, alpha, jn, float(tr.lo[j]))
         if r is None:

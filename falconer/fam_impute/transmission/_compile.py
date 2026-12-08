@@ -122,10 +122,11 @@ from dataclasses import dataclass, field
 import numpy as np
 
 __all__ = ['compile_pedigree', 'CompiledPedigree', 'Partition', 'PairObservation',
-           'CompatibleSet', 'KIND_MEIOSIS', 'KIND_LABEL', 'KIND_ORIENTATION', 'KIND_NAMES']
+           'CompatibleSet', 'KIND_MEIOSIS', 'KIND_LABEL', 'KIND_ORIENTATION', 'KIND_LINK',
+           'KIND_SIDE', 'KIND_NAMES', 'LinkInput']
 
-KIND_MEIOSIS, KIND_LABEL, KIND_ORIENTATION = 0, 1, 2
-KIND_NAMES = ('meiosis', 'label', 'orientation')
+KIND_MEIOSIS, KIND_LABEL, KIND_ORIENTATION, KIND_LINK, KIND_SIDE = 0, 1, 2, 3, 4
+KIND_NAMES = ('meiosis', 'label', 'orientation', 'link', 'side')
 
 # how a person's allele of one side is obtained (`_src`)
 _SRC_OWN = 0                    # a founder allele of her own (founder, or a missing parent)
@@ -141,6 +142,32 @@ class Partition:
 
     def __len__(self):
         return len(self.classes)
+
+
+@dataclass(frozen=True)
+class LinkInput:
+    r"""A link between two founder units of a (sub)pedigree (TM-2c, design 3.4.2): the
+    structure the compiler needs; the law (stationary probabilities, rates) is stage B's.
+
+    a, b      input node indices of the two ends; an end is a founder of the subpedigree (both
+              of her alleles are founder alleles) or a non-founder with a missing parent (the
+              allele of that side)
+    pairs     tuple of (i, j): allele i of a and allele j of b (sides: 0 maternal, 1 paternal,
+              the person's true sides) are copies of one allele outside; one value *on(i, j)*
+              each.  For a non-founder end the side must be her missing parent's
+    doubles   tuple of (k1, k2), indices into `pairs` whose two values may be on at once (the
+              relationship can share both alleles; the pairs must involve both alleles of
+              each end); one value each
+    switches  tuple of (k1, k2), indices into `pairs` whose values one crossover can turn into
+              each other (two outside paths that fork above a shared meiosis, design 3.4.2
+              as built in TM-2c)
+    meta      anything stage B needs to price the values (carried along, not read here)"""
+    a: int
+    b: int
+    pairs: tuple
+    doubles: tuple = ()
+    meta: object = None
+    switches: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -212,7 +239,7 @@ def _topo_order(mo, fa):
 
 
 def compile_pedigree(mother, father, *, genotyped, labeled=None, targets=None, sex=None,
-                     unoriented=(), orientation='track', prune=True):
+                     unoriented=(), orientation='track', prune=True, links=()):
     r"""Compile a (sub)pedigree: a `CompiledPedigree`.
 
     mother, father  (n,) int parent of each node (-1 unknown), any node order (no cycles)
@@ -227,7 +254,9 @@ def compile_pedigree(mother, father, *, genotyped, labeled=None, targets=None, s
     orientation     'track' (default): one constant bit per group of unoriented couples;
                     'exchangeable': no bit (module notes for when this is valid)
     prune           drop latent non-targets without a genotyped or target descendant
-                    (default True)"""
+                    (default True)
+    links           iterable of `LinkInput` (TM-2c): links between founder units; a link with
+                    an end dropped by pruning is left out (`links_dropped`)"""
     mo = np.asarray(mother, dtype=np.int64).ravel()
     fa = np.asarray(father, dtype=np.int64).ravel()
     n = mo.size
@@ -282,10 +311,23 @@ def compile_pedigree(mother, father, *, genotyped, labeled=None, targets=None, s
     loc[nodes] = np.arange(m)
     lmo = np.where(mo[nodes] >= 0, loc[np.maximum(mo[nodes], 0)], -1)
     lfa = np.where(fa[nodes] >= 0, loc[np.maximum(fa[nodes], 0)], -1)
-    return CompiledPedigree._build(nodes, lmo, lfa, gen[nodes], lab[nodes], loc[tg], sx[nodes],
-                                   [(int(loc[a]), int(loc[b])) for a, b in unoriented
-                                    if 0 <= a < n and 0 <= b < n and loc[a] >= 0 and loc[b] >= 0],
-                                   orientation)
+    lk, dropped = [], []
+    for L in links or ():
+        if not (0 <= L.a < n and 0 <= L.b < n) or L.a == L.b:
+            raise ValueError('a link needs two distinct nodes in range')
+        if loc[L.a] < 0 or loc[L.b] < 0:
+            dropped.append(L)
+            continue
+        lk.append(LinkInput(int(loc[L.a]), int(loc[L.b]), tuple(tuple(int(x) for x in q)
+                                                                  for q in L.pairs),
+                            tuple(tuple(int(x) for x in q) for q in L.doubles), L.meta,
+                            tuple(tuple(int(x) for x in q) for q in L.switches)))
+    out = CompiledPedigree._build(nodes, lmo, lfa, gen[nodes], lab[nodes], loc[tg], sx[nodes],
+                                  [(int(loc[a]), int(loc[b])) for a, b in unoriented
+                                   if 0 <= a < n and 0 <= b < n and loc[a] >= 0 and loc[b] >= 0],
+                                  orientation, lk)
+    out.links_dropped = dropped
+    return out
 
 
 @dataclass
@@ -343,11 +385,15 @@ class CompiledPedigree:
     _obs_pos: np.ndarray = field(repr=False, default=None)
     _orient_bits: list = field(repr=False, default=None)
     _enum_order: list = field(repr=False, default=None)
+    links: list = field(default_factory=list)
+    side_bit: dict = field(default_factory=dict)
+    _link_order: list = field(repr=False, default_factory=list)
+    links_dropped: list = field(default_factory=list)
 
     # -- construction ---------------------------------------------------------------------
 
     @classmethod
-    def _build(cls, nodes, mo, fa, gen, lab, tg, sx, couples, orientation):
+    def _build(cls, nodes, mo, fa, gen, lab, tg, sx, couples, orientation, links=()):
         n = nodes.size
         founder = (mo < 0) & (fa < 0)
         kids = [[] for _ in range(n)]
@@ -428,39 +474,6 @@ class CompiledPedigree:
             if o < 0 and fa[v] >= 0:
                 o = orient_of[fa[v]]
             label_orientation[b] = int(o)
-        # events
-        events, silent = [], []
-        for (v, u), b in meiosis_bit.items():
-            p = int(mo[v] if u == 0 else fa[v])
-            events.append(Event(mask=1 << b, kind=KIND_MEIOSIS, person=v, side=u, parent=p,
-                                sex0=int(sx[p]), orient=int(orient_of[p])))
-        for v, u, p in pinned:
-            mask = 0
-            for c, w in kids[p]:
-                if (c, w) in meiosis_bit:
-                    mask |= 1 << meiosis_bit[(c, w)]
-            if mask:
-                events.append(Event(mask=mask, kind=KIND_MEIOSIS, person=v, side=u, parent=p,
-                                    sex0=int(sx[p]), orient=int(orient_of[p])))
-            else:
-                silent.append((v, u, p))
-        for v, b in label_bit.items():
-            events.append(Event(mask=1 << b, kind=KIND_LABEL, person=v))
-        for v in range(n):
-            if founder[v] and gen[v] and lab[v]:
-                mask = 0
-                for c, w in kids[v]:
-                    mask |= 1 << meiosis_bit[(c, w)]
-                if mask:
-                    events.append(Event(mask=mask, kind=KIND_LABEL, person=v))
-        events.sort(key=lambda e: (e.kind, e.person, e.side, e.mask))
-        observed = np.flatnonzero(gen).astype(np.int64)
-        observed = observed[np.argsort(nodes[observed], kind='stable')]   # by input index
-        obs_pos = np.full(n, -1, dtype=np.int64)
-        obs_pos[observed] = np.arange(observed.size)
-        no = observed.size
-        pair_index = [(a, b) for a in range(no) for b in range(a + 1, no)]
-        B = len(bit_kind)
         # the enumeration's order: a topological order that reaches observed people as soon
         # as possible.  Greedily, the unplaced observed person whose unplaced ancestors carry
         # the fewest bits is placed next, after those ancestors (in topological order), so a
@@ -484,6 +497,108 @@ class CompiledPedigree:
                     placed[a] = True
                     eo.append(a)
         eo += [v for v in range(n) if not placed[v]]
+        # links (TM-2c, design 3.4.2): a side bit per linked founder whose two alleles are
+        # exchangeable in the model (pinned, or labeled with her labels as sides), then the
+        # one-hot value bits of each group, owned by the end placed later in `eo`
+        eopos = {v: i for i, v in enumerate(eo)}
+        side_bit = {}
+        groups = []
+        for g, L in enumerate(links or ()):
+            a, b = int(L.a), int(L.b)
+            pairs = [tuple(int(x) for x in q) for q in L.pairs]
+            if not pairs:
+                raise ValueError('a link needs at least one pair')
+            for v, sd in [(a, q[0]) for q in pairs] + [(b, q[1]) for q in pairs]:
+                if sd not in (0, 1):
+                    raise ValueError('link sides are 0 or 1')
+                if not founder[v] and src[v][sd][0] != _SRC_OWN:
+                    raise ValueError('a link end that is not a founder needs a missing parent '
+                                     'on the linked side')
+            for k1, k2 in L.doubles:
+                (i1, j1), (i2, j2) = pairs[k1], pairs[k2]
+                if i1 == i2 or j1 == j2 or not (founder[a] and founder[b]):
+                    raise ValueError('a double value needs both alleles of two founders')
+            for v in (a, b):
+                if founder[v] and v not in side_bit and (kids[v] or (gen[v] and lab[v])):
+                    side_bit[v] = new_bit(KIND_SIDE, v)
+                    unit_bits[v].append(side_bit[v])
+            later, early = (b, a) if eopos[b] > eopos[a] else (a, b)
+            bits = []
+            for k in range(len(pairs) + len(L.doubles)):
+                bits.append(new_bit(KIND_LINK, later, k, -1, g))
+                unit_bits[later].append(bits[-1])
+
+            def rw(i, j):
+                # (later node, its side, its side bit, earlier node, its side, its side bit)
+                li, ei = (i, j) if later == a else (j, i)
+                return (later, li, side_bit.get(later, -1), early, ei, side_bit.get(early, -1))
+            rws = [[rw(i, j)] for i, j in pairs] + \
+                [[rw(*pairs[k1]), rw(*pairs[k2])] for k1, k2 in L.doubles]
+            sw = sorted({tuple(sorted((int(x), int(y)))) for x, y in L.switches})
+            if any(x == y or not (0 <= x < len(pairs) and 0 <= y < len(pairs)) for x, y in sw):
+                raise ValueError('a switch joins two different pairs of the link')
+            groups.append(dict(ends=(a, b), later=later, early=early, pairs=pairs,
+                               doubles=[tuple(int(x) for x in d) for d in L.doubles],
+                               switches=sw, bits=bits, rewrites=rws, meta=L.meta))
+        # events
+        events, silent = [], []
+        for (v, u), b in meiosis_bit.items():
+            p = int(mo[v] if u == 0 else fa[v])
+            events.append(Event(mask=1 << b, kind=KIND_MEIOSIS, person=v, side=u, parent=p,
+                                sex0=int(sx[p]), orient=int(orient_of[p])))
+        for v, u, p in pinned:
+            mask = 0
+            for c, w in kids[p]:
+                if (c, w) in meiosis_bit:
+                    mask |= 1 << meiosis_bit[(c, w)]
+            if p in side_bit:
+                mask |= 1 << side_bit[p]
+            if mask:
+                events.append(Event(mask=mask, kind=KIND_MEIOSIS, person=v, side=u, parent=p,
+                                    sex0=int(sx[p]), orient=int(orient_of[p])))
+            else:
+                silent.append((v, u, p))
+        for v, b in label_bit.items():
+            events.append(Event(mask=1 << b, kind=KIND_LABEL, person=v))
+        for v in range(n):
+            if founder[v] and gen[v] and lab[v]:
+                mask = 0
+                for c, w in kids[v]:
+                    mask |= 1 << meiosis_bit[(c, w)]
+                if v in side_bit:
+                    mask |= 1 << side_bit[v]
+                if mask:
+                    events.append(Event(mask=mask, kind=KIND_LABEL, person=v))
+        for g, G in enumerate(groups):
+            bits, npair = G['bits'], len(G['pairs'])
+            for k in range(npair):
+                events.append(Event(mask=1 << bits[k], kind=KIND_LINK, person=G['later'],
+                                    side=k, link=g, value=k, dirbit=bits[k]))
+            for q, (k1, k2) in enumerate(G['doubles']):
+                bd = bits[npair + q]
+                # between the single value k1 and the double: path k2 turns on or off
+                events.append(Event(mask=(1 << bd) | (1 << bits[k1]), kind=KIND_LINK,
+                                    person=G['later'], side=npair + q, link=g, value=k2,
+                                    dirbit=bd))
+                events.append(Event(mask=(1 << bd) | (1 << bits[k2]), kind=KIND_LINK,
+                                    person=G['later'], side=npair + q, link=g, value=k1,
+                                    dirbit=bd))
+            for q, (k1, k2) in enumerate(G['switches']):
+                # single k1 <-> single k2: the direction bit is k1's (1: from k1 to k2)
+                events.append(Event(mask=(1 << bits[k1]) | (1 << bits[k2]), kind=KIND_LINK,
+                                    person=G['later'], side=-1 - q, link=g, value=k2,
+                                    dirbit=bits[k1]))
+        events.sort(key=lambda e: (e.kind, e.person, e.side, e.mask))
+        # groups in the order their later ends are placed: an earlier end's alleles are final
+        # when a later end copies them
+        link_order = sorted(range(len(groups)), key=lambda g: eopos[groups[g]['later']])
+        observed = np.flatnonzero(gen).astype(np.int64)
+        observed = observed[np.argsort(nodes[observed], kind='stable')]   # by input index
+        obs_pos = np.full(n, -1, dtype=np.int64)
+        obs_pos[observed] = np.arange(observed.size)
+        no = observed.size
+        pair_index = [(a, b) for a in range(no) for b in range(a + 1, no)]
+        B = len(bit_kind)
         return cls(nodes=np.asarray(nodes, dtype=np.int64), mother=np.asarray(mo, np.int64),
                    father=np.asarray(fa, np.int64), genotyped=np.asarray(gen, bool),
                    labeled=np.asarray(lab, bool), sex=np.asarray(sx, np.int8),
@@ -497,7 +612,8 @@ class CompiledPedigree:
                    label_orientation=label_orientation, orientation_groups=ogroups,
                    orient_of=orient_of, events=events, silent=silent, n_founder_alleles=nid,
                    pair_index=pair_index, _src=src, _unit_bits=unit_bits, _obs_pos=obs_pos,
-                   _orient_bits=obits, _enum_order=eo)
+                   _orient_bits=obits, _enum_order=eo, links=groups, side_bit=side_bit,
+                   _link_order=link_order)
 
     # -- sizes and metadata ---------------------------------------------------------------
 
@@ -512,9 +628,10 @@ class CompiledPedigree:
 
     def counts(self):
         """dict of the bit counts by kind, and the meioses pinned."""
-        k = np.bincount(self.bit_kind.astype(np.int64), minlength=3) if self.B else np.zeros(3, int)
+        k = np.bincount(self.bit_kind.astype(np.int64), minlength=5) if self.B else np.zeros(5, int)
         return {'B': self.B, 'meiosis': int(k[0]), 'label': int(k[1]),
-                'orientation': int(k[2]), 'pinned': len(self.pinned), 'nodes': self.n,
+                'orientation': int(k[2]), 'link': int(k[3]), 'side': int(k[4]),
+                'links': len(self.links), 'pinned': len(self.pinned), 'nodes': self.n,
                 'observed': int(self.observed.size), 'targets': int(self.targets.size)}
 
     def describe_bit(self, b):
@@ -525,6 +642,10 @@ class CompiledPedigree:
                                                  'maternal' if self.bit_side[b] == 0 else 'paternal')
         if k == KIND_LABEL:
             return 'label of %d' % self.bit_person[b]
+        if k == KIND_SIDE:
+            return 'side of %d' % self.bit_person[b]
+        if k == KIND_LINK:
+            return 'link %d value %d' % (self.bit_group[b], self.bit_side[b])
         return 'orientation of group %d' % self.bit_group[b]
 
     # -- states -------------------------------------------------------------------------
@@ -557,26 +678,66 @@ class CompiledPedigree:
 
     # -- the state-to-partition function --------------------------------------------------
 
-    def _person_alleles(self, v, state, al):
+    def _founder_map(self, state):
+        """Founder-allele ids after the link values of `state` (TM-2c): a list, raw id -> id
+        (an on value makes the later end's allele a copy of the earlier end's), or None when
+        the state is not valid: two values of one group on, or one founder allele made a copy
+        of two different alleles."""
+        fid = list(range(self.n_founder_alleles))
+        for g in self._link_order:
+            G = self.links[g]
+            on = [k for k, b in enumerate(G['bits']) if (state >> b) & 1]
+            if len(on) > 1:
+                return None
+            if not on:
+                continue
+            for lv, ls, la, ev, es, ea in G['rewrites'][on[0]]:
+                lr = self._src[lv][ls ^ (((state >> la) & 1) if la >= 0 else 0)][1]
+                er = self._src[ev][es ^ (((state >> ea) & 1) if ea >= 0 else 0)][1]
+                new = fid[er]
+                if fid[lr] != lr and fid[lr] != new:
+                    return None
+                fid[lr] = new
+        return fid
+
+    def valid(self, state):
+        """Whether a state is valid (always, without links; `_founder_map`)."""
+        return not self.links or self._founder_map(state) is not None
+
+    def _person_alleles(self, v, state, al, fid=None):
         out = []
         for s in self._src[v]:
             if s[0] == _SRC_OWN:
-                out.append(s[1])
+                out.append(s[1] if fid is None else fid[s[1]])
             elif s[0] == _SRC_PIN:
                 out.append(al[s[1]][0])
             else:
                 out.append(al[s[1]][(state >> s[2]) & 1])
         return out
 
-    def alleles(self, state):
-        """Founder-allele id of each node's (maternal, paternal) allele: a list of pairs."""
+    def alleles(self, state, links=True):
+        """Founder-allele id of each node's (maternal, paternal) allele: a list of pairs;
+        None for a state that is not valid.  links=False ignores the link values (the
+        window's own partition)."""
+        fid = None
+        if self.links and links:
+            fid = self._founder_map(state)
+            if fid is None:
+                return None
         al = [None] * self.n
         for v in range(self.n):
-            al[v] = self._person_alleles(v, state, al)
+            al[v] = self._person_alleles(v, state, al, fid)
         return al
 
     def class_map(self, states):
-        """Vectorized founder-allele ids: (k, n, 2) int64 for state vectors `states`."""
+        """Vectorized founder-allele ids: (k, n, 2) int64 for state vectors `states` (with
+        links: per state, -1 for states that are not valid)."""
+        if self.links:
+            out = []
+            for s in states:
+                al = self.alleles(int(s))
+                out.append(np.full((self.n, 2), -1) if al is None else np.array(al))
+            return np.array(out, dtype=np.int64).reshape(-1, self.n, 2)
         bits = self.to_bits(states).astype(np.int64)
         k = bits.shape[0]
         cm = np.zeros((k, self.n, 2), dtype=np.int64)
@@ -615,15 +776,19 @@ class CompiledPedigree:
                     cls.setdefault(al[v][u], []).append(base + 2 * t + (0 if ex else u))
         return Partition(tuple(sorted(tuple(sorted(c)) for c in cls.values())))
 
-    def partition(self, state, targets=False):
+    def partition(self, state, targets=False, links=True):
         """The canonical observed IBD partition of a state (`Partition`); targets=True: the
-        joint partition with the targets' alleles (their copy configuration)."""
-        return self._canon(self.alleles(state), state, targets)
+        joint partition with the targets' alleles (their copy configuration).  None for a
+        state that is not valid; links=False: the window's own partition."""
+        al = self.alleles(state, links)
+        return None if al is None else self._canon(al, state, targets)
 
     def pairs(self, state, self_ibd=False):
         """The pairwise IBD summary of a state (`PairObservation`); self_ibd=True also fills
         the self entries (her two alleles IBD)."""
         al = self.alleles(state)
+        if al is None:
+            return None
         ids = [self._labeled_ids(v, al[v], state) for v in self.observed.tolist()]
         lab = self.labeled[self.observed].tolist()
         codes = tuple(int(_pair_code(ids[a], lab[a], ids[b], lab[b])) for a, b in self.pair_index)
@@ -734,6 +899,11 @@ class CompiledPedigree:
                 before[v] = list(done)
                 done.append((int(obs_pos[v]), bool(lab[v])))
 
+        # link groups by their later end (TM-2c): applied when she is placed
+        later_of = {}
+        for g in self._link_order:
+            later_of.setdefault(self.links[g]['later'], []).append(g)
+        links = self.links
         # per node: her free bits, her fixed bits' values, how her alleles are obtained, and
         # the bit of her label state (-2: unlabeled, -1: labeled founder, sigma = 1)
         free, fixv = [], []
@@ -751,6 +921,9 @@ class CompiledPedigree:
                     if (c >> k) & 1:
                         x |= mk
                 combos.append(x)
+            for g in later_of.get(v, ()):
+                gm = [1 << b for b in self.links[g]['bits']]
+                combos = [x for x in combos if sum(1 for mk in gm if x & mk) <= 1]
             free.append(combos)
         src = self._src
         sbit = [(-2 if not lab[v] else self.label_bit.get(v, -1)) for v in range(n)]
@@ -799,6 +972,25 @@ class CompiledPedigree:
                     a.append(al[sr[1]][0])
                 else:
                     a.append(al[sr[1]][(s >> sr[2]) & 1])
+            if v in later_of:
+                okl = True
+                for g in later_of[v]:
+                    G = links[g]
+                    on = [q for q, b in enumerate(G['bits']) if (s >> b) & 1]
+                    if not on:
+                        continue
+                    for lv, ls, la, ev_, es, ea in G['rewrites'][on[0]]:
+                        sl = ls ^ (((s >> la) & 1) if la >= 0 else 0)
+                        se = es ^ (((s >> ea) & 1) if ea >= 0 else 0)
+                        new = al[ev_][se]
+                        if a[sl] != src[v][sl][1] and a[sl] != new:
+                            okl = False
+                            break
+                        a[sl] = new
+                    if not okl:
+                        break
+                if not okl:
+                    continue
             al[v] = a
             j = pos[v]
             if j >= 0:
@@ -898,7 +1090,10 @@ class Event:
     side    the meiosis's side in the child (0 maternal, 1 paternal), -1 for labels
     parent  the transmitting parent, -1 for labels
     sex0    the parent's sex in the graph (0 female, 1 male), -1 for labels
-    orient  the orientation bit that swaps the parent's sex, -1 when none"""
+    orient  the orientation bit that swaps the parent's sex, -1 when none
+    link    KIND_LINK: the link group (index into `CompiledPedigree.links`), else -1
+    value   KIND_LINK: the pair (index into the group's `pairs`) whose path turns on or off
+    dirbit  KIND_LINK: the bit whose value says the direction (0: the path turns on, 1: off)"""
     mask: int
     kind: int
     person: int
@@ -906,3 +1101,6 @@ class Event:
     parent: int = -1
     sex0: int = -1
     orient: int = -1
+    link: int = -1
+    value: int = -1
+    dirbit: int = -1

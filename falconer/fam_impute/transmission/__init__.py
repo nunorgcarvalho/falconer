@@ -28,7 +28,8 @@ TM-2, stage B: the chain over transmission states (design 4.5.2):
 Not yet a fam_impute method: nothing here is registered or changes a default."""
 from ._compile import (compile_pedigree, CompiledPedigree, Partition, PairObservation,  # noqa: F401
                        CompatibleSet, Event, KIND_MEIOSIS, KIND_LABEL, KIND_ORIENTATION,
-                       KIND_NAMES)
+                       KIND_LINK, KIND_SIDE, KIND_NAMES, LinkInput)
+from ._links import PairLaw, LinkLaw  # noqa: F401,E402
 from ._window import couple_window, ShapeCache  # noqa: F401
 from ._maps import PiecewiseMap, SexMaps, LabelModel  # noqa: F401,E402
 from ._states import StateSpace, LimitExceeded  # noqa: F401,E402

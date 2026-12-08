@@ -17,7 +17,8 @@ Checks (simulated data only):
     pc_var adds up to the total, HE's pc_direct is the dense formula, and over draws a direct
     effect along ancestry lands in pc_direct while an environment of the parents' ancestry
     lands in pc_var; parental_pcs projects the mid-parent genotypes;
-  * fixed_effect_variance on a hand example; input errors.
+  * fixed_effect_variance on a hand example, and its standard error calibrated over draws;
+    input errors.
 
     python3 tests/api/test_rdr_api.py        (or: pytest tests/api)
 """
@@ -343,7 +344,27 @@ def test_fixed_effect_variance_hand():
     est, se, raw = rdr.fixed_effect_variance(C, [2.0], [[0.25]])
     S = 1.25                                    # population variance of 0..3
     assert abs(raw - 4 * S) < 1e-12 and abs(est - (4 * S - 0.25 * S)) < 1e-12
-    assert abs(se - np.sqrt(4 * 2 * S * 0.25 * S * 2 + 2 * (S * 0.25) ** 2)) < 1e-12
+    noise = (S * 0.25) ** 2                     # tr(S Sig S Sig)
+    signal = 2 * S * 0.25 * S * 2 - noise       # b'S Sig S b, estimated without bias
+    assert abs(se - np.sqrt(4 * signal + 2 * noise)) < 1e-12
+
+
+def test_fixed_effect_variance_se_calibrated():
+    """Over draws of beta-hat ~ N(beta, Sig): at beta = 0 the median standard error is the
+    sampling SD (the plug-in was sqrt(3) times too large there); with a clear signal the
+    root-mean-square standard error is the sampling SD."""
+    rng = np.random.default_rng(3)
+    C = rng.standard_normal((400, 3)) @ np.diag([1.0, 0.5, 0.2])
+    Cc = C - C.mean(axis=0)
+    S = Cc.T @ Cc / len(C)
+    Sig = np.diag([0.04, 0.09, 0.25])
+    for beta, stat in ((np.zeros(3), np.median), (np.array([1.0, 0.5, 0.3]),
+                                                  lambda x: np.sqrt(np.mean(x ** 2)))):
+        sd = np.sqrt(4 * beta @ S @ Sig @ S @ beta + 2 * np.trace(S @ Sig @ S @ Sig))
+        b = beta + rng.multivariate_normal(np.zeros(3), Sig, size=4000)
+        out = np.array([rdr.fixed_effect_variance(C, bi, Sig) for bi in b])
+        assert abs(out[:, 0].std() / sd - 1) < 0.06
+        assert abs(stat(out[:, 1]) / sd - 1) < 0.06, (stat(out[:, 1]), sd)
 
 
 def test_errors():

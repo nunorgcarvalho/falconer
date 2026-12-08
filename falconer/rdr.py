@@ -107,9 +107,11 @@ then $b$ is no longer purely direct.  `min_segregation` (off by default) is a di
 leaves out the probands' PCs with less than that share of their variance left after regressing
 them on the parental PCs (`within_family_share`).
 
-Standard errors: $\mathrm{Var}(\texttt{pc\_var}) \approx 4\hat\beta'S\Sigma S\hat\beta +
+Standard errors: $\mathrm{Var}(\texttt{pc\_var}) = 4\beta'S\Sigma S\beta +
 2\,\mathrm{tr}(S\Sigma S\Sigma)$ with $\Sigma = \widehat{\mathrm{Cov}}(\hat\beta)$ (Gaussian
-quadratic form).  For a Gaussian phenotype $\hat\beta$ is uncorrelated with the HE estimates (a
+quadratic form), with $\beta'S\Sigma S\beta$ estimated by $\hat\beta'S\Sigma S\hat\beta -
+\mathrm{tr}(S\Sigma S\Sigma)$ floored at 0 (the plug-in would make the standard error up to
+$\sqrt3$ times too large where the signal is small, e.g. `pc_direct` under discrete demes).  For a Gaussian phenotype $\hat\beta$ is uncorrelated with the HE estimates (a
 linear and a quadratic form in $y$ whose matrix annihilates the fixed effects) and asymptotically
 independent of the REML estimates, so the standard error of `v_nondirect` adds the two variances.
 
@@ -250,20 +252,35 @@ def fixed_effect_variance(C, beta, beta_cov, part=None):
             raise ValueError('part must have one entry per column')
         S = np.where(np.outer(part, part), S, 0.0)
     raw = float(b @ S @ b)
-    SS = S @ Sig
-    est = raw - float(np.trace(SS))
-    var = 4.0 * float(b @ SS @ S @ b) + 2.0 * float(np.trace(SS @ SS))
-    return est, float(np.sqrt(max(var, 0.0))), raw
+    est = raw - float(np.trace(S @ Sig))
+    return est, float(np.sqrt(_quad_cov(S, S, b, Sig))), raw
+
+
+def _quad_cov(A, B, b, Sig):
+    """The covariance of the estimates b'A b - tr(A Sig) and b'B b - tr(B Sig) of two Gaussian
+    quadratic forms, b ~ N(beta, Sig): 4 beta'A Sig B beta + 2 tr(A Sig B Sig).  The signal term
+    beta'A Sig B beta is estimated without bias by b'A Sig B b - tr(A Sig B Sig) (the plug-in
+    b'A Sig B b overstates it by tr(A Sig B Sig), so that at beta = 0 the plug-in standard error
+    is sqrt(3) times too large).  For a variance (A is B) the estimate is floored at 0, so the
+    result is at least the null variance 2 tr(A Sig A Sig); for a covariance it is held within
+    the Cauchy-Schwarz bound of the two floored variance terms."""
+    def signal(M1, M2):
+        return float(b @ M1 @ Sig @ M2 @ b) - float(np.trace(M1 @ Sig @ M2 @ Sig))
+    if A is B:
+        sig = max(signal(A, A), 0.0)
+    else:
+        bound = np.sqrt(max(signal(A, A), 0.0) * max(signal(B, B), 0.0))
+        sig = float(np.clip(signal(A, B), -bound, bound))
+    return 4.0 * sig + 2.0 * float(np.trace(A @ Sig @ B @ Sig))
 
 
 def _quad_variance(M, beta, beta_cov):
     """beta'M beta - tr(M beta_cov) and its standard error, for a symmetric M (the general
     form of fixed_effect_variance)."""
     b = np.asarray(beta, dtype=np.float64).reshape(-1)
-    MS = M @ beta_cov
-    est = float(b @ M @ b) - float(np.trace(MS))
-    var = 4.0 * float(b @ MS @ M @ b) + 2.0 * float(np.trace(MS @ MS))
-    return est, float(np.sqrt(max(var, 0.0)))
+    Sig = np.asarray(beta_cov, dtype=np.float64)
+    est = float(b @ M @ b) - float(np.trace(M @ Sig))
+    return est, float(np.sqrt(_quad_cov(M, M, b, Sig)))
 
 
 def pc_part_matrices(S, isdir, pair=None):
@@ -297,15 +314,14 @@ def pc_part_matrices(S, isdir, pair=None):
 
 def _quad_corr(M1, M2, beta, beta_cov):
     """The correlation of the two estimates beta'M1 beta - tr(M1 Sig) and beta'M2 beta -
-    tr(M2 Sig) (Gaussian quadratic forms: Cov = 4 b'M1 Sig M2 b + 2 tr(M1 Sig M2 Sig)); NaN if
-    either variance is not positive."""
+    tr(M2 Sig) (Gaussian quadratic forms, `_quad_cov`); NaN if either variance is not
+    positive."""
     b = np.asarray(beta, dtype=np.float64).reshape(-1)
     Sig = np.asarray(beta_cov, dtype=np.float64)
-
-    def cov(A, B):
-        return 4.0 * float(b @ A @ Sig @ B @ b) + 2.0 * float(np.trace(A @ Sig @ B @ Sig))
-    v1, v2 = cov(M1, M1), cov(M2, M2)
-    return cov(M1, M2) / np.sqrt(v1 * v2) if v1 > 0 and v2 > 0 else np.nan
+    v1, v2 = _quad_cov(M1, M1, b, Sig), _quad_cov(M2, M2, b, Sig)
+    if not (v1 > 0 and v2 > 0):
+        return np.nan
+    return float(np.clip(_quad_cov(M1, M2, b, Sig) / np.sqrt(v1 * v2), -1.0, 1.0))
 
 
 def parental_pcs(pca_result, parental_sum):

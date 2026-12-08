@@ -42,6 +42,12 @@ Parameters (`snipar_lin:kappa=0.8,degree=3`):
   max_relatives cap on one couple's conditioning set (default 200)
   missing       'exact' (default): a relative whose call is missing at a SNP is left out of
                 the message there; 'fill': her call is the mean 2p (glaive's convention)
+  prior         'gauss' (default): the tempered Gaussian message above; 'peel': the exact
+                single-locus prior of the relatives given a pedigree, by variable elimination
+                on each couple's relatives' subpedigree (`_peel`, design 2.5, task HB-5; no
+                kappa; missing calls exact).  Needs a pedigree (not moment tables or an
+                ensemble); couples wider than `max_width` keep the Gaussian prior
+  max_width     prior='peel': the widest elimination table, in variables (default 7)
   phased, half_window, ibd_threshold, pcov   as `snipar`
 `mate_freqs` does not exist here: a one-parent family's missing parent gets her own prior.
 
@@ -52,6 +58,9 @@ mean parent, as snipar's), and, from it, `tau2`, `theta` and `theta_perp` per ta
 engine fills them for every block method after the pass), and `gv_var` per cell.
 `diagnostics['snipar_lin']['relatives']`: per target the messages' $R^2$ of each side
 (`r2`, NaN for a genotyped side) and the number of relatives used (`n_relatives`), with counts.
+With prior='peel', `diagnostics['snipar_lin']['peel']`: couples peeled, without connected
+relatives, falling back to the Gaussian prior, the widths, the distinct shapes, and the cells
+where the relatives' calls are Mendelian-inconsistent (Hardy-Weinberg there).
 
 Approximations (design 2.3): the prior is Gaussian (tempered), kinship-mode (expected kinship,
 no local IBD with the relatives), Hardy-Weinberg base at the run's pooled frequency.  In a

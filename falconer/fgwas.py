@@ -118,15 +118,15 @@ decision D-0084): n unrelated trios count n for every target.  Columns (`NEFF_CO
     neff_dir_pred  a priori, direct effect, from the imputation's theta_perp
     neff_dir_tan   neff_dir in Tan et al.'s unit, (1/2) (sigma2_y / sigma2) neff_dir
 
-with V_j = 2 f_j (1 - f_j) (f among the analysed rows), sigma2 = sigma2_s + sigma2_e the null
-model's residual variance and sigma2_y the phenotype's variance over the analysed rows
+with V_j = 2 f_j (1 - f_j) (f among the analyzed rows), sigma2 = sigma2_s + sigma2_e the null
+model's residual variance and sigma2_y the phenotype's variance over the analyzed rows
 (`falconer.fam_impute.neff.neff_from_se`, `to_tan`).  A target the design does not estimate is
 NaN ('population' has only neff_pop; 'sib_difference', 'nt' and 'robust' only neff_dir).
 `neff` is the default `neff=` (trio_equivalent_neff: neff_dir, or neff_pop for 'population');
 `neff=` takes another function of the result.
 
 The prediction (tiers A/B of the note) is `neff.neff_direct` (pooled Model 1, or Model 2 with
-Omega~) over the analysed rows' sibships (the GLS groups; a sibship enters with its members' mean
+Omega~) over the analyzed rows' sibships (the GLS groups; a sibship enters with its members' mean
 theta_perp) at the fitted sibling residual correlation r = sigma2_s / (sigma2_s + sigma2_e), so it
 predicts this fit's standard errors; the design value at r = 0 (the phenotype-free headline,
 D-0084 choice 3) is in `diagnostics['neff']`.  Per row, theta_perp comes from `theta_perp=`
@@ -138,8 +138,8 @@ one genotyped parent with the other missing 3/4 (the second moment of the g/2 + 
 is not calibrated: its NTC is biased, but the SE follows these moments; under Model 2 the pair
 does not identify delta), an imputed parent unknown (the prediction is then skipped and the
 reason logged).  Rows with theta_perp < 0 (`af_*`, condition C2 fails) also skip it.  For
-'sib_difference' the prediction is `neff.neff_sibdiff` of the analysed sibship sizes at r
-(approximate when genotyped sibs are not analysed: their genotypes still enter the sibship
+'sib_difference' the prediction is `neff.neff_sibdiff` of the analyzed sibship sizes at r
+(approximate when genotyped sibs are not analyzed: their genotypes still enter the sibship
 mean); 'nt', 'robust' and 'population' have none.
 
 The check: per SNP the ratio realized / predicted; its median over SNPs and the ratio of the
@@ -461,10 +461,10 @@ def _neff_columns(res, *, starts, sizes, st_rows, tp_rows, om_rows, per_parent, 
         n_unknown = int(np.sum(~np.isfinite(tp_row_mean)))
         n_neg = int(np.sum(tp_row_mean < -1e-6))
         if n_unknown:
-            why = ('theta_perp unknown for %d analysed rows with imputed parents (pass '
+            why = ('theta_perp unknown for %d analyzed rows with imputed parents (pass '
                    'theta_perp=, e.g. from parents_from_fam_impute)' % n_unknown)
         elif n_neg:
-            why = ('%d analysed rows have theta_perp < 0 (the imputation does not condition on '
+            why = ('%d analyzed rows have theta_perp < 0 (the imputation does not condition on '
                    'the individual, condition C2; e.g. af_* methods)' % n_neg)
         else:
             tp = np.clip(tp, 0.0, None)
@@ -488,7 +488,7 @@ def _neff_columns(res, *, starts, sizes, st_rows, tp_rows, om_rows, per_parent, 
                 dom = _default_omega(st_rows)
                 om = dom if om is None else np.where(np.isfinite(om).all(axis=1)[:, None], om, dom)
                 if not np.isfinite(om).all():
-                    why = ('Omega~ unknown for %d analysed rows with imputed parents (pass omega=, '
+                    why = ('Omega~ unknown for %d analyzed rows with imputed parents (pass omega=, '
                            'e.g. from parents_from_fam_impute)'
                            % int(np.sum(~np.isfinite(om).all(axis=1))))
                     d = d0 = None

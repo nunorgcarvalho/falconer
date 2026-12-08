@@ -77,6 +77,8 @@ constant.  A per-individual linear mean (`uaf_pc`, a PC-predicted frequency) mus
 on g_par absorbs the phenotype's ancestry differences as a parental effect, and the direct
 effect moves by minus that amount (gwas/bench/guan2025.py, population 'sib' at Fst 0.1: mean
 Z^2 245 with `uaf_pc` singletons and no covariates, about 1.2 with 10 PCs as covariates).
+`fit` warns (and logs) when, in 'unified' without covariates, the given parental values of the
+rows outside `related` minus g vary across individuals at a SNP.
 
 NT groups (Guan et al. Table 1, Extended Data Fig. 2), per individual and SNP (`nt_group`,
 see `nt_groups`): BOTH (both non-transmitted parental alleles observed: trios, sib pairs in
@@ -119,6 +121,7 @@ the mean over the analysed rows; one phenotype per call; z = beta / se with a no
 (GLS with fixed variance components, as snipar)."""
 import math
 import time
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -733,6 +736,12 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
     else:
         nbg = np.zeros((m, 4), dtype=np.int64)
     decode_all = need_sib
+    # guard (module docstring, "Structure and the unified estimator"): linear rows given with a
+    # per-individual mean (uaf_pc) and no covariates
+    lin_rows = None
+    if design == 'unified' and X.shape[1] == 0 and (per_parent or ps is not None):
+        lin_rows = np.flatnonzero(~rel[rows])
+    n_varying = 0
     for lo in range(0, m, w):
         hi = min(m, lo + w)
         G = _decode(src, None if decode_all else rows, lo, hi)
@@ -781,6 +790,17 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
             else:
                 P, M, S = par_cols()
                 cols = [Gu, S] if parsum else [Gu, P, M]
+                if lin_rows is not None and lin_rows.size > 1:
+                    if per_parent:
+                        D = np.asarray(mo[rows[lin_rows], lo:hi], dtype=np.float64) + \
+                            np.asarray(fa[rows[lin_rows], lo:hi], dtype=np.float64)
+                    else:
+                        D = np.array(ps[rows[lin_rows], lo:hi], dtype=np.float64)
+                    D -= Gu[lin_rows]
+                    with np.errstate(invalid='ignore'), warnings.catch_warnings():
+                        warnings.simplefilter('ignore', RuntimeWarning)
+                        sd = np.nanstd(D, axis=0)
+                    n_varying += int(np.sum(sd > 1e-3))
             cols = [prep(c) for c in cols]
             S_, t_ = _cross(cols, yt)
             cf, iv = _solve_batch(S_, t_)
@@ -830,6 +850,13 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
             beta[lo:hi] = np.where(den > 0, num / den, np.nan)
             se[lo:hi] = np.where(den > 0, 1.0 / np.sqrt(den), np.nan)
 
+    if n_varying:
+        msg = ('unified: at %d of %d SNPs the given parental values of the linear rows (related '
+               'False) minus g vary across individuals (a per-individual mean such as uaf_pc) and '
+               'no covariates were given; the direct effect absorbs ancestry differences. Pass the '
+               'PCs as covariates (fgwas module docstring).' % (n_varying, m))
+        say('WARNING: ' + msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
     from scipy.special import ndtr
     with np.errstate(divide='ignore', invalid='ignore'):
         z = beta / se

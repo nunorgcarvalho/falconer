@@ -413,6 +413,47 @@ def test_parents_from_fam_impute():
     assert ry.n == int((src == 'observed').sum())
 
 
+def test_unified_warns_on_per_individual_linear_mean():
+    """Two islands, no genetic effects, a phenotype mean that differs between the islands:
+    singletons with g + 2 f_i (a PC-mean linear imputation, here the island frequency) and no
+    covariates make 'unified' badly biased and warn; the island indicator as a covariate removes
+    both the warning and the bias; the pooled g + 2f does not warn."""
+    import warnings
+    rng = np.random.default_rng(11)
+    n, m = 4000, 200
+    isl = np.repeat([0, 1], n // 2)
+    p0 = rng.uniform(0.2, 0.8, m)
+    fi_ = np.clip(p0 + np.where(isl[:, None] == 0, 1, -1) * rng.uniform(0.02, 0.1, m), 0.05, 0.95)
+    G = rng.binomial(2, fi_).astype(np.float64)
+    y = np.where(isl == 0, 1.0, -1.0) + rng.standard_normal(n)
+    sib = rng.random(n // 2) < 0.2                      # a few trios to identify alpha
+    par = np.full((n, m), np.nan)
+    rel = np.zeros(n, dtype=bool)
+    tr = np.flatnonzero(np.repeat(sib, 2))[::2]
+    par[tr] = G[tr] + rng.binomial(2, fi_[tr])         # trio rows: some parental sum
+    rel[tr] = True
+    lone = ~rel
+    par_pc = par.copy()
+    par_pc[lone] = G[lone] + 2 * fi_[lone]
+    kw = dict(design='unified', related=rel, varcomp='ols')
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter('always')
+        r = fgwas.fit(G, y, par_sum=par_pc, **kw)
+    assert any('vary across individuals' in str(x.message) for x in wl)
+    assert np.mean(r.z ** 2) > 20
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter('always')
+        r = fgwas.fit(G, y, isl[:, None].astype(float), par_sum=par_pc, **kw)
+    assert not any('vary across individuals' in str(x.message) for x in wl)
+    assert np.mean(r.z ** 2) < 2
+    par_pool = par.copy()
+    par_pool[lone] = G[lone] + 2 * G.mean(axis=0) / 2
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter('always')
+        fgwas.fit(G, y, par_sum=par_pool, **kw)
+    assert not any('vary across individuals' in str(x.message) for x in wl)
+
+
 if __name__ == '__main__':
     import time
     for name, fn in sorted(globals().items()):

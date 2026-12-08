@@ -231,13 +231,16 @@ def _moments(S, cnt, Q, r, B, diagonal):
 
 
 def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jackknife=True,
-                   max_memory_gb=1.0, say=None):
+                   max_memory_gb=1.0, say=None, store_dtype=np.float64):
     """Randomized HE on operators.  ops: list over operators l of lists over site blocks b
     (all of the same length; operators of one cross term cover the same sites in each block),
     each with n, m, matvec, rmatvec, block (optional: polymorphic, trace, m_poly, as
     pca.Standardized).  comps: list of dicts with 'terms' [(l, l2, coef), ...] (symmetric:
     give both orders of a cross term) and optionally 'counts' (n_blocks,) normalizers.
     Q (n, c) orthonormal covariates, y (n,) phenotype.
+
+    store_dtype: precision of the per-block products kept for the jackknife (float32 halves
+    their memory; they enter only the delete-one-block sums).
 
     Returns dict(theta, M, q, cnt, jk (n_blocks, K + 1) or None, timing, stored)."""
     say = say or (lambda *a: None)
@@ -259,7 +262,7 @@ def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jac
     cnt = cnt_b.sum(axis=0)
     if np.any(cnt <= 0):
         raise ValueError('a component has no polymorphic site')
-    per_piece = 8.0 * K * n * nv                          # SV of one block
+    per_piece = float(np.dtype(store_dtype).itemsize) * K * n * nv     # SV of one block
     store = jackknife and per_piece * nb <= max_memory_gb * (1 << 30)
     t0 = time.time()
     full, pieces = None, []
@@ -267,7 +270,8 @@ def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jac
         p, U = _piece(ops, comps, b, R, nv, need_diag)
         full = p if full is None else _add(full, p)
         if jackknife:                       # the projections are small: m_b x (nv + 1)
-            pieces.append((p if store else dict(p, SV=None), U))
+            pieces.append((dict(p, SV=p['SV'].astype(store_dtype, copy=False)) if store
+                           else dict(p, SV=None), U))
     timing = dict(passes=time.time() - t0)
     M, q = _moments(full, cnt, Q, r, B, diagonal)
     theta = np.linalg.solve(M, q)
@@ -425,7 +429,7 @@ def fit_streaming(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=5
 
 def _fit_ops(ops, terms, comps, yk, Xk, cnames, individuals, *, diagonal, n_probes, seed,
              jackknife, n_blocks, max_memory_gb, say, msgs, timing, t_start, diagnostics=None,
-             blas=1):
+             blas=1, store_dtype=np.float64):
     """The randomized HE fit on per-block operators `ops` and components `terms` (see
     `_streaming_fit`), packaged as an HEStreamResult.  yk (n,), Xk (n, c) the phenotype and
     every fixed-effect column (intercept included) of the individuals used; `individuals`
@@ -444,7 +448,8 @@ def _fit_ops(ops, terms, comps, yk, Xk, cnames, individuals, *, diagonal, n_prob
     # between them would compete with the kernel's OpenMP threads (as in falconer.pca)
     with blas_threads(blas):
         out = _streaming_fit(ops, terms, Q, yk, diagonal=bool(diagonal), n_probes=n_probes,
-                             seed=seed, jackknife=jackknife, max_memory_gb=max_memory_gb, say=say)
+                             seed=seed, jackknife=jackknife, max_memory_gb=max_memory_gb, say=say,
+                             store_dtype=store_dtype)
     timing.update(out['timing'])
     theta, M, q, jk = out['theta'], out['M'], out['q'], out['jk']
     shares = _shares(theta)

@@ -388,8 +388,14 @@ def operators(geno, mother=None, father=None, *, parental_sum=None, rows=None, f
 # --------------------------------------------------------------------------
 # the fits
 # --------------------------------------------------------------------------
+def _blas_threads(G):
+    """BLAS threads during the fit: parental sums go through BLAS and may use the threads;
+    the kernel passes want BLAS quiet."""
+    return 1 if all(v.kernel for ol in G.ops for v in ol) else G.n_threads
+
+
 def _he_fit(G, y, X=None, *, grm_names=None, covariate_names=None, log=None, n_threads=None,
-            diagonal=False, n_probes=50, seed=0, se='jackknife', max_memory_gb=1.0,
+            diagonal=False, n_probes=50, seed=0, se='jackknife', max_memory_gb=2.0,
             add_intercept=True):
     """Randomized HE on an RDROperators: the counterpart of `he.fit` that `rdr.fit` calls
     (same arguments and an HEStreamResult).  Rows with a missing phenotype or covariate are
@@ -435,13 +441,12 @@ def _he_fit(G, y, X=None, *, grm_names=None, covariate_names=None, log=None, n_t
     comps = list(grm_names) if grm_names is not None else list(G.names)
     if len(comps) != 3:
         raise ValueError('grm_names must name the three matrices')
-    # parental sums go through BLAS: let it use the threads; the kernel passes want BLAS quiet
-    blas = 1 if all(v.kernel for ol in G.ops for v in ol) else G.n_threads
+    blas = _blas_threads(G)
     try:
         return _fit_ops(G.ops, G.terms, comps, y[keep], X[keep], cnames, keep,
                         diagonal=diagonal, n_probes=n_probes, seed=seed, jackknife=jackknife,
                         n_blocks=G.n_blocks, max_memory_gb=max_memory_gb, say=say, msgs=msgs,
-                        timing={}, t_start=t_start, blas=blas,
+                        timing={}, t_start=t_start, blas=blas, store_dtype=np.float32,
                         diagnostics=dict(n_snps=int(G.n_snps), parents=G.parents))
     finally:
         _Decoded._held[:] = [None, None]            # release the last decoded block
@@ -449,7 +454,7 @@ def _he_fit(G, y, X=None, *, grm_names=None, covariate_names=None, log=None, n_t
 
 def fit_streaming(geno, y, pcs=None, X=None, *, mother=None, father=None, parental_sum=None,
                   rows=None, freq=None, n_probes=50, seed=0, se='jackknife', n_blocks=100,
-                  diagonal=False, max_memory_gb=1.0, log=None, n_threads=1, **rdr_kw):
+                  diagonal=False, max_memory_gb=2.0, log=None, n_threads=1, **rdr_kw):
     """RDR by randomized Haseman-Elston from genotypes, without an n x n matrix: the
     estimator of `rdr.fit(grm.rdr(geno, ...), y, pcs, X, method='he')` with the traces
     tr(P R_a P R_k) estimated from `n_probes` random probes.  Returns an RDRResult whose
@@ -467,7 +472,9 @@ def fit_streaming(geno, y, pcs=None, X=None, *, mother=None, father=None, parent
     se        'jackknife' (default; delete-one-block over n_blocks blocks of sites) or None
     n_blocks  contiguous blocks of sites (ignored when geno is an RDROperators)
     diagonal  False (default): distinct pairs only, as he.fit; True: also the squares
-    max_memory_gb  keep the per-block products for the jackknife when they fit
+    max_memory_gb  keep the per-block products for the jackknife (single precision, 12 n
+              (n_probes + c) bytes per block) when they fit in this, otherwise recompute
+              them (one more pass over the genotypes)
     n_threads threads of the genotype kernel (None: all available)
     rdr_kw    passed on to `falconer.rdr.fit`: direct_pcs, min_segregation, grm_names,
               direct, nondirect, covariate_names (pc_effect must stay 'fixed')"""

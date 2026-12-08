@@ -67,12 +67,20 @@ independent of the REML estimates, so the standard error of `v_nondirect` adds t
 
 PCs as a random effect (`pc_effect='random'`)
 ---------------------------------------------
-The REML-framework analogue of the same correction: the PCs enter as a fourth variance component
-with kernel $K_{PC} = (n/k) H_c$ ($k$ the rank of $C$), i.e. $u = C\gamma$ with isotropic
-$\gamma$ in the whitened PC space.  $K_{PC}$ has unit mean diagonal and is centered, so its
-variance component is directly the variance along the PCs (`pc_var`), estimated jointly with
-the RDR components.  It has only $k$ degrees of freedom, so it is noisier than the fixed-effect
-version and sits at a boundary near zero; `pc_var_raw` is NaN.  It works with either method.
+The variance-component analogue: the PCs enter as a fourth component with kernel
+$K_{PC} = (n/k) H_c$ ($k$ the rank of $C$), i.e. $u = C\gamma$ with isotropic $\gamma$ in the
+whitened PC space.  $K_{PC}$ has unit mean diagonal and is centered, so its variance component
+would be the variance along the PCs (`pc_var`; `pc_var_raw` is NaN).  **It does not reproduce the
+fixed-effect correction, and is offered as a comparison only.**  A fixed effect projects the PC
+space out of every relationship matrix, so $v_o$, $v_p$, $v_{op}$ are identified from relatedness
+within ancestry, and it gives each PC its own effect.  The random component does neither.  It is
+isotropic: its variance is spread equally over all $k$ PC directions, each with eigenvalue $n/k$,
+so the directions without excess variance pin it near zero (REML), however large the excess along
+the one or two PCs that carry the stratification.  And it leaves the relationship matrices whole,
+whose between-ancestry blocks are nearly collinear with it (HE).  On BEN-2's two-deme population
+the PC component was zero to within 0.007 in all 970 REML fits, ancestry environment or not
+(standard error about 0.002), and the fits matched those without PCs.  In exact expected HE the
+environment went into $v_p$, scaled up as above.
 
 Rows: individuals with a missing phenotype, covariate or PC are dropped before anything else.
 """

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""BEN-2's PC-downstream check re-scored under the user's framing of RDR (task 184053).
+r"""BEN-2's PC-downstream check re-scored under the user's framing of RDR (the non-direct re-scoring).
 
 The user's framing (decisions B6/B7, 2026-12-07): the parental components of RDR ($v_p$ and the
 cross-term coefficient $c_{op} = 2\,\mathrm{Cov}$) are a catch-all for non-direct variance,
@@ -49,7 +49,7 @@ def load(dirs, tag):
         files = sorted(f for f in glob.glob(os.path.join(d, 'pcdown_*.csv'))
                        if not f.endswith('pcdown_table.csv'))
         for f in files:
-            x = pd.read_csv(f, dtype={'min_tp': str})
+            x = pd.read_csv(f, dtype={'min_tp': str, 'method': str, 'fit': str, 'covar': str})
             if 'min_tp' not in x:
                 x['min_tp'] = 'none'
             x['min_tp'] = x['min_tp'].fillna('none')

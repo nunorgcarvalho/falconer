@@ -137,6 +137,34 @@ relative.
 - `falconer.grm.rdr` itself takes whatever parental sums and rows it is given; the rule lives in
   the fam_impute hand-offs above.
 
+## Fitting with PCs: the non-direct total
+
+In RDR, $v_p$ and the cross-term coefficient $c_{op}=2\,\mathrm{cov}$ are a catch-all for
+everything that is not a direct effect, population stratification included. Stratification that
+lands there is by design; stratification that leaks into $v_o$ is the problem. `falconer.rdr.fit`
+fits the three matrices (REML or HE) with PCs as fixed effects and returns their variance to the
+non-direct side:
+$$v_{\rm nondirect}=v_p+c_{op}+\texttt{pc\_var},\qquad v_{\rm direct}=v_o,$$
+where `pc_var` $=\hat\beta'S\hat\beta-\mathrm{tr}(S\,\widehat{\mathrm{Cov}}(\hat\beta))$ is the
+variance along the PCs beyond what the fitted genetic components already predict there (the raw
+sample variance of the fitted PC values, `pc_var_raw`, counts the genetic part twice). `pcs` takes
+any PC matrix, the probands' own or their parents'. See the module docstring for the estimator,
+its standard error and the caveat (direct effects aligned with the PCs beyond what $R_{oo}$
+predicts count as non-direct).
+
+    from falconer import grm, rdr
+    G = grm.rdr(geno, **res.rdr_args())        # the information rule applies as above
+    fit = rdr.fit(G, y[rows], pcs[rows])       # rows = res.rdr_args()['rows']
+    fit.v_direct, fit.v_nondirect, fit.pc_var
+
+Without PCs, an environment that follows ancestry does go into $v_p$ under HE, but scaled up
+many times: $v_p$ is a coefficient on $R_{pp}$, whose between-ancestry signal is small. On BEN-2's
+two-deme population an environmental variance of 0.05 raised HE's $v_p$ by 0.59. With PCs as
+fixed effects and `pc_var` added back, the expected HE non-direct total of the true parents is
+0.150 against a truth of 0.15. Fitting the PCs as an extra random component instead
+(`pc_effect='random'`) does not do the same thing (see the docstring). Results:
+`notes/fam_impute/RDR_nondirect_results.md` in thesisMgr.
+
 ## Code
 
 `falconer/fam_impute/_result.py` (`RDR_MIN_THETA_PERP`, `rdr_information`,

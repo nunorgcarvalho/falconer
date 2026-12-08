@@ -51,7 +51,7 @@ method's bias can be read against the true parents' on identical probands.  Diag
 threshold: n, n_excluded and excluded:<source> counts; per method the quantiles of
 $\theta^\perp$ over the covered probands.
 
-**The variance along the PCs (task 184053, falconer.rdr).**  Under the user's framing the
+**The variance along the PCs (the non-direct re-scoring, falconer.rdr).**  Under the user's framing the
 parental components are a catch-all for non-direct variance, stratification included, so with PCs
 as fixed effects the variance they explain goes back into the non-direct total:
 `nondirect` $= v_p + c_{op} + $ `pc_var`, with `pc_var` the variance along the centered PCs beyond

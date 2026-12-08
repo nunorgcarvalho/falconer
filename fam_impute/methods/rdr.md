@@ -169,6 +169,62 @@ fixed effects and `pc_var` added back, the expected HE non-direct total of the t
 (`pc_effect='random'`) does not do the same thing (see the docstring). Results:
 `notes/fam_impute/RDR_nondirect_results.md` in thesisMgr.
 
+### Parental PCs, and both PC sets
+
+The environment and the population structure a proband inherits follow the parents' ancestry,
+which the proband's own PCs measure with Mendelian segregation noise added. Following Sotoudeh
+et al. (2026, PNAS), `rdr.parental_pcs` projects the mid-parent genotype (the parental sum / 2,
+true or imputed) onto the probands' PC axes. These parental PCs can be passed as `pcs`. Passing
+the probands' own PCs as well, as `direct_pcs`, fits both sets. Given the parental PCs, the
+probands' PCs vary only by segregation, so their effects are direct:
+
+    pres = pca.pca(geno, k, individuals=fit_rows)
+    P = rdr.parental_pcs(pres, par_sum[rows])  # par_sum: res.par_sum, the parental sum per proband
+    C = pres.project(dosages[rows])
+    fit = rdr.fit(G, y[rows], P, direct_pcs=C)
+    fit.v_direct      # v_o + pc_direct
+    fit.v_nondirect   # v_p + c_op + pc_var, with pc_var = pc_parental + pc_cross
+
+How the variance along the PCs is split (decisions D-0071 and D-0077, the user, 2026-12-08):
+
+- `pc_direct` $= b^2\mathrm{Var}(C)$, with $b$ the effects of $C$ given $P$, goes to the direct
+  total. It scales the within-family effect by the whole variance of $C$, as $v_o$ scales the
+  direct effects by $R_{oo}$. It is noise-corrected and not clipped, so it can be negative.
+- `pc_parental` (the parental PCs alone) and `pc_cross` (the cross term) go to the non-direct
+  total.
+- The deviation parts `pc_seg_*` (with $D = C - P$: $b^2\mathrm{Var}(D)$, $(a+b)^2\mathrm{Var}(P)$
+  and the rest) are reported alongside as a secondary quantity.
+- Every part, and their sum `pc_total`, has a standard error; `pc_split_corr` is the correlation
+  of the `pc_direct` and `pc_var` estimates.
+- `min_segregation` is off by default. It is a diagnostic that leaves out the probands' PCs with
+  less than that share of their variance left given the parental PCs.
+
+Where a PC hardly varies within families (the PC separating two discrete demes: 0.05% of its
+variance is segregation), `pc_direct` has a sampling SD of about 0.35 (HE) to 0.6 (REML, 4000
+probands) against a total of 0.5, and is almost perfectly negatively correlated with `pc_var`
+($-0.997$). This is the expected consequence of the data structure, not a failure, and
+`pc_total` stays precise (SD under 0.05). The estimate is unbiased but skewed (a scaled
+$\chi^2_1$ less its mean), so most draws fall below the truth and a few far above.
+
+On BEN-2's populations (expected HE; environment of variance 0.05 along ancestry in P1, a direct
+effect of variance 0.05 along ancestry in P2):
+
+- **Continuous admixture (mig05), P1.** Proband PCs leak +0.52 of the environment into direct
+  with a single 1-Morgan chromosome, and +0.11 with 10 chromosomes. Parental PCs and both sets
+  are within 0.01, for true and every imputed parent.
+- **mig05, P2.** Proband PCs move all of the direct signal along ancestry to non-direct
+  (-0.05 / +0.05). Parental PCs alone break down under HE (+1.51 / -0.75 with true parents, one
+  chromosome; +0.07 / -0.02 with ten). Both sets recover it (within 0.012 for every method).
+- **Discrete demes (bn05).** Any PC set removes the environment with true parents, and both sets
+  also keep the direct signal along ancestry. With imputed parents from a pooled mean (`best`),
+  the imputed parental PCs are shrunk ancestry, the gap $C - \hat P$ follows ancestry, and both
+  sets put the whole environment into direct (+0.055). Proband PCs alone leak nothing there.
+  PC-aware imputation (`best_pc`, `glaive[pc]`) cuts the leak to +0.00 to +0.03.
+
+Recommendation: fit both sets, with PC-aware imputed parents. Under discrete demes with imputed
+parents, also report the proband-PC fit, which cannot leak but moves direct signal along ancestry
+to non-direct. Results: `notes/fam_impute/RDR_parental_pc_results.md` in thesisMgr.
+
 ## Code
 
 `falconer/fam_impute/_result.py` (`RDR_MIN_THETA_PERP`, `rdr_information`,

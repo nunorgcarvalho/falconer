@@ -672,6 +672,20 @@ def run(a):
                         C, isdir = None, None
                     else:
                         C, isdir = _design(covar, a.n_pcs, pro[idx], extra['par'])
+                        if isdir.any():
+                            # falconer.rdr's rule: a proband PC that hardly varies within
+                            # families (given the parental PCs) is left out of the direct set
+                            from falconer.rdr import within_family_share
+                            sh = within_family_share(C[:, isdir], C[:, ~isdir])
+                            if fit == 'uncorr':
+                                for j_, v_ in enumerate(sh[:3]):
+                                    emit(lab, '', covar, '', 'diag', -1, 'wf_share:PC%d' % (j_ + 1), v_,
+                                         min_tp=th_lab)
+                            drop = np.flatnonzero(isdir)[sh < a.min_seg]
+                            emit(lab, fit, covar, '', 'diag', -1, 'n_direct_pcs',
+                                 int(isdir.sum()) - drop.size, min_tp=th_lab)
+                            keep_c = np.setdiff1d(np.arange(C.shape[1]), drop)
+                            C, isdir = C[:, keep_c], isdir[keep_c]
                     Q = _basis(ni, C)
                     he = HEEquations(KK, Q)
                     emit(lab, fit, covar, '', 'diag', -1, 'cond_M', np.linalg.cond(he.M), min_tp=th_lab)
@@ -806,6 +820,9 @@ def main(argv=None):
                         "parental sums), both (parental then the probands', whose variance is "
                         "pc_direct); a number of PCs may follow, e.g. pcs40 (default --n-pcs)")
     p.add_argument('--n-pcs', type=int, default=10, help='PCs of a covariate set without a number')
+    p.add_argument('--min-seg', type=float, default=0.01,
+                   help="falconer.rdr's min_segregation for the probands' PCs of 'both' "
+                        "(0 keeps them all)")
     p.add_argument('--phenos', default='P0,P1',
                    help='phenotype models: P0 (none), P1 (environment of ancestry), P2 (direct '
                         'effect along ancestry), P3 (both)')

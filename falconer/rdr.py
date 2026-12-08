@@ -83,7 +83,11 @@ effects along the probands' PCs beyond what $v_oR_{oo}$ predicts there (selectio
 cross term between the parental and the probands' parts goes with the non-direct side, as
 $v_{op}$ does.  `pc_parental` (the parental PCs alone) and `pc_cross` (the cross term) split
 `pc_var`, so that another attribution of the cross term is a relabeling.  It is estimated from the segregation variance of the PC positions alone, so it is
-noisy where that is small (discrete demes; few PCs that vary within families).  With imputed
+noisy where that is small (discrete demes; few PCs that vary within families): with the
+parental and the probands' PCs nearly collinear, the split between `pc_direct` and the cross term
+is unstable (their sum is not).  So a proband PC enters only if at least `min_segregation`
+(0.01) of its variance is left after regressing it on the parental PCs (`within_family_share`);
+in a two-deme population the deme PC has a share of about 0.001 and stays parental.  With imputed
 parents the gap $D - C$ also holds the imputation error, which follows ancestry under a pooled
 mean: then $\gamma$ is no longer purely direct.
 
@@ -119,7 +123,8 @@ import numpy as np
 
 from .results import Result
 
-__all__ = ['RDRResult', 'fit', 'fixed_effect_variance', 'parental_pcs']
+__all__ = ['RDRResult', 'fit', 'fixed_effect_variance', 'parental_pcs', 'within_family_share',
+           'MIN_SEGREGATION']
 
 
 @dataclass
@@ -242,7 +247,26 @@ def _dense_grms(G, n_threads):
     return [np.asarray(K, dtype=np.float32) for K in G], None
 
 
-def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, method='reml', pc_effect='fixed',
+MIN_SEGREGATION = 0.01
+
+
+def within_family_share(direct_pcs, pcs):
+    """(l,) share of the variance of each column of `direct_pcs` (the probands' PCs) left after
+    regressing it on [1, pcs] (the parental PCs): the variance that identifies its direct effect
+    within families (Mendelian segregation, plus any imputation error that is not linear in the
+    parental PCs)."""
+    D = np.asarray(direct_pcs, dtype=np.float64)
+    D = D[:, None] if D.ndim == 1 else D
+    C = np.asarray(pcs, dtype=np.float64)
+    C = C[:, None] if C.ndim == 1 else C
+    A = np.column_stack([np.ones(D.shape[0]), C])
+    R = D - A @ np.linalg.lstsq(A, D, rcond=None)[0]
+    v = D.var(axis=0)
+    return np.where(v > 0, R.var(axis=0) / np.where(v > 0, v, 1.0), 0.0)
+
+
+def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=MIN_SEGREGATION,
+        method='reml', pc_effect='fixed',
         grm_names=None, direct=(0,), nondirect=None, covariate_names=None, log=None, n_threads=1,
         **fit_kw):
     """RDR (or any multi-component) fit with PCs whose variance is returned to the non-direct
@@ -259,6 +283,12 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, method='reml', pc_effect=
                 direct (Mendelian segregation), so the variance along them (pc_direct) is added
                 to v_direct, and the rest of the PC variance, cross terms included, to
                 v_nondirect (see the module docstring).  Needs `pcs`; fixed effects only.
+    min_segregation
+                a column of direct_pcs is used only if at least this share of its variance is
+                left after regressing it on the parental PCs (`within_family_share`; default
+                0.01).  Below it the direct effect along that PC is not identified (a PC that
+                separates discrete demes hardly varies within families) and the split is
+                unstable; the PC's variance then stays with the parental PCs (non-direct).
     method      'reml' (falconer.greml.fit) or 'he' (falconer.he.fit)
     pc_effect   'fixed' (default): PCs as fixed effects, pc_var from their fitted effects;
                 'random': PCs as an extra variance component with kernel (n/k) H_c
@@ -357,6 +387,14 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, method='reml', pc_effect=
     Xk = None if Xo is None else Xo[used]
     Ck = None if C is None else C[used]
     Dk = None if Dp is None else Dp[used]
+    if Dk is not None:
+        share = within_family_share(Dk, C[used])
+        keep_d = share >= float(min_segregation)
+        if not keep_d.all():
+            say('direct PCs: %d of %d left out, their within-family share below %g (%s)'
+                % (int((~keep_d).sum()), len(keep_d), float(min_segregation),
+                   ', '.join('%d: %.3g' % (j + 1, share[j]) for j in np.flatnonzero(~keep_d))))
+        Dk = Dk[:, keep_d] if keep_d.any() else None
     k = 0 if Ck is None else Ck.shape[1]
     l_ = 0 if Dk is None else Dk.shape[1]
     pc_dir = pc_dir_se = 0.0
@@ -440,6 +478,8 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, method='reml', pc_effect=
                     pc_cross=float(0.0 if pc_x is None else pc_x), n_direct_pcs=int(l_), var=var_out, var_se=se_out, total=total,
                     fit=r, pc_beta=pc_beta, pc_beta_cov=pc_beta_cov, individuals=used, messages=msgs,
                     diagnostics=dict(r.diagnostics))
+    if Dp is not None:
+        res.diagnostics['within_family_share'] = [float(x) for x in share]
     say('RDR (%s, PCs %s, k = %d, direct PCs %d): v_direct %.5g (se %.3g), v_nondirect %.5g (se %.3g), pc_var %.5g '
         '(se %.3g; raw %.5g)' % (method, pc_effect, k, l_, v_d, v_d_se, v_nd, v_nd_se, pc, pc_se, raw))
     res.timing = dict(total=time.time() - t0)

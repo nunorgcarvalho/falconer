@@ -260,6 +260,35 @@ def test_direct_pcs_expectation():
     assert abs(md) < 4 * sed + 0.01 and abs(mv - 0.05) < 4 * sev + 0.01, out
 
 
+def test_min_segregation():
+    """A proband PC that hardly varies within families (two discrete demes: the deme PC) is left
+    out of direct_pcs, its variance staying parental; admixed PCs are kept."""
+    n, m = 300, 400
+    rng = np.random.default_rng(31)
+    deme = (np.arange(n) % 2).astype(float)
+    p0 = rng.uniform(0.2, 0.8, m)
+    d = rng.normal(0, np.sqrt(0.1 * p0 * (1 - p0)), m)
+    p = np.clip(p0[None, :] + np.where(deme[:, None] > 0, d, -d), 0.02, 0.98)
+    mo, fa = rng.binomial(2, p).astype(float), rng.binomial(2, p).astype(float)
+    xo = (rng.binomial(1, mo / 2) + rng.binomial(1, fa / 2)).astype(float)
+    po = xo.mean(0) / 2
+    sd = np.sqrt(2 * po * (1 - po))
+    Zo = (xo - 2 * po) / sd
+    _, _, Vt = np.linalg.svd(Zo - Zo.mean(0), full_matrices=False)
+    L = Vt[:2].T / np.sqrt(m)
+    pro, mid = Zo @ L, (((mo + fa) / 2 - 2 * po) / sd) @ L
+    share = rdr.within_family_share(pro, mid)
+    assert share[0] < 0.01 and share[1] > 0.1, share
+    Ks, _, _, _ = _structured(n, m, 32)
+    y = rng.standard_normal(n) + deme
+    r = rdr.fit(Ks, y, mid, direct_pcs=pro, method='he')
+    assert r.n_direct_pcs == 1 and any('left out' in x for x in r.messages), r.messages
+    r0 = rdr.fit(Ks, y, mid, direct_pcs=pro, method='he', min_segregation=0.0)
+    assert r0.n_direct_pcs == 2
+    _, _, _, pro2, mid2, _, _ = _admixed(300, 300, 33)
+    assert (rdr.within_family_share(pro2[:, :2], mid2[:, :2]) > 0.01).all()
+
+
 def test_parental_pcs():
     """parental_pcs projects the parental sum / 2 onto the PCA's components."""
     from falconer import pca

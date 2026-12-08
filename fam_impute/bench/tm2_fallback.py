@@ -165,7 +165,7 @@ def stitch_stats(fam, c, ids, segs, maps, labels, opts, degree=3):
 
 
 def run(pop_key, preset, size, seed, n_couples, opts, log, budget=None, truth=False,
-        n_stitch=40):
+        n_stitch=40, stitch_only=False):
     t0 = time.time()
     pop, gm, fam, ids, gen, tab, maps, names, glob = setup(pop_key, size, seed)
     if preset == 'phased' and not truth:
@@ -187,6 +187,14 @@ def run(pop_key, preset, size, seed, n_couples, opts, log, budget=None, truth=Fa
     for c in pick:
         if budget is not None and time.time() - t1 > budget:
             break
+        if stitch_only:
+            if sum(1 for x in stitch if x['masked']) < n_stitch:
+                ts = time.time()
+                stt = stitch_stats(fam, c, ids, segs, maps, labels, opts)
+                if stt is not None:
+                    stt.update(couple=int(c), seconds=time.time() - ts)
+                    stitch.append(stt)
+            continue
         for mask in (False, True):
             tc = time.time()
             ct = trace_couple(fam, c, segs, maps, labels, ids=ids, degree=3, fallback_degree=2,
@@ -310,8 +318,7 @@ def summarize(runs):
                             sec_max=float(sec.max()),
                             pairs_masked=unc / max(1, pairs), skipped_chrom=float(sk.mean())
                             if sk.size else np.nan, skipped_cm_share=skcm / max(tot, 1e-12),
-                            culprits=cul, truth=tr,
-                            stitch=_stitch_summary(R.get('stitch', [])) if mask else {}))
+                            culprits=cul, truth=tr))
     return out
 
 
@@ -344,19 +351,20 @@ def report(paths):
         print('| %s | %s | %s | %.2f%% | %.2f%% | %.3f%% | %d | %s |'
               % (r['pop'], r['preset'], 'yes' if r['mask'] else 'no', 100 * r['pairs_masked'],
                  100 * r['skipped_chrom'], 100 * r['skipped_cm_share'], r['restarts'], cul))
-    if any(r['stitch'] for r in rows):
+    st_rows = [dict(pop=R['pop'], preset=R['preset'], stitch=_stitch_summary(R['stitch']),
+                    only=not R['rows']) for R in runs if R.get('stitch')]
+    if st_rows:
         print()
         print('| population | preset | windows (with masked pairs) | masked pairs | latent '
               'people a masked pair\'s connecting path adds: quantiles 10, 25, 50, 75, 90, max '
               '(mean) | people added per window (median) | stitched windows under the limits '
               '| masked pairs absorbed under the limits | B of stitched windows (median) |')
         print('|' + '---|' * 9)
-        for r in rows:
+        for r in st_rows:
             t = r['stitch']
-            if not t:
-                continue
             print('| %s | %s | %d (%d) | %d | %s (%.1f) | %g | %.1f%% | %.1f%% | %g |'
-                  % (r['pop'], r['preset'], t['windows'], t['windows_masked'], t['masked'],
+                  % (r['pop'], r['preset'] + (' (stitch-only run)' if r['only'] else ''),
+                     t['windows'], t['windows_masked'], t['masked'],
                      ', '.join('%g' % x for x in t['added_q']), t['added_mean'],
                      t['extra_median'], 100 * t['stitched_ok'], 100 * t['absorbed_share'],
                      t['B_median']))
@@ -392,6 +400,8 @@ def main(argv=None):
     ap.add_argument('--budget', type=float, default=None,
                     help='seconds; couples beyond it are skipped')
     ap.add_argument('--truth', action='store_true')
+    ap.add_argument('--stitch-only', action='store_true',
+                    help='only the stitching sizes (no traces)')
     ap.add_argument('--stitch-couples', type=int, default=40,
                     help='couples with masked pairs whose stitched window is traced')
     ap.add_argument('--out')
@@ -406,7 +416,7 @@ def main(argv=None):
         print(*x, flush=True)
     opts = ChainOptions(max_live=a.max_live, max_steps=a.max_steps, prune=a.prune)
     R = run(a.pop, a.preset, a.size, a.seed, a.couples, opts, log, a.budget, a.truth,
-            a.stitch_couples)
+            a.stitch_couples, a.stitch_only)
     if a.out:
         with open(a.out, 'w') as f:
             json.dump(dict(runs=[R]), f)

@@ -101,7 +101,9 @@ people in topological order: a person's alleles are fixed once her bits are, and
 against every observed person before her (exact pairwise tests, then the exact partition at the
 leaf), so no branch outside $C$ survives past the first observed person it contradicts.
 `fixed` pins chosen bits (for instance a label state known from parent of origin), so states of
-zero weight are never created.  `compatible` collects up to a cap.  `closure(seeds, obs)` is
+zero weight are never created.  `compatible` collects up to a cap on the states and a limit on
+the search steps (`max_steps`): in large windows the work per state found, not the number of
+states, is what grows (dead branches below the first contradicted observed person).  `closure(seeds, obs)` is
 the lazy form stage B uses along the chromosome: the states of $C$ reachable from `seeds` by
 single events inside $C$ (hidden moves), never touching the rest of $C$.
 
@@ -154,9 +156,11 @@ class PairObservation:
 @dataclass
 class CompatibleSet:
     """States of a compatible set: `states` a list of ints (state vectors), `complete` False
-    when the enumeration stopped at the cap (then `states` holds the first `cap`)."""
+    when the enumeration stopped early; `stopped` says why: 'cap' (then `states` holds the
+    first `cap`), 'steps' (the work limit `max_steps` was reached), or None (complete)."""
     states: list
     complete: bool
+    stopped: str = None
 
     def __len__(self):
         return len(self.states)
@@ -700,10 +704,19 @@ class CompiledPedigree:
                 fv |= 1 << b
         return fm, fv
 
-    def iter_compatible(self, obs, fixed=None):
+    def iter_compatible(self, obs, fixed=None, max_steps=None):
         """Generate the compatible set of `obs` (a Partition or a PairObservation) lazily, as
-        state vectors, in depth-first order.  fixed: {bit: value} pins bits."""
+        state vectors, in depth-first order.  fixed: {bit: value} pins bits.  max_steps: stop
+        after this many search steps (a step places one person's bits), a bound on the work
+        that a cap on the number of states does not give (`compatible` reports which limit
+        stopped it)."""
+        return self._search(obs, fixed, max_steps, {})
+
+    def _search(self, obs, fixed, max_steps, info):
+        """The depth-first search of `iter_compatible`; sets info['stopped'] = 'steps' when it
+        ends at `max_steps`."""
         exp, si, final = self._expectations(obs)
+        budget = -1 if max_steps is None else int(max_steps)
         fm, fv = self._fixed(fixed)
         n = self.n
         lab = self.labeled
@@ -769,6 +782,10 @@ class CompiledPedigree:
                 nxt[i] = 0
                 i -= 1
                 continue
+            if budget == 0:
+                info['stopped'] = 'steps'
+                return
+            budget -= 1
             nxt[i] = k + 1
             s = states[i] | cv[k]
             a = []
@@ -805,13 +822,16 @@ class CompiledPedigree:
             states[i + 1] = s
             i += 1
 
-    def compatible(self, obs, cap=None, fixed=None):
-        """The compatible set of `obs` (`CompatibleSet`), at most `cap` states (None: all)."""
-        out = []
-        for s in self.iter_compatible(obs, fixed=fixed):
+    def compatible(self, obs, cap=None, fixed=None, max_steps=None):
+        """The compatible set of `obs` (`CompatibleSet`), at most `cap` states (None: all),
+        searched in at most `max_steps` steps (None: no limit; `iter_compatible`)."""
+        out, info = [], {}
+        for s in self._search(obs, fixed, max_steps, info):
             if cap is not None and len(out) >= int(cap):
-                return CompatibleSet(out, False)
+                return CompatibleSet(out, False, 'cap')
             out.append(s)
+        if info.get('stopped'):
+            return CompatibleSet(out, False, info['stopped'])
         return CompatibleSet(out, True)
 
     def closure(self, seeds, obs, cap=None, fixed=None):
@@ -835,7 +855,7 @@ class CompiledPedigree:
                     continue
                 if self.observe(t, obs) == obs:
                     if cap is not None and len(out) >= int(cap):
-                        return CompatibleSet(out, False)
+                        return CompatibleSet(out, False, 'cap')
                     seen.add(t)
                     out.append(t)
                     stack.append(t)

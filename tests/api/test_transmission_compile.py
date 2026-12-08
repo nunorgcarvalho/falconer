@@ -266,6 +266,15 @@ def check_enumeration(cp, rng, n_fixed_trials=3):
             assert sorted(got) == want, kind
             cs = cp.compatible(o, cap=max(1, len(want) - 1))
             assert cs.complete == (len(want) <= max(1, len(want) - 1))
+            assert cs.stopped == (None if cs.complete else 'cap')
+            # the work limit: a prefix of the depth-first order, flagged when it stops early
+            for m in (0, 1, 3):
+                cs = cp.compatible(o, max_steps=m)
+                assert cs.states == got[:len(cs.states)]
+                assert cs.complete == (cs.stopped is None)
+                assert list(cp.iter_compatible(o, max_steps=m)) == cs.states
+            if len(want) < 64:
+                assert cp.compatible(o, max_steps=10 ** 9).states == got
         # fixed bits
         for _ in range(n_fixed_trials):
             if not cp.B:

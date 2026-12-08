@@ -80,9 +80,13 @@ $3\times3$ prior with no approximation and no $\kappa$.
   both parents, which the posterior conditions on her call, or uses as is where her call is
   missing.
 - **The subpedigree.** The ancestors of the couple and of the evidence, restricted to nodes within
-  `degree` of a latent parent (a parent cut off by the restriction counts as an unrelated
-  founder). Latent founders with one child are summed out, and nodes not connected to the couple
-  dropped; both are exact.
+  `degree` of a latent parent (`ancestors='degree'`, the default). A parent outside that set
+  stays in as a founder whose own parents are not visited, so her children remain full sibs;
+  what the restriction drops is relatedness through ancestors beyond `degree` (background
+  kinship, distant loops), which the evidence set leaves out too. `ancestors='all'` takes the
+  whole ancestry; `'auto'` checks the restricted subpedigree's implied kinships against the
+  graph's and takes the whole ancestry where they differ. Latent founders with one child are
+  summed out, and nodes not connected to the couple dropped; both are exact.
 - **Exact where the Gaussian prior approximates.** Missing calls (a relative's evidence is all
   ones at that SNP), an inbred parent, a related couple (their correlation comes out of the
   pedigree), MZ twins (one node, the members' calls multiplied).
@@ -118,6 +122,7 @@ res = fi.impute(geno, fam, 'best', ibd='infer', cm=cm)        # snipar_lin insid
 | `missing` | exact | a relative's missing call leaves her out at that SNP; `fill`: her call is $2p$ |
 | `prior` | gauss | the relatives' prior: `gauss` (the tempered Gaussian message) or `peel` (exact, needs a pedigree; below) |
 | `max_width` | 7 | `prior=peel`: couples whose elimination needs a wider table keep the Gaussian prior |
+| `ancestors` | degree | `prior=peel`: the subpedigree's ancestry, `degree`, `all` or `auto` (above) |
 | `phased`, `half_window`, `ibd_threshold`, `pcov` | as snipar | |
 
 Coverage and run inputs are snipar's ([snipar.md](snipar.md)): one parent genotyped, or two or

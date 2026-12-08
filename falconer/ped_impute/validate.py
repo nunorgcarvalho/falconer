@@ -24,8 +24,8 @@ a degree.  Metrics reported:
   $(1 - \\varepsilon) P + \\varepsilon Q$.
 
 Public names: evaluate, metrics, reliability_by_class, confusion, metrics_table,
-degree_table, truth_classes, oracle_ages, compare_layers, group_probs, mix, within_degree,
-TYPE_GROUPS.
+degree_table, truth_classes, align_truth, oracle_ages, compare_layers, group_probs, mix,
+within_degree, TYPE_GROUPS.
 """
 import numpy as np
 
@@ -33,7 +33,8 @@ from . import pairs as Pa
 from . import types as T
 
 __all__ = ['evaluate', 'metrics', 'reliability_by_class', 'confusion', 'metrics_table',
-           'degree_table', 'truth_classes', 'scored_truth', 'oracle_ages', 'THIRD', 'SECOND',
+           'degree_table', 'truth_classes', 'align_truth', 'scored_truth', 'oracle_ages',
+           'THIRD', 'SECOND',
            'compare_layers', 'group_probs', 'mix', 'within_degree', 'TYPE_GROUPS']
 
 THIRD = {'1C': ['u2v2a2'], 'HAV': ['u2v1a1', 'u1v2a1'], 'GAV': ['u3v1a2', 'u1v3a2'],
@@ -110,6 +111,19 @@ def scored_truth(truth, d_max, d_distant=None):
     return tc
 
 
+def align_truth(res, truth):
+    """The truth table (dict of arrays) restricted to the rows `res` scored, when it is aligned
+    with the input's pair_summary instead (longer than the result, as after the pre-filter or
+    with several profiles): rows `res.rows`.  Returned unchanged when it already has one row
+    per scored pair."""
+    n = res.post.shape[0]
+    first = np.asarray(next(iter(truth.values())))
+    rows = getattr(res, 'rows', None)
+    if first.shape[0] == n or rows is None:
+        return truth
+    return {k: np.asarray(v)[rows] for k, v in truth.items()}
+
+
 def oracle_ages(res, truth, d_max):
     """The age parameters `learn` would fit from the true parent-offspring and full-sibling
     pairs of the cohort (the same likelihood and prior): what the age fit can reach when the
@@ -117,7 +131,7 @@ def oracle_ages(res, truth, d_max):
     simulator's, not the inference's."""
     from dataclasses import replace
     from . import ages as A, learn as Le
-    tc = truth_classes(truth, d_max)
+    tc = truth_classes(align_truth(res, truth), d_max)
     col = {c: q for q, c in enumerate(res.codes)}
     gamma = np.zeros((tc.size, len(res.codes)))
     for c in ('u1v0a1', 'u0v1a1', 'u1v1a2'):
@@ -134,7 +148,7 @@ def oracle_ages(res, truth, d_max):
 def evaluate(res, truth, d_max):
     codes = res.codes
     col = {c: q for q, c in enumerate(codes)}
-    tc = scored_truth(truth, d_max, getattr(res, 'd_distant', None))
+    tc = scored_truth(align_truth(res, truth), d_max, getattr(res, 'd_distant', None))
     keep = np.array([c in col for c in tc])
     out = {'n_pairs': int(tc.size), 'n_close_complex_excluded': int((~keep).sum())}
     Pm = res.post[keep]

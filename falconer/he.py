@@ -37,18 +37,21 @@ The products r_i r_j are far from independent (every pair that shares an individ
 correlated), so ordinary least-squares errors over pairs are wrong.  Two methods:
 
 * se='sandwich' (default): cov(theta) = M^-1 cov(q) M^-T, with M the matrix of the
-  equations and the exact covariance of the quadratic forms q_a = r' A_a r of a Gaussian
+  equations and the covariance of the quadratic forms q_a = r' A_a r of a Gaussian
   phenotype, cov(q_a, q_b) = 2 tr(P A_a P V P A_b P V), at the fitted
   V = sum_k var_k K_k + var_e I.  It accounts for every pair that shares an individual and
   is calibrated for (near-)Gaussian phenotypes, which polygenic traits are: over 300
   replicate phenotypes on one GRM (n = 500, m = 1000 markers, true h2 = 0.5) the mean
-  standard error was 1.04 times the standard deviation of the estimates.  Cost: one
-  n x n x n product per GRM; memory about K + 1 dense n x n double-precision matrices.
-  With n_probes=B the traces are instead estimated from B Rademacher probes z,
+  standard error was 1.04 times the standard deviation of the estimates.
+  By default (n_probes=200) the traces are estimated from 200 Rademacher probes z,
   tr(A_a W A_b W) ~ mean_z (W A_a z)'(A_b W z) with W = P V P, which needs only products
-  of the GRMs with thin blocks: O(B n^2) work, no n x n double matrix, and standard errors
-  within about 1% (B = 50) or 0.3% (B = 200) of the exact ones.  The probe count and seed
-  are recorded in the result.
+  of the GRMs with thin blocks: O(n_probes n^2) work and no n x n double matrix.  Standard
+  errors are within about 0.3% of the exact ones at 200 probes (about 1% at 50), far
+  inside their own sampling imprecision; point estimates are unaffected.  The probes
+  come from a fixed seed (seed=0 by default), so repeated fits give the same standard
+  errors; the probe count and seed are recorded in the result (se_probes, se_seed).
+  n_probes=0 computes the traces exactly instead: one n x n x n product per GRM and
+  about K + 1 dense n x n double-precision matrices (se_probes = 0 in the result).
 * se='jackknife': delete-one-block jackknife over **individuals** (a block removes its
   individuals and every pair they belong to), reusing the full-sample projection P.  Blocks
   are contiguous runs of individuals in the order given, or whole groups (groups=, e.g.
@@ -110,7 +113,7 @@ class HEResult(Result):
     q: np.ndarray = None
     n_blocks: int = 0                   # jackknife blocks (0 for the sandwich)
     jackknife: np.ndarray = None        # (n_blocks, K + 1) delete-one-block estimates of var
-    se_probes: int = 0                  # random probes of the sandwich (0: exact)
+    se_probes: int = 0                  # random probes of the sandwich (0: exact traces)
     se_seed: int = None                 # seed of those probes
     individuals: np.ndarray = field(default=None, repr=False)    # rows of the input used
 
@@ -308,7 +311,7 @@ def _shares(th):
 
 def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', groups=None, n_blocks=100,
         add_intercept=True, covariate_names=None, chunk_rows=None, log=None, n_threads=1,
-        n_probes=None, seed=None):
+        n_probes=200, seed=0):
     """Haseman-Elston regression of one phenotype on one or several relationship matrices.
     Returns an HEResult (see the module docstring for the model and the standard errors).
 
@@ -320,17 +323,19 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
     grm_names names of the GRMs (the labels of the estimates); default the GRMSet's
     diagonal  False (default): distinct pairs only, the classic cross-product regression;
               True: also the squares r_i^2 (MINQUE(0))
-    se        'sandwich' (default; exact for a Gaussian phenotype) or 'jackknife' (over
-              blocks of individuals)
+    se        'sandwich' (default; calibrated for a Gaussian phenotype) or 'jackknife'
+              (over blocks of individuals)
     groups    (n,) labels kept whole within one jackknife block (families); default
               contiguous blocks in the given order.  se='jackknife' only
     n_blocks  jackknife blocks, capped at the number of individuals or groups
-    n_probes  se='sandwich' only.  None (default): the exact sandwich.  An integer B: the
-              traces of the sandwich estimated from B random probes (Hutchinson), O(B n^2)
-              work and no n x n double-precision matrix; 50 probes give standard errors
-              within about 1% of the exact ones, 200 within about 0.3%
-    seed      seed of the probes (an integer); default a fresh one.  The probe count and
-              seed used are recorded in result.se_probes and result.se_seed
+    n_probes  se='sandwich': random probes for the traces of the sandwich (Hutchinson);
+              default 200, standard errors within about 0.3% of the exact ones in
+              O(n_probes n^2) work and no n x n double-precision matrix.  n_probes=0: the
+              exact traces (O(n^3), K + 1 dense n x n double matrices).  Ignored with
+              se='jackknife'
+    seed      integer seed of the probes; default 0, so repeated fits give the same
+              standard errors.  Recorded in result.se_seed with result.se_probes (both
+              0 / None for the exact traces)
     chunk_rows  rows of an n x n matrix processed at a time; default about 32 MB per
               temporary
     log       callable for the progress lines (all lines also go to result.messages)
@@ -350,15 +355,13 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
         raise ValueError("se must be 'sandwich' or 'jackknife', got %r" % (se,))
     if groups is not None and se != 'jackknife':
         raise ValueError("groups= defines jackknife blocks: use it with se='jackknife'")
-    if n_probes is not None:
-        if se != 'sandwich':
-            raise ValueError("n_probes= estimates the sandwich: use it with se='sandwich'")
-        if isinstance(n_probes, bool) or int(n_probes) != n_probes or n_probes < 1:
-            raise ValueError('n_probes must be a positive integer or None, got %r' % (n_probes,))
-        n_probes = int(n_probes)
-        seed = int(np.random.SeedSequence().entropy % (1 << 63)) if seed is None else int(seed)
-    elif seed is not None:
-        raise ValueError('seed= seeds the probes of the sandwich: use it with n_probes=')
+    if n_probes is None or isinstance(n_probes, bool) or int(n_probes) != n_probes or n_probes < 0:
+        raise ValueError('n_probes must be a non-negative integer (0: the exact sandwich), got %r'
+                         % (n_probes,))
+    if seed is None or isinstance(seed, bool) or int(seed) != seed:
+        raise ValueError('seed must be an integer, got %r' % (seed,))
+    n_probes = int(n_probes) if se == 'sandwich' else 0
+    seed = int(seed) if n_probes else None
     inout = import_tool('fastgreml', 'inout')
     from scipy.linalg import qr
 
@@ -429,7 +432,7 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
         t0 = time.time()
         shares = _shares(theta)
         if se == 'sandwich':
-            if n_probes is None:
+            if not n_probes:
                 cov = _sandwich(Gs, Q, theta, M, dG, bool(diagonal), chunk)
             else:
                 cov = _sandwich_probes(Gs, Q, theta, M, dG, bool(diagonal), n_probes, seed)
@@ -455,12 +458,11 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
         components=comps, covariates=list(cnames), n=int(n), var=theta, var_se=_sd(cov), cov=cov,
         pve=shares[:K + 1], pve_se=shares_se[:K + 1], pve_cov=scov[:K + 1, :K + 1],
         h2=float(shares[K + 1]), h2_se=float(shares_se[K + 1]), se_method=se, diagonal=bool(diagonal),
-        M=M, q=q, n_blocks=B, jackknife=jk, se_probes=n_probes or 0,
-        se_seed=seed if n_probes else None, individuals=np.sort(keep), messages=msgs,
+        M=M, q=q, n_blocks=B, jackknife=jk, se_probes=n_probes, se_seed=seed, individuals=np.sort(keep), messages=msgs,
         diagnostics=dict(condition=float(np.linalg.cond(M)), n_covariates=int(Q.shape[1])))
     say('Haseman-Elston regression (%s), n = %d, standard errors: %s'
         % ('with the squares' if diagonal else 'distinct pairs', n,
-           ('sandwich' if not n_probes else 'sandwich from %d random probes (seed %d)' % (n_probes, seed))
+           ('exact sandwich' if not n_probes else 'sandwich from %d random probes (seed %d)' % (n_probes, seed))
            if se == 'sandwich' else 'jackknife over %d blocks' % B))
     for e in res.table():
         say('  %-24s %12.6g  (se %.4g)' % (e.name, e.estimate, e.se))

@@ -131,7 +131,7 @@ def test_sandwich_matches_dense_reference():
     by the delta method."""
     Ka, Kb, y, C = small()
     for diagonal in (False, True):
-        r = he.fit([Ka, Kb], y, C, grm_names=['a', 'b'], diagonal=diagonal, chunk_rows=23)
+        r = he.fit([Ka, Kb], y, C, grm_names=['a', 'b'], diagonal=diagonal, chunk_rows=23, n_probes=0)
         ref = reference(y, [single(Ka), single(Kb)], C, diagonal)
         close(he_vector(r), ref['est'], 1e-5, 'estimates')
         close(r.cov, ref['cov'], 1e-4, 'sandwich covariance', atol=1e-8)
@@ -143,17 +143,19 @@ def test_sandwich_matches_dense_reference():
         g = np.array([1 / tot - (th[0] + th[1]) / tot ** 2] * 2 + [-(th[0] + th[1]) / tot ** 2])
         close(r.h2_se, math.sqrt(g @ r.cov @ g), 1e-10, 'delta method for h2')
         assert r.se_method == 'sandwich' and r.n_blocks == 0 and r.jackknife is None
+        assert r.se_probes == 0 and r.se_seed is None
 
 
 
 def test_sandwich_from_probes():
     """n_probes=B estimates the traces of the sandwich from B random probes: unbiased for the
     exact covariance (mean over seeds within Monte Carlo error), reproducible from the recorded
-    seed whatever the probe batches, and the default stays exact."""
+    seed whatever the probe batches.  The default is 200 probes from the fixed seed 0, so
+    repeated fits agree; n_probes=0 gives the exact traces."""
     Ka, Kb, y, C = small()
     for diagonal in (False, True):
-        ex = he.fit([Ka, Kb], y, C, diagonal=diagonal)
-        assert ex.se_probes == 0 and ex.se_seed is None
+        ex = he.fit([Ka, Kb], y, C, diagonal=diagonal, n_probes=0)
+        assert ex.se_probes == 0 and ex.se_seed is None and 'exact sandwich' in ' '.join(ex.messages)
         covs = np.array([he.fit([Ka, Kb], y, C, diagonal=diagonal, n_probes=50, seed=s).cov
                          for s in range(100)])
         z = (covs.mean(axis=0) - ex.cov) / (covs.std(axis=0, ddof=1) / math.sqrt(len(covs)))
@@ -162,10 +164,14 @@ def test_sandwich_from_probes():
         close(r.var_se, ex.var_se, 0.03, 'diagonal=%s: SEs from 1000 probes' % diagonal)
         close(r.var, ex.var, 1e-12, 'probes leave the estimates alone')
         assert r.se_method == 'sandwich' and r.se_probes == 1000 and r.se_seed == 3
-    r = he.fit([Ka, Kb], y, C, n_probes=7)
-    assert isinstance(r.se_seed, int) and 'random probes' in ' '.join(r.messages)
-    again = he.fit([Ka, Kb], y, C, n_probes=7, seed=r.se_seed)
-    close(again.cov, r.cov, 1e-12, 'same seed, same covariance')
+    r = he.fit([Ka, Kb], y, C)                            # the default
+    assert r.se_probes == 200 and r.se_seed == 0
+    assert 'sandwich from 200 random probes (seed 0)' in ' '.join(r.messages)
+    close(he.fit([Ka, Kb], y, C).cov, r.cov, 1e-12, 'repeated default fits, same covariance')
+    close(he.fit([Ka, Kb], y, C, n_probes=200, seed=0).cov, r.cov, 1e-12, 'default = 200 probes, seed 0')
+    assert he.fit([Ka, Kb], y, C, seed=5).se_seed == 5
+    jk = he.fit([Ka, Kb], y, C, se='jackknife', n_blocks=9)
+    assert jk.se_probes == 0 and jk.se_seed is None
     # The GRM products run in single precision and their rounding depends on the width of
     # the block (about 1e-7 relative), so batch invariance is checked against the scale of
     # the covariance; other probes (another seed) move it by orders of magnitude more.
@@ -180,10 +186,9 @@ def test_sandwich_from_probes():
               'probes do not depend on the batch size', atol=1e-6 * scale)
     finally:
         he._CHUNK_DOUBLES = saved
-    for kw, msg in ((dict(n_probes=0), 'positive integer'), (dict(n_probes=2.5), 'positive integer'),
-                    (dict(n_probes=True), 'positive integer'),
-                    (dict(n_probes=10, se='jackknife'), "use it with se='sandwich'"),
-                    (dict(seed=1), 'use it with n_probes=')):
+    for kw, msg in ((dict(n_probes=-1), 'non-negative integer'), (dict(n_probes=2.5), 'non-negative integer'),
+                    (dict(n_probes=True), 'non-negative integer'), (dict(n_probes=None), 'non-negative integer'),
+                    (dict(seed=None), 'seed must be an integer'), (dict(seed=1.5), 'seed must be an integer')):
         try:
             he.fit([Ka, Kb], y, C, **kw)
         except ValueError as e:
@@ -291,7 +296,7 @@ def test_indefinite_matrices():
     assert np.linalg.eigvalsh(X).min() < -0.1                       # indefinite
     y = phenotype(rng, [Z], [0.5], 0.5)
     for diagonal in (False, True):
-        r = he.fit([K, X], y, grm_names=['snp', 'cross'], diagonal=diagonal)
+        r = he.fit([K, X], y, grm_names=['snp', 'cross'], diagonal=diagonal, n_probes=0)
         ref = reference(y, [single(K), single(X)], None, diagonal, np.arange(n) * 8 // n)
         close(he_vector(r), ref['est'], 1e-5, 'indefinite: estimates')
         close(r.cov, ref['cov'], 1e-4, 'indefinite: sandwich', atol=1e-8)

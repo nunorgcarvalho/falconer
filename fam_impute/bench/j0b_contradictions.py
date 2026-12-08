@@ -753,12 +753,68 @@ def report_lines(runs):
     return L
 
 
+def detail_lines(runs):
+    """Extra tables: pairs involved per contradiction (the 'thin shell' question), contradictions
+    by degree class of the pairs against exposure, and the length of dropped intervals."""
+    L = ['', '| population | level | calls | events | pairs differing per event: 0 / 1 / 2 / 3+ '
+         '| dropped interval length, cM: median (p90) |', '|---|---|---|---|---|---|']
+    D = ['', '| population | level | calls | degree class | window pairs | pair-events | per pair '
+         '| share of pair-events | share of window pairs |', '|---|---|---|---|---|---|---|---|---|']
+    for R in runs:
+        for cn, cps in R['couples'].items():
+            ok = [r for x in cps for r in x['rows'] if r['status'] == 'ok']
+            ev = [e for r in ok for e in r['events']]
+            if not ok:
+                continue
+            npd = np.array([len(e['pairs']) for e in ev], int)
+            sl = np.array([e['hi'] - e['lo'] for e in ev if e['type'] == 'span'])
+            cnt = [int((npd == 0).sum()), int((npd == 1).sum()), int((npd == 2).sum()),
+                   int((npd >= 3).sum())]
+            L.append('| %s | %s | %s | %d | %s | %s |' % (
+                R['pop'], R['preset'], cn, len(ev),
+                ' / '.join('%.0f%%' % (100 * c / max(1, len(ev))) for c in cnt),
+                '%.2f (%.2f)' % (np.median(sl), np.percentile(sl, 90)) if sl.size else '-'))
+            expo, hits = {}, {}
+            for r in ok:
+                for lab, v in r['expo'].items():
+                    k = _deg_class2(lab)
+                    expo[k] = expo.get(k, 0) + v[0]
+                for e in r['events']:
+                    for c_, lab, dg in e['pairs']:
+                        k = _deg_class2(lab, dg)
+                        hits[k] = hits.get(k, 0) + 1
+            th, te = sum(hits.values()), sum(expo.values())
+            for k in ('degree 1 (PO, FS)', 'degree 2 (HS, AV, GP)', 'degree 3', 'degree 4+',
+                      'unrelated', 'complex'):
+                if k in expo or k in hits:
+                    D.append('| %s | %s | %s | %s | %d | %d | %.3f | %.0f%% | %.0f%% |' % (
+                        R['pop'], R['preset'], cn, k, expo.get(k, 0), hits.get(k, 0),
+                        hits.get(k, 0) / max(1, expo.get(k, 0)), 100 * hits.get(k, 0) / max(1, th),
+                        100 * expo.get(k, 0) / max(1, te)))
+    return L + D
+
+
+_DEG = {'PO': 1, 'FS': 1, 'HS': 2, 'AV': 2, 'GP': 2, 'DFC': 2, '1C': 3, 'HAV': 3, 'GAV': 3,
+        'GGP': 3, 'HFC': 4, '1C1R': 4, '2C': 5}
+
+
+def _deg_class2(lab, dg=None):
+    d = _DEG.get(lab, dg)
+    if d is None and lab.startswith('deg'):
+        d = int(lab[3:])
+    if lab == 'UN':
+        return 'unrelated'
+    if lab == 'CX' or d is None or d < 0:
+        return 'complex'
+    return {1: 'degree 1 (PO, FS)', 2: 'degree 2 (HS, AV, GP)', 3: 'degree 3'}.get(d, 'degree 4+')
+
+
 def cmd_report(a):
     runs = []
     for p in a.inputs.split(','):
         with open(p) as f:
             runs.append(json.load(f))
-    for line in report_lines(runs):
+    for line in report_lines(runs) + (detail_lines(runs) if a.detail else []):
         print(line)
 
 
@@ -894,6 +950,7 @@ def main(argv=None):
     sn.add_argument('--out')
     r = sub.add_parser('report')
     r.add_argument('--inputs', required=True)
+    r.add_argument('--detail', action='store_true')
     a = ap.parse_args(argv)
     if a.cmd == 'census':
         cmd_census(a)

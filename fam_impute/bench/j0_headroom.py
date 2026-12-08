@@ -592,6 +592,109 @@ def stage_impute(a):
     _dump(out, os.path.join(a.work, 'imp_result.pkl'))
 
 
+def restricted_true_graph(fi, arr, n, blk):
+    """The true pedigree with every relationship cut that crosses two exactly searched jobs.
+
+    `blk[r]` is the job of genotype row r (-1 for none: the row is its own job).  A link from a
+    child to a genotyped parent is kept only when both are in the same job; ungenotyped
+    ancestors are copied once per job, so relatives inside a job still share them while pairs
+    in different jobs share nothing.  This is the true graph as seen through pedImpute's
+    coverage, without any choice among its candidates."""
+    mo, fa, rw, sx = arr['mother'], arr['father'], arr['row'], arr['sex']
+    N = len(mo)
+    key_of = np.where(rw >= 0, np.where(blk[np.maximum(rw, 0)] >= 0, blk[np.maximum(rw, 0)],
+                                        -1 - rw), -1)
+    mother, father, row, sex = [], [], [], []
+
+    def new(r, s):
+        mother.append(-1)
+        father.append(-1)
+        row.append(r)
+        sex.append(s)
+        return len(row) - 1
+
+    gnode = {}
+    for v in np.flatnonzero(rw >= 0):
+        gnode[v] = new(int(rw[v]), int(sx[v]))
+    cop = {}
+
+    def get(v, k):
+        """Node for true node v as seen from job k."""
+        if rw[v] >= 0:
+            return gnode[v] if key_of[v] == k else new(-1, int(sx[v]))
+        if (v, k) not in cop:
+            cop[(v, k)] = new(-1, int(sx[v]))
+            nd = cop[(v, k)]
+            for lst, par in ((mother, mo[v]), (father, fa[v])):
+                if par >= 0:
+                    lst[nd] = get(par, k)
+        return cop[(v, k)]
+
+    for v in np.flatnonzero(rw >= 0):
+        k = key_of[v]
+        for lst, par in ((mother, mo[v]), (father, fa[v])):
+            if par >= 0:
+                lst[gnode[v]] = get(par, k)
+    mother, father = np.array(mother), np.array(father)
+    row, sex = np.array(row), np.array(sex, dtype=np.int8)
+    o = _topo(mother, father)
+    inv = np.empty_like(o)
+    inv[o] = np.arange(o.size)
+    mp = lambda a: np.where(a >= 0, inv[np.maximum(a, 0)], -1)           # noqa: E731
+    return fi.FamilyGraph.from_pedigree(mp(mother)[o], mp(father)[o], row[o], sex[o], n_rows=n)
+
+
+def stage_restrict(a):
+    """True-pedigree imputation with the relationships across exactly searched jobs cut
+    (isolates the coverage part of the gap to pedImpute); adds arms to imp_result.pkl."""
+    from falconer import fam_impute as fi
+    imp = _load(os.path.join(a.work, 'imp.pkl'))
+    ped = _load(os.path.join(a.work, 'ped.pkl'))
+    res = _load(os.path.join(a.work, 'imp_result.pkl'))
+    n = imp['n']
+    arr = imp['arrays']
+    blk = np.full(n, -1)
+    for q, j in enumerate(ped['jobs']):
+        if j['kind'] == 'block' and 'hyps' in j:
+            blk[j['reps']] = q
+    fam = restricted_true_graph(fi, arr, n, blk)
+    kw = dict(chrom=imp['chrom'], pos=imp['pos'], cm=imp['cm'], n_threads=a.threads)
+    geno = (imp['packed'], n)
+    for tag, key, o in (('lin', 'snipar_lin:prior=peel', dict(ibd=imp['ibd'])), ('gl', 'glaive', {})):
+        t0 = time.time()
+        r = fi.impute(geno, fam, key, **kw, **o)
+        rows = np.asarray(r.individuals, dtype=np.int64)
+        ps = np.full((n, imp['S'].shape[1]), np.nan, dtype=np.float32)
+        ps[rows] = np.asarray(r.par_sum, dtype=np.float32)
+        see, stt, cnt = sq_errors(imp, res['rows'], ps[res['rows']])
+        res['arms'][tag + ':true_cut'] = dict(see=see, stt=stt, cnt=cnt)
+        log('%s:true_cut MSE/Var(T) %.4f (%d covered, %.0f s)' % (
+            tag, see.sum() / max(stt.sum(), 1e-300), (cnt > 0).sum(), time.time() - t0))
+    _dump(res, os.path.join(a.work, 'imp_result.pkl'))
+
+
+def report_restrict(works):
+    print('\n### Coverage test: true pedigree with the relationships across exactly searched jobs cut\n')
+    print('Same probands as the tables above (covered by every arm shown). "true_cut" keeps only the true '
+          'relationships inside one exactly searched job; coverage explains the gap when true_cut is close to ped_map.\n')
+    print('| imputer | population | probands | uaf | true | true_cut | ped_map | gap map-true | gap cut-true | share of the gap explained by the cut |')
+    print('|---|---|---|---|---|---|---|---|---|---|')
+    for tag, nm in (('lin', 'snipar_lin'), ('gl', 'glaive')):
+        for name, res in works:
+            A = res['arms']
+            if tag + ':true_cut' not in A:
+                continue
+            cov = np.ones(len(res['rows']), dtype=bool)
+            for k in ('true', 'true_cut', 'ped_map'):
+                cov &= A[tag + ':' + k]['cnt'] > 0
+            v = {k: (A['uaf'] if k == 'uaf' else A[tag + ':' + k])['see'][cov].sum()
+                 / (A['uaf'] if k == 'uaf' else A[tag + ':' + k])['stt'][cov].sum()
+                 for k in ('uaf', 'true', 'true_cut', 'ped_map')}
+            gm, gc = v['ped_map'] - v['true'], v['true_cut'] - v['true']
+            print('| %s | %s | %d | %.4f | %.4f | %.4f | %.4f | %.4f | %.4f | %s |' % (
+                nm, name, cov.sum(), v['uaf'], v['true'], v['true_cut'], v['ped_map'], gm, gc,
+                _pct(gc / gm) if abs(gm) > 1e-9 else '-'))
+
 
 # ---- report ---------------------------------------------------------------------------------------
 
@@ -755,6 +858,7 @@ def stage_report(a):
                      for (nm, ped), w in zip(peds, [w for w in names if os.path.exists(os.path.join(w, 'ped.pkl'))])])
     if imps:
         report_impute(imps)
+        report_restrict(imps)
 
 
 def main(argv=None):
@@ -771,6 +875,9 @@ def main(argv=None):
     p.add_argument('--work', required=True)
     p.add_argument('--ranks', type=int, default=5)
     p.add_argument('--threads', type=int, default=1)
+    p = sub.add_parser('restrict')
+    p.add_argument('--work', required=True)
+    p.add_argument('--threads', type=int, default=1)
     p = sub.add_parser('pedimpute')
     p.add_argument('--work', required=True)
     p.add_argument('--procs', type=int, default=1)
@@ -778,7 +885,7 @@ def main(argv=None):
     p.add_argument('--block-time', type=float, default=20.0)
     p.add_argument('--window-time', type=float, default=5.0)
     a = ap.parse_args(argv)
-    {'prepare': stage_prepare, 'pedimpute': stage_pedimpute, 'impute': stage_impute, 'report': stage_report}[a.cmd](a)
+    {'prepare': stage_prepare, 'pedimpute': stage_pedimpute, 'impute': stage_impute, 'restrict': stage_restrict, 'report': stage_report}[a.cmd](a)
 
 
 if __name__ == '__main__':

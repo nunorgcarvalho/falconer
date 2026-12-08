@@ -99,6 +99,45 @@ def test_pairs_table_reports_the_floored_marginal():
     assert r0.params['floor'] == 0.0
 
 
+def test_expected_kinship_follows_the_floor():
+    """kinship_expected is the same mixture as the pair marginals: phi = (1-eps) phi_layer3 +
+    eps phi_pairwise; the pure values stay beside it; eps = 0 is the pedigree average alone and
+    eps = 1 is layer 1 off the diagonal; the latent-couple tables are not blended; the joint
+    matrix stays checkable."""
+    from falconer.ped_impute import types as T
+    inp, res, L2, L3, r = TO._case_result()
+    k = r.moments['kinship_expected']
+    np.testing.assert_allclose(k['phi'], 0.5 * k['phi_layer3'] + 0.5 * k['phi_pairwise'],
+                               atol=1e-12)
+    assert r.params['moment_floor'] == 0.5
+    assert 'kinship_expected' in r.params['moment_tables_blended']
+    # layer 1's kinship of a listed pair is the posterior mean of the classes' kinships
+    kc = np.nan_to_num(T.kinship_array(res.codes), nan=0.0)
+    phi1 = res.post @ kc
+    d = res.data
+    want = {(min(a, b), max(a, b)): v for a, b, v in zip(d.row1.tolist(), d.row2.tolist(),
+                                                         phi1.tolist()) if a != b}
+    got = dict(zip(zip(k['row1'].tolist(), k['row2'].tolist()), k['phi_pairwise'].tolist()))
+    for key, v in want.items():
+        assert abs(got.get(key, 0.0) - v) < 1e-12 or abs(v) < 1e-6
+    r0 = O.assemble(res, L2, L3, individuals=inp.individuals, floor=0.0)
+    k0 = r0.moments['kinship_expected']
+    np.testing.assert_array_equal(k0['phi'], k0['phi_layer3'])
+    np.testing.assert_allclose(k0['phi_layer3'][k0['row1'] == k0['row2']], 0.5)
+    r1 = O.assemble(res, L2, L3, individuals=inp.individuals, floor=1.0)
+    k1 = r1.moments['kinship_expected']
+    off = k1['row1'] != k1['row2']
+    np.testing.assert_allclose(k1['phi'][off], k1['phi_pairwise'][off], atol=1e-12)
+    # the pedigree-only tables do not move with the floor
+    for name in ('couples', 'couple_relative', 'couple_couple', 'proband_couple'):
+        for c, v in r.moments[name].items():
+            np.testing.assert_array_equal(v, r0.moments[name][c])
+    with pytest.raises(ValueError):
+        O.assemble(res, L2, L3, individuals=inp.individuals, floor=1.5)
+    for rr in (r, r0, r1):
+        assert O.check_joint_psd(rr.for_fam_impute())['n_violations'] == 0
+
+
 # ---- R3 is the headline density measure -----------------------------------------------------
 
 def test_regime():

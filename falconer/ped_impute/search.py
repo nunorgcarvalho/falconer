@@ -153,8 +153,9 @@ $(1 - \varepsilon) P_3 + \varepsilon P_1$ with $P_3$ the pedigree marginal, $P_1
 layer-1 posterior and $\varepsilon$ = `DEFAULT_FLOOR` = 0.5 (`floor_posterior`,
 `Layer3.floored_post`), which guards against layer 3's overconfidence (windows of the dense
 driver most of all).  `Layer3.pairs_table` reports the floored value as `p` and keeps the
-unfloored marginal as `p_layer3`; `Layer3.post` stays unfloored.  The moment tables
-(`outputs`) are averages over the kept pedigrees and are not floored.
+unfloored marginal as `p_layer3`; `Layer3.post` stays unfloored.  The pairwise moment
+table `kinship_expected` (`outputs`) gets the same blend, $\varepsilon$ and all; the moment tables
+of latent couples are pedigree averages only.
 
 Public names: Layer3, BlockResult, Hypothesis, infer_pedigrees, search_block,
 enumerate_block, floor_posterior, DEFAULT_DELTA, DEFAULT_BEAM, DEFAULT_EPS_CAND,

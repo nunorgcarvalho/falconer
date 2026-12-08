@@ -22,10 +22,16 @@ genotyped one: the posterior conditions the joint table on her call where she is
 uses the joint where her call is missing, as `_snipar_lik.ParentPrior` does).  The relevant
 nodes are the ancestors of $Q$ and of the evidence (nothing else changes
 $\Pr(Q, D_{\rm rel})$: every other node is barren), restricted to the nodes within `degree` of
-a latent parent (`degree=None`: no restriction).  A node whose parent is cut off by the
-restriction treats that parent as unknown (an unrelated founder), so the restriction drops only
-relatedness through ancestors more distant than `degree`, which the evidence set already
-leaves out.  Two exact reductions follow: a latent founder with one child is summed out (the
+a latent parent (`degree=None`: no restriction).  A parent outside that set is kept as a
+founder (her own parents are not visited), so that her children stay full sibs; the
+restriction drops only relatedness through ancestors more distant than `degree` (background
+kinship, distant loops), which the evidence set already leaves out.  `ancestors` sets the
+restriction: 'degree' (default) as just described; 'all' the whole ancestry of $Q$ and the
+evidence; 'auto' checks the restricted subpedigree's implied kinships against
+`fam.kinship` and takes the whole ancestry where they differ (counted, `n_extended`).  On
+the HB-5 populations 'degree' was as well calibrated as 'all' and 'auto' and cheaper: the
+whole ancestry widens dense pedigrees past `max_width` (more fallback) for no measurable
+gain.  Two exact reductions follow: a latent founder with one child is summed out (the
 child's allele from her is then drawn at the allele frequency), repeatedly; and nodes not
 connected to $Q$ are dropped (a constant factor).  A couple whose evidence is not connected to
 $Q$ gets Hardy-Weinberg, as in snipar.
@@ -111,9 +117,13 @@ def _subpedigree(fam, q, ev, allowed):
     while stack:
         v = stack.pop()
         for p in (int(mo_g[v]), int(fa_g[v])):
-            if p >= 0 and p not in keep and (allowed is None or p in allowed):
+            if p >= 0 and p not in keep:
                 keep.add(p)
-                stack.append(p)
+                # a parent outside `allowed` is kept as a founder (her own parents are not
+                # visited), so that her children stay full sibs; with one child she is
+                # summed out below
+                if allowed is None or p in allowed:
+                    stack.append(p)
     nodes = np.array(sorted(keep), dtype=np.int64)
     n = nodes.size
     loc = {int(v): i for i, v in enumerate(nodes)}
@@ -161,6 +171,32 @@ def _subpedigree(fam, q, ev, allowed):
     new[idx] = np.arange(idx.size)
     remap = (lambda a: np.where(a >= 0, new[np.maximum(a, 0)], -1))
     return nodes[idx], remap(mo[idx]), remap(fa[idx]), obs[idx], new[qloc]
+
+
+def _complete(fam, sub, q, ev):
+    """Whether a subpedigree keeps every path of relatedness among the couple and the evidence:
+    the kinship it implies (Q and its evidence nodes, inbreeding included) equals the graph's,
+    and evidence it dropped is unrelated to what it kept.  A cut-off common ancestor always
+    shows up there, so a complete subpedigree gives the same prior as the whole ancestry."""
+    nodes, mo, fa, obs, _ = sub
+    n = nodes.size
+    K = np.zeros((n, n))
+    for i in np.argsort(fam.depth[nodes], kind='stable').tolist():
+        m, f = mo[i], fa[i]
+        row = 0.5 * ((K[m] if m >= 0 else 0.0) + (K[f] if f >= 0 else 0.0))
+        K[i, :] = row
+        K[:, i] = row
+        K[i, i] = 0.5 * (1.0 + (K[m, f] if (m >= 0 and f >= 0) else 0.0))
+    keep = np.flatnonzero(obs | np.isin(nodes, q))
+    S = nodes[keep]
+    a, b = np.repeat(S, S.size), np.tile(S, S.size)
+    if np.abs(fam.kinship(a, b) - K[np.ix_(keep, keep)].ravel()).max() > 1e-9:
+        return False
+    lost = np.setdiff1d(ev, nodes)
+    if lost.size:
+        if fam.kinship(np.repeat(lost, S.size), np.tile(S, lost.size)).max() > 1e-12:
+            return False
+    return True
 
 
 def _canonical(mo, fa, obs, qloc, palette):
@@ -422,7 +458,8 @@ class PeelPlan:
         return out, n_bad
 
 
-def peel_plan(fam, couples, *, degree=3, max_relatives=MAX_RELATIVES, max_width=MAX_WIDTH):
+def peel_plan(fam, couples, *, degree=3, max_relatives=MAX_RELATIVES, max_width=MAX_WIDTH,
+              ancestors='degree'):
     r"""The exact relatives' priors of `couples` (indices into `fam.couples()`): a `PeelPlan`.
 
     degree         evidence: genotyped relatives within this degree of a latent parent; the
@@ -431,6 +468,9 @@ def peel_plan(fam, couples, *, degree=3, max_relatives=MAX_RELATIVES, max_width=
     max_relatives  cap on the evidence set, as the Gaussian prior's (default 200)
     max_width      the widest elimination table, in variables (default 7); wider couples are
                    STATUS_FALLBACK (the caller gives them the Gaussian prior)
+    ancestors      the subpedigree's ancestry: 'degree' (default; nodes within `degree` of a
+                   latent parent), 'all' (the whole ancestry), or 'auto' ('degree', extended
+                   to the whole ancestry where its implied kinships differ from `fam.kinship`)
 
     Needs a pedigree: a FamilyGraph from `from_pedigree`, `from_parents`, `from_table` or
     `from_pairs` (whose latent nodes are pedigree nodes).  Moment tables (`from_structure`) and
@@ -441,6 +481,8 @@ def peel_plan(fam, couples, *, degree=3, max_relatives=MAX_RELATIVES, max_width=
                                   "prior='gauss'")
     if degree is not None and int(degree) < 1:
         raise ValueError('degree must be a positive integer or None')
+    if ancestors not in ('auto', 'degree', 'all'):
+        raise ValueError("ancestors must be 'auto', 'degree' or 'all'")
     if int(max_width) < 2:
         raise ValueError('max_width must be at least 2')
     couples = np.asarray(couples, dtype=np.int64).reshape(-1)
@@ -467,7 +509,7 @@ def peel_plan(fam, couples, *, degree=3, max_relatives=MAX_RELATIVES, max_width=
         for v in lat.tolist():
             nd = comp.nodes_of(int(comp.label[v]))
             near[v] = (nd[nd != v], None)
-    n_capped = 0
+    n_capped, n_extended = 0, 0
     palette, programs, members = {}, {}, {}
     for i in range(t):
         if status[i] == STATUS_GIVEN:
@@ -488,8 +530,14 @@ def peel_plan(fam, couples, *, degree=3, max_relatives=MAX_RELATIVES, max_width=
             ev = np.sort(ev[np.lexsort((ev, -sc))[:int(max_relatives)]])
         if not ev.size:
             continue
-        allowed = None if degree is None else set(allp.tolist())
+        allowed = None if (degree is None or ancestors == 'all') else set(allp.tolist())
         sub = _subpedigree(fam, q, ev, allowed)
+        if allowed is not None and ancestors == 'auto' and (
+                sub is None or not _complete(fam, sub, q, ev)):
+            # relatedness through ancestors beyond `degree` (loops, background kinship): the
+            # whole ancestry, as the Gaussian prior's kinship sees it
+            sub = _subpedigree(fam, q, ev, None)
+            n_extended += 1
         if sub is None:
             continue
         nodes, mo, fa, obs, qloc = sub
@@ -534,11 +582,13 @@ def peel_plan(fam, couples, *, degree=3, max_relatives=MAX_RELATIVES, max_width=
     pe = status == STATUS_PEEL
     wh = np.bincount(width[pe | (status == STATUS_FALLBACK)], minlength=1)
     diag = {'degree': None if degree is None else int(degree), 'max_width': int(max_width),
+            'ancestors': ancestors,
             'n_targets': int(t), 'n_peel': int(pe.sum()),
             'n_no_relatives': int(np.sum(status == STATUS_NONE)),
             'n_fallback': int(np.sum(status == STATUS_FALLBACK)),
             'n_both_given': int(np.sum(status == STATUS_GIVEN)),
             'n_shapes': len(groups), 'n_sets_capped': int(n_capped),
+            'n_extended': int(n_extended),
             'width': {int(w): int(c) for w, c in enumerate(wh) if c},
             'nodes_mean': float(n_nodes[pe].mean()) if pe.any() else 0.0,
             'evidence_mean': float(n_ev[pe].mean()) if pe.any() else 0.0}

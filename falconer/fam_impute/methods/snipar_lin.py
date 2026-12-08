@@ -48,6 +48,8 @@ Parameters (`snipar_lin:kappa=0.8,degree=3`):
                 kappa; missing calls exact).  Needs a pedigree (not moment tables or an
                 ensemble); couples wider than `max_width` keep the Gaussian prior
   max_width     prior='peel': the widest elimination table, in variables (default 7)
+  ancestors     prior='peel': the subpedigree's ancestry, 'degree' (default; nodes within
+                `degree` of a latent parent), 'all', or 'auto' (see `_peel`)
   phased, half_window, ibd_threshold, pcov   as `snipar`
 `mate_freqs` does not exist here: a one-parent family's missing parent gets her own prior.
 
@@ -116,7 +118,8 @@ class SniparLin(Snipar):
                    'form': (_choice('covariance', 'precision'), 'covariance'),
                    'max_relatives': (int, 200), 'missing': (_choice('exact', 'fill'), 'exact')})
     # the relatives' prior: the tempered Gaussian message, or exact peeling on a pedigree (HB-5)
-    params.update({'prior': (_choice('gauss', 'peel'), 'gauss'), 'max_width': (int, 7)})
+    params.update({'prior': (_choice('gauss', 'peel'), 'gauss'), 'max_width': (int, 7),
+                   'ancestors': (_choice('degree', 'auto', 'all'), 'degree')})
 
     # ---- the plan ----------------------------------------------------------------------------
 
@@ -138,7 +141,7 @@ class SniparLin(Snipar):
             from .._peel import peel_plan
             pp = peel_plan(ctx.fam, st.couple_ids, degree=None if deg is None else int(deg),
                            max_relatives=int(opt['max_relatives']),
-                           max_width=int(opt['max_width']))
+                           max_width=int(opt['max_width']), ancestors=opt['ancestors'])
             st.pp = pp
             # couples too wide to peel keep the Gaussian prior
             st.gauss_t = np.intersect1d(st.gauss_t, pp.fallback_t)

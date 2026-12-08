@@ -114,6 +114,11 @@ SHAPES = {
     # a first-cousin couple (a loop): an uncle's spouse and an aunt genotyped
     'cousin_couple': ([-1, -1, 0, 0, -1, 2, -1, 3, 5, 5], [-1, -1, 1, 1, -1, 4, -1, 6, 7, 7],
                       [0, 0, 0, 1, 1, 0, 0, 0, 1, 1], (5, 7)),
+    # two full-sib cousins through an aunt and her spouse; the spouse is no relative of the
+    # couple, so the degree restriction keeps him as a founder (dropping him would make the
+    # cousins half sibs)
+    'aunt_two_cousins': ([-1, -1, 0, 0, -1, 3, 3, -1, 2, 2], [-1, -1, 1, 1, -1, 4, 4, -1, 7, 7],
+                         [0, 0, 0, 0, 0, 1, 1, 0, 1, 1], (2, 7)),
     # an inbred mother (her parents are half sibs) and a genotyped grandchild through a latent
     # child of the couple
     'inbred_grandchild': ([-1, -1, -1, 1, 2, 3, -1, 5, 5, 5, -1, 9],
@@ -125,20 +130,23 @@ SHAPES = {
 def test_peel_equals_brute_force():
     """The exact prior equals enumeration of the whole pedigree, with 10% missing calls, at
     degree None and at the default degree 3 (nothing is cut on these pedigrees); its evidence
-    is the Gaussian prior's conditioning set without the genotyped parent."""
+    is the Gaussian prior's conditioning set without the genotyped parent.  The restriction
+    to `degree` is exact on these pedigrees (a spouse outside it stays a founder), so every
+    `ancestors` option agrees."""
     for name, (mo, fa, typed, cpl) in SHAPES.items():
         for seed in (0, 1):
             fam, g, p = pedigree(mo, fa, typed, seed=seed)
             cp = fam.couples()
             c = int(np.flatnonzero((cp.mother == cpl[0]) & (cp.father == cpl[1]))[0])
             G = g[np.flatnonzero(np.asarray(typed, dtype=bool))]
-            for deg in (None, 3):
-                pp = P.peel_plan(fam, [c], degree=deg, max_relatives=None)
+            for deg, anc in ((None, 'degree'), (3, 'degree'), (3, 'auto'), (3, 'all')):
+                pp = P.peel_plan(fam, [c], degree=deg, max_relatives=None, ancestors=anc)
                 assert pp.status[0] == P.STATUS_PEEL, (name, pp.diagnostics)
                 J, bad = pp.priors(G[pp.rows], 2 * p)
                 ref = brute(fam, c, pp.ev_nodes.tolist(), g, p)
                 assert bad == 0
-                assert np.abs(J[0] - ref).max() < 1e-12, (name, seed, deg)
+                assert np.abs(J[0] - ref).max() < 1e-12, (name, seed, deg, anc)
+                assert pp.diagnostics['n_extended'] == 0
                 assert cpl[0] not in pp.ev_nodes and cpl[1] not in pp.ev_nodes
     # the loop is wider than a tree
     fam, g, p = pedigree(*SHAPES['cousin_couple'][:3])

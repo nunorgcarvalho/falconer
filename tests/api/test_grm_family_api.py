@@ -122,7 +122,8 @@ def test_rdr_parent_forms():
 def test_rdr_cross_identity_vs_general():
     """The default cross term, (Zo+Zp)'(Zo+Zp) - Zo'Zo - Zp'Zp, against the general products
     (cross_exact=True): same o and p matrices bit for bit up to accumulation order, and the
-    cross matrix within single-precision rounding, 2e-6 of its scale (max abs entry; never
+    cross matrix within single-precision rounding, 2e-6 of the scale of the three matrices (max
+    abs entry over them; the cross matrix alone can be near zero for unrelated sets; never
     elementwise relative, since entries near zero have no relative accuracy).  Small blocks
     make several accumulation steps; the second comparison is on a larger simulated set."""
     d = families()
@@ -134,9 +135,9 @@ def test_rdr_cross_identity_vs_general():
         kw = dict(parental_sum=(P[mo] + P[fa]) if nm == 'families' else Gb, block_snps=64)
         A = grm.rdr(*args, **kw)
         B = grm.rdr(*args, cross_exact=True, **kw)
+        scale = max(np.max(np.abs(dense(B, k))) for k in range(3))     # the matrices' own scale
         for k in range(3):
             X, Y = dense(A, k), dense(B, k)
-            scale = np.max(np.abs(Y))
             rel = np.max(np.abs(X - Y)) / scale
             assert rel < 2e-6, '%s %s: max abs diff / max abs entry = %.3g' % (nm, A.names[k], rel)
         for k in (0, 1):      # o and p do not involve the identity: identical

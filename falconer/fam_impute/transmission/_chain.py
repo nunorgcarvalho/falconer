@@ -44,9 +44,11 @@ needs a restart is not penalized for the contradiction).
 **Limits (D-0079 with 4.5.2).**  The live states after pruning are bounded by `max_live`, and
 the search steps (candidate states tested against an observation: enumeration at the root,
 closures, breakpoint successors) by `max_steps`; reaching either raises `LimitExceeded`, and the
-caller falls back (degree cap 2).  **Restart (3.4):** when no compatible state is reached at a
-breakpoint, the chain restarts there from the stationary law on the new compatible set and the
-event is counted.
+caller falls back (degree cap 2).  Steps are **algorithm steps** (D-0110): the work the plain
+algorithm would do, whatever is replayed or skipped (`_states` module notes), so a limit stops
+the chain at the same point in every implementation.  **Restart (3.4):** when no compatible
+state is reached at a breakpoint, the chain restarts there from the stationary law on the new
+compatible set and the event is counted.
 
 **Label evidence (3.3).**  `origin_prior` is a likelihood at the chromosome's start and
 `origin_evidence` at its records' midpoints, on "haplotype 1 is truly maternal"
@@ -91,7 +93,7 @@ class ChainOptions:
     """Options of the chain (module notes).
 
     max_live    live states per site after pruning (D-0079's limit)
-    max_steps   search steps per chromosome
+    max_steps   search steps per chromosome (algorithm steps, module notes)
     prune       per step, the lightest states whose total normalized weight is at most this
                 are dropped (0: exact)
     n_start     candidate root intervals (the most active segments)
@@ -659,14 +661,21 @@ class _Runner:
         cand = (src[:, None, :] ^ sp.event_masks[act][None, :, :]).reshape(-1, sp.nbytes)
         w = lam.reshape(-1)
         si = np.repeat(np.arange(src.shape[0]), act.size)
+        ev = np.tile(act, src.shape[0])
         keep = w > 0
-        cand, w, si = cand[keep], w[keep], si[keep]
+        cand, w, si, ev = cand[keep], w[keep], si[keep], ev[keep]
+        codes = self.track.codes[j_next]
         if self.has_links and sp.lazy:
-            cand, w, si = self._composite(cand, w, si, np.repeat(act[None, :], src.shape[0],
-                                                                 axis=0).reshape(-1)[keep])
-        U, inv = sp.unique(cand)
-        self._count(U.shape[0])
-        ok = sp.consistent(U, self.track.codes[j_next])
+            cand, w, si = self._composite(cand, w, si, ev)
+            U, inv = sp.unique(cand)
+            self._count(U.shape[0])
+            ok = sp.consistent(U, codes)
+        else:
+            # single-event moves from live states that match this interval's codes
+            U, first, inv = sp.unique(cand, return_index=True)
+            self._count(U.shape[0])
+            ok = sp.consistent_moves(src, si[first], U, ev[first], codes,
+                                     prev=self.track.codes[int(self.itv[k])])
         if not ok.any():
             return None
         newi = np.cumsum(ok) - 1

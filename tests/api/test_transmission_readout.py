@@ -353,6 +353,252 @@ def _ibd_dict_nodes(d, kid_ids, gid):
         out[(a, b)] = [[k, k, int(cnt[k])] for k in range(cnt.size)]
     return out
 
+
+# ---- brute force over class values ---------------------------------------------------------------
+
+def _brute_read(keys, W, ids, G, f, haps, eps, eta, side_post, couple, probands, targets):
+    """The readout by enumerating every assignment of class values of every configuration,
+    with each call's probability written generatively (a swap with its probability, then the
+    call: the truth with 1 - eps, another genotype with eps / 2 and a uniform orientation)."""
+    W = np.asarray(W.todense()) if sps.issparse(W) else np.asarray(W)
+    m = G.shape[1]
+    row = {p: i for i, p in enumerate(ids)}
+    out = {k: np.full(m, np.nan) for k in ('S', 'VS', 'M', 'F', 'cov')}
+    al = {c: {q: np.full(m, np.nan) for q in ('tm', 'um', 'tf', 'uf')} for c in probands}
+    tgv = {t: np.full(m, np.nan) for t in targets}
+    structs = [parse_config(k) for k in keys]
+
+    def call_prob(pid, kind, xa, xb, k):
+        g = G[row[pid], k]
+        if not np.isfinite(g):
+            return np.ones_like(xa, dtype=float)
+        h = None if haps is None or kind == 'u' else haps[row[pid], k]
+        if kind == 'u' or h is None or not np.isfinite(h).all():
+            return np.where(xa + xb == g, 1 - eps, eps / 2)
+        e = eta.get(pid, 0.0)
+        if kind == 'l':
+            r = e
+        else:
+            q = side_post[pid][k]
+            r = 1 - (q * (1 - e) + (1 - q) * e)
+        tot = 0.0
+        for swap, ps in ((0, 1 - r), (1, r)):
+            y1, y2 = (xb, xa) if swap else (xa, xb)
+            same_g = (y1 + y2) == g
+            if h[0] != h[1]:
+                pr = np.where(same_g, np.where((y1 == h[0]) & (y2 == h[1]), 1 - eps, 0.0),
+                              eps / 4)
+            else:
+                pr = np.where(same_g, 1 - eps, eps / 2)
+            tot = tot + ps * pr
+        return tot
+    for k in range(m):
+        acc = {}
+        Ztot = 0.0
+        for c, cs in enumerate(structs):
+            if W[k, c] <= 0:
+                continue
+            V = (np.arange(2 ** cs.n)[:, None] >> np.arange(cs.n)[None, :]) & 1
+            w = np.prod(np.where(V == 1, f[k], 1 - f[k]), axis=1)
+            for pid, (kind, a, b) in cs.obs.items():
+                w = w * call_prob(pid, kind, V[:, a], V[:, b], k)
+            z = w.sum()
+            Ztot += W[k, c] * z
+            if z == 0:
+                continue
+            pw = W[k, c] * w
+
+            def gv(p):
+                cl = cs.targets[p] if p in cs.targets else cs.obs[p][1:]
+                return V[:, cl[0]] + V[:, cl[1]]
+            gm, gf = gv(couple[0]), gv(couple[1])
+            for nm, v in (('S', gm + gf), ('S2', (gm + gf) ** 2), ('M', gm), ('F', gf),
+                          ('MF', gm * gf), ('M2', gm * gm), ('F2', gf * gf)):
+                acc[nm] = acc.get(nm, 0.0) + (pw * v).sum()
+            for t in targets:
+                acc['t:' + t] = acc.get('t:' + t, 0.0) + (pw * gv(t)).sum()
+            for ch in probands:
+                quads = _transmission(cs, ch, couple[0], couple[1])
+                for j, q in enumerate(('tm', 'um', 'tf', 'uf')):
+                    v = sum(V[:, qd[j]] for qd in quads) / len(quads)
+                    acc[q + ch] = acc.get(q + ch, 0.0) + (pw * v).sum()
+        if Ztot <= 0:
+            continue
+        E = {kk: v / Ztot for kk, v in acc.items()}
+        out['S'][k], out['M'][k], out['F'][k] = E['S'], E['M'], E['F']
+        out['VS'][k] = E['S2'] - E['S'] ** 2
+        out['cov'][k] = E['MF'] - E['M'] * E['F']
+        for t in targets:
+            tgv[t][k] = E['t:' + t]
+        for ch in probands:
+            for q in ('tm', 'um', 'tf', 'uf'):
+                al[ch][q][k] = E[q + ch]
+    return out, al, tgv
+
+
+def test_brute_force_readout():
+    """Every readout quantity equals enumeration of all class values, on stage B's output for
+    the prototype's families at the three data levels, with a 1% error rate, 10% missing calls,
+    a phase site error, a latent grandparent as an extra target, and a side-coded person."""
+    cases = [(dict(nkids=2, mat='aunt', pat='aunt'), 'unphased', ()),
+             (dict(nkids=2, mat='aunt', pat='aunt'), 'phased', ()),
+             (dict(nkids=2, mat='gp'), 'origin', ()),
+             (dict(nkids=2, mat='gp1'), 'phased', ('gf',)),
+             (dict(nkids=3, mat='aunt'), 'unphased', ()),
+             (dict(nkids=1, mat='aunt', father_geno=True), 'phased', ())]
+    for kw, level, extra in cases:
+        P0, _ = proto(**kw)
+        ext = [1] if extra else ()                      # the maternal grandfather (latent)
+        d = family(kw, level=level, m=40, seed=3, miss=0.1, extra_targets=ext)
+        eta = {p: 0.05 for p in d['ids']} if level != 'unphased' else {}
+        tg = sorted({m[1] for key in d['ct'].keys for cls in key for m in cls
+                     if m[0] == 'target'})
+        r = _read(d, error=0.01, site_error=eta or 0.0, targets=tg, keep_calls=False)
+        W, spost, _ = chrom_weights(d['ct'], d['x'])
+        out, al, tgv = _brute_read(d['ct'].keys, W, d['ids'], d['G'], d['f'], d['haps'], 0.01,
+                                   eta, spost, (d['mother'], d['father']), d['kids'], tg)
+        assert (r.status == 0).all()
+        for mine, ref in ((r.par_sum, out['S']), (r.par_var, out['VS']), (r.mother, out['M']),
+                          (r.father, out['F']), (r.cov, out['cov'])):
+            assert np.abs(mine - ref).max() < 1e-10, (kw, level)
+        for t in tg:
+            assert np.abs(r.genotype[t][0] - tgv[t]).max() < 1e-10, (kw, level, t)
+        for ch in d['kids']:
+            for q, nm in (('tm', 'mother_transmitted'), ('um', 'mother_untransmitted'),
+                          ('tf', 'father_transmitted'), ('uf', 'father_untransmitted')):
+                assert np.abs(r.alleles[ch][nm] - al[ch][q]).max() < 1e-10, (kw, level, q)
+        if extra:
+            assert len(tg) == 3
+    # a side-coded person: a phased niece who shares nothing with her aunt
+    P, tg = proto(nkids=1, mat='aunt', lab=True)
+    n = len(P.mo)
+    cp = compiled(P, tg, True)
+    gid = ['n%d' % v for v in range(n)]
+    ids_obs = [gid[int(cp.nodes[v])] for v in cp.observed.tolist()]
+    lm = LabelModel.preset('phased', ids_obs)
+    child = [gid[v] for v in range(n) if P.gen[v] and P.mo[v] in tg][0]
+    lm.origin_evidence.append((child, '1', 10.0, 30.0, 0.8))
+    ct = trace_pedigree(cp, gid, tc._EmptySegs(), SexMaps.uniform({'1': 100.0}, 1.6), lm)['1']
+    assert child in ct.side_coded
+    rng = np.random.default_rng(5)
+    m = 60
+    x = np.sort(rng.uniform(0, 100, m))
+    haps = (rng.random((len(ids_obs), m, 2)) < 0.4).astype(float)
+    G = haps.sum(-1)
+    f = rng.uniform(0.1, 0.5, m)
+    M = gid[P.mo[[v for v in range(n) if gid[v] == child][0]]]
+    Fa = gid[P.fa[[v for v in range(n) if gid[v] == child][0]]]
+    r = read_chrom(ct, x, ids_obs, G, f, haps=haps, error=0.02, site_error={child: 0.1},
+                   couple=(M, Fa), probands=[child])
+    W, spost, _ = chrom_weights(ct, x)
+    assert np.abs(spost[child] - 0.5).max() > 0.2       # the evidence moves it
+    out, al, _ = _brute_read(ct.keys, W, ids_obs, G, f, haps, 0.02, {child: 0.1}, spost,
+                             (M, Fa), [child], [])
+    assert np.abs(r.par_sum - out['S']).max() < 1e-10
+    assert np.abs(r.alleles[child]['mother_transmitted'] - al[child]['tm']).max() < 1e-10
+    # side known: the niece's maternal allele is the transmitted one, read with her label
+    assert all(parse_config(k).obs[child][0] == 's' for k in ct.keys)
+
+
+# ---- per-allele output, calibration, error rate ---------------------------------------------------
+
+def test_alleles_and_calibration():
+    """Each parent's two alleles sum to her margin, the two transmitted ones to the proband's
+    genotype; the parental sum, the margins and the alleles are calibrated against the truth
+    (realized squared error over the posterior variance near 1) at the three data levels.  With
+    parents' alleles mostly pinned, a margin's variance sits in a few spans per family, so the
+    ratio is pooled over 150 families."""
+    for kw, level in ((dict(nkids=2, mat='aunt', pat='aunt'), 'unphased'),
+                      (dict(nkids=2, mat='aunt', pat='aunt'), 'phased'),
+                      (dict(nkids=1, mat='aunt', father_geno=True), 'origin')):
+        num = {}
+        den = {}
+        for seed in range(150):
+            d = family(kw, level=level, m=300, seed=10 + seed, L=150.0, ratio=1.6)
+            kid = d['kids'][0]
+            r = _read(d, error=0.0, persons=[kid])
+            a = r.alleles[kid]
+            assert np.abs(a['mother_transmitted'] + a['mother_untransmitted'] - r.mother).max() < 1e-9
+            if d['father'] not in d['ids']:
+                assert np.abs(a['father_transmitted'] + a['father_untransmitted']
+                              - r.father).max() < 1e-9
+            gk = d['G'][d['ids'].index(kid)]
+            assert np.abs(a['mother_transmitted'] + a['father_transmitted'] - gk).max() < 1e-9
+            # truth
+            comp, cm, val = d['comp'], d['cm'], d['val']
+            ix = np.arange(cm.shape[0])
+            ck = comp[int(kid[1:])]
+            cmo = comp[int(d['mother'][1:])]
+            mat = cm[:, ck, 0]
+            mo_ids = cm[:, cmo, :]
+            unt = np.where(mo_ids[:, 0] == mat, mo_ids[:, 1], mo_ids[:, 0])
+            truth = dict(S=d['true_g'][d['mother']] + d['true_g'][d['father']],
+                         M=d['true_g'][d['mother']], tm=val[ix, mat], um=val[ix, unt])
+            est = dict(S=(r.par_sum, r.par_var), M=(r.mother, r.mother_var),
+                       tm=(a['mother_transmitted'],
+                           a['mother_transmitted'] * (1 - a['mother_transmitted'])),
+                       um=(a['mother_untransmitted'],
+                           a['mother_untransmitted'] * (1 - a['mother_untransmitted'])))
+            for q in truth:
+                e, v = est[q]
+                num[q] = num.get(q, 0.0) + ((truth[q] - e) ** 2).sum()
+                den[q] = den.get(q, 0.0) + v.sum()
+        for q in num:
+            if den[q] < 1.0:                     # known exactly (a phased proband's alleles)
+                assert num[q] < 1e-6, (kw, level, q)
+                continue
+            assert 0.85 < num[q] / den[q] < 1.15, (kw, level, q, num[q] / den[q])
+
+
+def test_error_rate_replaces_impossible_cells():
+    """A Mendelian-inconsistent call: impossible with error rate 0 (status 2, NaN), a value
+    with a positive rate; the error rate changes consistent cells only slightly."""
+    d = family(dict(nkids=2), m=200, seed=2)
+    G = d['G'].copy()
+    j = d['ids'].index(d['kids'][0])
+    k2 = d['ids'].index(d['kids'][1])
+    # two IBD2 sibs with different genotypes are impossible; find IBD2 SNPs from the truth
+    A = d['cm'][:, d['comp'][int(d['kids'][0][1:])], :]
+    B = d['cm'][:, d['comp'][int(d['kids'][1][1:])], :]
+    ibd2 = (A == B).all(1) | (A == B[:, ::-1]).all(1)
+    assert ibd2.any()
+    G[k2, ibd2] = (G[j, ibd2] + 1) % 3
+    r0 = read_chrom(d['ct'], d['x'], d['ids'], G, d['f'], error=0.0,
+                    couple=(d['mother'], d['father']))
+    r1 = read_chrom(d['ct'], d['x'], d['ids'], G, d['f'], error=1e-3,
+                    couple=(d['mother'], d['father']))
+    assert (r0.status[ibd2] == 2).all() and np.isnan(r0.par_sum[ibd2]).all()
+    assert (r1.status == 0).all() and np.isfinite(r1.par_sum).all()
+    assert r0.diagnostics['impossible_cells'] == int(ibd2.sum())
+    rc0 = _read(d, error=0.0)
+    rc1 = _read(d, error=1e-3)
+    assert np.abs(rc0.par_sum - rc1.par_sum).max() < 0.02
+
+
+def test_interpolation_and_gaps():
+    """Site weights are linear between the sites of an interval; a SNP in no interval has no
+    configuration (status 1)."""
+    d = family(dict(nkids=2, mat='aunt'), m=50, seed=4)
+    ct = d['ct']
+    W, _, itv = chrom_weights(ct, ct.pos)
+    for k in range(ct.pos.size):
+        ix, w = ct.configs[k]
+        row = np.asarray(W[k].todense()).ravel()
+        if itv[k] == ct.interval[k]:
+            assert np.allclose(row[ix], w) and np.isclose(row.sum(), w.sum())
+    mid = 0.5 * (ct.pos[:-1] + ct.pos[1:])
+    same = ct.interval[:-1] == ct.interval[1:]
+    W2, _, _ = chrom_weights(ct, mid[same])
+    for q, k in enumerate(np.flatnonzero(same)):
+        ref = np.zeros(len(ct.keys))
+        for kk in (k, k + 1):
+            ix, w = ct.configs[kk]
+            ref[ix] += 0.5 * w
+        assert np.allclose(np.asarray(W2[q].todense()).ravel(), ref)
+    r = read_chrom(ct, np.array([-5.0, 50.0, 1e4]), d['ids'], d['G'][:, :3], d['f'][:3],
+                   couple=(d['mother'], d['father']))
+    assert list(r.status) == [1, 0, 1] and np.isnan(r.par_sum[[0, 2]]).all()
+
 if __name__ == '__main__':
     for nm, fn in sorted(globals().items()):
         if nm.startswith('test_') and callable(fn):

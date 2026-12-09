@@ -59,15 +59,16 @@ the pedigree) come out tied up to that noise, and the lightest-first cut used to
 such a group, dropping the part that the noise happened to sort first.  So the sorted normalized
 weights are split into **tie groups** (a neighbor at most `_TIE_RTOL` times the larger weight
 plus `_TIE_ATOL` above the previous one joins its group), and inside a group the states are
-ordered by index, which is their state key (live sets are sorted), not by weight; the cut is
-then the usual one, the lightest states in that order whose cumulative weight is at most
-`prune`.  Bit-equal ties were already ordered by index, so the result changes only where the
-cut fell inside a group of weights tied up to noise but not bit-equal.  The tolerances sit
-about 10 to 20 times above the noise measured between Xeon E5-2683 v4 and Xeon 8468 nodes (at
-most about 1e-16 absolute on weights below 1e-6, 2e-15 near 1) and below the gaps between
-weights that differ for a reason.  The cumulative weight at the cut was never within 1e-4
-(relative) of `prune` on the phase-B benches, so the threshold itself needs no tolerance.  The
-lumped chain's finite-state projection breaks ties the same way when it adds the heaviest
+ordered by index, not by weight (a live set's order is CPU-independent: sorted by state key in
+the exact chain, class order in the lumped chain); the cut is then the usual one, the lightest
+states in that order whose cumulative weight is at most `prune`.  Bit-equal ties were already
+ordered by index, so the result changes only where the cut fell inside a group of weights tied
+up to noise but not bit-equal.  The tolerances sit at least 40 times above the noise measured
+between Xeon E5-2683 v4 and Xeon 8468 nodes (at most about 5e-16 absolute on weights below
+1e-4, 1e-14 near 1) and below the gaps between weights that differ for a reason.  The
+cumulative weight at the cut was never within 1e-5 (relative) of `prune` on the phase-B
+benches, about 1e5 times the noise of that sum, so the threshold itself needs no tolerance.
+The lumped chain's finite-state projection breaks ties the same way when it adds the heaviest
 absorbing class.  (Decisions with `prune=0`, which keep the states of positive weight, are not
 made robust: there a weight that is zero up to noise can survive on one CPU only.)
 
@@ -119,7 +120,7 @@ __all__ = ['ChainOptions', 'ChainSpec', 'ChainResult', 'run_chain', 'prepare_tra
 # tie tolerance of pruning (module notes, "CPU-robust pruning"): two normalized weights are
 # tied when they differ by at most _TIE_RTOL times the larger plus _TIE_ATOL
 _TIE_RTOL = 1e-11
-_TIE_ATOL = 1e-15
+_TIE_ATOL = 1e-13
 
 
 class ChainError(Exception):
@@ -854,7 +855,7 @@ class _Runner:
         o = np.argsort(a, kind='stable')
         s = a[o]
         # tie groups (module notes, "CPU-robust pruning"): sorted neighbors closer than the
-        # tie tolerance are one group; inside a group the states go in index (state key) order
+        # tie tolerance are one group; inside a group the states go in index order
         grp = np.r_[0, np.cumsum(np.diff(s) > _TIE_RTOL * s[1:] + _TIE_ATOL)]
         o = o[np.lexsort((o, grp))]
         c = np.cumsum(a[o])

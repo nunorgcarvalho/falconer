@@ -255,6 +255,30 @@ def test_k_by_cross_validation():
     assert m0.n_pcs == 0            # no structure: the pooled mean wins
 
 
+def test_cv_held_out_genotype_not_in_its_own_score():
+    # Unrelated people, no structure, few variants, PCs computed here.  With the full projection
+    # a held-out genotype enters its own prediction through its score (a gain of about K / m per
+    # added PC); the leave-out projection removes it, and K = 0 wins.
+    s = demes(150, 4, 1, 200, 1e-4, seed=3)
+    G, fit = s['G'], s['out']
+    src = pcf._as_geno(G)
+
+    def full(tr, va, k):
+        return pcf._pc_scores(src, tr, k, va, 1, 0)
+
+    def leaky(tr, va, k):
+        return full(tr, va, k)[:2] + (None,)
+
+    args = (src, np.arange(200), fit, 10, 'fill', True, 0.2, 20000, 0, 1)
+    k1, c1, i1 = pcf._cv_choose(*args, full, None)
+    k0, c0, i0 = pcf._cv_choose(*args, leaky, None)
+    assert k0 == 10 and c0[10] < 0.97, c0            # the leak rewards every PC
+    assert k1 == 0 and c1[1:].min() > 0.995, c1
+    assert i1['groups'] == 20 and i0['groups'] == 0 and i1['n_val'] == 30
+    m = fi.MeanModel.pc(G, np.arange(200), graph_of(s), unrelated=fit, max_pcs=10)
+    assert m.n_pcs == 0 and m.diagnostics['cv_info']['groups'] == 20
+
+
 # ---- the shrunk latent-parent ancestry model --------------------------------------------------------
 
 def test_ancestry_formulas_monte_carlo():

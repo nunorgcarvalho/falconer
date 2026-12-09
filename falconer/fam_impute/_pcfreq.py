@@ -35,8 +35,10 @@ What it does
    PCs come from the training part, the held-out part is *projected* (as everyone else will be),
    and K in 0 .. max_pcs minimizing the held-out squared error of the shrunk predictions,
    weighted by 1 / (pbar (1 - pbar)) (the R^2 of standardized genotypes, averaged over
-   variants; `cv_sites` variants), is used.  K = 0 is the pooled mean.  Cross-validation uses
-   the same missing-data handling as the fit.
+   variants; `cv_sites` variants), is used.  K = 0 is the pooled mean.  Each group of evaluated
+   variants is predicted from held-out scores projected without that group, so a held-out
+   genotype never enters its own prediction through its score (`_cv_choose`).  Cross-validation
+   uses the same missing-data handling as the fit.
 5. **A missing parent's ancestry (shrunk latent-parent model, review S3).**  Per PC, scores
    a_m, a_f of a couple have mean mu, variance V and correlation r, and a child's score is
    a_o = (a_m + a_f) / 2 + e with Var(e) = s2 (segregation plus projection noise).  A latent
@@ -331,45 +333,91 @@ def _fit_block(G, D, K, mode, shrink):
     return C, np.where(bad, np.nan, pbar), r2, lam, n_eff
 
 
+_CV_GROUPS = 20                 # variant groups of the cross-validation's leave-out projection
+
+
 def _cv_choose(src, sites, fit_rows, max_k, mode, shrink, cv_fraction, cv_sites, seed,
-               nt, scores_fn, log):
+               nt, scores_fn, log, groups=_CV_GROUPS):
     """K in 0..max_k minimizing the held-out weighted squared error.  `scores_fn(train, val,
-    k)` -> (scores of train, scores of val)."""
+    k)` -> (scores of train, scores of val, projector or None).
+
+    A held-out person's projected score is a sum over every variant, the evaluated one
+    included, so with the full projection the prediction of a held-out genotype would read that
+    genotype back through its own score: a leak of about K / m of the variance that rewards every
+    added PC whatever it captures (with few variants it dominates the curve).  With a projector
+    (PCs computed here) the evaluated variants are split into `groups` contiguous groups, and
+    each group is predicted from held-out scores projected without it: its share of each score
+    removed, and the rest rescaled by 1 / (1 - the group's squared loading weight), so that the
+    ancestry part of the score keeps its scale.  Given PCs carry whatever leak they have.
+
+    Returns (K, criterion by K, diagnostics: the held-out count, the variant groups, and the
+    standard error of each K's criterion minus the minimum's, paired over held-out people)."""
     rng = np.random.default_rng(seed)
     n_f = fit_rows.size
     perm = rng.permutation(n_f)
     n_val = int(min(max(2, round(cv_fraction * n_f)), n_f - _MIN_FIT))
     val = np.sort(fit_rows[perm[:n_val]])
     tr = np.sort(fit_rows[perm[n_val:]])
-    S_tr, S_va = scores_fn(tr, val, max_k)
+    S_tr, S_va, proj = scores_fn(tr, val, max_k)
     m_s = sites.size
     cs = sites if m_s <= cv_sites else sites[np.sort(rng.choice(m_s, int(cv_sites), replace=False))]
     ones_t, ones_v = np.ones((tr.size, 1)), np.ones((val.size, 1))
-    Dt, Dv = np.hstack([ones_t, S_tr]), np.hstack([ones_v, S_va])
+    Dt = np.hstack([ones_t, S_tr])
     w = int(max(16, min(4096, _FIT_BYTES // (8 * (tr.size + val.size)))))
-    sse = np.zeros(max_k + 1)
+    sse = np.zeros((max_k + 1, val.size))
     gtr = np.empty((w, tr.size), dtype=np.float32)
     gva = np.empty((w, val.size), dtype=np.float32)
-    for lo in range(0, cs.size, w):
-        cols = cs[lo:lo + w]
-        b = cols.size
-        _decode_nan(src, tr, cols, gtr[:b], nt)
-        _decode_nan(src, val, cols, gva[:b], nt)
-        yv = gva[:b].astype(np.float64) * 0.5
-        cv_called = ~np.isnan(yv)
-        yv = np.where(cv_called, yv, 0.0)
-        for K in range(max_k + 1):
-            C, pbar, _, _, _ = _fit_block(gtr[:b], Dt[:, :K + 1], K, mode, shrink)
-            pred = C @ Dv[:, :K + 1].T
-            wt = np.where(np.isfinite(pbar) & (pbar > 0) & (pbar < 1),
-                          1.0 / (np.where(np.isfinite(pbar), pbar * (1 - pbar), 1.0) + 1e-12), 0.0)
-            sse[K] += float(((((yv - pred) ** 2) * cv_called).sum(axis=1) * wt).sum())
-    crit = sse / sse[0] if sse[0] > 0 else np.ones_like(sse)
-    k_best = int(np.argmin(crit))
+    if proj is None:
+        bounds = [(0, cs.size)]
+    else:
+        g = int(max(2, min(groups, cs.size)))
+        e = np.linspace(0, cs.size, g + 1).round().astype(np.int64)
+        bounds = [(a, b) for a, b in zip(e[:-1], e[1:]) if b > a]
+        zva = np.empty((w, val.size), dtype=np.float32)
+        Lw = proj.load.astype(np.float64) ** 2 * proj.m_poly     # squared unit-norm loadings
+    for ga, gb in bounds:
+        gcols = cs[ga:gb]
+        if proj is None:
+            Dv = np.hstack([ones_v, S_va])
+        else:
+            own = np.zeros_like(S_va)
+            for lo in range(0, gcols.size, w):
+                cols = gcols[lo:lo + w]
+                b = cols.size
+                src.decode(val, cols, _std_luts(src, proj.mu[cols], proj.inv[cols]), zva[:b], nt)
+                own += (zva[:b].T @ proj.load[cols]).astype(np.float64)
+            keep = 1.0 - Lw[gcols].sum(axis=0)
+            Dv = np.hstack([ones_v, (S_va - own) / np.maximum(keep, 1e-3)])
+        for lo in range(0, gcols.size, w):
+            cols = gcols[lo:lo + w]
+            b = cols.size
+            _decode_nan(src, tr, cols, gtr[:b], nt)
+            _decode_nan(src, val, cols, gva[:b], nt)
+            yv = gva[:b].astype(np.float64) * 0.5
+            cv_called = ~np.isnan(yv)
+            yv = np.where(cv_called, yv, 0.0)
+            for K in range(max_k + 1):
+                C, pbar, _, _, _ = _fit_block(gtr[:b], Dt[:, :K + 1], K, mode, shrink)
+                pred = C @ Dv[:, :K + 1].T
+                wt = np.where(np.isfinite(pbar) & (pbar > 0) & (pbar < 1),
+                              1.0 / (np.where(np.isfinite(pbar), pbar * (1 - pbar), 1.0) + 1e-12),
+                              0.0)
+                sse[K] += ((yv - pred) ** 2 * cv_called * wt[:, None]).sum(axis=0)
+    tot = sse.sum(axis=1)
+    if tot[0] > 0:
+        crit = tot / tot[0]
+        k_min = int(np.argmin(crit))
+        d = (sse - sse[k_min]) / tot[0] * val.size        # per person, on the criterion's scale
+        se = d.std(axis=1, ddof=1) / np.sqrt(val.size) if val.size > 1 else np.zeros(max_k + 1)
+    else:
+        crit, k_min, se = np.ones(max_k + 1), 0, np.zeros(max_k + 1)
     if log:
-        log('PC mean: held-out error by K (relative to K=0): %s -> K=%d'
-            % (' '.join('%d:%.4f' % (k, c) for k, c in enumerate(crit)), k_best))
-    return k_best, crit
+        log('PC mean: held-out error by K (relative to K=0%s): %s -> K=%d'
+            % ('' if proj is None else ', leave-out projection in %d variant groups' % len(bounds),
+               ' '.join('%d:%.4f' % (k, c) for k, c in enumerate(crit)), k_min))
+    info = {'se': {int(k): float(v) for k, v in enumerate(se)},
+            'n_val': int(val.size), 'groups': 0 if proj is None else len(bounds)}
+    return k_min, crit, info
 
 
 # ---- the shrunk latent-parent ancestry model ------------------------------------------------
@@ -661,14 +709,14 @@ class PCMeanModel(MeanModel):
             else:
                 if pcs is not None:
                     def scores_fn(tr, va, k):
-                        return pcs[tr, :k], pcs[va, :k]
+                        return pcs[tr, :k], pcs[va, :k], None
                 else:
                     def scores_fn(tr, va, k):
-                        s_tr, s_va, _ = _pc_scores(src, tr, k, va, nt, seed)
-                        return s_tr, s_va
-                K, crit = _cv_choose(src, sites, fit_rows, kmax, missing, shrink,
-                                     cv_fraction, cv_sites, seed, nt, scores_fn, log)
+                        return _pc_scores(src, tr, k, va, nt, seed)
+                K, crit, cvi = _cv_choose(src, sites, fit_rows, kmax, missing, shrink,
+                                          cv_fraction, cv_sites, seed, nt, scores_fn, log)
                 diag['cv'] = {int(k): float(c) for k, c in enumerate(crit)}
+                diag['cv_info'] = cvi
             diag['n_pcs_source'] = 'cross-validation'
         diag['n_pcs'] = K
 

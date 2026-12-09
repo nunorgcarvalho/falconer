@@ -134,7 +134,7 @@ def run(pop_key, size, seed, preset, n_couples, error, links, budget):
             t_c = time.time() - t1
             # comparator on this chromosome: genotype rows of the plan
             gall = Gch[ch_i]
-            J, _ = pp.priors(gall[node_of_row[pp.rows]], 2 * f)
+            J, _ = pp.priors(gall[node_of_row[pp.rows]], 2 * f, targets=[0])
             par = [v for v in (M, F) if gen[v]]
             rws = [str(k) for k in kids] + [str(v) for v in par]
             loc = {s: i for i, s in enumerate(rws)}

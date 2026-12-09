@@ -29,6 +29,12 @@ TM-2, stage B: the chain over transmission states (design 4.5.2):
     transmission map of a couple at degree cap 3 with fallback to 2 per chromosome (D-0086) or
     per couple, or an over-limit status instead of a fallback.
 
+TM-2b, the chain over copy configurations (`_lumped`, design 4.5.3, D-0106):
+  * `run_chain(..., chain='lumped')`: the same chain with the states of each copy
+    configuration lumped into one class; `trace_couple` runs it on a chromosome where the
+    exact chain reaches a limit, before the fallback to cap 2 (`lumped=True`).  Its log Z is
+    not for comparing pedigrees; `trace_pedigree` stays on the exact chain unless asked.
+
 TM-3, stage C: the per-SNP readout (`_readout`; design 4.1, 3.3, 6.2):
   * `read_configs`: configurations with per-SNP weights -> `Readout` (per target the genotype's
     mean and variance; the couple's parental sum, margins and covariance; per proband the four
@@ -40,6 +46,7 @@ TM-3, stage C: the per-SNP readout (`_readout`; design 4.1, 3.3, 6.2):
   * `single_locus_weights`: the single-locus prior as configuration weights (no linkage), the
     readout of spans with no map and, with only the children's IBD, `snipar_lin`'s exact
     Mendelian prior.
+
 Not yet a fam_impute method: nothing here is registered or changes a default."""
 from ._compile import (compile_pedigree, CompiledPedigree, Partition, PairObservation,  # noqa: F401
                        CompatibleSet, Event, KIND_MEIOSIS, KIND_LABEL, KIND_ORIENTATION,
@@ -49,7 +56,8 @@ from ._window import couple_window, ShapeCache  # noqa: F401
 from ._maps import PiecewiseMap, SexMaps, LabelModel  # noqa: F401,E402
 from ._states import StateSpace, LimitExceeded  # noqa: F401,E402
 from ._track import Track, build_track, POINT, WINDOW  # noqa: F401,E402
-from ._chain import ChainOptions, ChainSpec, ChainResult, ChainError, run_chain  # noqa: F401,E402
+from ._chain import (ChainOptions, ChainSpec, ChainResult, ChainError, run_chain,  # noqa: F401,E402
+                     prepare_track, Prepared)
 from ._trace import (ChromTrace, CoupleTrace, trace_pedigree, trace_window,  # noqa: F401,E402
                      trace_couple)
 from ._readout import (Readout, read_configs, read_chrom, chrom_weights,  # noqa: F401,E402

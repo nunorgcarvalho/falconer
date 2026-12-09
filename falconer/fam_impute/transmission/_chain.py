@@ -92,8 +92,8 @@ from ._compile import KIND_MEIOSIS, KIND_LINK
 from ._states import LimitExceeded
 from ._track import WINDOW, RESTART
 
-__all__ = ['ChainOptions', 'ChainSpec', 'ChainResult', 'run_chain', 'two_state_posterior',
-           'ChainError']
+__all__ = ['ChainOptions', 'ChainSpec', 'ChainResult', 'run_chain', 'prepare_track', 'Prepared',
+           'two_state_posterior', 'ChainError']
 
 
 class ChainError(Exception):
@@ -124,7 +124,20 @@ class ChainOptions:
     closure_cap a closure larger than this many states stops the chain ('live')
     on_contradiction  'restart' (default, design 3.4) or 'fail' (raise `ChainError`)
     probes      how impossible intervals are found (module notes): 'lazy' (default) or 'all'
-    root        force the root interval (tests: the result does not depend on it)"""
+    root        force the root interval (tests: the result does not depend on it)
+
+  The lumped chain (TM-2b, `_lumped`; `run_chain(chain='lumped')`):
+    lump_seed   states enumerated at a root candidate or a restart to seed its classes
+    lump_enum   a class's states are enumerated (the compiler's search on the configuration) up
+                to this many; past it the class's size is estimated (`_lumped`)
+    lump_enum_steps  search steps per class enumeration
+    lump_samples  a class's event shares are computed on all its states up to this many, else
+                on a uniform sample of this many
+    lump_max_steps  class evaluations (states whose class is computed) per chromosome
+    lump_root_cap   classes per root candidate or restart (a larger set is truncated)
+    lump_root_tries root candidates tried (at least n_start)
+    lump_fsp_tol    mass a hidden move may lose to classes not yet reached (finite-state
+                projection, `_lumped`); what is lost is counted as discarded"""
     max_live: int = 10000
     max_steps: int = 5_000_000
     prune: float = 1e-6
@@ -136,6 +149,14 @@ class ChainOptions:
     on_contradiction: str = 'restart'
     probes: str = 'lazy'
     root: int = None
+    lump_seed: int = 2000
+    lump_enum: int = 20000
+    lump_enum_steps: int = 2_000_000
+    lump_samples: int = 512
+    lump_max_steps: int = 20_000_000
+    lump_root_cap: int = 400
+    lump_root_tries: int = 10
+    lump_fsp_tol: float = 1e-7
 
 
 @dataclass
@@ -881,14 +902,19 @@ class _Runner:
             k = kn
         return post
 
-    def run(self):
-        tr, o, sp = self.track, self.o, self.sp
-        # the root: the smallest compatible set among the intervals with most active segments
+    def _root_candidates(self):
+        """Candidate root intervals: the most active segments, then the longest."""
+        tr, o = self.track, self.o
         order = np.lexsort((-(tr.end - tr.start), -tr.n_active))
-        cands = order[:max(1, o.n_start)].tolist() if o.root is None else [int(o.root)]
+        return order[:max(1, o.n_start)].tolist() if o.root is None else [int(o.root)]
+
+    def _choose_root(self):
+        """(root interval, its live states, the candidates tried): the smallest compatible set
+        among the candidates."""
+        o = self.o
         best = None
         tried = []
-        for j in cands:
+        for j in self._root_candidates():
             P, st, stopped = self._enumerate(j, cap=o.max_live, max_steps=o.start_steps)
             self._count(st)
             tried.append((int(j), int(P.shape[0]), stopped))
@@ -899,7 +925,12 @@ class _Runner:
                 raise _Impossible('no state matches the observation at the start',
                                   [t[0] for t in tried])
             raise LimitExceeded('start', str(tried))
-        j0, root = best
+        return best[0], best[1], tried
+
+    def run(self):
+        tr, o, sp = self.track, self.o, self.sp
+        # the root: the smallest compatible set among the intervals with most active segments
+        j0, root, tried = self._choose_root()
         k0 = int(np.flatnonzero(self.itv == j0)[0])
         self.max_live = root.shape[0]
         pi = self._pi(root)
@@ -988,7 +1019,47 @@ def culprit_pairs(sp, track, bad, max_steps=500_000):
     return out, steps
 
 
-def run_chain(spec, track, opts=None):
+class Prepared:
+    """What the runs on one chromosome's track know about its impossible intervals
+    (`prepare_track`): the intervals found so far (`bad`), whether every interval has been
+    searched (`probed`), the culprit pairs once found, and the search steps charged to the
+    exact chain for finding them and for its abandoned runs (`steps`).  A run that finds an
+    impossible interval adds it here, so a later run on the same object (the lumped chain
+    after the exact chain, `trace_pedigree`) starts from what the earlier run found."""
+
+    def __init__(self, track):
+        self.track = track
+        self.bad = np.zeros(track.J, bool)
+        self.probed = False
+        self.culprits = None
+        self.steps = 0
+
+
+def _probe_steps(opts):
+    return max(1, min(opts.start_steps, opts.max_steps))
+
+
+def prepare_track(spec, track, opts=None):
+    """The probe of `run_chain` before any run: a `Prepared` to pass to the runs on (spec,
+    track).  With probes='all' every interval is searched here (raises `ChainError` with
+    on_contradiction='fail' when one matches no state); with 'lazy' nothing is searched until a
+    run meets an impossible interval (module notes)."""
+    opts = opts or ChainOptions()
+    if opts.probes not in ('lazy', 'all'):
+        raise ValueError("probes must be 'lazy' or 'all'")
+    p = Prepared(track)
+    if opts.probes == 'all':
+        sp, ms = spec.sp, _probe_steps(opts)
+        p.bad, p.steps = impossible_intervals(sp, track, ms)
+        p.culprits, st = culprit_pairs(sp, track, p.bad, ms)
+        p.steps += st
+        p.probed = True
+        if opts.on_contradiction == 'fail' and p.bad.any():
+            raise ChainError('%d of %d intervals match no state' % (int(p.bad.sum()), track.J))
+    return p
+
+
+def run_chain(spec, track, opts=None, chain='exact', prepared=None):
     """Run the chain of one chromosome (module notes): a `ChainResult`.
 
     An interval whose observation no state matches (segments the window's pedigree cannot
@@ -999,31 +1070,41 @@ def run_chain(spec, track, opts=None):
     the reduced track (`ChainResult.track`).  With 'fail' they raise `ChainError`.  Raises
     `LimitExceeded` when a limit is reached.  How the impossible intervals are found is
     `opts.probes` (module notes); diagnostics 'reruns' counts the runs abandoned on finding
-    one."""
+    one.
+
+    chain     'exact' (the chain over transmission states) or 'lumped' (the chain over copy
+              configurations, design 4.5.3, TM-2b: `_lumped`; for imputation, not for
+              comparing pedigrees); 'lumped-state' runs the lumped machinery with every state
+              its own class (equal to 'exact'; a test of the machinery).  The lumped chain
+              counts its own steps (`lump_max_steps`), not the probe's.
+    prepared  a `Prepared` from `prepare_track` on (spec, track, opts): runs on one object
+              share the impossible intervals found (and update it)"""
     opts = opts or ChainOptions()
-    if opts.probes not in ('lazy', 'all'):
-        raise ValueError("probes must be 'lazy' or 'all'")
+    if chain not in ('exact', 'lumped', 'lumped-state'):
+        raise ValueError("chain must be 'exact', 'lumped' or 'lumped-state'")
+    if prepared is None:
+        prepared = prepare_track(spec, track, opts)
+    elif prepared.track is not track:
+        raise ValueError('prepared belongs to another track')
+    p = prepared
     sp = spec.sp
     J = track.J
-    ms = max(1, min(opts.start_steps, opts.max_steps))
+    ms = _probe_steps(opts)
     fail = opts.on_contradiction == 'fail'
-    bad = np.zeros(J, bool)
-    steps = 0                                # charged before the current run
-    culprits = None
-    probed = opts.probes == 'all'
-    if probed:
-        bad, steps = impossible_intervals(sp, track, ms)
-        culprits, st = culprit_pairs(sp, track, bad, ms)
-        steps += st
-        if fail and bad.any():
-            raise ChainError('%d of %d intervals match no state' % (int(bad.sum()), J))
+    exact = chain == 'exact'
     reruns = 0
     while True:
-        if bad.all():
+        if p.bad.all():
             raise ChainError('no interval matches any state')
-        run_track, spans = track.drop(bad) if bad.any() else (track, [])
-        r = _Runner(spec, run_track, opts)
-        r.steps = int(steps)
+        run_track, spans = track.drop(p.bad) if p.bad.any() else (track, [])
+        if exact:
+            r = _Runner(spec, run_track, opts)
+            r.steps = int(p.steps)
+        else:
+            from ._lumped import LumpedRunner
+            r = LumpedRunner(spec, run_track, opts,
+                             mode='state' if chain == 'lumped-state' else 'config')
+            r.steps = 0
         try:
             res = r.run()
             break
@@ -1039,22 +1120,26 @@ def run_chain(spec, track, opts=None):
                 raise
             if not isinstance(e, _Impossible):
                 raise
-            steps = r.steps                  # the abandoned run's steps stay charged
-            kept = np.flatnonzero(~bad)      # the run's intervals in `track`
-            if not probed:
-                probed = True
-                more, st = impossible_intervals(sp, track, ms, skip=bad)
-                bad |= more
-                steps += st
-            bad[kept[e.intervals]] = True
+            if exact:
+                p.steps = r.steps                # the abandoned run's steps stay charged
+            kept = np.flatnonzero(~p.bad)        # the run's intervals in `track`
+            if not p.probed:
+                p.probed = True
+                more, st = impossible_intervals(sp, track, ms, skip=p.bad)
+                p.bad |= more
+                p.steps += st
+            p.bad[kept[e.intervals]] = True
             reruns += 1
-    if culprits is None:
-        culprits, st = culprit_pairs(sp, track, bad, ms)
-        r._count(st)
+    if p.culprits is None:
+        p.culprits, st = culprit_pairs(sp, track, p.bad, ms)
+        p.steps += st
+        if exact:
+            r._count(st)
     res.track = run_track
     res.diagnostics['steps'] = int(r.steps)
     res.diagnostics['reruns'] = reruns
+    res.diagnostics['chain'] = chain
     res.diagnostics['skipped'] = spans
-    res.diagnostics['skipped_pairs'] = culprits
+    res.diagnostics['skipped_pairs'] = p.culprits
     res.diagnostics['skipped_cm'] = float(sum(h - l for l, h in spans))
     return res

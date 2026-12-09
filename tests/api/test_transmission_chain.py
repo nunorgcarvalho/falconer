@@ -841,6 +841,8 @@ def _truth_weights(pop, gm, fam, ids, ct, labels, names, segs=None, glob=None):
         nf = [i for i in range(len(w['nodes'])) if w['mother'][i] >= 0 or w['father'][i] >= 0]
         sel = np.flatnonzero(site_ch == names.index(ch))
         keep = np.flatnonzero(r.interval_end - r.interval_start > 1.0)
+        if not keep.size:
+            continue
         q = np.clip(r.pos[keep], r.interval_start[keep] + 0.4, r.interval_end[keep] - 0.4)
         sites = sel[np.searchsorted(site_cm[sel], q).clip(0, sel.size - 1)]
         wn = np.asarray(w['nodes'])[nf]

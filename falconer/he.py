@@ -471,5 +471,10 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
 
 
 # randomized HE straight from genotypes (no n x n matrix); defined in he_stream, which
-# imports HEResult from here, so this import comes last
-from .he_stream import HEStreamResult, fit_streaming  # noqa: E402
+# imports HEResult from here. Resolved lazily (PEP 562) so that importing he_stream first
+# does not hit a circular import.
+def __getattr__(name):
+    if name in ('HEStreamResult', 'fit_streaming'):
+        from . import he_stream
+        return getattr(he_stream, name)
+    raise AttributeError("module %r has no attribute %r" % (__name__, name))

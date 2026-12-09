@@ -66,6 +66,26 @@ error. `best:mean=auto` is the default.
 
 `best_proband` has no PC form.
 
+**Measured** (`fam_impute/bench/pc_error_check.py --by-source`, 8000 probands, 50 phenotype
+draws, RDR with no parental-PC correction; leak = the ancestry-linked environment that reaches
+the direct PC effect, P1 - P0 and P3 - P2, truth 0; err = per-SNP error of the imputed mean parent,
+$\sigma^2$ units; SD = SD of the direct PC effect over draws):
+
+| cell | `best` (no PCs) leak | PC form leak | PC form err (no PCs) | SD no PCs / PC form |
+|---|---|---|---|---|
+| bn05 | +0.047 / +0.144 | +0.000 / -0.005 | 0.1094 (0.1106) | 0.095 / 0.46 |
+| bn05, sparse pedigree | +0.049 / +0.147 | +0.001 / -0.013 | 0.1868 (0.1919) | 0.087 / 1.8 |
+| mig05 | +0.000 / -0.002 | +0.000 / -0.006 | 0.1119 (0.1118) | 0.013 / 0.014 |
+| mig05, 10 chromosomes | +0.007 / +0.043 | +0.000 / -0.003 | 0.1116 (0.1118) | 0.015 / 0.011 |
+
+Per-SNP calibration (realized over reported error) is 0.98-1.00 everywhere. The `lin_*` slots
+matter even though they serve a few probands (4-15 of 8000): on the pooled mean their imputed
+parents sit far off along the ancestry axis, and they carried the whole leak left in a cascade
+with only snipar_rel and glaive on the PC mean (+0.025 / +0.095 in the sparse pedigree). The
+price of the PC form is noise in the direct PC effect where little identifies it (the sparse
+pedigree: mostly lone children imputed by glaive), and there an expected offset of about -0.05 in
+the direct variance (+0.05 non-direct), which glaive on the PC mean shows alone too.
+
 **What it assumes.** Nothing of its own: each proband's estimate carries the assumptions of the
 method that served it, and `source` says which.
 

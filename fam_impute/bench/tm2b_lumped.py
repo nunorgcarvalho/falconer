@@ -108,7 +108,14 @@ def run(a, log):
           and not (gen[cps.mother[c]] and gen[cps.father[c]])]
     rng = np.random.default_rng(a.seed)
     pick = rng.choice(ok, min(a.couples, len(ok)), replace=False).tolist()
-    opts = ChainOptions(max_live=a.max_live, max_steps=a.max_steps, prune=a.prune)
+    opts = ChainOptions(max_live=a.max_live, max_steps=a.max_steps, prune=a.prune,
+                        lump_max_steps=a.lump_max_steps)
+    only = None
+    if a.only:
+        with open(a.only) as f:
+            only = {(r['couple'], r['chrom']) for r in json.load(f)['rows']
+                    if r['ex_limit'] is not None or r['ex_status'] == 'timeout'}
+        pick = [c for c in pick if any(k[0] == c for k in only)]
     log('%s %s calls=%s: %d candidate couples, %d sampled, setup %.0f s'
         % (a.pop, a.preset, a.calls, len(ok), len(pick), time.time() - t0))
     rows, sites = [], []
@@ -128,6 +135,8 @@ def run(a, log):
         kw = dict(ids=ids, degree=3, opts=opts, configs=True, mask_outside=True, tol_cm=tol,
                   kmax=2)
         for ch in maps.chroms:
+            if only is not None and (int(c), str(ch)) not in only:
+                continue
             ex, sx, tx = _timed(a.chrom_seconds, trace_couple, fam, c, segs, maps, labels,
                                 chroms=[ch], fallback_degree=2, lumped=False, **kw)
             if ex is None and not tx:
@@ -182,6 +191,7 @@ def _save(a, rows, sites, n_ok):
     R = dict(pop=a.pop, preset=a.preset, calls=a.calls, size=a.size, seed=a.seed,
              n_candidates=n_ok, rows=rows, sites=sites,
              opts=dict(max_live=a.max_live, max_steps=a.max_steps, prune=a.prune,
+                       lump_max_steps=a.lump_max_steps,
                        chrom_seconds=a.chrom_seconds))
     if a.out:
         with open(a.out + '.tmp', 'w') as f:
@@ -263,6 +273,7 @@ def report(paths):
     for p in paths:
         with open(p) as f:
             R = json.load(f)
+        R['sites'] = [tuple(x) for x in R['sites']]
         S = summarize(R)
         lines.append(json.dumps(S))
     return lines
@@ -283,6 +294,9 @@ def main(argv=None):
     ap.add_argument('--budget', type=float, default=None, help='seconds for all couples')
     ap.add_argument('--truth', action='store_true')
     ap.add_argument('--out')
+    ap.add_argument('--lump-max-steps', type=int, default=ChainOptions().lump_max_steps)
+    ap.add_argument('--only', help='a previous output: rerun only its chromosomes where the '
+                    'exact chain reached a limit')
     ap.add_argument('--report')
     a = ap.parse_args(argv)
     if a.report:

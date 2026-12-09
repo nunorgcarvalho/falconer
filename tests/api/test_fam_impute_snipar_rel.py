@@ -12,7 +12,11 @@ Checks (hybrid design, section 8, row HB-3):
     couple (a descendant of a genotyped child) changes nothing;
   * `best` is observed, snipar_rel, glaive, ...: every proband covered, snipar_rel's couples
     equal snipar_rel alone; `best_proband` is the earlier cascade; theta, theta_perp and tau2
-    of block targets follow from pcov; gv_var of block methods is calibrated.
+    of block targets follow from pcov; gv_var of block methods is calibrated;
+  * `impute` without a method runs `best` with snipar_rel's Mendelian prior (D-0112);
+  * `snipar_rel:mean=pc` reads the PC mean's per-individual frequencies: equal to the pooled
+    run without PCs, more accurate and without most of the error along the deme axis in two
+    demes.
 Simulated data only.
 
     python3 tests/api/test_fam_impute_snipar_rel.py        (or: pytest tests/api)
@@ -376,6 +380,27 @@ def test_best_is_allele_level_and_best_proband_is_the_old_cascade():
     assert np.allclose(best.theta_perp[t[on]], 1 - P[t[on]] / 0.25)
     # snipar_rel is more accurate than snipar where relatives exist, in theta too
     assert best.theta[t[cfg == 0]].mean() > old.theta[old.target[cfg == 0]].mean()
+
+
+
+@needs_fork
+def test_default_is_best_with_mendelian_snipar_rel():
+    """D-0112: `impute` without a method runs `best`, whose snipar_rel slot uses the exact
+    Mendelian prior on a pedigree; the result equals method='best' explicitly."""
+    import inspect
+    assert inspect.signature(fi.impute).parameters['method'].default == 'best'
+    cf = ((2, False, 'aunt', 'aunt'), (1, True, 'gp', 'none'), (1, False, 'aunt', 'none'))
+    sim = simulate_clans(6, m=120, configs=cf, n_per=4)
+    kw = dict(targets=sim['kids'], freq=sim['freq'], pos=sim['pos'], chrom=sim['chrom'],
+              cm=sim['cm'], ibd=ts.seg_arrays(sim['segs']), block_snps=60)
+    d = fi.impute(sim['G'], sim['graph'], **kw)
+    b = fi.impute(sim['G'], sim['graph'], 'best', **kw)
+    assert d.method == b.method
+    assert np.array_equal(d.source, b.source)
+    assert np.array_equal(np.asarray(d.par_sum), np.asarray(b.par_sum), equal_nan=True)
+    src = d.source.astype(str)
+    assert 'snipar_rel' in set(src) and 'glaive' in set(src)
+    assert d.diagnostics['snipar_rel']['prior'] == 'mendelian'
 
 
 @needs_fork

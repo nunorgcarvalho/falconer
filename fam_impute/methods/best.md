@@ -20,6 +20,15 @@ observed, snipar, glaive, lin_FS, lin_eq2, lin_eq3, lin_eq4, uaf_pc, uaf_pop, af
 
 Any list of keys passed as `method=[...]` is a cascade too; `register_cascade` names one.
 
+**The default (D-0112).** `best` is the default of `fam_impute.impute` (`method='best'`; it was
+`'observed'` until D-0112) and of the `falconer fam-impute` command. Its imputing slot for
+sibships and one-parent families is `snipar_rel` with `prior='auto'`, which is the exact
+Mendelian prior on every pedigree (`from_pedigree`, `from_parents`, `from_table`, `from_pairs`)
+and the linear prior on moment tables and ensembles, where the Mendelian one is not defined. The
+transmission method is to take this slot once its readout (TM-3) is built and wins the benchmark.
+`best` keeps the pooled frequency for `snipar_rel` and glaive; their PC-mean forms
+(`snipar_rel:mean=pc`, `glaive:mean=pc`) are opt-in.
+
 **What it assumes.** Nothing of its own: each proband's estimate carries the assumptions of the
 method that served it, and `source` says which.
 

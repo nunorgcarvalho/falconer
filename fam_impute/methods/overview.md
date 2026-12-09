@@ -103,9 +103,11 @@ Inputs from pedImpute (expected or realized kinship, mixtures over pedigrees, so
 membership) are in [pedimpute_input.md](pedimpute_input.md); dense biobank cohorts in
 [dense_cohorts.md](dense_cohorts.md); genetic values in [genetic_values.md](genetic_values.md).
 
-**When to use which.**
+**When to use which.** The default is `best` (`impute(geno, fam)`, D-0112): `snipar_rel` with
+the exact Mendelian prior where it covers a proband, glaive and the frequency methods elsewhere
+([best.md](best.md)).
 
-- Simulations and known pedigrees: `glaive` (or `best`). It uses every relative and returns
+- Simulations and known pedigrees: `best` (or `glaive` alone). It uses every relative and returns
   $\theta^\perp$ per relationship class.
 - Sibships and one-parent families with IBD: `snipar` uses locus-specific IBD sharing, which a
   linear method cannot; `snipar_rel` adds the parents' other genotyped relatives for the alleles

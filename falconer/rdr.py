@@ -109,6 +109,20 @@ then $b$ is no longer purely direct.  `min_segregation` (off by default) is a di
 leaves out the probands' PCs with less than that share of their variance left after regressing
 them on the parental PCs (`within_family_share`).
 
+**Fit the PCA without the probands.**  The segregation argument needs PC weights that do not
+depend on the probands' own transmissions, so fit the components on rows that are neither
+probands nor descendants of probands (`falconer.pca.pca(..., individuals=rows)`), then project
+the probands and the parental sums alike (parents and siblings in the fit set are fine).  A
+proband inside the fit set gets an in-sample score, inflated against its projected parents: from
+$Ku = \lambda u$ its score is about $1/(1 - K_{ii}/\lambda_k)$ times what the others' fit would
+give it, a large factor on the weak PCs near the noise bulk and a tiny one on strong ancestry
+PCs.  Its $C - P$ then holds a part proportional to $P$ and is no longer the segregation term.
+In simulations (two demes, half the probands in an unrelated fit set) Var(C - P) along the weak
+PCs was 1.7 times its Mendelian value with corr(P, C - P) about 0.5; with a fit set without
+probands, 1.0 and 0.  The same holds for siblings when Var(C_1 - C_2)/2 is used as the
+segregation variance.  Scaling the in-sample scores by $1 - K_{ii}/\lambda_k$ overcorrects and is
+not a fix.
+
 Standard errors: $\mathrm{Var}(\texttt{pc\_var}) = 4\beta'S\Sigma S\beta +
 2\,\mathrm{tr}(S\Sigma S\Sigma)$ with $\Sigma = \widehat{\mathrm{Cov}}(\hat\beta)$ (Gaussian
 quadratic form), with $\beta'S\Sigma S\beta$ estimated by $\hat\beta'S\Sigma S\hat\beta -

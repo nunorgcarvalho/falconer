@@ -10,7 +10,10 @@ couple falls back to the degree cap `fallback_degree` (default 2):
     for its cap;
   * `fallback_scope='couple'` (D-0079's wording): every chromosome of the couple is redone at
     cap 2.
-A chromosome still over the limit at cap 2, or whose observation no state matches, is
+Before falling back, a chromosome over a limit is run on the chain over copy configurations
+(TM-2b, design 4.5.3, D-0106; `lumped=True`, the default here): the cap is kept, and the
+chromosome falls back only when that chain reaches a limit too.  A chromosome still over the
+limit at cap 2 (both chains), or whose observation no state matches, is
 'failed' (no transmission map; the method then falls back to `snipar_lin`, TM-4).
 
 Per chromosome (`trace_window`): labeled people who share no segment with the window there have
@@ -43,7 +46,8 @@ from ._compile import compile_pedigree
 from ._window import couple_window
 from ._states import StateSpace, LimitExceeded
 from ._track import build_track, people_with_segments, unconstrained_mask
-from ._chain import ChainSpec, ChainOptions, run_chain, two_state_posterior, ChainError
+from ._chain import (ChainSpec, ChainOptions, run_chain, prepare_track, two_state_posterior,
+                     ChainError)
 
 __all__ = ['trace_couple', 'trace_window', 'trace_pedigree', 'CoupleTrace', 'ChromTrace']
 
@@ -56,7 +60,8 @@ class ChromTrace:
     status          'ok'; 'over_limit' (a limit of the chain was reached: `limit`; only when
                     no fallback is applied); or 'failed' (`reason`: an impossible observation
                     with on_contradiction='fail', or the fallback also over the limit)
-    limit           the limit reached on this window: 'live', 'steps', 'start', or None
+    limit           the limit reached on this window: 'live', 'steps', 'start', or None (with
+                    chain='lumped': the exact chain's limit, which the lumped chain avoided)
     first_reason    why the first cap failed when this is a fallback (None otherwise)
     log_z           log Z_H on this chromosome: the density of the observed segments given
                     the pedigree (start weight 1/2^B, survival between breakpoints, local
@@ -75,7 +80,10 @@ class ChromTrace:
                     between the full pedigree and the window, or given by the caller)
     skipped         spans [(lo, hi)] (cM) dropped as matching no state (`run_chain`): no site
                     falls inside; stage C fills them with the single-locus readout (TM-4)
-    diagnostics     the chain's, plus 'dropped_mass' (configurations below min_weight)"""
+    diagnostics     the chain's, plus 'dropped_mass' (configurations below min_weight)
+    chain           'exact', or 'lumped' (TM-2b: the exact chain reached a limit, `limit`
+                    says which, and the chain over copy configurations ran instead; its log Z
+                    is not for comparing pedigrees)"""
     chrom: str
     degree: int
     status: str
@@ -99,6 +107,7 @@ class ChromTrace:
     skipped: list = field(default_factory=list)
     diagnostics: dict = field(default_factory=dict)
     seconds: float = 0.0
+    chain: str = 'exact'
 
 
 @dataclass
@@ -113,6 +122,10 @@ class CoupleTrace:
     @property
     def n_fallback(self):
         return sum(1 for c in self.chroms.values() if c.first_reason is not None)
+
+    @property
+    def n_lumped(self):
+        return sum(1 for c in self.chroms.values() if c.status == 'ok' and c.chain == 'lumped')
 
     @property
     def log_z(self):
@@ -248,7 +261,8 @@ def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unorient
 
 def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constant_prior=None,
                    opts=None, tol_cm=0.0, kmax=2, edge_cm=1e-3, unconstrained=None,
-                   min_weight=1e-9, configs=True, lazy=False, config_links=False):
+                   min_weight=1e-9, configs=True, lazy=False, config_links=False,
+                   lumped=False):
     """Stage B on a compiled pedigree, per chromosome: {chrom: ChromTrace}.  No couple is
     assumed: the observed people are the compiled pedigree's genotyped ones and the targets
     may be empty (then configurations are the observed partition alone).  A chromosome over a
@@ -269,7 +283,12 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
     lazy       links (TM-2c) only where the observation needs them, dormant values lumped
                with off (`StateSpace`); default False, the exact link model
     config_links  configurations with the link values applied (outside sharing merged into
-               the classes); default False: the window's own partition, as without links"""
+               the classes); default False: the window's own partition, as without links
+    lumped     where the exact chain reaches a limit, run the chain over copy configurations
+               (TM-2b, `_lumped`; D-0106) before reporting 'over_limit'.  Default False here:
+               this entry point serves pedigree scoring, which compares log Z and stays on the
+               exact chain until the lumped chain's log Z is checked; `trace_couple`
+               (imputation) turns it on.  'always': the lumped chain only (benches)"""
     import time
     from ._maps import LabelModel
     labels = labels or LabelModel()
@@ -300,14 +319,33 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                 own.append((pid, b))
         sp = StateSpace(cp, fixed, lazy=lazy)
         spec = ChainSpec.build(sp, maps, ch, labels, ids_obs, const_prior=constant_prior)
+        exact_limit, exact_reason, exact_seconds = None, None, 0.0
         try:
             tr = build_track(sp, ids_obs, segments, ch, L, tol_cm=tol_cm, kmax=kmax,
                              edge_cm=edge_cm, unconstrained=unconstrained)
-            res = run_chain(spec, tr, opts)
+            prep = prepare_track(spec, tr, opts)
+            try:
+                if lumped == 'always':
+                    res = run_chain(spec, tr, opts, chain='lumped', prepared=prep)
+                    exact_limit = 'not run'
+                else:
+                    res = run_chain(spec, tr, opts, prepared=prep)
+            except LimitExceeded as e:
+                if exact_limit is not None:
+                    raise
+                if not lumped or (lazy and cp.links):
+                    raise
+                exact_limit, exact_reason = e.what, str(e)
+                exact_seconds = time.time() - t0
+                res = run_chain(spec, tr, opts, chain='lumped', prepared=prep)
         except LimitExceeded as e:
-            out[ch] = ChromTrace(chrom=ch, degree=-1, status='over_limit', limit=e.what,
-                                 reason=str(e), seconds=time.time() - t0,
-                                 diagnostics=dict(B=int(cp.B)))
+            both = exact_limit not in (None, 'not run')
+            reason = 'exact: %s; lumped: %s' % (exact_reason, e) if both else str(e)
+            out[ch] = ChromTrace(chrom=ch, degree=-1, status='over_limit',
+                                 limit=exact_limit if both else e.what,
+                                 reason=reason, seconds=time.time() - t0,
+                                 diagnostics=dict(B=int(cp.B), lumped_limit=None if
+                                                  exact_limit is None else e.what))
             continue
         except ChainError as e:
             out[ch] = ChromTrace(chrom=ch, degree=-1, status='failed', reason=str(e),
@@ -316,7 +354,12 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         ct = ChromTrace(chrom=ch, degree=-1, status='ok', log_z=res.log_z, pos=res.pos,
                         interval=res.interval, interval_start=res.track.start[res.interval],
                         interval_end=res.track.end[res.interval], diagnostics=dict(res.diagnostics),
-                        discarded=float(res.diagnostics['discarded']))
+                        discarded=float(res.diagnostics['discarded']),
+                        chain='exact' if exact_limit is None else 'lumped',
+                        limit=None if exact_limit in (None, 'not run') else exact_limit)
+        if exact_limit not in (None, 'not run'):
+            ct.diagnostics['exact_reason'] = exact_reason
+            ct.diagnostics['exact_seconds'] = exact_seconds
         ct.const_names = [cnames.get(b, ()) for b in res.const_bits]
         ct.skipped = list(res.diagnostics.get('skipped', []))
         free = unconstrained_mask(sp, ids_obs, unconstrained)
@@ -335,8 +378,15 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                 continue
             o = int(cp.label_orientation.get(b, -1))
             arr = np.empty(res.pos.size)
+            bm = getattr(res, 'bit_mean', None)
             for k in range(res.pos.size):
                 P = res.live[k]
+                if bm is not None:                       # lumped: the share within a class
+                    t = bm[k][:, b]
+                    if o >= 0:
+                        t = np.where(sp.bit(P, o) == 1, 1.0 - t, t)
+                    arr[k] = float((res.post[k] * t).sum())
+                    continue
                 t = sp.bit(P, b)
                 if o >= 0:
                     t = t ^ sp.bit(P, o)
@@ -422,7 +472,7 @@ def outside_pairs(fam, win, ids, tol=1e-9):
 
 def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3,
                  fallback_degree=2, fallback_scope='chromosome', chroms=None,
-                 mask_outside=True, unconstrained=None, links=None, **kw):
+                 mask_outside=True, unconstrained=None, links=None, lumped=True, **kw):
     """Stage B on a couple (module notes): a `CoupleTrace`, or None when the couple has no
     window (no genotyped child, or no latent member).
 
@@ -441,6 +491,9 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
                     outside relationship is linked are constrained again; with mask_outside.
                     Each window's builder counts are in the chromosomes' diagnostics
                     ('link_build').  Pass lazy=True for lazy links
+    lumped          on a chromosome where the exact chain reaches a limit, run the chain over
+                    copy configurations (TM-2b, D-0106) before falling back; default True (for
+                    imputation).  Lumped chromosomes have `chain='lumped'`
     other keywords: `trace_window` / `trace_pedigree` (unoriented, orientation_prior, opts,
     tol_cm, kmax, edge_cm, min_weight, configs)"""
     if fallback_scope not in ('chromosome', 'couple'):
@@ -468,7 +521,7 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
     def run(win, chs_):
         unc, L, info = mask(win)
         out_ = trace_window(win, ids, segments, maps, labels, chroms=chs_, unconstrained=unc,
-                            links=L, **kw)
+                            links=L, lumped=lumped, **kw)
         if info is not None:
             for r in out_.values():
                 r.diagnostics['link_build'] = dict(info)

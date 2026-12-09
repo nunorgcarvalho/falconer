@@ -25,6 +25,18 @@ TM-2, stage B: the chain over transmission states (design 4.5.2):
   * `trace_pedigree`, `trace_window`, `trace_couple` -> `ChromTrace`, `CoupleTrace`: the
     transmission map of a couple at degree cap 3 with fallback to 2 per chromosome (D-0086) or
     per couple, or an over-limit status instead of a fallback.
+
+TM-3, stage C: the per-SNP readout (`_readout`; design 4.1, 3.3, 6.2):
+  * `read_configs`: configurations with per-SNP weights -> `Readout` (per target the genotype's
+    mean and variance; the couple's parental sum, margins and covariance; per proband the four
+    parental alleles, transmitted and untransmitted), by variable elimination on the
+    founder-allele graph, with phase weights, missing calls and a per-call genotyping-error
+    rate (`ERROR_RATE`, D-0076 item 7);
+  * `read_chrom`, `chrom_weights`: the same on a `ChromTrace`, site weights interpolated to
+    the SNPs;
+  * `single_locus_weights`: the single-locus prior as configuration weights (no linkage), the
+    readout of spans with no map and, with only the children's IBD, `snipar_lin`'s exact
+    Mendelian prior.
 Not yet a fam_impute method: nothing here is registered or changes a default."""
 from ._compile import (compile_pedigree, CompiledPedigree, Partition, PairObservation,  # noqa: F401
                        CompatibleSet, Event, KIND_MEIOSIS, KIND_LABEL, KIND_ORIENTATION,
@@ -37,3 +49,5 @@ from ._track import Track, build_track, POINT, WINDOW  # noqa: F401,E402
 from ._chain import ChainOptions, ChainSpec, ChainResult, ChainError, run_chain  # noqa: F401,E402
 from ._trace import (ChromTrace, CoupleTrace, trace_pedigree, trace_window,  # noqa: F401,E402
                      trace_couple)
+from ._readout import (Readout, read_configs, read_chrom, chrom_weights,  # noqa: F401,E402
+                       single_locus_weights, parse_config, ERROR_RATE)

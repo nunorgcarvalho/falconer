@@ -16,12 +16,15 @@ TM-2, stage B: the chain over transmission states (design 4.5.2):
     (from popstatgensim genome maps; no rates compiled in); `LabelModel`: label states, origin
     priors and evidence, switch-error maps (presets 'unphased', 'phased', 'origin').
   * `StateSpace`: the state set behind one interface (packed bits, vectorized consistency
-    check, closure from live states, configurations); `LimitExceeded`.
+    check, closure from live states, configurations); `LimitExceeded`.  Its search is
+    memoized and resumable (`_search`) and its move checks incremental (`_moves`), exactly
+    (D-0110: the same states and the same step counts, in algorithm steps).
   * `Track`, `build_track`: a chromosome's intervals from a SegmentIndex (points, or merged
     windows within a tolerance).
   * `ChainSpec`, `ChainOptions`, `run_chain` -> `ChainResult`: rooted two-way forward-backward
     with pruning; log Z per chromosome is a complete density, comparable between pedigrees
-    unless restarts occurred (reported); `ChainError`.
+    unless restarts occurred (reported); `ChainError`.  Impossible intervals are found
+    lazily by default (`ChainOptions.probes`).
   * `trace_pedigree`, `trace_window`, `trace_couple` -> `ChromTrace`, `CoupleTrace`: the
     transmission map of a couple at degree cap 3 with fallback to 2 per chromosome (D-0086) or
     per couple, or an over-limit status instead of a fallback.

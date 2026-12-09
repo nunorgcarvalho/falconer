@@ -18,6 +18,9 @@ Per couple class (both parents latent, one genotyped) and method: theta = 1 - me
 with err = ((S_hat - S) / 2)^2 / (2 f (1 - f)) (the design's share of the mean parent's
 variance explained), the calibration sum err / sum (Var(S_hat) / 4 / (2 f (1 - f))), and the
 same per parent (margins); per couple-chromosome the readout's time and configurations.
+The same restricted to the chromosomes where the exact chain reached a limit at cap 3 (group
+'<class>/over_limit': read from the lumped chain of TM-2b, or with --no-lumped from the cap-2
+fallback as before TM-2b; --lump-max-steps sets the lumped chain's budget).
 Simulated data only; aggregates only.
 
     python3 fam_impute/bench/tm3_readout.py --pop rm --preset unphased --couples 60 --out rm_u.json
@@ -63,7 +66,8 @@ def _ibd_counts(origin_a, origin_b):
                       (A[0] == B[1]).astype(int) + (A[1] == B[0]))
 
 
-def run(pop_key, size, seed, preset, n_couples, error, links, budget):
+def run(pop_key, size, seed, preset, n_couples, error, links, budget, lumped=True,
+        lump_max_steps=None):
     pop, gm, fam, ids, gen, tab, maps, names, nodes = tm2.setup(pop_key, size, seed)
     segs = SegmentIndex(tab)
     store = pop.genome
@@ -81,7 +85,7 @@ def run(pop_key, size, seed, preset, n_couples, error, links, budget):
           and not (gen[cps.mother[c]] and gen[cps.father[c]])]
     rng = np.random.default_rng(seed)
     pick = rng.choice(ok, min(n_couples, len(ok)), replace=False).tolist()
-    opts = ChainOptions()
+    opts = ChainOptions() if lump_max_steps is None else ChainOptions(lump_max_steps=lump_max_steps)
     gnodes = np.flatnonzero(gen)
     node_of_row = np.full(int(fam.row.max()) + 1, -1, np.int64)
     node_of_row[fam.row[gnodes]] = gnodes
@@ -102,7 +106,7 @@ def run(pop_key, size, seed, preset, n_couples, error, links, budget):
         cls = 'both' if not (gen[M] or gen[F]) else 'one'
         t0 = time.time()
         kw = dict(links=dict(threshold=2.0 ** -9)) if links else {}
-        ct = trace_couple(fam, c, segs, maps, labels, ids=ids, opts=opts, **kw)
+        ct = trace_couple(fam, c, segs, maps, labels, ids=ids, opts=opts, lumped=lumped, **kw)
         t_b = time.time() - t0
         if ct is None:
             continue
@@ -113,6 +117,8 @@ def run(pop_key, size, seed, preset, n_couples, error, links, budget):
             f = f_all[sel]
             x = site_cm[sel]
             r = ct.chroms[ch]
+            # the exact chain reached a limit at cap 3 (TM-2b: lumped chain or fallback)
+            over = r.degree != 3 or getattr(r, 'chain', 'exact') == 'lumped'
             w = T.couple_window(fam, c, r.degree if r.degree > 0 else 3)
             wn = np.asarray(w['nodes'])
             obs = [int(v) for v in wn[np.asarray(w['genotyped'], bool)].tolist()]
@@ -162,41 +168,50 @@ def run(pop_key, size, seed, preset, n_couples, error, links, budget):
                     ('snipar_lin_mendelian', (lp.S[0], lp.V[0], lp.mother[0], None,
                                               lp.father[0], None))):
                 good = np.isfinite(s_hat) & np.isfinite(lp.S[0])
-                a = acc.setdefault((cls, meth), dict(n=0, err=0.0, var=0.0, errM=0.0,
-                                                     varM=0.0, errF=0.0, varF=0.0))
-                e = ((s_hat - St) / 2) ** 2 / sig
-                a['n'] += int(good.sum())
-                a['err'] += float(e[good].sum())
-                a['var'] += float((np.where(np.isfinite(v_hat), v_hat, 0) / 4 / sig)[good].sum())
-                for side, h, v, tr in (('M', mh, mv, gt[0]), ('F', fh, fv, gt[1])):
-                    if gen[M if side == 'M' else F]:
-                        continue
-                    em = (h - tr) ** 2 / sig
-                    a['err' + side] += float(em[good].sum())
-                    if v is not None:
-                        a['var' + side] += float((np.where(np.isfinite(v), v, 0) / sig)[good].sum())
+                for grp in ((cls, 'over_limit'), (cls,)) if over else ((cls,),):
+                    _accumulate(acc, grp, meth, s_hat, v_hat, mh, mv, fh, fv, St, gt, sig,
+                                good, gen[M], gen[F])
             rows.append(dict(couple=int(c), chrom=ch, cls=cls, degree=int(r.degree),
                              status=r.status, no_map=nmap, configs=ncfg, sec_b=t_b / len(names),
-                             sec_c=t_c, m=int(sel.size)))
+                             sec_c=t_c, m=int(sel.size), chain=getattr(r, 'chain', 'exact'),
+                             over_limit=bool(over)))
     out = {}
-    for (cls, meth), a in acc.items():
+    for (grp, meth), a in acc.items():
         n = max(a['n'], 1)
-        out['%s|%s' % (cls, meth)] = dict(
+        out['%s|%s' % ('/'.join(grp), meth)] = dict(
             n=a['n'], theta=1 - (a['err'] / n) / 0.5,
             calib=a['err'] / a['var'] if a['var'] > 0 else None,
             mse_mother=a['errM'] / n, calib_mother=a['errM'] / a['varM'] if a['varM'] > 0 else None,
             mse_father=a['errF'] / n, calib_father=a['errF'] / a['varF'] if a['varF'] > 0 else None)
     return dict(pop=pop_key, size=size, seed=seed, preset=preset, error=error, links=links,
+                lumped=lumped, lump_max_steps=lump_max_steps,
                 couples=len({r['couple'] for r in rows}), summary=out, rows=rows)
+
+
+def _accumulate(acc, grp, meth, s_hat, v_hat, mh, mv, fh, fv, St, gt, sig, good, gen_m, gen_f):
+    a = acc.setdefault((grp, meth), dict(n=0, err=0.0, var=0.0, errM=0.0,
+                                         varM=0.0, errF=0.0, varF=0.0))
+    e = ((s_hat - St) / 2) ** 2 / sig
+    a['n'] += int(good.sum())
+    a['err'] += float(e[good].sum())
+    a['var'] += float((np.where(np.isfinite(v_hat), v_hat, 0) / 4 / sig)[good].sum())
+    for side, h, v, tr, g in (('M', mh, mv, gt[0], gen_m), ('F', fh, fv, gt[1], gen_f)):
+        if g:
+            continue
+        em = (h - tr) ** 2 / sig
+        a['err' + side] += float(em[good].sum())
+        if v is not None:
+            a['var' + side] += float((np.where(np.isfinite(v), v, 0) / sig)[good].sum())
 
 
 def report(files):
     for fn in files:
         d = json.load(open(fn))
         rows = d['rows']
-        print('%s %s preset=%s links=%s couples=%d  readout s/chrom mean %.2f max %.2f, '
+        print('%s %s preset=%s links=%s lumped=%s couples=%d  readout s/chrom mean %.2f max %.2f, '
               'configs/SNP %.2f, no-map share %.4f, cap-2 share %.2f' % (
-                  d['pop'], d['size'], d['preset'], d['links'], d['couples'],
+                  d['pop'], d['size'], d['preset'], d['links'], d.get('lumped', 'na'),
+                  d['couples'],
                   np.mean([r['sec_c'] for r in rows]), np.max([r['sec_c'] for r in rows]),
                   np.mean([r['configs'] for r in rows]),
                   sum(r['no_map'] for r in rows) / max(1, sum(r['m'] for r in rows)),
@@ -218,13 +233,17 @@ def main():
     ap.add_argument('--error', type=float, default=1e-3)
     ap.add_argument('--links', action='store_true')
     ap.add_argument('--budget', type=float, default=3 * 3600)
+    ap.add_argument('--no-lumped', action='store_true',
+                    help='TM-2 as before TM-2b: no lumped chain before the cap-2 fallback')
+    ap.add_argument('--lump-max-steps', type=int, default=None)
     ap.add_argument('--out')
     ap.add_argument('--report')
     a = ap.parse_args()
     if a.report:
         report(a.report.split(','))
         return
-    res = run(a.pop, a.size, a.seed, a.preset, a.couples, a.error, a.links, a.budget)
+    res = run(a.pop, a.size, a.seed, a.preset, a.couples, a.error, a.links, a.budget,
+              lumped=not a.no_lumped, lump_max_steps=a.lump_max_steps)
     js = json.dumps(res)
     if a.out:
         open(a.out, 'w').write(js)

@@ -284,26 +284,61 @@ class _Product(object):
         self.n, self.lib, self.nt = n, lib, nt
         self.T = int(min(n, max(64, _TILE_BYTES // (4 * max(n, 1)))))
         self.buf = np.empty(self.T * n, dtype=np.float32)
+        self.buf2 = self.buf3 = None
+
+    def _scatter(self, acc, t, j0, j1):
+        """acc += the lower-triangle part of the tile t (columns j0:j1 of the full product)."""
+        n = self.n
+        if self.lib is not None:
+            add = self.lib.fsg_grm_addtile_f if acc.dtype == np.float32 else self.lib.fsg_grm_addtile_d
+            add(_build.ptr(acc), n, j0, j1 - j0, _build.ptr(t), n - j0, self.nt)
+        else:
+            for c in range(j1 - j0):
+                j = j0 + c
+                o = _colstart(j, n)
+                acc[o:o + n - j] += t[c, c:]
 
     def add(self, acc, Z, Z2=None):
         """acc += lower(Z' Z), or with Z2 lower(Z' Z2 + Z2' Z) (the symmetric cross term)."""
         n, T = self.n, self.T
-        add = None
-        if self.lib is not None:
-            add = self.lib.fsg_grm_addtile_f if acc.dtype == np.float32 else self.lib.fsg_grm_addtile_d
         for j0 in range(0, n, T):
             j1 = min(n, j0 + T)
             t = self.buf[:(j1 - j0) * (n - j0)].reshape(j1 - j0, n - j0)
             np.matmul(Z[:, j0:j1].T, Z[:, j0:] if Z2 is None else Z2[:, j0:], out=t)
             if Z2 is not None:
                 t += Z2[:, j0:j1].T @ Z[:, j0:]
-            if add is not None:
-                add(_build.ptr(acc), n, j0, j1 - j0, _build.ptr(t), n - j0, self.nt)
+            self._scatter(acc, t, j0, j1)
+
+    def add_rdr(self, acc_o, acc_p, acc_op, Zo, Zp, Zs=None):
+        """acc_o += lower(Zo' Zo), acc_p += lower(Zp' Zp), acc_op += lower(Zo' Zp + Zp' Zo).
+
+        With Zs = Zo + Zp given (a (p, n) float32 block) the cross term is the identity
+        (Zo + Zp)'(Zo + Zp) - Zo' Zo - Zp' Zp, reusing the two products just computed: 3 tile
+        products in place of 4, at about 2e-6 of the matrix scale of single-precision
+        rounding.  Without Zs the two general products are used."""
+        n, T = self.n, self.T
+        if self.buf2 is None:
+            self.buf2 = np.empty(self.T * n, dtype=np.float32)
+            self.buf3 = np.empty(self.T * n, dtype=np.float32)
+        for j0 in range(0, n, T):
+            j1 = min(n, j0 + T)
+            shp = (j1 - j0, n - j0)
+            sz = shp[0] * shp[1]
+            to = self.buf[:sz].reshape(shp)
+            tp = self.buf2[:sz].reshape(shp)
+            tx = self.buf3[:sz].reshape(shp)
+            np.matmul(Zo[:, j0:j1].T, Zo[:, j0:], out=to)
+            np.matmul(Zp[:, j0:j1].T, Zp[:, j0:], out=tp)
+            if Zs is None:
+                np.matmul(Zo[:, j0:j1].T, Zp[:, j0:], out=tx)
+                tx += Zp[:, j0:j1].T @ Zo[:, j0:]
             else:
-                for c in range(j1 - j0):
-                    j = j0 + c
-                    o = _colstart(j, n)
-                    acc[o:o + n - j] += t[c, c:]
+                np.matmul(Zs[:, j0:j1].T, Zs[:, j0:], out=tx)
+                tx -= to
+                tx -= tp
+            self._scatter(acc_o, to, j0, j1)
+            self._scatter(acc_p, tp, j0, j1)
+            self._scatter(acc_op, tx, j0, j1)
 
 
 def _pairwise(G, M, r, D, lib, nt):
@@ -817,7 +852,8 @@ def _parent_sources(mother, father, parental_sum, n, m, lib):
 
 
 def rdr(geno, mother=None, father=None, *, parental_sum=None, rows=None, freq=None,
-        names=('o', 'p', 'op'), double=False, block_snps=None, ids=None, log=None, n_threads=1):
+        names=('o', 'p', 'op'), double=False, block_snps=None, ids=None, log=None, n_threads=1,
+        cross_exact=False):
     """The three relationship matrices of relatedness disequilibrium regression (RDR; Young et
     al. 2018), from one pass over the genotypes.
 
@@ -863,6 +899,12 @@ def rdr(geno, mother=None, father=None, *, parental_sum=None, rows=None, freq=No
               (default: in-sample, as above)
     names     names of the three GRMs (default popstatgensim's labels 'o', 'p', 'op')
     double, block_snps, ids, log, n_threads   as in `build`
+    cross_exact
+              False (default): R_op from the identity (Z_o + Z_p)'(Z_o + Z_p) - Z_o'Z_o -
+              Z_p'Z_p, reusing the two symmetric products (about 25% less product work); it
+              differs from the general products by about 2e-6 of the matrix scale (single-
+              precision rounding amplified by the subtraction).  True: the general products (the
+              two general products per block of SNPs; slower).
 
     The matrices depend on the parents only through g: a parent whose genotype is missing
     counts as 2 p_par (so g = 2 p_par + the other parent's dosage; both missing: Z_p = 0),
@@ -966,6 +1008,7 @@ def rdr(geno, mother=None, father=None, *, parental_sum=None, rows=None, freq=No
     Zo_buf = np.empty((w, n), dtype=np.float32)
     Zp_buf = np.empty((w, n), dtype=np.float32)
     tmp = np.empty((w, n), dtype=np.float32) if len(luts) == 2 else None
+    Zs_buf = None if cross_exact else np.empty((w, n), dtype=np.float32)
     prod = _Product(n, lib, nt)
     t_dec = t_mul = 0.0
     with blas_threads(n_threads):
@@ -980,12 +1023,14 @@ def rdr(geno, mother=None, father=None, *, parental_sum=None, rows=None, freq=No
                 s1, r1, l1 = luts[1]
                 Zp += s1.decode(r1, cols, l1[cols], tmp[:p], nt)
             tb = time.time()
-            prod.add(acc[0], Zo)
-            prod.add(acc[1], Zp)
-            prod.add(acc[2], Zo, Zp)
+            if cross_exact:
+                prod.add_rdr(acc[0], acc[1], acc[2], Zo, Zp)
+            else:
+                np.add(Zo, Zp, out=Zs_buf[:p])
+                prod.add_rdr(acc[0], acc[1], acc[2], Zo, Zp, Zs_buf[:p])
             t_dec += tb - ta
             t_mul += time.time() - tb
-        del Zo_buf, Zp_buf, tmp, prod
+        del Zo_buf, Zp_buf, Zs_buf, tmp, prod
     timing.update(decode=t_dec, product=t_mul)
     acc[1] *= 0.5
     acc[2] *= 0.5

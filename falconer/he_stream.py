@@ -47,9 +47,10 @@ Standard errors
   relationship matrices vary between blocks.  Phenotype variance carried by entries that are
   nearly the same in every block (close relatives; for RDR with imputed parental sums, which
   are built from a person's own and relatives' genotypes, much of R_pp and R_op) is invisible
-  to it: with imputed parents its standard errors were 0.3 to 0.6 of the actual spread
-  (falconer RDR, E1c/E1d validations), against about 1 with true parents of unrelated
-  families.
+  to it: for RDR with imputed parents its standard errors were 0.26 to 0.81 of the actual
+  spread over 140 simulated datasets (worst for var_p), and 0.73 to 0.89 with the true
+  parental sums on the same two-generation pedigree, against about 1 for one generation of
+  nuclear families with true parents.
 * se='sandwich': the Gaussian sandwich of `he.fit`, cov(theta) = M^-1 cov(q) M^-T with
   cov(q_a, q_b) = 2 tr(A_a V' A_b V'), V' = P V P at the fitted V, with the traces estimated
   from the first `se_probes` (default 20) of the fit's own projected probes w:

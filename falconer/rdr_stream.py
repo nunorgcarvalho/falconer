@@ -60,9 +60,11 @@ parental sums (parental_sum=, i.e. imputed parents) and the jackknife for parent
 (true parents, mother=/father=).  The jackknife cannot see the phenotype variance carried by
 entries of R_pp and R_op that are nearly the same in every site block, which imputed sums make
 common (each is built from a person's own and relatives' genotypes): with fam_impute's sums
-on the E1c design its standard errors were 0.3 to 0.6 of the actual spread of the estimates,
-the sandwich's about 1 (E1d validation).  With true parents both are calibrated; the
-jackknife costs almost nothing extra, the sandwich about 0.6 of the fit's passes.
+(two generations, about 2,000 and 4,900 people, 140 datasets) its standard errors were 0.26
+to 0.81 of the actual spread of the estimates, the sandwich's 0.88 to 1.16, as the exact
+route's.  With true parents of one generation both are calibrated (1.0 to 1.2).  The sandwich
+costs about 0.6 of the fit's passes at 100 probes, as the jackknife does once its per-block
+products no longer fit in max_memory_gb, and stores none of them.
 The PC variance (`pc_var` and its parts) is computed exactly as in `rdr.fit`, with the
 products R_k A of the fixed-effect columns formed from the genotypes.
 
@@ -442,7 +444,7 @@ def _he_fit(G, y, X=None, *, grm_names=None, covariate_names=None, log=None, n_t
         se = _auto_se(G)
     elif se == 'jackknife' and G.parents in ('sum', 'target'):
         say("se='jackknife' with parental sums: the jackknife over sites understates the "
-            "standard errors with imputed parents (0.3 to 0.6 of the spread in simulations); "
+            "standard errors with imputed parents (0.26 to 0.81 of the spread in simulations); "
             "se='sandwich' (the default) is calibrated")
     jackknife = se == 'jackknife'
     if jackknife and G.n_blocks < 2:

@@ -245,11 +245,17 @@ class _Classes:
         return self._pc[c]
 
     def compatible(self, cids, codes):
-        """(len(cids),) bool: classes whose observation matches `codes` (negative: free)."""
+        """(len(cids),) bool: classes whose observation matches `codes` (negative: free).
+        Pair codes of new classes are computed in one batch."""
+        cids = [int(c) for c in cids]
+        todo = sorted({c for c in cids if c >= 0 and self._pc[c] is None})
+        if todo:
+            pc = self.sp.pair_codes(self.rep_rows(todo))
+            for c, row in zip(todo, pc):
+                self._pc[c] = row
         m = np.asarray(codes) >= 0
         cv = np.asarray(codes)[m]
-        return np.array([c >= 0 and bool(np.all(self.pair_codes(int(c))[m] == cv))
-                         for c in cids], bool)
+        return np.array([c >= 0 and bool(np.all(self._pc[c][m] == cv)) for c in cids], bool)
 
     def mapidx(self, c):
         """(Ef,) map index of each usable event in class c (constant over the class: the bits
@@ -368,6 +374,7 @@ class LumpedRunner(_Runner):
             raise ValueError('the lumped chain does not support lazy links')
         self.C = _Classes(self, mode)
         self._compat_cache = {}
+        self.root_truncated = False
 
     # -- classes of an interval ---------------------------------------------------------------
 
@@ -384,16 +391,19 @@ class LumpedRunner(_Runner):
             out[i] = cache[int(c)]
         return out
 
-    def _closure(self, cids, j):
-        """The classes compatible with interval j reached from `cids` by single events."""
+    def _closure(self, cids, j, cap=None):
+        """The classes compatible with interval j reached from `cids` by single events, and
+        whether the closure is complete (False when it passed `cap` classes: then the classes
+        found so far)."""
         S = list(dict.fromkeys(int(c) for c in cids))
         inS = set(S)
         i = 0
         while i < len(S):
+            if cap is not None and len(S) > cap:
+                return S, False
             p = self.C.profile(S[i])
             i += 1
-            d = np.unique(p.dc)
-            d = [int(x) for x in d.tolist() if x not in inS]
+            d = [int(x) for x in np.unique(p.dc).tolist() if x not in inS]
             if not d:
                 continue
             ok = self._compat(j, d)
@@ -403,32 +413,52 @@ class LumpedRunner(_Runner):
                     inS.add(x)
             if len(S) > self.o.closure_cap:
                 raise LimitExceeded('live', 'class closure of %d classes' % len(S))
-        return S
+        return S, True
 
-    def _interval_classes(self, j, max_steps):
-        """(classes of interval j, why the seed search stopped): seeds from a capped
-        enumeration, then the class closure (module notes)."""
+    def _interval_classes(self, j, max_steps, cap=None):
+        """(classes of interval j, why the seed search stopped, closure complete): seeds from
+        a capped enumeration, then the class closure up to `cap` classes (module notes)."""
         P, st, stopped = self.sp.start(self.track.codes[j], cap=self.o.lump_seed,
                                        max_steps=max_steps)
         self._count(st)
         if P.shape[0] == 0:
-            return [], stopped
+            return [], stopped, True
         cids = self.C.ids(P)
         cids = np.unique(cids[cids >= 0])
         cids = [int(c) for c, ok in zip(cids.tolist(), self._compat(j, cids.tolist())) if ok]
         if not cids:
-            return [], stopped
-        return self._closure(cids, j), stopped
+            return [], stopped, True
+        S, complete = self._closure(cids, j, cap)
+        return S, stopped, complete
+
+    def _root_candidates(self):
+        tr, o = self.track, self.o
+        if o.root is not None:
+            return [int(o.root)]
+        order = np.lexsort((-(tr.end - tr.start), -tr.n_active))
+        return order[:max(1, o.n_start, o.lump_root_tries)].tolist()
 
     def _choose_root(self):
+        """The candidate with the smallest complete class closure (each capped at
+        `lump_root_cap` classes); if none completes, the smallest truncated set (its start
+        weights then miss the classes not found: `root_truncated`)."""
         o = self.o
-        best = None
+        best, part = None, None
         tried = []
         for j in self._root_candidates():
-            S, stopped = self._interval_classes(j, max(1, min(o.start_steps, self._budget())))
-            tried.append((int(j), len(S), stopped))
-            if S and len(S) <= o.max_live and (best is None or len(S) < len(best[1])):
+            cap = o.lump_root_cap if best is None else min(o.lump_root_cap, len(best[1]))
+            S, stopped, complete = self._interval_classes(
+                j, max(1, min(o.start_steps, self._budget())), cap)
+            tried.append((int(j), len(S), stopped if complete else 'cap'))
+            if not S:
+                continue
+            if complete and len(S) <= o.max_live and (best is None or len(S) < len(best[1])):
                 best = (j, S)
+            elif not complete and (part is None or len(S) < len(part[1])):
+                part = (j, S)
+        self.root_truncated = best is None and part is not None
+        if best is None:
+            best = part
         if best is None:
             if all(t[1] == 0 and t[2] is None for t in tried):
                 raise ChainError('no state matches the observation at the start')
@@ -444,16 +474,14 @@ class LumpedRunner(_Runner):
 
     # -- operators ----------------------------------------------------------------------------
 
-    def _hidden(self, k, src, alpha):
-        lens = self.cum[:, k + 1] - self.cum[:, k]
-        j = int(self.itv[k])
-        if self._active(lens).size == 0:
-            return _Mat(sps.identity(src.shape[0], format='csr')), src, alpha.copy()
-        cids = self.C.of_reps(src)
-        S = self._closure(cids, j)
+    def _generator(self, S, lens):
+        """The lumped generator on the classes S (all profiled), and the rates from S into the
+        compatible classes outside S (`_hidden`): (A (n, n) csr, boundary {class: (rows,
+        rates)})."""
         n = len(S)
         pos = {c: i for i, c in enumerate(S)}
         rows, cols, vals = [], [], []
+        out_r, out_c, out_v = [], [], []
         diag = np.zeros(n)
         for i, c in enumerate(S):
             p = self.C.profile(c)
@@ -461,24 +489,80 @@ class LumpedRunner(_Runner):
             diag[i] = -(L * (1.0 - p.inv * self.C.islink)).sum() + (L * p.stay).sum()
             if p.dc.size:
                 ix = np.array([pos.get(int(x), -1) for x in p.dc.tolist()], np.int64)
+                v = L[p.de] * p.df
                 m = ix >= 0
                 rows.append(np.full(int(m.sum()), i))
                 cols.append(ix[m])
-                vals.append(L[p.de[m]] * p.df[m])
+                vals.append(v[m])
+                o = ~m & (v > 0)
+                out_r.append(np.full(int(o.sum()), i))
+                out_c.append(p.dc[o])
+                out_v.append(v[o])
         idx = np.arange(n)
         A = sps.csr_matrix((np.concatenate(vals + [diag]),
                             (np.concatenate(rows + [idx]), np.concatenate(cols + [idx]))),
                            shape=(n, n))
-        if not np.isfinite(A.data).all():
-            raise ChainError('non-finite map length between %.6g and %.6g cM'
-                             % (self.pos[k], self.pos[k + 1]))
-        src_idx = np.array([pos[int(c)] for c in cids], np.int64)
+        return A, (np.concatenate(out_r + [np.zeros(0, np.int64)]),
+                   np.concatenate(out_c + [np.zeros(0, np.int64)]),
+                   np.concatenate(out_v + [np.zeros(0)]))
+
+    def _expm_op(self, A, src_idx):
+        n = A.shape[0]
         if n <= max(self.o.dense_max, 2000):
             Ex = scipy.linalg.expm(A.toarray())
             np.maximum(Ex, 0.0, out=Ex)
-            op = _Dense(Ex, src_idx)
-        else:
-            op = _Sparse(A, src_idx, n)
+            return _Dense(Ex, src_idx)
+        return _Sparse(A, src_idx, n)
+
+    def _hidden(self, k, src, alpha):
+        """Hidden moves over a stretch of interval j on a growing class set (finite-state
+        projection): the compatible classes just outside the set absorb what flows to them;
+        while more than `lump_fsp_tol` of the (normalized) mass is absorbed, the absorbing
+        classes holding mass are added.  What is still absorbed at the end is dropped and
+        counted in the discarded mass (as pruning)."""
+        lens = self.cum[:, k + 1] - self.cum[:, k]
+        j = int(self.itv[k])
+        if self._active(lens).size == 0:
+            return _Mat(sps.identity(src.shape[0], format='csr')), src, alpha.copy()
+        cids = [int(c) for c in self.C.of_reps(src)]
+        a0 = alpha / alpha.sum() if alpha.sum() > 0 else alpha
+        S = list(cids)
+        tol = min(float(self.o.lump_fsp_tol), float(self.o.prune))   # prune 0: exact
+        while True:
+            A, (br, bc, bv) = self._generator(S, lens)
+            if bc.size:
+                cand = np.unique(bc)
+                ok = self._compat(j, cand.tolist())
+                comp = set(cand[ok].tolist())
+                keep = np.array([c in comp for c in bc.tolist()], bool)
+                br, bc, bv = br[keep], bc[keep], bv[keep]
+            if not bc.size:
+                lost = 0.0
+                break
+            B = np.unique(bc)
+            bpos = {c: q for q, c in enumerate(B.tolist())}
+            n, nb = len(S), B.size
+            # absorbing boundary: columns for B, no rows out of B
+            Aext = sps.bmat([[A, sps.csr_matrix((bv, (br, [bpos[c] for c in bc.tolist()])),
+                                                shape=(n, nb))],
+                             [sps.csr_matrix((nb, n)), sps.csr_matrix((nb, nb))]]).tocsr()
+            x = np.zeros(n + nb)
+            x[:len(cids)] = a0
+            from scipy.sparse.linalg import expm_multiply
+            y = np.maximum(expm_multiply(Aext.T.tocsr(), x), 0.0)
+            yb = y[n:]
+            lost = float(yb.sum())
+            if lost <= tol or len(S) >= self.o.closure_cap:
+                break
+            add = B[yb > tol / max(1, nb)]
+            if not add.size:
+                add = B[[int(np.argmax(yb))]]
+            S += [int(c) for c in add.tolist()]
+            if len(S) > self.o.closure_cap:
+                raise LimitExceeded('live', 'class closure of %d classes' % len(S))
+        self.discarded += lost
+        self.fsp_lost = getattr(self, 'fsp_lost', 0.0) + lost
+        op = self._expm_op(A, np.arange(len(cids)))
         return op, self.C.rep_rows(S), np.maximum(op.fwd(alpha), 0.0)
 
     def _to_op(self, n_src, ent, j_next):
@@ -577,8 +661,9 @@ class LumpedRunner(_Runner):
     def _restart(self, src, j_next, where=None):
         if self.o.on_contradiction == 'fail':
             raise ChainError('no compatible state is reached at %s' % (where,))
-        S, stopped = self._interval_classes(
-            j_next, max(1, min(self.o.start_steps, self._budget())))
+        S, stopped, complete = self._interval_classes(
+            j_next, max(1, min(self.o.start_steps, self._budget())), self.o.lump_root_cap)
+        self.root_truncated = self.root_truncated or not complete
         if not S:
             if stopped is not None:
                 raise LimitExceeded('steps', 'lumped restart')
@@ -606,6 +691,9 @@ class LumpedRunner(_Runner):
                          max_enum=int(C.max_enum),
                          evaluations=int(C.steps),
                          size_balance=kinds.count('balance'), size_guess=kinds.count('guess'))
-        d['log_z_complete'] = kinds.count('guess') == 0 and kinds.count('balance') == 0
+        d['lump']['root_truncated'] = bool(self.root_truncated)
+        d['lump']['fsp_lost'] = float(getattr(self, 'fsp_lost', 0.0))
+        d['log_z_complete'] = kinds.count('guess') == 0 and kinds.count('balance') == 0 \
+            and not self.root_truncated
         d['log_z_for_scoring'] = False
         return res

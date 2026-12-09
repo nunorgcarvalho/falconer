@@ -133,7 +133,11 @@ class ChainOptions:
     lump_enum_steps  search steps per class enumeration
     lump_samples  a class's event shares are computed on all its states up to this many, else
                 on a uniform sample of this many
-    lump_max_steps  class evaluations (states whose class is computed) per chromosome"""
+    lump_max_steps  class evaluations (states whose class is computed) per chromosome
+    lump_root_cap   classes per root candidate or restart (a larger set is truncated)
+    lump_root_tries root candidates tried (at least n_start)
+    lump_fsp_tol    mass a hidden move may lose to classes not yet reached (finite-state
+                projection, `_lumped`); what is lost is counted as discarded"""
     max_live: int = 10000
     max_steps: int = 5_000_000
     prune: float = 1e-6
@@ -150,6 +154,9 @@ class ChainOptions:
     lump_enum_steps: int = 2_000_000
     lump_samples: int = 512
     lump_max_steps: int = 20_000_000
+    lump_root_cap: int = 400
+    lump_root_tries: int = 10
+    lump_fsp_tol: float = 1e-7
 
 
 @dataclass

@@ -55,7 +55,14 @@ and `snipar_pc` use it.
    $C_j=\lambda_jB_j+(1-\lambda_j)\bar p_je_0$.
 4. **$K$ by cross-validation.** With `n_pcs=None`, $K$ from 0 up to `max_pcs` is the one that minimizes the
    held-out squared error of the shrunk predictions on projected held-out unrelateds, weighted by
-   $1/(\bar p(1-\bar p))$. $K=0$ is the pooled mean.
+   $1/(\bar p(1-\bar p))$. $K=0$ is the pooled mean. A projected score sums over every variant,
+   so a held-out genotype would otherwise enter its own prediction through its score, a gain of
+   about $K/m$ for every added PC whatever the PC captures. The evaluated variants are therefore
+   split into 20 contiguous groups, and each group is predicted from held-out scores projected
+   without it (rescaled by $1/(1-\sum_{j\in\text{group}}v_{jk}^2)$ per PC, $v$ the unit-norm
+   loadings). Given PCs (`pcs=`) are used as they are. In a small closed population the PCs
+   capture family structure at every scale, and a large $K$ is then expected; the curve and the
+   held-out count are in `diagnostics['cv']` and `diagnostics['cv_info']`.
 5. **The covariance stays pooled.** Only the mean is ancestry-specific. $W$ is built from the
    pooled kinship model and applied to $g-\mu_{\ell j}$. This is a deliberate approximation: with
    an ancestry-specific mean the genotype variance is ancestry-specific too.

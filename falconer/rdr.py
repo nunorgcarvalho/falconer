@@ -402,7 +402,9 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
                 positions of the GRMs that make up the direct component (default (0,)) and the
                 non-direct one (default every other GRM)
     fit_kw      passed on to greml.fit or he.fit (solver, init, se, diagonal, ...); with
-                RDROperators: n_probes, seed, se ('jackknife' or None), diagonal, max_memory_gb
+                RDROperators: n_probes, seed, se ('auto', the default: 'sandwich' for parental
+                sums and 'jackknife' over sites for parental genotypes; or either, or None),
+                se_probes, diagonal, max_memory_gb (see falconer.rdr_stream)
 
     An intercept is always added.  Individuals with a missing value in y, X or pcs are left
     out (RDRResult.individuals: the rows used)."""

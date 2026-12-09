@@ -43,6 +43,26 @@ Standard errors
   every component is removed together.  The per-block contributions are kept in memory when
   they fit in `max_memory_gb`; otherwise only the small projections Z_b' w are kept and
   the products Z_b (Z_b' w) recomputed (one more matvec pass).
+  It treats the site blocks as independent replicates, so it sees only how the
+  relationship matrices vary between blocks.  Phenotype variance carried by entries that are
+  nearly the same in every block (close relatives; for RDR with imputed parental sums, which
+  are built from a person's own and relatives' genotypes, much of R_pp and R_op) is invisible
+  to it: with imputed parents its standard errors were 0.3 to 0.6 of the actual spread
+  (falconer RDR, E1c/E1d validations), against about 1 with true parents of unrelated
+  families.
+* se='sandwich': the Gaussian sandwich of `he.fit`, cov(theta) = M^-1 cov(q) M^-T with
+  cov(q_a, q_b) = 2 tr(A_a V' A_b V'), V' = P V P at the fitted V, with the traces estimated
+  from the first `se_probes` (default 20) of the fit's own projected probes w:
+  tr(A_a V' A_b V') ~ mean_w (V' A_a w)'(A_b V' w), unbiased because w = P w and V' P = V'.
+  The products K_k w of the fit are reused, so it costs one more pass over the genotypes on
+  (K + 1) se_probes columns (about 0.6 of the fit's passes at 100 probes and the default).
+  Added to it is the Monte Carlo covariance of theta from the random traces (the covariance
+  over probes of the per-probe terms of M, applied to theta, / n_probes; its share of each
+  variance is in diagnostics['se_mc_share']), so the standard errors cover the
+  randomization too.  It accounts for every pair, related or not, like the exact sandwich,
+  and is calibrated for a (near-)Gaussian phenotype.  The standard error's own Monte Carlo
+  spread (about 2% at n = 2,000) comes from the fitted theta, not from se_probes: it was the
+  same at 10 and at 100 sandwich probes.
 * se=None: no standard errors (NaN), one pass.
 
 Generic form (for the follow-up RDR fit)
@@ -436,8 +456,11 @@ def fit_streaming(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=5
                1/sqrt(n_probes)
     seed       seed of the probes (numpy default_rng)
     se         'jackknife' (default; over n_blocks blocks of sites), 'sandwich' (the Gaussian
-               sandwich of he.fit from the same probes, plus their Monte Carlo variance; one
-               more pass over the genotypes on (K + 1) n_probes columns) or None
+               sandwich of he.fit from the fit's probes, plus their Monte Carlo variance; one
+               more pass over the genotypes on (K + 1) se_probes columns) or None.  Prefer
+               the sandwich in samples with close relatives (module docstring)
+    se_probes  se='sandwich': how many of the fit's probes estimate the sandwich's traces
+               (default 20, at most n_probes); recorded in result.se_probes
     n_blocks   contiguous site blocks (the jackknife units, and the unit of work)
     max_memory_gb  keep the per-block products for the jackknife (n (n_probes + c) doubles
                per block and component) when they fit, otherwise recompute them (one more

@@ -50,8 +50,19 @@ Memory: O(n (B + c)) plus, per operator, a packed copy of its rows in each layou
 and individual-major, n m / 4 bytes each; 2n m / 4 for the parents), so Z'U runs over the
 operator's rows only, whatever else the input holds; for the jackknife, the per-block
 products in single precision (12 n (B + c) bytes per block) when they fit `max_memory_gb`.
-BLAS runs on one thread.  Standard errors: a delete-one-block jackknife over sites
-(n_blocks contiguous blocks), as `he.fit_streaming`.
+BLAS runs on one thread.
+
+Standard errors (se=, see `falconer.he_stream`): 'sandwich', the randomized Gaussian
+sandwich of the exact route (`he.fit`'s) from se_probes of the fit's probes plus the Monte
+Carlo variance of the traces; 'jackknife', a delete-one-block jackknife over sites (n_blocks
+contiguous blocks), as `he.fit_streaming`; or None.  The default 'auto' is the sandwich for
+parental sums (parental_sum=, i.e. imputed parents) and the jackknife for parental genotypes
+(true parents, mother=/father=).  The jackknife cannot see the phenotype variance carried by
+entries of R_pp and R_op that are nearly the same in every site block, which imputed sums make
+common (each is built from a person's own and relatives' genotypes): with fam_impute's sums
+on the E1c design its standard errors were 0.3 to 0.6 of the actual spread of the estimates,
+the sandwich's about 1 (E1d validation).  With true parents both are calibrated; the
+jackknife costs almost nothing extra, the sandwich about 0.6 of the fit's passes.
 The PC variance (`pc_var` and its parts) is computed exactly as in `rdr.fit`, with the
 products R_k A of the fixed-effect columns formed from the genotypes.
 
@@ -429,6 +440,10 @@ def _he_fit(G, y, X=None, *, grm_names=None, covariate_names=None, log=None, n_t
                          "fit, got %r" % (se,))
     if se == 'auto':
         se = _auto_se(G)
+    elif se == 'jackknife' and G.parents in ('sum', 'target'):
+        say("se='jackknife' with parental sums: the jackknife over sites understates the "
+            "standard errors with imputed parents (0.3 to 0.6 of the spread in simulations); "
+            "se='sandwich' (the default) is calibrated")
     jackknife = se == 'jackknife'
     if jackknife and G.n_blocks < 2:
         raise ValueError('the jackknife needs at least 2 blocks of sites (operators(n_blocks=))')
@@ -487,7 +502,10 @@ def fit_streaming(geno, y, pcs=None, X=None, *, mother=None, father=None, parent
               parent indices, the rows of geno with both parents known).  NaN = missing
     n_probes  random probes for the traces; Monte Carlo noise shrinks as 1/sqrt(n_probes)
     seed      seed of the probes (numpy default_rng); kept in result.fit.seed
-    se        'jackknife' (default; delete-one-block over n_blocks blocks of sites) or None
+    se        'auto' (default: 'sandwich' for parental sums, 'jackknife' for parental
+              genotypes), 'sandwich' (randomized Gaussian sandwich + Monte Carlo variance),
+              'jackknife' (delete-one-block over n_blocks blocks of sites) or None; see the
+              module docstring
     n_blocks  contiguous blocks of sites (ignored when geno is an RDROperators)
     diagonal  False (default): distinct pairs only, as he.fit; True: also the squares
     max_memory_gb  keep the per-block products for the jackknife (single precision, 12 n
@@ -495,7 +513,8 @@ def fit_streaming(geno, y, pcs=None, X=None, *, mother=None, father=None, parent
               them (one more pass over the genotypes)
     n_threads threads of the genotype kernel (None: all available)
     rdr_kw    passed on to `falconer.rdr.fit`: direct_pcs, min_segregation, grm_names,
-              direct, nondirect, covariate_names (pc_effect must stay 'fixed')"""
+              direct, nondirect, covariate_names (pc_effect must stay 'fixed'), and
+              se_probes (se='sandwich': the fit's probes used for its traces, default 20)"""
     from . import rdr
     if isinstance(geno, RDROperators):
         if any(v is not None for v in (mother, father, parental_sum, rows, freq)):

@@ -105,7 +105,8 @@ membership) are in [pedimpute_input.md](pedimpute_input.md); dense biobank cohor
 
 **When to use which.** The default is `best` (`impute(geno, fam)`, D-0112): `snipar_rel` with
 the exact Mendelian prior where it covers a proband, glaive and the frequency methods elsewhere
-([best.md](best.md)).
+([best.md](best.md)). When the run has PCs (`pcs=` or a PC mean) `best` runs every
+relatives-based member on the PC mean (D-0115); `best:mean=pop` opts out.
 
 - Simulations and known pedigrees: `best` (or `glaive` alone). It uses every relative and returns
   $\theta^\perp$ per relationship class.

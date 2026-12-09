@@ -138,6 +138,12 @@ def _build_plans(casc, ctx, probands, say):
     (`Method.fill_nan`, snipar) also gets a *fallback* plan from the first later method that
     covers it, in `aux` ([(method, positions, plan)]; `fb` (p,) is the index of that method, -1
     for none): the engine fills the block method's NaN SNPs from it."""
+    if isinstance(casc, Cascade):
+        casc = casc.for_mean(ctx)          # a cascade's PC form under a PC mean (D-0115)
+        if casc.mean:
+            ctx.options['cascade_mean'] = 'pc' if casc.mean == 'pc' else 'pop'
+            say('%s: %s members' % (casc.key, 'PC-mean' if casc.mean == 'pc'
+                                    else 'population-mean'))
     ms = casc.methods if isinstance(casc, Cascade) else [casc]
     single = not isinstance(casc, Cascade)
     if single:
@@ -596,7 +602,9 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
               them: a cascade, each proband taking the first method that covers it.
               `methods()` lists the registry.  Default 'best' (D-0112): observed parents,
               then snipar_rel with the exact Mendelian prior on a pedigree, then glaive and
-              the frequency methods (methods/best.py)
+              the frequency methods (methods/best.py); with PCs given (`pcs=`, mean='pc' or a
+              MeanModel.pc) its PC form, every relatives-based member on the PC mean
+              (D-0115; 'best:mean=pop' opts out)
     targets   the probands: None or 'parents' (every genotyped node with a known parent),
               genotype rows, or a boolean mask over the rows
     freq      (m,) external frequencies of A1, one per SNP of geno (mean='given')
@@ -1087,6 +1095,8 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
     wm = weights.pop() if len(weights) == 1 else None
     options = {'mean_model': mu.to_dict(), 'weights': wm, 'kinship': kinship, 'dtype': dtype,
                'block_snps': w, 'n_threads': nt, 'store': bool(store)}
+    if ctx.options.get('cascade_mean'):
+        options['cascade_mean'] = ctx.options['cascade_mean']     # 'pc' or 'pop' (D-0115)
     n_by = {}
     for lab in source[source != '']:
         n_by[lab] = n_by.get(lab, 0) + 1

@@ -22,7 +22,9 @@ Inputs
                        it has any, are the skeleton
   --ibd file           IBD segments for the snipar methods: IID1 IID2 CHR START_BP END_BP STATE
   --pcs file           principal components: FID IID PC1 PC2 ... (every .fam individual), for the
-                       'pc' mean and the *_pc methods
+                       'pc' mean and the *_pc methods.  With PCs (or --mean pc) the default
+                       --method best runs its PC form (decision D-0115); --method best:mean=pop
+                       keeps the population-mean members
   --freq file          allele frequencies of A1: SNP and FREQ columns (PLINK 2 .afreq: ID,
                        ALT_FREQS), for --mean given
   --betas file         SNP effects of A1: SNP, optional A1, then one column per trait; effects

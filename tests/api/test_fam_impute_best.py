@@ -444,12 +444,13 @@ def test_best_on_structure_graphs_expected_and_realized():
     r3 = fi.impute(G, s2, 'best', targets=targets, freq=p, kinship='realized', block_snps=25)
     assert r3.options['kinship'] == 'realized' and (r3.source != '').all()
     assert np.isfinite(np.asarray(r3.par_sum, float)).all()
-    # with the PC mean: the lone probands use uaf_pc, the relatives-based ones the pooled mean
+    # with the PC mean: best runs its PC form (D-0115), the lone probands use uaf_pc
     pcs = np.random.default_rng(2).normal(size=(nodes.size, 2))
     r4 = fi.impute(G, s2, 'best', targets=targets, pcs=pcs,
                    mean_options=dict(n_pcs=2, unrelated=rows[::2]),
                    kinship='realized', block_snps=25)
     assert r4.options['mean_model']['kind'] == 'pc' and (r4.source != '').all()
+    assert r4.options['cascade_mean'] == 'pc'
     assert np.isfinite(np.asarray(r4.par_sum, float)).all()
 
 

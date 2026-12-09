@@ -53,8 +53,10 @@ In a cascade, a block method's NaN SNPs (snipar without backup, at SNPs the IBD 
 are filled per SNP by the next method that covers the proband; `source` then reads
 'snipar+glaive' for the probands whose estimate mixes the two (see the engine).  Under a PC
 mean (`mean='pc'`) a member that does not ask for it (no 'pcs' token) uses the population mean
-of the same model: only uaf_pc, af_pc, glaive:mean=pc and snipar_pc use the ancestry-specific
-means.
+of the same model: only the members with the 'pcs' token (uaf_pc, af_pc, snipar_pc and the
+`:mean=pc` forms of glaive, snipar_rel and lin_*) use the ancestry-specific means.  A cascade
+registered with a PC form (`pc_keys`, `best`) runs that form when the run has a PC mean
+(`Cascade.for_mean`, decision D-0115).
 """
 import hashlib
 import importlib
@@ -323,10 +325,36 @@ class Cascade:
     `pcs_on_request`: the PC mean is built only when the run asks for it (`pcs=` or
     `mean='pc'`); otherwise the members that need it (uaf_pc, af_pc) are skipped, as they are when
     the run has no PC token.  Without it, a member that requires 'pcs' makes the engine fit
-    the PC mean itself."""
+    the PC mean itself.
+
+    `mean` and `pc_methods`: a cascade registered with a PC form (`register_cascade(...,
+    pc_keys=...)`, `best`, decision D-0115) has `mean` 'auto' (the default: the PC form when the
+    run has a PC mean, see `for_mean`), 'pop' (the opt-out `best:mean=pop`: the population-mean
+    members whatever the run's mean) or 'pc' (`best:mean=pc`: the PC form, which asks the engine
+    for the PC mean).  '' for a cascade without a PC form."""
     methods: list
     key: str = ''
     pcs_on_request: bool = False
+    pc_methods: list = None
+    mean: str = ''
+
+    def for_mean(self, ctx):
+        """The cascade to run under the context's mean model: for `mean='auto'`, the PC form
+        when the run's mean is the PC mean (`pcs=`, `mean='pc'` or a `MeanModel.pc`), except on a
+        FamilyEnsemble (the PC forms of glaive and snipar_rel are not defined there; the
+        population-mean form runs, with a note).  `mean='pc'` without a PC mean is an error."""
+        kind = getattr(ctx.mean, 'kind', None)
+        if self.mean == 'pc' and kind != 'pc':
+            raise ValueError("%s:mean=pc needs the run's PC mean (pcs=, mean='pc' or "
+                             "MeanModel.pc); the run's mean is %r" % (self.key, kind))
+        if self.mean != 'auto' or kind != 'pc' or not self.pc_methods:
+            return self
+        from ._ensemble import FamilyEnsemble
+        if isinstance(ctx.fam, FamilyEnsemble):
+            ctx.say('%s: the PC forms are not defined on a FamilyEnsemble; the population-mean '
+                    'members run (the PC mean serves uaf_pc and af_pc only)' % self.key)
+            return self
+        return replace(self, methods=list(self.pc_methods), mean='pc')
 
     @property
     def label(self):
@@ -388,13 +416,15 @@ def register(keys, factory=None, *, replace=False):
     return add if factory is None else add(factory)
 
 
-def register_cascade(key, keys, *, replace=False, pcs_on_request=False):
+def register_cascade(key, keys, *, replace=False, pcs_on_request=False, pc_keys=None):
     """Register a named cascade of method keys (tried in order).  `pcs_on_request`: see
-    `Cascade`."""
+    `Cascade`.  `pc_keys`: the cascade's PC form, run in place of `keys` when the run has a PC
+    mean (`Cascade.for_mean`); the key then takes `mean=auto|pop|pc` (`'best:mean=pop'`)."""
     if (key in _REGISTRY or key in _CASCADES) and not replace:
         raise ValueError('method key %r is already registered' % key)
     _CASCADES[key] = [str(k) for k in keys]
-    _CASCADE_OPTS[key] = {'pcs_on_request': bool(pcs_on_request)}
+    _CASCADE_OPTS[key] = {'pcs_on_request': bool(pcs_on_request),
+                          'pc_keys': None if pc_keys is None else [str(k) for k in pc_keys]}
     _REGISTRY.pop(key, None)
 
 
@@ -429,11 +459,23 @@ def resolve(spec):
         raise TypeError('method must be a key, a Method, or a list of those, got %r' % (spec,))
     base, params = _split_key(spec)
     if base in _CASCADES:
+        opts = _CASCADE_OPTS.get(base, {})
+        pc_keys = opts.get('pc_keys')
+        mean = 'auto' if pc_keys else ''
         if params:
-            raise ValueError('a cascade key takes no parameters: %r' % spec)
-        c = resolve(_CASCADES[base])
+            if not pc_keys or set(params) != {'mean'}:
+                raise ValueError('a cascade key takes no parameters: %r' % spec if not pc_keys
+                                 else "cascade %r takes only mean=auto|pop|pc: %r" % (base, spec))
+            mean = params['mean'].strip().lower()
+            if mean not in ('auto', 'pop', 'pc'):
+                raise ValueError("%s: mean must be 'auto', 'pop' or 'pc', got %r"
+                                 % (base, params['mean']))
+        c = resolve(pc_keys if mean == 'pc' else _CASCADES[base])
         c.key = base
-        c.pcs_on_request = _CASCADE_OPTS.get(base, {}).get('pcs_on_request', False)
+        c.pcs_on_request = opts.get('pcs_on_request', False) and mean != 'pc'
+        c.mean = mean
+        if pc_keys and mean == 'auto':
+            c.pc_methods = resolve(pc_keys).methods
         return c
     if base not in _REGISTRY:
         raise KeyError('unknown method %r (registered: %s)' % (base, ', '.join(sorted(

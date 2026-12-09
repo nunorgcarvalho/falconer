@@ -3,8 +3,8 @@
 `best` works at the **allele level** (decision D-0062, task HB-3): within each SNP, the parental
 alleles the genotyped children reveal come from snipar exactly; the alleles they do not reveal
 (an IBD2 locus, a one-child family, no usable IBD) come from the next most accurate source,
-glaive's relatives-only prediction; with no genotyped relative, from allele frequencies (pooled;
-PC-aware only once validated, D-0058). `snipar_rel` does exactly this, jointly, through one
+glaive's relatives-only prediction; with no genotyped relative, from allele frequencies. When
+the run has PCs every one of these sources is ancestry-specific (D-0115, "PCs given" below). `snipar_rel` does exactly this, jointly, through one
 posterior ([snipar_rel.md](snipar_rel.md)). So `best` is
 
 ```
@@ -26,8 +26,45 @@ sibships and one-parent families is `snipar_rel` with `prior='auto'`, which is t
 Mendelian prior on every pedigree (`from_pedigree`, `from_parents`, `from_table`, `from_pairs`)
 and the linear prior on moment tables and ensembles, where the Mendelian one is not defined. The
 transmission method is to take this slot once its readout (TM-3) is built and wins the benchmark.
-`best` keeps the pooled frequency for `snipar_rel` and glaive; their PC-mean forms
-(`snipar_rel:mean=pc`, `glaive:mean=pc`) are opt-in.
+When the run has PCs, `best` is its PC form (D-0115, next section).
+
+## PCs given: the PC form (D-0115)
+
+**What "PCs given" means.** The run has a PC mean: `impute(..., pcs=scores)` (one row per
+genotype row; the engine builds the PC mean from them), `mean='pc'` (the engine computes PCs
+itself, because it was asked to), or `mean=MeanModel.pc(...)`. On the command line,
+`falconer fam-impute --pcs pcs.txt` or `--mean pc`. Without any of these no PCs are fitted and
+`best` is the population-mean list above, exactly as before D-0115.
+
+**The PC form.** With PCs given, `best` runs
+
+```
+observed, snipar_rel:mean=pc, glaive:mean=pc, lin_FS:mean=pc, lin_eq2:mean=pc, lin_eq3:mean=pc,
+lin_eq4:mean=pc, uaf_pc, uaf_pop, af_pc, af_pop
+```
+
+so every estimate centers at an ancestry-specific mean: snipar_rel at each person's PC-mean
+frequency, its Mendelian prior's latent founders at their descendants' ancestry
+([snipar_rel.md](snipar_rel.md)); glaive and `lin_*` with their pooled-kinship weights applied to
+genotypes centered at the PC mean ([frequency.md](frequency.md)); the lone probands at `uaf_pc`.
+Sources read `snipar_rel[pc]`, `glaive[pc]`, `lin_eq4[blup,pc]`, and
+`result.options['cascade_mean']` is `'pc'` (`'pop'` for the population-mean form).
+
+**Why.** Pooled frequencies leave an error in the imputed parents along the ancestry axis, and
+RDR's both-set fit then puts part of an ancestry-linked environment into the direct PC effect
+(+0.04 to +0.14 in the benches); the PC form removes that leak at no imputation-accuracy cost
+(D-0111, D-0115; "Measured" below).
+
+**Opt-out and opt-in.** `method='best:mean=pop'` (`--method best:mean=pop`) keeps the
+population-mean members under a PC mean (the PC mean then serves only `uaf_pc` and `af_pc`,
+the behavior before D-0115). `best:mean=pc` asks for the PC form and makes the engine build the
+PC mean if the run has none; with given frequencies (`freq=`, `mean='given'` or `'pop'`) it is an
+error. `best:mean=auto` is the default.
+
+**Not on ensembles.** The PC forms of glaive and snipar_rel are not defined on a
+`FamilyEnsemble`; there `best` keeps its population-mean members, with a log note.
+
+`best_proband` has no PC form.
 
 **What it assumes.** Nothing of its own: each proband's estimate carries the assumptions of the
 method that served it, and `source` says which.
@@ -81,14 +118,13 @@ information rule reads: RDR leaves out probands below 0.02 by default ([rdr.md](
 
 ## The mean model inside `best`
 
-- snipar_rel, glaive and `lin_*` run on the **population mean**, a settled choice until the
-  structured benchmark says otherwise. `best_proband`'s snipar uses the pooled frequency with
-  backup off (D-0048 5).
-- The PC mean is built **only when the run asks for it** (`pcs=` or `mean='pc'`). Then `uaf_pc` and
-  `af_pc` serve the lone probands with ancestry-specific means, and every member without the `pcs`
-  token reads the pooled frequency of the same PC model. Without it, `uaf_pc` and `af_pc` are
-  skipped and `uaf_pop`/`af_pop` serve the lone probands. (Implementation-time refinements of the
-  design.)
+- Without PCs, snipar_rel, glaive and `lin_*` run on the **population mean**; `uaf_pc` and `af_pc`
+  are skipped and `uaf_pop`/`af_pop` serve the lone probands.
+- The PC mean is built **only when the run asks for it** (`pcs=`, `mean='pc'`, a `MeanModel.pc`,
+  or `best:mean=pc`). Then `best` runs its PC form (above). In a cascade under a PC mean, every
+  member without the `pcs` token (in `best:mean=pop`, all but `uaf_pc` and `af_pc`) reads the
+  pooled frequency of the same PC model.
+- `best_proband`'s snipar uses the pooled frequency with backup off (D-0048 5).
 
 ## Entries that rarely fire
 
@@ -101,8 +137,9 @@ information rule reads: RDR leaves out probands below 0.02 by default ([rdr.md](
 
 ## Code
 
-`falconer/fam_impute/methods/best.py` (`BEST`, `BEST_PROBAND`, `register_cascade(...,
-pcs_on_request=True)`); `_registry.py` (`Cascade`, `register_cascade`, coverage tokens);
+`falconer/fam_impute/methods/best.py` (`BEST`, `BEST_PC_FORM`, `BEST_PROBAND`,
+`register_cascade(..., pcs_on_request=True, pc_keys=...)`); `_registry.py` (`Cascade.for_mean`,
+the switch to the PC form); `_registry.py` (`Cascade`, `register_cascade`, coverage tokens);
 `_engine.py` (cascade selection, the per-SNP fill, `_block_accuracy`). Tests:
 `tests/api/test_fam_impute_best.py` (`best_proband`), `tests/api/test_fam_impute_snipar_rel.py`
-(`best`).
+(`best`, its PC form and the opt-out).

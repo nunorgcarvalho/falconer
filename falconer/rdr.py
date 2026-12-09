@@ -112,6 +112,13 @@ then $b$ is no longer purely direct (`pc_within_family`, below).  `min_segregati
 default) is a diagnostic: it leaves out the probands' PCs with less than that share of their
 variance left after regressing them on the parental PCs (`within_family_share`).
 
+`pc_direct` can be poorly identified as a whole, not just on one axis: with imputed parents most
+probands may be lone children whose imputed parental PCs are a function of their own, and then
+almost nothing within families identifies the direct PC effect (BEN-2's sparse two-deme cell: SD of
+`pc_direct` 1.8 against 0.09 pooled).  `fit` flags it, `diagnostics['pc_direct_identification']`
+(`pc_direct_identification`): the noise floor of the standard error of `pc_direct`, its value if the
+direct PC effect were zero, exceeds the total variance.  Nothing is changed but a message.
+
 **Fit the PCA without the probands** (decision D-0105).  The segregation argument needs PC
 weights that do not depend on the probands' own transmissions, so fit the components on rows
 that are neither probands nor descendants of probands, then project the probands and the
@@ -201,6 +208,7 @@ environment went into $v_p$, scaled up as above.
 Rows: individuals with a missing phenotype, covariate or PC are dropped before anything else.
 """
 import time
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -210,7 +218,7 @@ from .results import Result
 __all__ = ['RDRResult', 'fit', 'fixed_effect_variance', 'parental_pcs', 'within_family_share',
            'fit_streaming', 'operators', 'RDROperators', 'pc_fit_rows', 'proband_pcs',
            'ProbandPCs', 'segregation_rows', 'sibship_labels', 'segregation_var_sibs',
-           'PCWithinFamilyUnits', 'pc_within_family_units']
+           'PCWithinFamilyUnits', 'pc_within_family_units', 'pc_direct_identification']
 
 
 @dataclass
@@ -243,7 +251,11 @@ class RDRResult(Result):
                                   no standard error
     With pc_within_family (the within_n estimator) the PC parts are computed from its (a, b) and
     Mendel's moments (module docstring); diagnostics['pc_within_family'] has the unit counts and
-    V_D.  `fit` holds the underlying GremlResult or HEResult."""
+    V_D.
+    diagnostics['pc_direct_identification'] (with direct_pcs): the noise floor of pc_direct's
+    standard error (its value if the direct PC effect were 0), its ratio to the total variance,
+    and `poorly_identified` (ratio above 1); when flagged `fit` also logs the message (a
+    RuntimeWarning without a log).  Estimates are unchanged (`pc_direct_identification`).  `fit` holds the underlying GremlResult or HEResult."""
     method: str
     pc_effect: str
     components: list
@@ -688,6 +700,47 @@ def _dense_grms(G, n_threads):
     return [np.asarray(K, dtype=np.float32) for K in G], None
 
 
+PC_DIRECT_MAX_SE_RATIO = 1.0   # flag pc_direct when its noise floor exceeds this times the total variance
+
+
+def pc_direct_identification(M_dir, beta_cov, total, pc_direct, pc_direct_se, *, share=None,
+                             max_ratio=None):
+    """Is `pc_direct` identified?  The noise floor of its estimate is its standard error if the
+    probands' own PCs had no direct effect (beta = 0 in `_quad_cov`): sqrt(2 tr(M Sig M Sig)),
+    with M = `M_dir` (the covariance of the probands' PCs in the direct columns) and Sig the
+    covariance of the fitted PC effects.  It depends on the design and the fitted variance
+    components, not on the estimated effect, so it does not wobble with the draw.  `pc_direct`
+    is called poorly identified when the floor exceeds `max_ratio` (default
+    PC_DIRECT_MAX_SE_RATIO = 1) times `total`, the total variance the fit explains plus its
+    residual: even a direct PC effect as large as the whole phenotypic variance would then be
+    within one standard error of zero.  That happens when almost nothing within families
+    separates the probands' PCs from the parental ones (imputed parents of lone probands are a
+    function of the proband's own PCs).  A flag changes no estimate.  Returns the numbers, the
+    flag and, when flagged, the message that `fit` logs."""
+    M = np.asarray(M_dir, dtype=np.float64)
+    Sig = np.asarray(beta_cov, dtype=np.float64)
+    MS = M @ Sig
+    floor = float(np.sqrt(max(2.0 * np.trace(MS @ MS), 0.0)))
+    ratio_max = PC_DIRECT_MAX_SE_RATIO if max_ratio is None else float(max_ratio)
+    ratio = floor / total if total > 0 else np.inf
+    out = dict(poorly_identified=bool(ratio > ratio_max), se_floor=floor, se=float(pc_direct_se),
+               total=float(total), ratio=float(ratio), max_ratio=ratio_max, pc_direct=float(pc_direct),
+               within_family_share=None if share is None else [float(x) for x in share],
+               message=None)
+    if out['poorly_identified']:
+        out['message'] = (
+            'pc_direct is poorly identified: its standard error cannot be below %.3g (%.2g x the total '
+            'variance %.3g; reported se %.3g) even if the direct PC effect were zero. Given the '
+            'parental PCs, almost nothing within the families varies in the probands\' PCs (typical '
+            'of sparse pedigrees, where most probands are lone children whose imputed parents follow '
+            'their own PCs, and of discrete-deme PCs in small samples), so the split of the PC variance '
+            'into direct and non-direct is not informative, although pc_total and the genetic '
+            'components are. Treat pc_direct as uninformative and report the PC part unsplit '
+            '(pc_total), or use pc_within_family where there are enough exact trios or sibships.'
+            % (floor, ratio, total, pc_direct_se))
+    return out
+
+
 def within_family_share(direct_pcs, pcs):
     """(l,) share of the variance of each column of `direct_pcs` (the probands' PCs) left after
     regressing it on [1, pcs] (the parental PCs): the variance that identifies its direct effect
@@ -883,6 +936,7 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
     l_ = 0 if Dk is None else Dk.shape[1]
     pc_dir = pc_dir_se = 0.0
     pc_par = pc_x = None
+    Mdir = None
     parts = {}
     split_corr = np.nan
     if stream:
@@ -964,6 +1018,7 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
                 parts, Ms, raw = _within_parts(pc_beta, pc_beta_cov, Dc.T @ Dc / n, wd['V'], wd['df'])
                 pc_dir, pc_dir_se = parts['dir']
                 pc, pc_se = parts['nd']
+                Mdir = Ms['dir']
                 pc_par, pc_x = parts['par'][0], parts['cross'][0]
                 split_corr = _quad_corr(Ms['dir'], Ms['nd'], pc_beta, pc_beta_cov)
                 say('within-family PCs: pc_direct %.5g (se %.3g), from the within-family columns '
@@ -984,6 +1039,7 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
                 parts = {k_: _quad_variance(M_, pc_beta, pc_beta_cov) for k_, M_ in Ms.items()}
                 pc_dir, pc_dir_se = parts['dir']
                 pc, pc_se = parts['nd']
+                Mdir = Ms['dir']
                 pc_par, pc_x = parts['par'][0], parts['cross'][0]
                 split_corr = _quad_corr(Ms['dir'], Ms['nd'], pc_beta, pc_beta_cov)
                 say('direct PCs: %d of %d PC columns are the probands\' own; pc_direct %.5g '
@@ -1016,6 +1072,14 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
                     diagnostics=dict(r.diagnostics))
     if Dp is not None:
         res.diagnostics['within_family_share'] = [float(x) for x in share]
+    if Mdir is not None:
+        ident = pc_direct_identification(Mdir, pc_beta_cov, total, pc_dir, pc_dir_se,
+                                         share=[float(x) for x in share])
+        res.diagnostics['pc_direct_identification'] = ident
+        if ident['poorly_identified']:
+            say(ident['message'])
+            if log is None:
+                warnings.warn(ident['message'], RuntimeWarning, stacklevel=2)
     if wfu is not None and Dp is not None:
         wdg = {k_: v_ for k_, v_ in wd.items() if k_ not in ('Dw', 'N', 'V')}
         wdg['var_d'] = wd['V'].tolist()

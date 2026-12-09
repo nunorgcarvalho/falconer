@@ -85,7 +85,10 @@ def rdr_reference(C, Xm, Xf=None, freq=None):
 def check_rdr(S, R, M, what):
     assert S.names == ['o', 'p', 'op'] and list(S.n_snps) == [M] * 3 and not S.wt_given
     for k in range(3):
-        close(dense(S, k), R[k], '%s %s' % (what, S.names[k]))
+        # the cross term (k = 2) is built by an identity with single-precision rounding amplified
+        # by the subtraction: tolerance on the matrix's scale (max abs entry), not elementwise
+        tol = TOL * max(1.0, np.max(np.abs(R[k]))) if k == 2 else TOL
+        close(dense(S, k), R[k], '%s %s' % (what, S.names[k]), tol)
 
 
 def test_rdr_parent_forms():
@@ -114,6 +117,31 @@ def test_rdr_parent_forms():
     Rr, Mr = rdr_reference(C[rows], P[mo][rows], P[fa][rows], freq=f)
     check_rdr(grm.rdr(bed_c, bed_m, bed_f, rows=rows, freq=f), Rr, Mr, 'rows, freq')
     check_rdr(grm.rdr(allG, mi, fi, rows=n0 + rows, freq=f), Rr, Mr, 'row indices, rows, freq')
+
+
+def test_rdr_cross_identity_vs_general():
+    """The default cross term, (Zo+Zp)'(Zo+Zp) - Zo'Zo - Zp'Zp, against the general products
+    (cross_exact=True): same o and p matrices bit for bit up to accumulation order, and the
+    cross matrix within single-precision rounding, 2e-6 of the scale of the three matrices (max
+    abs entry over them; the cross matrix alone can be near zero for unrelated sets; never
+    elementwise relative, since entries near zero have no relative accuracy).  Small blocks
+    make several accumulation steps; the second comparison is on a larger simulated set."""
+    d = families()
+    P, C, mo, fa = d['P'], d['C'], d['mo'], d['fa']
+    rng = np.random.default_rng(8)
+    Cb = rng.binomial(2, rng.uniform(0.05, 0.95, 4000), (300, 4000)).astype(np.float64)
+    Gb = rng.binomial(4, rng.uniform(0.05, 0.95, 4000), (300, 4000)).astype(np.float64)
+    for nm, args in (('families', (C,)), ('large', (Cb,))):
+        kw = dict(parental_sum=(P[mo] + P[fa]) if nm == 'families' else Gb, block_snps=64)
+        A = grm.rdr(*args, **kw)
+        B = grm.rdr(*args, cross_exact=True, **kw)
+        scale = max(np.max(np.abs(dense(B, k))) for k in range(3))     # the matrices' own scale
+        for k in range(3):
+            X, Y = dense(A, k), dense(B, k)
+            rel = np.max(np.abs(X - Y)) / scale
+            assert rel < 2e-6, '%s %s: max abs diff / max abs entry = %.3g' % (nm, A.names[k], rel)
+        for k in (0, 1):      # o and p do not involve the identity: identical
+            assert np.array_equal(A.G[k], B.G[k])
 
 
 def test_rdr_imputed_dosages():

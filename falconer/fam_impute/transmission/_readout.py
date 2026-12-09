@@ -80,7 +80,8 @@ _LETTERS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY'
 class ConfigStruct:
     """A configuration parsed for the readout.
 
-    n        number of classes (in the key's sorted class order)
+    n        number of classes (sorted, with the classes a frozenset merged restored:
+             `_restore`)
     obs      {person id: (kind, class of allele/label/side 0, class of 1)}: kind 'u'
              (unlabeled; the two classes unordered), 'l' (labeled: haplotypes 1, 2) or 's'
              (side-coded: graph-maternal, graph-paternal)
@@ -93,7 +94,7 @@ class ConfigStruct:
 def parse_config(key):
     """`ConfigStruct` of a configuration key (`_trace._config_key` format)."""
     unl, lab, side, tg = {}, {}, {}, {}
-    classes = sorted(key)
+    classes = _restore(key)
     for q, cls in enumerate(classes):
         for kind, pid, l in cls:
             if kind == 'target':
@@ -106,6 +107,7 @@ def parse_config(key):
                 side.setdefault(pid, [None, None])[l - 2] = q
             else:
                 raise ValueError('unknown label %r' % (l,))
+    n = len(classes)
     obs = {}
     for pid, c in unl.items():
         if len(c) != 2:
@@ -119,7 +121,34 @@ def parse_config(key):
     for pid, c in tg.items():
         if len(c) != 2:
             raise ValueError('target %s has %d alleles in the configuration' % (pid, len(c)))
-    return ConfigStruct(len(classes), obs, {p: tuple(c) for p, c in tg.items()})
+    return ConfigStruct(n, obs, {p: tuple(c) for p, c in tg.items()})
+
+
+def _restore(key):
+    """The classes of a key, sorted, with the classes a frozenset merged restored.  Two classes
+    with the same members are one element of a frozenset: both alleles of an unlabeled person
+    (or target) shared with nobody, or two unlabeled people IBD2 with each other and with nobody
+    else.  Then each member of the class is met once in the key, while every person and target
+    has two alleles; such a class is counted twice.  (A sorted tuple of classes would keep
+    them; keys of that form pass through unchanged.)"""
+    classes = sorted(key)
+    if not isinstance(key, (frozenset, set)):
+        return classes
+    cnt = {}
+    for cls in classes:
+        for kind, pid, lab in cls:
+            if kind == 'target' or lab == -1:
+                cnt[(kind, pid)] = cnt.get((kind, pid), 0) + 1
+    extra = []
+    for cls in classes:
+        once = [(kind, pid) for kind, pid, lab in cls
+                if (kind == 'target' or lab == -1) and cnt[(kind, pid)] == 1]
+        if not once:
+            continue
+        if len(once) != len(cls):
+            raise ValueError('inconsistent configuration key: %r' % (cls,))
+        extra.append(cls)
+    return sorted(classes + extra)
 
 
 # ---- the founder-allele graph -----------------------------------------------------------------

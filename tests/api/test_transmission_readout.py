@@ -226,6 +226,133 @@ def test_snipar_phased_cells():
             assert err < 1e-10, (kw, seed, err)
 
 
+
+# ---- the exact Mendelian prior (snipar_lin, prior='peel' / 'mendelian') ---------------------------
+
+def _peel_shapes():
+    tp = _load('peel_tests', 'test_fam_impute_peel.py')
+    shapes = {k: v for k, v in tp.SHAPES.items() if k != 'inbred_grandchild'}
+    return tp, shapes
+
+
+def test_single_locus_prior_equals_mendelian_prior():
+    """With the transmission map replaced by the single-locus prior (every state of the window
+    compatible with the children's IBD, uniformly), the readout equals snipar's likelihood times
+    the exact Mendelian prior of the relatives (`_peel`, what `snipar_lin` uses with
+    prior='peel'): parental sum, margins and variance at every SNP, with 10% missing calls.
+    (The genotyped grandchild of the peeling tests is left out: the readout's window uses her,
+    snipar_lin does not.)"""
+    from falconer.fam_impute import _peel as PL
+    from falconer.fam_impute.transmission._states import StateSpace
+    tp, shapes = _peel_shapes()
+    b = 300
+    for name, (mo, fa, typed, cpl) in shapes.items():
+        for seed in (0, 1):
+            fam, _, _ = tp.pedigree(mo, fa, typed, b=2, seed=seed)
+            cpls = fam.couples()
+            c = int(np.flatnonzero((cpls.mother == cpl[0]) & (cpls.father == cpl[1]))[0])
+            win = couple_window(fam, c, 3)
+            nodes = np.asarray(win['nodes'])
+            gid = [str(v) for v in nodes.tolist()]
+            cp = T.compile_pedigree(win['mother'], win['father'], genotyped=win['genotyped'],
+                                    targets=win['targets'], sex=win['sex'])
+            sp = StateSpace(cp)
+            rng = np.random.default_rng(seed)
+            # independent loci: uniform compiled states, founder alleles at frequency p
+            st = rng.integers(0, 2 ** cp.B, b).tolist() if cp.B else [0] * b
+            cm = sp.founder_ids(sp.pack_ints(st))
+            p = rng.uniform(0.05, 0.6, b)
+            val = (rng.random((b, int(cm.max()) + 1)) < p[:, None]).astype(float)
+            ids_obs = [gid[int(cp.nodes[v])] for v in cp.observed.tolist()]
+            obs_cm = cm[:, cp.observed, :]
+            G = val[np.arange(b)[:, None], obs_cm[..., 0]].T + \
+                val[np.arange(b)[:, None], obs_cm[..., 1]].T
+            G[rng.random(G.shape) < 0.1] = np.nan
+            # the children's IBD from the states; every other pair unconstrained
+            kids = [int(k) for k in cpls.children_of(c) if fam.genotyped[k]]
+            kj = [ids_obs.index(str(k)) for k in kids]
+            codes = np.full((b, sp.n_pairs), -1, np.int64)
+            allc = sp.pair_codes(sp.pack_ints(st))
+            for q in range(sp.n_pairs):
+                if int(sp.pair_a[q]) in kj and int(sp.pair_b[q]) in kj:
+                    codes[:, q] = allc[:, q]
+            rowsu, inv = np.unique(codes, axis=0, return_inverse=True)
+            keys, Wr = single_locus_weights(cp, gid, rowsu)
+            W = Wr[inv.ravel()]
+            M, F = str(cpl[0]), str(cpl[1])
+            r = read_configs(keys, W, ids_obs, G, p, error=0.0, couple=(M, F))
+            # snipar_lin with the peeled prior, on the same calls
+            pp = PL.peel_plan(fam, [c], degree=3, max_relatives=None)
+            gfull = np.full((fam.n_nodes, b), np.nan)
+            for j, pid in enumerate(ids_obs):
+                gfull[int(pid)] = G[j]
+            typed_nodes = np.flatnonzero(np.asarray(typed, bool))
+            Grow = gfull[typed_nodes]
+            J, _ = pp.priors(Grow[pp.rows], 2 * p)
+            par = [v for v in (cpl[0], cpl[1]) if fam.genotyped[v]]
+            rows = [str(k) for k in kids] + [str(v) for v in par]
+            loc = {x: i for i, x in enumerate(rows)}
+            Gs = np.stack([gfull[int(x)] for x in rows])
+            Gs = np.where(np.isfinite(Gs), Gs, NAN_INT).astype(np.int8)
+            fams = SniparFamilies([[loc[str(k)] for k in kids]],
+                                  [loc[str(par[0])] if par else -1], rows)
+            dd = dict(cp=cp, cm=cm, comp={int(cp.nodes[v]): v for v in range(cp.nodes.size)})
+            ibd = _ibd_dict_nodes(dd, [str(k) for k in kids], gid)
+            lp = block_posterior(fams, Gs, None, ibd, np.arange(b),
+                                 prior=ParentPrior(joint=J[:1]),
+                                 obs_is_mother=np.array([bool(par) and par[0] == cpl[0]]))
+            # brute force at a few SNPs: every compiled state and founder allele value
+            allP = sp.pack_ints(list(range(2 ** cp.B)))
+            allcm, allc = sp.founder_ids(allP), sp.pair_codes(allP)
+            nf = int(allcm.max()) + 1
+            vals = (np.arange(2 ** nf)[:, None] >> np.arange(nf)[None, :]) & 1
+            cmap = {int(cp.nodes[v]): v for v in range(cp.nodes.size)}
+            loc_w = {int(x): i for i, x in enumerate(nodes.tolist())}
+            tg = [int(v) for v in cp.targets.tolist()] + [cmap[loc_w[int(v)]] for v in par]
+            for k in range(0, b, 15):
+                num = den = 0.0
+                pr = np.prod(np.where(vals == 1, p[k], 1 - p[k]), axis=1)
+                for s_ in range(2 ** cp.B):
+                    if not np.array_equal(np.where(codes[k] >= 0, allc[s_], -1), codes[k]):
+                        continue
+                    A = allcm[s_]
+                    ok = np.ones(vals.shape[0], bool)
+                    for j, v in enumerate(cp.observed.tolist()):
+                        if np.isfinite(G[j, k]):
+                            ok &= (vals[:, A[v, 0]] + vals[:, A[v, 1]]) == G[j, k]
+                    w = pr * ok
+                    tv = sum(vals[:, A[q, 0]] + vals[:, A[q, 1]] for q in tg)
+                    num += (w * tv).sum()
+                    den += w.sum()
+                ref = num / den
+                assert abs(r.par_sum[k] - ref) < 1e-10, (name, k)
+            if name == 'cousin_couple':
+                # a related couple: snipar's likelihood reads the children's IBD as their
+                # inheritance pattern, which the couple's own sharing breaks; brute force only
+                continue
+            ok = np.isfinite(lp.S[0])
+            for v in par:
+                ok &= np.isfinite(gfull[int(v)])     # snipar_lin's prior ignores the genotyped
+            assert ok.mean() > 0.6, (name, ok.mean())  # parent's own relatives
+            for mine, ref in ((r.par_sum, lp.S[0]), (r.mother, lp.mother[0]),
+                              (r.father, lp.father[0]), (r.par_var, lp.V[0])):
+                err = np.abs(mine[ok] - ref[ok]).max()
+                assert err < 1e-10, (name, seed, err)
+
+
+def _ibd_dict_nodes(d, kid_ids, gid):
+    """`_ibd_dict` for window node ids (person id = graph node as str)."""
+    cm, comp = d['cm'], d['comp']
+    loc = {pid: i for i, pid in enumerate(gid)}
+    out = {}
+    for a, b in itertools.combinations(kid_ids, 2):
+        A = cm[:, comp[loc[a]], :]
+        B = cm[:, comp[loc[b]], :]
+        cnt = np.maximum((A[:, 0] == B[:, 0]).astype(int) + (A[:, 1] == B[:, 1]),
+                         (A[:, 0] == B[:, 1]).astype(int) + (A[:, 1] == B[:, 0]))
+        out[(a, b)] = [[k, k, int(cnt[k])] for k in range(cnt.size)]
+    return out
+
 if __name__ == '__main__':
     for nm, fn in sorted(globals().items()):
         if nm.startswith('test_') and callable(fn):

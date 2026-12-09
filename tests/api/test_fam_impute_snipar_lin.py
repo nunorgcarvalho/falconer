@@ -42,7 +42,8 @@ RELS = ('none', 'aunt', 'aunts2', 'gp', 'cousin')
 # ---- a three-generation simulation -------------------------------------------------------------
 
 @functools.lru_cache(maxsize=8)
-def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=False):
+def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=False,
+                   demes=0.0):
     """Clans of three generations on one 100 cM chromosome of `m` SNPs: maternal and paternal
     grandparents (founders), the mother and father of a nuclear family and their full sibs
     (the children's aunts and uncles), each aunt or uncle with a founder spouse and one child (a
@@ -53,6 +54,9 @@ def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=F
              genotyped, 'cousin' one genotyped child of a latent full sib, 'none'; `n_per` clans
              of each.  The children are always genotyped, the mother never.
     grandchild  give the first child of every clan a founder spouse and a genotyped child
+    demes    population structure: clans alternate between two demes whose frequencies are
+             freq +- d (d ~ N(0, demes) per SNP, clipped to 0.02..0.98); every founder of a
+             clan (spouses included) is drawn from its deme
     Returns G (n, m) dosages (NaN missing, a `miss` share), PH (n, m, 2) haplotypes, the
     FamilyGraph (from_pedigree), kids (rows of the nuclear children), cfg (n_rows,) index of
     the clan's configuration for kids (-1 otherwise), freq, pos, chrom, cm, segs (the
@@ -66,9 +70,14 @@ def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=F
     pos = (np.arange(m) + 1) * 1000
     cm = np.linspace(0.0, 100.0, m)
     freq = rng.uniform(0.05, 0.95, m)
+    dfreq = None
+    if demes:
+        d = rng.normal(0.0, demes, m)
+        dfreq = np.clip(np.stack([freq - d, freq + d]), 0.02, 0.98)
+    cur = [freq]
 
     def founder():
-        return (rng.random((2, m)) < freq).astype(np.int8)
+        return (rng.random((2, m)) < cur[0]).astype(np.int8)
 
     def gamete(h):
         cuts = np.sort(rng.uniform(0, 100, rng.poisson(1.0)))
@@ -80,19 +89,22 @@ def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=F
         hf, of = gamete(fa)
         return np.stack([hf, hm]), (of, om)             # (paternal, maternal) haplotypes
 
-    mother, father, hap, geno = [], [], [], []         # nodes
+    mother, father, hap, geno, node_clan = [], [], [], [], []      # nodes
 
     def node(mo=-1, fa=-1, h=None, typed=False):
         mother.append(mo)
         father.append(fa)
         hap.append(h)
         geno.append(typed)
+        node_clan.append(clan)
         return len(mother) - 1
 
     kids, cfg_of, clan_of, segs, truth_m, truth_f, gc_nodes = [], [], [], [], [], [], []
     clan = 0
     for ci, (nk, fa_typed, rm, rf) in enumerate(configs):
         for _ in range(n_per):
+            if dfreq is not None:
+                cur[0] = dfreq[clan % 2]
             sides = []
             for rel in (rm, rf):
                 g1, g2 = founder(), founder()
@@ -143,6 +155,7 @@ def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=F
         PH[mk] = ts.nan_integer
     graph = fi.FamilyGraph.from_pedigree(np.array(mother), np.array(father), row)
     kid_rows, cfg, clan_rows = [], np.full(n, -1), np.full(n, -1)
+    deme_rows = (np.array(node_clan)[geno] % 2) if demes else np.zeros(n, dtype=np.int64)
     seg_out = []
     for kn, ci, c in kids:
         for v in kn:
@@ -155,7 +168,7 @@ def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=F
             seg_out.append((int(row[a]), int(row[b]), '1', int(pos[s0]), int(pos[s1]),
                             int(st[s0])))
     return {'G': G, 'PH': PH, 'graph': graph, 'kids': np.sort(np.array(kid_rows)), 'cfg': cfg,
-            'clan_of': clan_rows, 'freq': freq, 'pos': pos, 'chrom': np.full(m, '1'), 'cm': cm,
+            'clan_of': clan_rows, 'freq': freq, 'deme': deme_rows, 'pos': pos, 'chrom': np.full(m, '1'), 'cm': cm,
             'segs': seg_out, 'truth_m': np.stack(truth_m), 'truth_f': np.stack(truth_f),
             'configs': configs, 'gc_rows': row[np.array(gc_nodes, dtype=np.int64)]}
 
@@ -395,6 +408,67 @@ def test_block_gv_var_is_calibrated():
         ratio = (err ** 2).mean(0) / var.mean(0)
         assert abs(ratio.mean() - 1) < 0.12 and np.all(np.abs(ratio - 1) < 0.35), (key, ratio)
 
+
+
+# ---- 3. the PC mean ----------------------------------------------------------------------------
+
+def _clan_pc_model(sim, n_pcs, pcs=None):
+    """The PC mean of a clan simulation, fitted on one child per clan."""
+    kids = sim['kids']
+    _, first = np.unique(sim['clan_of'][kids], return_index=True)
+    return fi.MeanModel.pc(sim['G'], np.arange(sim['G'].shape[1]), sim['graph'], pcs=pcs,
+                           n_pcs=n_pcs, unrelated=kids[first])
+
+
+@needs_fork
+def test_pc_mean_per_individual_frequencies():
+    """snipar_lin:mean=pc (label snipar_lin[pc]) reads the PC mean's per-individual frequencies.
+    With no PCs (every frequency the fit set's pooled one) it equals snipar_lin, both priors,
+    at every SNP whose frequency the PC mean does not clip.  In two demes it is more accurate
+    than snipar_lin on the pooled frequency, for both priors, and removes most of the error
+    along the deme axis.  It needs the PC mean of the run."""
+    cf = ((2, False, 'gp', 'aunt'), (1, False, 'aunt', 'cousin'), (1, True, 'none', 'aunts2'),
+          (3, False, 'cousin', 'gp'), (2, False, 'none', 'none'))
+    sim = simulate_clans(2, m=300, configs=cf, n_per=8, miss=0.02)
+    mm = _clan_pc_model(sim, 0)
+    ok = (mm.freq > mm.eps) & (mm.freq < 1 - mm.eps)
+    for prior in ('peel', 'gauss'):
+        a = run_clans(sim, 'snipar_lin:prior=%s' % prior, mean=mm, freq=None, block_snps=110)
+        b = run_clans(sim, 'snipar_lin:prior=%s,mean=pc' % prior, mean=mm, freq=None,
+                      block_snps=110)
+        assert (b.source[b.source != ''] == 'snipar_lin[pc]').all()
+        assert b.diagnostics['snipar_lin[pc]']['mean'] == 'pc'
+        for x, y in ((a.target_par_sum, b.target_par_sum), (a.target_mother, b.target_mother)):
+            X, Y = (np.asarray(z, dtype=np.float64)[:, ok] for z in (x, y))
+            assert np.allclose(X, Y, atol=1e-6, equal_nan=True), prior
+    assert raises(ValueError, run_clans, sim, 'snipar_lin:mean=pc')     # no PC mean in the run
+    assert raises(ValueError, fi.resolve, 'snipar_lin:mean=pca')
+    # two demes: the PCs are the deme labels (with noise)
+    cf = ((2, False, 'gp', 'aunt'), (1, False, 'aunt', 'cousin'), (1, True, 'none', 'aunts2'),
+          (3, False, 'cousin', 'gp'), (1, False, 'aunt', 'aunt'))
+    sim = simulate_clans(3, m=300, configs=cf, n_per=16, miss=0.02, demes=0.2)
+    n = sim['G'].shape[0]
+    pcs = (2.0 * sim['deme'] - 1.0)[:, None] + np.random.default_rng(0).normal(0, 0.05, (n, 1))
+    mm = _clan_pc_model(sim, 1, pcs=pcs)
+
+    def stats(res):
+        E, axis = [], []
+        for i, r in enumerate(res.individuals):
+            c = sim['clan_of'][r]
+            E.append(0.5 * np.asarray(res.par_sum[i], dtype=np.float64)
+                     - 0.5 * (sim['truth_m'][c] + sim['truth_f'][c]))
+            axis.append(1.0 if sim['deme'][r] == 1 else -1.0)
+        E = np.array(E)
+        d = np.asarray(mm.freq_block(np.array([[1.0, 1.0], [1.0, -1.0]]), slice(None)))
+        dirn = 0.5 * (d[0] - d[1])                         # deme 1 minus the middle, per SNP
+        along = np.nanmean(E * np.array(axis)[:, None] * dirn[None, :]) / np.mean(dirn ** 2)
+        return float(np.nanmean(E ** 2)), float(along)
+    for prior in ('peel', 'gauss'):
+        mse0, al0 = stats(run_clans(sim, 'snipar_lin:prior=%s' % prior, mean=mm, freq=None))
+        mse1, al1 = stats(run_clans(sim, 'snipar_lin:prior=%s,mean=pc' % prior, mean=mm,
+                                    freq=None))
+        assert mse1 < 0.97 * mse0, (prior, mse0, mse1)
+        assert al0 < -0.05 and abs(al1) < 0.5 * abs(al0), (prior, al0, al1)
 
 if __name__ == '__main__':
     import traceback

@@ -571,48 +571,59 @@ class SniparPC(Snipar):
 
     def prepare(self, ctx):
         plan = super().prepare(ctx)
-        model = ctx.mean
-        if getattr(model, 'kind', None) != 'pc':
-            raise ValueError("snipar_pc needs the PC mean (mean='pc', or MeanModel.pc(...)); the "
-                             "run's mean is %r" % (getattr(model, 'kind', None),))
-        st, fam = plan.state, ctx.fam
-        cp = fam.couples()
-        nd = model.node_design()
-        mo_node, fa_node = cp.mother[st.couple_ids], cp.father[st.couple_ids]
-        st.pc = model
-        st.row_design = model.row_design(st.rows)
-        # families with no genotyped parent: the latent parents' designs
-        nop = (st.mo_row < 0) & (st.fa_row < 0)
-        st.nop_fam = np.flatnonzero(nop)
-        st.nop_Dm, st.nop_Df = nd[mo_node[nop]], nd[fa_node[nop]]
-        in_nop = nop[st.kid_t]
-        st.nop_kid_loc = st.kid_loc[in_nop]
-        st.nop_kid_row = np.searchsorted(st.nop_fam, st.kid_t[in_nop])
-        # one-parent families: the genotyped parent's local row and the latent mate's design
-        one = ~nop
-        par_row = np.where(st.mo_row >= 0, st.mo_row, st.fa_row)[one]
-        mate_node = np.where(st.mo_row >= 0, fa_node, mo_node)[one]
-        par_loc, first = np.unique(np.searchsorted(st.rows, par_row), return_index=True)
-        st.mate_loc, st.mate_D = par_loc, nd[mate_node[first]]
-        plan.diagnostics['n_pcs'] = int(model.n_pcs)
+        _pc_setup(plan, ctx, 'snipar_pc')
         return plan
 
     def _freq_arrays(self, plan, block):
-        st = plan.state
-        M = st.pc
-        ext = block.ext
-        F = M.freq_block(st.row_design, ext)                          # (n_rows, b_ext)
-        if st.nop_fam.size:
-            lat = 0.5 * (M.freq_block(st.nop_Dm, ext) + M.freq_block(st.nop_Df, ext))
-            F[st.nop_kid_loc] = lat[st.nop_kid_row]
-        mate = None
-        if st.mate_loc.size:
-            mate = np.full(F.shape, np.nan)
-            mate[st.mate_loc] = M.freq_block(st.mate_D, ext)
-        bad = ~M.valid[ext]
-        if bad.any():                                                  # as snipar: 0.5 at invalid SNPs
-            F[:, bad] = 0.5
-            if mate is not None:
-                mate[:, bad] = np.nan
-        F = np.where(np.isfinite(F), F, 0.5)
-        return np.ascontiguousarray(F), mate
+        return _pc_freq_arrays(plan.state, block)
+
+
+def _pc_setup(plan, ctx, who):
+    """The PC-mean state of a snipar-core plan (`snipar_pc`, `snipar_rel:mean=pc`): the row
+    designs, the latent parents' designs of families with no genotyped parent, and the latent
+    mates' designs of one-parent families, on `plan.state`."""
+    model = ctx.mean
+    if getattr(model, 'kind', None) != 'pc':
+        raise ValueError("%s needs the PC mean (mean='pc', or MeanModel.pc(...)); the "
+                         "run's mean is %r" % (who, getattr(model, 'kind', None)))
+    st, fam = plan.state, ctx.fam
+    cp = fam.couples()
+    nd = model.node_design()
+    mo_node, fa_node = cp.mother[st.couple_ids], cp.father[st.couple_ids]
+    st.pc = model
+    st.row_design = model.row_design(st.rows)
+    # families with no genotyped parent: the latent parents' designs
+    nop = (st.mo_row < 0) & (st.fa_row < 0)
+    st.nop_fam = np.flatnonzero(nop)
+    st.nop_Dm, st.nop_Df = nd[mo_node[nop]], nd[fa_node[nop]]
+    in_nop = nop[st.kid_t]
+    st.nop_kid_loc = st.kid_loc[in_nop]
+    st.nop_kid_row = np.searchsorted(st.nop_fam, st.kid_t[in_nop])
+    # one-parent families: the genotyped parent's local row and the latent mate's design
+    one = ~nop
+    par_row = np.where(st.mo_row >= 0, st.mo_row, st.fa_row)[one]
+    mate_node = np.where(st.mo_row >= 0, fa_node, mo_node)[one]
+    par_loc, first = np.unique(np.searchsorted(st.rows, par_row), return_index=True)
+    st.mate_loc, st.mate_D = par_loc, nd[mate_node[first]]
+    plan.diagnostics['n_pcs'] = int(model.n_pcs)
+
+
+def _pc_freq_arrays(st, block):
+    """(freqs, mate_freqs) of the core under the PC mean (see `SniparPC`)."""
+    M = st.pc
+    ext = block.ext
+    F = M.freq_block(st.row_design, ext)                          # (n_rows, b_ext)
+    if st.nop_fam.size:
+        lat = 0.5 * (M.freq_block(st.nop_Dm, ext) + M.freq_block(st.nop_Df, ext))
+        F[st.nop_kid_loc] = lat[st.nop_kid_row]
+    mate = None
+    if st.mate_loc.size:
+        mate = np.full(F.shape, np.nan)
+        mate[st.mate_loc] = M.freq_block(st.mate_D, ext)
+    bad = ~M.valid[ext]
+    if bad.any():                                                  # as snipar: 0.5 at invalid SNPs
+        F[:, bad] = 0.5
+        if mate is not None:
+            mate[:, bad] = np.nan
+    F = np.where(np.isfinite(F), F, 0.5)
+    return np.ascontiguousarray(F), mate

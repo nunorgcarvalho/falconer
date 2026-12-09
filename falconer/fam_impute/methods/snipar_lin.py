@@ -75,7 +75,7 @@ the message), the missing parent's is her message.
 import numpy as np
 
 from .._registry import register
-from .snipar import Snipar, _bool
+from .snipar import Snipar, _bool, _pc_freq_arrays, _pc_setup
 
 _R2_EPS = 1e-12                  # a side whose message explains less than this has no relatives
 
@@ -122,6 +122,19 @@ class SniparLin(Snipar):
     # the relatives' prior: the tempered Gaussian message, or exact peeling on a pedigree (HB-5)
     params.update({'prior': (_choice('auto', 'gauss', 'peel'), 'auto'), 'max_width': (int, 7),
                    'ancestors': (_choice('degree', 'auto', 'all'), 'degree')})
+    # the mean model: the run's pooled frequency ('pop'), or the PC mean's per-individual
+    # frequencies ('pc') in the core, the Hardy-Weinberg bases and the relatives' priors
+    params['mean'] = (_choice('pop', 'pc'), 'pop')
+
+    def __init__(self, key=None, **params):
+        super().__init__(key, **params)
+        if self.options['mean'] == 'pc':
+            # the engine builds the PC mean when a method asks for the 'pcs' token
+            self.requires = frozenset(self.requires | {'pcs'})
+
+    @property
+    def label(self):
+        return self.key if self.options['mean'] == 'pop' else '%s[pc]' % self.key
 
     # ---- the plan ----------------------------------------------------------------------------
 
@@ -146,6 +159,17 @@ class SniparLin(Snipar):
         st.pp = None
         st.gauss_t = np.flatnonzero(info)                   # targets with the Gaussian prior
         rows = np.union1d(st.rows, mp.rows).astype(np.int64)
+        st.use_pc = opt['mean'] == 'pc'
+        if st.use_pc:
+            if hasattr(mp, 'members'):
+                raise NotImplementedError('%s:mean=pc on a FamilyEnsemble (the parents differ '
+                                          'between member pedigrees)' % self.key)
+            _pc_setup(plan, ctx, '%s:mean=pc' % self.key)
+            nd = st.pc.node_design()
+            cp = ctx.fam.couples()
+            # each target's two parents' designs, and the message nodes'
+            st.side_D = (nd[cp.mother[st.couple_ids]], nd[cp.father[st.couple_ids]])
+            st.msg_D = nd[np.asarray(mp.nodes, dtype=np.int64)]
         if prior == 'peel':
             from .._peel import peel_plan
             pp = peel_plan(ctx.fam, st.couple_ids, degree=None if deg is None else int(deg),
@@ -156,6 +180,8 @@ class SniparLin(Snipar):
             st.gauss_t = np.intersect1d(st.gauss_t, pp.fallback_t)
             rows = np.union1d(rows, pp.rows).astype(np.int64)
             st.peel_loc = np.searchsorted(rows, pp.rows)
+            if st.use_pc:
+                st.peel_D = nd[pp.freq_nodes]
             plan.diagnostics['peel'] = dict(pp.diagnostics, inconsistent_cells=0)
         # targets whose prior is not HWE
         st.rel_t = (st.gauss_t if st.pp is None
@@ -174,6 +200,7 @@ class SniparLin(Snipar):
             'kind': {k: int(np.sum(kinds == k)) for k in ('pair', 'single', 'none')},
             'r2': r2, 'n_relatives': nrel, 'messages': mp.diagnostics}
         plan.diagnostics['prior'] = prior
+        plan.diagnostics['mean'] = opt['mean']
         plan.diagnostics.update({'kappa': float(opt['kappa']),
                                  'degree': None if deg is None else int(deg),
                                  'form': opt['form'], 'missing': opt['missing']})
@@ -209,6 +236,8 @@ class SniparLin(Snipar):
         st = plan.state
         mu = np.asarray(block.mu, dtype=np.float64)
         mu = np.where(np.isfinite(mu), mu, 1.0)              # invalid SNPs: NaN in the output
+        if st.use_pc:
+            return self._prior_pc(plan, block, mu)
         H = hwe(0.5 * mu)[None]                              # (1, b, 3)
         if not st.rel_t.size:
             return ParentPrior(H, H)
@@ -237,6 +266,66 @@ class SniparLin(Snipar):
         t = np.concatenate(tgts)
         return ParentPrior(H, H, joint=np.concatenate(joints, axis=0),
                            joint_rows=st.fam_of_t[t])
+
+    def _prior_pc(self, plan, block, mu):
+        """`_prior` under the PC mean.  Each latent parent's Hardy-Weinberg base is at her own
+        frequency (her node's design: a latent parent's shrunk ancestry score), each relative
+        in the Gaussian message is centered at her own frequency, and each founder of the exact
+        prior's subpedigree is at her own.  A couple without relatives keeps the core's
+        frequencies (`snipar_pc`'s): with no genotyped parent both sides at the mean of the two
+        parents' frequencies, in a one-parent family each side at its own."""
+        from .._snipar_lik import ParentPrior, hwe
+        st = plan.state
+        M = st.pc
+        pos = block.pos
+        bad = ~np.asarray(M.valid[pos], dtype=bool)
+
+        def freq(D):
+            f = M.freq_block(D, pos)
+            if bad.any():
+                f[:, bad] = 0.5
+            return f
+        fs = np.stack([freq(st.side_D[0]), freq(st.side_D[1])], axis=2)   # (T, b, 2)
+        nop = (st.mo_row < 0) & (st.fa_row < 0)
+        fc = fs.copy()                                       # the core's: nop at the mean
+        fc[nop] = fc[nop].mean(axis=2, keepdims=True)
+        ft = fc[st.fam_t]                                    # core families' order
+        Hm, Hf = hwe(ft[:, :, 0]), hwe(ft[:, :, 1])          # (F, b, 3)
+        if not st.rel_t.size:
+            return ParentPrior(Hm, Hf)
+        joints, tgts = [], []
+        if st.gauss_t.size:
+            gt = st.gauss_t
+            g = np.asarray(block.g)[st.msg_loc][:, block.core].astype(np.float64)
+            node_mu = 2.0 * freq(st.msg_D) if st.msg_D.shape[0] else np.zeros((0, mu.size))
+            pr = st.mp.priors(g, mu, targets=gt, pc=(node_mu, 2.0 * fs[gt]))
+            joint = np.where(np.isnan(pr.pair), 0.0, pr.pair)    # (t_gauss, b, 3, 3)
+            isg = np.flatnonzero(pr.kind == 'single')
+            if isg.size:
+                fm = pr.free_side[isg] == 0                  # the mother is the missing parent
+                q = pr.single[isg]                           # (k, b, 3)
+                Hg = hwe(fs[gt[isg]])                        # (k, b, 2, 3) each side's own
+                joint[isg] = np.where(fm[:, None, None, None],
+                                      q[:, :, :, None] * Hg[:, :, 1, None, :],
+                                      Hg[:, :, 0, :, None] * q[:, :, None, :])
+            joints.append(joint)
+            tgts.append(gt)
+        if st.pp is not None and st.pp.peel_t.size:
+            pt = st.pp.peel_t
+            g = np.asarray(block.g)[st.peel_loc][:, block.core].astype(np.float64)
+            node_p = freq(st.peel_D) if st.peel_D.shape[0] else np.zeros((0, mu.size))
+            joint, n_bad = st.pp.priors(g, mu, pc=(node_p, fs[pt]))
+            plan.diagnostics['peel']['inconsistent_cells'] += int(n_bad)
+            joints.append(joint)
+            tgts.append(pt)
+        t = np.concatenate(tgts)
+        return ParentPrior(Hm, Hf, joint=np.concatenate(joints, axis=0),
+                           joint_rows=st.fam_of_t[t])
+
+    def _freq_arrays(self, plan, block):
+        if plan.state.use_pc:
+            return _pc_freq_arrays(plan.state, block)
+        return super()._freq_arrays(plan, block)
 
     def impute_block(self, plan, block):
         from .._snipar_lik import block_posterior

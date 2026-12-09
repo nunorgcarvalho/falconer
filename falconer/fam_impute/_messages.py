@@ -286,15 +286,17 @@ class MessagePlan:
         with np.errstate(invalid='ignore', divide='ignore'):
             return np.where(c > 0, s / np.maximum(c, 1.0), np.nan)
 
-    def _cells(self, g, mu, ts):
+    def _cells(self, g, mu, ts, node_mu=None):
         """Centered means (len(ts), b, 2) of the message sides, and the cells whose missing
-        calls change the message: a list of (position in ts, SNP columns, G, J), each 2 x 2."""
+        calls change the message: a list of (position in ts, SNP columns, G, J), each 2 x 2.
+        node_mu: optional (len(nodes), b) expected dosage of each node (the PC mean) in place
+        of mu."""
         b = mu.size
         dm = np.zeros((ts.size, b, 2))
         patches = []
         if not self.nodes.size:
             return dm, patches
-        x = self.node_dosages(g) - mu[None, :]
+        x = self.node_dosages(g) - (mu[None, :] if node_mu is None else node_mu)
         miss = np.isnan(x)
         x0 = np.where(miss, 0.0, x)
         r = np.stack([2 * ts, 2 * ts + 1], axis=1).ravel()
@@ -386,13 +388,15 @@ class MessagePlan:
         m[ti, :, si] = np.nan
         return m
 
-    def message(self, g, mu, kappa=None, targets=None):
+    def message(self, g, mu, kappa=None, targets=None, pc=None):
         r"""The tempered Gaussian message in genotype units: (eta (t, b, 2), lam (t, b, 2, 2))
         for `targets` (default all), $\log\lambda(k)=\eta^\top k-\tfrac12k^\top\Lambda k$; zero
-        for sides without a message and at monomorphic SNPs."""
+        for sides without a message and at monomorphic SNPs.  pc: see `priors`."""
         kappa = self.kappa if kappa is None else float(kappa)
         mu = np.asarray(mu, dtype=np.float64).reshape(-1)
         ts = self._sel(targets)
+        if pc is not None:
+            return self._message_pc(g, mu, kappa, ts, *pc)
         p = 0.5 * mu
         s2 = 2.0 * p * (1.0 - p)
         ok = s2 > _VAR_EPS
@@ -408,11 +412,34 @@ class MessagePlan:
         lam *= inv[None, :, None, None]
         return eta, lam
 
-    def _base(self, g, mu, ts):
-        """(len(ts), b, 2, 3) per-side log base: Hardy-Weinberg, or a point mass at the
-        called genotype of a SIDE_OBSERVED side."""
-        lh = _log(hwe(0.5 * mu))                                          # (b, 3)
-        base = np.broadcast_to(lh[None, :, None, :], (ts.size, mu.size, 2, 3)).copy()
+    def _message_pc(self, g, mu, kappa, ts, node_mu, side_mu):
+        """`message` under the PC mean: each relative centered at her own expected dosage
+        (node_mu), each side's prior mean its own (side_mu (len(ts), b, 2)), and the genotype
+        variance of a target 2 pbar (1 - pbar) at the mean of its two sides' frequencies."""
+        p = 0.25 * side_mu.sum(axis=2)                                    # (t, b)
+        s2 = 2.0 * p * (1.0 - p)
+        ok = s2 > _VAR_EPS
+        inv = np.where(ok, kappa / np.where(ok, s2, 1.0), 0.0)            # (t, b)
+        dm, patches = self._cells(g, mu, ts, node_mu)
+        G, J = self.G[ts], self.J[ts]
+        eta = (np.einsum('tij,tbj->tbi', G, dm) + np.einsum('tij,tbj->tbi', J, side_mu))
+        lam = np.repeat(J[:, None, :, :], mu.size, axis=1)
+        for j, cols, Gf, Jf in patches:
+            eta[j, cols] = dm[j, cols] @ Gf.T + side_mu[j, cols] @ Jf.T
+            lam[j, cols] = Jf
+        eta *= inv[:, :, None]
+        lam *= inv[:, :, None, None]
+        return eta, lam
+
+    def _base(self, g, mu, ts, side_mu=None):
+        """(len(ts), b, 2, 3) per-side log base: Hardy-Weinberg (at mu, or at each side's own
+        expected dosage side_mu (len(ts), b, 2)), or a point mass at the called genotype of a
+        SIDE_OBSERVED side."""
+        if side_mu is None:
+            lh = _log(hwe(0.5 * mu))                                      # (b, 3)
+            base = np.broadcast_to(lh[None, :, None, :], (ts.size, mu.size, 2, 3)).copy()
+        else:
+            base = _log(hwe(0.5 * side_mu))                               # (t, b, 2, 3)
         ti, si = np.nonzero(self.side[ts] == SIDE_OBSERVED)
         if ti.size:
             dos = self.node_dosages(g)[self.obs_col[ts[ti], si]]          # (k, b)
@@ -422,15 +449,22 @@ class MessagePlan:
             base[ti, :, si, :] = np.where(okc[:, :, None], pm, base[ti, :, si, :])
         return base
 
-    def priors(self, g, mu, kappa=None, targets=None):
+    def priors(self, g, mu, kappa=None, targets=None, pc=None):
         """The relatives' priors of a block (`Priors`) for `targets` (default all): g
         (len(rows), b) dosages (NaN missing), mu (b,) the expected dosage 2 p of the run's
-        mean model."""
+        mean model.  pc: None, or (node_mu (len(nodes), b), side_mu (len(targets), b, 2)) the
+        PC mean's expected dosages of the plan's nodes and of each target's two parents (each
+        relative is centered at her own, each side's Hardy-Weinberg base and prior mean are its
+        own)."""
         mu = np.asarray(mu, dtype=np.float64).reshape(-1)
         ts = self._sel(targets)
         t, b = ts.size, mu.size
-        eta, lam = self.message(g, mu, kappa, ts)
-        base = self._base(g, mu, ts)
+        if pc is not None:
+            pc = (np.asarray(pc[0], dtype=np.float64), np.asarray(pc[1], dtype=np.float64))
+            if pc[1].shape != (t, b, 2):
+                raise ValueError('pc side_mu must have shape (%d, %d, 2)' % (t, b))
+        eta, lam = self.message(g, mu, kappa, ts, pc=pc)
+        base = self._base(g, mu, ts, None if pc is None else pc[1])
         kind = self.kind[ts]
         pair = np.full((t, b, 3, 3), np.nan)
         single = np.full((t, b, 3), np.nan)

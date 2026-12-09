@@ -190,7 +190,7 @@ def test_cross_term_component():
 
 def test_validation():
     ga, gb, Ga, y, C = data()
-    for kw, msg in ((dict(se='sandwich'), 'se must be'), (dict(n_probes=0), 'n_probes'),
+    for kw, msg in ((dict(se='bootstrap'), 'se must be'), (dict(n_probes=0), 'n_probes'),
                     (dict(n_blocks=1), 'n_blocks'), (dict(n_blocks=10 ** 6), 'n_blocks'),
                     (dict(grm_names=['a', 'b']), 'grm_names')):
         try:
@@ -213,6 +213,34 @@ def test_validation():
     d = r.to_dict()
     assert d['n_probes'] == 4 and d['seed'] == 0
     assert any('2 of 240' in s for s in r.messages) or any('238 of 240' in s for s in r.messages)
+
+
+def test_sandwich_approaches_exact_sandwich():
+    """se='sandwich': with many probes the randomized sandwich gives he.fit's exact-trace
+    sandwich standard errors (both variants, two components, covariates); the Monte Carlo
+    share of the variance is small and shrinks with the probes."""
+    ga, gb, _, y, C = data()
+    keep = np.flatnonzero(np.isfinite(y))
+    Ks = [grm(ga, keep)[0], grm(gb, keep)[0]]
+    Kfull = [np.zeros((len(y), len(y))) for _ in Ks]
+    for Kf, Kk in zip(Kfull, Ks):
+        Kf[np.ix_(keep, keep)] = Kk
+    for diagonal in (False, True):
+        ex = he.fit(Kfull, y, C, diagonal=diagonal, n_probes=0)
+        st = he.fit_streaming([ga, gb], y, C, diagonal=diagonal, n_probes=3000, seed=2,
+                              se='sandwich', n_blocks=4, se_probes=3000)
+        what = 'diagonal=%s' % diagonal
+        assert st.se_method == 'sandwich' and st.se_probes == 3000 and st.se_seed == 2, what
+        assert st.jackknife is None and st.n_blocks == 0, what
+        close(st.var_se, ex.var_se, 0.04, what + ': sandwich se')
+        close(st.pve_se, ex.pve_se, 0.05, what + ': share se', atol=1e-4)
+        mc = np.asarray(st.diagnostics['se_mc_share'])
+        assert np.all(mc >= 0) and np.all(mc < 0.01), (what, mc)
+        few = he.fit_streaming([ga, gb], y, C, diagonal=diagonal, n_probes=30, seed=2,
+                               se='sandwich', n_blocks=4)
+        assert np.all(np.asarray(few.diagnostics['se_mc_share']) > mc), what
+        assert np.all(np.isfinite(few.var_se)) and few.se_probes == 20, what   # the default
+        close(few.var_se, ex.var_se, 0.25, what + ': 30 probes, 20 for the sandwich')
 
 
 if __name__ == '__main__':

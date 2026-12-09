@@ -62,7 +62,8 @@ import scipy.linalg
 import scipy.sparse as sps
 
 from ._states import LimitExceeded
-from ._chain import _Runner, _Mat, _Dense, _Sparse, _Restart, ChainError, _Impossible
+from ._chain import (_Runner, _Mat, _Dense, _Sparse, _Restart, ChainError, _Impossible,
+                     _TIE_RTOL, _TIE_ATOL)
 
 __all__ = ['LumpedRunner']
 
@@ -557,7 +558,10 @@ class LumpedRunner(_Runner):
                 break
             add = B[yb > tol / max(1, nb)]
             if not add.size:
-                add = B[[int(np.argmax(yb))]]
+                # the heaviest class and every class tied with it (the tie tolerance of
+                # pruning, `_chain`), so float noise never picks one of near-equal masses
+                ym = float(yb.max())
+                add = B[yb >= ym - (_TIE_RTOL * ym + _TIE_ATOL)]
             S += [int(c) for c in add.tolist()]
             if len(S) > self.o.closure_cap:
                 raise LimitExceeded('live', 'class closure of %d classes' % len(S))

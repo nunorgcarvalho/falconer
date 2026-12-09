@@ -7,8 +7,8 @@ HB-4 benchmark.
     best_proband  observed, snipar, glaive, lin_FS, lin_eq2, lin_eq3, lin_eq4, uaf_pc,
                   uaf_pop, af_pc, af_pop
 
-Each proband takes the first method that covers it; `source` records the method with its
-weights mode.  What makes `best` allele-level is `snipar_rel` (methods/snipar_rel.py): within
+`best` is the default method of `impute` (D-0112).  Each proband takes the first method that
+covers it; `source` records the method with its weights mode.  What makes `best` allele-level is `snipar_rel` (methods/snipar_rel.py): within
 each SNP, the parental alleles the genotyped children reveal come from snipar's likelihood
 exactly, the ones they do not reveal (an IBD2 locus, a one-child family, no usable IBD) from the
 relatives' prior (glaive's relatives-only prediction), and with no genotyped relative from the
@@ -23,7 +23,8 @@ list:
   `uaf_pc` and `af_pc`, the lone-proband fallbacks, and only when the run asks for it (`pcs=` or
   `mean='pc'`): without it those two are skipped and `uaf_pop` / `af_pop` serve the lone
   probands.  With the PC mean present, the population-mean methods read the pooled frequency of
-  the same model (`PCMeanModel.pooled`).
+  the same model (`PCMeanModel.pooled`).  `snipar_rel:mean=pc` and `glaive:mean=pc` are the
+  PC-mean forms, opt-in (a cascade listing them, as the benches' `best_rel_pc`).
 * **Coverage.**  snipar_rel covers what snipar covers: a one-parent family, and two or more
   genotyped sibs with no genotyped parent when the run gives IBD.  glaive serves the rest with a
   genotyped relative, lone children with no genotyped parent included.

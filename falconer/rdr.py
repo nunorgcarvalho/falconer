@@ -11,6 +11,9 @@ r"""RDR fits that return the variance explained by PCs to the non-direct total.
     ppc = rdr.parental_pcs(pca_res, S)                   # mid-parent PCs from (imputed) parents
     res = rdr.fit(G, y, ppc, direct_pcs=pcs)             # parental PCs + the probands' own:
     res.pc_direct                                        #   direct signal along the PCs
+    wf = rdr.within_family_units(fam, rows, exact, fit_rows=ppcs)   # opt-in: direct PC effects
+    res = rdr.fit(G, y, ppc, direct_pcs=pcs, within_family=wf)     #   from exact within-family
+                                                                    #   variation only (within_n)
 
 Why
 ---
@@ -105,9 +108,9 @@ part, a secondary quantity), `pc_seg_parental` $= (a + b)^2\mathrm{Var}(P)$ and 
 (the rest, small under Mendel), each trace-corrected and with a standard error; the three add up
 to `pc_total`.  They are reported, not used in `v_direct`.  With imputed parents the gap
 $D = C - \hat P$ also holds the imputation error, which follows ancestry under a pooled mean:
-then $b$ is no longer purely direct.  `min_segregation` (off by default) is a diagnostic: it
-leaves out the probands' PCs with less than that share of their variance left after regressing
-them on the parental PCs (`within_family_share`).
+then $b$ is no longer purely direct (`within_family`, below).  `min_segregation` (off by
+default) is a diagnostic: it leaves out the probands' PCs with less than that share of their
+variance left after regressing them on the parental PCs (`within_family_share`).
 
 **Fit the PCA without the probands** (decision D-0105).  The segregation argument needs PC
 weights that do not depend on the probands' own transmissions, so fit the components on rows
@@ -128,6 +131,47 @@ PCs was 1.7 times its Mendelian value with corr(P, C - P) about 0.5; with a fit 
 probands, 1.0 and 0.  The same holds for siblings when Var(C_1 - C_2)/2 is used as the
 segregation variance.  Scaling the in-sample scores by $1 - K_{ii}/\lambda_k$ overcorrects and is
 not a fix.
+
+Within-family PC effects (`within_family`: the within_n estimator; opt-in)
+-------------------------------------------------------------------------
+With imputed parents, $C - \hat P = (C - P) + e$ holds the imputation error $e = P - \hat P$
+as well as the segregation term, and $e$ follows ancestry when the imputation's mean model
+misses some of it (pooled allele frequencies under structure; `best_pc` in sparse pedigrees).
+Then $\gamma$ picks up part of an environment that follows ancestry and calls it direct.  With
+PC-aware imputation that leak is about zero in the benchmarks, so nothing is corrected by default
+(decision D-0111).  `within_family=within_family_units(...)` instead identifies the direct PC
+effects from *exact* within-family variation only.  Per proband, with $C$ its own PCs
+(`direct_pcs`) and $\hat P$ its parental PCs (`pcs`, paired axis by axis):
+
+* $D_w = C - \hat P$ if its parents' PCs are exact (both parents genotyped; $\tau^2 = 0$);
+* $D_w = C - \bar C_s$ (the mean over its sibship) if it is in a sibship of at least two such
+  probands (same two parents, neither parent exact): sibs share $P$, so this is $D - \bar D_s$;
+* $D_w = 0$ otherwise;
+
+and $N = C - \hat P - D_w$, a nuisance column.  The fit is on $[\hat P, D_w, N]$ (with any
+`X`), so that together the columns still span $[\hat P, C]$ and absorb the probands' ancestry;
+$N$'s coefficients are discarded.  The direct PC effect is $b = $ the coefficient of $D_w$, and
+the parental one is $a = $ (coefficient of $\hat P$) $- b$, so that $aP + bC$ is the fitted PC
+part in the parametrization of the plain fit.  $(a, b)$ and their covariance are the linear map
+of the fitted coefficients and their covariance (`pc_beta`, `pc_beta_cov`).  The parts use the
+moments of the true $[P, C]$ implied by Mendel, $\mathrm{Var}(P) = \mathrm{Cov}(P, C) =
+\mathrm{Var}(C) - V_D$, with $V_D = E[\mathrm{Var}(D \mid \text{parents})]$ pooled from the
+within-sibship deviations of the sibships above (`segregation_var_sibs`) and $DD'$ of the exact
+probands, over the `usable` rows only (decision D-0105).  The standard errors add the sampling
+variance of $V_D$ (Wishart, $2\,\mathrm{tr}(GV_DGV_D)/\nu$ for a part with gradient $G$ in
+$V_D$, $\nu$ its degrees of freedom) to that of the coefficients; `pc_direct` $= b'\mathrm{Var}(C)b$
+does not depend on $V_D$.  When every used proband has exact parents, $N = 0$ and the fit is
+exactly the plain one (empirical moments, nothing transformed).
+
+It needs PCs fitted without the probands and their descendants (`proband_pcs`, or a fit set
+with the same property), as everything that rests on segregation does.  It needs at least
+`min_units` (default 20) degrees of freedom behind $V_D$ (exact probands plus sibship members
+less one per sibship); with fewer, `fit` raises a ValueError rather than fall back silently.
+It costs precision: only the exact rows identify $b$.  In BEN-2's simulations (8000 probands) it
+removed every leak (within 0.003) where the plain fit leaked up to +0.048 (P1) and +0.144 (P3),
+at a sampling SD of `pc_direct` 1.1-1.2 times the plain fit's under continuous admixture and
+1 to 5 (absolute; true parents 0.26-0.42) under two discrete demes, where `pc_direct` is weakly
+identified anyway; its standard errors were conservative (1.2-1.4 times the SD).
 
 Standard errors: $\mathrm{Var}(\texttt{pc\_var}) = 4\beta'S\Sigma S\beta +
 2\,\mathrm{tr}(S\Sigma S\Sigma)$ with $\Sigma = \widehat{\mathrm{Cov}}(\hat\beta)$ (Gaussian
@@ -165,7 +209,8 @@ from .results import Result
 
 __all__ = ['RDRResult', 'fit', 'fixed_effect_variance', 'parental_pcs', 'within_family_share',
            'fit_streaming', 'operators', 'RDROperators', 'pc_fit_rows', 'proband_pcs',
-           'ProbandPCs', 'segregation_rows', 'sibship_labels', 'segregation_var_sibs']
+           'ProbandPCs', 'segregation_rows', 'sibship_labels', 'segregation_var_sibs',
+           'WithinFamilyUnits', 'within_family_units']
 
 
 @dataclass
@@ -196,7 +241,9 @@ class RDRResult(Result):
         var[<grm>], var_e         every variance component of the underlying fit
         h2_direct, h2_nondirect   shares of the total (sum of the variance components + pc_var);
                                   no standard error
-    `fit` holds the underlying GremlResult or HEResult."""
+    With within_family (the within_n estimator) the PC parts are computed from its (a, b) and
+    Mendel's moments (module docstring); diagnostics['within_family'] has the unit counts and
+    V_D.  `fit` holds the underlying GremlResult or HEResult."""
     method: str
     pc_effect: str
     components: list
@@ -411,8 +458,8 @@ def segregation_var_sibs(pcs, sibships, usable=None):
     `usable` (n,) bool, the rows that may enter (decision D-0105: pass `segregation_rows(fam,
     fit_rows)[rows]`, the sibs neither in the PC fit set nor with a descendant in it; an
     in-sample score inflates the estimate along weak PCs).  df = the pooled degrees of freedom
-    (sum over sibships of usable members - 1); V is NaN when df = 0.  Not used by `fit` yet
-    (the Mendelian correction of decision D-0085 will call it)."""
+    (sum over sibships of usable members - 1); V is NaN when df = 0.  `fit(...,
+    within_family=...)` uses it for the sibship part of V_D."""
     C = np.asarray(pcs, dtype=np.float64)
     C = C[:, None] if C.ndim == 1 else C
     lab = np.asarray(sibships, dtype=np.int64).reshape(-1)
@@ -508,6 +555,129 @@ def proband_pcs(geno, fam, probands, k=10, *, rows=None, exclude_probands=True, 
                       exclude_probands=bool(exclude_probands))
 
 
+@dataclass
+class WithinFamilyUnits:
+    """Which probands carry exact within-family PC variation, for `fit(..., within_family=)`
+    (the within_n estimator; module docstring).  Every array has one entry per individual of
+    `y` (the rows passed to `fit`, before missing values are dropped).
+
+    exact      (n,) bool: the proband's parental PCs are exact (both parents genotyped;
+               theta_perp = 1, tau2 = 0)
+    sibships   (n,) int64 full-sibship labels (-1: none; `sibship_labels`)
+    usable     (n,) bool or None (all): rows whose PC scores segregate as Mendel says
+               (decision D-0105: `segregation_rows(fam, fit_rows)[rows]`); only these rows act as
+               within-family units, the rest go to the nuisance column
+    min_units  the fewest degrees of freedom behind V_D that `fit` accepts (default 20)"""
+    exact: np.ndarray
+    sibships: np.ndarray
+    usable: np.ndarray = None
+    min_units: int = 20
+
+
+def within_family_units(fam, rows, exact, *, fit_rows=None, min_units=20):
+    """`WithinFamilyUnits` for the genotype `rows` (one per individual of `y`) of the
+    FamilyGraph `fam`: the sibships from `sibship_labels(fam, rows)`, and with `fit_rows` (the
+    PC fit set: an array of genotype rows, or the `ProbandPCs` of `proband_pcs`) the usable rows
+    `segregation_rows(fam, fit_rows)[rows]` (decision D-0105).  `exact` (len(rows),) bool marks
+    the probands whose parents are both genotyped (e.g. a fam_impute result's tau2 == 0, or
+    theta_perp == 1)."""
+    rows = np.asarray(rows, dtype=np.int64).reshape(-1)
+    ex = np.asarray(exact, dtype=bool).reshape(-1)
+    if ex.size != rows.size:
+        raise ValueError('exact must have one entry per row')
+    usable = None
+    if fit_rows is not None:
+        fr = fit_rows.fit_rows if isinstance(fit_rows, ProbandPCs) else fit_rows
+        n_rows = max(int(fam.n_rows), int(rows.max()) + 1 if rows.size else 0)
+        usable = segregation_rows(fam, fr, n_rows)[rows]
+    return WithinFamilyUnits(exact=ex, sibships=sibship_labels(fam, rows), usable=usable,
+                             min_units=int(min_units))
+
+
+def _within_design(P, C, wf, used, say):
+    """The within_n design on the used rows: D_w, the nuisance column N = C - P - D_w, V_D with
+    its degrees of freedom, and the counts (module docstring).  P (n, k) parental PCs, C (n, k)
+    the probands' own, both over the used rows; `wf` a WithinFamilyUnits over all rows."""
+    ex = wf.exact[used]
+    lab = wf.sibships[used]
+    us = np.ones(len(used), dtype=bool) if wf.usable is None else wf.usable[used]
+    ex = ex & us
+    cand = ~ex & us & (lab >= 0)
+    sib = np.zeros(len(used), dtype=bool)
+    if cand.any():
+        _, inv, cnt = np.unique(lab[cand], return_inverse=True, return_counts=True)
+        sib[np.flatnonzero(cand)] = cnt[inv.ravel()] >= 2
+    lab_s = np.where(sib, lab, -1)
+    k = C.shape[1]
+    Dw = np.zeros_like(C)
+    Dw[ex] = C[ex] - P[ex]
+    Vs, df_s = segregation_var_sibs(C, lab_s)
+    n_sibships = int(np.unique(lab_s[sib]).size)
+    if sib.any():
+        _, inv, cnt = np.unique(lab_s[sib], return_inverse=True, return_counts=True)
+        sums = np.zeros((cnt.size, k))
+        np.add.at(sums, inv.ravel(), C[sib])
+        Dw[sib] = C[sib] - sums[inv.ravel()] / cnt[inv.ravel()][:, None]
+    n_ex = int(ex.sum())
+    df = df_s + n_ex
+    acc = np.zeros((k, k))
+    if df_s:
+        acc += Vs * df_s
+    if n_ex:
+        acc += Dw[ex].T @ Dw[ex]
+    out = dict(Dw=Dw, N=C - P - Dw, V=acc / df if df else np.full((k, k), np.nan), df=int(df),
+               n_exact=n_ex, n_sib=int(sib.sum()), n_sibships=n_sibships, df_sibs=int(df_s),
+               n_other=int((~ex & ~sib).sum()), n_not_usable=int((~us).sum()),
+               all_exact=bool(ex.all()))
+    say('within-family PCs (within_n): %d probands with exact parents, %d in %d sibships without, '
+        '%d with neither (nuisance column only%s); V_D from %d degrees of freedom (%d from sibs)'
+        % (n_ex, out['n_sib'], n_sibships, out['n_other'],
+           ', %d of them not usable under D-0105' % out['n_not_usable'] if out['n_not_usable'] else '',
+           df, df_s))
+    if df < int(wf.min_units):
+        raise ValueError('within_family: %d degrees of freedom of exact within-family variation '
+                         '(%d probands with exact parents, %d in sibships), fewer than min_units = '
+                         '%d; the direct PC effects are not identified, fit without within_family'
+                         % (df, n_ex, out['n_sib'], int(wf.min_units)))
+    return out
+
+
+def _within_parts(beta, beta_cov, Scc, V, df):
+    """The PC parts of the within_n fit: (parts, Ms, raw) as in `fit`, for the effects (a, b) on
+    [P, C] with covariance beta_cov, from Mendel's moments Var(P) = Cov(P, C) = Scc - V; each
+    part's standard error adds the Wishart sampling variance of V (df degrees of freedom)."""
+    k = Scc.shape[0]
+    isdir = np.r_[np.zeros(k, dtype=bool), np.ones(k, dtype=bool)]
+    pair = np.r_[np.full(k, -1), np.arange(k)]
+
+    def moments(Vd):
+        Sp = Scc - Vd
+        return np.block([[Sp, Sp], [Sp, Scc]])
+
+    def values(Vd):
+        Ms_ = pc_part_matrices(moments(Vd), isdir, pair)
+        return {k_: float(beta @ M_ @ beta) - float(np.trace(M_ @ beta_cov)) for k_, M_ in Ms_.items()}
+
+    Sx = moments(V)
+    Ms = pc_part_matrices(Sx, isdir, pair)
+    parts = {k_: _quad_variance(M_, beta, beta_cov) for k_, M_ in Ms.items()}
+    f0 = values(V)
+    grads = {k_: np.zeros((k, k)) for k_ in f0}
+    for j in range(k):
+        for m in range(j, k):
+            E = np.zeros((k, k))
+            E[j, m] = E[m, j] = 1.0
+            f1 = values(V + E)
+            for k_ in f0:
+                d = f1[k_] - f0[k_]
+                grads[k_][j, m] = grads[k_][m, j] = d if j == m else d / 2.0
+    for k_, (est, se) in parts.items():
+        Gk = grads[k_]
+        add = 2.0 * float(np.trace(Gk @ V @ Gk @ V)) / df
+        parts[k_] = (est, float(np.sqrt(se ** 2 + max(add, 0.0))))
+    return parts, Ms, float(beta @ Sx @ beta)
+
+
 def _dense_grms(G, n_threads):
     """The GRMs of a GRMSet or a list of arrays, as a list of (n, n) float32 arrays."""
     if hasattr(G, 'G') and hasattr(G, 'columns'):
@@ -533,7 +703,7 @@ def within_family_share(direct_pcs, pcs):
     return np.where(v > 0, R.var(axis=0) / np.where(v > 0, v, 1.0), 0.0)
 
 
-def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
+def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, within_family=None,
         method='reml', pc_effect='fixed',
         grm_names=None, direct=(0,), nondirect=None, covariate_names=None, log=None, n_threads=1,
         **fit_kw):
@@ -562,6 +732,18 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
                 PCs (`within_family_share`).  Tried as a default and rejected (the user,
                 2026-12-08): the cutoff has no theoretical grounding, and where the direct
                 effect along a PC is not identified the standard errors of the parts show it.
+    within_family
+                opt-in (None: off, the default; decision D-0111): a `WithinFamilyUnits` (from
+                `within_family_units`).  The direct PC effects then come from exact
+                within-family variation only (probands with exact parents, and sibship
+                deviations), with a nuisance column for the rest: the within_n estimator of the
+                module docstring.  Needs `direct_pcs` paired axis by axis with `pcs` (the same
+                number of columns, from one PCA fitted without the probands: `proband_pcs`),
+                fixed effects, and no `min_segregation`.  Raises a ValueError with fewer than
+                `min_units` degrees of freedom behind V_D.  Use it when the parents are imputed
+                with a mean model that may miss ancestry (pooled frequencies; sparse
+                pedigrees); with PC-aware imputation the plain fit is unbiased in the benchmarks
+                and more precise.
     method      'reml' (falconer.greml.fit) or 'he' (falconer.he.fit)
     pc_effect   'fixed' (default): PCs as fixed effects, pc_var from their fitted effects;
                 'random': PCs as an extra variance component with kernel (n/k) H_c
@@ -619,6 +801,23 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
             raise ValueError("direct_pcs needs pc_effect='fixed'")
         if Dp.shape[1] == 0:
             Dp = None
+    wfu = within_family
+    if wfu is not None:
+        if not isinstance(wfu, WithinFamilyUnits):
+            raise ValueError('within_family must be a WithinFamilyUnits (rdr.within_family_units)')
+        if Dp is None or Dp.shape != C.shape:
+            raise ValueError('within_family needs direct_pcs with the same columns as pcs (the '
+                             'probands\' and the parents\' PCs on the same axes)')
+        if min_segregation is not None:
+            raise ValueError('within_family and min_segregation cannot be combined')
+        arrs = [np.asarray(wfu.exact, dtype=bool).reshape(-1),
+                np.asarray(wfu.sibships, dtype=np.int64).reshape(-1),
+                None if wfu.usable is None else np.asarray(wfu.usable, dtype=bool).reshape(-1)]
+        if any(a_ is not None and a_.size != n_all for a_ in arrs):
+            raise ValueError('within_family: exact, sibships and usable need one entry per '
+                             'individual (%d)' % n_all)
+        wfu = WithinFamilyUnits(exact=arrs[0], sibships=arrs[1], usable=arrs[2],
+                                min_units=int(wfu.min_units))
     Xo = None if X is None else np.asarray(X, dtype=np.float64)
     if Xo is not None:
         Xo = Xo[:, None] if Xo.ndim == 1 else Xo
@@ -715,9 +914,21 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
         total = float(var.sum())
     else:
         pnames = ['pc%d' % (j + 1) for j in range(k)] + ['dpc%d' % (j + 1) for j in range(l_)]
+        wd = None
+        if wfu is not None and Dk is not None:
+            wd = _within_design(Ck, Dk, wfu, used, say)
+            if wd['all_exact']:
+                say('within-family PCs: every proband has exact parents, so the nuisance column is '
+                    '0 and the fit is the plain one')
+            else:
+                pnames = pnames + ['npc%d' % (j + 1) for j in range(k)]
+        wact = wd is not None and not wd['all_exact']
         if set(pnames) & set(xnames):
             raise ValueError('covariate names must differ from the PC names %s' % pnames)
-        Call = Ck if Dk is None else np.column_stack([Ck, Dk])
+        if wact:
+            Call = np.column_stack([Ck, wd['Dw'], wd['N']])
+        else:
+            Call = Ck if Dk is None else np.column_stack([Ck, Dk])
         isdir = np.r_[np.zeros(k, dtype=bool), np.ones(l_, dtype=bool)]
         A = Xk if Call is None else (Call if Xk is None else np.column_stack([Xk, Call]))
         cn = (xnames + pnames) or None
@@ -730,16 +941,38 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
             if method == 'reml':
                 names = list(r.covariates)
                 keep = [names.index(p) for p in pnames if p in names]
-                if len(keep) < k + l_:
-                    say('%d PC column(s) dropped as linearly dependent' % (k + l_ - len(keep)))
+                if len(keep) < len(pnames):
+                    say('%d PC column(s) dropped as linearly dependent' % (len(pnames) - len(keep)))
                 pc_beta = np.asarray(r.beta, float)[0, keep]
                 pc_beta_cov = np.asarray(r.beta_cov, float)[np.ix_(keep, keep)]
                 cols = [pnames.index(names[j]) for j in keep]
             else:
                 pc_beta, pc_beta_cov, cols = _ols_pc_effects(G, yk, Xk, Call, var, n_threads)
-            Cu, dsel = Call[:, cols], isdir[cols]
-            pc, pc_se, raw = fixed_effect_variance(Cu, pc_beta, pc_beta_cov)
-            if l_:
+            if wact:
+                # within_n: (a, b) on [P, C] from the fit on [P, D_w, N] (N discarded)
+                nc = Call.shape[1]
+                if not set(range(k + l_)) <= set(cols):
+                    raise ValueError('within_family: a parental or within-family PC column is '
+                                     'linearly dependent on the others')
+                bf, Sf = np.zeros(nc), np.zeros((nc, nc))
+                bf[cols] = pc_beta
+                Sf[np.ix_(cols, cols)] = pc_beta_cov
+                I_, O_ = np.eye(k), np.zeros((k, k))
+                Tm = np.block([[I_, -I_, O_], [O_, I_, O_]])
+                pc_beta, pc_beta_cov = Tm @ bf, Tm @ Sf @ Tm.T
+                Dc = Dk - Dk.mean(axis=0)
+                parts, Ms, raw = _within_parts(pc_beta, pc_beta_cov, Dc.T @ Dc / n, wd['V'], wd['df'])
+                pc_dir, pc_dir_se = parts['dir']
+                pc, pc_se = parts['nd']
+                pc_par, pc_x = parts['par'][0], parts['cross'][0]
+                split_corr = _quad_corr(Ms['dir'], Ms['nd'], pc_beta, pc_beta_cov)
+                say('within-family PCs: pc_direct %.5g (se %.3g), from the within-family columns '
+                    'only; V_D diagonal %s' % (pc_dir, pc_dir_se,
+                                               ' '.join('%.3g' % v_ for v_ in np.diag(wd['V']))))
+            Cu, dsel = Call[:, cols], isdir[cols] if not wact else None
+            if not wact:
+                pc, pc_se, raw = fixed_effect_variance(Cu, pc_beta, pc_beta_cov)
+            if l_ and not wact:
                 # the direct part: the probands' own PCs alone; the non-direct part: the rest of
                 # the total (the parental PCs and the cross terms)
                 Cc = Cu - Cu.mean(axis=0)
@@ -783,6 +1016,10 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
                     diagnostics=dict(r.diagnostics))
     if Dp is not None:
         res.diagnostics['within_family_share'] = [float(x) for x in share]
+    if wfu is not None and Dp is not None:
+        wdg = {k_: v_ for k_, v_ in wd.items() if k_ not in ('Dw', 'N', 'V')}
+        wdg['var_d'] = wd['V'].tolist()
+        res.diagnostics['within_family'] = wdg
     say('RDR (%s, PCs %s, k = %d, direct PCs %d): v_direct %.5g (se %.3g), v_nondirect %.5g (se %.3g), pc_var %.5g '
         '(se %.3g; raw %.5g)' % (method, pc_effect, k, l_, v_d, v_d_se, v_nd, v_nd_se, pc, pc_se, raw))
     res.timing = dict(total=time.time() - t0)

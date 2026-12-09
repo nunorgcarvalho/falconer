@@ -219,15 +219,75 @@ effect of variance 0.05 along ancestry in P2):
   also keep the direct signal along ancestry. With imputed parents from a pooled mean (`best`),
   the imputed parental PCs are shrunk ancestry, the gap $C - \hat P$ follows ancestry, and both
   sets put the whole environment into direct (+0.055). Proband PCs alone leak nothing there.
-  PC-aware imputation (`best_pc`, `glaive[pc]`) cuts the leak to +0.00 to +0.03.
+  PC-aware imputation (`best_pc`, `glaive[pc]`) cuts the leak to +0.00 to +0.03 (before a
+  projection fix; current numbers in the next section).
 
 Recommendation: fit both sets, with PC-aware imputed parents. Under discrete demes with imputed
 parents, also report the proband-PC fit, which cannot leak but moves direct signal along ancestry
 to non-direct. Results: `notes/fam_impute/RDR_parental_pc_results.md` in thesisMgr.
 
+### Imputed parental PCs: the remaining leak, and the within-family option
+
+With imputed parents the gap $C-\hat P=(C-P)+e$ also holds the imputation error $e=P-\hat P$.
+Where the imputation's mean model misses part of the parents' ancestry, $e$ follows ancestry, the
+effects of $C$ given $\hat P$ pick up part of an environment that follows ancestry, and
+`pc_direct` counts it as direct (the "leak"). Benchmark (task-20261208-034651, BEN-2, 8,000
+probands, 50 draws per cell; `notes/fam_impute/RDR_pc_error_correction.md` in thesisMgr), leak in
+`pc_direct` from an environment along ancestry (P1) and from the same with a direct effect along
+ancestry (P3), plain fit:
+
+| imputation | two demes (`bn05`) | sparse two demes (`bn05_sparse`) | continuous admixture (`mig05`, 1 and 10 chromosomes) |
+|---|---|---|---|
+| true parents | 0.000 / 0.000 | 0.000 / $-0.002$ | 0.000 / within 0.003 |
+| `glaive[pc]` | 0.000 / +0.008 | 0.000 / $-0.002$ | 0.000 / within 0.004 |
+| `best_pc` | +0.002 / +0.023 | **+0.030 / +0.108** | 0.000 / within 0.003 |
+| `best` (pooled frequencies) | +0.048 / +0.144 | +0.049 / +0.147 | 0.000 / $-0.002$ (1 chromosome); +0.007 / +0.043 (10) |
+
+So **with PC-aware imputation nothing is corrected by default** (decision D-0111): `glaive[pc]` is
+unbiased in every cell. The one known residual is **`best_pc` in sparse pedigrees** (+0.030 in P1,
++0.108 in P3, and +0.023 in P3 in the dense two-deme population): there many members fall back on
+the PC mean with few relatives, and the PC mean does not carry all of a parent's position along a
+discrete-deme axis. Pooled-frequency imputation (`best`) leaks wherever the population is
+structured and should not be used with PCs. Corrections built from the imputation's reported
+error (D-0083) or from Mendel's moments (D-0085), and a calibration of $e$ on masked trios, were
+benchmarked and dropped: the reported per-SNP error is calibrated but along the ancestry PC it
+is 0.002 to 0.47 of the actual error variance, and both corrections added leaks where the plain fit had none.
+
+**The within-family option (`within_family`, the within_n estimator; opt-in).** For imputation
+that may miss ancestry (pooled frequencies, sparse pedigrees), `rdr.fit(..., within_family=wf)`
+takes the direct PC effects from exact within-family variation only:
+
+    pp = rdr.proband_pcs(geno, fam, rows, k)                   # PCA without probands (D-0105)
+    P = rdr.parental_pcs(pp.pca, par_sum)                      # parental PCs on the same axes
+    wf = rdr.within_family_units(fam, rows, exact=(tau2 == 0), fit_rows=pp)
+    fit = rdr.fit(G, y, P, direct_pcs=pp.scores, within_family=wf)
+
+Per proband, $D_w=C-\hat P$ if both its parents are genotyped (exact parental PCs), $D_w=C-\bar
+C_s$ (the deviation from its sibship's mean) if it is in a sibship of at least two such probands
+without exact parents, and $D_w=0$ otherwise. The fit is on $[\hat P, D_w, N]$ with the nuisance
+column $N=C-\hat P-D_w$, which keeps the span of $[\hat P, C]$ so the probands' own ancestry is
+still absorbed; $N$'s coefficients are discarded. The direct effect $b$ is $D_w$'s coefficient
+and the parental one $a$ is $\hat P$'s less $b$; the parts of the PC variance (`pc_direct`,
+`pc_var`, `pc_seg_*`) then use Mendel's moments, $\mathrm{Var}(P)=\mathrm{Cov}(P,C)=
+\mathrm{Var}(C)-V_D$, with the segregation variance $V_D$ pooled from the sibship deviations and
+the exact probands' $DD'$. Following D-0105, only rows neither in the PC fit set nor with a
+descendant in it count as units (`within_family_units(..., fit_rows=)`; with `proband_pcs` every
+proband qualifies). The standard errors are those of the mapped coefficients plus the sampling
+variance of $V_D$. With fewer than `min_units` (default 20) degrees of freedom behind $V_D$
+(exact probands plus sibship members less one per sibship), `fit` raises an error instead of
+falling back; when every proband has exact parents it is exactly the plain fit.
+
+In the benchmark it removed every leak (within 0.003 of zero, every cell and imputation) with no
+direct bias beyond the imputation's own, at a cost in precision: the SD of `pc_direct` was 1.1-1.2
+times the plain fit's under continuous admixture and 1 to 5 (absolute) under discrete demes, where
+`pc_direct` is weakly identified anyway (true parents 0.26-0.42). Its standard errors were
+conservative (1.2-1.4 times the SD). Units behind it there: 580-840 exact trios and 1,300-1,500
+sib pairs in the dense populations, 15-34 trios and about 430 pairs in the sparse one.
+
 ## Code
 
 `falconer/fam_impute/_result.py` (`RDR_MIN_THETA_PERP`, `rdr_information`,
 `FamImputeResult.rdr_filter`, `rdr_args`), `_sink.py` (`rdr_inputs`), `greml/makegrm.py` (the
-CLI). Tests: `tests/api/test_fam_impute_rdr.py` (`test_information_rule`). The calibration:
+CLI). Tests: `tests/api/test_fam_impute_rdr.py` (`test_information_rule`); the PC fit in `falconer/rdr.py`,
+tested in `tests/api/test_rdr_api.py`, `test_rdr_pcfit.py` and `test_rdr_within.py` (`within_family`). The calibration:
 `fam_impute/bench/pc_downstream.py --thresholds`.

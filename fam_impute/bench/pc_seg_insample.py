@@ -60,6 +60,21 @@ def descendants_mask(ind_mother, ind_father, pid_rows, target_pids):
     return out
 
 
+def tainted_rows(F, row_pid, imo, ifa, lookup):
+    """(n,) True for the rows in the fit set F or with a descendant in it: for those the PC
+    weights are not independent of their own transmissions from their parents."""
+    hit = np.zeros(imo.size, dtype=bool)
+    cur = row_pid[F]
+    hit[cur] = True
+    while cur.size:
+        par = np.concatenate([imo[cur], ifa[cur]])
+        par = np.unique(par[par >= 0])
+        par = par[~hit[par]]
+        hit[par] = True
+        cur = par
+    return hit[row_pid]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--pop', required=True)
@@ -243,6 +258,18 @@ def main(argv=None):
             sib_out = (dif[~pin] ** 2).mean(0) / 2.0 if (~pin).sum() > 30 else np.full(k, np.nan)
         else:
             sibV = sibD = sib_out = np.full(k, np.nan)
+        taint = tainted_rows(F, row_pid, imo, ifa, lookup)
+        if pairs.shape[0]:
+            cl = ~taint[pairs].any(axis=1)
+            sib_out = (dif[cl] ** 2).mean(0) / 2.0 if cl.sum() > 30 else np.full(k, np.nan)
+            clr = np.isin(sib_rows, pairs[cl])
+            sibD = Ds[clr].var(0) if clr.sum() > 30 else np.full(k, np.nan)
+            say('sib pairs with neither sib in this fit set nor a descendant in it: %d of %d'
+                % (cl.sum(), cl.size))
+        pc_clean = ~taint[R0]
+        say('probands neither in this fit set nor with a descendant in it: %d; their Var(D) / '
+            'th_link: %s' % (pc_clean.sum(), ' '.join(
+                '%.3f' % (D[pc_clean, j].var() / lnk[pc_clean, j].mean()) for j in range(k))))
         say('%-4s %9s %9s %9s %9s %9s %9s %9s' % ('PC', 'Var(D)', 'th_link', 'sibs', 'sibs_out',
                                                   'Var(Dsib)', 'self_lnk', 'self_unl'))
         for j in range(k):
@@ -250,9 +277,28 @@ def main(argv=None):
                 j + 1, D[:, j].var(), lnk[:, j].mean(), sibV[j], sib_out[j], sibD[j],
                 self_lnk[:, j].mean(), self_unl[:, j].mean()))
         say('(sibs = mean (C1 - C2)^2 / 2 over the pairs; sibs_out = the same over the pairs with '
-            'neither sib in the default fit set; Var(Dsib) = realized Var(C - P) over the sibs; '
+            'neither sib in this fit set nor with a descendant in it; Var(Dsib) = realized '
+            'Var(C - P) over the sibs of those pairs; '
             'self_lnk / self_unl = the linked / unlinked theory on the probands\' own phased '
             'haplotypes as two stand-in parents, the D-0085 fallback)')
+        # D-0085's identity Cov(C, P) = Var(C) - E[Var(D)], with the linked theory as E[Var(D)]
+        say('\n## D-0085 identity error: (Var(C) - th_link - Cov(C, P)) / Var(D), all probands')
+        say(' '.join('PC%d %.3f' % (j + 1, (C[:, j].var() - lnk[:, j].mean()
+                                            - np.cov(C[:, j], P[:, j])[0, 1]) / D[:, j].var())
+                     for j in range(k)))
+        # the 'both' fit with true parents: does an environment of ancestry reach the probands'
+        # PC effects?  env = ancestry scaled to variance 0.05, no noise, OLS on [1, P, C]
+        anc = sim['anc']
+        if anc is not None:
+            env = np.asarray(anc, dtype=np.float64)[R0]
+            env = (env - env.mean()) / env.std() * np.sqrt(0.05)
+            for lab_, cols in (('PC1', [0]), ('PC1-%d' % k, list(range(k)))):
+                Xd = np.column_stack([np.ones(R0.size), P[:, cols], C[:, cols]])
+                coef = np.linalg.lstsq(Xd, env, rcond=None)[0]
+                g = coef[1 + len(cols):]
+                Sc = np.atleast_2d(np.cov(C[:, cols], rowvar=False))
+                say('both fit, true parents, env of ancestry (variance 0.05) on %s: pc_direct '
+                    'analogue gamma\'S_CC gamma = %.4g' % (lab_, float(g @ Sc @ g)))
     say('\n== done in %.0f s' % (time.time() - t0))
     with open(os.path.join(a.out, 'pcseg_insample_%s.txt' % tag), 'w') as fh:
         fh.write('\n'.join(lines) + '\n')

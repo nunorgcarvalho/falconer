@@ -6,6 +6,8 @@ r"""RDR fits that return the variance explained by PCs to the non-direct total.
     res.v_direct, res.v_nondirect, res.pc_var            # -> RDRResult
     res = rdr.fit(G, y, pcs, method='he')                # Haseman-Elston
     res = rdr.fit(G, y, pcs, pc_effect='random')         # PCs as a fourth variance component
+    res = rdr.fit_streaming(bed, y, pcs, mother=mo, father=fa)   # randomized HE from genotypes,
+    res = rdr.fit_streaming(geno, y, pcs, parental_sum=S)        #   no n x n matrix (rdr_stream)
     ppc = rdr.parental_pcs(pca_res, S)                   # mid-parent PCs from (imputed) parents
     res = rdr.fit(G, y, ppc, direct_pcs=pcs)             # parental PCs + the probands' own:
     res.pc_direct                                        #   direct signal along the PCs
@@ -141,7 +143,8 @@ import numpy as np
 
 from .results import Result
 
-__all__ = ['RDRResult', 'fit', 'fixed_effect_variance', 'parental_pcs', 'within_family_share']
+__all__ = ['RDRResult', 'fit', 'fixed_effect_variance', 'parental_pcs', 'within_family_share',
+           'fit_streaming', 'operators', 'RDROperators']
 
 
 @dataclass
@@ -370,7 +373,9 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
     total.  Returns an RDRResult (see the module docstring).
 
     grms        a GRMSet (e.g. falconer.grm.rdr) or a list of (n, n) arrays: by default the
-                three RDR matrices R_oo, R_pp, R_op in that order
+                three RDR matrices R_oo, R_pp, R_op in that order; or an RDROperators
+                (falconer.rdr.operators: the same matrices as genotype operators), fitted by
+                randomized Haseman-Elston with method='he' (see `fit_streaming`)
     y           (n,) phenotype, NaN = missing
     pcs         (n, k) PC matrix (any fixed-effect PCs: the probands', their parents', ...), or
                 None (then pc_var = 0 and the result is the plain fit)
@@ -396,16 +401,24 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
     direct, nondirect
                 positions of the GRMs that make up the direct component (default (0,)) and the
                 non-direct one (default every other GRM)
-    fit_kw      passed on to greml.fit or he.fit (solver, init, se, diagonal, ...)
+    fit_kw      passed on to greml.fit or he.fit (solver, init, se, diagonal, ...); with
+                RDROperators: n_probes, seed, se ('jackknife' or None), diagonal, max_memory_gb
 
     An intercept is always added.  Individuals with a missing value in y, X or pcs are left
     out (RDRResult.individuals: the rows used)."""
     from . import greml, he
+    from .rdr_stream import RDROperators
     t0 = time.time()
     if method not in ('reml', 'he'):
         raise ValueError("method must be 'reml' or 'he', got %r" % (method,))
     if pc_effect not in ('fixed', 'random'):
         raise ValueError("pc_effect must be 'fixed' or 'random', got %r" % (pc_effect,))
+    stream = isinstance(grms, RDROperators)
+    if stream and method != 'he':
+        raise ValueError("RDR operators (rdr.operators) are fitted by method='he' (randomized "
+                         "Haseman-Elston), got %r" % (method,))
+    if stream and pc_effect != 'fixed':
+        raise ValueError("RDR operators (rdr.operators) need pc_effect='fixed'")
     msgs = []
 
     def say(*a):
@@ -459,7 +472,7 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
     Ks, gnames = _dense_grms(grms, n_threads) if (pc_effect == 'random' and C is not None) else (None, None)
     G = grms
     if Ks is None:
-        if not (hasattr(G, 'G') and hasattr(G, 'lincomb')):
+        if not stream and not (hasattr(G, 'G') and hasattr(G, 'lincomb')):
             G = greml.GRMSet.from_arrays(G if not (isinstance(G, np.ndarray) and G.ndim == 2) else [G],
                                          n_threads=n_threads or 1)
         if len(used) < n_all:
@@ -503,7 +516,10 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None,
     pc_par = pc_x = None
     parts = {}
     split_corr = np.nan
-    fitter = greml.fit if method == 'reml' else he.fit
+    if stream:
+        from .rdr_stream import _he_fit as fitter
+    else:
+        fitter = greml.fit if method == 'reml' else he.fit
     pc_beta = pc_beta_cov = None
     raw = np.nan
     if Ck is not None and pc_effect == 'random':
@@ -624,3 +640,6 @@ def _ols_pc_effects(G, y, X, C, var, n_threads):
     pcs_set = set(pc_cols.tolist())
     sel = [i for i, c in enumerate(np.flatnonzero(keep)) if c in pcs_set]
     return beta[sel], covb[np.ix_(sel, sel)], np.flatnonzero(keep_pc)
+
+
+from .rdr_stream import RDROperators, fit_streaming, operators  # noqa: E402

@@ -86,21 +86,33 @@ def _poly(op):
     return np.ones(op.m, dtype=bool) if p is None else np.asarray(p, dtype=bool)
 
 
-def _cross_diag(op1, op2):
-    """(n,) row sums of Z1 * Z2 (Z1 Z2' diagonal), from decoded column blocks."""
-    n, m = op1.n, op1.m
-    if op2 is not op1 and op2.m != m:
-        raise ValueError('a cross term needs operators over the same sites in every block')
-    w = int(max(1, min(m, _DECODE_DOUBLES // max(1, n))))
-    d = np.zeros(n)
-    for lo in range(0, m, w):
-        hi = min(m, lo + w)
-        A = op1.block(lo, hi)
-        if op2 is op1:
-            d += np.einsum('ij,ij->i', A, A)
-        else:
-            d += np.einsum('ij,ij->i', A, op2.block(lo, hi))
-    return d
+def _cross_diags(ops_b, pairs):
+    """{(l, l2): (n,) row sums of Z_l * Z_l2} for the pairs asked, decoding each operator once
+    per column block (ops_b: {l: operator of this site block}).  The operators of a cross
+    pair must cover the same sites; pairs linked through a shared operator are done together."""
+    group = {}                                   # union-find over the operators in the pairs
+    def root(l):
+        while group.setdefault(l, l) != l:
+            l = group[l]
+        return l
+    for l, l2 in pairs:
+        if ops_b[l].m != ops_b[l2].m:
+            raise ValueError('a cross term needs operators over the same sites in every block')
+        group[root(l)] = root(l2)
+    out = {}
+    for g in sorted({root(l) for pr in pairs for l in pr}):
+        gp = [pr for pr in pairs if root(pr[0]) == g]
+        used = sorted({l for pr in gp for l in pr})
+        n, m = ops_b[used[0]].n, ops_b[used[0]].m
+        w = int(max(1, min(m, _DECODE_DOUBLES // max(1, n))))
+        for pr in gp:
+            out[pr] = np.zeros(n)
+        for lo in range(0, m, w):
+            hi = min(m, lo + w)
+            A = {l: ops_b[l].block(lo, hi) for l in used}
+            for l, l2 in gp:
+                out[(l, l2)] += np.einsum('ij,ij->i', A[l], A[l2])
+    return out
 
 
 def _block_counts(ops, comps, n_blocks):
@@ -161,13 +173,22 @@ def _piece(ops, comps, b, R, nv, need_diag):
     SV = _expand(ops, comps, b, U, n, nv)
     tr = np.zeros(K)
     d = np.zeros((K, n)) if need_diag else None
+
+    def shortcut(l, l2):
+        o1, o2 = ops[l][b], ops[l2][b]
+        return (not need_diag and o1 is o2 and hasattr(o1, 'trace') and hasattr(o1, 'm_poly'))
+
+    # every diagonal needed, each unordered pair once, every operator decoded once
+    pairs = sorted({(min(l, l2), max(l, l2)) for cp in comps for l, l2, _ in cp['terms']
+                    if not shortcut(l, l2)})
+    dg = _cross_diags({l: ops[l][b] for pr in pairs for l in pr}, pairs) if pairs else {}
     for k, cp in enumerate(comps):
         for l, l2, c in cp['terms']:
-            o1, o2 = ops[l][b], ops[l2][b]
-            if not need_diag and o1 is o2 and hasattr(o1, 'trace') and hasattr(o1, 'm_poly'):
+            if shortcut(l, l2):
+                o1 = ops[l][b]
                 tr[k] += c * (o1.trace * o1.m_poly if o1.m_poly else 0.0)
                 continue
-            dk = _cross_diag(o1, o2)
+            dk = dg[(min(l, l2), max(l, l2))]
             tr[k] += c * float(dk.sum())
             if need_diag:
                 d[k] += c * dk
@@ -210,13 +231,16 @@ def _moments(S, cnt, Q, r, B, diagonal):
 
 
 def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jackknife=True,
-                   max_memory_gb=1.0, say=None):
+                   max_memory_gb=1.0, say=None, store_dtype=np.float64):
     """Randomized HE on operators.  ops: list over operators l of lists over site blocks b
     (all of the same length; operators of one cross term cover the same sites in each block),
     each with n, m, matvec, rmatvec, block (optional: polymorphic, trace, m_poly, as
     pca.Standardized).  comps: list of dicts with 'terms' [(l, l2, coef), ...] (symmetric:
     give both orders of a cross term) and optionally 'counts' (n_blocks,) normalizers.
     Q (n, c) orthonormal covariates, y (n,) phenotype.
+
+    store_dtype: precision of the per-block products kept for the jackknife (float32 halves
+    their memory; they enter only the delete-one-block sums).
 
     Returns dict(theta, M, q, cnt, jk (n_blocks, K + 1) or None, timing, stored)."""
     say = say or (lambda *a: None)
@@ -238,7 +262,7 @@ def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jac
     cnt = cnt_b.sum(axis=0)
     if np.any(cnt <= 0):
         raise ValueError('a component has no polymorphic site')
-    per_piece = 8.0 * K * n * nv                          # SV of one block
+    per_piece = float(np.dtype(store_dtype).itemsize) * K * n * nv     # SV of one block
     store = jackknife and per_piece * nb <= max_memory_gb * (1 << 30)
     t0 = time.time()
     full, pieces = None, []
@@ -246,7 +270,8 @@ def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jac
         p, U = _piece(ops, comps, b, R, nv, need_diag)
         full = p if full is None else _add(full, p)
         if jackknife:                       # the projections are small: m_b x (nv + 1)
-            pieces.append((p if store else dict(p, SV=None), U))
+            pieces.append((dict(p, SV=p['SV'].astype(store_dtype, copy=False)) if store
+                           else dict(p, SV=None), U))
     timing = dict(passes=time.time() - t0)
     M, q = _moments(full, cnt, Q, r, B, diagonal)
     theta = np.linalg.solve(M, q)
@@ -388,26 +413,43 @@ def fit_streaming(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=5
     n_blocks = int(n_blocks)
     if n_blocks < (2 if jackknife else 1):
         raise ValueError('n_blocks must be at least 2 for the jackknife')
-    inout = import_tool('fastgreml', 'inout')
-    from scipy.linalg import qr
-
     t0 = time.time()
     ops, n_sites_all = [], []
     for g in genos:
         o, _, m = _blocks_of(g, keep, n_blocks, nt)
         ops.append(o)
         n_sites_all.append(m)
-    n = len(keep)
-    Xk, cnames = inout.independent_columns(X[keep], cnames, say)
-    Q, _ = qr(Xk, mode='economic')
-    yk = y[keep]
     timing = dict(setup=time.time() - t0)
+    return _fit_ops(ops, [dict(terms=[(k, k, 1.0)]) for k in range(K)], comps, y[keep], X[keep],
+                    cnames, keep, diagonal=diagonal, n_probes=n_probes, seed=seed,
+                    jackknife=jackknife, n_blocks=n_blocks, max_memory_gb=max_memory_gb,
+                    say=say, msgs=msgs, timing=timing, t_start=t_start,
+                    diagnostics=dict(n_snps=n_sites_all))
+
+
+def _fit_ops(ops, terms, comps, yk, Xk, cnames, individuals, *, diagonal, n_probes, seed,
+             jackknife, n_blocks, max_memory_gb, say, msgs, timing, t_start, diagnostics=None,
+             blas=1, store_dtype=np.float64):
+    """The randomized HE fit on per-block operators `ops` and components `terms` (see
+    `_streaming_fit`), packaged as an HEStreamResult.  yk (n,), Xk (n, c) the phenotype and
+    every fixed-effect column (intercept included) of the individuals used; `individuals`
+    their rows in the input.  BLAS runs on `blas` threads during the fit."""
+    K = len(comps)
+    inout = import_tool('fastgreml', 'inout')
+    from scipy.linalg import qr
+
+    t0 = time.time()
+    n = len(yk)
+    Xk, cnames = inout.independent_columns(Xk, cnames, say)
+    Q, _ = qr(Xk, mode='economic')
+    timing = dict(timing or {})
+    timing['setup'] = timing.get('setup', 0.0) + time.time() - t0
     # the dense steps are small next to the passes over the genotypes; BLAS threads spinning
     # between them would compete with the kernel's OpenMP threads (as in falconer.pca)
-    with blas_threads(1):
-        out = _streaming_fit(ops, [dict(terms=[(k, k, 1.0)]) for k in range(K)], Q, yk,
-                             diagonal=bool(diagonal), n_probes=n_probes, seed=seed,
-                             jackknife=jackknife, max_memory_gb=max_memory_gb, say=say)
+    with blas_threads(blas):
+        out = _streaming_fit(ops, terms, Q, yk, diagonal=bool(diagonal), n_probes=n_probes,
+                             seed=seed, jackknife=jackknife, max_memory_gb=max_memory_gb, say=say,
+                             store_dtype=store_dtype)
     timing.update(out['timing'])
     theta, M, q, jk = out['theta'], out['M'], out['q'], out['jk']
     shares = _shares(theta)
@@ -423,16 +465,17 @@ def fit_streaming(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=5
         cov, scov = np.full((K + 1, K + 1), np.nan), np.full((K + 2, K + 2), np.nan)
     shares_se = _sd(scov)
     n_sites = [int(v) for v in out['cnt']]
+    diag = dict(condition=float(np.linalg.cond(M)), n_covariates=int(Q.shape[1]),
+                kernel=bool(all(getattr(o, 'kernel', False) for ol in ops for o in ol)),
+                jackknife_stored=out['stored'])
+    diag.update(diagnostics or {})
     res = HEStreamResult(
-        components=comps, covariates=list(cnames), n=int(n), var=theta, var_se=_sd(cov), cov=cov,
-        pve=shares[:K + 1], pve_se=shares_se[:K + 1], pve_cov=scov[:K + 1, :K + 1],
+        components=list(comps), covariates=list(cnames), n=int(n), var=theta, var_se=_sd(cov),
+        cov=cov, pve=shares[:K + 1], pve_se=shares_se[:K + 1], pve_cov=scov[:K + 1, :K + 1],
         h2=float(shares[K + 1]), h2_se=float(shares_se[K + 1]),
         se_method='jackknife' if jackknife else 'none', diagonal=bool(diagonal), M=M, q=q,
-        n_blocks=n_blocks if jackknife else 0, jackknife=jk, individuals=keep, messages=msgs,
-        diagnostics=dict(condition=float(np.linalg.cond(M)), n_covariates=int(Q.shape[1]),
-                         kernel=bool(all(o.kernel for ol in ops for o in ol)),
-                         jackknife_stored=out['stored'], n_snps=n_sites_all),
-        n_probes=int(n_probes), seed=seed, n_sites=n_sites)
+        n_blocks=n_blocks if jackknife else 0, jackknife=jk, individuals=individuals,
+        messages=msgs, diagnostics=diag, n_probes=int(n_probes), seed=seed, n_sites=n_sites)
     say('randomized Haseman-Elston regression (%s), n = %d, %d probes (seed %s), standard errors: %s'
         % ('with the squares' if diagonal else 'distinct pairs', n, int(n_probes), seed,
            'jackknife over %d blocks of sites' % n_blocks if jackknife else 'none'))

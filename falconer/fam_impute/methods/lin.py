@@ -1,6 +1,9 @@
 r"""The `lin` family: linear imputation of the parental sum from relatives (design 5.3).
 
-Keys (each takes `weights=blup|equal`, BLUP by default: `lin_eq2:weights=equal`):
+Keys (each takes `weights=blup|equal`, BLUP by default: `lin_eq2:weights=equal`; and
+`mean=pop|pc`, the population mean by default: `lin_eq4:mean=pc` applies the same BLUP weights to
+genotypes centered at the PC mean of task FI-4, as `glaive:mean=pc`, label `lin_eq4[blup,pc]`;
+BLUP weights only):
 
     lin_FS            the proband's genotyped full sibs
     lin_eq1 .. lin_eq4    genotyped relatives of degree exactly $K$
@@ -337,13 +340,22 @@ class Lin(Method):
     kind = 'linear'
     requires = frozenset()
     targets = frozenset({'par_sum'})
-    params = {'weights': (str, 'blup')}
+    params = {'weights': (str, 'blup'), 'mean': (str, 'pop')}
 
     def __init__(self, key=None, **params):
         super().__init__(key, **params)
         if self.options['weights'] not in ('blup', 'equal'):
             raise ValueError("weights must be 'blup' or 'equal', got %r" % (self.options['weights'],))
+        self.options['mean'] = str(self.options['mean']).strip().lower()
+        if self.options['mean'] not in ('pop', 'pc'):
+            raise ValueError("mean must be 'pop' or 'pc', got %r" % (self.options['mean'],))
+        if self.options['mean'] == 'pc' and self.options['weights'] != 'blup':
+            raise ValueError('mean=pc needs weights=blup (equal weights are not centered)')
         self._cls, self.requires = _parse_key(self.key)
+        if self.options['mean'] == 'pc':
+            # the engine builds the PC mean when a method asks for the 'pcs' token; the BLUP
+            # weights stay those of the pooled kinship model, applied to g - mu_l (_pcfreq)
+            self.requires = frozenset(self.requires | {'pcs'})
 
     @property
     def weights(self):
@@ -351,7 +363,8 @@ class Lin(Method):
 
     @property
     def label(self):
-        return '%s[%s]' % (self.key, self.weights)
+        return ('%s[%s]' % (self.key, self.weights) if self.options['mean'] == 'pop'
+                else '%s[%s,pc]' % (self.key, self.weights))
 
     def covers(self, fam, probands):
         """BLUP: the coverage token of the key (`FS`, `deg_eqK`, `deg_leqK`; h2est's) and

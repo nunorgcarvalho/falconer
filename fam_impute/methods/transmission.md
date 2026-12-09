@@ -1,0 +1,79 @@
+# Transmission stage B: decisions that must not depend on the CPU
+
+The `transmission` method's stage B (`falconer/fam_impute/transmission/_chain.py`, `_lumped.py`)
+runs a chain over transmission states and prunes light states as it goes. Its floating-point
+weights differ between CPU types in their last bits: numpy and OpenBLAS pick different kernels
+by instruction set (AVX-512 on Xeon 8468 nodes, AVX2 on Xeon E5-2683 v4 nodes), and an
+eigendecomposition or a sum rounds differently. Posteriors and log Z then differ by about
+1e-15, which is harmless. A pruning decision that turns on that noise is not: it changes which
+states survive, the discarded mass, the step counts, and, near a limit, the outcome. This page
+lists the decisions and the rule that makes them CPU-independent. A compiled tier of stage B
+must apply the same rule to match falconer's Python.
+
+## Where floating point decides something
+
+| site | decision | robust? |
+|---|---|---|
+| `_Runner._prune` (exact and lumped chains) | which states are dropped after each step | made robust (below) |
+| `LumpedRunner._hidden`, finite-state projection | `lost <= tol`, classes with `yb > tol / nb` | margins checked (below) |
+| same, fallback when no class passes `tol / nb` | the heaviest absorbing class | made robust (below) |
+| `filter`, `run`, `_jump`, `_to_op` | `s > 0`, `z0 > 0`, `w > 0` (exact zeros) | not noise-sensitive |
+| enumeration, closure, consistency checks | which states match an observation | combinatorial |
+| `max_live`, `max_steps`, `closure_cap`, root choice | counts compared with limits | combinatorial |
+
+Everything else that decides (the searches, the step counting, the choice of root by the size
+of its compatible set) works on integers and bit patterns, so it is the same on every CPU once
+the live sets are.
+
+## The pruning rule
+
+Pruning sorts the normalized weights $a$ of the live states from light to heavy and drops the
+lightest states whose cumulative weight is at most `prune` (default 1e-6). The pedigree's
+symmetries make some states exactly equal in weight; in floating point they come out equal up
+to noise, and when the cut fell inside such a group, the noise decided which of them survived.
+
+The rule:
+
+1. Sort $a$ ascending (stable).
+2. Split the sorted weights into **tie groups**: a weight joins the previous one's group when it
+   exceeds it by at most `_TIE_RTOL` $\cdot a$ + `_TIE_ATOL` (1e-11 and 1e-13).
+3. Inside each group, order the states by index. A live set's order is the same on every CPU:
+   sorted by state key in the exact chain, class order in the lumped chain.
+4. Cumulate the weights in that order and cut as before: drop the leading states whose cumulative
+   weight is at most `prune`, keeping at least one state.
+
+Bit-equal ties were already ordered by index (a stable sort), so the rule changes a result only
+where the cut fell inside a group tied up to noise but not bit-equal: decisions that were
+within float noise. Where a gap between weights sits within noise of the tolerance, the grouping
+could still differ between CPUs; the tolerances are at least 40 times the measured noise, and
+gaps between neighboring weights near the cut are rare around 1e-13, so this did not happen on
+the benches.
+
+The cumulative weight at the cut needs no tolerance: on the eleven phase-B benches it was never
+within 1e-5 (relative) of `prune`, about 1e5 times the noise of that sum.
+
+The finite-state projection of the lumped chain adds every absorbing class with more than
+`tol / nb` of the mass. When none has, it adds the heaviest class; among classes tied with the
+heaviest under the same tolerance, it takes the first in class order.
+
+`prune = 0` (keep every state of positive weight) is not made robust: a weight that is zero up
+to noise can survive on one CPU only. It is a test setting.
+
+
+## The measurements
+
+Traces of every pruning decision on the eleven phase-B benches (853 windows, 38,908 pruning
+decisions), run with falconer's Python on a Xeon 8468 node and on a Xeon E5-2683 v4 node:
+
+- the noise between the two CPUs in the normalized weights, for the same live set, is at most
+  about 5e-16 absolute on weights below 1e-4 and 1e-14 near 1;
+- in 651 decisions (1.7%) the plain cut fell inside a group tied only up to noise; the rule
+  orders those by state key. Before the fix the first such decision changed a window's live
+  sets in 3 of the 122 windows of the two benches compared (bn05_sparse_origin and
+  called_rm_unphased);
+- after the fix the two CPUs give identical live sets, step counts, outcomes and diagnostics in
+  all 853 windows. Posteriors differ by at most 5e-13 absolute, log Z by 2e-14 relative, and
+  the discarded mass by 2e-9 relative (the same states, summed in a different rounding);
+- against the previous code on the 8468 nodes, 126 windows have a different live set (43 with
+  different step counts), all from those decisions: no outcome changes, log Z moves by at most
+  9e-6 (median 6e-12), about the pruned mass, and the orientation posteriors do not move.

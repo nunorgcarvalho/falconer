@@ -50,6 +50,28 @@ the chain at the same point in every implementation.  **Restart (3.4):** when no
 state is reached at a breakpoint, the chain restarts there from the stationary law on the new
 compatible set and the event is counted.
 
+**CPU-robust pruning.**  The weights differ between CPU types in their last bits (numpy's and
+OpenBLAS's kernels differ by instruction set), so a decision on floating-point weights must not
+turn on that noise; the live sets, the discarded mass's states and the step counts are then the
+same on every CPU.  Pruning is the one such decision of the exact chain (the searches, closures
+and limits are combinatorial).  States the model makes exactly equal in weight (symmetries of
+the pedigree) come out tied up to that noise, and the lightest-first cut used to fall inside
+such a group, dropping the part that the noise happened to sort first.  So the sorted normalized
+weights are split into **tie groups** (a neighbor at most `_TIE_RTOL` times the larger weight
+plus `_TIE_ATOL` above the previous one joins its group), and inside a group the states are
+ordered by index, not by weight (a live set's order is CPU-independent: sorted by state key in
+the exact chain, class order in the lumped chain); the cut is then the usual one, the lightest
+states in that order whose cumulative weight is at most `prune`.  Bit-equal ties were already
+ordered by index, so the result changes only where the cut fell inside a group of weights tied
+up to noise but not bit-equal.  The tolerances sit at least 40 times above the noise measured
+between Xeon E5-2683 v4 and Xeon 8468 nodes (at most about 5e-16 absolute on weights below
+1e-4, 1e-14 near 1) and below the gaps between weights that differ for a reason.  The
+cumulative weight at the cut was never within 1e-5 (relative) of `prune` on the phase-B
+benches, about 1e5 times the noise of that sum, so the threshold itself needs no tolerance.
+The lumped chain's finite-state projection breaks ties the same way when it adds the heaviest
+absorbing class.  (Decisions with `prune=0`, which keep the states of positive weight, are not
+made robust: there a weight that is zero up to noise can survive on one CPU only.)
+
 **Impossible intervals** (an observation no state matches) cannot be restarted into; they are
 dropped from the track (`run_chain`).  They are found by **probes**, a search for one state of
 each interval.  With `probes='lazy'` (the default, D-0110) the chain first runs without probing;
@@ -94,6 +116,11 @@ from ._track import WINDOW, RESTART
 
 __all__ = ['ChainOptions', 'ChainSpec', 'ChainResult', 'run_chain', 'prepare_track', 'Prepared',
            'two_state_posterior', 'ChainError']
+
+# tie tolerance of pruning (module notes, "CPU-robust pruning"): two normalized weights are
+# tied when they differ by at most _TIE_RTOL times the larger plus _TIE_ATOL
+_TIE_RTOL = 1e-11
+_TIE_ATOL = 1e-13
 
 
 class ChainError(Exception):
@@ -826,6 +853,11 @@ class _Runner:
             return np.flatnonzero(a > 0) if a.size > 1 else np.arange(a.size), \
                 float(a[a <= 0].sum()) if a.size > 1 else 0.0
         o = np.argsort(a, kind='stable')
+        s = a[o]
+        # tie groups (module notes, "CPU-robust pruning"): sorted neighbors closer than the
+        # tie tolerance are one group; inside a group the states go in index order
+        grp = np.r_[0, np.cumsum(np.diff(s) > _TIE_RTOL * s[1:] + _TIE_ATOL)]
+        o = o[np.lexsort((o, grp))]
         c = np.cumsum(a[o])
         nd = int(np.searchsorted(c, self.o.prune, side='right'))
         nd = min(nd, a.size - 1)

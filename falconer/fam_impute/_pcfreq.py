@@ -50,7 +50,11 @@ What it does
    variance), else from trios (child minus mean parent), else the Mendelian segregation
    variance of a PC score under linkage equilibrium, s2 = 1 / (2 m_poly) (the scores are
    Z v / sqrt(m_poly) with unit-norm loadings v; a given `pcs` has no known scale, and s2 is
-   then taken as ~0: the child's score is the parents' mean).  The stationarity value
+   then taken as ~0: the child's score is the parents' mean).  The sibs and trios used for
+   s2 are only children neither in the fit set nor with a descendant in it (decision D-0105,
+   `clean_segregation=True`): a fit-set member's in-sample score is inflated against its
+   parents' along weak PCs, which inflated s2 there (falconer.rdr, "Fit the PCA without the
+   probands"); all children only when the clean ones are too few.  The stationarity value
    (1 - r) V / 2 is not used as a default: with strong structure r is near 1, and an
    unidentified r would shrink the ancestry of every lone proband by half.  A latent
    node with children in several couples averages the couples' values weighted by their number
@@ -85,7 +89,8 @@ from . import _fill
 from ._freq import MeanModel
 
 __all__ = ['PCMeanModel', 'ScoreModel', 'estimate_score_model', 'latent_scores',
-           'cond_mean_no_parent', 'cond_mean_one_parent', 'unrelated_rows']
+           'cond_mean_no_parent', 'cond_mean_one_parent', 'unrelated_rows', 'descendant_nodes',
+           'ancestor_nodes', 'excluded_rows', 'in_sample_nodes']
 
 _FIT_BYTES = 1 << 26            # decoded fit block budget (float32 + float64 copies)
 _MIN_FIT = 10
@@ -119,7 +124,68 @@ def _std_luts(src, mu, inv):
 
 # ---- unrelated rows, PCs, projection --------------------------------------------------------
 
-def unrelated_rows(fam, n_rows, max_degree=3):
+def descendant_nodes(fam, nodes):
+    """(N,) bool: the given nodes of `fam` and every descendant of them (latent ones too)."""
+    flag = np.zeros(fam.n_nodes, dtype=bool)
+    nodes = np.asarray(nodes, dtype=np.int64).reshape(-1)
+    flag[nodes[nodes >= 0]] = True
+    if not flag.any():
+        return flag
+    depth = np.asarray(fam.depth)
+    for d in range(1, int(depth.max()) + 1 if depth.size else 0):   # parents are shallower
+        v = np.flatnonzero(depth == d)
+        m, f = fam.mother[v], fam.father[v]
+        hit = ((m >= 0) & flag[np.maximum(m, 0)]) | ((f >= 0) & flag[np.maximum(f, 0)])
+        flag[v[hit]] = True
+    return flag
+
+
+def ancestor_nodes(fam, nodes):
+    """(N,) bool: the given nodes of `fam` and every ancestor of them."""
+    flag = np.zeros(fam.n_nodes, dtype=bool)
+    cur = np.unique(np.asarray(nodes, dtype=np.int64).reshape(-1))
+    cur = cur[cur >= 0]
+    flag[cur] = True
+    while cur.size:
+        par = np.concatenate([fam.mother[cur], fam.father[cur]])
+        par = np.unique(par[par >= 0])
+        par = par[~flag[par]]
+        flag[par] = True
+        cur = par
+    return flag
+
+
+def excluded_rows(fam, rows, n_rows):
+    """(n_rows,) bool: the genotype `rows` and every row of a descendant of them in `fam`
+    (an MZ co-twin's rows too: one node).  These rows carry the rows' own transmissions from
+    their parents, so PC weights fitted on them are not independent of those transmissions
+    (falconer.rdr, "Fit the PCA without the probands")."""
+    out = np.zeros(n_rows, dtype=bool)
+    rows = np.asarray(rows, dtype=np.int64).reshape(-1)
+    if rows.size and (rows.min() < 0 or rows.max() >= n_rows):
+        raise ValueError('rows out of range [0, %d)' % n_rows)
+    out[rows] = True
+    in_g = rows[rows < fam.n_rows]
+    nodes = fam.row_node[in_g] if in_g.size else np.zeros(0, np.int64)
+    nodes = nodes[nodes >= 0]
+    if nodes.size:
+        d = descendant_nodes(fam, nodes)
+        r = fam.member_rows[np.repeat(d, np.diff(fam.member_indptr))]
+        out[r[r < n_rows]] = True
+    return out
+
+
+def in_sample_nodes(fam, fit_rows):
+    """(N,) bool: nodes with a row in the PC fit set `fit_rows`, or with a descendant there.
+    Their PC scores are not independent of their own transmissions from their parents; the
+    other nodes' scores are (Mendelian segregation holds for them given the parents)."""
+    fit_rows = np.asarray(fit_rows, dtype=np.int64).reshape(-1)
+    fit_rows = fit_rows[fit_rows < fam.n_rows]
+    nodes = fam.row_node[fit_rows] if fit_rows.size else np.zeros(0, np.int64)
+    return ancestor_nodes(fam, nodes[nodes >= 0])
+
+
+def unrelated_rows(fam, n_rows, max_degree=3, exclude=None):
     """The default fit set: every genotype row outside the graph, plus a greedy maximal set
     of genotyped nodes that are unrelated to each other beyond degree `max_degree` (default 3;
     kinship below $2^{-(d+1.5)}$ counts as unrelated).  Nodes are taken in order of depth
@@ -130,11 +196,25 @@ def unrelated_rows(fam, n_rows, max_degree=3):
 
     In a closed population, where one pedigree component holds nearly everyone, this gives a
     large fit set, where one member per component would give a single person.
-    `max_degree=None` restores one member per component (the first FI-4 default).  Returns
-    sorted genotype rows."""
+    `max_degree=None` restores one member per component (the first FI-4 default).
+
+    `exclude`: genotype rows (e.g. the probands of a within-family PC analysis) left out of the
+    fit set together with their descendants (`excluded_rows`); the greedy pass then takes
+    other people in their place.  Returns sorted genotype rows."""
     outside = np.flatnonzero(fam.row_node[:n_rows] < 0) if fam.row_node.size else np.arange(n_rows)
     outside = np.union1d(outside, np.arange(fam.n_rows, n_rows))
+    exn = None
+    if exclude is not None:
+        ex = excluded_rows(fam, exclude, n_rows)
+        outside = outside[~ex[outside]]
+        if fam.n_nodes:
+            exn = np.zeros(fam.n_nodes, dtype=bool)
+            gr = np.flatnonzero(ex[:fam.n_rows])
+            nn = fam.row_node[gr]
+            exn[nn[nn >= 0]] = True
     gen = np.flatnonzero(fam.genotyped)
+    if exn is not None:
+        gen = gen[~exn[gen]]
     if not gen.size:
         return np.unique(outside).astype(np.int64)
     if max_degree is None:
@@ -351,11 +431,17 @@ def _node_scores(fam, S_rows):
     return out
 
 
-def estimate_score_model(S_fit, fam, S_node, m_poly=None):
+def estimate_score_model(S_fit, fam, S_node, m_poly=None, usable=None):
     """The `ScoreModel` of PC scores: mu and V from the fit-set scores `S_fit` (n_fit, K), r
     from genotyped couples, s2 from full-sib pairs, else trios, else the Mendelian value
     1 / (2 m_poly) (`m_poly` the polymorphic SNPs behind scores Z v / sqrt(m_poly); None: ~0)
-    (module docstring, item 5).  `S_node` is `_node_scores`."""
+    (module docstring, item 5).  `S_node` is `_node_scores`.
+
+    `usable` (N,) bool: the children whose scores may enter s2 (e.g. ~`in_sample_nodes`: an
+    in-sample score is inflated against its parents' along weak PCs, which inflates the
+    segregation variance).  s2 then comes from the usable sibs, else usable trios, and only
+    if neither reaches the minimum from all of them (counts['s2_units'] says which: 'clean'
+    or 'all').  None: every genotyped child (the behavior before decision D-0105)."""
     K = S_fit.shape[1]
     mu = S_fit.mean(axis=0) if S_fit.shape[0] else np.zeros(K)
     V = np.maximum(S_fit.var(axis=0, ddof=1) if S_fit.shape[0] > 1 else np.ones(K), 1e-12)
@@ -377,24 +463,31 @@ def estimate_score_model(S_fit, fam, S_node, m_poly=None):
     if cp.n:
         kids = cp.children
         cid = np.repeat(np.arange(cp.n), np.diff(cp.indptr))
-        g = gen[kids]
-        n_c = np.bincount(cid[g], minlength=cp.n)
-        ssum = np.zeros((cp.n, K))
-        np.add.at(ssum, cid[g], S_node[kids[g]])
-        with np.errstate(divide='ignore', invalid='ignore'):
-            cbar = ssum / np.maximum(n_c, 1)[:, None]
-        ss = ((S_node[kids[g]] - cbar[cid[g]]) ** 2).sum(axis=0)
-        df = int((n_c[n_c >= 2] - 1).sum())
-        counts['sib_df'] = df
-        if df >= _MIN_COUPLES:
-            s2, source = ss / df, 'sibs'
-        else:
+        passes = [('clean', gen[kids] & np.asarray(usable, dtype=bool)[kids])] \
+            if usable is not None else []
+        passes.append(('all', gen[kids]))
+        for units, g in passes:
+            n_c = np.bincount(cid[g], minlength=cp.n)
+            ssum = np.zeros((cp.n, K))
+            np.add.at(ssum, cid[g], S_node[kids[g]])
+            with np.errstate(divide='ignore', invalid='ignore'):
+                cbar = ssum / np.maximum(n_c, 1)[:, None]
+            ss = ((S_node[kids[g]] - cbar[cid[g]]) ** 2).sum(axis=0)
+            df = int((n_c[n_c >= 2] - 1).sum())
             tri = g & gen[cp.mother[cid]] & gen[cp.father[cid]]
-            counts['trios'] = int(tri.sum())
-            if tri.sum() >= _MIN_COUPLES:
+            if units == 'clean':
+                counts['sib_df_clean'], counts['trios_clean'] = df, int(tri.sum())
+            else:
+                counts['sib_df'], counts['trios'] = df, int(tri.sum())
+            if df >= _MIN_COUPLES:
+                s2, source = ss / df, 'sibs'
+            elif tri.sum() >= _MIN_COUPLES:
                 e = S_node[kids[tri]] - 0.5 * (S_node[cp.mother[cid[tri]]]
                                                + S_node[cp.father[cid[tri]]])
                 s2, source = ((e - e.mean(0)) ** 2).mean(axis=0), 'trios'
+            if s2 is not None:
+                counts['s2_units'] = units
+                break
     if s2 is None:
         s2 = np.full(K, 0.5 / m_poly) if m_poly else np.zeros(K)
     s2 = np.maximum(s2, 1e-8 * V)
@@ -496,8 +589,8 @@ class PCMeanModel(MeanModel):
 
     @classmethod
     def fit(cls, geno, sites, fam, *, pcs=None, n_pcs=None, max_pcs=20, unrelated=None,
-            fit_degree=3, missing='fill', shrink=True, cv_fraction=0.2, cv_sites=20000, seed=0,
-            n_threads=1, log=None):
+            fit_degree=3, exclude=None, clean_segregation=True, missing='fill', shrink=True,
+            cv_fraction=0.2, cv_sites=20000, seed=0, n_threads=1, log=None):
         """Fit the model for the SNPs `sites` of `geno` (a `_Geno`, a falconer.geno.Bed, a
         (packed, n) tuple or an (n, m) array) and the graph `fam`.
 
@@ -507,6 +600,16 @@ class PCMeanModel(MeanModel):
         unrelated  genotype rows (or a boolean mask) of the fit set; default `unrelated_rows`:
                    a greedy set unrelated beyond degree `fit_degree`
         fit_degree degree of the default fit set (3; None: one person per pedigree component)
+        exclude    genotype rows left out of the default fit set with their descendants
+                   (`unrelated_rows`), e.g. the probands of a within-family PC analysis that
+                   reuses these PCs (falconer.rdr.pc_fit_rows); None: nobody
+        clean_segregation
+                   True (default, decision D-0105): the segregation variance s2 of the
+                   latent-parent model (item 5) comes from children neither in the fit set nor
+                   with a descendant in it (`in_sample_nodes`), whose scores are projected and
+                   so segregate as Mendel says; all children only if too few.  False: every
+                   genotyped child, in-sample scores included (the earlier behavior).  Only
+                   with PCs computed here (`pcs` given: every child).
         missing    'fill' or 'mask' (module docstring, item 2)
         shrink     per-variant shrinkage (item 3); False gives the plain OLS frequencies
         cv_fraction, cv_sites, seed   the held-out share and variants of the K search"""
@@ -519,7 +622,7 @@ class PCMeanModel(MeanModel):
         if fam.n_rows > n_rows:
             raise ValueError('the family graph has more genotype rows than geno')
         if unrelated is None:
-            fit_rows = unrelated_rows(fam, n_rows, fit_degree)
+            fit_rows = unrelated_rows(fam, n_rows, fit_degree, exclude=exclude)
         else:
             u = np.asarray(unrelated)
             fit_rows = np.flatnonzero(u) if u.dtype == bool else np.unique(u.astype(np.int64))
@@ -531,7 +634,10 @@ class PCMeanModel(MeanModel):
                              % (_MIN_FIT, n_f))
         all_rows = np.arange(n_rows, dtype=np.int64)
         diag = {'n_fit': n_f, 'missing': missing,
-                'fit_set': 'given' if unrelated is not None else 'unrelated_deg%s' % fit_degree}
+                'fit_set': 'given' if unrelated is not None else 'unrelated_deg%s' % fit_degree,
+                'excluded': 0 if exclude is None or unrelated is not None
+                else int(excluded_rows(fam, exclude, n_rows).sum()),
+                'clean_segregation': bool(clean_segregation and pcs is None)}
         if pcs is not None:
             pcs = np.asarray(pcs, dtype=np.float64)
             if pcs.ndim == 1:
@@ -609,7 +715,9 @@ class PCMeanModel(MeanModel):
         # the latent-parent ancestry model
         S_node = _node_scores(fam, S)
         if K > 0:
-            sm = estimate_score_model(S[fit_rows], fam, S_node, m_poly)
+            usable = (~in_sample_nodes(fam, fit_rows)
+                      if clean_segregation and pcs is None else None)
+            sm = estimate_score_model(S[fit_rows], fam, S_node, m_poly, usable=usable)
             node_sc, kinds = latent_scores(fam, S_node, sm)
         else:
             sm = ScoreModel(np.zeros(0), np.ones(0), np.zeros(0), np.ones(0), 'none')

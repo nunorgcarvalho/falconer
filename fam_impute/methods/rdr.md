@@ -284,10 +284,79 @@ times the plain fit's under continuous admixture and 1 to 5 (absolute) under dis
 conservative (1.2-1.4 times the SD). Units behind it there: 580-840 exact trios and 1,300-1,500
 sib pairs in the dense populations, 15-34 trios and about 430 pairs in the sparse one.
 
+### When `pc_direct` is poorly identified: the flag
+
+With PC-aware imputation (the default `best` when PCs are given, D-0115) the sparse two-deme
+pedigree has no leak, but `pc_direct` is nearly unidentified there: most probands are lone children
+imputed by `glaive[pc]`, whose imputed parental PCs are a function of their own PCs, so given the
+parental PCs almost nothing within families varies in the probands' PCs (the `snipar_rel` rows and
+the few trios and sibships are all that is left; the `glaive[pc]` rows alone give an SD of 293).
+In `bn05_sparse` the SD of `pc_direct` over 50 phenotype draws is 1.83 (0.09 with pooled
+frequencies, which leak instead) and its expected value sits at about $-0.05$ direct / $+0.05$
+non-direct in every phenotype (task-20261209-024940). `rdr.fit` therefore checks, whenever it is
+given `direct_pcs`, how well `pc_direct` is identified, and says so.
+
+**The rule.** The noise floor of the standard error of `pc_direct` is the SE it would have if the
+probands' own PCs had no direct effect, $\sqrt{2\,\mathrm{tr}(M\Sigma M\Sigma)}$ (the null term of
+the variance of a quadratic form; $M$ the probands' PC covariance in the direct columns, $\Sigma$
+the covariance of the fitted PC effects). It depends on the design and the fitted variance
+components but not on the estimated effect, so it hardly moves between phenotype draws (within
+15% in the cells below; the reported SE of single draws ranges over a factor of 4). `pc_direct`
+is **poorly identified when the floor exceeds the total variance** of the fit (the variance
+components plus the PC variance: about 1 for a standardized phenotype), that is, when a direct PC
+effect as large as the whole phenotypic variance would lie within one standard error of zero
+(`rdr.PC_DIRECT_MAX_SE_RATIO = 1`; `rdr.pc_direct_identification(..., max_ratio=)`). It is a
+standard-error rule and not the within-family share: the share (`within_family_share`, variance of
+the probands' PCs left after regressing on the parental PCs) is 1e-4 to 5e-4 for the deme PC in
+every discrete-deme cell, true parents included, and is raised by imputation error where the
+imputation leaks (0.024 for pooled `best` in `bn05_sparse`), so it does not separate the cases;
+it is reported in the diagnostic for reference.
+
+**What it flags** (BEN-2, 8,000 probands, 50 draws, expected HE, P1; floor in variance units, total
+about 1; the draw range of the floor in brackets; task-20261209-044440):
+
+| cell | parents | floor of the SE of `pc_direct` | flag |
+|---|---|---|---|
+| `bn05` | true | 0.40 [0.38, 0.42] | no |
+| `bn05` | `best[pc]` | 0.62 [0.58, 0.65] | no |
+| `bn05_sparse` | true | 0.39 [0.37, 0.40] | no |
+| `bn05_sparse` | `best[pc]` | **2.34 [2.07, 2.65]** | **yes** (every draw) |
+| `bn05_sparse` | pooled `best` | 0.037 | no (it leaks instead: use PC-aware imputation) |
+| `mig05` | true, `best[pc]` | 0.009, 0.010 | no |
+| `mig05`, 10 chromosomes | true, `best[pc]` | 0.006, 0.008 | no |
+
+The discrete-deme PC is weakly identified even with true parents (floor about 0.4), which is the
+expected consequence of the data structure described above and is not flagged; the flag marks the
+case beyond that, where the design has lost most of what the true parents had (about 6 times the
+true-parent floor).
+
+**What it does.** Nothing changes in the estimates, defaults or the fit. When flagged, `fit` records
+`res.diagnostics['pc_direct_identification']` (`poorly_identified`, `se_floor`, `se`, `total`,
+`ratio`, `max_ratio`, `pc_direct`, `within_family_share`, `message`; it is also stored, with
+`poorly_identified` false, when not flagged), appends the message to `res.messages`, writes it to
+the `log=` callable, and, without a `log`, issues a `RuntimeWarning`. The message says what is
+poorly identified (the split of the PC variance into direct and non-direct), why (given the
+parental PCs almost nothing within families varies in the probands' PCs), and what to do:
+
+> pc_direct is poorly identified: its standard error cannot be below X (R x the total variance T;
+> reported se S) even if the direct PC effect were zero. Given the parental PCs, almost nothing
+> within the families varies in the probands' PCs (typical of sparse pedigrees, where most
+> probands are lone children whose imputed parents follow their own PCs, and of discrete-deme PCs
+> in small samples), so the split of the PC variance into direct and non-direct is not informative,
+> although pc_total and the genetic components are. Treat pc_direct as uninformative and report the
+> PC part unsplit (pc_total), or use pc_within_family where there are enough exact trios or
+> sibships.
+
+In practice: report the PC part unsplit (`pc_total`; `v_direct - pc_direct` and
+`v_nondirect - pc_var` are the fit's genetic parts), use `pc_within_family` where exact trios or
+sibships exist (in `bn05_sparse` it does not help: 15 to 34 trios, SD 5), or treat `pc_direct` as
+uninformative. Tests: `tests/api/test_rdr_api.py` (`test_pc_direct_identification_flag`,
+`test_pc_direct_flag_discrete_demes`). Bench: `fam_impute/bench/pc_error_check.py --dump-draws`.
+
 ## Code
 
 `falconer/fam_impute/_result.py` (`RDR_MIN_THETA_PERP`, `rdr_information`,
 `FamImputeResult.rdr_filter`, `rdr_args`), `_sink.py` (`rdr_inputs`), `greml/makegrm.py` (the
 CLI). Tests: `tests/api/test_fam_impute_rdr.py` (`test_information_rule`); the PC fit in `falconer/rdr.py`,
-tested in `tests/api/test_rdr_api.py`, `test_rdr_pcfit.py` and `test_rdr_within.py` (`pc_within_family`). The calibration:
+tested in `tests/api/test_rdr_api.py` (also the identification flag), `test_rdr_pcfit.py` and `test_rdr_within.py` (`pc_within_family`). The calibration:
 `fam_impute/bench/pc_downstream.py --thresholds`.

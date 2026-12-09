@@ -263,6 +263,9 @@ def main(argv=None):
                     help='trio families non-exchangeable: the more dissimilar half (|PC1| of the '
                          'parents) of the couples with both parents genotyped lose both parents\' '
                          'genotypes, so the remaining trios have parents closer in PC space')
+    ap.add_argument('--dump-draws', action='store_true',
+                    help='save the per-draw pc_direct and its standard error, and the within-family share '
+                         '(falconer.rdr.within_family_share), per method, to draws_*.npz')
     ap.add_argument('--no-mask', action='store_true', help='skip the masked-trio calibration')
     ap.add_argument('--by-source', action='store_true',
                     help='for a cascade, also fit (no correction) on the rows of each source alone '
@@ -609,6 +612,13 @@ def main(argv=None):
                 say('%s %s: W singular' % (lab, cname))
         draws = {}
         _evaluate(results, lab, ni, Z, variants, Ks, Rt_i, at_i, ut_i, Y, idx, phenos, k, keep=draws)
+        if a.dump_draws:
+            from falconer.rdr import within_family_share
+            dump = {'share': within_family_share(C, Ph), 'var_c': C.var(axis=0), 'n': np.array(ni)}
+            for (cn_, ph_), (pdd_, ses_, fl_) in draws.items():
+                if cn_ == 'none':
+                    dump['pcd_' + ph_], dump['se_' + ph_], dump['floor_' + ph_] = pdd_, ses_, fl_
+            np.savez(os.path.join(a.out, 'draws_%s_%s.npz' % (tag, lab.replace('[', '-').replace(']', ''))), **dump)
         if key is not None and (a.by_source or a.swap):
             _source_diagnostics(a, fi, packed, n, fam, kw, lab, src[keep], idx, Ph, C, P, Sh, pres, vc, R0,
                                 X0, Ks, Rt_i, at_i, ut_i, Y, phenos, k, results, say)
@@ -700,13 +710,15 @@ def _evaluate(results, lab, ni, Zfit, variants, Ks, Rt_i, at_i, ut_i, Y, idx, ph
             Bh = Lt.T @ Yi
             pdd = np.einsum('kd,kl,ld->d', Bh, Ms['dir'], Bh) - trK['dir'] @ TH
             pnd = np.einsum('kd,kl,ld->d', Bh, Ms['nd'], Bh) - trK['nd'] @ TH
-            ses = []
+            ses, fls = [], []
             for d in range(Yi.shape[1]):
                 Cb = sum(TH[c_, d] * tK[c_] for c_ in range(len(tK)))
                 ses.append(np.sqrt(max(_quad_cov(Ms['dir'], Ms['dir'], Bh[:, d], Cb), 0.0)))
+                MC = Ms['dir'] @ Cb
+                fls.append(np.sqrt(2.0 * np.trace(MC @ MC)))      # the SE at pc_direct = 0
             ses = np.array(ses)
             if keep is not None:
-                keep[(cname, ph)] = (pdd, ses)
+                keep[(cname, ph)] = (pdd, ses, np.array(fls))
             results.append(dict(method=lab, corr=cname, pheno=ph, n=ni,
                                 pc_direct=pv['dir'], pc_var=pv['nd'], pc_total=pv['tot'],
                                 direct=th[0] + pv['dir'], nondirect=th[1] + th[2] + pv['nd'],
@@ -861,8 +873,8 @@ def _calibrated(a, fi, packed, n, key, kw, masks, units, Cu, Pu, het_u, roh_u, p
         for ph in phenos:
             if (vname, ph) not in draws or ('within_n', ph) not in draws:
                 continue
-            pc_, sc_ = draws[(vname, ph)]
-            pw_, sw_ = draws[('within_n', ph)]
+            pc_, sc_ = draws[(vname, ph)][:2]
+            pw_, sw_ = draws[('within_n', ph)][:2]
             dd = pc_ - pw_
             Vh = sw_ ** 2 - sc_ ** 2
             okh = Vh > 0

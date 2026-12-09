@@ -261,6 +261,76 @@ def test_direct_pcs_expectation():
     assert abs(md) < 4 * sed + 0.01 and abs(mv - 0.05) < 4 * sev + 0.01, out
 
 
+def test_pc_direct_identification_flag():
+    """pc_direct's identification flag (diagnostics['pc_direct_identification']): the noise floor of
+    its standard error against the total variance.  Not flagged with exact parents in an admixed
+    sample; flagged when the parental PCs are (nearly) a function of the probands' own, as for
+    lone probands with imputed parents; the flag changes no estimate; the message goes to the log
+    (and to a RuntimeWarning when there is no log)."""
+    import warnings
+    n, m = 400, 400
+    Ks, Zo, Zp, pro, mid, u, q = _admixed(n, m, 41)
+    y = _draw(Zo, Zp, (q > 0.5).astype(float), np.random.default_rng(42))
+    C, D = mid[:, :2], pro[:, :2]
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        ok = rdr.fit(Ks, y, C, direct_pcs=D, method='he')
+    ident = ok.diagnostics['pc_direct_identification']
+    assert not ident['poorly_identified'] and ident['message'] is None
+    assert 0 < ident['se_floor'] <= ident['se'] * 1.0001 and ident['ratio'] < 1.0
+    assert len(ident['within_family_share']) == 2 and ident['total'] > 0
+    # parental PCs that are a function of the probands' own (lone probands, imputed parents)
+    rng = np.random.default_rng(43)
+    Pl = 0.5 * D + 1e-4 * D.std(0) * rng.standard_normal(D.shape)
+    msgs = []
+    bad = rdr.fit(Ks, y, Pl, direct_pcs=D, method='he', log=msgs.append)
+    ib = bad.diagnostics['pc_direct_identification']
+    assert ib['poorly_identified'] and ib['ratio'] > 1.0 and ib['se_floor'] > ib['max_ratio'] * ib['total']
+    assert ib['message'] in msgs and ib['message'] in bad.messages
+    assert 'pc_total' in ib['message'] and 'pc_within_family' in ib['message']
+    assert max(ib['within_family_share']) < 1e-4, ib['within_family_share']
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        rdr.fit(Ks, y, Pl, direct_pcs=D, method='he')
+    assert any(issubclass(x.category, RuntimeWarning) and 'poorly identified' in str(x.message) for x in w)
+    # the threshold and the helper itself; the estimate does not depend on the flag
+    M = np.diag([0.5, 0.5])
+    Sig = np.diag([0.2, 0.2]) ** 2
+    lo = rdr.pc_direct_identification(M, Sig, 1.0, 0.0, 0.1)
+    hi = rdr.pc_direct_identification(M, Sig, 1.0, 0.0, 0.1, max_ratio=0.01)
+    assert abs(lo['se_floor'] - np.sqrt(2 * 2 * (0.5 * 0.04) ** 2)) < 1e-12
+    assert not lo['poorly_identified'] and hi['poorly_identified']
+    pc_total = bad.pc_total
+    again = rdr.fit(Ks, y, Pl, direct_pcs=D, method='he', log=lambda *a: None)
+    assert again.pc_total == pc_total and again.pc_direct == bad.pc_direct
+
+
+def test_pc_direct_flag_discrete_demes():
+    """Two discrete demes, small sample: the deme PC hardly varies within families, pc_direct
+    is flagged (one message in the log)."""
+    n, m = 300, 400
+    rng = np.random.default_rng(31)
+    deme = (np.arange(n) % 2).astype(float)
+    p0 = rng.uniform(0.2, 0.8, m)
+    d = rng.normal(0, np.sqrt(0.1 * p0 * (1 - p0)), m)
+    p = np.clip(p0[None, :] + np.where(deme[:, None] > 0, d, -d), 0.02, 0.98)
+    mo, fa = rng.binomial(2, p).astype(float), rng.binomial(2, p).astype(float)
+    xo = (rng.binomial(1, mo / 2) + rng.binomial(1, fa / 2)).astype(float)
+    po = xo.mean(0) / 2
+    sd = np.sqrt(2 * po * (1 - po))
+    Zo = (xo - 2 * po) / sd
+    _, _, Vt = np.linalg.svd(Zo - Zo.mean(0), full_matrices=False)
+    L = Vt[:2].T / np.sqrt(m)
+    pro, mid = Zo @ L, (((mo + fa) / 2 - 2 * po) / sd) @ L
+    Ks, _, _, _ = _structured(n, m, 32)
+    y = rng.standard_normal(n) + deme
+    msgs = []
+    r = rdr.fit(Ks, y, mid, direct_pcs=pro, method='he', log=msgs.append)
+    ident = r.diagnostics['pc_direct_identification']
+    assert ident['poorly_identified'] and ident['se_floor'] <= ident['se'] * 1.0001
+    assert sum('poorly identified' in x for x in msgs) == 1
+
+
 def test_min_segregation():
     """The diagnostic option min_segregation (off by default): a proband PC that hardly varies
     within families (two discrete demes: the deme PC) is left out of direct_pcs, its variance

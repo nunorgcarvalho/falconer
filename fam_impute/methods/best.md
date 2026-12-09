@@ -4,11 +4,11 @@
 alleles the genotyped children reveal come from snipar exactly; the alleles they do not reveal
 (an IBD2 locus, a one-child family, no usable IBD) come from the next most accurate source,
 glaive's relatives-only prediction; with no genotyped relative, from allele frequencies (pooled;
-PC-aware only once validated, D-0058). `snipar_lin` does exactly this, jointly, through one
-posterior ([snipar_lin.md](snipar_lin.md)). So `best` is
+PC-aware only once validated, D-0058). `snipar_rel` does exactly this, jointly, through one
+posterior ([snipar_rel.md](snipar_rel.md)). So `best` is
 
 ```
-observed, snipar_lin, glaive, lin_FS, lin_eq2, lin_eq3, lin_eq4, uaf_pc, uaf_pop, af_pc, af_pop
+observed, snipar_rel, glaive, lin_FS, lin_eq2, lin_eq3, lin_eq4, uaf_pc, uaf_pop, af_pc, af_pop
 ```
 
 and the earlier proband-level cascade (h2est's `best`, with glaive in place of h2est's Gaussian
@@ -27,10 +27,10 @@ method that served it, and `source` says which.
 
 | | `best_proband` | `best` |
 |---|---|---|
-| sibships and one-parent families (with IBD) | snipar: unrevealed alleles at the frequency | snipar_lin: unrevealed alleles from the relatives' prior (exact peeling when a pedigree is given, the Gaussian message for moment tables and ensembles), given the revealed ones |
-| SNPs without IBD information | NaN in snipar, filled by glaive (`snipar+glaive`) | snipar_lin's backup: the exact single-locus posterior given the children and the relatives |
+| sibships and one-parent families (with IBD) | snipar: unrevealed alleles at the frequency | snipar_rel: unrevealed alleles from the relatives' prior (the exact Mendelian prior when a pedigree is given, the linear (Gaussian) message for moment tables and ensembles), given the revealed ones |
+| SNPs without IBD information | NaN in snipar, filled by glaive (`snipar+glaive`) | snipar_rel's backup: the exact single-locus posterior given the children and the relatives |
 | a proband's estimator | snipar, or snipar and glaive mixed SNP by SNP | one estimator and one posterior variance per covered couple |
-| couples without genotyped relatives | snipar | the same values (snipar_lin equals snipar with backup there) |
+| couples without genotyped relatives | snipar | the same values (snipar_rel equals snipar with backup there) |
 
 Lone children with no genotyped parent stay with glaive in both (the Gaussian prior gains
 nothing over glaive for them; design 6.2).
@@ -40,24 +40,24 @@ nothing over glaive for them; design 6.2).
 - **Coverage is decided once, from the graph alone** (`covers()`, the coverage tokens of
   [overview.md](overview.md)), before any genotype is read. `source` records the method with its
   weights mode (`lin_eq2[blup]`); a proband nothing covers is NaN with `source == ''`.
-- **snipar_lin covers what snipar covers**: a one-parent family, and two or more genotyped sibs
+- **snipar_rel covers what snipar covers**: a one-parent family, and two or more genotyped sibs
   with no genotyped parent when the run gives IBD (`ibd=` segments or `'infer'`). Without IBD, a
   family with several genotyped children goes to glaive.
-- **One-parent families keep the observed parent.** snipar_lin returns the genotyped parent's
+- **One-parent families keep the observed parent.** snipar_rel returns the genotyped parent's
   call plus the missing parent's posterior mean; where it does not cover the family (a sibship
   without IBD), glaive's BLUP conditions on the genotyped parent exactly. Either way the parent's
   `parent_status` is 0.
-- **A block method's NaN SNPs are filled per SNP by the next covering method.** With snipar_lin's
+- **A block method's NaN SNPs are filled per SNP by the next covering method.** With snipar_rel's
   backup on this happens only at a Mendelian-inconsistent cell; in `best_proband` it is every
   SNP where snipar has no IBD information. Such a proband mixes two estimators: its `source`
-  reads `snipar_lin+glaive` (or `snipar+glaive`); its `pcov` averages the two posterior variances
+  reads `snipar_rel+glaive` (or `snipar+glaive`); its `pcov` averages the two posterior variances
   over the SNPs (the block method's where it imputed, the fallback's where it filled;
   [snipar.md](snipar.md), "Posterior variance"), and its `tau2`, `theta` and `theta_perp` follow
   from that average. The number of filled cells is `diagnostics['cascade_fill']`.
-- **snipar_lin's defaults** (user decisions after HB-4): $\kappa=0.7$ (calibrated, accuracy flat
+- **snipar_rel's defaults** (user decisions after HB-4): $\kappa=0.7$ (calibrated, accuracy flat
   against 0.8) and `missing='fill'` (relatives' missing calls are the mean, as in glaive; same
   accuracy and calibration as `'exact'`, 25-85% faster). Both stay options.
-- **snipar_lin and snipar need the fork.** Without `snipar.imputation.arrays` installed, the
+- **snipar_rel and snipar need the fork.** Without `snipar.imputation.arrays` installed, the
   cascade skips them with a note.
 
 ## Accuracies on one scale
@@ -65,14 +65,14 @@ nothing over glaive for them; design 6.2).
 Every target of `best` reports `tau2` (the posterior variance of the mean parent, $\sigma^2$
 units), `theta` $=1-\tau^2/\mathrm{Var}(T)$ and `theta_perp` $=1-\tau^2/\tau^2_{\rm self}$
 (information beyond the proband's own genotype), whatever method served it: closed form for the
-linear methods, the SNP average of the per-cell posterior variance for snipar_lin (and snipar).
+linear methods, the SNP average of the per-cell posterior variance for snipar_rel (and snipar).
 `theta_perp` near 0 means the imputation knows little about the parents beyond what the proband's
 genotype already says (the frequency-only fallbacks); this is the per-proband measure the RDR
 information rule reads: RDR leaves out probands below 0.02 by default ([rdr.md](rdr.md)).
 
 ## The mean model inside `best`
 
-- snipar_lin, glaive and `lin_*` run on the **population mean**, a settled choice until the
+- snipar_rel, glaive and `lin_*` run on the **population mean**, a settled choice until the
   structured benchmark says otherwise. `best_proband`'s snipar uses the pooled frequency with
   backup off (D-0048 5).
 - The PC mean is built **only when the run asks for it** (`pcs=` or `mean='pc'`). Then `uaf_pc` and
@@ -95,5 +95,5 @@ information rule reads: RDR leaves out probands below 0.02 by default ([rdr.md](
 `falconer/fam_impute/methods/best.py` (`BEST`, `BEST_PROBAND`, `register_cascade(...,
 pcs_on_request=True)`); `_registry.py` (`Cascade`, `register_cascade`, coverage tokens);
 `_engine.py` (cascade selection, the per-SNP fill, `_block_accuracy`). Tests:
-`tests/api/test_fam_impute_best.py` (`best_proband`), `tests/api/test_fam_impute_snipar_lin.py`
+`tests/api/test_fam_impute_best.py` (`best_proband`), `tests/api/test_fam_impute_snipar_rel.py`
 (`best`).

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The HB-4 benchmark (snipar_lin and the allele-level `best`) as Slurm job arrays: one
+"""The HB-4 benchmark (snipar_rel and the allele-level `best`) as Slurm job arrays: one
 manifest (one command per line) per resource group, and the sbatch line that runs it with
 `array.sh` (line $SLURM_ARRAY_TASK_ID of the manifest under /usr/bin/time -v).  Task HB-4;
 simulated data only.
@@ -8,13 +8,13 @@ simulated data only.
 
 Groups (each line: one process; every job writes its own rows file and skips finished ones):
   pilot    rm small seed 1 (every HB-4 method, snipar's IBD HMM included; then 1% and 5% missing
-           calls with missing=exact and fill), and rm medium seed 1 with snipar and snipar_lin
+           calls with missing=exact and fill), and rm medium seed 1 with snipar and snipar_rel
            only, to size the medium jobs
   small    the small populations x seeds 1-3: rm, am6 (assortative mating), bn05 and mig05
            (structure), dense (a dense cohort), bn05_sparse (biobank-like sampling); every HB-4
            method with the kappa grid; rm seeds 2-3 also with missing calls
   medium   rm and dense at the medium size, seed 1: the HB-4 methods without the kappa grid,
-           plus snipar_lin at the recalibrated kappa (`--kappa`)
+           plus snipar_rel at the recalibrated kappa (`--kappa`)
   kappa    the kappa sweep on HB-3's three-generation clans (thesisMgr notes/fam_impute/hb4/
            hb4_kappa.py, copied to W), unphased and phased
 """
@@ -26,12 +26,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import vs_popstatgensim as V  # noqa: E402
 
-CORE = ['uaf_pop', 'glaive', 'snipar', 'snipar[backup]', 'snipar[phased]', 'snipar_lin',
-        'snipar_lin[phased]', 'best', 'best_proband']
-KGRID = ['snipar_lin[k%.2f]' % k for k in V.KAPPAS]
-MISS = ['uaf_pop', 'glaive', 'snipar[backup]', 'snipar_lin', 'snipar_lin[fill]', 'best',
+CORE = ['uaf_pop', 'glaive', 'snipar', 'snipar[backup]', 'snipar[phased]', 'snipar_rel',
+        'snipar_rel[phased]', 'best', 'best_proband']
+KGRID = ['snipar_rel[k%.2f]' % k for k in V.KAPPAS]
+MISS = ['uaf_pop', 'glaive', 'snipar[backup]', 'snipar_rel', 'snipar_rel[fill]', 'best',
         'best_proband']
-INFER = ['snipar[infer]', 'snipar_lin[infer]']
+INFER = ['snipar[infer]', 'snipar_rel[infer]']
 
 # (cpus, mem, time) per group: each within the standing approval (<= 9 h, <= 128 GB)
 RES = {'pilot': (4, '32G', '2:00:00'), 'small': (4, '16G', '2:00:00'),
@@ -48,7 +48,7 @@ def lines(group, work, kappa=None):
         out.append(run % ('small', 'small') + ' --pop rm --seed 1 --variants miss_r01,miss_r05 '
                    '--methods "%s"' % ','.join(MISS))
         out.append(run % ('medium', 'pilot') + ' --pop rm --seed 1 --tag pilot '
-                   '--methods "uaf_pop,snipar[backup],snipar_lin"')
+                   '--methods "uaf_pop,snipar[backup],snipar_rel"')
     elif group == 'small':
         for pop in ('rm', 'am6', 'bn05', 'mig05', 'dense', 'bn05_sparse'):
             for s in (1, 2, 3):
@@ -62,7 +62,7 @@ def lines(group, work, kappa=None):
     elif group == 'medium':
         extra = []
         if kappa is not None:
-            extra = ['snipar_lin[k%.2f]' % kappa]
+            extra = ['snipar_rel[k%.2f]' % kappa]
         for pop in ('rm', 'dense'):
             out.append(run % ('medium', 'medium') + ' --pop %s --seed 1 --methods "%s"'
                        % (pop, ','.join(CORE + extra)))

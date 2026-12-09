@@ -1,9 +1,9 @@
-r"""The exact relatives' prior of `snipar_lin` by single-locus peeling (`prior='peel'`; hybrid
-design section 2.5; task HB-5).
+r"""The exact Mendelian relatives' prior of `snipar_rel` (`prior='mendelian'`, the default on a
+pedigree; hybrid design section 2.5; task HB-5).  The module keeps its historical name.
 
-`snipar_lin` multiplies snipar's likelihood of a nuclear family's genotyped children,
-$L(G_M,G_F)$, into the relatives' prior $\pi(G_M,G_F)=\Pr(G_M,G_F\mid D_{\rm rel})$.  The default
-prior (`prior='gauss'`, `_messages`) is the tempered tilt of glaive's Gaussian message.  With a
+`snipar_rel` multiplies snipar's likelihood of a nuclear family's genotyped children,
+$L(G_M,G_F)$, into the relatives' prior $\pi(G_M,G_F)=\Pr(G_M,G_F\mid D_{\rm rel})$.  The linear
+prior (`prior='linear'`, `_messages`) is the tempered tilt of glaive's Gaussian message.  With a
 known pedigree, this module computes $\pi$ exactly instead: at one locus,
 $\Pr(G_M,G_F,D_{\rm rel})$ is a pedigree likelihood (Hardy-Weinberg founders, Mendelian
 transmissions, the relatives' calls as evidence), and variable elimination over the latent
@@ -44,8 +44,10 @@ missing call is handled exactly; the product of the members' indicators for an M
 relative whose calls are Mendelian-inconsistent with the others makes
 $\Pr(D_{\rm rel})=0$ at that SNP: the prior there is Hardy-Weinberg (counted,
 `inconsistent_cells`).  The base is Hardy-Weinberg at the run's pooled frequency (random
-mating), as for the Gaussian prior; an inbred parent's excess homozygosity and a related
-couple's correlation come out of the pedigree exactly.
+mating), as for the linear prior; an inbred parent's excess homozygosity and a related
+couple's correlation come out of the pedigree exactly.  Under the PC mean (`priors(pc=...)`,
+`snipar_rel:mean=pc`) each founder is at her own node's frequency and the unknown parent of a
+one-parent node at that parent's (`freq_nodes`).
 
 Elimination.  Per couple, the latent and evidence nodes outside $Q$ are eliminated in a
 greedy order (fewest neighbors, then least fill-in).  Its width (the most variables in one
@@ -512,9 +514,10 @@ def peel_plan(fam, couples, *, degree=3, max_relatives=MAX_RELATIVES, max_width=
     `from_pairs` (whose latent nodes are pedigree nodes).  Moment tables (`from_structure`) and
     ensembles carry no single pedigree: use the Gaussian prior there."""
     if isinstance(fam, FamilyEnsemble) or getattr(fam, 'moments', None) is not None:
-        raise NotImplementedError("prior='peel' needs a pedigree (from_pedigree, from_parents, "
+        raise NotImplementedError("prior='mendelian' needs a pedigree (from_pedigree, "
+                                  "from_parents, "
                                   "from_table or from_pairs); moment tables and ensembles use "
-                                  "prior='gauss'")
+                                  "prior='linear'")
     if degree is not None and int(degree) < 1:
         raise ValueError('degree must be a positive integer or None')
     if ancestors not in ('auto', 'degree', 'all'):
@@ -636,7 +639,7 @@ def peel_plan(fam, couples, *, degree=3, max_relatives=MAX_RELATIVES, max_width=
     wh = np.bincount(width[pe | (status == STATUS_FALLBACK)], minlength=1)
     diag = {'degree': None if degree is None else int(degree), 'max_width': int(max_width),
             'ancestors': ancestors,
-            'n_targets': int(t), 'n_peel': int(pe.sum()),
+            'n_targets': int(t), 'n_exact': int(pe.sum()),
             'n_no_relatives': int(np.sum(status == STATUS_NONE)),
             'n_fallback': int(np.sum(status == STATUS_FALLBACK)),
             'n_both_given': int(np.sum(status == STATUS_GIVEN)),

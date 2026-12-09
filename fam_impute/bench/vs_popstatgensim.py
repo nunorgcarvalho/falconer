@@ -132,8 +132,11 @@ SUITE = (('rm', ('base', 'miss_r01', 'miss_r05', 'miss_r10', 'miss_b05', 'ped_tr
 # this is the alternative it weighs); snipar_pc without backup, as snipar in `best`
 BEST_PC = ['observed', 'snipar_pc:backup=false', 'glaive:mean=pc', 'lin_FS', 'lin_eq2', 'lin_eq3',
            'lin_eq4', 'uaf_pc', 'af_pc']
+# D-0112: `best` with snipar_rel and glaive both on the PC mean (the PC-aware form of the default)
+BEST_REL_PC = ['observed', 'snipar_rel:mean=pc', 'glaive:mean=pc', 'lin_FS', 'lin_eq2', 'lin_eq3',
+               'lin_eq4', 'uaf_pc', 'af_pc']
 CAPS = (10, 20, 50)
-# HB-4: the tempering of snipar_lin's Gaussian message (0.7, the default since HB-4, is `snipar_lin`;
+# HB-4: the tempering of snipar_rel's Gaussian message (0.7, the default since HB-4, is `snipar_rel`;
 # 0.8 was the default before)
 KAPPAS = (0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
 LIN = [('lin_FS', 'lin_FS')] + [('lin_eq%d' % k, 'lin_eq%d' % k) for k in (1, 2, 3, 4)] + \
@@ -156,33 +159,33 @@ METHODS = ([('observed', 'observed', {}), ('af_pop', 'af_pop', {}), ('uaf_pop', 
            + [('glaive[nocap]', 'glaive:max_relatives=none', {}),
               ('glaive[deg4]', 'glaive:degree=4', {}),
               ('glaive[deg4-nocap]', 'glaive:degree=4,max_relatives=none', {})]
-           # HB-4: snipar_lin (snipar with the relatives' prior), the proband-level cascade
-           # `best_proband` against the allele-level `best`, and snipar_lin's options: missing
+           # HB-4: snipar_rel (snipar with the relatives' prior), the proband-level cascade
+           # `best_proband` against the allele-level `best`, and snipar_rel's options: missing
            # calls filled with the mean instead of left out, phased input, snipar's IBD HMM,
            # and the kappa grid of the recalibration
-           + [('snipar_lin', 'snipar_lin', {'ibd': 'true'}),
-              ('snipar_lin[phased]', 'snipar_lin', {'ibd': 'true', 'phased': True}),
+           + [('snipar_rel', 'snipar_rel', {'ibd': 'true'}),
+              ('snipar_rel[phased]', 'snipar_rel', {'ibd': 'true', 'phased': True}),
               ('best_proband', 'best_proband', {'ibd': 'true'}),
-              ('snipar_lin[fill]', 'snipar_lin:missing=fill', {'ibd': 'true'}),
-              ('snipar_lin[infer]', 'snipar_lin', {'ibd': 'infer'})]
-           + [('snipar_lin[k%.2f]' % k, 'snipar_lin:kappa=%g' % k, {'ibd': 'true'})
+              ('snipar_rel[fill]', 'snipar_rel:missing=fill', {'ibd': 'true'}),
+              ('snipar_rel[infer]', 'snipar_rel', {'ibd': 'infer'})]
+           + [('snipar_rel[k%.2f]' % k, 'snipar_rel:kappa=%g' % k, {'ibd': 'true'})
               for k in KAPPAS]
-           # HB-5: the exact relatives' prior by peeling the pedigree, against the Gaussian one
-           + [('snipar_lin[peel]', 'snipar_lin:prior=peel', {'ibd': 'true'}),
-              ('snipar_lin[peel_all]', 'snipar_lin:prior=peel,ancestors=all', {'ibd': 'true'}),
-              ('snipar_lin[peel_auto]', 'snipar_lin:prior=peel,ancestors=auto', {'ibd': 'true'}),
-              ('snipar_lin[peel_phased]', 'snipar_lin:prior=peel',
+           # HB-5: the exact Mendelian relatives' prior, against the linear (Gaussian) one
+           + [('snipar_rel[mendelian]', 'snipar_rel:prior=mendelian', {'ibd': 'true'}),
+              ('snipar_rel[mendelian_all]', 'snipar_rel:prior=mendelian,ancestors=all', {'ibd': 'true'}),
+              ('snipar_rel[mendelian_auto]', 'snipar_rel:prior=mendelian,ancestors=auto', {'ibd': 'true'}),
+              ('snipar_rel[mendelian_phased]', 'snipar_rel:prior=mendelian',
                {'ibd': 'true', 'phased': True}),
-              ('snipar_lin[k0.70_phased]', 'snipar_lin:kappa=0.7',
+              ('snipar_rel[k0.70_phased]', 'snipar_rel:kappa=0.7',
                {'ibd': 'true', 'phased': True})])
 # run only when named in --methods: snipar's IBD HMM costs minutes even at the small size; the
 # neighborhood caps are for the dense cohort; the kappa grid and missing=fill are for HB-4
 OPT_IN = (('snipar[infer]',) + tuple('glaive[cap%d]' % k for k in CAPS)
           + ('glaive[nocap]', 'glaive[deg4]', 'glaive[deg4-nocap]')
-          + ('snipar_lin[fill]', 'snipar_lin[infer]')
-          + tuple('snipar_lin[k%.2f]' % k for k in KAPPAS)
-          + ('snipar_lin[peel]', 'snipar_lin[peel_phased]', 'snipar_lin[k0.70_phased]',
-             'snipar_lin[peel_all]', 'snipar_lin[peel_auto]'))
+          + ('snipar_rel[fill]', 'snipar_rel[infer]')
+          + tuple('snipar_rel[k%.2f]' % k for k in KAPPAS)
+          + ('snipar_rel[mendelian]', 'snipar_rel[mendelian_phased]', 'snipar_rel[k0.70_phased]',
+             'snipar_rel[mendelian_all]', 'snipar_rel[mendelian_auto]'))
 # pedigree-error variants: the methods that read the graph's relationships
 S5_METHODS = ('uaf_pop', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq2[blup]', 'lin_leq3[blup]',
               'lin_leq3[equal]', 'glaive', 'snipar', 'best')
@@ -192,11 +195,11 @@ S5_METHODS = ('uaf_pop', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq2[blup]', 'lin_
 DOWNSTREAM = ('observed', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq2[blup]',
               'lin_eq2[equal]', 'lin_leq3[blup]', 'lin_leq3[equal]', 'glaive', 'glaive[pc]',
               'snipar', 'snipar[backup]', 'snipar_pc', 'snipar[phased]', 'best', 'best[pc]',
-              'best_pc', 'snipar_lin', 'snipar_lin[phased]', 'best_proband',
-              'snipar_lin[k0.70]', 'snipar_lin[peel]')
+              'best_pc', 'snipar_rel', 'snipar_rel[phased]', 'best_proband',
+              'snipar_rel[k0.70]', 'snipar_rel[mendelian]')
 # HB-4: methods scored for the cross-family error covariance (cousins' nuclear families)
-XFAM = ('glaive', 'snipar', 'snipar[backup]', 'snipar[phased]', 'snipar_lin',
-        'snipar_lin[phased]', 'best', 'best_proband', 'snipar_lin[k0.70]', 'snipar_lin[peel]')
+XFAM = ('glaive', 'snipar', 'snipar[backup]', 'snipar[phased]', 'snipar_rel',
+        'snipar_rel[phased]', 'best', 'best_proband', 'snipar_rel[k0.70]', 'snipar_rel[mendelian]')
 
 
 # ---- helpers -------------------------------------------------------------------------------------
@@ -404,7 +407,7 @@ def relative_classes(fam, rows, cls):
     family (the missing parent's relatives), and for no genotyped parent '<strongest side
     label>:both' (each latent parent has some relative), ':one' (one of them has) or 'none';
     '' for probands snipar does not cover.  r2 is each side's $R_p^2$ from the relatives-only
-    message (`_messages.message_plan`, degree 3, as snipar_lin builds it; NaN for a genotyped
+    message (`_messages.message_plan`, degree 3, as snipar_rel builds it; NaN for a genotyped
     side).  pred is the design's analytic share of snipar's error a relatives' prior removes
     (hybrid_design.md 6.1): $\theta_u$ of the missing parent in a one-parent family, the mean
     of the two sides' $\theta_u$ with no genotyped parent."""
@@ -1269,7 +1272,7 @@ def run_variant(sim, pop_key, variant, size, seed, threads, methods, log):
                            'max_group_obs', 'pcov_two_set_pairs'):
                     if kk in dv:
                         emit('diag:' + str(dk), kk, dv[kk])
-        # snipar_lin (HB-4): couples whose prior is not Hardy-Weinberg; core mismatches; the
+        # snipar_rel (HB-4): couples whose prior is not Hardy-Weinberg; core mismatches; the
         # cascade's per-SNP fills
         for dk, dv in (res.diagnostics or {}).items():
             if isinstance(dv, dict) and isinstance(dv.get('relatives'), dict):
@@ -1280,14 +1283,14 @@ def run_variant(sim, pop_key, variant, size, seed, threads, methods, log):
                 pc_ = dv.get('pcov')
                 if isinstance(pc_, dict) and 'mismatch_cells' in pc_:
                     emit('diag:' + str(dk), 'mismatch_cells', pc_['mismatch_cells'])
-                pe_ = dv.get('peel')
+                pe_ = dv.get('mendelian')
                 if isinstance(pe_, dict):                 # HB-5: the exact prior's counts
-                    for kk in ('n_peel', 'n_fallback', 'n_no_relatives', 'n_shapes',
+                    for kk in ('n_exact', 'n_fallback', 'n_no_relatives', 'n_shapes',
                                'nodes_mean', 'evidence_mean', 'inconsistent_cells'):
                         if kk in pe_:
-                            emit('diag:' + str(dk), 'peel_' + kk, pe_[kk])
+                            emit('diag:' + str(dk), 'mendelian_' + kk, pe_[kk])
                     for w_, c_ in (pe_.get('width') or {}).items():
-                        emit('diag:' + str(dk), 'peel_width%d' % int(w_), c_)
+                        emit('diag:' + str(dk), 'mendelian_width%d' % int(w_), c_)
         cf = (res.diagnostics or {}).get('cascade_fill')
         if isinstance(cf, (int, float, np.integer, np.floating)):
             emit('diag:cascade', 'fill_cells', cf)

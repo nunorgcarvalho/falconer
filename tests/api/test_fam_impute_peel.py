@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""falconer.fam_impute `_peel`: the exact relatives' prior of `snipar_lin` (`prior='peel'`;
+"""falconer.fam_impute `_peel`: the exact relatives' prior of `snipar_rel` (`prior='mendelian'`;
 hybrid design section 2.5; task HB-5).
 
 Checks:
@@ -8,7 +8,7 @@ Checks:
     with a grandchild through a latent child, an MZ pair), with missing calls; couples batched
     together give the same tables as one at a time; Mendelian-inconsistent relatives give
     Hardy-Weinberg, counted;
-  * `snipar_lin:prior=peel` equals `snipar:backup=true` without relatives (values, per-parent
+  * `snipar_rel:prior=mendelian` equals `snipar:backup=true` without relatives (values, per-parent
     values, pcov), and with relatives on three-generation clans removes at least the Gaussian
     prior's share of snipar's error, with calibrated pcov; couples wider than `max_width` get the
     Gaussian prior exactly; block size and a genotyped grandchild change nothing;
@@ -30,7 +30,7 @@ if HERE not in sys.path:
 import numpy as np  # noqa: E402
 
 import test_fam_impute_snipar as ts  # noqa: E402
-import test_fam_impute_snipar_lin as tl  # noqa: E402
+import test_fam_impute_snipar_rel as tl  # noqa: E402
 from falconer import fam_impute as fi  # noqa: E402
 from falconer.fam_impute import _peel as P  # noqa: E402
 from falconer.fam_impute._messages import hwe  # noqa: E402
@@ -237,45 +237,45 @@ def test_refuses_moment_tables_and_ensembles():
     ens = fi.FamilyGraph.from_ensemble([(fam, 0.5), (fam, 0.5)])
     assert raises(NotImplementedError, P.peel_plan, ens, [0])
     assert raises(ValueError, P.peel_plan, fam, [0], max_width=1)
-    assert raises(ValueError, fi.resolve, 'snipar_lin:prior=exact')
-    assert fi.resolve('snipar_lin').options['prior'] == 'auto'
-    assert fi.resolve('snipar_lin:prior=gauss').options['prior'] == 'gauss'
+    assert raises(ValueError, fi.resolve, 'snipar_rel:prior=exact')
+    assert fi.resolve('snipar_rel').options['prior'] == 'auto'
+    assert fi.resolve('snipar_rel:prior=linear').options['prior'] == 'linear'
 
 
 @needs_fork
-def test_default_prior_is_peel_on_pedigrees_gauss_otherwise():
-    """prior='auto' (the default): exact peeling on a pedigree, the Gaussian prior on a moment
-    table or an ensemble with no error; explicit 'peel' there still raises."""
+def test_default_prior_is_mendelian_on_pedigrees_linear_otherwise():
+    """prior='auto' (the default): the exact Mendelian prior on a pedigree, the linear prior on a moment
+    table or an ensemble with no error; explicit 'mendelian' there still raises."""
     sim = tl.simulate_clans(2, m=120, configs=((2, False, 'aunt', 'none'),), n_per=6)
-    a = tl.run_clans(sim, 'snipar_lin', block_snps=60)
-    b = tl.run_clans(sim, 'snipar_lin:prior=peel', block_snps=60)
-    c = tl.run_clans(sim, 'snipar_lin:prior=gauss', block_snps=60)
-    assert a.diagnostics['snipar_lin']['prior'] == 'peel'
-    assert c.diagnostics['snipar_lin']['prior'] == 'gauss'
+    a = tl.run_clans(sim, 'snipar_rel', block_snps=60)
+    b = tl.run_clans(sim, 'snipar_rel:prior=mendelian', block_snps=60)
+    c = tl.run_clans(sim, 'snipar_rel:prior=linear', block_snps=60)
+    assert a.diagnostics['snipar_rel']['prior'] == 'mendelian'
+    assert c.diagnostics['snipar_rel']['prior'] == 'linear'
     assert np.array_equal(np.asarray(a.target_par_sum), np.asarray(b.target_par_sum),
                           equal_nan=True)
     assert not np.array_equal(np.asarray(a.target_par_sum), np.asarray(c.target_par_sum),
                               equal_nan=True)
 
 
-# ---- snipar_lin:prior=peel ----------------------------------------------------------------------
+# ---- snipar_rel:prior=mendelian ----------------------------------------------------------------------
 
 @needs_fork
 def test_peel_equals_snipar_without_relatives():
-    """On nuclear families only, `snipar_lin:prior=peel` is snipar with backup cell for cell
+    """On nuclear families only, `snipar_rel:prior=mendelian` is snipar with backup cell for cell
     (values, per-parent values, pcov), with 3% missing calls."""
     sim = ts.simulate(4, m_chr=300)
     n, m = sim['G'].shape
     mask = np.random.default_rng(3).random((n, m)) < 0.03
-    a = ts.run_wrapper(sim, 'snipar_lin:prior=peel', mask=mask, block_snps=110)
+    a = ts.run_wrapper(sim, 'snipar_rel:prior=mendelian', mask=mask, block_snps=110)
     b = ts.run_wrapper(sim, 'snipar:backup=true', mask=mask, block_snps=110)
     A, B = (np.asarray(x.target_par_sum, dtype=np.float64) for x in (a, b))
     assert np.array_equal(A, B, equal_nan=True)
     for x, y in ((a.target_mother, b.target_mother), (a.target_father, b.target_father)):
         assert np.array_equal(np.asarray(x), np.asarray(y), equal_nan=True)
     assert np.allclose(a.pcov.diagonal(), b.pcov.diagonal(), atol=1e-7)
-    d = a.diagnostics['snipar_lin']
-    assert d['prior'] == 'peel' and d['peel']['n_peel'] == 0
+    d = a.diagnostics['snipar_rel']
+    assert d['prior'] == 'mendelian' and d['mendelian']['n_exact'] == 0
     assert d['relatives']['n_with_relatives'] == 0 and d['pcov']['mismatch_cells'] == 0
 
 
@@ -285,13 +285,13 @@ def test_peel_on_clans():
     snipar's error in every configuration with relatives (clearly more with both grandparents
     on each side), equals snipar where none has relatives, and its pcov is calibrated."""
     sim = tl.simulate_clans(1, m=400, n_per=40)
-    pe = tl.run_clans(sim, 'snipar_lin:prior=peel', block_snps=150)
-    ga = tl.run_clans(sim, 'snipar_lin:prior=gauss,kappa=0.7', block_snps=150)
+    pe = tl.run_clans(sim, 'snipar_rel:prior=mendelian', block_snps=150)
+    ga = tl.run_clans(sim, 'snipar_rel:prior=linear,kappa=0.7', block_snps=150)
     sn = tl.run_clans(sim, 'snipar:backup=true', block_snps=150)
     E, G, S = (tl.by_config(sim, r) for r in (pe, ga, sn))
-    d = pe.diagnostics['snipar_lin']
-    assert d['peel']['n_peel'] == 40 * 5 and d['peel']['n_fallback'] == 0
-    assert d['peel']['inconsistent_cells'] == 0 and d['pcov']['mismatch_cells'] == 0
+    d = pe.diagnostics['snipar_rel']
+    assert d['mendelian']['n_exact'] == 40 * 5 and d['mendelian']['n_fallback'] == 0
+    assert d['mendelian']['inconsistent_cells'] == 0 and d['pcov']['mismatch_cells'] == 0
     for ci, (nk, fa, rm, rf) in enumerate(sim['configs']):
         ep, rp, _ = E[ci]
         eg, _, _ = G[ci]
@@ -308,17 +308,17 @@ def test_peel_on_clans():
 @needs_fork
 def test_peel_fallback_blocks_and_grandchildren():
     """With max_width=2 every couple falls back to the Gaussian prior, which then equals
-    `snipar_lin` (prior='gauss'); results do not depend on the block size; a genotyped
+    `snipar_rel` (prior='linear'); results do not depend on the block size; a genotyped
     grandchild of the couple changes nothing."""
     cf = ((2, False, 'aunt', 'none'), (1, True, 'gp', 'none'), (2, False, 'none', 'cousin'))
     sim = tl.simulate_clans(2, m=240, configs=cf, n_per=12, miss=0.02, grandchild=True)
-    fb = tl.run_clans(sim, 'snipar_lin:prior=peel,max_width=2', block_snps=80)
-    ga = tl.run_clans(sim, 'snipar_lin:prior=gauss', block_snps=80)
-    assert fb.diagnostics['snipar_lin']['peel']['n_fallback'] == 36
+    fb = tl.run_clans(sim, 'snipar_rel:prior=mendelian,max_width=2', block_snps=80)
+    ga = tl.run_clans(sim, 'snipar_rel:prior=linear', block_snps=80)
+    assert fb.diagnostics['snipar_rel']['mendelian']['n_fallback'] == 36
     assert np.array_equal(np.asarray(fb.target_par_sum), np.asarray(ga.target_par_sum),
                           equal_nan=True)
-    a = tl.run_clans(sim, 'snipar_lin:prior=peel', phased=True, block_snps=60)
-    b = tl.run_clans(sim, 'snipar_lin:prior=peel', phased=True, block_snps=240)
+    a = tl.run_clans(sim, 'snipar_rel:prior=mendelian', phased=True, block_snps=60)
+    b = tl.run_clans(sim, 'snipar_rel:prior=mendelian', phased=True, block_snps=240)
     for x, y in ((a.target_par_sum, b.target_par_sum), (a.target_mother, b.target_mother)):
         assert np.allclose(np.asarray(x, float), np.asarray(y, float), atol=1e-12,
                            equal_nan=True)
@@ -328,10 +328,10 @@ def test_peel_fallback_blocks_and_grandchildren():
     assert np.allclose((Mo + Fa)[cov], S[cov], atol=2e-6, equal_nan=True)
     G2 = sim['G'].copy()
     G2[sim['gc_rows']] = np.nan
-    c = fi.impute(G2, sim['graph'], 'snipar_lin:prior=peel', targets=sim['kids'],
+    c = fi.impute(G2, sim['graph'], 'snipar_rel:prior=mendelian', targets=sim['kids'],
                   freq=sim['freq'], pos=sim['pos'], chrom=sim['chrom'], cm=sim['cm'],
                   ibd=ts.seg_arrays(sim['segs']), block_snps=60)
-    d = tl.run_clans(sim, 'snipar_lin:prior=peel', block_snps=60)
+    d = tl.run_clans(sim, 'snipar_rel:prior=mendelian', block_snps=60)
     assert np.array_equal(np.asarray(c.target_par_sum), np.asarray(d.target_par_sum),
                           equal_nan=True)
 

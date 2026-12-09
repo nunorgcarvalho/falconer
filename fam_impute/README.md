@@ -49,14 +49,14 @@ assumes, and names the functions that implement it.
 | dense cohorts (capped neighborhoods) | [methods/dense_cohorts.md](methods/dense_cohorts.md) |
 | `snipar` (wrapper; see the snipar paper) | [methods/snipar.md](methods/snipar.md) |
 | `snipar_pc` | [methods/snipar_pc.md](methods/snipar_pc.md) |
-| `snipar_lin` (snipar with the relatives' prior) | [methods/snipar_lin.md](methods/snipar_lin.md) |
+| `snipar_rel` (snipar with the relatives' prior) | [methods/snipar_rel.md](methods/snipar_rel.md) |
 | `best` (allele-level cascade), `best_proband` | [methods/best.md](methods/best.md) |
 | imputed genetic values | [methods/genetic_values.md](methods/genetic_values.md) |
 | imputed parents in RDR: who is left out ($\theta^\perp$ threshold) | [methods/rdr.md](methods/rdr.md) |
 | the information profile: $\theta^\perp$ by source, the mean model and the mean weight | [methods/profile.md](methods/profile.md) |
 | effective sample size (N_eff) for family GWAS and RDR, calibration check (`fam_impute.neff`); `plan.neff()`, `result.neff()`, `result.calibration()` and the per-SNP sums of stage 5 | [methods/neff.md](methods/neff.md) |
 
-`snipar`, `snipar_pc` and `snipar_lin` need the in-memory API of the snipar fork:
+`snipar`, `snipar_pc` and `snipar_rel` need the in-memory API of the snipar fork:
 `pip install "snipar @ git+https://github.com/nunorgcarvalho/snipar@arrays"`.
 
 ## Code and tests

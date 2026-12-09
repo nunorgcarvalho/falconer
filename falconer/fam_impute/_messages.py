@@ -1,6 +1,6 @@
-r"""Relatives-only messages: the prior of `snipar_lin` (hybrid design section 2.4; task HB-2).
+r"""Relatives-only messages: the prior of `snipar_rel` (hybrid design section 2.4; task HB-2).
 
-`snipar_lin` keeps snipar's likelihood of a nuclear family's genotyped children given the latent
+`snipar_rel` keeps snipar's likelihood of a nuclear family's genotyped children given the latent
 parents' genotypes, $L(G_M,G_F)$, and replaces snipar's Hardy-Weinberg prior with the relatives'
 prior $\pi(G_M,G_F)=\Pr(G_M,G_F\mid D_{\rm rel})$ (design 2.1).  This module computes that prior
 from glaive's Gaussian machinery: per nuclear family, the best linear predictor of the latent

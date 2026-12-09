@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The HB-5 benchmark (snipar_lin's exact relatives' prior, `prior='peel'`, against the Gaussian
+"""The HB-5 benchmark (snipar_rel's exact relatives' prior, `prior='mendelian'`, against the Gaussian
 prior) as Slurm job arrays: one manifest (one command per line) per resource group, and the
 sbatch line that runs it with `array.sh` (line $SLURM_ARRAY_TASK_ID of the manifest under
 /usr/bin/time -v).  Task HB-5; simulated data only.
@@ -8,8 +8,8 @@ sbatch line that runs it with `array.sh` (line $SLURM_ARRAY_TASK_ID of the manif
 
 Groups (each line: one process; every job writes its own rows file):
   small    HB-4's small populations x seeds 1-3 (rm, am6, bn05, mig05, dense, bn05_sparse):
-           snipar with backup, snipar_lin at kappa 0.7 (the recalibrated Gaussian prior) and
-           with prior='peel', unphased and phased
+           snipar with backup, snipar_rel at kappa 0.7 (the recalibrated Gaussian prior) and
+           with prior='mendelian', unphased and phased
   medium   rm and the dense cohort at the medium size, seed 1: the same, unphased
   clans    HB-3's three-generation clans (thesisMgr notes/fam_impute/hb5/hb5_clans.py, copied to
            W), unphased and phased
@@ -19,8 +19,8 @@ import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-METHODS = ['uaf_pop', 'snipar[backup]', 'snipar_lin[k0.70]', 'snipar_lin[peel]']
-PHASED = ['snipar[phased]', 'snipar_lin[k0.70_phased]', 'snipar_lin[peel_phased]']
+METHODS = ['uaf_pop', 'snipar[backup]', 'snipar_rel[k0.70]', 'snipar_rel[mendelian]']
+PHASED = ['snipar[phased]', 'snipar_rel[k0.70_phased]', 'snipar_rel[mendelian_phased]']
 POPS = ('rm', 'am6', 'bn05', 'mig05', 'dense', 'bn05_sparse')
 
 # (cpus, mem, time) per group: each within the standing approval (<= 9 h, <= 128 GB)

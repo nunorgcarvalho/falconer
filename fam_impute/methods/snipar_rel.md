@@ -1,12 +1,13 @@
-# `snipar_lin`: snipar with the relatives' prior
+# `snipar_rel`: snipar with the relatives' prior
 
-`snipar_lin` imputes the latent parents of a sibship or a one-parent family as snipar does, and
+`snipar_rel` imputes the latent parents of a sibship or a one-parent family as snipar does, and
 fills the parental alleles the children do not reveal from the parents' other genotyped
 relatives (grandparents, aunts and uncles, cousins) instead of from the allele frequency. It is
-the snipar+glaive hybrid of the design note (`notes/fam_impute/hybrid_design.md`, there called
-`snipar_rel`; renamed by decision D-0062: "lin" for the linear, BLUP-type prediction from
-relatives that it shares with glaive). It is the slot of `best` that covers sibships and
-one-parent families ([best.md](best.md)).
+the snipar+glaive hybrid of the design note (`notes/fam_impute/hybrid_design.md`, where it is
+called `snipar_rel`; it was `snipar_lin` from decision D-0062 until D-0112 restored the name,
+with the priors renamed `mendelian` (was `peel`) and `linear` (was `gauss`)). With the exact
+Mendelian prior it is the default imputation of missing parents (D-0112): the slot of `best`
+that covers sibships and one-parent families ([best.md](best.md)).
 
 **Terms.** A *nuclear family* is a couple and their children; a *family* is the whole related
 network. A *latent* parent is not genotyped. A parent's *eligible relatives* are the genotyped
@@ -18,7 +19,7 @@ At one locus, given the latent parents' genotypes, the nuclear family's genotype
 independent of every relative who does not descend from them (Mendelian transmission is Markov).
 So the posterior factorizes:
 $$\Pr(G_M,G_F\mid D_{\rm sib},D_{\rm rel})\ \propto\ \underbrace{L(G_M,G_F)}_{\text{snipar's likelihood}}\ \times\ \underbrace{\pi(G_M,G_F)}_{\text{the relatives' prior}} .$$
-snipar is the case $\pi=\mathrm{HWE}(f)\otimes\mathrm{HWE}(f)$. `snipar_lin` keeps $L$ (the
+snipar is the case $\pi=\mathrm{HWE}(f)\otimes\mathrm{HWE}(f)$. `snipar_rel` keeps $L$ (the
 children's genotypes, their IBD states, a genotyped parent, shared haplotypes in phased mode) and
 changes only $\pi$. The imputed parental sum is the posterior mean of $G_M+G_F$, its variance the
 posterior variance, both exact given the prior. In plain terms:
@@ -30,11 +31,11 @@ posterior variance, both exact given the prior. In plain terms:
   the relatives' law of that parent, given the alleles the children show;
 - the relatives also say which parent an observed allele came from, without double counting:
   they enter once, through $\pi$, and the children never enter $\pi$;
-- with no eligible relative, $\pi$ is Hardy-Weinberg and `snipar_lin` equals snipar with backup,
+- with no eligible relative, $\pi$ is Hardy-Weinberg and `snipar_rel` equals snipar with backup,
   cell by cell.
 
-**The Gaussian prior** (`_messages.py`, task HB-2; the default only for inputs with no pedigree, see
-`prior` below). For each latent parent $p$, glaive's machinery gives the
+**The linear prior** (`prior='linear'`, `_messages.py`, task HB-2; the default only for inputs
+with no pedigree, see `prior` below): a Gaussian message. For each latent parent $p$, glaive's machinery gives the
 best linear predictor of her genotype from her eligible relatives within `degree` (default 3), in
 $\sigma$ units: mean $m_p$ and variance $v_p=\sigma^2(V_p-c^\top K^{-1}c)$, with
 $R_p^2=c^\top K^{-1}c/V_p$ the share of her genotype variance the relatives explain (1/4 for one
@@ -60,11 +61,11 @@ and the couples without relatives keep its value.
 Mendelian-inconsistent pair makes the cell NaN). A prior that is Gaussian, tempered, in
 expected kinship (no local IBD with the relatives: "kinship mode"; "descent mode", phased IBD
 between children and relatives, is a later design, D-0065), on a Hardy-Weinberg base at the run's
-pooled frequency (random mating, no structure). In a one-parent family at a SNP where the
+pooled frequency (random mating, no structure; see "The PC mean" below for `mean='pc'`). In a one-parent family at a SNP where the
 parent's call is missing, the core uses the no-parent branch; her side's prior there is
 Hardy-Weinberg.
 
-## The exact prior (`prior='peel'`)
+## The exact Mendelian prior (`prior='mendelian'`)
 
 The Gaussian message is a linear summary of the relatives, and $\kappa$ exists only because it
 is too sharp: a relative's true information about a parent is a mixture over the IBD states she
@@ -95,24 +96,45 @@ $3\times3$ prior with no approximation and no $\kappa$.
   relatives on average in the psgs populations), vectorized over the block's SNPs. Couples with
   identical subpedigrees are batched, but in a real population almost every couple's is unique,
   so the cost is a Python loop over couples. A tree has width 3; loops widen it; a couple wider
-  than `max_width` (7) keeps the Gaussian prior (`diagnostics['snipar_lin']['peel']
+  than `max_width` (7) keeps the linear prior (`diagnostics['snipar_rel']['mendelian']
   ['n_fallback']`).
 - **Mendelian errors.** If the relatives' calls cannot all be true at a SNP, the prior there is
   Hardy-Weinberg (counted, `inconsistent_cells`); there is no genotyping-error model.
 - **Input.** A pedigree: `from_pedigree`, `from_parents`, `from_table`, or `from_pairs` (whose
   latent nodes are pedigree nodes). Moment tables (`from_structure`) and ensembles carry no
-  single pedigree: the default `prior='auto'` (since 2026-12-07) gives them the Gaussian prior
-  with no error, while an explicit `prior='peel'` on them raises. `prior='gauss'` stays
-  available on a pedigree; `diagnostics['snipar_lin']['prior']` records the prior used.
+  single pedigree: the default `prior='auto'` (since 2026-12-07) gives them the linear prior
+  with no error, while an explicit `prior='mendelian'` on them raises. `prior='linear'` stays
+  available on a pedigree; `diagnostics['snipar_rel']['prior']` records the prior used.
 
 Measured: see "Measured" below (HB-5).
+
+## The PC mean (`mean='pc'`)
+
+By default (`mean='pop'`) every frequency `snipar_rel` uses is the run's pooled one, also when
+the run has the PC mean (`MeanModel.pc`, `pcs=`): the core's, the Hardy-Weinberg base of both
+priors, and the center of each relative in the linear prior. With `mean='pc'` (label
+`snipar_rel[pc]`; the run must have the PC mean, as for `glaive:mean=pc`) each comes from the PC
+mean's per-individual frequencies (task-20261209-002538 checked this for D-0112):
+
+- the core runs on `snipar_pc`'s frequencies ([snipar_pc.md](snipar_pc.md)): each genotyped row
+  at her own, the latent parents of a sibship at their shrunk ancestry scores, a one-parent
+  family's missing parent at hers;
+- each latent parent's Hardy-Weinberg base is at her own frequency (her node's design);
+- the linear prior centers each relative at her own frequency and each parent's prior mean at
+  hers; its genotype variance is at the mean of the two parents' frequencies;
+- the Mendelian prior puts each founder of the subpedigree at her own frequency, and the unknown
+  parent of a node with one parent in the subpedigree at that parent's.
+
+A couple without relatives gets `snipar_pc`'s value. Not available on an ensemble. In a
+two-deme test (tests/api/test_fam_impute_snipar_rel.py) it lowers the error of the mean parent by
+6-8% and removes 60-95% of the error along the deme axis that the pooled frequency leaves.
 
 ## Use
 
 ```python
 from falconer import fam_impute as fi
-res = fi.impute(geno, fam, 'snipar_lin', ibd=segments, pos=pos, chrom=chrom, per_parent=True)
-res = fi.impute(geno, fam, 'best', ibd='infer', cm=cm)        # snipar_lin inside the cascade
+res = fi.impute(geno, fam, 'snipar_rel', ibd=segments, pos=pos, chrom=chrom, per_parent=True)
+res = fi.impute(geno, fam, 'best', ibd='infer', cm=cm)        # snipar_rel inside the cascade
 ```
 
 | parameter | default | meaning |
@@ -123,9 +145,10 @@ res = fi.impute(geno, fam, 'best', ibd='infer', cm=cm)        # snipar_lin insid
 | `form` | covariance | or `precision` (a pedigree known as a whole) |
 | `max_relatives` | 200 | cap on one couple's conditioning set |
 | `missing` | fill | a relative's missing call is $2p$ (glaive's convention); `exact`: it leaves her out at that SNP |
-| `prior` | auto | the relatives' prior: `auto` is `peel` when a pedigree is given and `gauss` otherwise (moment tables, ensembles; silently); `gauss` (the tempered Gaussian message); `peel` (exact; an explicit `peel` on a moment table or ensemble raises; below) |
-| `max_width` | 7 | `prior=peel`: couples whose elimination needs a wider table keep the Gaussian prior |
-| `ancestors` | degree | `prior=peel`: the subpedigree's ancestry, `degree`, `all` or `auto` (above) |
+| `prior` | auto | the relatives' prior: `auto` is `mendelian` when a pedigree is given and `linear` otherwise (moment tables, ensembles; silently); `linear` (the tempered Gaussian message); `mendelian` (exact; an explicit `mendelian` on a moment table or ensemble raises; above) |
+| `max_width` | 7 | `prior=mendelian`: couples whose elimination needs a wider table keep the linear prior |
+| `ancestors` | degree | `prior=mendelian`: the subpedigree's ancestry, `degree`, `all` or `auto` (above) |
+| `mean` | pop | `pc`: the PC mean's per-individual frequencies (above) |
 | `phased`, `half_window`, `ibd_threshold`, `pcov` | as snipar | |
 
 Coverage and run inputs are snipar's ([snipar.md](snipar.md)): one parent genotyped, or two or
@@ -146,14 +169,14 @@ so `best` gives it to glaive.
   filled by the engine after the pass, on the same scale as the linear methods';
 - `gv_var` with `betas=`: $\sum_j\beta_j^2\bar V_{tj}$ (parental-sum scale, loci in linkage
   equilibrium; [genetic_values.md](genetic_values.md));
-- `diagnostics['snipar_lin']['relatives']`: per couple the messages' `r2` (mother, father; NaN
+- `diagnostics['snipar_rel']['relatives']`: per couple the messages' `r2` (mother, father; NaN
   for a genotyped parent) and `n_relatives`, the number of couples with relatives, and the
   message plan's own counts; `['pcov']['mismatch_cells']` counts cells of couples without
   relatives where the recomputed posterior differs from the core (0 in every test).
 
 ## Checks
 
-Tests (`tests/api/test_fam_impute_snipar_lin.py`, simulated): equality with `snipar:backup=true`
+Tests (`tests/api/test_fam_impute_snipar_rel.py`, simulated): equality with `snipar:backup=true`
 on nuclear families only (values, per-parent values and pcov, unphased and phased, 3% missing
 calls; with `backup=false` equality with `snipar`); on three-generation clans, lower error than
 snipar wherever a latent parent has relatives and the same error where none has, realized over
@@ -168,9 +191,9 @@ one 100 cM chromosome of 2,000 SNPs, frequencies uniform on 0.05 to 0.95, true s
 couples per configuration, unphased; $\theta=1-$ realized mean squared error of the mean parent
 over $\mathrm{Var}(T)$ ($\sigma^2$ units). "design" is the single-locus simulation of the design
 note (Table A1: snipar, glaive, the tempered Gaussian prior); "removed" the share of snipar's
-error that `snipar_lin` removes; "ratio" realized over reported error (`pcov`).
+error that `snipar_rel` removes; "ratio" realized over reported error (`pcov`).
 
-| nuclear family | relatives (mother's side, father's side) | design | snipar | glaive | snipar_lin | removed | ratio | $R^2$ |
+| nuclear family | relatives (mother's side, father's side) | design | snipar | glaive | snipar_rel | removed | ratio | $R^2$ |
 |---|---|---|---|---|---|---|---|---|
 | two children | none | | 0.721 | 0.661 | 0.721 | 0% | 1.001 | 0 |
 | two children | aunt, aunt | 0.724, 0.700, 0.757 | 0.732 | 0.704 | 0.764 | 11.8% | 1.023 | 1/4 |
@@ -187,7 +210,7 @@ error that `snipar_lin` removes; "ratio" realized over reported error (`pcov`).
 
 - The gains match the design's single-locus simulation and the analytic rule
   $\theta_u=R_p^2/(2-R_p^2)$ per unrevealed allele; the messages' $R^2$ equal the analytic values.
-- snipar_lin beats both snipar and glaive in every configuration, including where glaive beats
+- snipar_rel beats both snipar and glaive in every configuration, including where glaive beats
   snipar (grandparents).
 - Calibration: realized over reported error 1.00 to 1.03, except two aunts on each side (1.10):
   the tempered prior is still a little too sharp with several relatives per side. HB-4
@@ -201,18 +224,18 @@ error that `snipar_lin` removes; "ratio" realized over reported error (`pcov`).
   both): mean $\theta$ 0.779 against 0.746, $\theta^\perp$ 0.557 against 0.492 (unphased).
 
 **Cost.** On those data (7,650 genotyped rows, 3,450 couples, 2,000 SNPs, one thread): snipar with
-backup and `pcov` 6.6 s, snipar_lin 25 s (phased: 15 s and 47 s). Profiled at a smaller size: a
+backup and `pcov` 6.6 s, snipar_rel 25 s (phased: 15 s and 47 s). Profiled at a smaller size: a
 one-time message plan (the relatives' kinship), then per block the relatives' priors (the 3x3
 tilt), HB-1's posterior and the core in comparable shares, so about two to three times snipar
 with `pcov` per SNP. Peak memory of the check job 1.9 GB.
 
-### The exact prior (HB-5)
+### The exact Mendelian prior (HB-5)
 
 **Clans** (the data above; `notes/fam_impute/hb5/hb5_clans.py` in thesisMgr): $\theta$ of snipar,
 the Gaussian prior at $\kappa$ 0.7 (the value HB-4 chose) and the exact prior, and realized over
 reported error.
 
-| nuclear family | relatives | snipar | gauss | peel | ratio gauss | ratio peel | phased: gauss | peel | ratio peel |
+| nuclear family | relatives | snipar | linear | mendelian | ratio linear | ratio mendelian | phased: linear | mendelian | ratio mendelian |
 |---|---|---|---|---|---|---|---|---|---|
 | two children | none | 0.726 | 0.726 | 0.726 | 0.998 | 0.998 | 0.746 | 0.746 | 0.998 |
 | two children | cousin, cousin | 0.723 | 0.729 | 0.730 | 1.001 | 1.003 | 0.751 | 0.752 | 1.002 |
@@ -241,7 +264,7 @@ reported error.
 with relatives; `fam_impute/bench/hb5_report.py`). Pooled over populations; a class's "closest
 relative" is the strongest one on the better-informed side (the bench's relative classes):
 
-| probands | snipar | gauss ($\kappa$ 0.7) | peel | removed gauss | removed peel | predicted | calib. gauss | calib. peel |
+| probands | snipar | linear ($\kappa$ 0.7) | mendelian | removed linear | removed mendelian | predicted | calib. linear | calib. mendelian |
 |---|---|---|---|---|---|---|---|---|
 | all with relatives, unphased | 0.824 | 0.848 | 0.855 | 13.3% | 17.3% | 13.0% | 1.011 | 1.002 |
 | one parent genotyped | 0.839 | 0.866 | 0.873 | 16.4% | 20.6% | 14.2% | 1.009 | 1.002 |
@@ -269,9 +292,9 @@ relative" is the strongest one on the better-informed side (the bench's relative
 
 **Medium size** (one seed, two threads; 11,828 probands with relatives in rm, 19,168 in dense):
 
-| population | snipar | gauss | peel | calib. gauss | calib. peel | seconds: snipar, gauss, peel | peak extra GB: gauss, peel |
+| population | snipar | linear | mendelian | calib. linear | calib. mendelian | seconds: snipar, linear, mendelian | peak extra GB: linear, mendelian |
 |---|---|---|---|---|---|---|---|
-| rm | 0.798 | 0.825 | 0.832 | 0.997 | 0.999 | 173, 432, 494 (peel 1.14x gauss) | 2.0, 2.0 |
+| rm | 0.798 | 0.825 | 0.832 | 0.997 | 0.999 | 173, 432, 494 (mendelian 1.14x linear) | 2.0, 2.0 |
 | dense | 0.909 | 0.924 | 0.929 | 1.000 | 1.001 | 348, 770, 1170 (1.52x) | 1.75, 2.2 |
 
 No fallback and no inconsistent cells at this size either (widths 3 to 5; 5,901 and 5,533
@@ -279,19 +302,20 @@ distinct shapes for 6,240 and 5,598 couples). The cost ratio stays near the smal
 the exact prior scales like the Gaussian one, linearly in couples and SNPs.
 
 **Recommendation.** Where a pedigree is known (`from_pedigree`, `from_parents`, `from_table`,
-`from_pairs`), `prior='peel'` is more accurate and better calibrated than the Gaussian prior in
+`from_pairs`), `prior='mendelian'` is more accurate and better calibrated than the linear prior in
 every population and class measured, needs no $\kappa$, and costs 1.1x to 1.7x the Gaussian
 prior's time (2.6x to 3.8x snipar with backup) with the same memory. Drawbacks: it needs an
 explicit pedigree (no moment tables or ensembles); a couple whose subpedigree is wider than
 `max_width` keeps the Gaussian prior (none on these populations at the default `degree`);
 there is no genotyping-error model (Mendelian-inconsistent cells get Hardy-Weinberg, none in
 simulation, but real data have errors); and the per-couple Python loop is the cost driver in
-dense pedigrees. The user made `peel` the default on 2026-12-07 (`prior='auto'`: exact peeling whenever an
-explicit pedigree is given, the Gaussian prior for moment tables and ensembles); `best` inherits it.
+dense pedigrees. The user made it the default on 2026-12-07 (`prior='auto'`: the exact Mendelian prior whenever
+an explicit pedigree is given, the linear prior for moment tables and ensembles); `best` inherits
+it, and D-0112 made `snipar_rel` with this prior the default imputation.
 
 
 ## Code
 
-`falconer/fam_impute/methods/snipar_lin.py` (`SniparLin.prepare`, `_prior`, `impute_block`);
+`falconer/fam_impute/methods/snipar_rel.py` (`SniparRel.prepare`, `_prior`, `impute_block`);
 `_messages.py` (the prior), `_snipar_lik.py` (the posterior), `methods/snipar.py` (the core
-call, coverage, IBD). Tests: `tests/api/test_fam_impute_snipar_lin.py`.
+call, coverage, IBD). Tests: `tests/api/test_fam_impute_snipar_rel.py`.

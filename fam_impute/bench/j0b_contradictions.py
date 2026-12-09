@@ -818,7 +818,7 @@ def cmd_report(a):
         print(line)
 
 
-# ---- snipar_lin on called IBD (J-0's populations and arms) ---------------------------------------
+# ---- snipar_rel on called IBD (J-0's populations and arms) ---------------------------------------
 
 def site_states(C, pairs, imp, names):
     """TrueIBD-style arrays (row1, row2, chrom, start_bp, end_bp, state) of the cohort-row pairs
@@ -846,7 +846,7 @@ def site_states(C, pairs, imp, names):
 
 
 def cmd_snipar(a):
-    """snipar_lin (prior='peel') on J-0's true pedigree with the IBD of its sib-candidate pairs
+    """snipar_rel (prior='mendelian') on J-0's true pedigree with the IBD of its sib-candidate pairs
     from called segments, against the exact IBD (J-0's `imp.pkl`), plus snipar's own inferred
     IBD ('infer'); glaive takes no segments.  MSE / Var(T) of the parental sum."""
     import j0_headroom as J0
@@ -893,15 +893,15 @@ def cmd_snipar(a):
         log('  %s: %d probands, %.0f s' % (key, rows.size, time.time() - t1))
         return ps
     arms['uaf'] = run('uaf_pop')
-    arms['exact (J-0)'] = run('snipar_lin:prior=peel', ibd=imp['ibd'])
+    arms['exact (J-0)'] = run('snipar_rel:prior=mendelian', ibd=imp['ibd'])
     for cn in a.calls.split(','):
         if cn == 'infer':
-            arms['infer'] = run('snipar_lin:prior=peel', ibd='infer')
+            arms['infer'] = run('snipar_rel:prior=mendelian', ibd='infer')
             continue
         C, _ = call(T, CALLS[cn], sorted({x for k in keys for x in k}), maps, a.seed, 'snipar',
                     cn, False, false_pairs=keys)
         C.pop('_switches', None)
-        arms[cn] = run('snipar_lin:prior=peel', ibd=site_states(C, pairs, imp, names))
+        arms[cn] = run('snipar_rel:prior=mendelian', ibd=site_states(C, pairs, imp, names))
     ok = np.ones(probands.size, bool)
     errs = {}
     for name, ps in arms.items():

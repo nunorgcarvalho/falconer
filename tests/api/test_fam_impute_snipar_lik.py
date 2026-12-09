@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""falconer.fam_impute `_snipar_lik` (task HB-1 of snipar_lin): snipar's pair likelihoods over
+"""falconer.fam_impute `_snipar_lik` (task HB-1 of snipar_rel): snipar's pair likelihoods over
 ordered parental genotypes and the posterior under any prior.
 
 Checks (design notes/fam_impute/hybrid_design.md, section 8, row HB-1):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HB-4 tables: snipar_lin and the allele-level `best` against snipar, glaive and
+"""HB-4 tables: snipar_rel and the allele-level `best` against snipar, glaive and
 `best_proband`, from the rows files of `vs_popstatgensim.py run` (task HB-4; simulated data
 only).  Prints markdown tables (means over seeds; the seed count in brackets where it varies).
 
@@ -12,7 +12,7 @@ import os
 import numpy as np
 import pandas as pd
 
-MAIN = ['uaf_pop', 'glaive', 'snipar[backup]', 'snipar_lin', 'best_proband', 'best']
+MAIN = ['uaf_pop', 'glaive', 'snipar[backup]', 'snipar_rel', 'best_proband', 'best']
 NUC = ('parent', 'sibs2+', 'sib1')
 SIDE = ('2gp', 'gp', '2aunt', 'aunt', 'cousin', 'other', 'none')
 
@@ -174,9 +174,9 @@ def main():
 
     # 3. per relative class: predicted vs realized removal, calibration (pooled over pops)
     for pp_, lab in ((None, 'all populations'), (['rm'], 'rm only')):
-        section('snipar_lin against snipar (with backup) by relative class, %s' % lab)
+        section('snipar_rel against snipar (with backup) by relative class, %s' % lab)
         rel = sorted(set(base.cls[base.cls.str.startswith('rel:')]) - {'rel:all|none'})
-        P = pooled_mse(base, ['snipar[backup]', 'snipar_lin', 'glaive'], rel, pops=pp_)
+        P = pooled_mse(base, ['snipar[backup]', 'snipar_rel', 'glaive'], rel, pops=pp_)
         cl = val(base, method='classes')
         if pp_ is not None:
             cl = cl[cl['pop'].isin(pp_)]
@@ -185,16 +185,16 @@ def main():
         rows = []
         for g in rel:
             try:
-                ms, ml = P.loc[('snipar[backup]', g), 'mse'], P.loc[('snipar_lin', g), 'mse']
+                ms, ml = P.loc[('snipar[backup]', g), 'mse'], P.loc[('snipar_rel', g), 'mse']
             except KeyError:
                 continue
             gl = P['mse'].get(('glaive', g), np.nan)
-            rows.append(dict(cls=g[4:], n=P.loc[('snipar_lin', g), 'n'], R2=r2m.get(g, np.nan),
+            rows.append(dict(cls=g[4:], n=P.loc[('snipar_rel', g), 'n'], R2=r2m.get(g, np.nan),
                              theta_snipar=1 - 2 * ms, theta_glaive=1 - 2 * gl,
                              theta_lin=1 - 2 * ml, removed=1 - ml / ms,
                              predicted=pred.get(g, np.nan),
-                             ratio_lin=P.loc[('snipar_lin', g), 'pcov_realized']
-                             / P.loc[('snipar_lin', g), 'pcov_reported'],
+                             ratio_lin=P.loc[('snipar_rel', g), 'pcov_realized']
+                             / P.loc[('snipar_rel', g), 'pcov_reported'],
                              ratio_snipar=P.loc[('snipar[backup]', g), 'pcov_realized']
                              / P.loc[('snipar[backup]', g), 'pcov_reported']))
         t = pd.DataFrame(rows).set_index('cls')
@@ -203,7 +203,7 @@ def main():
     # 4. best vs best_proband
     section('best (allele-level) against best_proband (proband-level), all probands')
     mets = ['theta_mse', 'theta_perp_realized', 'r2', 'pcov_ratio', 'slope']
-    s = val(base, method=['best', 'best_proband', 'snipar_lin', 'snipar[backup]'], cls='all')
+    s = val(base, method=['best', 'best_proband', 'snipar_rel', 'snipar[backup]'], cls='all')
     t = s[s.metric.isin(mets)].pivot_table(index=['pop', 'method'], columns='metric',
                                            values='value', aggfunc='mean')
     print(md(t[[m for m in mets if m in t.columns]]))
@@ -234,12 +234,12 @@ def main():
     print(md(t[[m for m in mets if m in t.columns]]))
 
     # 7. kappa
-    ks = sorted(m for m in base.method.unique() if m.startswith('snipar_lin[k'))
+    ks = sorted(m for m in base.method.unique() if m.startswith('snipar_rel[k'))
     if ks:
         section('kappa: realized over reported posterior variance (pcov) and theta, by '
                 'relative class, pooled over populations')
-        kap = {'snipar_lin': 0.8}
-        kap.update({m: float(m[len('snipar_lin[k'):-1]) for m in ks})
+        kap = {'snipar_rel': 0.8}
+        kap.update({m: float(m[len('snipar_rel[k'):-1]) for m in ks})
         rel = ['rel:all|any'] + ['rel:%s|any' % n for n in NUC] + sorted(
             g for g in set(base.cls) if g.startswith('rel:') and not g.endswith('|any')
             and not g.endswith('none') and not g.startswith('rel:all'))
@@ -252,7 +252,7 @@ def main():
             print('\n%s:' % met)
             t = r.pivot_table(index='cls', columns='kappa', values=met)
             t = t.loc[[g for g in rel if g in t.index]]
-            t.insert(0, 'n', r[r.method == 'snipar_lin'].set_index('cls').n.reindex(t.index))
+            t.insert(0, 'n', r[r.method == 'snipar_rel'].set_index('cls').n.reindex(t.index))
             print(md(t))
         for pop in pops:
             P = pooled_mse(base, list(kap), ['rel:all|any'], pops=[pop])
@@ -267,19 +267,19 @@ def main():
     # 8. missing calls
     mv = df[df.variant.str.startswith('miss')]
     if not mv.empty:
-        section('Missing calls: snipar_lin with missing=exact (default) against fill')
+        section('Missing calls: snipar_rel with missing=exact (default) against fill')
         mets = ['theta_mse', 'pcov_ratio', 'pcov_ratio_covered', 'snp_coverage', 'seconds']
-        s = mv[mv.method.isin(['snipar[backup]', 'snipar_lin', 'snipar_lin[fill]', 'glaive',
+        s = mv[mv.method.isin(['snipar[backup]', 'snipar_rel', 'snipar_rel[fill]', 'glaive',
                                'best', 'best_proband']) & (mv.cls == 'all')]
-        s = pd.concat([s, val(base, pop='rm', cls='all', method=['snipar_lin', 'snipar[backup]'])])
+        s = pd.concat([s, val(base, pop='rm', cls='all', method=['snipar_rel', 'snipar[backup]'])])
         t = s[s.metric.isin(mets)].pivot_table(index=['variant', 'method'], columns='metric',
                                                values='value', aggfunc='mean')
         print(md(t[[m for m in mets if m in t.columns]]))
 
     # 9. phased, inferred IBD
     section('Phased input and inferred IBD (snipar\'s HMM), all snipar-covered probands')
-    ms = ['snipar[backup]', 'snipar_lin', 'snipar[phased]', 'snipar_lin[phased]',
-          'snipar[infer]', 'snipar_lin[infer]']
+    ms = ['snipar[backup]', 'snipar_rel', 'snipar[phased]', 'snipar_rel[phased]',
+          'snipar[infer]', 'snipar_rel[infer]']
     s = val(base, method=ms, cls=['rel:all|any', 'rel:all|none'])
     s = s[s.metric.isin(['theta_mse', 'pcov_ratio'])]
     t = s.pivot_table(index=['pop', 'method'], columns=['cls', 'metric'], values='value',
@@ -300,9 +300,9 @@ def main():
     s = val(df, cls='all', metric='seconds')
     t = s.pivot_table(index=['size', 'pop', 'variant'], columns='method', values='value',
                       aggfunc='mean')
-    cols = [m for m in ['glaive', 'snipar', 'snipar[backup]', 'snipar_lin', 'snipar_lin[fill]',
-                        'snipar[phased]', 'snipar_lin[phased]', 'snipar[infer]',
-                        'snipar_lin[infer]', 'best_proband', 'best'] if m in t.columns]
+    cols = [m for m in ['glaive', 'snipar', 'snipar[backup]', 'snipar_rel', 'snipar_rel[fill]',
+                        'snipar[phased]', 'snipar_rel[phased]', 'snipar[infer]',
+                        'snipar_rel[infer]', 'best_proband', 'best'] if m in t.columns]
     print(md(t[cols], '%.1f'))
     s = val(df, cls='all', metric='peak_extra_bytes')
     t = s.pivot_table(index=['size', 'pop'], columns='method', values='value', aggfunc='max')
@@ -310,7 +310,7 @@ def main():
     print(md(t[[c for c in cols if c in t.columns]] / 2 ** 30, '%.2f'))
     dg = val(base, metric='mismatch_cells')
     if not dg.empty:
-        print('\nsnipar_lin cells differing from the core where a couple has no relatives '
+        print('\nsnipar_rel cells differing from the core where a couple has no relatives '
               '(should be 0): max %g' % dg.value.max())
 
 

@@ -11,7 +11,7 @@ Checks:
   * snipar without pcov: expected theta_perp from the theory, equal to the posterior for a
     lone child of a genotyped parent (no IBD involved) and close to it on average otherwise;
     snipar's mean weight is 1 - theta;
-  * snipar_lin: families without relatives are all nuclear; families with relatives get a
+  * snipar_rel: families without relatives are all nuclear; families with relatives get a
     positive relatives' share and a lower mean weight than snipar's;
   * the branch probabilities of snipar's pair selection; the mean model column in a PC run.
 Simulated data only.
@@ -149,13 +149,13 @@ def test_snipar_expected_accuracy():
 
 
 @needs_fork
-def test_snipar_lin_relatives_share():
-    import test_fam_impute_snipar_lin as tl
+def test_snipar_rel_relatives_share():
+    import test_fam_impute_snipar_rel as tl
     configs = ((2, False, 'aunt', 'aunt'), (2, False, 'none', 'none'), (1, True, 'gp', 'none'))
     d = tl.simulate_clans(seed=4, m=600, configs=configs, n_per=20)
     kw = dict(targets=d['kids'], ibd=ts.seg_arrays(d['segs']), pos=d['pos'], chrom=d['chrom'],
               cm=d['cm'])
-    lin = fi.impute(d['G'], d['graph'], 'snipar_lin:prior=gauss', **kw).frame()
+    lin = fi.impute(d['G'], d['graph'], 'snipar_rel:prior=linear', **kw).frame()
     sn = fi.impute(d['G'], d['graph'], 'snipar', **kw).frame()
     cfg = d['cfg'][lin.row]
     none = cfg == 1
@@ -168,7 +168,7 @@ def test_snipar_lin_relatives_share():
         assert lin.mean_weight[s].mean() < sn.mean_weight[s].mean()
     assert lin.tp_deg2.isna().all()
     # without pcov: the expected values, close to the posterior's per configuration
-    ex = fi.impute(d['G'], d['graph'], 'snipar_lin:prior=gauss,pcov=false', **kw).frame()
+    ex = fi.impute(d['G'], d['graph'], 'snipar_rel:prior=linear,pcov=false', **kw).frame()
     assert (ex.theta_perp_from == 'expected').all()
     for c in range(3):
         s = cfg == c

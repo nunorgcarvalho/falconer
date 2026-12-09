@@ -941,7 +941,12 @@ class _Runner:
         msgL, lsL = self.backward(k0, liveL, opsL, -1)
         w0 = pi * e0 * msgR[k0] * msgL[k0]
         z0 = w0.sum()
-        log_z = np.log(z0) + lsR + lsL if z0 > 0 else -np.inf
+        if not z0 > 0:
+            # a zero normalizer (every state of the root has zero weight once the branches'
+            # messages are applied): no posterior exists, restarting cannot help; never 'ok'
+            # with log Z = -inf and NaN posteriors
+            raise ChainError('zero normalizer: the observation has probability zero')
+        log_z = np.log(z0) + lsR + lsL
         # log Z given the constant bits: the root's states split by their values
         lzc = {}
         if self.const:

@@ -20,6 +20,9 @@ is label $h$, label 0 being "haplotype 1"):
     haplotype $x$ (distinct haplotypes of $b$, or segments when $b$'s are unknown);
   * neither: the IBD count, the largest one-to-one matching of the active haplotype pairs for
     phased segments, or the sum of `ibd_type` (1 or 2) for unphased ones, at most 2.
+A point where no pair's code changes is not a transition: the intervals on both sides are
+merged (`build_track`), else the chain would need exactly one event there (a crossover or label
+switch that does not change the observation), restart, and change log Z.
 Segment ends within `edge_cm` (default 0.001 cM) of the chromosome's ends are moved to them:
 segment callers report a segment as far as the first or last marker, and the map may run a
 little beyond, which would leave a sliver where nobody shares, which no pedigree with a
@@ -218,6 +221,22 @@ def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2, edge_cm=1e
         codes[:, p] = _codes_for_pair(int(sp.pair_kind[p]), s, e, ha, hb, ty, mids)
         nact += ((s[:, None] <= mids[None, :]) & (mids[None, :] < e[:, None])).sum(axis=0)
     codes[:, free] = -1
+    # a point between two intervals with equal codes is no transition (a segment split in two
+    # abutting pieces, a phase split, a haplotype switch of a pair whose bit is not tracked):
+    # merge them, or the chain would force exactly one event there
+    if J > 1:
+        same = (kind == POINT) & (codes[:-1] == codes[1:]).all(axis=1)
+        if same.any():
+            first = np.r_[True, ~same]                      # intervals that start a merged one
+            gid = np.cumsum(first) - 1
+            G = int(gid[-1]) + 1
+            fi = np.flatnonzero(first)
+            la = np.r_[fi[1:] - 1, J - 1]
+            na = np.zeros(G, np.int64)
+            np.maximum.at(na, gid, nact)
+            kk = ~same                                      # transitions that remain
+            st, en, codes, nact = st[fi], en[la], codes[fi], na
+            kind, lo, hi, km = kind[kk], lo[kk], hi[kk], km[kk]
     return Track(chrom, L, st, en, codes, kind, lo, hi, km, nact, float(tol_cm))
 
 

@@ -71,7 +71,7 @@ class ChromTrace:
     discarded       mass pruned by the chain (sum over steps of the normalized mass dropped)
     pos, interval, interval_start, interval_end   (K,) the sites
     configs         per site: (configuration keys list index array, weights)
-    keys            list of configuration keys (frozenset of classes; module notes)
+    keys            list of configuration keys (sorted tuple of classes; module notes)
     label_post      {person id: (K,) P(haplotype 1 maternal)}
     side_coded      ids of labeled people with a free label here (dropped from the chain):
                     configurations name their alleles by side (labels 2, 3)
@@ -199,7 +199,9 @@ class CoupleTrace:
 
 
 def _config_key(part, cp, ids, tids, side_coded=()):
-    """A configuration key in person ids: frozenset of classes, each a sorted tuple of members
+    """A configuration key in person ids: sorted tuple of classes (a tuple, not a frozenset: two
+    classes with the same members, as when both alleles of an unlabeled person are shared with
+    nobody, stay as two entries), each a sorted tuple of members
     ('obs', person id, label) or ('target', person id, -1); label 2 + side for the people in
     `side_coded` (dropped free labels: her graph-maternal (2) or graph-paternal (3) allele;
     her label posterior says which haplotype that is).  A target's two alleles are not
@@ -222,7 +224,7 @@ def _config_key(part, cp, ids, tids, side_coded=()):
             else:
                 mem.append(('target', tids[(code - 2 * no) // 2], -1))
         out.append(tuple(sorted(mem)))
-    return frozenset(out)
+    return tuple(sorted(out))
 
 
 def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unoriented=(),

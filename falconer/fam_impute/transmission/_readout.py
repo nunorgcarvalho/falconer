@@ -51,7 +51,7 @@ sides are known.  The mother and father labels are the graph's (an unoriented co
 orientation posterior is stage B's).
 
 **Interface.**  The readout consumes configurations as stage B reports them
-(`ChromTrace.keys`: a frozenset of classes, each a tuple of members ('obs', person id, label) or
+(`ChromTrace.keys`: a sorted tuple of classes (older frozensets are still read), each a tuple of members ('obs', person id, label) or
 ('target', person id, -1)) with weights per SNP, so any chain that reports configurations at
 that level, the exact one or a lumped one (TM-2b), feeds it.  It needs, per configuration:
 which haplotype (label 0, 1) of each labeled person is in which class, the sides of side-coded

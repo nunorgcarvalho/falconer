@@ -558,10 +558,10 @@ class LumpedRunner(_Runner):
                 break
             add = B[yb > tol / max(1, nb)]
             if not add.size:
-                # the heaviest class and every class tied with it (the tie tolerance of
-                # pruning, `_chain`), so float noise never picks one of near-equal masses
+                # the heaviest class; among classes tied with it (the tie tolerance of
+                # pruning, `_chain`) the first in class order, so float noise never decides
                 ym = float(yb.max())
-                add = B[yb >= ym - (_TIE_RTOL * ym + _TIE_ATOL)]
+                add = B[[int(np.flatnonzero(yb >= ym - (_TIE_RTOL * ym + _TIE_ATOL))[0])]]
             S += [int(c) for c in add.tolist()]
             if len(S) > self.o.closure_cap:
                 raise LimitExceeded('live', 'class closure of %d classes' % len(S))

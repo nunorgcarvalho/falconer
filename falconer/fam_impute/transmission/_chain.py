@@ -56,15 +56,20 @@ turn on that noise; the live sets, the discarded mass's states and the step coun
 same on every CPU.  Pruning is the one such decision of the exact chain (the searches, closures
 and limits are combinatorial).  States the model makes exactly equal in weight (symmetries of
 the pedigree) come out tied up to that noise, and the lightest-first cut used to fall inside
-such a group, dropping an arbitrary part of it.  So the sorted normalized weights are split into
-**tie groups** (a neighbor at most `_TIE_RTOL` times the larger weight plus `_TIE_ATOL` above the
-previous one joins its group), and only whole groups are dropped: the lightest groups whose
-cumulative weight is at most `prune`.  A group across the cut is kept whole, so it keeps a
-symmetry intact; the result changes only where the plain cut fell inside a tie group.  The
-tolerances sit about 20 times above the noise measured between Xeon E5-2683 v4 and Xeon 8468
-nodes (at most about 1e-16 absolute on weights below 1e-6) and far below the gaps between
-weights that differ for a reason.  The lumped chain's finite-state projection uses the same
-tolerance when it adds the heaviest absorbing class.
+such a group, dropping the part that the noise happened to sort first.  So the sorted normalized
+weights are split into **tie groups** (a neighbor at most `_TIE_RTOL` times the larger weight
+plus `_TIE_ATOL` above the previous one joins its group), and inside a group the states are
+ordered by index, which is their state key (live sets are sorted), not by weight; the cut is
+then the usual one, the lightest states in that order whose cumulative weight is at most
+`prune`.  Bit-equal ties were already ordered by index, so the result changes only where the
+cut fell inside a group of weights tied up to noise but not bit-equal.  The tolerances sit
+about 10 to 20 times above the noise measured between Xeon E5-2683 v4 and Xeon 8468 nodes (at
+most about 1e-16 absolute on weights below 1e-6, 2e-15 near 1) and below the gaps between
+weights that differ for a reason.  The cumulative weight at the cut was never within 1e-4
+(relative) of `prune` on the phase-B benches, so the threshold itself needs no tolerance.  The
+lumped chain's finite-state projection breaks ties the same way when it adds the heaviest
+absorbing class.  (Decisions with `prune=0`, which keep the states of positive weight, are not
+made robust: there a weight that is zero up to noise can survive on one CPU only.)
 
 **Impossible intervals** (an observation no state matches) cannot be restarted into; they are
 dropped from the track (`run_chain`).  They are found by **probes**, a search for one state of
@@ -848,13 +853,12 @@ class _Runner:
                 float(a[a <= 0].sum()) if a.size > 1 else 0.0
         o = np.argsort(a, kind='stable')
         s = a[o]
-        c = np.cumsum(s)
         # tie groups (module notes, "CPU-robust pruning"): sorted neighbors closer than the
-        # tie tolerance are one group, dropped or kept whole; ends = last index of each group
-        brk = np.diff(s) > _TIE_RTOL * s[1:] + _TIE_ATOL
-        ends = np.r_[np.flatnonzero(brk), s.size - 1]
-        ng = int(np.searchsorted(c[ends], self.o.prune, side='right'))
-        nd = int(ends[ng - 1]) + 1 if ng > 0 else 0
+        # tie tolerance are one group; inside a group the states go in index (state key) order
+        grp = np.r_[0, np.cumsum(np.diff(s) > _TIE_RTOL * s[1:] + _TIE_ATOL)]
+        o = o[np.lexsort((o, grp))]
+        c = np.cumsum(a[o])
+        nd = int(np.searchsorted(c, self.o.prune, side='right'))
         nd = min(nd, a.size - 1)
         keep = np.sort(o[nd:])
         return keep, float(c[nd - 1]) if nd > 0 else 0.0

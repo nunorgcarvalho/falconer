@@ -109,10 +109,16 @@ then $b$ is no longer purely direct.  `min_segregation` (off by default) is a di
 leaves out the probands' PCs with less than that share of their variance left after regressing
 them on the parental PCs (`within_family_share`).
 
-**Fit the PCA without the probands.**  The segregation argument needs PC weights that do not
-depend on the probands' own transmissions, so fit the components on rows that are neither
-probands nor descendants of probands (`falconer.pca.pca(..., individuals=rows)`), then project
-the probands and the parental sums alike (parents and siblings in the fit set are fine).  A
+**Fit the PCA without the probands** (decision D-0105).  The segregation argument needs PC
+weights that do not depend on the probands' own transmissions, so fit the components on rows
+that are neither probands nor descendants of probands, then project the probands and the
+parental sums alike (parents and siblings in the fit set are fine).  `proband_pcs(geno, fam,
+probands, k)` does this by default (the fit set is `pc_fit_rows`: the unrelated rows less the
+probands and their descendants; `exclude_probands=False` keeps the earlier behavior), and
+`parental_pcs(result.pca, sums)` scores the parents on the same axes.  A segregation variance
+estimated from siblings must likewise use only sibs neither in the fit set nor with a
+descendant in it: `segregation_var_sibs(pcs, sibship_labels(fam, rows),
+usable=segregation_rows(fam, fit_rows)[rows])`.  A
 proband inside the fit set gets an in-sample score, inflated against its projected parents: from
 $Ku = \lambda u$ its score is about $1/(1 - K_{ii}/\lambda_k)$ times what the others' fit would
 give it, a large factor on the weak PCs near the noise bulk and a tiny one on strong ancestry
@@ -158,7 +164,8 @@ import numpy as np
 from .results import Result
 
 __all__ = ['RDRResult', 'fit', 'fixed_effect_variance', 'parental_pcs', 'within_family_share',
-           'fit_streaming', 'operators', 'RDROperators']
+           'fit_streaming', 'operators', 'RDROperators', 'pc_fit_rows', 'proband_pcs',
+           'ProbandPCs', 'segregation_rows', 'sibship_labels', 'segregation_var_sibs']
 
 
 @dataclass
@@ -352,6 +359,153 @@ def parental_pcs(pca_result, parental_sum):
     replaced by the mean as `project` does by default."""
     S = np.asarray(parental_sum, dtype=np.float64)
     return pca_result.project(S / 2.0, negative_missing=False)
+
+
+def pc_fit_rows(fam, probands, n_rows=None, *, max_degree=3, exclude_probands=True):
+    """Genotype rows to fit the PCA of a within-family PC analysis on (decision D-0105): the
+    unrelated rows of `fam` (`falconer.fam_impute.unrelated_rows`, greedy, unrelated beyond
+    degree `max_degree`), less the `probands` and their descendants (`excluded_rows`), whose
+    genotypes hold the probands' own transmissions.  Parents and siblings may stay.
+    `exclude_probands=False` gives the plain unrelated set (the behavior before D-0105).
+    `n_rows` defaults to `fam.n_rows` (rows past it count as outside the graph)."""
+    from .fam_impute._pcfreq import unrelated_rows
+    n_rows = fam.n_rows if n_rows is None else int(n_rows)
+    probands = np.asarray(probands, dtype=np.int64).reshape(-1)
+    return unrelated_rows(fam, n_rows, max_degree, exclude=probands if exclude_probands else None)
+
+
+def segregation_rows(fam, fit_rows, n_rows=None):
+    """(n_rows,) bool: genotype rows whose PC scores segregate as Mendel says given the parents,
+    for the PCs fitted on `fit_rows`: rows neither in the fit set nor with a descendant in it
+    (`falconer.fam_impute._pcfreq.in_sample_nodes`).  Rows outside the graph are usable unless
+    they are in the fit set."""
+    from .fam_impute._pcfreq import in_sample_nodes
+    n_rows = fam.n_rows if n_rows is None else int(n_rows)
+    fit_rows = np.asarray(fit_rows, dtype=np.int64).reshape(-1)
+    out = np.ones(n_rows, dtype=bool)
+    out[fit_rows] = False
+    bad = in_sample_nodes(fam, fit_rows)
+    m = min(n_rows, fam.n_rows)
+    node = fam.row_node[:m]
+    out[:m] &= ~((node >= 0) & bad[np.maximum(node, 0)])
+    return out
+
+
+def sibship_labels(fam, rows):
+    """(len(rows),) int64 full-sibship label of each genotype row (its parents' couple in
+    `fam`, -1 when a parent is unknown or the row is not in the graph), for
+    `segregation_var_sibs`."""
+    rows = np.asarray(rows, dtype=np.int64).reshape(-1)
+    out = np.full(rows.size, -1, dtype=np.int64)
+    ok = rows < fam.n_rows
+    if ok.any():
+        out[ok] = fam.parents_of(rows[ok]).couple
+    return out
+
+
+def segregation_var_sibs(pcs, sibships, usable=None):
+    """(V, df): the mean segregation covariance E[Var(D | parents)] of the PCs, D = C - P, from
+    full sibs: the pooled within-sibship covariance of their PC scores `pcs` (n, l) (sibs share
+    P, so the within-sibship deviations are those of D; for a pair it is
+    (C_1 - C_2)(C_1 - C_2)' / 2).  `sibships` (n,) labels (-1: none; `sibship_labels`);
+    `usable` (n,) bool, the rows that may enter (decision D-0105: pass `segregation_rows(fam,
+    fit_rows)[rows]`, the sibs neither in the PC fit set nor with a descendant in it; an
+    in-sample score inflates the estimate along weak PCs).  df = the pooled degrees of freedom
+    (sum over sibships of usable members - 1); V is NaN when df = 0.  Not used by `fit` yet
+    (the Mendelian correction of decision D-0085 will call it)."""
+    C = np.asarray(pcs, dtype=np.float64)
+    C = C[:, None] if C.ndim == 1 else C
+    lab = np.asarray(sibships, dtype=np.int64).reshape(-1)
+    if lab.size != C.shape[0]:
+        raise ValueError('sibships must have one entry per row of pcs')
+    keep = lab >= 0
+    if usable is not None:
+        u = np.asarray(usable, dtype=bool).reshape(-1)
+        if u.size != C.shape[0]:
+            raise ValueError('usable must have one entry per row of pcs')
+        keep &= u
+    l = C.shape[1]
+    idx = np.flatnonzero(keep)
+    if not idx.size:
+        return np.full((l, l), np.nan), 0
+    _, inv, cnt = np.unique(lab[idx], return_inverse=True, return_counts=True)
+    inv = inv.ravel()
+    sums = np.zeros((cnt.size, l))
+    np.add.at(sums, inv, C[idx])
+    dev = C[idx] - sums[inv] / cnt[inv][:, None]
+    df = int((cnt - 1).sum())
+    if df == 0:
+        return np.full((l, l), np.nan), 0
+    return dev.T @ dev / df, df
+
+
+@dataclass
+class ProbandPCs:
+    """PCs for a within-family PC analysis (`proband_pcs`).
+
+    pca        the falconer.pca.PCAResult (fit on `fit_rows`); `parental_pcs(pca, sums)` gives
+               the parents' scores on the same axes
+    scores     (len(rows), k) projected scores of `rows` (the probands by default)
+    rows       the genotype rows scored
+    fit_rows   the rows the PCA was fitted on
+    n_excluded genotype rows left out of the fit set as probands or their descendants
+    exclude_probands  whether the probands were left out (D-0105 default) or not
+    """
+    pca: object
+    scores: np.ndarray
+    rows: np.ndarray
+    fit_rows: np.ndarray
+    n_excluded: int
+    exclude_probands: bool
+
+
+def proband_pcs(geno, fam, probands, k=10, *, rows=None, exclude_probands=True, fit_rows=None,
+                max_degree=3, method='auto', seed=0, n_threads=1, log=None):
+    """The probands' PCs for `fit(..., direct_pcs=...)` (decision D-0105): the PCA is fitted on
+    `pc_fit_rows(fam, probands)` (unrelated rows that are neither probands nor their
+    descendants) and every row in `rows` (default the probands) is projected onto it with the
+    fit's own frequencies and loadings, so probands and parents (`parental_pcs(result.pca,
+    sums)`) are scored the same way and C - P is the segregation term.  See the module
+    docstring, "Fit the PCA without the probands".
+
+    geno        genotypes in any falconer form (an (n, m) array, a (packed, n) tuple, a Bed)
+    fam         the FamilyGraph of the genotype rows
+    probands    genotype rows of the probands
+    exclude_probands  False: fit on the plain unrelated set, probands included (the behavior
+                before D-0105; the probands in it then get in-sample scores)
+    fit_rows    an explicit fit set instead (e.g. a reference panel's rows); `exclude_probands`
+                is then only checked: a ValueError if it is True and the set holds a proband or
+                a descendant of one
+    Returns a `ProbandPCs`."""
+    from . import pca as _pca
+    from .fam_impute._pcfreq import _Projector, _as_geno, _raw_geno, excluded_rows
+    src = _as_geno(geno)
+    n_rows = src.n
+    probands = np.asarray(probands, dtype=np.int64).reshape(-1)
+    if probands.size and (probands.min() < 0 or probands.max() >= n_rows):
+        raise ValueError('probands: rows out of range [0, %d)' % n_rows)
+    ex = excluded_rows(fam, probands, n_rows)
+    if fit_rows is None:
+        fit = pc_fit_rows(fam, probands, n_rows, max_degree=max_degree,
+                          exclude_probands=exclude_probands)
+    else:
+        fit = np.unique(np.asarray(fit_rows, dtype=np.int64).reshape(-1))
+        if exclude_probands and ex[fit].any():
+            raise ValueError('fit_rows holds %d probands or descendants of probands; pass '
+                             'exclude_probands=False to allow it' % int(ex[fit].sum()))
+    if fit.size <= k:
+        raise ValueError('the PC fit set has %d rows, too few for %d PCs' % (fit.size, k))
+    res = _pca.pca(_raw_geno(src), k=k, method=method, individuals=fit, seed=seed,
+                   n_threads=n_threads, log=log)
+    rows = probands if rows is None else np.asarray(rows, dtype=np.int64).reshape(-1)
+    sc = _Projector(res).project(src, rows, int(n_threads) if n_threads else 1)
+    if log:
+        log('proband PCs: %d PCs fitted on %d rows (%s), %d rows projected'
+            % (k, fit.size, 'probands and their descendants left out' if exclude_probands
+               else 'probands allowed', rows.size))
+    return ProbandPCs(pca=res, scores=sc, rows=rows, fit_rows=fit,
+                      n_excluded=int(ex.sum()) if exclude_probands else 0,
+                      exclude_probands=bool(exclude_probands))
 
 
 def _dense_grms(G, n_threads):

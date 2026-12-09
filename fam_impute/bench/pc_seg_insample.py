@@ -195,20 +195,48 @@ def main(argv=None):
               ('out, none in', ~pro_in & ~pro_desc_in))
 
     fits = (('default (unrelated rows)', F0),
+            ('default, the fit rows\' scores scaled by (1 - K_ii / value_k), the leave-one-out '
+             'approximation', F0),
             ('held out: the default set less the probands and their descendants', F1),
             ('size control: a random subset of the default set, as large as the held-out one', F3),
             ('held out, related allowed: every genotyped row but the probands and their '
              'descendants', F2))
     say('fit sets: default %d, held out %d, size control %d (%d probands in it), held out with '
         'relatives %d' % (F0.size, F1.size, F3.size, np.isin(F3, R0).sum(), F2.size))
+    def kii(X, pres):
+        """(q,) diagonal of K = Z Z' / m for rows X (dense dosages), the fit's standardization."""
+        p = np.asarray(pres.freq, dtype=np.float64)
+        poly = (np.asarray(pres.n_obs) > 0) & (p > 0) & (p < 1)
+        mu = np.where(poly, 2.0 * p, 0.0)
+        inv = np.where(poly, 1.0 / np.sqrt(2.0 * np.where(poly, p * (1.0 - p), 1.0)), 0.0)
+        out = np.zeros(X.shape[0])
+        for lo_ in range(0, X.shape[1], 4096):
+            Zb = (np.asarray(X[:, lo_:lo_ + 4096], dtype=np.float64) - mu[lo_:lo_ + 4096]) \
+                * inv[lo_:lo_ + 4096]
+            out += (Zb ** 2).sum(1)
+        return out / pres.n_sites
+
+    pres_cache = {}
     for fit_name, F in fits:
+        loo = fit_name.startswith('default, the fit rows')
         if F.size < 2 * k + 50:
             say('\n#### fit: %s: %d rows, too few; skipped' % (fit_name, F.size))
             continue
         t1 = time.time()
-        pres = _pca.pca((packed, n), k=k, individuals=F, seed=0, n_threads=a.threads)
+        key_ = F.tobytes()
+        if key_ not in pres_cache:
+            pres_cache.clear()
+            pres_cache[key_] = _pca.pca((packed, n), k=k, individuals=F, seed=0,
+                                        n_threads=a.threads)
+        pres = pres_cache[key_]
         W = _weights(pres)
         C = pres.project(Xpro)
+        fit_mask = np.zeros(n, dtype=bool)
+        fit_mask[F] = True
+        if loo:
+            vals_ = np.asarray(pres.values, dtype=np.float64)
+            inr = fit_mask[R0]
+            C[inr] *= 1.0 - kii(Xpro[inr], pres)[:, None] / vals_[None, :]
         P = parental_pcs(pres, Spar)
         D = C - P
         unl = np.zeros((R0.size, k))
@@ -248,6 +276,9 @@ def main(argv=None):
         say('\n## D-0085 sources of E[Var(D)] against the realized Var(D) (all probands)')
         if pairs.shape[0]:
             Cs = pres.project(Xsib)
+            if loo:
+                ins = fit_mask[sib_rows]
+                Cs[ins] *= 1.0 - kii(Xsib[ins], pres)[:, None] / vals_[None, :]
             Ps = parental_pcs(pres, Ssib)
             ix = np.searchsorted(sib_rows, pairs)
             dif = Cs[ix[:, 0]] - Cs[ix[:, 1]]

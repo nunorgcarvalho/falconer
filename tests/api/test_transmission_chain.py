@@ -1003,6 +1003,27 @@ def test_zero_normalizer():
     assert np.isfinite(run_chain(spec, tr, ChainOptions()).log_z)
 
 
+def test_prune_ties_cpu_robust():
+    """Pruning orders a tie group (weights equal up to float noise) by index, so a noise-level
+    perturbation, as between CPU types, never changes which states survive; the plain
+    lightest-first cut would keep the lighter of the tied pair."""
+    from types import SimpleNamespace
+    from falconer.fam_impute.transmission._chain import _Runner
+    r = SimpleNamespace(o=SimpleNamespace(prune=1e-6))
+    t = 4e-7                                       # two tied states straddle the cut at 1e-6
+    base = np.array([0.3, t, 3e-7, t, 0.7 - 7e-7 - 2 * t + 3e-7])
+    base /= base.sum()
+    keeps = []
+    for eps in (0.0, 1e-17, -1e-17):
+        a = base.copy()
+        a[1] += eps
+        a[3] -= eps
+        keep, dropped = _Runner._prune(r, a)
+        keeps.append(keep.tolist())
+        assert dropped <= 1e-6
+    assert keeps[0] == keeps[1] == keeps[2] == [0, 3, 4]
+
+
 if __name__ == '__main__':
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith('test_')]
     for name, fn in tests:

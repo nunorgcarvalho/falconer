@@ -62,7 +62,7 @@ import scipy.linalg
 import scipy.sparse as sps
 
 from ._states import LimitExceeded
-from ._chain import _Runner, _Mat, _Dense, _Sparse, _Restart, ChainError
+from ._chain import _Runner, _Mat, _Dense, _Sparse, _Restart, ChainError, _Impossible
 
 __all__ = ['LumpedRunner']
 
@@ -461,7 +461,8 @@ class LumpedRunner(_Runner):
             best = part
         if best is None:
             if all(t[1] == 0 and t[2] is None for t in tried):
-                raise ChainError('no state matches the observation at the start')
+                raise _Impossible('no state matches the observation at the start',
+                                  [t[0] for t in tried])
             raise LimitExceeded('start', 'lumped: ' + str(tried))
         return best[0], self.C.rep_rows(best[1]), tried
 
@@ -667,7 +668,8 @@ class LumpedRunner(_Runner):
         if not S:
             if stopped is not None:
                 raise LimitExceeded('steps', 'lumped restart')
-            raise ChainError('no state matches the observation of interval %d' % j_next)
+            raise _Impossible('no state matches the observation of interval %d' % j_next,
+                              [j_next])
         if len(S) > self.o.max_live:
             raise LimitExceeded('live', 'lumped restart')
         self.restarts += 1

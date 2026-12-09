@@ -44,6 +44,14 @@ _spec.loader.exec_module(tc)
 
 # ---- helpers ------------------------------------------------------------------------------------
 
+def _load_sibling(name, fname):
+    spec = importlib.util.spec_from_file_location(
+        name, os.path.join(os.path.dirname(os.path.abspath(__file__)), fname))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def family(kw, labeled, switch=0.0, unor=False, ratio=1.6, L=150.0):
     P, tg = tc.proto(**kw)
     cp = tc.compiled(P, tg, labeled, unoriented=[tuple(tg)] if unor else ())
@@ -278,6 +286,37 @@ def test_phased_close_to_exact():
         spec = family(kw, True)
         tvs, dl = _compare(spec, range(3), opts)
         assert tvs.mean() < 0.06, (kw, tvs.mean())
+
+
+def test_impossible_intervals_shared_with_the_exact_run():
+    """The lumped chain drops intervals no state matches as the exact chain does (raising the
+    chain's `_Impossible` from its root choice and restarts), and a lumped run on the exact
+    run's `Prepared` starts from the impossible intervals that run found."""
+    sp_tests = _load_sibling('tm2_speedup_tests', 'test_transmission_speedups.py')
+    P, tg = tc.proto(nkids=2, mat='cousin', pat='aunt', lab=True)
+    cp = tc.compiled(P, tg, True)
+    spec = tc.make_spec(cp, L=200.0, switch=0.005)
+    tr = tc.track_from_path(spec.sp, tc.simulate_path(spec, 200.0, np.random.default_rng(5)),
+                            200.0)
+    trc = sp_tests.contradiction_track(spec.sp, tr)
+    o = ChainOptions(prune=0.0)
+    alone = run_chain(spec, trc, o, chain='lumped')
+    assert alone.diagnostics['reruns'] == 1 and len(alone.diagnostics['skipped']) == 2
+    prep = T.prepare_track(spec, trc, o)
+    ex = run_chain(spec, trc, o, prepared=prep)
+    assert ex.diagnostics['reruns'] == 1 and prep.bad.sum() == 2
+    lu = run_chain(spec, trc, o, chain='lumped', prepared=prep)
+    assert lu.diagnostics['reruns'] == 0
+    for d in (lu.diagnostics, alone.diagnostics):
+        assert d['skipped'] == ex.diagnostics['skipped']
+        assert d['skipped_pairs'] == ex.diagnostics['skipped_pairs']
+    assert abs(lu.log_z - alone.log_z) < 1e-10
+    assert all(np.allclose(a, b) for a, b in zip(lu.post, alone.post))
+    try:
+        run_chain(spec, tr, o, prepared=prep)
+        assert False, 'prepared for another track'
+    except ValueError:
+        pass
 
 
 # ---- the wiring ----------------------------------------------------------------------------------

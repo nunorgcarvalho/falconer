@@ -18,6 +18,10 @@ Per couple class (both parents latent, one genotyped) and method: theta = 1 - me
 with err = ((S_hat - S) / 2)^2 / (2 f (1 - f)) (the design's share of the mean parent's
 variance explained), the calibration sum err / sum (Var(S_hat) / 4 / (2 f (1 - f))), and the
 same per parent (margins); per couple-chromosome the readout's time and configurations.
+At sites without a map the margins are snipar_lin's, which has no margin variance, so there the
+per-parent calibration counts the error with variance 0: the '_mapped' figures (calib_mapped,
+calib_mother_mapped, calib_father_mapped, over the n_mapped sites the chain's readout covers)
+are the ones to read for the chain's own calibration.
 The same restricted to the chromosomes where the exact chain reached a limit at cap 3 (group
 '<class>/over_limit': read from the lumped chain of TM-2b, or with --no-lumped from the cap-2
 fallback as before TM-2b; --lump-max-steps sets the lumped chain's budget).
@@ -170,7 +174,7 @@ def run(pop_key, size, seed, preset, n_couples, error, links, budget, lumped=Tru
                 good = np.isfinite(s_hat) & np.isfinite(lp.S[0])
                 for grp in ((cls, 'over_limit'), (cls,)) if over else ((cls,),):
                     _accumulate(acc, grp, meth, s_hat, v_hat, mh, mv, fh, fv, St, gt, sig,
-                                good, gen[M], gen[F])
+                                good, gen[M], gen[F], mapped=~fill)
             rows.append(dict(couple=int(c), chrom=ch, cls=cls, degree=int(r.degree),
                              status=r.status, no_map=nmap, configs=ncfg, sec_b=t_b / len(names),
                              sec_c=t_c, m=int(sel.size), chain=getattr(r, 'chain', 'exact'),
@@ -182,26 +186,41 @@ def run(pop_key, size, seed, preset, n_couples, error, links, budget, lumped=Tru
             n=a['n'], theta=1 - (a['err'] / n) / 0.5,
             calib=a['err'] / a['var'] if a['var'] > 0 else None,
             mse_mother=a['errM'] / n, calib_mother=a['errM'] / a['varM'] if a['varM'] > 0 else None,
-            mse_father=a['errF'] / n, calib_father=a['errF'] / a['varF'] if a['varF'] > 0 else None)
+            mse_father=a['errF'] / n, calib_father=a['errF'] / a['varF'] if a['varF'] > 0 else None,
+            n_mapped=a['n_m'], calib_mapped=a['err_m'] / a['var_m'] if a['var_m'] > 0 else None,
+            calib_mother_mapped=a['errM_m'] / a['varM_m'] if a['varM_m'] > 0 else None,
+            calib_father_mapped=a['errF_m'] / a['varF_m'] if a['varF_m'] > 0 else None)
     return dict(pop=pop_key, size=size, seed=seed, preset=preset, error=error, links=links,
                 lumped=lumped, lump_max_steps=lump_max_steps,
                 couples=len({r['couple'] for r in rows}), summary=out, rows=rows)
 
 
-def _accumulate(acc, grp, meth, s_hat, v_hat, mh, mv, fh, fv, St, gt, sig, good, gen_m, gen_f):
-    a = acc.setdefault((grp, meth), dict(n=0, err=0.0, var=0.0, errM=0.0,
-                                         varM=0.0, errF=0.0, varF=0.0))
+def _accumulate(acc, grp, meth, s_hat, v_hat, mh, mv, fh, fv, St, gt, sig, good, gen_m, gen_f,
+                mapped=None):
+    """Sums over the good sites, and ('_m' keys) over the good sites the chain's readout
+    covers (`mapped`, passed for both methods so they are scored on the same sites)."""
+    a = acc.setdefault((grp, meth), dict(n=0, err=0.0, var=0.0, errM=0.0, varM=0.0, errF=0.0,
+                                         varF=0.0, n_m=0, err_m=0.0, var_m=0.0, errM_m=0.0,
+                                         varM_m=0.0, errF_m=0.0, varF_m=0.0))
+    gm = good & mapped if mapped is not None else np.zeros_like(good)
     e = ((s_hat - St) / 2) ** 2 / sig
+    vs = np.where(np.isfinite(v_hat), v_hat, 0) / 4 / sig
     a['n'] += int(good.sum())
     a['err'] += float(e[good].sum())
-    a['var'] += float((np.where(np.isfinite(v_hat), v_hat, 0) / 4 / sig)[good].sum())
+    a['var'] += float(vs[good].sum())
+    a['n_m'] += int(gm.sum())
+    a['err_m'] += float(e[gm].sum())
+    a['var_m'] += float(vs[gm].sum())
     for side, h, v, tr, g in (('M', mh, mv, gt[0], gen_m), ('F', fh, fv, gt[1], gen_f)):
         if g:
             continue
         em = (h - tr) ** 2 / sig
         a['err' + side] += float(em[good].sum())
+        a['err' + side + '_m'] += float(em[gm].sum())
         if v is not None:
-            a['var' + side] += float((np.where(np.isfinite(v), v, 0) / sig)[good].sum())
+            vv = np.where(np.isfinite(v), v, 0) / sig
+            a['var' + side] += float(vv[good].sum())
+            a['var' + side + '_m'] += float(vv[gm].sum())
 
 
 def report(files):
@@ -218,9 +237,12 @@ def report(files):
                   np.mean([r['degree'] == 2 for r in rows])))
         for k in sorted(d['summary']):
             s = d['summary'][k]
-            print('   %-36s n=%7d theta=%.4f calib=%s  mother mse=%.4f calib=%s' % (
-                k, s['n'], s['theta'], 'na' if s['calib'] is None else '%.3f' % s['calib'],
-                s['mse_mother'], 'na' if s['calib_mother'] is None else '%.3f' % s['calib_mother']))
+            f3 = lambda v: 'na' if v is None else '%.3f' % v
+            print('   %-36s n=%7d theta=%.4f calib=%s  mother mse=%.4f calib=%s  mapped n=%d '
+                  'calib=%s mother=%s father=%s' % (
+                      k, s['n'], s['theta'], f3(s['calib']), s['mse_mother'],
+                      f3(s['calib_mother']), s.get('n_mapped', 0), f3(s.get('calib_mapped')),
+                      f3(s.get('calib_mother_mapped')), f3(s.get('calib_father_mapped'))))
 
 
 def main():

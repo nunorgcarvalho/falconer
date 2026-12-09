@@ -92,7 +92,7 @@ from ._compile import KIND_MEIOSIS, KIND_LINK
 from ._states import LimitExceeded
 from ._track import WINDOW, RESTART
 
-__all__ = ['ChainOptions', 'ChainSpec', 'ChainResult', 'run_chain', 'prepare_track',
+__all__ = ['ChainOptions', 'ChainSpec', 'ChainResult', 'run_chain', 'prepare_track', 'Prepared',
            'two_state_posterior', 'ChainError']
 
 

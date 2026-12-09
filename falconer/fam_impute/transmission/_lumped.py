@@ -24,24 +24,28 @@ of $c$ that event $e$ takes into $c'$:
   * a merged window: the events one at a time, each $(1-p_e)$ stay or $p_e$ move by $f_e$,
     keeping at most `kmax` events, as the exact chain;
   * start and restart weight: $|c|$ times the per-state stationary weight.
-The shares do not depend on the position, so each class is **profiled once per chromosome**:
-its states are enumerated by single events that keep the class (breadth-first, from the
-state that first reached it), up to `lump_enum` states, and every event is applied to every
-state.  This reproduces the prototype's lumped matrix (`descent_sim.Model.lumped_matrix`, in
-continuous time) whenever the class is connected under such moves.  A class with more states
-is **sampled**: `lump_samples` random walkers (propose an event, keep the move when it stays
-in the class: uniform on the class's connected part) started from the enumerated states, and
-the shares are those of the walkers' final states.  Its size then comes from detailed balance
-with profiled neighbors of known size ($|c|\sum_e f_e(c\to c')=|c'|\sum_e f_e(c'\to c)$); with
-none, the enumeration cap is used and `log_z_complete` is False.
+The shares do not depend on the position, so each class is **profiled once per chromosome**.
+Its states are enumerated by the compiler's own depth-first search (`CompiledPedigree._search`)
+on a **joint view** of the compiled pedigree (`joint_view`: the targets also observed, so its
+observed partition is the configuration), with the key bits fixed, up to `lump_enum` states.
+(The states of a class are not connected by single events: two children receiving the same
+allele of a latent mother either way differ in two bits, so moves inside the class cannot
+enumerate it.)  Every event is then applied to every state, or to a uniform sample of
+`lump_samples` states of a larger class.  With the class enumerated whole and every state
+used, this is exactly the prototype's lumped matrix (`descent_sim.Model.lumped_matrix`) in
+continuous time; the tests check it against a brute-force lumping of the full chain.  A class
+with more than `lump_enum` states (its enumeration stopped) has its shares from the states
+found and its size from detailed balance with profiled neighbors of known size
+($|c|\sum_e f_e(c\to c')=|c'|\sum_e f_e(c'\to c)$); with none, the enumeration cap is used
+('guess'), and `log_z_complete` is False whenever a size is not exact.
 
 **Root and restarts.**  An interval's classes are those of up to `lump_seed` states of a
 capped enumeration (`StateSpace.start`) and every class reached from them by single events
 inside the interval's compatible set (the class closure).  The root is the candidate interval
 with the fewest classes.
 
-**What it costs and what it gives.**  A class is profiled with up to `lump_enum` times the
-number of events class evaluations (`lump_max_steps` bounds them per chromosome).  The
+**What it costs and what it gives.**  A class costs one search and up to `lump_samples` times
+the number of events class evaluations (`lump_max_steps` bounds both per chromosome).  The
 posteriors are weights on classes; `ChainResult.live` holds one representative state per class
 (its configuration is the class's) and `ChainResult.bit_mean` the share of the class's states
 with each bit set (label posteriors use it).  The prototype found the lumped chain
@@ -598,7 +602,8 @@ class LumpedRunner(_Runner):
         d = res.diagnostics
         d['lump'] = dict(mode=C.mode, classes=len(C.reps),
                          profiled=sum(1 for p in C.prof if p is not None),
-                         sampled=int(C.n_sampled), max_enum=int(C.max_enum),
+                         sampled=int(C.n_sampled), incomplete=int(C.n_sampled),
+                         max_enum=int(C.max_enum),
                          evaluations=int(C.steps),
                          size_balance=kinds.count('balance'), size_guess=kinds.count('guess'))
         d['log_z_complete'] = kinds.count('guess') == 0 and kinds.count('balance') == 0

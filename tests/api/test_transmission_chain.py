@@ -941,6 +941,68 @@ def test_popstatgensim_truth():
     assert raised
 
 
+def _split_segments(tab, at):
+    """The segments table with every segment crossing `at` split into two abutting pieces."""
+    rows = {k: list(v) for k, v in tab.items()}
+    for i in range(len(tab['start_cm'])):
+        if tab['start_cm'][i] < at < tab['end_cm'][i]:
+            for k in rows:
+                rows[k].append(tab[k][i])
+            rows['end_cm'][i] = at
+            rows['start_cm'][-1] = at
+    return {k: np.array(v) for k, v in rows.items()}
+
+
+def test_equal_code_breakpoints_merged():
+    """A point where no pair's code changes (one segment split into abutting pieces, as at a
+    phase split) is not a transition: `build_track` merges the pieces, so the chain needs no
+    event there, does not restart and gives the same log Z as with the unsplit segments."""
+    for kw in (dict(nkids=2, mat='aunt', pat='aunt'), dict(nkids=2, mat='gp', pat='gp')):
+        P, tg = proto(**kw)
+        cp = compiled(P, tg, False)
+        spec = make_spec(cp, L=200.0)
+        sp = spec.sp
+        pts = simulate_path(spec, 200.0, np.random.default_rng(5))
+        ids = ['p%d' % j for j in range(cp.observed.size)]
+        tab = segments_from_path(sp, ids, pts, 200.0, phased=False)
+        base = build_track(sp, ids, SegmentIndex(tab), '1', 200.0)
+        tab2 = tab
+        for at in (13.0, 71.0, 140.0):
+            tab2 = _split_segments(tab2, at)
+        assert len(tab2['start_cm']) > len(tab['start_cm'])
+        split = build_track(sp, ids, SegmentIndex(tab2), '1', 200.0)
+        assert split.J == base.J and (split.codes == base.codes).all()
+        assert np.allclose(split.start, base.start) and np.allclose(split.end, base.end)
+        r0 = run_chain(spec, base, ChainOptions(prune=0.0))
+        r1 = run_chain(spec, split, ChainOptions(prune=0.0, on_contradiction='fail'))
+        assert r1.diagnostics['restarts'] == 0 and r1.diagnostics['skipped'] == []
+        assert abs(r0.log_z - r1.log_z) < 1e-12 and np.isfinite(r1.log_z)
+
+
+def test_zero_normalizer():
+    """A zero normalizer is an error, never status 'ok' with log Z = -inf and NaN posteriors:
+    the exact and the lumped chains both raise `ChainError`, under either contradiction mode."""
+    P, tg = proto(nkids=2, mat='aunt', pat='aunt')
+    cp = compiled(P, tg, False)
+    spec = make_spec(cp, L=150.0)
+    pts = simulate_path(spec, 150.0, np.random.default_rng(6))
+    tr = track_from_path(spec.sp, pts, 150.0)
+    orig = _Runner.backward
+
+    def zero_backward(self, k0, live, ops, direction):
+        msg, logs = orig(self, k0, live, ops, direction)
+        return {k: np.zeros_like(v) for k, v in msg.items()}, logs
+    _Runner.backward = zero_backward
+    try:
+        for chain in ('exact', 'lumped'):
+            for mode in ('restart', 'fail'):
+                assert raises(ChainError, run_chain, spec, tr,
+                              ChainOptions(on_contradiction=mode), chain=chain), (chain, mode)
+    finally:
+        _Runner.backward = orig
+    assert np.isfinite(run_chain(spec, tr, ChainOptions()).log_z)
+
+
 if __name__ == '__main__':
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith('test_')]
     for name, fn in tests:

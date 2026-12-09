@@ -253,14 +253,14 @@ error (D-0083) or from Mendel's moments (D-0085), and a calibration of $e$ on ma
 benchmarked and dropped: the reported per-SNP error is calibrated but along the ancestry PC it
 is 0.002 to 0.47 of the actual error variance, and both corrections added leaks where the plain fit had none.
 
-**The within-family option (`within_family`, the within_n estimator; opt-in).** For imputation
-that may miss ancestry (pooled frequencies, sparse pedigrees), `rdr.fit(..., within_family=wf)`
+**The within-family option (`pc_within_family`, the within_n estimator; opt-in).** For imputation
+that may miss ancestry (pooled frequencies, sparse pedigrees), `rdr.fit(..., pc_within_family=wf)`
 takes the direct PC effects from exact within-family variation only:
 
     pp = rdr.proband_pcs(geno, fam, rows, k)                   # PCA without probands (D-0105)
     P = rdr.parental_pcs(pp.pca, par_sum)                      # parental PCs on the same axes
-    wf = rdr.within_family_units(fam, rows, exact=(tau2 == 0), fit_rows=pp)
-    fit = rdr.fit(G, y, P, direct_pcs=pp.scores, within_family=wf)
+    wf = rdr.pc_within_family_units(fam, rows, exact=(tau2 == 0), fit_rows=pp)
+    fit = rdr.fit(G, y, P, direct_pcs=pp.scores, pc_within_family=wf)
 
 Per proband, $D_w=C-\hat P$ if both its parents are genotyped (exact parental PCs), $D_w=C-\bar
 C_s$ (the deviation from its sibship's mean) if it is in a sibship of at least two such probands
@@ -271,7 +271,7 @@ and the parental one $a$ is $\hat P$'s less $b$; the parts of the PC variance (`
 `pc_var`, `pc_seg_*`) then use Mendel's moments, $\mathrm{Var}(P)=\mathrm{Cov}(P,C)=
 \mathrm{Var}(C)-V_D$, with the segregation variance $V_D$ pooled from the sibship deviations and
 the exact probands' $DD'$. Following D-0105, only rows neither in the PC fit set nor with a
-descendant in it count as units (`within_family_units(..., fit_rows=)`; with `proband_pcs` every
+descendant in it count as units (`pc_within_family_units(..., fit_rows=)`; with `proband_pcs` every
 proband qualifies). The standard errors are those of the mapped coefficients plus the sampling
 variance of $V_D$. With fewer than `min_units` (default 20) degrees of freedom behind $V_D$
 (exact probands plus sibship members less one per sibship), `fit` raises an error instead of
@@ -289,5 +289,5 @@ sib pairs in the dense populations, 15-34 trios and about 430 pairs in the spars
 `falconer/fam_impute/_result.py` (`RDR_MIN_THETA_PERP`, `rdr_information`,
 `FamImputeResult.rdr_filter`, `rdr_args`), `_sink.py` (`rdr_inputs`), `greml/makegrm.py` (the
 CLI). Tests: `tests/api/test_fam_impute_rdr.py` (`test_information_rule`); the PC fit in `falconer/rdr.py`,
-tested in `tests/api/test_rdr_api.py`, `test_rdr_pcfit.py` and `test_rdr_within.py` (`within_family`). The calibration:
+tested in `tests/api/test_rdr_api.py`, `test_rdr_pcfit.py` and `test_rdr_within.py` (`pc_within_family`). The calibration:
 `fam_impute/bench/pc_downstream.py --thresholds`.

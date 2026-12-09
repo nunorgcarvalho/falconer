@@ -147,7 +147,7 @@ $\sum_j\beta_j^2\bar V_{tj}$ (parental-sum scale; a NaN cell at the prior $4\sig
 or a fallback's $\tau^2$), assuming linkage equilibrium among the causal SNPs, as for linear
 methods ([genetic_values.md](genetic_values.md)).
 
-**With relatives.** [snipar_lin.md](snipar_lin.md) keeps this likelihood and replaces the
+**With relatives.** [snipar_rel.md](snipar_rel.md) keeps this likelihood and replaces the
 Hardy-Weinberg prior with one from the latent parents' other genotyped relatives.
 
 **Between targets.** snipar imputes each family on its own data, so `pcov` has no

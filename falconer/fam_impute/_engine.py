@@ -581,7 +581,7 @@ def plan(fam, method, targets=None, *, n_rows=None, mean=None, options=None, ibd
     return plans[0]
 
 
-def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, freq_rows=None,
+def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq_rows=None,
            sites=None, block_snps=None, out=None, dtype='float32', n_threads=1, log=None,
            ids=None, bim=None, ibd=None, phased=None, pcs=None, chrom=None, pos=None, cm=None,
            kinship='expected', per_parent=False, betas=None, store=True, mean_options=None,
@@ -594,7 +594,9 @@ def impute(geno, fam, method='observed', *, targets=None, freq=None, mean=None, 
     fam       the FamilyGraph (its n_rows must not exceed the rows of geno)
     method    a registry key (`'uaf_pop'`, `'lin_eq2:weights=equal'`), a Method, or a list of
               them: a cascade, each proband taking the first method that covers it.
-              `methods()` lists the registry
+              `methods()` lists the registry.  Default 'best' (D-0112): observed parents,
+              then snipar_rel with the exact Mendelian prior on a pedigree, then glaive and
+              the frequency methods (methods/best.py)
     targets   the probands: None or 'parents' (every genotyped node with a known parent),
               genotype rows, or a boolean mask over the rows
     freq      (m,) external frequencies of A1, one per SNP of geno (mean='given')

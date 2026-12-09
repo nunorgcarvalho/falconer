@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """falconer.fam_impute relatives-only messages (task HB-2, `_messages.py`): the prior of the
-snipar+glaive hybrid `snipar_lin`.
+snipar+glaive hybrid `snipar_rel`.
 
 Checks (hybrid design section 8, row HB-2):
   * R_p^2 matches the table of design 6.1 on canonical pedigrees, in both forms;

@@ -136,7 +136,12 @@ METHODS = [('true', None, {}),
            ('best[pc]', 'best', {'ibd': 'true', 'pc': True}),
            ('best_proband', 'best_proband', {'ibd': 'true'}),
            ('best_proband[pc]', 'best_proband', {'ibd': 'true', 'pc': True}),
-           ('best_pc', V.BEST_PC, {'ibd': 'true', 'pc': True})]
+           ('best_pc', V.BEST_PC, {'ibd': 'true', 'pc': True}),
+           # D-0112: snipar_rel on the pooled and on the PC mean, and `best` with both of its
+           # relatives-based members on the PC mean
+           ('snipar_rel', 'snipar_rel', {'ibd': 'true'}),
+           ('snipar_rel[pc]', 'snipar_rel:mean=pc', {'ibd': 'true', 'pc': True}),
+           ('best_rel_pc', V.BEST_REL_PC, {'ibd': 'true', 'pc': True})]
 
 
 def _thresholds(spec):

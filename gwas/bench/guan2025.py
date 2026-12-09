@@ -36,20 +36,20 @@ parents from:
     phased        snipar's phased imputation with perfect phase and IBD (Guan et al. Fig. 1c),
                   from the simulator's haplotype origins (`phased_oracle`; fam_impute's phased
                   snipar matches haplotypes in windows, which unlinked sites do not have)
-    snipar_lin    'snipar_lin' (the exact Mendelian peeling prior from relatives, D-0074)
+    snipar_rel    'snipar_rel' (the exact Mendelian prior from relatives, D-0074)
                   (neither covers a proband with both parents genotyped: in 'ped', 'young'
                   leaves the children of trios out and 'unified' fills their parents with
                   g/2 + f; 'guan' and 'best' observe them)
     guan          'ped' only: observed, snipar (first-degree relatives only) and linear for the
                   rest: what Guan et al. recommend
-    best          'ped' only: falconer's default cascade (observed, snipar_lin, glaive, ...,
+    best          'ped' only: falconer's default cascade (observed, snipar_rel, glaive, ...,
                   uaf_pop): relatives of any degree
     glaive        'ped' only: glaive for every proband with a genotyped relative
     best_pc       'best' with fam_impute's PC mean (10 PCs at most): lone probands get uaf_pc
                   (the PC-predicted frequency) in place of g/2 + f, so 'unified' adds them with
                   a structure-aware linear imputation
     pc_cascade    'ped' only: observed, snipar_pc, glaive:mean=pc, uaf_pc (the PC mean for every
-                  method that can use it; snipar_lin has no PC variant)
+                  method that can use it; it predates snipar_rel:mean=pc, D-0112)
 and, for `po`, 'robust_snipar': snipar's robust_est regression in the parent groups
 (y ~ g + g_obs + t, the coefficient on g; see falconer.fgwas) in place of Table 1's.  'young'
 uses rows whose imputation is not linear in the proband alone; 'unified' adds everyone else with
@@ -436,7 +436,7 @@ def run(a):
     imps['true'] = dict(par_sum=S_true, related=rel_true,
                         parent_status=np.where(rel_true[:, None], 0, -1).repeat(2, 1).astype(np.int8),
                         theta_perp=np.where(rel_true, 1.0, 0.0))
-    keys = [('snipar', 'snipar', False), ('snipar_lin', 'snipar_lin', False), ('best_pc', 'best', True)]
+    keys = [('snipar', 'snipar', False), ('snipar_rel', 'snipar_rel', False), ('best_pc', 'best', True)]
     if a.pop == 'ped':
         keys += [('guan', ['observed', 'snipar', 'uaf_pop'], False), ('best', 'best', False),
                  ('glaive', ['observed', 'glaive', 'uaf_pop'], False),

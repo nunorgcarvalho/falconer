@@ -1,9 +1,9 @@
-r"""The exact relatives' prior of `snipar_lin` by single-locus peeling (`prior='peel'`; hybrid
-design section 2.5; task HB-5).
+r"""The exact Mendelian relatives' prior of `snipar_rel` (`prior='mendelian'`, the default on a
+pedigree; hybrid design section 2.5; task HB-5).  The module keeps its historical name.
 
-`snipar_lin` multiplies snipar's likelihood of a nuclear family's genotyped children,
-$L(G_M,G_F)$, into the relatives' prior $\pi(G_M,G_F)=\Pr(G_M,G_F\mid D_{\rm rel})$.  The default
-prior (`prior='gauss'`, `_messages`) is the tempered tilt of glaive's Gaussian message.  With a
+`snipar_rel` multiplies snipar's likelihood of a nuclear family's genotyped children,
+$L(G_M,G_F)$, into the relatives' prior $\pi(G_M,G_F)=\Pr(G_M,G_F\mid D_{\rm rel})$.  The linear
+prior (`prior='linear'`, `_messages`) is the tempered tilt of glaive's Gaussian message.  With a
 known pedigree, this module computes $\pi$ exactly instead: at one locus,
 $\Pr(G_M,G_F,D_{\rm rel})$ is a pedigree likelihood (Hardy-Weinberg founders, Mendelian
 transmissions, the relatives' calls as evidence), and variable elimination over the latent
@@ -44,8 +44,10 @@ missing call is handled exactly; the product of the members' indicators for an M
 relative whose calls are Mendelian-inconsistent with the others makes
 $\Pr(D_{\rm rel})=0$ at that SNP: the prior there is Hardy-Weinberg (counted,
 `inconsistent_cells`).  The base is Hardy-Weinberg at the run's pooled frequency (random
-mating), as for the Gaussian prior; an inbred parent's excess homozygosity and a related
-couple's correlation come out of the pedigree exactly.
+mating), as for the linear prior; an inbred parent's excess homozygosity and a related
+couple's correlation come out of the pedigree exactly.  Under the PC mean (`priors(pc=...)`,
+`snipar_rel:mean=pc`) each founder is at her own node's frequency and the unknown parent of a
+one-parent node at that parent's (`freq_nodes`).
 
 Elimination.  Per couple, the latent and evidence nodes outside $Q$ are eliminated in a
 greedy order (fewest neighbors, then least fill-in).  Its width (the most variables in one
@@ -323,18 +325,28 @@ def _aligned(arr, al):
     return out
 
 
-def _run(prog, ev, Tb, Hb):
+def _run(prog, ev, Tb, Hb, own=None):
     """Run a program on a batch: ev (B, n_ev, b, 3) evidence indicators, Tb (b, 3, 3) the
     one-parent transmissions, Hb (b, 3) Hardy-Weinberg.  Returns (B, b, 3, 3) unnormalized
     joint tables of (G_M, G_F).  Tables keep their variable axes first and two trailing axes
     (batch or 1, SNP or 1), so the SNP loop is innermost; an elimination sums, over the
-    eliminated node's three genotypes, the product of its factors' slices."""
+    eliminated node's three genotypes, the product of its factors' slices.  own: optional
+    {factor id: (B, b) allele frequency} of 'H' and 'T1' factors with a frequency per batch
+    member (the PC mean: a founder's own, or the unknown parent's), in place of Tb and Hb."""
     T3 = _T3[..., None, None]
     Tc = np.ascontiguousarray(Tb.transpose(1, 2, 0))[:, :, None, :]          # (3, 3, 1, b)
     Hc = np.ascontiguousarray(Hb.T)[:, None, :]                               # (3, 1, b)
     Ec = np.ascontiguousarray(ev.transpose(1, 3, 0, 2))                       # (n_ev, 3, B, b)
     arr = []
-    for kind, _, k in prog.factors:
+    for i, (kind, _, k) in enumerate(prog.factors):
+        if own is not None and i in own:
+            f = own[i]                                                        # (B, b)
+            if kind == 'H':
+                arr.append(np.ascontiguousarray(np.moveaxis(hwe(f), -1, 0)))  # (3, B, b)
+            else:
+                t1 = one_parent(f.ravel()).reshape(f.shape + (3, 3))
+                arr.append(np.ascontiguousarray(np.moveaxis(t1, (-2, -1), (0, 1))))
+            continue
         arr.append(T3 if kind == 'T' else Tc if kind == 'T1' else Hc if kind == 'H' else Ec[k])
     for j, (al, nout) in enumerate(prog.steps):
         A = _aligned(arr, al)
@@ -370,7 +382,12 @@ class PeelPlan:
     peel_t    (k,) targets with STATUS_PEEL
     fallback_t  targets with STATUS_FALLBACK
     rows      (r,) sorted genotype rows the plan reads (the block's `g` rows)
-    groups    list of (program, targets (B,), evidence node positions (B, n_ev) into `ev_nodes`)
+    groups    list of (program, targets (B,), evidence node positions (B, n_ev) into `ev_nodes`,
+              frequency nodes (B, n_f) positions into `freq_nodes` of the program's 'H' and
+              'T1' factors in factor order)
+    freq_nodes  (f,) graph nodes whose allele frequency a founder or one-parent factor reads
+              under the PC mean: a founder's own node; for a node with one parent in the
+              subpedigree, her other parent in the graph (the node itself when she has none)
     ev_nodes  (e,) evidence nodes; ev_indptr, ev_pos: CSR of the positions in `rows` of each
               node's genotype rows (an MZ group has several)
     width     (t,) elimination width (0 where not peeled)
@@ -388,6 +405,7 @@ class PeelPlan:
     n_nodes: np.ndarray
     n_evidence: np.ndarray
     diagnostics: dict = field(default_factory=dict)
+    freq_nodes: np.ndarray = None
 
     @property
     def n_targets(self):
@@ -422,11 +440,15 @@ class PeelPlan:
             out[i] = np.prod(ind[self.ev_pos[self.ev_indptr[i]:self.ev_indptr[i + 1]]], axis=0)
         return out
 
-    def priors(self, g, mu, targets=None):
+    def priors(self, g, mu, targets=None, pc=None):
         r"""The exact priors of a block: (joint (len(targets), b, 3, 3) laws of (G_M, G_F),
         number of inconsistent cells).  targets: indices (default `peel_t`); a target that is
         not peeled gets Hardy-Weinberg on both sides.  g: (len(rows), b) dosages (NaN
-        missing); mu: (b,) expected dosage 2 p (non-finite: treated as p = 1/2)."""
+        missing); mu: (b,) expected dosage 2 p (non-finite: treated as p = 1/2).  pc: None,
+        or (node_p (len(freq_nodes), b), side_p (len(targets), b, 2)) the PC mean's allele
+        frequencies of `freq_nodes` (each founder at her own, each one-parent transmission at
+        the unknown parent's) and of each target's two parents (the Hardy-Weinberg law of a
+        target that is not peeled or whose relatives' calls are inconsistent)."""
         mu = np.asarray(mu, dtype=np.float64).reshape(-1)
         mu = np.where(np.isfinite(mu), mu, 1.0)
         p = np.clip(0.5 * mu, 0.0, 1.0)
@@ -434,27 +456,43 @@ class PeelPlan:
         Tb = one_parent(p)
         ts = self.peel_t if targets is None else np.asarray(targets, dtype=np.int64).ravel()
         b = mu.size
-        hh = H[:, :, None] * H[:, None, :]                            # (b, 3, 3)
-        out = np.broadcast_to(hh, (ts.size, b, 3, 3)).copy()
+        if pc is None:
+            hh = H[:, :, None] * H[:, None, :]                        # (b, 3, 3)
+            out = np.broadcast_to(hh, (ts.size, b, 3, 3)).copy()
+        else:
+            node_p = np.clip(np.asarray(pc[0], dtype=np.float64), 0.0, 1.0)
+            side_p = np.clip(np.asarray(pc[1], dtype=np.float64), 0.0, 1.0)
+            if side_p.shape != (ts.size, b, 2):
+                raise ValueError('pc side_p must have shape (%d, %d, 2)' % (ts.size, b))
+            hs = hwe(side_p)                                          # (t, b, 2, 3)
+            out = hs[:, :, 0, :, None] * hs[:, :, 1, None, :]          # (t, b, 3, 3)
         at = np.full(self.n_targets, -1, dtype=np.int64)
         at[ts] = np.arange(ts.size)
         ev = self.evidence(g)
         n_bad = 0
-        for prog, tg, evp in self.groups:
+        for prog, tg, evp, fnp in self.groups:
             sel = np.flatnonzero(at[tg] >= 0)
             if not sel.size:
                 continue
+            fid = None
+            if pc is not None:
+                fid = [i for i, f in enumerate(prog.factors) if f[0] in ('H', 'T1')]
             per = max(1, _CHUNK // max(1, b * 3 ** prog.width))
             for s in range(0, sel.size, per):
                 q = sel[s:s + per]
-                J = _run(prog, ev[evp[q]], Tb, H)                     # (B, b, 3, 3)
+                own = None
+                if fid is not None:
+                    own = {i: node_p[fnp[q, j]] for j, i in enumerate(fid)}
+                J = _run(prog, ev[evp[q]], Tb, H, own)                # (B, b, 3, 3)
                 z = J.sum(axis=(2, 3))
                 bad = ~(z > 0)
                 n_bad += int(bad.sum())
                 with np.errstate(invalid='ignore', divide='ignore'):
                     J = J / np.where(bad, 1.0, z)[:, :, None, None]
-                J = np.where(bad[:, :, None, None], hh[None], J)
-                out[at[tg[q]]] = J
+                dest = at[tg[q]]
+                hb = hh[None] if pc is None else out[dest]
+                J = np.where(bad[:, :, None, None], hb, J)
+                out[dest] = J
         return out, n_bad
 
 
@@ -476,9 +514,10 @@ def peel_plan(fam, couples, *, degree=3, max_relatives=MAX_RELATIVES, max_width=
     `from_pairs` (whose latent nodes are pedigree nodes).  Moment tables (`from_structure`) and
     ensembles carry no single pedigree: use the Gaussian prior there."""
     if isinstance(fam, FamilyEnsemble) or getattr(fam, 'moments', None) is not None:
-        raise NotImplementedError("prior='peel' needs a pedigree (from_pedigree, from_parents, "
+        raise NotImplementedError("prior='mendelian' needs a pedigree (from_pedigree, "
+                                  "from_parents, "
                                   "from_table or from_pairs); moment tables and ensembles use "
-                                  "prior='gauss'")
+                                  "prior='linear'")
     if degree is not None and int(degree) < 1:
         raise ValueError('degree must be a positive integer or None')
     if ancestors not in ('auto', 'degree', 'all'):
@@ -561,9 +600,21 @@ def peel_plan(fam, couples, *, degree=3, max_relatives=MAX_RELATIVES, max_width=
             status[i] = STATUS_FALLBACK
             continue
         status[i] = STATUS_PEEL
-        members.setdefault(key, []).append((i, nodes[order][obs_c]))
+        # the graph nodes of the program's founder and one-parent factors (the PC mean's
+        # frequencies): a founder's own node; a one-parent node's other parent in the graph
+        cn = nodes[order]
+        fn = []
+        for kind, var, _ in prog.factors:
+            if kind == 'H':
+                fn.append(int(cn[var[0]]))
+            elif kind == 'T1':
+                child, par = int(cn[var[1]]), int(cn[var[0]])
+                m_, f_ = int(fam.mother[child]), int(fam.father[child])
+                other = f_ if m_ == par else m_
+                fn.append(other if other >= 0 else child)
+        members.setdefault(key, []).append((i, cn[obs_c], fn))
     # evidence nodes and their rows
-    allev = [e for lst in members.values() for _, e in lst]
+    allev = [e for lst in members.values() for _, e, _ in lst]
     ev_nodes = (np.unique(np.concatenate(allev)).astype(np.int64) if allev
                 else np.zeros(0, np.int64))
     cnt = fam.member_indptr[ev_nodes + 1] - fam.member_indptr[ev_nodes]
@@ -573,17 +624,22 @@ def peel_plan(fam, couples, *, degree=3, max_relatives=MAX_RELATIVES, max_width=
     rows = np.unique(mrows)
     ev_indptr = np.concatenate([[0], np.cumsum(cnt)]).astype(np.int64)
     ev_pos = np.searchsorted(rows, mrows)
+    allf = [x[2] for lst in members.values() for x in lst]
+    freq_nodes = (np.unique(np.concatenate([np.asarray(f, dtype=np.int64) for f in allf]))
+                  if allf else np.zeros(0, np.int64))
     groups = []
     for key in sorted(members, key=lambda k: members[k][0][0]):
         lst = members[key]
         tgt = np.array([x[0] for x in lst], dtype=np.int64)
         evp = np.stack([np.searchsorted(ev_nodes, x[1]) for x in lst]).astype(np.int64)
-        groups.append((programs[key], tgt, evp))
+        fnp = np.searchsorted(freq_nodes, np.array([x[2] for x in lst], dtype=np.int64)
+                              .reshape(len(lst), -1)).astype(np.int64)
+        groups.append((programs[key], tgt, evp, fnp))
     pe = status == STATUS_PEEL
     wh = np.bincount(width[pe | (status == STATUS_FALLBACK)], minlength=1)
     diag = {'degree': None if degree is None else int(degree), 'max_width': int(max_width),
             'ancestors': ancestors,
-            'n_targets': int(t), 'n_peel': int(pe.sum()),
+            'n_targets': int(t), 'n_exact': int(pe.sum()),
             'n_no_relatives': int(np.sum(status == STATUS_NONE)),
             'n_fallback': int(np.sum(status == STATUS_FALLBACK)),
             'n_both_given': int(np.sum(status == STATUS_GIVEN)),
@@ -594,4 +650,4 @@ def peel_plan(fam, couples, *, degree=3, max_relatives=MAX_RELATIVES, max_width=
             'evidence_mean': float(n_ev[pe].mean()) if pe.any() else 0.0}
     return PeelPlan(couples=couples, status=status, rows=rows, groups=groups, ev_nodes=ev_nodes,
                     ev_indptr=ev_indptr, ev_pos=ev_pos, width=width, n_nodes=n_nodes,
-                    n_evidence=n_ev, diagnostics=diag)
+                    n_evidence=n_ev, diagnostics=diag, freq_nodes=freq_nodes)

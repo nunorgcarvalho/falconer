@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """falconer.fam_impute `snipar_pc` and the proband-level cascade, now `best_proband` (task FI-8;
-`best` itself is allele-level since task HB-3: tests/api/test_fam_impute_snipar_lin.py).
+`best` itself is allele-level since task HB-3: tests/api/test_fam_impute_snipar_rel.py).
 
 Checks: full coverage of a mixed-configuration fixture; mixed probands (snipar SNPs filled by the
 next method) marked in `source`; `snipar_pc` with pooled frequencies and backup off equals
@@ -432,7 +432,7 @@ def test_best_on_structure_graphs_expected_and_realized():
     r2 = fi.impute(G, sg, 'best', targets=targets, freq=p, block_snps=25)
     assert (r1.source != '').all() and (r2.source != '').all()
     assert np.array_equal(r1.source, r2.source)
-    # the pedigree gets snipar_lin's exact prior (default), the structure graph (moment tables)
+    # the pedigree gets snipar_rel's exact prior (default), the structure graph (moment tables)
     # the Gaussian one: close, not equal
     a1, a2 = np.asarray(r1.par_sum, float), np.asarray(r2.par_sum, float)
     assert np.nanmean(np.abs(a1 - a2)) < 0.15 and np.corrcoef(a1.ravel(), a2.ravel())[0, 1] > 0.98
@@ -459,10 +459,10 @@ def test_best_proband_is_registered_with_h2ests_order():
     assert keys['best_proband']['members'] == ['observed', 'snipar', 'glaive', 'lin_FS', 'lin_eq2',
                                                'lin_eq3', 'lin_eq4', 'uaf_pc', 'uaf_pop', 'af_pc',
                                                'af_pop']
-    # best is the same list with snipar_lin in snipar's slot (allele-level, D-0062)
-    assert keys['best']['members'] == ['snipar_lin' if k == 'snipar' else k
+    # best is the same list with snipar_rel in snipar's slot (allele-level, D-0062)
+    assert keys['best']['members'] == ['snipar_rel' if k == 'snipar' else k
                                        for k in keys['best_proband']['members']]
-    assert 'snipar_pc' in keys and 'snipar_lin' in keys
+    assert 'snipar_pc' in keys and 'snipar_rel' in keys
     for key in ('best', 'best_proband'):
         c = fi.resolve(key)
         assert [m.key for m in c.methods] == keys[key]['members'] and c.key == key

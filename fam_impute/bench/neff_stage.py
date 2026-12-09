@@ -43,7 +43,7 @@ _spec.loader.exec_module(bench)
 METHODS = [('observed', 'observed', {}), ('lin_FS[blup]', 'lin_FS', {}),
            ('lin_eq2[blup]', 'lin_eq2', {}), ('glaive', 'glaive', {}),
            ('snipar', 'snipar', {'ibd': True}), ('snipar[backup]', 'snipar:backup=true', {'ibd': True}),
-           ('snipar_lin', 'snipar_lin', {'ibd': True}), ('best', 'best', {'ibd': True}),
+           ('snipar_rel', 'snipar_rel', {'ibd': True}), ('best', 'best', {'ibd': True}),
            ('uaf_pop', 'uaf_pop', {})]
 
 

@@ -21,8 +21,8 @@ and exact IBD segments of at least 3 cM, so that pedImpute's likelihood library 
    search itself: each pair's evidence and layer-1 posterior are replaced by their within-degree
    mixture (flat across the types of a degree, the degree's mass kept), so the search keeps every
    within-degree alternative that the prior, the ages and the degree-level evidence allow.
-3. Imputation error with the true pedigree against pedImpute's weights, with `snipar_lin`
-   (prior='peel', true IBD) as the imputer (`impute` stage).
+3. Imputation error with the true pedigree against pedImpute's weights, with `snipar_rel`
+   (prior='mendelian', true IBD) as the imputer (`impute` stage).
 
 Stages (each reads the previous one's output in --work):
 
@@ -551,10 +551,10 @@ def stage_impute(a):
 
     arms = {}
     arms['uaf'] = run(fam_true, 'uaf_pop')
-    # two imputers: snipar_lin with the exact (peeled) prior, which needs genotyped sibs or a
+    # two imputers: snipar_rel with the exact Mendelian prior, which needs genotyped sibs or a
     # parent, and glaive (the BLUP from the genotyped relatives), which also covers probands
     # with only more distant relatives
-    for tag, key, o in (('lin', 'snipar_lin:prior=peel', dict(ibd=ibd)), ('gl', 'glaive', {})):
+    for tag, key, o in (('lin', 'snipar_rel:prior=mendelian', dict(ibd=ibd)), ('gl', 'glaive', {})):
         arms[tag + ':true'] = run(fam_true, key, **o)
         runs = []
         for k in range(K):
@@ -660,7 +660,7 @@ def stage_restrict(a):
     fam = restricted_true_graph(fi, arr, n, blk)
     kw = dict(chrom=imp['chrom'], pos=imp['pos'], cm=imp['cm'], n_threads=a.threads)
     geno = (imp['packed'], n)
-    for tag, key, o in (('lin', 'snipar_lin:prior=peel', dict(ibd=imp['ibd'])), ('gl', 'glaive', {})):
+    for tag, key, o in (('lin', 'snipar_rel:prior=mendelian', dict(ibd=imp['ibd'])), ('gl', 'glaive', {})):
         t0 = time.time()
         r = fi.impute(geno, fam, key, **kw, **o)
         rows = np.asarray(r.individuals, dtype=np.int64)
@@ -679,7 +679,7 @@ def report_restrict(works):
           'relationships inside one exactly searched job; coverage explains the gap when true_cut is close to ped_map.\n')
     print('| imputer | population | probands | uaf | true | true_cut | ped_map | gap map-true | gap cut-true | share of the gap explained by the cut |')
     print('|---|---|---|---|---|---|---|---|---|---|')
-    for tag, nm in (('lin', 'snipar_lin'), ('gl', 'glaive')):
+    for tag, nm in (('lin', 'snipar_rel'), ('gl', 'glaive')):
         for name, res in works:
             A = res['arms']
             if tag + ':true_cut' not in A:
@@ -767,7 +767,7 @@ def report_flat(works):
 
 def report_impute(works):
     arms = ('uaf', 'true', 'ped_truthpick', 'ped_mix', 'ped_map')
-    for tag, title in (('lin', 'snipar_lin with the exact prior (probands with a genotyped sib or parent)'),
+    for tag, title in (('lin', 'snipar_rel with the exact prior (probands with a genotyped sib or parent)'),
                        ('gl', 'glaive (BLUP from the genotyped relatives)')):
         print('\n### Imputation error, MSE / Var(T) of the parental sum: %s\n' % title)
         print('Probands covered by the true-pedigree run; "uaf" is the allele-frequency imputation on '

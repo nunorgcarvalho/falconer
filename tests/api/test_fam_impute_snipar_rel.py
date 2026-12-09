@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""falconer.fam_impute `snipar_lin` (task HB-3) and the allele-level `best` (decision D-0062).
+"""falconer.fam_impute `snipar_rel` (task HB-3) and the allele-level `best` (decision D-0062).
 
 Checks (hybrid design, section 8, row HB-3):
-  * without eligible relatives `snipar_lin` equals `snipar` with backup cell by cell (values,
-    per-parent values, pcov), unphased and phased, with missing calls; `snipar_lin:backup=false`
+  * without eligible relatives `snipar_rel` equals `snipar` with backup cell by cell (values,
+    per-parent values, pcov), unphased and phased, with missing calls; `snipar_rel:backup=false`
     equals `snipar`;
   * with relatives (a three-generation simulation: grandparents, aunts and uncles, cousins) it
     removes part of snipar's error where the design says it should, its pcov is calibrated
     (realized over reported error near 1), and the per-parent margins sum to the parental sum;
   * the results do not depend on block size or threads, and a genotyped grandchild of the
     couple (a descendant of a genotyped child) changes nothing;
-  * `best` is observed, snipar_lin, glaive, ...: every proband covered, snipar_lin's couples
-    equal snipar_lin alone; `best_proband` is the earlier cascade; theta, theta_perp and tau2
-    of block targets follow from pcov; gv_var of block methods is calibrated.
+  * `best` is observed, snipar_rel, glaive, ...: every proband covered, snipar_rel's couples
+    equal snipar_rel alone; `best_proband` is the earlier cascade; theta, theta_perp and tau2
+    of block targets follow from pcov; gv_var of block methods is calibrated;
+  * `impute` without a method runs `best` with snipar_rel's Mendelian prior (D-0112);
+  * `snipar_rel:mean=pc` reads the PC mean's per-individual frequencies: equal to the pooled
+    run without PCs, more accurate and without most of the error along the deme axis in two
+    demes.
 Simulated data only.
 
-    python3 tests/api/test_fam_impute_snipar_lin.py        (or: pytest tests/api)
+    python3 tests/api/test_fam_impute_snipar_rel.py        (or: pytest tests/api)
 """
 import functools
 import os
@@ -42,7 +46,8 @@ RELS = ('none', 'aunt', 'aunts2', 'gp', 'cousin')
 # ---- a three-generation simulation -------------------------------------------------------------
 
 @functools.lru_cache(maxsize=8)
-def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=False):
+def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=False,
+                   demes=0.0):
     """Clans of three generations on one 100 cM chromosome of `m` SNPs: maternal and paternal
     grandparents (founders), the mother and father of a nuclear family and their full sibs
     (the children's aunts and uncles), each aunt or uncle with a founder spouse and one child (a
@@ -53,6 +58,9 @@ def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=F
              genotyped, 'cousin' one genotyped child of a latent full sib, 'none'; `n_per` clans
              of each.  The children are always genotyped, the mother never.
     grandchild  give the first child of every clan a founder spouse and a genotyped child
+    demes    population structure: clans alternate between two demes whose frequencies are
+             freq +- d (d ~ N(0, demes) per SNP, clipped to 0.02..0.98); every founder of a
+             clan (spouses included) is drawn from its deme
     Returns G (n, m) dosages (NaN missing, a `miss` share), PH (n, m, 2) haplotypes, the
     FamilyGraph (from_pedigree), kids (rows of the nuclear children), cfg (n_rows,) index of
     the clan's configuration for kids (-1 otherwise), freq, pos, chrom, cm, segs (the
@@ -66,9 +74,14 @@ def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=F
     pos = (np.arange(m) + 1) * 1000
     cm = np.linspace(0.0, 100.0, m)
     freq = rng.uniform(0.05, 0.95, m)
+    dfreq = None
+    if demes:
+        d = rng.normal(0.0, demes, m)
+        dfreq = np.clip(np.stack([freq - d, freq + d]), 0.02, 0.98)
+    cur = [freq]
 
     def founder():
-        return (rng.random((2, m)) < freq).astype(np.int8)
+        return (rng.random((2, m)) < cur[0]).astype(np.int8)
 
     def gamete(h):
         cuts = np.sort(rng.uniform(0, 100, rng.poisson(1.0)))
@@ -80,19 +93,22 @@ def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=F
         hf, of = gamete(fa)
         return np.stack([hf, hm]), (of, om)             # (paternal, maternal) haplotypes
 
-    mother, father, hap, geno = [], [], [], []         # nodes
+    mother, father, hap, geno, node_clan = [], [], [], [], []      # nodes
 
     def node(mo=-1, fa=-1, h=None, typed=False):
         mother.append(mo)
         father.append(fa)
         hap.append(h)
         geno.append(typed)
+        node_clan.append(clan)
         return len(mother) - 1
 
     kids, cfg_of, clan_of, segs, truth_m, truth_f, gc_nodes = [], [], [], [], [], [], []
     clan = 0
     for ci, (nk, fa_typed, rm, rf) in enumerate(configs):
         for _ in range(n_per):
+            if dfreq is not None:
+                cur[0] = dfreq[clan % 2]
             sides = []
             for rel in (rm, rf):
                 g1, g2 = founder(), founder()
@@ -143,6 +159,7 @@ def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=F
         PH[mk] = ts.nan_integer
     graph = fi.FamilyGraph.from_pedigree(np.array(mother), np.array(father), row)
     kid_rows, cfg, clan_rows = [], np.full(n, -1), np.full(n, -1)
+    deme_rows = (np.array(node_clan)[geno] % 2) if demes else np.zeros(n, dtype=np.int64)
     seg_out = []
     for kn, ci, c in kids:
         for v in kn:
@@ -155,7 +172,7 @@ def simulate_clans(seed=1, m=400, configs=None, n_per=20, miss=0.0, grandchild=F
             seg_out.append((int(row[a]), int(row[b]), '1', int(pos[s0]), int(pos[s1]),
                             int(st[s0])))
     return {'G': G, 'PH': PH, 'graph': graph, 'kids': np.sort(np.array(kid_rows)), 'cfg': cfg,
-            'clan_of': clan_rows, 'freq': freq, 'pos': pos, 'chrom': np.full(m, '1'), 'cm': cm,
+            'clan_of': clan_rows, 'freq': freq, 'deme': deme_rows, 'pos': pos, 'chrom': np.full(m, '1'), 'cm': cm,
             'segs': seg_out, 'truth_m': np.stack(truth_m), 'truth_f': np.stack(truth_f),
             'configs': configs, 'gc_rows': row[np.array(gc_nodes, dtype=np.int64)]}
 
@@ -207,30 +224,30 @@ def by_config(sim, res):
 
 @needs_fork
 def test_equals_snipar_without_relatives():
-    """On nuclear families only (no eligible relative anywhere), snipar_lin is snipar with
+    """On nuclear families only (no eligible relative anywhere), snipar_rel is snipar with
     backup cell for cell: values, NaN pattern, per-parent values, pcov; with backup off it is
     snipar.  Unphased and phased, with 3% missing calls."""
     sim = ts.simulate(4, m_chr=300)
     n, m = sim['G'].shape
     mask = np.random.default_rng(3).random((n, m)) < 0.03
     for phased in (False, True):
-        for lin, ref in (('snipar_lin', 'snipar:backup=true'),
-                         ('snipar_lin:backup=false', 'snipar')):
+        for lin, ref in (('snipar_rel', 'snipar:backup=true'),
+                         ('snipar_rel:backup=false', 'snipar')):
             a = ts.run_wrapper(sim, lin, phased=phased, mask=mask, block_snps=110)
             b = ts.run_wrapper(sim, ref, phased=phased, mask=mask, block_snps=110)
             assert np.array_equal(a.source != '', b.source != '')
-            assert (a.source[a.source != ''] == 'snipar_lin').all()
+            assert (a.source[a.source != ''] == 'snipar_rel').all()
             A, B = (np.asarray(x.target_par_sum, dtype=np.float64) for x in (a, b))
             assert np.array_equal(A, B, equal_nan=True), (phased, lin)
             for x, y in ((a.target_mother, b.target_mother), (a.target_father, b.target_father)):
                 assert np.array_equal(np.asarray(x), np.asarray(y), equal_nan=True)
             assert np.allclose(a.pcov.diagonal(), b.pcov.diagonal(), atol=1e-7)
-            d = a.diagnostics['snipar_lin']
+            d = a.diagnostics['snipar_rel']
             assert d['relatives']['n_with_relatives'] == 0 and d['pcov']['mismatch_cells'] == 0
             assert np.allclose(a.theta, b.theta, atol=1e-6, equal_nan=True)
-    assert fi.resolve('snipar_lin').options['backup'] is True
-    assert raises(ValueError, fi.resolve, 'snipar_lin:mate_freqs=1')
-    assert raises(ValueError, fi.resolve, 'snipar_lin:missing=drop')
+    assert fi.resolve('snipar_rel').options['backup'] is True
+    assert raises(ValueError, fi.resolve, 'snipar_rel:mate_freqs=1')
+    assert raises(ValueError, fi.resolve, 'snipar_rel:missing=drop')
 
 
 # ---- 2. with relatives -------------------------------------------------------------------------
@@ -241,10 +258,10 @@ def test_relatives_reduce_snipar_error_and_pcov_is_calibrated():
     genotyped relatives (and equals snipar's where they have none); realized over reported error
     stays near 1; snipar's own pcov is calibrated on the same data (the baseline)."""
     sim = simulate_clans(1, m=400, n_per=40)
-    lin = run_clans(sim, 'snipar_lin', block_snps=150)
+    lin = run_clans(sim, 'snipar_rel', block_snps=150)
     snp = run_clans(sim, 'snipar:backup=true', block_snps=150)
     L, S = by_config(sim, lin), by_config(sim, snp)
-    d = lin.diagnostics['snipar_lin']
+    d = lin.diagnostics['snipar_rel']
     assert d['pcov']['nan_cells'] == 0 and d['pcov']['mismatch_cells'] == 0
     for ci, (nk, fa, rm, rf) in enumerate(sim['configs']):
         el, rl, nl = L[ci]
@@ -271,8 +288,8 @@ def test_margins_side_specific_blocks_threads_and_grandchildren():
     a genotyped grandchild of the couple (a descendant of a genotyped child) changes nothing."""
     cf = ((2, False, 'aunt', 'none'), (1, True, 'gp', 'none'), (2, False, 'none', 'cousin'))
     sim = simulate_clans(2, m=240, configs=cf, n_per=12, miss=0.02, grandchild=True)
-    a = run_clans(sim, 'snipar_lin', phased=True, block_snps=60, n_threads=1)
-    b = run_clans(sim, 'snipar_lin', phased=True, block_snps=240, n_threads=2)
+    a = run_clans(sim, 'snipar_rel', phased=True, block_snps=60, n_threads=1)
+    b = run_clans(sim, 'snipar_rel', phased=True, block_snps=240, n_threads=2)
     for x, y in ((a.target_par_sum, b.target_par_sum), (a.target_mother, b.target_mother),
                  (a.target_father, b.target_father)):
         assert np.array_equal(np.asarray(x), np.asarray(y), equal_nan=True)
@@ -291,10 +308,10 @@ def test_margins_side_specific_blocks_threads_and_grandchildren():
     # grandchildren: the run with them as genotyped rows equals the one with them masked out
     G2 = sim['G'].copy()
     G2[sim['gc_rows']] = np.nan
-    c = fi.impute(G2, sim['graph'], 'snipar_lin', targets=sim['kids'], freq=sim['freq'],
+    c = fi.impute(G2, sim['graph'], 'snipar_rel', targets=sim['kids'], freq=sim['freq'],
                   pos=sim['pos'], chrom=sim['chrom'], cm=sim['cm'],
                   ibd=ts.seg_arrays(sim['segs']), block_snps=60)
-    d = run_clans(sim, 'snipar_lin', block_snps=60)
+    d = run_clans(sim, 'snipar_rel', block_snps=60)
     assert np.array_equal(np.asarray(c.target_par_sum), np.asarray(d.target_par_sum),
                           equal_nan=True)
 
@@ -305,32 +322,32 @@ def test_missing_fill_and_kappa_zero():
     kappa=0 switches the prior off (snipar with backup).  Defaults: kappa 0.7, missing 'fill'."""
     cf = ((2, False, 'aunts2', 'aunt'),)
     sim = simulate_clans(3, m=200, configs=cf, n_per=10, miss=0.05)
-    o = fi.resolve('snipar_lin').options
+    o = fi.resolve('snipar_rel').options
     assert o['kappa'] == 0.7 and o['missing'] == 'fill'
-    assert fi.resolve('snipar_lin:missing=exact,kappa=0.8').options['missing'] == 'exact'
-    ex = run_clans(sim, 'snipar_lin:prior=gauss,missing=exact', block_snps=100)
-    fl = run_clans(sim, 'snipar_lin:prior=gauss', block_snps=100)
-    fl2 = run_clans(sim, 'snipar_lin:prior=gauss,missing=fill', block_snps=100)
+    assert fi.resolve('snipar_rel:missing=exact,kappa=0.8').options['missing'] == 'exact'
+    ex = run_clans(sim, 'snipar_rel:prior=linear,missing=exact', block_snps=100)
+    fl = run_clans(sim, 'snipar_rel:prior=linear', block_snps=100)
+    fl2 = run_clans(sim, 'snipar_rel:prior=linear,missing=fill', block_snps=100)
     assert np.array_equal(np.asarray(fl.target_par_sum), np.asarray(fl2.target_par_sum),
                           equal_nan=True)
-    k0 = run_clans(sim, 'snipar_lin:prior=gauss,kappa=0', block_snps=100)
+    k0 = run_clans(sim, 'snipar_rel:prior=linear,kappa=0', block_snps=100)
     sb = run_clans(sim, 'snipar:backup=true', block_snps=100)
     A, B, C, D = (np.asarray(x.target_par_sum, dtype=np.float64) for x in (ex, fl, k0, sb))
     assert not np.allclose(A, B, equal_nan=True) and np.allclose(A, B, atol=0.5, equal_nan=True)
     assert np.allclose(C, D, atol=1e-5, equal_nan=True)
-    assert fl.diagnostics['snipar_lin']['missing'] == 'fill'
-    assert fl.diagnostics['snipar_lin']['kappa'] == 0.7
+    assert fl.diagnostics['snipar_rel']['missing'] == 'fill'
+    assert fl.diagnostics['snipar_rel']['kappa'] == 0.7
 
 
 # ---- 3. best ----------------------------------------------------------------------------------
 
 @needs_fork
 def test_best_is_allele_level_and_best_proband_is_the_old_cascade():
-    """best: observed, snipar_lin, glaive, ...; every proband covered, a lone child with no
-    genotyped parent goes to glaive, snipar_lin's couples equal snipar_lin alone; best_proband
+    """best: observed, snipar_rel, glaive, ...; every proband covered, a lone child with no
+    genotyped parent goes to glaive, snipar_rel's couples equal snipar_rel alone; best_proband
     is the earlier list.  theta, theta_perp and tau2 of every target follow from pcov."""
     keys = {m['key']: m for m in fi.methods()}
-    assert keys['best']['members'] == ['observed', 'snipar_lin', 'glaive', 'lin_FS', 'lin_eq2',
+    assert keys['best']['members'] == ['observed', 'snipar_rel', 'glaive', 'lin_FS', 'lin_eq2',
                                        'lin_eq3', 'lin_eq4', 'uaf_pc', 'uaf_pop', 'af_pc',
                                        'af_pop']
     assert keys['best_proband']['members'][1] == 'snipar'
@@ -339,15 +356,15 @@ def test_best_is_allele_level_and_best_proband_is_the_old_cascade():
           (2, False, 'none', 'none'))
     sim = simulate_clans(4, m=200, configs=cf, n_per=10)
     best = run_clans(sim, 'best', block_snps=100)
-    lin = run_clans(sim, 'snipar_lin', block_snps=100)
+    lin = run_clans(sim, 'snipar_rel', block_snps=100)
     old = run_clans(sim, 'best_proband', block_snps=100)
     src = best.source.astype(str)
     cfg = sim['cfg'][best.individuals]
     assert (src != '').all() and np.isfinite(np.asarray(best.par_sum, float)).all()
     assert (src[cfg == 1] == 'glaive').all()                    # lone child, no parent typed
-    assert (src[np.isin(cfg, [0, 2, 3])] == 'snipar_lin').all()
+    assert (src[np.isin(cfg, [0, 2, 3])] == 'snipar_rel').all()
     assert all(x.startswith('snipar') for x in old.source.astype(str)[np.isin(cfg, [0, 2, 3])])
-    on = src == 'snipar_lin'
+    on = src == 'snipar_rel'
     assert np.array_equal(np.asarray(best.par_sum)[on], np.asarray(lin.par_sum)[on])
     # best and best_proband differ only where the couples have relatives
     rel = np.isin(cfg, [0, 2])
@@ -361,20 +378,41 @@ def test_best_is_allele_level_and_best_proband_is_the_old_cascade():
     assert np.allclose(best.tau2[t[on]], P[t[on]])
     assert np.allclose(best.theta[t[on]], 1 - P[t[on]] / 0.5)
     assert np.allclose(best.theta_perp[t[on]], 1 - P[t[on]] / 0.25)
-    # snipar_lin is more accurate than snipar where relatives exist, in theta too
+    # snipar_rel is more accurate than snipar where relatives exist, in theta too
     assert best.theta[t[cfg == 0]].mean() > old.theta[old.target[cfg == 0]].mean()
+
+
+
+@needs_fork
+def test_default_is_best_with_mendelian_snipar_rel():
+    """D-0112: `impute` without a method runs `best`, whose snipar_rel slot uses the exact
+    Mendelian prior on a pedigree; the result equals method='best' explicitly."""
+    import inspect
+    assert inspect.signature(fi.impute).parameters['method'].default == 'best'
+    cf = ((2, False, 'aunt', 'aunt'), (1, True, 'gp', 'none'), (1, False, 'aunt', 'none'))
+    sim = simulate_clans(6, m=120, configs=cf, n_per=4)
+    kw = dict(targets=sim['kids'], freq=sim['freq'], pos=sim['pos'], chrom=sim['chrom'],
+              cm=sim['cm'], ibd=ts.seg_arrays(sim['segs']), block_snps=60)
+    d = fi.impute(sim['G'], sim['graph'], **kw)
+    b = fi.impute(sim['G'], sim['graph'], 'best', **kw)
+    assert d.method == b.method
+    assert np.array_equal(d.source, b.source)
+    assert np.array_equal(np.asarray(d.par_sum), np.asarray(b.par_sum), equal_nan=True)
+    src = d.source.astype(str)
+    assert 'snipar_rel' in set(src) and 'glaive' in set(src)
+    assert d.diagnostics['snipar_rel']['prior'] == 'mendelian'
 
 
 @needs_fork
 def test_block_gv_var_is_calibrated():
-    """gv_var of snipar_lin and snipar targets (the per-cell sum of beta^2 V): finite, on average
+    """gv_var of snipar_rel and snipar targets (the per-cell sum of beta^2 V): finite, on average
     4 tau2 V_G (couple by couple they differ: the IBD states along the genome decide which
     effects are well imputed), and realized over reported genetic-value error near 1, pooled
     over 8 traits and the couples."""
     sim = simulate_clans(5, m=400, n_per=30)
     m = sim['G'].shape[1]
     B = np.random.default_rng(8).normal(0, 1, (m, 8))
-    for key in ('snipar_lin', 'snipar:backup=true'):
+    for key in ('snipar_rel', 'snipar:backup=true'):
         r = run_clans(sim, key, betas=B, block_snps=150, per_parent=False)
         cov = r.source != ''
         assert np.isfinite(r.gv_var[cov]).all() and (r.gv_var[cov] >= 0).all()
@@ -395,6 +433,67 @@ def test_block_gv_var_is_calibrated():
         ratio = (err ** 2).mean(0) / var.mean(0)
         assert abs(ratio.mean() - 1) < 0.12 and np.all(np.abs(ratio - 1) < 0.35), (key, ratio)
 
+
+
+# ---- 3. the PC mean ----------------------------------------------------------------------------
+
+def _clan_pc_model(sim, n_pcs, pcs=None):
+    """The PC mean of a clan simulation, fitted on one child per clan."""
+    kids = sim['kids']
+    _, first = np.unique(sim['clan_of'][kids], return_index=True)
+    return fi.MeanModel.pc(sim['G'], np.arange(sim['G'].shape[1]), sim['graph'], pcs=pcs,
+                           n_pcs=n_pcs, unrelated=kids[first])
+
+
+@needs_fork
+def test_pc_mean_per_individual_frequencies():
+    """snipar_rel:mean=pc (label snipar_rel[pc]) reads the PC mean's per-individual frequencies.
+    With no PCs (every frequency the fit set's pooled one) it equals snipar_rel, both priors,
+    at every SNP whose frequency the PC mean does not clip.  In two demes it is more accurate
+    than snipar_rel on the pooled frequency, for both priors, and removes most of the error
+    along the deme axis (the Mendelian prior's founders carry their descendants' ancestry).  It needs the PC mean of the run."""
+    cf = ((2, False, 'gp', 'aunt'), (1, False, 'aunt', 'cousin'), (1, True, 'none', 'aunts2'),
+          (3, False, 'cousin', 'gp'), (2, False, 'none', 'none'))
+    sim = simulate_clans(2, m=300, configs=cf, n_per=8, miss=0.02)
+    mm = _clan_pc_model(sim, 0)
+    ok = (mm.freq > mm.eps) & (mm.freq < 1 - mm.eps)
+    for prior in ('mendelian', 'linear'):
+        a = run_clans(sim, 'snipar_rel:prior=%s' % prior, mean=mm, freq=None, block_snps=110)
+        b = run_clans(sim, 'snipar_rel:prior=%s,mean=pc' % prior, mean=mm, freq=None,
+                      block_snps=110)
+        assert (b.source[b.source != ''] == 'snipar_rel[pc]').all()
+        assert b.diagnostics['snipar_rel[pc]']['mean'] == 'pc'
+        for x, y in ((a.target_par_sum, b.target_par_sum), (a.target_mother, b.target_mother)):
+            X, Y = (np.asarray(z, dtype=np.float64)[:, ok] for z in (x, y))
+            assert np.allclose(X, Y, atol=1e-6, equal_nan=True), prior
+    assert raises(ValueError, run_clans, sim, 'snipar_rel:mean=pc')     # no PC mean in the run
+    assert raises(ValueError, fi.resolve, 'snipar_rel:mean=pca')
+    # two demes: the PCs are the deme labels (with noise)
+    cf = ((2, False, 'gp', 'aunt'), (1, False, 'aunt', 'cousin'), (1, True, 'none', 'aunts2'),
+          (3, False, 'cousin', 'gp'), (1, False, 'aunt', 'aunt'))
+    sim = simulate_clans(3, m=300, configs=cf, n_per=16, miss=0.02, demes=0.2)
+    n = sim['G'].shape[0]
+    pcs = (2.0 * sim['deme'] - 1.0)[:, None] + np.random.default_rng(0).normal(0, 0.05, (n, 1))
+    mm = _clan_pc_model(sim, 1, pcs=pcs)
+
+    def stats(res):
+        E, axis = [], []
+        for i, r in enumerate(res.individuals):
+            c = sim['clan_of'][r]
+            E.append(0.5 * np.asarray(res.par_sum[i], dtype=np.float64)
+                     - 0.5 * (sim['truth_m'][c] + sim['truth_f'][c]))
+            axis.append(1.0 if sim['deme'][r] == 1 else -1.0)
+        E = np.array(E)
+        d = np.asarray(mm.freq_block(np.array([[1.0, 1.0], [1.0, -1.0]]), slice(None)))
+        dirn = 0.5 * (d[0] - d[1])                         # deme 1 minus the middle, per SNP
+        along = np.nanmean(E * np.array(axis)[:, None] * dirn[None, :]) / np.mean(dirn ** 2)
+        return float(np.nanmean(E ** 2)), float(along)
+    for prior in ('mendelian', 'linear'):
+        mse0, al0 = stats(run_clans(sim, 'snipar_rel:prior=%s' % prior, mean=mm, freq=None))
+        mse1, al1 = stats(run_clans(sim, 'snipar_rel:prior=%s,mean=pc' % prior, mean=mm,
+                                    freq=None))
+        assert mse1 < 0.97 * mse0, (prior, mse0, mse1)
+        assert al0 < -0.05 and abs(al1) < 0.2 * abs(al0), (prior, al0, al1)
 
 if __name__ == '__main__':
     import traceback

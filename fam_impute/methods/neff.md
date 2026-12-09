@@ -62,7 +62,7 @@ $\theta^\perp$: the closed form of a linear plan, and for a block method its exp
 - `result.neff_snp`: per SNP, $\Theta_j=\sum_i\theta^\perp_{ij}$ over the probands imputed at
   $j$, the summed $\tilde\Omega_j$ (`Omega_pp`, `Omega_pm`, `Omega_mm`, paternal first) and
   `n_covered`. A linear target's $\theta^\perp$ is its plan value wherever it is imputed. A
-  block method with posterior variances (snipar, snipar_lin) reports each cell's own value
+  block method with posterior variances (snipar, snipar_rel) reports each cell's own value
   (IBD state and frequency), so $\Theta_j$ follows them. Cells a cascade's fallback filled take
   the fallback's value. Missing calls of a linear target's relatives are not modeled per SNP.
 - `result.theta_perp_emp`: per proband, the calibration statistic (`theta_perp_empirical`)

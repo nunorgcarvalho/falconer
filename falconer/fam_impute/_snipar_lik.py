@@ -1,5 +1,5 @@
 r"""snipar's pair likelihoods over ordered parental genotypes, and the posterior under any prior
-(task HB-1 of `snipar_lin`; design notes/fam_impute/hybrid_design.md, sections 2 and 3).
+(task HB-1 of `snipar_rel`; design notes/fam_impute/hybrid_design.md, sections 2 and 3).
 
 At one locus, the genotyped children of a nuclear family are independent of the genotyped
 relatives outside it given the two parents' genotypes, so the posterior of the latent parents

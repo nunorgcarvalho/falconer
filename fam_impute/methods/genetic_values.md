@@ -34,7 +34,7 @@ $$\mathrm{Var}\big(\mathrm{GV}_t-\widehat{\mathrm{GV}}_t\big)=s^2\,\tau^2_t\,V_G
 where $\tau^2_t$ is the plan's posterior variance of the mean parent in $\sigma^2$ units (it does not
 depend on the SNP) and $s^2=4$ puts it on the parental-sum scale. It is reported as `gv_var`
 (spot-checked: `gv_var` $=4\tau^2V_G$). With LD among causal loci, pass `vg=`$\beta^\top\Sigma\beta$.
-snipar and snipar_lin have no closed form; with their posterior variance on (`pcov`, the
+snipar and snipar_rel have no closed form; with their posterior variance on (`pcov`, the
 default) `gv_var` is the per-cell sum $\sum_j\beta_j^2V_{tj}$, $V_{tj}$ the posterior variance of
 the parental sum at SNP $j$ (a NaN cell at a cascade fallback's $\tau^2$ or the prior), under the
 same linkage-equilibrium assumption; with `pcov=false` it is NaN.

@@ -19,7 +19,7 @@ for a trio, and in between for everything relatives-based.
 | what imputed the proband | $\theta^\perp$ | left out at 0.02 |
 |---|---|---|
 | `observed` (trio) | 1 | no |
-| `snipar_lin`, `snipar` (sibships, one-parent families) | 0.2 and above | no |
+| `snipar_rel`, `snipar` (sibships, one-parent families) | 0.2 and above | no |
 | one genotyped full sib (BLUP) | 1/3 | no |
 | one half sib, grandparent, aunt or uncle (BLUP) | 1/15 | no |
 | one first cousin (BLUP) | 1/63 | yes |
@@ -52,7 +52,7 @@ The share of alleles imputed from relatives or IBD rather than frequencies would
 version of the same thing: it counts an allele read from a degree-4 relative as fully informative.
 $\theta^\perp$ weighs each source by what it actually knows, is on one scale for every method
 (closed form for the linear methods, the SNP average of the posterior variance for snipar and
-snipar_lin; [best.md](best.md), "Accuracies on one scale"), and is already in every result and
+snipar_rel; [best.md](best.md), "Accuracies on one scale"), and is already in every result and
 fileset.
 
 Every covered proband has a $\theta^\perp$: a block method run with `pcov=false` reports its

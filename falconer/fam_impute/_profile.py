@@ -44,7 +44,7 @@ input resolves the ambiguous cells: no parent $v_1=1/8$; one parent $v_1=1/16$, 
 snipar's mean weight is $1-\theta$ (every pair posterior reads an allele or fills it at the
 frequency).
 
-snipar_lin shrinks each latent parent $p$'s part by the relatives' message: with the tempered
+snipar_rel shrinks each latent parent $p$'s part by the relatives' message: with the tempered
 $R^2_{\rm eff}=\kappa R^2_p/(1-R^2_p+\kappa R^2_p)$, the unobserved allele's variance falls by
 $\theta_u=R^2_{\rm eff}/(2-R^2_{\rm eff})$ (the analytic rule of HB-3 and HB-4) and its mean
 weight becomes $2(1-s)/(2-R^2_{\rm eff})$, $s$ the message's summed weights scaled by

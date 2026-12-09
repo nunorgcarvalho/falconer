@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HB-5 tables: snipar_lin's exact relatives' prior (`prior='peel'`) against the Gaussian prior
+"""HB-5 tables: snipar_rel's exact relatives' prior (`prior='mendelian'`) against the Gaussian prior
 at kappa 0.7 and snipar with backup, from the rows files of `vs_popstatgensim.py run` (task
 HB-5; simulated data only).  Prints markdown tables (means over seeds; pooled MSE over
 populations and seeds, weighted by probands).
@@ -13,8 +13,8 @@ import pandas as pd
 
 from hb4_report import NUC, load, md, pooled_mse, section, val
 
-SNP, GAU, PEEL = 'snipar[backup]', 'snipar_lin[k0.70]', 'snipar_lin[peel]'
-PH = ('snipar[phased]', 'snipar_lin[k0.70_phased]', 'snipar_lin[peel_phased]')
+SNP, GAU, PEEL = 'snipar[backup]', 'snipar_rel[k0.70]', 'snipar_rel[mendelian]'
+PH = ('snipar[phased]', 'snipar_rel[k0.70_phased]', 'snipar_rel[mendelian_phased]')
 
 
 def class_table(base, methods, pops=None):
@@ -40,10 +40,10 @@ def class_table(base, methods, pops=None):
         ratio = {m: P.loc[(m, g), 'pcov_realized'] / P.loc[(m, g), 'pcov_reported']
                  for m in methods}
         rows.append({'cls': g[4:], 'n': P.loc[(pe, g), 'n'], 'R2': r2m.get(g, np.nan),
-                     'snipar': 1 - 2 * ms, 'gauss': 1 - 2 * mg, 'peel': 1 - 2 * mp,
-                     'removed gauss': 1 - mg / ms, 'removed peel': 1 - mp / ms,
+                     'snipar': 1 - 2 * ms, 'linear': 1 - 2 * mg, 'mendelian': 1 - 2 * mp,
+                     'removed linear': 1 - mg / ms, 'removed mendelian': 1 - mp / ms,
                      'predicted': pred.get(g, np.nan), 'calib. snipar': ratio[sn],
-                     'calib. gauss': ratio[ga], 'calib. peel': ratio[pe]})
+                     'calib. linear': ratio[ga], 'calib. mendelian': ratio[pe]})
     return pd.DataFrame(rows).set_index('cls') if rows else pd.DataFrame()
 
 
@@ -97,7 +97,7 @@ def main():
     t = s.pivot_table(index=['size', 'pop'], columns='method', values='value', aggfunc='mean')
     t = t[[c for c in cols if c in t.columns]]
     if GAU in t.columns and PEEL in t.columns:
-        t['peel / gauss'] = t[PEEL] / t[GAU]
+        t['mendelian / linear'] = t[PEEL] / t[GAU]
     print(md(t, '%.2f'))
     s = val(df, cls='all', metric='peak_extra_bytes')
     t = s.pivot_table(index=['size', 'pop'], columns='method', values='value', aggfunc='max')
@@ -105,7 +105,7 @@ def main():
     print(md(t[[c for c in cols if c in t.columns]] / 2 ** 30, '%.2f'))
 
     section('The exact prior\'s counts per run (mean over seeds)')
-    d = df[df.metric.str.startswith('peel_') & df.method.isin([PEEL, PH[2]])]
+    d = df[df.metric.str.startswith('mendelian_') & df.method.isin([PEEL, PH[2]])]
     if not d.empty:
         t = d.pivot_table(index=['size', 'pop', 'method'], columns='metric', values='value',
                           aggfunc='mean')

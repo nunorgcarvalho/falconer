@@ -7,7 +7,9 @@ otherwise.
 degree exactly $K$ (`lin_eqK`), or of degree $1..K$ (`lin_leqK`), for $K=1,\dots,4$. Each key takes
 `weights=blup` (the default) or `weights=equal` (h2est's `lin`). The weights mode is part of the
 label (`lin_eq2[blup]`, `lin_eq2[equal]`), so a number labeled `lin_FS` is never mistaken for
-h2est's.
+h2est's. BLUP keys also take `mean=pc` (label `lin_eq2[blup,pc]`): the same weights applied to
+genotypes centered at the PC mean ([frequency.md](frequency.md)), as `glaive:mean=pc`; the run must
+have the PC mean. `best`'s PC form uses it (D-0115, [best.md](best.md)).
 
 **What it assumes.** The kinship model of the pedigree (or of pedImpute's moment tables), and
 for BLUP weights the best linear predictor; equal weights assume nothing about covariances,

@@ -16,15 +16,16 @@ allele frequency, all through one posterior.  Its backup is on, so a covered pro
 estimator and one posterior variance at every SNP.  Rules that make it a cascade and not just a
 list:
 
-* **Population mean for the relatives-based methods.**  snipar_rel, glaive and the `lin_*`
-  methods use the population mean (D-0048 3: glaive on the population mean until the structured
-  benchmark says otherwise; D-0058: PC-aware means only once validated).  `best_proband`'s snipar
-  uses the pooled frequency with backup off (D-0048 5).  The PC mean enters only through
-  `uaf_pc` and `af_pc`, the lone-proband fallbacks, and only when the run asks for it (`pcs=` or
-  `mean='pc'`): without it those two are skipped and `uaf_pop` / `af_pop` serve the lone
-  probands.  With the PC mean present, the population-mean methods read the pooled frequency of
-  the same model (`PCMeanModel.pooled`).  `snipar_rel:mean=pc` and `glaive:mean=pc` are the
-  PC-mean forms, opt-in (a cascade listing them, as the benches' `best_rel_pc`).
+* **The mean model (D-0115).**  Without PCs, snipar_rel, glaive and the `lin_*` methods use the
+  population mean, `uaf_pc` and `af_pc` are skipped and `uaf_pop` / `af_pop` serve the lone
+  probands.  When the run has a PC mean (`pcs=`, `mean='pc'` or a `MeanModel.pc`; never fitted
+  unless asked for), `best` runs its PC form `BEST_PC_FORM`: snipar_rel, glaive and every
+  `lin_*` on the PC mean (`:mean=pc`), uaf_pc for the lone probands (`Cascade.for_mean`;
+  not on a FamilyEnsemble, where the PC forms are undefined).  `best:mean=pop` opts out (the
+  population-mean members, reading the pooled frequency of the same PC model,
+  `PCMeanModel.pooled`); `best:mean=pc` asks for the PC form and the PC mean.
+  `best_proband`'s snipar uses the pooled frequency with backup off (D-0048 5) and has no PC
+  form.
 * **Coverage.**  snipar_rel covers what snipar covers: a one-parent family, and two or more
   genotyped sibs with no genotyped parent when the run gives IBD.  glaive serves the rest with a
   genotyped relative, lone children with no genotyped parent included.
@@ -52,5 +53,11 @@ BEST = ['observed', 'snipar_rel', 'glaive', 'lin_FS', 'lin_eq2', 'lin_eq3', 'lin
 BEST_PROBAND = ['observed', 'snipar', 'glaive', 'lin_FS', 'lin_eq2', 'lin_eq3', 'lin_eq4',
                 'uaf_pc', 'uaf_pop', 'af_pc', 'af_pop']
 
-register_cascade('best', BEST, pcs_on_request=True)
+# the PC form of `best` (D-0115): every relatives-based member on the PC mean; the run uses it
+# when it has a PC mean (`Cascade.for_mean`), `best:mean=pop` opts out
+BEST_PC_FORM = ['observed', 'snipar_rel:mean=pc', 'glaive:mean=pc', 'lin_FS:mean=pc',
+                'lin_eq2:mean=pc', 'lin_eq3:mean=pc', 'lin_eq4:mean=pc', 'uaf_pc', 'uaf_pop',
+                'af_pc', 'af_pop']
+
+register_cascade('best', BEST, pcs_on_request=True, pc_keys=BEST_PC_FORM)
 register_cascade('best_proband', BEST_PROBAND, pcs_on_request=True)

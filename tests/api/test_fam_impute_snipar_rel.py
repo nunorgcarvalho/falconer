@@ -16,7 +16,10 @@ Checks (hybrid design, section 8, row HB-3):
   * `impute` without a method runs `best` with snipar_rel's Mendelian prior (D-0112);
   * `snipar_rel:mean=pc` reads the PC mean's per-individual frequencies: equal to the pooled
     run without PCs, more accurate and without most of the error along the deme axis in two
-    demes.
+    demes;
+  * `best` runs its PC form (snipar_rel, glaive and lin_* on the PC mean) when the run has a PC
+    mean (decision D-0115), `best:mean=pop` opts out, and without PCs `best` equals
+    `best:mean=pop`; `lin_*:mean=pc` centers at the PC mean.
 Simulated data only.
 
     python3 tests/api/test_fam_impute_snipar_rel.py        (or: pytest tests/api)
@@ -494,6 +497,129 @@ def test_pc_mean_per_individual_frequencies():
                                     freq=None))
         assert mse1 < 0.97 * mse0, (prior, mse0, mse1)
         assert al0 < -0.05 and abs(al1) < 0.2 * abs(al0), (prior, al0, al1)
+
+
+# ---- 4. best's PC form (D-0115) ----------------------------------------------------------------
+
+PC_SOURCES = ('observed', 'uaf_pc', 'af_pc')
+
+
+def _deme_sim():
+    cf = ((2, False, 'gp', 'aunt'), (1, False, 'aunt', 'cousin'), (1, True, 'none', 'aunts2'),
+          (3, False, 'cousin', 'gp'), (1, False, 'aunt', 'aunt'))
+    sim = simulate_clans(3, m=300, configs=cf, n_per=16, miss=0.02, demes=0.2)
+    n = sim['G'].shape[0]
+    pcs = (2.0 * sim['deme'] - 1.0)[:, None] + np.random.default_rng(0).normal(0, 0.05, (n, 1))
+    return sim, pcs
+
+
+@needs_fork
+def test_best_runs_its_pc_form_when_the_run_has_pcs():
+    """With a PC mean (a MeanModel.pc, or pcs= given) `best` is its PC form: every
+    relatives-based member reads the PC mean (sources end in [pc]) and the result equals
+    `best:mean=pc`; `best:mean=pop` is the population-mean form under the same PC mean (the
+    PC mean then serves only uaf_pc and af_pc), and has more error along the deme axis."""
+    sim, pcs = _deme_sim()
+    mm = _clan_pc_model(sim, 1, pcs=pcs)
+    a = run_clans(sim, 'best', mean=mm, freq=None)
+    b = run_clans(sim, 'best:mean=pc', mean=mm, freq=None)
+    c = run_clans(sim, 'best:mean=pop', mean=mm, freq=None)
+    assert a.options['cascade_mean'] == 'pc' and c.options['cascade_mean'] == 'pop'
+    sa, sc = a.source.astype(str), c.source.astype(str)
+    assert (sa != '').all() and (sc != '').all()
+    assert all(x.endswith('[pc]') or x.endswith(',pc]') or x in PC_SOURCES for x in sa)
+    assert 'snipar_rel[pc]' in sa and 'glaive[pc]' in sa
+    assert not any('[pc]' in x or ',pc]' in x for x in sc)
+    assert np.array_equal(sa, b.source.astype(str))
+    A, B, C = (np.asarray(x.par_sum, dtype=np.float64) for x in (a, b, c))
+    assert np.array_equal(A, B, equal_nan=True) and not np.allclose(A, C)
+    # pcs= given (the engine builds the PC mean from them) is a PC run too
+    kids = sim['kids']
+    _, first = np.unique(sim['clan_of'][kids], return_index=True)
+    d = run_clans(sim, 'best', pcs=pcs, freq=None,
+                  mean_options=dict(n_pcs=1, unrelated=kids[first]))
+    assert d.options['mean_model']['kind'] == 'pc' and d.options['cascade_mean'] == 'pc'
+    assert np.allclose(np.asarray(d.par_sum, dtype=np.float64), A, atol=1e-5, equal_nan=True)
+
+    def along(res):
+        E, axis = [], []
+        for i, r in enumerate(res.individuals):
+            cl = sim['clan_of'][r]
+            E.append(0.5 * np.asarray(res.par_sum[i], dtype=np.float64)
+                     - 0.5 * (sim['truth_m'][cl] + sim['truth_f'][cl]))
+            axis.append(1.0 if sim['deme'][r] == 1 else -1.0)
+        E = np.array(E)
+        f = np.asarray(mm.freq_block(np.array([[1.0, 1.0], [1.0, -1.0]]), slice(None)))
+        dirn = 0.5 * (f[0] - f[1])
+        return float(np.nanmean(E * np.array(axis)[:, None] * dirn[None, :]) / np.mean(dirn ** 2))
+    al_pc, al_pop = along(a), along(c)
+    assert al_pop < -0.05 and abs(al_pc) < 0.3 * abs(al_pop), (al_pc, al_pop)
+
+
+@needs_fork
+def test_best_without_pcs_equals_the_population_mean_form():
+    """Without a PC mean `best`, `best:mean=pop` and impute's default are the same run;
+    `best:mean=pc` needs the PC mean (an error with given frequencies); cascade parameters
+    are checked."""
+    sim = simulate_clans(4, m=200, n_per=6, miss=0.02)
+    a = run_clans(sim, 'best', block_snps=100)
+    b = run_clans(sim, 'best:mean=pop', block_snps=100)
+    args = dict(targets=sim['kids'], freq=sim['freq'], pos=sim['pos'], chrom=sim['chrom'],
+                cm=sim['cm'], ibd=ts.seg_arrays(sim['segs']), per_parent=True, block_snps=100)
+    c = fi.impute(sim['G'], sim['graph'], **args)
+    for r in (b, c):
+        assert np.array_equal(a.source, r.source)
+        assert np.array_equal(np.asarray(a.par_sum), np.asarray(r.par_sum), equal_nan=True)
+        assert r.options['cascade_mean'] == 'pop'
+    assert a.options['cascade_mean'] == 'pop' and a.options['mean_model']['kind'] != 'pc'
+    assert raises(ValueError, run_clans, sim, 'best:mean=pc')            # given frequencies
+    for bad in ('best:mean=pca', 'best:foo=1', 'best_proband:mean=pop'):
+        assert raises(ValueError, fi.resolve, bad)
+    c = fi.resolve('best:mean=pc')
+    assert not c.pcs_on_request and all(
+        'pcs' in m.requires for m in c.methods if m.key in ('snipar_rel', 'glaive', 'lin_FS'))
+
+
+def test_cascade_pc_form_is_not_used_on_an_ensemble():
+    """On a FamilyEnsemble the PC forms of glaive and snipar_rel are not defined: `best` under
+    a PC mean keeps its population-mean members there, with a note."""
+    from falconer.fam_impute._registry import Context
+
+    class _PC:
+        kind = 'pc'
+    A = fi.FamilyGraph.from_pedigree([3, 3, 3, -1, -1], [4, 4, 4, -1, -1], [0, 1, 2, -1, -1])
+    B = fi.FamilyGraph.from_pedigree([3, 3, 3, -1, -1, -1], [4, 4, 5, -1, -1, -1],
+                                     [0, 1, 2, -1, -1, -1])
+    ens = fi.FamilyGraph.from_ensemble([(A, 7.0), (B, 3.0)])
+    notes = []
+    c = fi.resolve('best')
+    on_ens = c.for_mean(Context(ens, np.arange(3), _PC(), log=notes.append))
+    on_ped = c.for_mean(Context(A, np.arange(3), _PC()))
+    assert on_ens is c and notes and 'FamilyEnsemble' in notes[0]
+    assert on_ped.mean == 'pc' and on_ped.methods[1].label == 'snipar_rel[pc]'
+
+
+def test_lin_mean_pc():
+    """lin_*:mean=pc (label lin_eq2[blup,pc]) asks for the PC mean; in a cascade under a PC mean
+    it differs from the population-mean lin_eq2, and with no PCs (the pooled frequency) it
+    equals it.  Equal weights take no PC mean."""
+    sim, pcs = _deme_sim()
+    m = fi.resolve('lin_eq2:mean=pc')
+    assert m.label == 'lin_eq2[blup,pc]' and 'pcs' in m.requires
+    assert raises(ValueError, fi.resolve, 'lin_eq2:weights=equal,mean=pc')
+    assert raises(ValueError, fi.resolve, 'lin_eq2:mean=pca')
+    out = {}
+    for k in (0, 1):
+        mm = _clan_pc_model(sim, k, pcs=pcs if k else None)
+        ok = (mm.freq > mm.eps) & (mm.freq < 1 - mm.eps)
+        for key in ('lin_eq2', 'lin_eq2:mean=pc'):
+            r = run_clans(sim, [key, 'uaf_pc'], mean=mm, freq=None, ibd=None, per_parent=False)
+            on = np.char.startswith(r.source.astype(str), 'lin_eq2')
+            assert on.any()
+            out[k, key] = np.asarray(r.par_sum, dtype=np.float64)[on][:, ok]
+    assert np.allclose(out[0, 'lin_eq2'], out[0, 'lin_eq2:mean=pc'], atol=1e-5)
+    assert not np.allclose(out[1, 'lin_eq2'], out[1, 'lin_eq2:mean=pc'], atol=1e-3)
+
 
 if __name__ == '__main__':
     import traceback

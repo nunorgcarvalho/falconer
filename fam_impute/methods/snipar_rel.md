@@ -111,7 +111,8 @@ Measured: see "Measured" below (HB-5).
 ## The PC mean (`mean='pc'`)
 
 By default (`mean='pop'`) every frequency `snipar_rel` uses is the run's pooled one, also when
-the run has the PC mean (`MeanModel.pc`, `pcs=`): the core's, the Hardy-Weinberg base of both
+the run has the PC mean (`MeanModel.pc`, `pcs=`; inside `best` such a run uses `mean='pc'`,
+D-0115, [best.md](best.md)): the core's, the Hardy-Weinberg base of both
 priors, and the center of each relative in the linear prior. With `mean='pc'` (label
 `snipar_rel[pc]`; the run must have the PC mean, as for `glaive:mean=pc`) each comes from the PC
 mean's per-individual frequencies (task-20261209-002538 checked this for D-0112):

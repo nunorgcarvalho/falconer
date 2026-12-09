@@ -141,7 +141,10 @@ METHODS = [('true', None, {}),
            # relatives-based members on the PC mean
            ('snipar_rel', 'snipar_rel', {'ibd': 'true'}),
            ('snipar_rel[pc]', 'snipar_rel:mean=pc', {'ibd': 'true', 'pc': True}),
-           ('best_rel_pc', V.BEST_REL_PC, {'ibd': 'true', 'pc': True})]
+           ('best_rel_pc', V.BEST_REL_PC, {'ibd': 'true', 'pc': True}),
+           # D-0115: `best` with PCs given is its PC form (best[pc] above); best[pop] is the
+           # opt-out, the population-mean members under the same PC mean
+           ('best[pop]', 'best:mean=pop', {'ibd': 'true', 'pc': True})]
 
 
 def _thresholds(spec):

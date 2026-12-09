@@ -264,6 +264,12 @@ def main(argv=None):
                          'parents) of the couples with both parents genotyped lose both parents\' '
                          'genotypes, so the remaining trios have parents closer in PC space')
     ap.add_argument('--no-mask', action='store_true', help='skip the masked-trio calibration')
+    ap.add_argument('--by-source', action='store_true',
+                    help='for a cascade, also fit (no correction) on the rows of each source alone '
+                         'and on all rows but that source, and print PC1 error moments by source')
+    ap.add_argument('--swap', default=None, metavar='PREFIX=KEY[;PREFIX=KEY...]',
+                    help='for a cascade, also fit with the rows whose source starts with PREFIX '
+                         'imputed by method KEY instead (same inputs as the cascade)')
     ap.add_argument('--corrs', default=None,
                     help='comma list of the moment corrections to evaluate (default all)')
     ap.add_argument('--out', required=True)
@@ -603,6 +609,9 @@ def main(argv=None):
                 say('%s %s: W singular' % (lab, cname))
         draws = {}
         _evaluate(results, lab, ni, Z, variants, Ks, Rt_i, at_i, ut_i, Y, idx, phenos, k, keep=draws)
+        if key is not None and (a.by_source or a.swap):
+            _source_diagnostics(a, fi, packed, n, fam, kw, lab, src[keep], idx, Ph, C, P, Sh, pres, vc, R0,
+                                X0, Ks, Rt_i, at_i, ut_i, Y, phenos, k, results, say)
         # ---- the within-family variant: b from exact within-family variation only ----------
         exact = tau2 <= 1e-12
         pr = par_of[R0[idx]]
@@ -706,6 +715,76 @@ def _evaluate(results, lab, ni, Zfit, variants, Ks, Rt_i, at_i, ut_i, Y, idx, ph
                                 nd_sd=float(np.std(TH[1] + TH[2] + pnd, ddof=1)),
                                 pcd_mean=float(np.mean(pdd)), pcd_sd=float(np.std(pdd, ddof=1)),
                                 pcd_se_med=float(np.median(ses)), pcd_se_rms=float(np.sqrt(np.mean(ses ** 2)))))
+
+
+def _source_diagnostics(a, fi, packed, n, fam, kw, lab, src_i, idx, Ph, C, P, Sh, pres, vc, R0, X0, Ks,
+                        Rt_i, at_i, ut_i, Y, phenos, k, results, say):
+    """Where a cascade's leak comes from (task D-0115).  `--by-source`: PC1 error moments per
+    source, and the plain fit (no correction) on each source's rows alone and on all rows but
+    them.  `--swap PREFIX=KEY`: the plain fit with the rows of the sources starting with PREFIX
+    imputed by KEY (run on the same inputs), every other row as the cascade has it."""
+    from falconer import grm
+    from falconer.rdr import parental_pcs
+    e = P - Ph
+    D = C - P
+    vd = D[:, 0].var()
+
+    def fit(name, ii, Ph_=None, Ks_=None):
+        Ph_ = Ph if Ph_ is None else Ph_
+        Zs = np.column_stack([Ph_, C])[ii]
+        Zc = Zs - Zs.mean(0)
+        S = Zc.T @ Zc / ii.size
+        Ks_ = Ks if Ks_ is None else Ks_
+        lab_ = '%s|%s' % (lab, name)
+        _evaluate(results, lab_, ii.size, Zs, [('none', np.eye(2 * k), S)],
+                  [K[np.ix_(ii, ii)] for K in Ks_], [R[np.ix_(ii, ii)] for R in Rt_i], at_i[ii], ut_i[ii],
+                  Y, idx[ii], phenos, k)
+        say('%s (%d rows):' % (lab_, ii.size))
+        _table(results, lab_, say)
+
+    if a.by_source:
+        say('\n### %s by source: rows, PC1 mean e / sd(D), Cov(C,e)/Var(D), Var(e)/Var(D), '
+            'Var(C-Ph)/Var(D), share of the total sum (C-Cbar)(e-ebar)' % lab)
+        tot = np.sum((C[:, 0] - C[:, 0].mean()) * (e[:, 0] - e[:, 0].mean()))
+        for s_ in np.unique(src_i):
+            m_ = src_i == s_
+            cm = np.sum((C[m_, 0] - C[:, 0].mean()) * (e[m_, 0] - e[:, 0].mean()))
+            say('  %-24s %5d  %+.3f  %8.3f  %7.3f  %7.3f  %+.3f' % (
+                s_, m_.sum(), e[m_, 0].mean() / np.sqrt(vd), _cov(C[m_, :1], e[m_, :1])[0, 0] / vd,
+                e[m_, 0].var() / vd, (C - Ph)[m_, 0].var() / vd, cm / tot))
+        for s_ in np.unique(src_i):
+            m_ = src_i == s_
+            if m_.sum() >= 100:
+                fit('only:' + s_, np.flatnonzero(m_))
+            if (~m_).sum() >= 100 and m_.sum() >= 20:
+                fit('drop:' + s_, np.flatnonzero(~m_))
+    for item in (a.swap.split(';') if a.swap else []):
+        pre, _, skey = item.partition('=')
+        res = fi.impute((packed, n), fam, skey, **kw)
+        indr = np.asarray(res.individuals, dtype=np.int64)
+        posr = np.full(n, -1, dtype=np.int64)
+        posr[indr] = np.arange(indr.size)
+        ps = np.asarray(res.par_sum)
+        sel = np.flatnonzero(np.char.startswith(src_i.astype(str), pre))
+        p0 = posr[R0[idx[sel]]]
+        okk = p0 >= 0
+        okk[okk] = np.isfinite(ps[p0[okk]][:, vc]).all(axis=1)
+        sel, p0 = sel[okk], p0[okk]
+        Sh2 = Sh.copy()
+        Sh2[sel] = ps[p0][:, vc]
+        Ph2 = Ph.copy()
+        Ph2[sel] = parental_pcs(pres, ps[p0])
+        e2 = P - Ph2
+        say('\nswap %s -> %s: %d rows; PC1 Cov(C,e)/Var(D) %.3f (was %.3f), Var(e)/Var(D) %.3f (was %.3f)'
+            % (pre, skey, sel.size, _cov(C[:, :1], e2[:, :1])[0, 0] / vd, _cov(C[:, :1], e[:, :1])[0, 0] / vd,
+               e2[:, 0].var() / vd, e[:, 0].var() / vd))
+        del res, ps
+        ii = np.arange(idx.size)
+        fit('swap:%s=%s' % (pre, skey), ii, Ph_=Ph2)   # GRM kept from the cascade's imputations
+        Gm = grm.rdr(X0[idx].astype(np.float32), parental_sum=Sh2, n_threads=a.threads)
+        Ks2 = [Gm.columns(kk, ii).astype(np.float64) for kk in range(3)]
+        del Gm
+        fit('swap+grm:%s=%s' % (pre, skey), ii, Ph_=Ph2, Ks_=Ks2)
 
 
 def _calibrated(a, fi, packed, n, key, kw, masks, units, Cu, Pu, het_u, roh_u, pres, vc, parental_pcs,

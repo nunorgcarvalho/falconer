@@ -400,9 +400,17 @@ def _blas_threads(G):
     return 1
 
 
+def _auto_se(G):
+    """The default standard errors of the randomized fit: the randomized sandwich for
+    parental sums (imputed parents), where the jackknife over sites is too small, and the
+    jackknife over sites for parental genotypes (true parents), where it is calibrated and
+    nearly free."""
+    return 'sandwich' if G.parents in ('sum', 'target') else 'jackknife'
+
+
 def _he_fit(G, y, X=None, *, grm_names=None, covariate_names=None, log=None, n_threads=None,
-            diagonal=False, n_probes=50, seed=0, se='jackknife', max_memory_gb=2.0,
-            add_intercept=True):
+            diagonal=False, n_probes=50, seed=0, se='auto', max_memory_gb=2.0,
+            add_intercept=True, se_probes=20):
     """Randomized HE on an RDROperators: the counterpart of `he.fit` that `rdr.fit` calls
     (same arguments and an HEStreamResult).  Rows with a missing phenotype or covariate are
     dropped."""
@@ -416,8 +424,11 @@ def _he_fit(G, y, X=None, *, grm_names=None, covariate_names=None, log=None, n_t
         if log is not None:
             log(line)
 
-    if se not in ('jackknife', None, 'none'):
-        raise ValueError("se must be 'jackknife' or None for the randomized fit, got %r" % (se,))
+    if se not in ('auto', 'jackknife', 'sandwich', None, 'none'):
+        raise ValueError("se must be 'auto', 'jackknife', 'sandwich' or None for the randomized "
+                         "fit, got %r" % (se,))
+    if se == 'auto':
+        se = _auto_se(G)
     jackknife = se == 'jackknife'
     if jackknife and G.n_blocks < 2:
         raise ValueError('the jackknife needs at least 2 blocks of sites (operators(n_blocks=))')
@@ -453,13 +464,14 @@ def _he_fit(G, y, X=None, *, grm_names=None, covariate_names=None, log=None, n_t
                         diagonal=diagonal, n_probes=n_probes, seed=seed, jackknife=jackknife,
                         n_blocks=G.n_blocks, max_memory_gb=max_memory_gb, say=say, msgs=msgs,
                         timing={}, t_start=t_start, blas=blas, store_dtype=np.float32,
-                        diagnostics=dict(n_snps=int(G.n_snps), parents=G.parents))
+                        diagnostics=dict(n_snps=int(G.n_snps), parents=G.parents),
+                        sandwich=se == 'sandwich', se_probes=se_probes)
     finally:
         _Decoded._held[:] = [None, None]            # release the last decoded block
 
 
 def fit_streaming(geno, y, pcs=None, X=None, *, mother=None, father=None, parental_sum=None,
-                  rows=None, freq=None, n_probes=50, seed=0, se='jackknife', n_blocks=100,
+                  rows=None, freq=None, n_probes=50, seed=0, se='auto', n_blocks=100,
                   diagonal=False, max_memory_gb=2.0, log=None, n_threads=1, **rdr_kw):
     """RDR by randomized Haseman-Elston from genotypes, without an n x n matrix: the
     estimator of `rdr.fit(grm.rdr(geno, ...), y, pcs, X, method='he')` with the traces

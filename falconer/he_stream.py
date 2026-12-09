@@ -72,7 +72,8 @@ _DECODE_DOUBLES = 1 << 23          # decoded doubles per diagonal step: 64 MB
 @dataclass
 class HEStreamResult(HEResult):
     """The result of `fit_streaming`: an HEResult (same estimates and table) plus the
-    randomization.  se_method is 'jackknife' (over blocks of sites) or 'none'."""
+    randomization.  se_method is 'jackknife' (over blocks of sites), 'sandwich' (randomized
+    Gaussian sandwich; se_probes, se_seed are the fit's probes) or 'none'."""
     n_probes: int = 0
     seed: object = None
     n_sites: list = None                # polymorphic sites per component
@@ -230,8 +231,87 @@ def _moments(S, cnt, Q, r, B, diagonal):
     return M, q
 
 
+def _apply(ops, comps, X, cnt):
+    """(K, n, l) the products S_k X / cnt[k] = K_k X of every component with X (n, l), over
+    all site blocks (one rmatvec and one matvec pass per operator)."""
+    n, l = X.shape
+    X = np.ascontiguousarray(X)
+    out = np.zeros((len(comps), n, l))
+    for b in range(len(ops[0])):
+        out += _expand(ops, comps, b, _project(ops, comps, b, X), n, l)
+    return out / cnt[:, None, None]
+
+
+def _sandwich_streaming(ops, comps, Q, W, KW, d, cnt, theta, M, diagonal, max_memory_gb,
+                        se_probes=None):
+    """The Gaussian sandwich of `he.fit` (se='sandwich'), cov(theta) = M^-1 cov(q) M^-T with
+    cov(q_a, q_b) = 2 tr(A_a V' A_b V'), V' = P V P at the fitted V, estimated from the fit's
+    own probes w = P z (Hutchinson): tr(A_a V' A_b V') ~ mean_w (V' A_a w)'(A_b V' w).  As
+    w = P w and V' P = V', E[w' A_a V' A_b V' w] = tr(A_a V' A_b V') exactly.
+
+    W (n, B) the projected probes and KW (K, n, B) their products K_k W from the fit, d (K, n)
+    the diagonals (None with diagonal=True; A_a = K_a - D_a otherwise).  The sandwich uses
+    the first se_probes of them (default all): one more pass over the genotypes, on
+    (K + 1) se_probes columns ([V' w, P A_a w]), in batches of probes that keep its output
+    within max_memory_gb / 2.
+
+    Also returns the Monte Carlo covariance of theta from the random traces: theta =
+    M^-1 q with M's probe terms a mean over probes, so cov_mc = M^-1 C M^-T with C (K + 1,
+    K + 1) the covariance over probes of the per-probe terms M^(j)[:K, :K] theta[:K], / B."""
+    K = len(comps)
+    n, B_all = W.shape
+    B = B_all if se_probes is None else int(min(max(1, se_probes), B_all))
+
+    def proj(X):
+        return X - Q @ (Q.T @ X)
+
+    def test(a, KX, X):                                   # A_a X from K_a X
+        return KX if diagonal else KX - d[a][:, None] * X
+
+    Ws, KWs = W[:, :B], KW[:, :, :B]
+    AW = [test(a, KWs[a], Ws) for a in range(K)]
+    H = theta[K] * Ws
+    for k in range(K):
+        H = H + theta[k] * KWs[k]
+    H = proj(H)                                           # V' w (w = P w)
+    step = int(max(1, min(B, max_memory_gb * (1 << 29) / (8.0 * K * n * (K + 1)))))
+    S = np.zeros((K + 1, K + 1))
+    for lo in range(0, B, step):
+        j = slice(lo, min(B, lo + step))
+        b = j.stop - j.start
+        Hb = H[:, j]
+        PA = [proj(AW[a][:, j]) for a in range(K)]        # P A_a w
+        RX = _apply(ops, comps, np.hstack([Hb] + PA), cnt)
+        T = []
+        for a in range(K):                                # V' A_a w = P V P A_a w
+            V = theta[K] * PA[a]
+            for k in range(K):
+                V = V + theta[k] * RX[k][:, (a + 1) * b:(a + 2) * b]
+            T.append(proj(V))
+        T.append(Hb)                                      # A = I: V' w
+        Sb = [test(c, RX[c][:, :b], Hb) for c in range(K)] + [Hb]          # A_c V' w
+        for a in range(K + 1):
+            for c in range(K + 1):
+                S[a, c] += float(np.sum(T[a] * Sb[c]))
+    Cq = (S + S.T) / B                                    # 2 tr(.) = 2 * symmetrized mean
+    Minv = np.linalg.inv(M)
+    cov = Minv @ Cq @ Minv.T
+    # Monte Carlo part (all the fit's probes): per-probe terms of M's probe block, applied
+    # to theta
+    B = B_all
+    QKW = [Q.T @ KW[k] for k in range(K)]
+    U = np.zeros((K + 1, B))
+    for a in range(K):
+        for k in range(K):
+            U[a] += theta[k] * (np.einsum('ij,ij->j', KW[a], KW[k])
+                                - np.einsum('ij,ij->j', QKW[a], QKW[k]))
+    C = np.cov(U) / B if B > 1 else np.zeros((K + 1, K + 1))
+    return cov, Minv @ C @ Minv.T
+
+
 def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jackknife=True,
-                   max_memory_gb=1.0, say=None, store_dtype=np.float64):
+                   max_memory_gb=1.0, say=None, store_dtype=np.float64, sandwich=False,
+                   se_probes=None):
     """Randomized HE on operators.  ops: list over operators l of lists over site blocks b
     (all of the same length; operators of one cross term cover the same sites in each block),
     each with n, m, matvec, rmatvec, block (optional: polymorphic, trace, m_poly, as
@@ -289,7 +369,16 @@ def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jac
             Mb, qb = _moments(_add(full, p, -1.0), cnt - cnt_b[b], Q, r, B, diagonal)
             jk[b] = np.linalg.solve(Mb, qb)
         timing['jackknife'] = time.time() - t0
-    return dict(theta=theta, M=M, q=q, cnt=cnt, jk=jk, timing=timing, stored=bool(store))
+    cov_sw = cov_mc = None
+    if sandwich:
+        t0 = time.time()
+        KW = np.stack([full['SV'][k][:, :B] / cnt[k] for k in range(K)])
+        d = None if diagonal else full['d'] / cnt[:, None]
+        cov_sw, cov_mc = _sandwich_streaming(ops, comps, Q, W, KW, d, cnt, theta, M,
+                                             diagonal, max_memory_gb, se_probes)
+        timing['sandwich'] = time.time() - t0
+    return dict(theta=theta, M=M, q=q, cnt=cnt, jk=jk, timing=timing, stored=bool(store),
+                cov_sandwich=cov_sw, cov_mc=cov_mc)
 
 
 # --------------------------------------------------------------------------
@@ -330,7 +419,7 @@ def _n_rows(geno):
 
 def fit_streaming(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=50, seed=0,
                   se='jackknife', n_blocks=100, add_intercept=True, covariate_names=None,
-                  max_memory_gb=1.0, log=None, n_threads=1):
+                  max_memory_gb=1.0, log=None, n_threads=1, se_probes=20):
     """Randomized Haseman-Elston regression from genotypes, without an n x n matrix.
     Returns an HEStreamResult (see the module docstring of falconer.he_stream).
 
@@ -346,7 +435,9 @@ def fit_streaming(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=5
     n_probes   random probes for tr(P K_a P K_k); the Monte Carlo noise shrinks as
                1/sqrt(n_probes)
     seed       seed of the probes (numpy default_rng)
-    se         'jackknife' (default; over n_blocks blocks of sites) or None
+    se         'jackknife' (default; over n_blocks blocks of sites), 'sandwich' (the Gaussian
+               sandwich of he.fit from the same probes, plus their Monte Carlo variance; one
+               more pass over the genotypes on (K + 1) n_probes columns) or None
     n_blocks   contiguous site blocks (the jackknife units, and the unit of work)
     max_memory_gb  keep the per-block products for the jackknife (n (n_probes + c) doubles
                per block and component) when they fit, otherwise recompute them (one more
@@ -366,8 +457,8 @@ def fit_streaming(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=5
         if log is not None:
             log(line)
 
-    if se not in ('jackknife', None, 'none'):
-        raise ValueError("se must be 'jackknife' or None, got %r" % (se,))
+    if se not in ('jackknife', 'sandwich', None, 'none'):
+        raise ValueError("se must be 'jackknife', 'sandwich' or None, got %r" % (se,))
     jackknife = se == 'jackknife'
     nt = int(n_threads) if n_threads else available_cpus()
     genos = list(geno) if isinstance(geno, list) else [geno]
@@ -424,16 +515,19 @@ def fit_streaming(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=5
                     cnames, keep, diagonal=diagonal, n_probes=n_probes, seed=seed,
                     jackknife=jackknife, n_blocks=n_blocks, max_memory_gb=max_memory_gb,
                     say=say, msgs=msgs, timing=timing, t_start=t_start,
-                    diagnostics=dict(n_snps=n_sites_all))
+                    diagnostics=dict(n_snps=n_sites_all), sandwich=se == 'sandwich',
+                    se_probes=se_probes)
 
 
 def _fit_ops(ops, terms, comps, yk, Xk, cnames, individuals, *, diagonal, n_probes, seed,
              jackknife, n_blocks, max_memory_gb, say, msgs, timing, t_start, diagnostics=None,
-             blas=1, store_dtype=np.float64):
+             blas=1, store_dtype=np.float64, sandwich=False, se_probes=None):
     """The randomized HE fit on per-block operators `ops` and components `terms` (see
     `_streaming_fit`), packaged as an HEStreamResult.  yk (n,), Xk (n, c) the phenotype and
     every fixed-effect column (intercept included) of the individuals used; `individuals`
-    their rows in the input.  BLAS runs on `blas` threads during the fit."""
+    their rows in the input.  BLAS runs on `blas` threads during the fit.  sandwich=True
+    (with jackknife=False): standard errors from the randomized Gaussian sandwich
+    (`_sandwich_streaming`) plus the Monte Carlo variance of the random traces."""
     K = len(comps)
     inout = import_tool('fastgreml', 'inout')
     from scipy.linalg import qr
@@ -449,10 +543,11 @@ def _fit_ops(ops, terms, comps, yk, Xk, cnames, individuals, *, diagonal, n_prob
     with blas_threads(blas):
         out = _streaming_fit(ops, terms, Q, yk, diagonal=bool(diagonal), n_probes=n_probes,
                              seed=seed, jackknife=jackknife, max_memory_gb=max_memory_gb, say=say,
-                             store_dtype=store_dtype)
+                             store_dtype=store_dtype, sandwich=sandwich, se_probes=se_probes)
     timing.update(out['timing'])
     theta, M, q, jk = out['theta'], out['M'], out['q'], out['jk']
     shares = _shares(theta)
+    n_se = int(n_probes) if se_probes is None else int(min(max(1, se_probes), n_probes))
     if jackknife:
         f = (n_blocks - 1) / n_blocks
 
@@ -461,6 +556,13 @@ def _fit_ops(ops, terms, comps, yk, Xk, cnames, individuals, *, diagonal, n_prob
             return f * D.T @ D
 
         cov, scov = jcov(jk), jcov(_shares(jk))
+    elif sandwich:
+        cov = out['cov_sandwich'] + out['cov_mc']
+        tot = theta.sum()
+        J = np.zeros((K + 2, K + 1))                      # d(shares, h2) / d(theta)
+        J[:K + 1] = (np.eye(K + 1) - shares[:K + 1, None]) / tot
+        J[K + 1] = (np.r_[np.ones(K), 0.0] - shares[K + 1]) / tot
+        scov = J @ cov @ J.T
     else:
         cov, scov = np.full((K + 1, K + 1), np.nan), np.full((K + 2, K + 2), np.nan)
     shares_se = _sd(scov)
@@ -468,17 +570,24 @@ def _fit_ops(ops, terms, comps, yk, Xk, cnames, individuals, *, diagonal, n_prob
     diag = dict(condition=float(np.linalg.cond(M)), n_covariates=int(Q.shape[1]),
                 kernel=bool(all(getattr(o, 'kernel', False) for ol in ops for o in ol)),
                 jackknife_stored=out['stored'])
+    if sandwich:
+        # share of each variance that is Monte Carlo noise of the random traces
+        with np.errstate(invalid='ignore', divide='ignore'):
+            diag['se_mc_share'] = [float(v) for v in np.diag(out['cov_mc']) / np.diag(cov)]
     diag.update(diagnostics or {})
     res = HEStreamResult(
         components=list(comps), covariates=list(cnames), n=int(n), var=theta, var_se=_sd(cov),
         cov=cov, pve=shares[:K + 1], pve_se=shares_se[:K + 1], pve_cov=scov[:K + 1, :K + 1],
         h2=float(shares[K + 1]), h2_se=float(shares_se[K + 1]),
-        se_method='jackknife' if jackknife else 'none', diagonal=bool(diagonal), M=M, q=q,
+        se_method='jackknife' if jackknife else ('sandwich' if sandwich else 'none'),
+        diagonal=bool(diagonal), M=M, q=q, se_probes=n_se if sandwich else 0,
+        se_seed=seed if sandwich else None,
         n_blocks=n_blocks if jackknife else 0, jackknife=jk, individuals=individuals,
         messages=msgs, diagnostics=diag, n_probes=int(n_probes), seed=seed, n_sites=n_sites)
     say('randomized Haseman-Elston regression (%s), n = %d, %d probes (seed %s), standard errors: %s'
         % ('with the squares' if diagonal else 'distinct pairs', n, int(n_probes), seed,
-           'jackknife over %d blocks of sites' % n_blocks if jackknife else 'none'))
+           'jackknife over %d blocks of sites' % n_blocks if jackknife else
+           ('sandwich from %d of the probes' % n_se if sandwich else 'none')))
     for e in res.table():
         say('  %-24s %12.6g  (se %.4g)' % (e.name, e.estimate, e.se))
     res.timing = dict(timing, total=time.time() - t_start)

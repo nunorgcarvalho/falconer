@@ -164,8 +164,40 @@ def test_reuse_subset_and_errors():
     assert r4.fit.diagonal and r4.fit.n_blocks == 4
 
 
+def test_sandwich_approaches_exact_and_auto_default():
+    """se='sandwich' on the operators gives the exact route's sandwich (he.fit with exact
+    traces) for true parents (rows of geno) and parental sums; se='auto' (the default) is the
+    sandwich for parental sums and the jackknife over sites for parental genotypes."""
+    d = data()
+    kid = d['kid_rows']
+    forms = (('index', grm.rdr(d['G'], d['mother'], d['father']),
+              rdr.operators(d['G'], d['mother'], d['father'], n_blocks=5)),
+             ('sum', grm.rdr(d['G'][kid], parental_sum=d['S']),
+              rdr.operators(d['G'][kid], parental_sum=d['S'], n_blocks=5)))
+    for what, E, ops in forms:
+        ex = rdr.fit(E, d['y'], d['pcs'], d['X'], method='he', n_probes=0)
+        st = rdr.fit(ops, d['y'], d['pcs'], d['X'], method='he', n_probes=2000, seed=4,
+                     se='sandwich', se_probes=2000)
+        assert st.fit.se_method == 'sandwich' and st.fit.se_probes == 2000, what
+        close(st.var_se, ex.var_se, 0.05, what + ': var se')
+        close([st.v_direct_se, st.v_nondirect_se], [ex.v_direct_se, ex.v_nondirect_se], 0.05,
+              what + ': totals se')
+        auto = rdr.fit(ops, d['y'], d['pcs'], d['X'], method='he', n_probes=20)
+        assert auto.fit.se_method == ('sandwich' if what == 'sum' else 'jackknife'), what
+        assert np.all(np.isfinite(auto.var_se)), what
+        if what == 'sum':
+            assert auto.fit.se_probes == 20, what                         # the default
+    try:
+        rdr.fit(ops, d['y'], method='he', se='bootstrap')
+    except ValueError as e:
+        assert 'se must be' in str(e)
+    else:
+        raise AssertionError('accepted se=bootstrap')
+
+
 TESTS = [test_exact_parts_every_parent_form, test_probe_traces_are_unbiased,
-         test_many_probes_approach_exact_fit, test_reuse_subset_and_errors]
+         test_many_probes_approach_exact_fit, test_reuse_subset_and_errors,
+         test_sandwich_approaches_exact_and_auto_default]
 
 if __name__ == '__main__':
     ok = 0

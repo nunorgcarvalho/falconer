@@ -123,11 +123,16 @@ mean's per-individual frequencies (task-20261209-002538 checked this for D-0112)
 - the linear prior centers each relative at her own frequency and each parent's prior mean at
   hers; its genotype variance is at the mean of the two parents' frequencies;
 - the Mendelian prior puts each founder of the subpedigree at her own frequency, and the unknown
-  parent of a node with one parent in the subpedigree at that parent's.
+  parent of a node with one parent in the subpedigree at that parent's. A latent node with no
+  genotyped child has no ancestry information in the PC mean (its score is the population
+  mean), so for these founders the design is the mean of its children's that have one, from
+  the youngest generation up: a latent grandparent carries the ancestry her grandchildren
+  show. Without this step the Mendelian prior kept most of the pooled frequency's error along
+  the ancestry axis in the bn05 population.
 
 A couple without relatives gets `snipar_pc`'s value. Not available on an ensemble. In a
 two-deme test (tests/api/test_fam_impute_snipar_rel.py) it lowers the error of the mean parent by
-6-8% and removes 60-95% of the error along the deme axis that the pooled frequency leaves.
+8% and removes over 95% of the error along the deme axis that the pooled frequency leaves.
 
 ## Use
 

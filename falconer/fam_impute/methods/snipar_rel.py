@@ -62,7 +62,9 @@ Parameters (`snipar_rel:kappa=0.7,degree=3`):
                 (her node's design, a latent parent's shrunk ancestry score), the linear prior
                 centers each relative at her own frequency, and the Mendelian prior puts each
                 founder of the subpedigree at her own and the unknown parent of a one-parent
-                node at that parent's.  Not on an ensemble
+                node at that parent's, where a latent node with no genotyped child (whose PC
+                score is the population mean) takes the mean design of its informed children
+                (`_upward_design`).  Not on an ensemble
   phased, half_window, ibd_threshold, pcov   as `snipar`
 `mate_freqs` does not exist here: a one-parent family's missing parent gets her own prior.
 
@@ -128,6 +130,31 @@ def _relatives(mp):
         return r2, nrel, info
     r2 = np.asarray(mp.r2, dtype=np.float64)
     return r2, np.asarray(mp.n_relatives, dtype=np.float64), (np.nan_to_num(r2) > _R2_EPS).any(1)
+
+
+def _upward_design(fam, nd):
+    """(N, K+1) node designs for the Mendelian prior's founders under the PC mean: a latent node
+    the PC mean has no information on (no genotyped child: its score is the population mean)
+    takes the mean design of its children that have one, from the youngest generation up.  A
+    latent grandparent then carries her child's ancestry, which the children of that child
+    inform, instead of the population mean."""
+    from .._messages import _children_csr
+    D = np.array(nd, dtype=np.float64, copy=True)
+    indptr, kids = _children_csr(fam)
+    gen = np.asarray(fam.genotyped, dtype=bool)
+    nk = np.diff(indptr)
+    owner = np.repeat(np.arange(nk.size), nk)
+    ngk = np.bincount(owner, weights=gen[kids].astype(np.float64), minlength=nk.size)
+    informed = gen | (ngk > 0)
+    for v in np.asarray(fam.order)[::-1].tolist():           # children before parents
+        if informed[v] or nk[v] == 0:
+            continue
+        ch = kids[indptr[v]:indptr[v + 1]]
+        ok = ch[informed[ch]]
+        if ok.size:
+            D[v] = D[ok].mean(axis=0)
+            informed[v] = True
+    return D
 
 
 @register('snipar_rel')
@@ -200,7 +227,7 @@ class SniparRel(Snipar):
             rows = np.union1d(rows, pp.rows).astype(np.int64)
             st.peel_loc = np.searchsorted(rows, pp.rows)
             if st.use_pc:
-                st.peel_D = nd[pp.freq_nodes]
+                st.peel_D = _upward_design(ctx.fam, nd)[pp.freq_nodes]
             plan.diagnostics['mendelian'] = dict(pp.diagnostics, inconsistent_cells=0)
         # targets whose prior is not HWE
         st.rel_t = (st.gauss_t if st.pp is None

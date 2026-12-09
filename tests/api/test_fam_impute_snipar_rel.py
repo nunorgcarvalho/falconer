@@ -451,7 +451,7 @@ def test_pc_mean_per_individual_frequencies():
     With no PCs (every frequency the fit set's pooled one) it equals snipar_rel, both priors,
     at every SNP whose frequency the PC mean does not clip.  In two demes it is more accurate
     than snipar_rel on the pooled frequency, for both priors, and removes most of the error
-    along the deme axis.  It needs the PC mean of the run."""
+    along the deme axis (the Mendelian prior's founders carry their descendants' ancestry).  It needs the PC mean of the run."""
     cf = ((2, False, 'gp', 'aunt'), (1, False, 'aunt', 'cousin'), (1, True, 'none', 'aunts2'),
           (3, False, 'cousin', 'gp'), (2, False, 'none', 'none'))
     sim = simulate_clans(2, m=300, configs=cf, n_per=8, miss=0.02)
@@ -493,7 +493,7 @@ def test_pc_mean_per_individual_frequencies():
         mse1, al1 = stats(run_clans(sim, 'snipar_rel:prior=%s,mean=pc' % prior, mean=mm,
                                     freq=None))
         assert mse1 < 0.97 * mse0, (prior, mse0, mse1)
-        assert al0 < -0.05 and abs(al1) < 0.5 * abs(al0), (prior, al0, al1)
+        assert al0 < -0.05 and abs(al1) < 0.2 * abs(al0), (prior, al0, al1)
 
 if __name__ == '__main__':
     import traceback

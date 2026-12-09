@@ -22,6 +22,18 @@ What it does, all vectorized over states:
 Every candidate state tested against an observation counts as one search **step**; the chain
 bounds the steps (D-0079, as amended by the design session in 4.5.2).
 
+Speedups (D-0110), exact: the same states in the same order, the same step counts.
+  * `start` runs the compiler's search through a memoized, resumable cursor (`_search`): one
+    subtree memo per state space, shared by every code set, and one cursor per code set, so
+    probes, root enumerations and restarts of the same or neighboring intervals replay work
+    already done.  Steps are **algorithm steps**: a replayed subtree counts the steps it took
+    when first explored, so the limits stop the chain where the plain search would.
+  * `closure` and the chain's breakpoint step test their candidates, each one event away from
+    a state known to match, incrementally (`consistent_moves`, `_moves`): only what the event
+    can change is recomputed and tested.
+`StateSpace(memo=False, incremental=False)` runs the plain search and the full checks (the
+reference, for tests).
+
 Links (TM-2c, design 3.4.2).  With link groups in the compiled pedigree, `founder_ids` applies
 the on values (the later end's founder allele becomes a copy of the earlier end's), and a
 state is **valid** when no group has two values on and no founder allele is made a copy of two
@@ -34,6 +46,8 @@ links=False)` gives the window's own partition (link values ignored).
 import numpy as np
 
 from ._compile import (Partition, PairObservation, _SRC_OWN, _SRC_PIN)
+from ._moves import MoveChecker, INCREMENTAL_MIN
+from ._search import SearchPlan, SearchCursor
 
 __all__ = ['StateSpace', 'LimitExceeded']
 
@@ -58,11 +72,21 @@ class StateSpace:
     cp      the compiled pedigree
     fixed   {bit: value} bits held fixed (their events are never used)
     lazy    links only where the observation needs them (module notes; no effect without
-            links)"""
+            links)
+    memo    `start` through the memoized cursor (module notes); False: the plain search
+    incremental  `consistent_moves` (closure, the chain's breakpoints) by incremental checks
+            (module notes); False: the full check.  The attribute `incremental_min` (default
+            `_moves.INCREMENTAL_MIN`) is the smallest block of candidates checked so"""
 
-    def __init__(self, cp, fixed=None, lazy=True):
+    def __init__(self, cp, fixed=None, lazy=True, memo=True, incremental=True):
         self.cp = cp
         self.lazy = bool(lazy)
+        self.memo = bool(memo)
+        self.incremental = bool(incremental)
+        self._plan = None                   # the search plan and memo, built on first use
+        self._cursors = {}                  # code set (bytes) -> its search cursor
+        self._moves = None                  # the incremental checker, built on first use
+        self.incremental_min = INCREMENTAL_MIN
         self.has_links = bool(getattr(cp, 'links', None))
         if self.has_links:
             # raw founder ids of each node's two sides (-1 where the side is not a founder allele)
@@ -131,12 +155,16 @@ class StateSpace:
         """Sort keys of packed rows (a void view)."""
         return _void(packed)
 
-    def unique(self, packed):
-        """Sorted unique rows, and the inverse index."""
+    def unique(self, packed, return_index=False):
+        """Sorted unique rows, and the inverse index; with return_index, also the index of
+        each unique row's first occurrence (second value)."""
         if packed.shape[0] == 0:
-            return packed, np.zeros(0, np.int64)
+            z = np.zeros(0, np.int64)
+            return (packed, z, z) if return_index else (packed, z)
         k = _void(packed)
         _, first, inv = np.unique(k, return_index=True, return_inverse=True)
+        if return_index:
+            return packed[first], first, inv.ravel()
         return packed[first], inv.ravel()
 
     def lookup(self, sorted_packed, packed):
@@ -289,29 +317,67 @@ class StateSpace:
             ok[a + alive] = True
         return ok
 
+    def consistent_moves(self, src, src_idx, cand, ev, codes, prev=None):
+        """(k,) bool, as `consistent(cand, codes)`, for single-event moves: cand =
+        src[src_idx] ^ event_masks[ev], where every source matches `prev` (default: `codes`).
+        Checked incrementally (module notes, `_moves`) unless `incremental` is off, the block
+        has fewer than `incremental_min` candidates (default `_moves.INCREMENTAL_MIN`) or links
+        are lazy (whose check is not per move)."""
+        if not self.incremental or cand.shape[0] < self.incremental_min or \
+                (self.has_links and self.lazy):
+            return self.consistent(cand, codes)
+        if self._moves is None:
+            self._moves = MoveChecker(self)
+        ok = self._moves.check(src, src_idx, cand, ev, codes, prev)
+        if self.has_links:
+            ok &= self.valid(cand)
+        return ok
+
     # -- sets -----------------------------------------------------------------------------
+
+    def cursor(self, codes):
+        """The search cursor of a code set (`_search.SearchCursor`), created on first use and
+        kept, with the state space's shared memo."""
+        codes = np.asarray(codes, dtype=np.int8)
+        if codes.size != self.n_pairs:
+            raise ValueError('the pair observation has %d codes, expected %d'
+                             % (codes.size, self.n_pairs))
+        key = codes.tobytes()
+        cur = self._cursors.get(key)
+        if cur is None:
+            if self._plan is None:
+                self._plan = SearchPlan(self.cp, self.fixed or None)
+            cur = self._cursors[key] = SearchCursor(self._plan, codes.tolist())
+        return cur
 
     def start(self, codes, cap=None, max_steps=None):
         """The full compatible set of pair codes (`CompiledPedigree.compatible`), packed and
-        sorted, the search steps it took, and why it stopped (None, 'cap', 'steps')."""
+        sorted, the search steps it took, and why it stopped (None, 'cap', 'steps').  The
+        same with or without `memo` (module notes)."""
+        if self.memo:
+            out, steps, stopped = self.cursor(codes).query(cap, max_steps)
+        else:
+            out, steps, stopped = self._start_plain(codes, cap, max_steps)
+        P = self.pack_ints(out)
+        P, _ = self.unique(P)
+        if self.has_links and self.lazy and P.shape[0]:
+            P = P[self.consistent(P, codes)]
+        return P, steps, stopped
+
+    def _start_plain(self, codes, cap, max_steps):
+        """`start`'s search by `CompiledPedigree._search`: (states, steps, stopped)."""
         obs = PairObservation(tuple(int(c) for c in codes))
         info = {}
         out = []
-        it = self.cp._search(obs, self.fixed or None, max_steps, info)
         stopped = None
-        for s in it:
+        for s in self.cp._search(obs, self.fixed or None, max_steps, info):
             if cap is not None and len(out) >= int(cap):
                 stopped = 'cap'
                 break
             out.append(s)
         if stopped is None and info.get('stopped'):
             stopped = info['stopped']
-        steps = int(info.get('steps', 0))
-        P = self.pack_ints(out)
-        P, _ = self.unique(P)
-        if self.has_links and self.lazy and P.shape[0]:
-            P = P[self.consistent(P, codes)]
-        return P, steps, stopped
+        return out, int(info.get('steps', 0)), stopped
 
     def closure(self, seeds, codes, events, budget=None, cap=None):
         """States of the compatible set of `codes` reachable from `seeds` (compatible, packed)
@@ -321,7 +387,8 @@ class StateSpace:
         S, _ = self.unique(seeds)
         if S.shape[0] == 0 or len(events) == 0:
             return S, 0
-        masks = self.event_masks[np.asarray(events, dtype=np.int64)]
+        events = np.asarray(events, dtype=np.int64)
+        masks = self.event_masks[events]
         E = masks.shape[0]
         steps = 0
         bad = np.zeros((0, self.nbytes), np.uint8)
@@ -332,19 +399,20 @@ class StateSpace:
             for a in range(0, frontier.shape[0], per):
                 F = frontier[a:a + per]
                 cand = (F[:, None, :] ^ masks[None, :, :]).reshape(-1, self.nbytes)
-                cand, _ = self.unique(cand)
-                cand = cand[self.lookup(S, cand) < 0]
+                cand, first, _ = self.unique(cand, return_index=True)
+                sel = self.lookup(S, cand) < 0
                 if bad.shape[0]:
-                    cand = cand[self.lookup(bad, cand) < 0]
-                if new_parts:
-                    for q in new_parts:
-                        cand = cand[self.lookup(q, cand) < 0]
+                    sel &= self.lookup(bad, cand) < 0
+                for q in new_parts:
+                    sel &= self.lookup(q, cand) < 0
+                cand, first = cand[sel], first[sel]
                 if cand.shape[0] == 0:
                     continue
                 steps += cand.shape[0]
                 if budget is not None and steps > budget:
                     raise LimitExceeded('steps', 'closure')
-                ok = self.consistent(cand, codes)
+                # each candidate is one event away from a frontier state, which matches
+                ok = self.consistent_moves(F, first // E, cand, events[first % E], codes)
                 if (~ok).any():
                     bad, _ = self.unique(np.concatenate([bad, cand[~ok]]))
                 if ok.any():

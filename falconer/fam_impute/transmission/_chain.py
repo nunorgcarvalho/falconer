@@ -44,9 +44,23 @@ needs a restart is not penalized for the contradiction).
 **Limits (D-0079 with 4.5.2).**  The live states after pruning are bounded by `max_live`, and
 the search steps (candidate states tested against an observation: enumeration at the root,
 closures, breakpoint successors) by `max_steps`; reaching either raises `LimitExceeded`, and the
-caller falls back (degree cap 2).  **Restart (3.4):** when no compatible state is reached at a
-breakpoint, the chain restarts there from the stationary law on the new compatible set and the
-event is counted.
+caller falls back (degree cap 2).  Steps are **algorithm steps** (D-0110): the work the plain
+algorithm would do, whatever is replayed or skipped (`_states` module notes), so a limit stops
+the chain at the same point in every implementation.  **Restart (3.4):** when no compatible
+state is reached at a breakpoint, the chain restarts there from the stationary law on the new
+compatible set and the event is counted.
+
+**Impossible intervals** (an observation no state matches) cannot be restarted into; they are
+dropped from the track (`run_chain`).  They are found by **probes**, a search for one state of
+each interval.  With `probes='lazy'` (the default, D-0110) the chain first runs without probing;
+on exact input there is nothing to find, and the probes, which cost most of the time on dense
+pedigrees, are never run.  The first time the chain proves an interval impossible (a restart
+into it, or every root candidate, finds no state), every interval is probed and the chain is
+rerun without the impossible ones.  Every step is charged to `max_steps`, those of an abandoned
+run included.  `probes='all'` probes every interval before the chain (the previous rule).  The
+two give the same result wherever both finish; 'lazy' charges fewer steps when no interval is
+impossible, so it can finish where 'all' reaches the step limit, and it never runs probes 'all'
+would not.
 
 **Label evidence (3.3).**  `origin_prior` is a likelihood at the chromosome's start and
 `origin_evidence` at its records' midpoints, on "haplotype 1 is truly maternal"
@@ -86,12 +100,21 @@ class ChainError(Exception):
     """The chain cannot run: an interval whose observation no state matches."""
 
 
+class _Impossible(ChainError):
+    """The chain found intervals whose observation no state matches (a restart into one, or
+    every root candidate): `intervals`, indices into the runner's track."""
+
+    def __init__(self, msg, intervals):
+        super().__init__(msg)
+        self.intervals = [int(j) for j in intervals]
+
+
 @dataclass
 class ChainOptions:
     """Options of the chain (module notes).
 
     max_live    live states per site after pruning (D-0079's limit)
-    max_steps   search steps per chromosome
+    max_steps   search steps per chromosome (algorithm steps, module notes)
     prune       per step, the lightest states whose total normalized weight is at most this
                 are dropped (0: exact)
     n_start     candidate root intervals (the most active segments)
@@ -100,6 +123,7 @@ class ChainOptions:
     dense_max   live sets up to this size use a dense matrix exponential
     closure_cap a closure larger than this many states stops the chain ('live')
     on_contradiction  'restart' (default, design 3.4) or 'fail' (raise `ChainError`)
+    probes      how impossible intervals are found (module notes): 'lazy' (default) or 'all'
     root        force the root interval (tests: the result does not depend on it)"""
     max_live: int = 10000
     max_steps: int = 5_000_000
@@ -110,6 +134,7 @@ class ChainOptions:
     dense_max: int = 300
     closure_cap: int = 100000
     on_contradiction: str = 'restart'
+    probes: str = 'lazy'
     root: int = None
 
 
@@ -659,14 +684,21 @@ class _Runner:
         cand = (src[:, None, :] ^ sp.event_masks[act][None, :, :]).reshape(-1, sp.nbytes)
         w = lam.reshape(-1)
         si = np.repeat(np.arange(src.shape[0]), act.size)
+        ev = np.tile(act, src.shape[0])
         keep = w > 0
-        cand, w, si = cand[keep], w[keep], si[keep]
+        cand, w, si, ev = cand[keep], w[keep], si[keep], ev[keep]
+        codes = self.track.codes[j_next]
         if self.has_links and sp.lazy:
-            cand, w, si = self._composite(cand, w, si, np.repeat(act[None, :], src.shape[0],
-                                                                 axis=0).reshape(-1)[keep])
-        U, inv = sp.unique(cand)
-        self._count(U.shape[0])
-        ok = sp.consistent(U, self.track.codes[j_next])
+            cand, w, si = self._composite(cand, w, si, ev)
+            U, inv = sp.unique(cand)
+            self._count(U.shape[0])
+            ok = sp.consistent(U, codes)
+        else:
+            # single-event moves from live states that match this interval's codes
+            U, first, inv = sp.unique(cand, return_index=True)
+            self._count(U.shape[0])
+            ok = sp.consistent_moves(src, si[first], U, ev[first], codes,
+                                     prev=self.track.codes[int(self.itv[k])])
         if not ok.any():
             return None
         newi = np.cumsum(ok) - 1
@@ -735,7 +767,8 @@ class _Runner:
         if stopped is not None:
             raise LimitExceeded('live' if stopped == 'cap' else 'steps', 'restart')
         if P.shape[0] == 0:
-            raise ChainError('no state matches the observation of interval %d' % j_next)
+            raise _Impossible('no state matches the observation of interval %d' % j_next,
+                              [j_next])
         self.restarts += 1
         if where is not None:
             self.restart_pos.append(where)
@@ -863,7 +896,8 @@ class _Runner:
                 best = (j, P)
         if best is None:
             if all(t[1] == 0 and t[2] is None for t in tried):
-                raise ChainError('no state matches the observation at the start')
+                raise _Impossible('no state matches the observation at the start',
+                                  [t[0] for t in tried])
             raise LimitExceeded('start', str(tried))
         j0, root = best
         k0 = int(np.flatnonzero(self.itv == j0)[0])
@@ -920,16 +954,38 @@ class _Runner:
                            list(self.const))
 
 
-def impossible_intervals(sp, track, max_steps=500_000):
+def impossible_intervals(sp, track, max_steps=500_000, skip=None):
     """(J,) bool: intervals whose observation no state matches (the search for one state ends
-    empty; a search stopped by `max_steps` counts as possible), and the search steps."""
+    empty; a search stopped by `max_steps` counts as possible), and the search steps.
+    skip: (J,) bool intervals not searched (reported False)."""
     bad = np.zeros(track.J, bool)
     steps = 0
     for j in range(track.J):
+        if skip is not None and skip[j]:
+            continue
         P, st, stopped = sp.start(track.codes[j], cap=1, max_steps=max_steps)
         steps += int(st)
         bad[j] = P.shape[0] == 0 and stopped is None
     return bad, steps
+
+
+def culprit_pairs(sp, track, bad, max_steps=500_000):
+    """For up to 20 impossible intervals (`bad`, in order): (start, end, the pairs whose
+    observation alone makes the interval impossible: with that pair unconstrained a state
+    is found, or the search stops at `max_steps`), and the search steps."""
+    steps = 0
+    out = []
+    for j in np.flatnonzero(bad)[:20].tolist():
+        c = []
+        for p in np.flatnonzero(track.codes[j] >= 0).tolist():
+            codes = track.codes[j].copy()
+            codes[p] = -1
+            P, st, stopped = sp.start(codes, cap=1, max_steps=max_steps)
+            steps += int(st)
+            if P.shape[0] or stopped is not None:
+                c.append(int(p))
+        out.append((float(track.start[j]), float(track.end[j]), c))
+    return out, steps
 
 
 def run_chain(spec, track, opts=None):
@@ -941,33 +997,63 @@ def run_chain(spec, track, opts=None):
     restarts at the next interval it can explain, the dropped spans are reported (diagnostics
     'skipped', 'skipped_cm', and in 'restart_pos' with their length), and the sites refer to
     the reduced track (`ChainResult.track`).  With 'fail' they raise `ChainError`.  Raises
-    `LimitExceeded` when a limit is reached."""
+    `LimitExceeded` when a limit is reached.  How the impossible intervals are found is
+    `opts.probes` (module notes); diagnostics 'reruns' counts the runs abandoned on finding
+    one."""
     opts = opts or ChainOptions()
+    if opts.probes not in ('lazy', 'all'):
+        raise ValueError("probes must be 'lazy' or 'all'")
+    sp = spec.sp
+    J = track.J
     ms = max(1, min(opts.start_steps, opts.max_steps))
-    bad, st = impossible_intervals(spec.sp, track, ms)
-    spans = []
-    culprits = []
-    for j in np.flatnonzero(bad)[:20].tolist():
-        # pairs whose observation alone makes the interval impossible
-        c = []
-        for p in np.flatnonzero(track.codes[j] >= 0).tolist():
-            codes = track.codes[j].copy()
-            codes[p] = -1
-            P, s_, stopped = spec.sp.start(codes, cap=1, max_steps=ms)
-            st += int(s_)
-            if P.shape[0] or stopped is not None:
-                c.append(int(p))
-        culprits.append((float(track.start[j]), float(track.end[j]), c))
-    if bad.any():
-        if opts.on_contradiction == 'fail':
-            raise ChainError('%d of %d intervals match no state' % (int(bad.sum()), track.J))
+    fail = opts.on_contradiction == 'fail'
+    bad = np.zeros(J, bool)
+    steps = 0                                # charged before the current run
+    culprits = None
+    probed = opts.probes == 'all'
+    if probed:
+        bad, steps = impossible_intervals(sp, track, ms)
+        culprits, st = culprit_pairs(sp, track, bad, ms)
+        steps += st
+        if fail and bad.any():
+            raise ChainError('%d of %d intervals match no state' % (int(bad.sum()), J))
+    reruns = 0
+    while True:
         if bad.all():
             raise ChainError('no interval matches any state')
-        track, spans = track.drop(bad)
-    r = _Runner(spec, track, opts)
-    r.steps = int(st)
-    res = r.run()
-    res.track = track
+        run_track, spans = track.drop(bad) if bad.any() else (track, [])
+        r = _Runner(spec, run_track, opts)
+        r.steps = int(steps)
+        try:
+            res = r.run()
+            break
+        except ChainError as e:
+            if opts.probes == 'all':
+                raise
+            if fail:
+                # report an impossible interval as probes='all' does
+                more, _ = impossible_intervals(sp, track, ms)
+                if more.any():
+                    raise ChainError('%d of %d intervals match no state'
+                                     % (int(more.sum()), J)) from e
+                raise
+            if not isinstance(e, _Impossible):
+                raise
+            steps = r.steps                  # the abandoned run's steps stay charged
+            kept = np.flatnonzero(~bad)      # the run's intervals in `track`
+            if not probed:
+                probed = True
+                more, st = impossible_intervals(sp, track, ms, skip=bad)
+                bad |= more
+                steps += st
+            bad[kept[e.intervals]] = True
+            reruns += 1
+    if culprits is None:
+        culprits, st = culprit_pairs(sp, track, bad, ms)
+        r._count(st)
+    res.track = run_track
+    res.diagnostics['steps'] = int(r.steps)
+    res.diagnostics['reruns'] = reruns
     res.diagnostics['skipped'] = spans
     res.diagnostics['skipped_pairs'] = culprits
     res.diagnostics['skipped_cm'] = float(sum(h - l for l, h in spans))

@@ -516,8 +516,8 @@ def main(argv=None):
     ap.add_argument('--size', default='small')
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--couples', type=int, default=100)
-    ap.add_argument('--max-live', type=int, default=10000)
-    ap.add_argument('--max-steps', type=int, default=5_000_000)
+    ap.add_argument('--max-live', type=int, default=ChainOptions().max_live)
+    ap.add_argument('--max-steps', type=int, default=ChainOptions().max_steps)
     ap.add_argument('--prune', type=float, default=1e-6)
     ap.add_argument('--budget', type=float, default=None,
                     help='seconds; couples beyond it are skipped')

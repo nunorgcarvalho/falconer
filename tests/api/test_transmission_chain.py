@@ -486,7 +486,7 @@ def test_pruning_limits_restarts():
     assert tv < 0.05, tv
     assert pr.log_z <= ex.log_z + 1e-9
     d = ex.diagnostics
-    assert d['limits']['max_live'] == 10000 and d['restarts'] == 0
+    assert d['limits']['max_live'] == ChainOptions().max_live and d['restarts'] == 0
     assert raises(LimitExceeded, run_chain, spec, tr, ChainOptions(max_live=2, prune=0.0))
     assert raises(LimitExceeded, run_chain, spec, tr, ChainOptions(max_steps=50, prune=0.0))
     e = None

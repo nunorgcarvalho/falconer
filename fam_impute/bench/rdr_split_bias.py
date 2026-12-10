@@ -21,6 +21,7 @@ value at a time (which error drives it).
     python fam_impute/bench/rdr_split_bias.py --csv RUN.csv --pop bn05_sparse --seed 1 --out FILE
 """
 import argparse
+import json
 import os
 import sys
 import time
@@ -63,6 +64,9 @@ def main(argv=None):
 
     t0 = time.time()
     sim = V.simulate(a.pop, a.size, a.seed)
+    lines.append(V.profile_summary(sim['profiles']))
+    with open(a.out + '.profiles.json', 'w') as fh:
+        json.dump(sim['profiles'], fh, indent=1, default=str)
     inp = sim['inp']
     packed, n = inp.geno
     truth = V.Truth(sim, packed, n, inp.fam, a.size)

@@ -76,6 +76,8 @@ def window_sizes(fam, couple, d, caches, rng, draws, cap, max_steps=None):
 def run_pop(pop, size, seed, degrees, n_couples, draws, cap, log, budget=None, max_steps=None):
     t0 = time.time()
     sim = bench.simulate(pop, size, seed)
+    prof = sim['profiles']
+    log(bench.profile_summary(prof))
     fam = sim['inp'].fam
     cps = fam.couples()
     gen = fam.genotyped
@@ -105,7 +107,8 @@ def run_pop(pop, size, seed, degrees, n_couples, draws, cap, log, budget=None, m
                       seconds=time.time() - t1, stopped_at_budget=stopped)
         log('  degree %d: %d windows, %d/%d shapes, %.0f s' % (d, len(rows), len(caches[0]),
                                                                len(caches[1]), time.time() - t1))
-    return dict(pop=pop, size=size, seed=seed, n_candidates=len(ok), degrees=res)
+    return dict(pop=pop, size=size, seed=seed, n_candidates=len(ok), degrees=res,
+                profiles=prof)
 
 
 def summarize(runs, cap):

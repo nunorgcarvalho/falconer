@@ -300,6 +300,7 @@ def main(argv=None):
     from falconer.fam_impute import MeanModel
     from falconer.rdr import parental_pcs
     sim = V.simulate(a.pop, a.size, a.seed)
+    print(V.write_profiles(sim, os.path.join(a.out, 'pcerr_profiles_%s.json' % tag)), flush=True)
     inp = sim['inp']
     packed, n = inp.geno
     fam = inp.fam

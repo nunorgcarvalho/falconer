@@ -124,6 +124,7 @@ def main(argv=None):
     from falconer.rdr import parental_pcs
     from pc_downstream import METHODS
     sim = V.simulate(a.pop, a.size, a.seed)
+    print(V.write_profiles(sim, os.path.join(a.out, 'pcseg_profiles_%s.json' % tag)), flush=True)
     inp = sim['inp']
     packed, n = inp.geno
     fam = inp.fam

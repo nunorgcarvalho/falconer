@@ -556,6 +556,8 @@ def main(argv=None):
                     f.write(json.dumps(r) + '\n')
     R = run(a.pop, a.preset, a.size, a.seed, a.couples, opts, log, a.budget, a.truth,
             a.stitch_couples, a.stitch_only, a.chrom_seconds, checkpoint)
+    R['profiles'] = bench.LAST_PROFILES
+    log(bench.profile_summary(R['profiles']))
     if a.out:
         with open(a.out, 'w') as f:
             json.dump(dict(runs=[R]), f)

@@ -111,6 +111,7 @@ def run(a):
     if a.m:
         V.SIZES[a.size] = dict(V.SIZES[a.size], m=a.m)
     sim = V.simulate(a.pop, a.size, a.seed)
+    log(V.write_profiles(sim, os.path.join(a.work, 'iprof_profiles_%s.json' % tag)))
     inp = sim['inp']
     packed, n = inp.geno
     fam = inp.fam
@@ -330,7 +331,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('run')
     p.add_argument('--work', required=True)
-    p.add_argument('--pop', required=True, choices=[k for k, v in V.POPS.items() if v.get('demes')])
+    p.add_argument('--pop', required=True, choices=[k for k in V.POPS if V.is_structured(k)])
     p.add_argument('--size', default='medium', choices=sorted(V.SIZES))
     p.add_argument('--seed', type=int, default=1)
     p.add_argument('--threads', type=int, default=1)

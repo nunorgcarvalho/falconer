@@ -107,7 +107,7 @@ def setup(pop_key, seed, scale):
     from popstatgensim.cohort.relatedness import ibd_segments_among
     from falconer.fam_impute.transmission import SexMaps
     t0 = time.time()
-    pop, cohort, idx = J0.simulate(pop_key, seed, scale)
+    pop, cohort, idx, records = J0.simulate(pop_key, seed, scale)
     inp = fam_impute_input(cohort, window=3)
     fam = inp.fam
     nodes = np.asarray(inp.nodes)
@@ -123,7 +123,7 @@ def setup(pop_key, seed, scale):
     maps = SexMaps.from_genome_map(gm, names=names)
     log('%s seed %d scale %g: %d people in the graph, %d genotyped, %d true segments (%.0f s)'
         % (pop_key, seed, scale, ids.size, gen.sum(), tab['id1'].size, time.time() - t0))
-    return dict(pop=pop, gm=gm, fam=fam, ids=ids, gen=gen, tab=tab, maps=maps, names=names,
+    return dict(profiles=records, pop=pop, gm=gm, fam=fam, ids=ids, gen=gen, tab=tab, maps=maps, names=names,
                 nodes=nodes, index=person_index(tab))
 
 
@@ -574,7 +574,7 @@ def cmd_census(a):
     th = _load('tm2_chain_tests', ('tests', 'api', 'test_transmission_chain.py')) if a.truth \
         else None
     calls = a.calls.split(',')
-    R = dict(pop=a.pop, preset=a.preset + ('+merge' if a.merge_equal else ''), seed=a.seed, scale=a.scale, n_candidates=len(ok),
+    R = dict(profiles=S['profiles'], pop=a.pop, preset=a.preset + ('+merge' if a.merge_equal else ''), seed=a.seed, scale=a.scale, n_candidates=len(ok),
              calls={k: CALLS[k] for k in calls}, couples={k: [] for k in calls},
              opts=dict(max_live=opts.max_live, max_steps=opts.max_steps, prune=opts.prune,
                        chrom_seconds=a.chrom_seconds, eps_cm=EPS_CM, false_mean=FALSE_MEAN))
@@ -835,7 +835,7 @@ def cmd_snipar(a):
     imp = J0._load(os.path.join(a.work, 'imp.pkl'))
     prep = J0._load(os.path.join(a.work, 'prep.pkl'))
     t0 = time.time()
-    pop, cohort, idx = J0.simulate(prep['pop'], prep['seed'], prep['scale'])
+    pop, cohort, idx, records = J0.simulate(prep['pop'], prep['seed'], prep['scale'])
     assert np.array_equal(np.asarray(idx), np.asarray(prep['idx'])), 'population differs from J-0'
     cand = np.asarray(imp['ibd_pairs'])
     people_rows = np.unique(cand)
@@ -888,7 +888,7 @@ def cmd_snipar(a):
         errs[name] = (see, stt, cnt)
         if name != 'uaf':
             ok &= cnt > 0
-    out = dict(pop=prep['pop'], probands=int(ok.sum()), arms={})
+    out = dict(profiles=records, pop=prep['pop'], probands=int(ok.sum()), arms={})
     for name, (see, stt, cnt) in errs.items():
         out['arms'][name] = float(see[ok].sum() / max(stt[ok].sum(), 1e-300))
     u, t = out['arms']['uaf'], out['arms']['exact (J-0)']

@@ -29,6 +29,7 @@ if ROOT not in sys.path:
 import numpy as np  # noqa: E402
 
 from falconer.fam_impute.transmission._states import StateSpace  # noqa: E402
+from falconer.fam_impute.transmission import _kernel  # noqa: E402
 from falconer.fam_impute.transmission._track import Track  # noqa: E402
 from falconer.fam_impute.transmission._chain import (ChainSpec, ChainOptions, run_chain,  # noqa: E402
                                                      ChainError)
@@ -88,7 +89,14 @@ def code_sets(sp, rng, n=12):
 
 def test_search_cursor_exact():
     """Every query of the memoized cursor equals the plain search, in a shuffled order of
-    queries on one state space; the memo is reused across code sets."""
+    queries on one state space; the memo is reused across code sets.  The C kernel's memo
+    stores only subtrees of at least `_kernel.memo_min()` steps, which these small pedigrees
+    never reach, so this test stores every subtree to see the memo reused."""
+    with _kernel.memo_min(0):
+        _search_cursor_exact()
+
+
+def _search_cursor_exact():
     rng = np.random.default_rng(11)
     hits = 0
     for name, cp, _ in chain_cases():

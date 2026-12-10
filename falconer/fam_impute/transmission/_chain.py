@@ -164,12 +164,17 @@ class ChainOptions:
     lump_root_cap   classes per root candidate or restart (a larger set is truncated)
     lump_root_tries root candidates tried (at least n_start)
     lump_fsp_tol    mass a hidden move may lose to classes not yet reached (finite-state
-                projection, `_lumped`); what is lost is counted as discarded"""
-    max_live: int = 10000
-    max_steps: int = 5_000_000
+                projection, `_lumped`); what is lost is counted as discarded
+
+    The limits' defaults (D-0122, the phase-B precision sweep's S16V4L4): max_live 4e4,
+    max_steps 8e7, start_steps 8e6, lump_max_steps 8e7, lump_root_cap 1600; four times the
+    earlier live and lumped limits and sixteen times the earlier step limits, which the
+    compiled kernels (`_kernel`) make affordable."""
+    max_live: int = 40_000
+    max_steps: int = 80_000_000
     prune: float = 1e-6
     n_start: int = 5
-    start_steps: int = 500_000
+    start_steps: int = 8_000_000
     knot_cm: float = 5.0
     dense_max: int = 300
     closure_cap: int = 100000
@@ -180,8 +185,8 @@ class ChainOptions:
     lump_enum: int = 20000
     lump_enum_steps: int = 2_000_000
     lump_samples: int = 512
-    lump_max_steps: int = 20_000_000
-    lump_root_cap: int = 400
+    lump_max_steps: int = 80_000_000
+    lump_root_cap: int = 1600
     lump_root_tries: int = 10
     lump_fsp_tol: float = 1e-7
 

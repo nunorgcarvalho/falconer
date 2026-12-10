@@ -7,8 +7,8 @@ by instruction set (AVX-512 on Xeon 8468 nodes, AVX2 on Xeon E5-2683 v4 nodes), 
 eigendecomposition or a sum rounds differently. Posteriors and log Z then differ by about
 1e-15, which is harmless. A pruning decision that turns on that noise is not: it changes which
 states survive, the discarded mass, the step counts, and, near a limit, the outcome. This page
-lists the decisions and the rule that makes them CPU-independent. A compiled tier of stage B
-must apply the same rule to match falconer's Python.
+lists the decisions and the rule that makes them CPU-independent. Stage B's C kernels (below)
+make none of these decisions, so the rule stays in one place, the Python chain.
 
 ## Where floating point decides something
 
@@ -77,3 +77,20 @@ decisions), run with falconer's Python on a Xeon 8468 node and on a Xeon E5-2683
 - against the previous code on the 8468 nodes, 126 windows have a different live set (43 with
   different step counts), all from those decisions: no outcome changes, log Z moves by at most
   9e-6 (median 6e-12), about the pruned mass, and the orientation posteriors do not move.
+
+## The C kernels
+
+Stage B's inner loops run in C when falconer's kernels are built (`fam_impute/_transmission.c`,
+bound by `transmission/_kernel.py`, D-0121): the memoized search (`StateSpace.start`), the
+consistency and single-event move checks, the closure, the pair codes, and the lumped chain's
+class listing and class ids. These are the "enumeration, closure, consistency checks" rows of
+the table above: integers and bit patterns only, no floating point, so they decide the same on
+every CPU. Pruning, the finite-state projection and the rest of the chain's algebra stay in
+Python, so the rule above applies unchanged.
+
+The C path gives the Python path's outputs exactly: the same states in the same order, the same
+step counts (in algorithm steps, one limit for both paths, D-0110), the same stop reasons, and
+therefore the same posteriors and log Z. The Python methods are the reference; `FSG_NO_KERNEL=1`
+(all of falconer's kernels) or `_kernel.use_kernel(False)` runs them, and stage B falls back to
+them when the kernel cannot be built. The tests run every transmission test on both paths
+(`tests/api/conftest.py`) and compare the paths directly (`test_transmission_kernel.py`).

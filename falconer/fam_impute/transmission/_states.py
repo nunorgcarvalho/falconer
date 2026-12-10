@@ -34,6 +34,11 @@ Speedups (D-0110), exact: the same states in the same order, the same step count
 `StateSpace(memo=False, incremental=False)` runs the plain search and the full checks (the
 reference, for tests).
 
+C kernels (`_kernel`, D-0121).  When the kernel is built, `start` (with `memo`), `consistent`,
+`consistent_moves`, `closure` and `pair_codes` run in C: the same outputs exactly (states,
+order, step counts, stop reasons), faster.  Lazy links keep the Python path.  The Python code
+below is the reference and the fallback (`FSG_NO_KERNEL=1`, or `_kernel.use_kernel(False)`).
+
 Links (TM-2c, design 3.4.2).  With link groups in the compiled pedigree, `founder_ids` applies
 the on values (the later end's founder allele becomes a copy of the earlier end's), and a
 state is **valid** when no group has two values on and no founder allele is made a copy of two
@@ -48,6 +53,7 @@ import numpy as np
 from ._compile import (Partition, PairObservation, _SRC_OWN, _SRC_PIN)
 from ._moves import MoveChecker, INCREMENTAL_MIN
 from ._search import SearchPlan, SearchCursor
+from . import _kernel
 
 __all__ = ['StateSpace', 'LimitExceeded']
 
@@ -86,6 +92,7 @@ class StateSpace:
         self._plan = None                   # the search plan and memo, built on first use
         self._cursors = {}                  # code set (bytes) -> its search cursor
         self._moves = None                  # the incremental checker, built on first use
+        self._kplan = None                  # the C kernel's plan and search plan, on first use
         self.incremental_min = INCREMENTAL_MIN
         self.has_links = bool(getattr(cp, 'links', None))
         if self.has_links:
@@ -120,6 +127,15 @@ class StateSpace:
         for b in self.fixed:
             fm |= 1 << b
         self.event_free = np.array([not (e.mask & fm) for e in ev], dtype=bool)
+
+    def _kernel(self, lazy_ok=False):
+        """The C kernel's plan of this state space when stage B uses the kernel for it (module
+        notes, `_kernel`), else None.  Lazy links keep the Python path unless `lazy_ok`."""
+        if not _kernel.active() or (self.has_links and self.lazy and not lazy_ok):
+            return None
+        if self._kplan is None:
+            self._kplan = [_kernel.plan(self.cp), None] if _kernel.fits(self.cp) else False
+        return self._kplan[0] if self._kplan else None
 
     # -- packing ----------------------------------------------------------------------------
 
@@ -261,6 +277,9 @@ class StateSpace:
 
     def pair_codes(self, packed):
         """(k, n_pairs) int8 pair codes (`PairObservation.codes` order) of packed states."""
+        h = self._kernel(lazy_ok=True)
+        if h is not None:
+            return _kernel.pair_codes(h, packed)
         H = self.observed_ids(packed)
         out = np.empty((packed.shape[0], self.n_pairs), dtype=np.int8)
         for p in range(self.n_pairs):
@@ -271,6 +290,9 @@ class StateSpace:
         """(k,) bool: states whose pair codes equal `codes` (n_pairs,), checked pair by pair
         on the rows still alive; a negative code leaves its pair unconstrained.  With links:
         valid states only, and with `lazy` only states whose on groups are all needed."""
+        h = self._kernel()
+        if h is not None:
+            return _kernel.consistent(h, packed, codes)
         ok = self._consistent(packed, codes, chunk)
         if self.has_links:
             ok &= self.valid(packed)
@@ -326,6 +348,9 @@ class StateSpace:
         if not self.incremental or cand.shape[0] < self.incremental_min or \
                 (self.has_links and self.lazy):
             return self.consistent(cand, codes)
+        h = self._kernel()
+        if h is not None:
+            return _kernel.check_moves(h, src, src_idx, ev, codes, prev)
         if self._moves is None:
             self._moves = MoveChecker(self)
         ok = self._moves.check(src, src_idx, cand, ev, codes, prev)
@@ -344,10 +369,17 @@ class StateSpace:
                              % (codes.size, self.n_pairs))
         key = codes.tobytes()
         cur = self._cursors.get(key)
-        if cur is None:
-            if self._plan is None:
-                self._plan = SearchPlan(self.cp, self.fixed or None)
-            cur = self._cursors[key] = SearchCursor(self._plan, codes.tolist())
+        h = self._kernel(lazy_ok=True)
+        if cur is None or isinstance(cur, _kernel.Cursor) != (h is not None):
+            if h is not None:                       # the C cursor (module notes)
+                if self._kplan[1] is None:
+                    self._kplan[1] = _kernel.SearchPlan(h, self.fixed)
+                cur = _kernel.Cursor(self._kplan[1], codes)
+            else:
+                if self._plan is None:
+                    self._plan = SearchPlan(self.cp, self.fixed or None)
+                cur = SearchCursor(self._plan, codes.tolist())
+            self._cursors[key] = cur
         return cur
 
     def start(self, codes, cap=None, max_steps=None):
@@ -358,7 +390,7 @@ class StateSpace:
             out, steps, stopped = self.cursor(codes).query(cap, max_steps)
         else:
             out, steps, stopped = self._start_plain(codes, cap, max_steps)
-        P = self.pack_ints(out)
+        P = out if isinstance(out, np.ndarray) else self.pack_ints(out)
         P, _ = self.unique(P)
         if self.has_links and self.lazy and P.shape[0]:
             P = P[self.consistent(P, codes)]
@@ -387,6 +419,14 @@ class StateSpace:
         S, _ = self.unique(seeds)
         if S.shape[0] == 0 or len(events) == 0:
             return S, 0
+        h = self._kernel()
+        if h is not None:
+            X, steps, status, size = _kernel.closure(h, S, codes, events, budget, cap)
+            if status == 1:
+                raise LimitExceeded('steps', 'closure')
+            if status == 2:
+                raise LimitExceeded('live', 'closure of %d states' % size)
+            return self.unique(X)[0], steps
         events = np.asarray(events, dtype=np.int64)
         masks = self.event_masks[events]
         E = masks.shape[0]

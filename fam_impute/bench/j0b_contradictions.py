@@ -902,6 +902,7 @@ def cmd_snipar(a):
 
 
 def main(argv=None):
+    from falconer.fam_impute.transmission import ChainOptions
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     sub = ap.add_subparsers(dest='cmd', required=True)
     c = sub.add_parser('census')
@@ -911,8 +912,8 @@ def main(argv=None):
     c.add_argument('--seed', type=int, default=1)
     c.add_argument('--scale', type=float, default=1.0)
     c.add_argument('--couples', type=int, default=40)
-    c.add_argument('--max-live', type=int, default=10000)
-    c.add_argument('--max-steps', type=int, default=5_000_000)
+    c.add_argument('--max-live', type=int, default=ChainOptions().max_live)
+    c.add_argument('--max-steps', type=int, default=ChainOptions().max_steps)
     c.add_argument('--prune', type=float, default=1e-6)
     c.add_argument('--chrom-seconds', type=float, default=120.0)
     c.add_argument('--budget', type=float, default=None)

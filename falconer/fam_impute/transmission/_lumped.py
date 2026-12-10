@@ -56,12 +56,16 @@ and is **not for comparing pedigrees** (D-0106).
 
 `mode='state'` keys each state by itself: the machinery then equals the exact chain (a test).
 Lazy links (`StateSpace.lazy`) are not supported.
+
+With the C kernel (`_kernel`), a class's listing (`members`) and the class ids of states
+(`ids`) run in C, with the same outputs exactly; the Python code is the reference.
 """
 import numpy as np
 import scipy.linalg
 import scipy.sparse as sps
 
 from ._states import LimitExceeded
+from . import _kernel
 from ._chain import (_Runner, _Mat, _Dense, _Sparse, _Restart, ChainError, _Impossible,
                      _TIE_RTOL, _TIE_ATOL)
 
@@ -146,6 +150,10 @@ class _Classes:
         self.max_enum = 0
         self.rng = np.random.default_rng(12345)
         self.cpj = joint_view(cp)
+        # the C kernel (module notes), chosen once: its class table and `kid` must not mix
+        self._kon = mode != 'state' and sp._kernel() is not None
+        self._kj = None                    # the C kernel's plan of the joint view, on first use
+        self._ktab = None                  # the C kernel's class table, on first use
 
 
     # -- keys -------------------------------------------------------------------------------
@@ -183,6 +191,13 @@ class _Classes:
         if self.steps > self.o.lump_max_steps:
             raise LimitExceeded('steps', 'lumped chain: %d class evaluations' % self.steps)
         sp, cp = self.sp, self.cp
+        if self._kon:
+            if self._ktab is None:
+                self._ktab = _kernel.ClassTable(sp._kplan[0], self.slot_codes, self.keybits)
+            ids, new = self._ktab.ids(P, chunk)
+            for i in new.tolist():                   # the classes created, in order (`_get`)
+                self._new(P[i])
+            return ids
         for a in range(0, k, chunk):
             Pc = P[a:a + chunk]
             if self.mode == 'state':
@@ -220,15 +235,20 @@ class _Classes:
     def _get(self, key, row):
         c = self.kid.get(key)
         if c is None:
-            c = self.kid[key] = len(self.reps)
-            r = np.array(row, np.uint8).copy()
-            self.reps.append(r)
-            self.rep_index[bytes(r)] = c
-            self.prof.append(None)
-            self.size.append(None)
-            self.size_kind.append(None)
-            self._pc.append(None)
-            self._mi.append(None)
+            c = self.kid[key] = self._new(row)
+        return c
+
+    def _new(self, row):
+        """A new class with representative `row`: its id."""
+        c = len(self.reps)
+        r = np.array(row, np.uint8).copy()
+        self.reps.append(r)
+        self.rep_index[bytes(r)] = c
+        self.prof.append(None)
+        self.size.append(None)
+        self.size_kind.append(None)
+        self._pc.append(None)
+        self._mi.append(None)
         return c
 
     def of_reps(self, P):
@@ -303,14 +323,26 @@ class _Classes:
         for b in self.keybits.tolist():
             fixed[b] = (st >> b) & 1
         cap = max(1, int(self.o.lump_enum))
-        info, out = {}, []
-        for x in self.cpj._search(part, fixed, int(self.o.lump_enum_steps), info):
-            out.append(x)
-            if len(out) > cap:
-                break
-        self.steps += int(info.get('steps', 0))
-        complete = len(out) <= cap and not info.get('stopped')
-        X = sp.pack_ints(out[:cap]) if out else seed
+        if self._kj is None:
+            self._kj = _kernel.plan(self.cpj) if self._kon and _kernel.fits(self.cpj) else False
+        if self._kj:
+            exp, si, final = self.cpj._expectations(part)
+            expc = np.array([exp[ab] for ab in self.cpj.pair_index], np.int8)
+            X, steps, stopped = _kernel.enum_partition(
+                self._kj, fixed, expc, np.array(si, np.int8), final,
+                int(self.o.lump_enum_steps), cap + 1)
+            self.steps += steps
+            complete = X.shape[0] <= cap and stopped != 2
+            X = X[:cap] if X.shape[0] else seed
+        else:
+            info, out = {}, []
+            for x in self.cpj._search(part, fixed, int(self.o.lump_enum_steps), info):
+                out.append(x)
+                if len(out) > cap:
+                    break
+            self.steps += int(info.get('steps', 0))
+            complete = len(out) <= cap and not info.get('stopped')
+            X = sp.pack_ints(out[:cap]) if out else seed
         X = X[self.ids(X) == c]                       # the rest of the key (links)
         if X.shape[0] == 0 or sp.lookup(sp.unique(X)[0], seed)[0] < 0:
             X = np.concatenate([seed, X])

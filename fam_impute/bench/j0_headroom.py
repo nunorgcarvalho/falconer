@@ -86,14 +86,16 @@ def _load(path):
 
 def simulate(pop_key, seed, scale):
     import popstatgensim as psg
-    from popstatgensim.cohort import Cohort, ukb_like_cohort
+    from popstatgensim import profiles
+    from popstatgensim.cohort import Cohort
     from popstatgensim.mating import Mating, Offspring
     from popstatgensim.population import BirthYearModel, assign_birth_years
     P = POPS[pop_key]
     gmap = psg.GenomeMap.human_like(N_SITES)
     if P.get('ukb'):
-        sc = ukb_like_cohort(int(P['n_cohort'] * scale), seed=seed, sampling_seed=seed + 2,
-                             genome=gmap, storage='mosaic')
+        sc = profiles.simulation('ukb_like').cohort(
+            int(P['n_cohort'] * scale), population_seed=seed, sampling_seed=seed + 2,
+            genome=gmap, storage='mosaic')
         cohort = sc.cohort
         return cohort.pop, cohort, np.asarray(cohort.idx)
     n = int(P['n'] * scale)

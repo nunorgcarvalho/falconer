@@ -1,0 +1,445 @@
+"""Stage B's C kernels (`fam_impute/_transmission.c`), bound with ctypes.
+
+The kernels replace the inner loops of stage B; the pure-Python methods stay as the reference
+and as the fallback when the kernel cannot be built:
+  * K1 the memoized, resumable search (`StateSpace.start` through `StateSpace.cursor`);
+  * K2 `StateSpace.consistent`, `consistent_moves` (incremental), `closure` and `pair_codes`;
+  * K3 the lumped chain's class listing (`_lumped._Classes.members`);
+  * K4 the lumped chain's class ids (`_lumped._Classes.ids`).
+Each method calls the kernel when `active()` holds and its state space allows it (states of at
+most `MAXW` 64-bit words; lazy links keep the Python path, as their check is not per state),
+and otherwise runs its Python code.  The two paths give the same outputs exactly: the same
+states in the same order, the same step counts in the same algorithm steps (D-0110), the same
+stop reasons; the chain around them is the same Python, so its posteriors are the same too.
+The kernels hold no floating point, so the chain's CPU-robust decisions (`_chain`, "CPU-robust
+pruning") are untouched by them.
+
+`FSG_NO_KERNEL=1` turns off all of falconer's kernels; `use_kernel(False)` this one only (the
+reference path, for tests).  The memo stores only subtrees of at least `memo_min()` steps
+(default 256; smaller ones are cheaper to search again than to look up); the memo never
+changes an output, and `set_memo_min` changes the threshold for search plans built after it.
+
+States cross the boundary as `(k, W)` uint64 words, bit j = bit j % 64 of word j // 64: the
+same memory as `StateSpace`'s packed rows (bit j = bit j % 8 of byte j // 8) on a little-endian
+machine, zero-padded to whole words.
+"""
+import contextlib
+import ctypes as C
+import os
+import sys
+import weakref
+
+import numpy as np
+
+from ... import build as _build
+
+__all__ = ['available', 'active', 'use_kernel', 'set_memo_min', 'memo_min']
+
+_SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    '_transmission.c')
+_state = {'on': True, 'memo_min': None}
+_lib_cache = []
+VP, I64 = C.c_void_p, C.c_int64
+OWN, PIN, BIT = 0, 1, 2
+
+_SIG = {
+    'tm_plan_new': (VP, [VP, VP, I64, VP]),
+    'tm_plan_free': (None, [VP]),
+    'tm_consistent': (None, [VP, VP, I64, VP, VP]),
+    'tm_check_moves': (None, [VP, VP, I64, VP, VP, I64, VP, VP, VP]),
+    'tm_closure': (VP, [VP, VP, I64, VP, VP, I64, I64, I64, VP]),
+    'tm_closure_fetch': (None, [VP, VP]),
+    'tm_closure_free': (None, [VP]),
+    'tm_splan_new': (VP, [VP, VP, VP]),
+    'tm_splan_free': (None, [VP]),
+    'tm_splan_set_min_steps': (None, [VP, I64]),
+    'tm_cursor_new': (VP, [VP, VP]),
+    'tm_cursor_free': (None, [VP]),
+    'tm_cursor_hits': (I64, [VP]),
+    'tm_query': (I64, [VP, I64, I64, VP]),
+    'tm_fetch': (None, [VP, VP]),
+    'tm_enum': (VP, [VP, VP, VP, VP, VP, VP, VP, I64, I64, I64, VP]),
+    'tm_enum_fetch': (None, [VP, VP]),
+    'tm_enum_free': (None, [VP]),
+    'tm_ctab_new': (VP, [VP, VP, VP, I64]),
+    'tm_ctab_free': (None, [VP]),
+    'tm_class_ids': (I64, [VP, VP, VP, I64, I64, VP, VP]),
+    'tm_pair_codes': (None, [VP, VP, I64, VP]),
+    'tm_maxw': (C.c_int, []),
+}
+
+# the plan's int32 fields, in the order of the C side's F_* enum
+_FIELDS = ['src_kind', 'src_arg', 'src_bit', 'obs_node', 'obs_pos', 'sbit', 'pair_a', 'pair_b',
+           'pair_kind', 'pair_of', 'grp_bits_ptr', 'grp_bits', 'grp_later', 'rw_ptr', 'rw',
+           'raw', 'later_ptr', 'later_grp', 'order', 'unit_ptr', 'unit_bits', 'orient_bits',
+           'need_al_ptr', 'need_al', 'need_ids_ptr', 'need_ids', 'need_bits_ptr', 'need_bits',
+           'pair_order', 'n_below', 'targets']
+
+
+def _lib():
+    """The kernel library (built on first use), or None."""
+    if _lib_cache:
+        return _lib_cache[0]
+    lib = _build.load(_SRC)
+    if lib is not None:
+        try:
+            for name, (res, args) in _SIG.items():
+                f = getattr(lib, name)
+                f.restype, f.argtypes = res, args
+        except AttributeError as e:          # a stale library without a symbol
+            sys.stderr.write('falconer: C kernel _transmission.c unusable (%s).\n' % e)
+            lib = None
+    _lib_cache.append(lib)
+    return lib
+
+
+def available():
+    """True when the kernel is built and loads here (whatever `use_kernel` says)."""
+    return _lib() is not None
+
+
+def active():
+    """True when stage B calls the kernel: it is available and not switched off."""
+    return _state['on'] and _lib() is not None
+
+
+@contextlib.contextmanager
+def use_kernel(flag):
+    """Switch the kernel on or off inside a `with` block (off: the Python reference)."""
+    old = _state['on']
+    _state['on'] = bool(flag)
+    try:
+        yield
+    finally:
+        _state['on'] = old
+
+
+def set_memo_min(steps):
+    """Store memo subtrees of at least `steps` steps (None: the default, 256) in search plans
+    built from now on.  Outputs never change; 0 stores every subtree, as the Python cursor."""
+    _state['memo_min'] = None if steps is None else int(steps)
+
+
+@contextlib.contextmanager
+def memo_min(steps):
+    """`set_memo_min` inside a `with` block."""
+    old = _state['memo_min']
+    set_memo_min(steps)
+    try:
+        yield
+    finally:
+        _state['memo_min'] = old
+
+
+# ---- conversions --------------------------------------------------------------------------
+
+def words(B):
+    """64-bit words per state of B bits."""
+    return max(1, (int(B) + 63) // 64)
+
+
+def to_words(P, W):
+    """(k, nbytes) uint8 packed rows -> (k, W) uint64 words (zero-padded)."""
+    P = np.asarray(P, np.uint8)
+    k = P.shape[0]
+    out = np.zeros((k, 8 * W), np.uint8)
+    out[:, :P.shape[1]] = P
+    return out.view('<u8').reshape(k, W)
+
+
+def to_packed(X, nbytes):
+    """(k, W) uint64 words -> (k, nbytes) uint8 packed rows."""
+    X = np.ascontiguousarray(X, dtype='<u8')
+    k = X.shape[0]
+    return np.ascontiguousarray(X.view(np.uint8).reshape(k, 8 * X.shape[1])[:, :nbytes])
+
+
+def _mask_words(bits, W):
+    out = np.zeros(W, np.uint64)
+    for b in bits:
+        out[int(b) >> 6] |= np.uint64(1) << np.uint64(int(b) & 63)
+    return out
+
+
+def fixed_words(fixed, W):
+    """(mask, values) uint64 (W,) of a {bit: value} dict."""
+    fixed = fixed or {}
+    return (_mask_words(list(fixed), W), _mask_words([b for b, x in fixed.items() if int(x)], W))
+
+
+def _csr(lists):
+    ptr = np.zeros(len(lists) + 1, np.int32)
+    ptr[1:] = np.cumsum([len(x) for x in lists])
+    flat = np.array([y for x in lists for y in x], np.int32) if ptr[-1] else np.zeros(0, np.int32)
+    return ptr, flat
+
+
+def _p(a):
+    return None if a is None else a.ctypes.data_as(VP)
+
+
+def _i8(x):
+    return np.ascontiguousarray(x, np.int8)
+
+
+def _i64(x):
+    return np.ascontiguousarray(x, np.int64)
+
+
+def _words_in(X, W):
+    X = np.ascontiguousarray(X, np.uint64)
+    return X.reshape(-1, W) if X.size else np.zeros((0, W), np.uint64)
+
+
+# ---- the plan of a compiled pedigree --------------------------------------------------------
+
+def _flatten(cp):
+    """The kernel's view of a `CompiledPedigree`: sizes and the int32 arrays of `_FIELDS`.
+      src_kind/src_arg/src_bit (n, 2)  side u of node v is founder id src_arg (OWN), the
+          parent src_arg's maternal allele (PIN), or its allele chosen by bit src_bit (BIT)
+      obs_node (n_obs), obs_pos (n), sbit (n)  observed people; label bit (-2 unlabeled, -1
+          labeled founder)
+      pair_a, pair_b, pair_kind (P), pair_of (n_obs, n_obs)  pairs in `pair_index` order
+      grp_bits_ptr/grp_bits, grp_later, rw_ptr/rw (R, 6), raw (n, 2), later_ptr/later_grp
+          link groups in link order, their rewrites, `resolve`'s founder columns
+      order, unit_ptr/unit_bits, orient_bits, need_*_ptr/need_*, pair_order, n_below  the
+          search (`_search.SearchPlan`)
+      targets"""
+    from ._search import SearchPlan
+    n, B = int(cp.n), int(cp.B)
+    NF = int(cp.n_founder_alleles)
+    a = {}
+    a['src_kind'] = np.zeros((n, 2), np.int32)
+    a['src_arg'] = np.zeros((n, 2), np.int32)
+    a['src_bit'] = np.full((n, 2), -1, np.int32)
+    a['raw'] = np.zeros((n, 2), np.int32)
+    for v in range(n):
+        for u in (0, 1):
+            s = cp._src[v][u]
+            a['src_kind'][v, u], a['src_arg'][v, u] = s[0], s[1]
+            if s[0] == BIT:
+                a['src_bit'][v, u] = s[2]
+            a['raw'][v, u] = s[1] if s[0] == OWN else NF - 1
+    lab = np.asarray(cp.labeled, bool)
+    observed = np.asarray(cp.observed, np.int64)
+    no = int(observed.size)
+    a['obs_node'] = observed.astype(np.int32)
+    a['obs_pos'] = np.full(n, -1, np.int32)
+    a['obs_pos'][observed] = np.arange(no)
+    a['sbit'] = np.array([(-2 if not lab[v] else cp.label_bit.get(v, -1)) for v in range(n)],
+                         np.int32)
+    pi = np.array(cp.pair_index, np.int32).reshape(-1, 2)
+    la, lb = lab[observed][pi[:, 0]], lab[observed][pi[:, 1]]
+    a['pair_a'], a['pair_b'] = pi[:, 0].copy(), pi[:, 1].copy()
+    a['pair_kind'] = np.where(la & lb, 0, np.where(la, 1, np.where(lb, 2, 3))).astype(np.int32)
+    a['pair_of'] = np.full((no, no), -1, np.int32)
+    for p, (x, y) in enumerate(pi.tolist()):
+        a['pair_of'][x, y] = p
+    W = words(B)
+    E = len(cp.events)
+    ev = np.zeros((E, W), np.uint64)
+    for k, e in enumerate(cp.events):
+        m = int(e.mask)
+        for w in range(W):
+            ev[k, w] = np.uint64((m >> (64 * w)) & 0xFFFFFFFFFFFFFFFF)
+    lo = list(cp._link_order)
+    a['grp_bits_ptr'], a['grp_bits'] = _csr([list(cp.links[g]['bits']) for g in lo])
+    a['grp_later'] = np.array([cp.links[g]['later'] for g in lo], np.int32)
+    rws = [[tuple(r) for r in rq] for g in lo for rq in cp.links[g]['rewrites']]
+    rw_ptr, rwf = _csr([[x for r in rq for x in r] for rq in rws])
+    a['rw_ptr'] = (rw_ptr // 6).astype(np.int32)
+    a['rw'] = rwf.reshape(-1, 6) if rwf.size else np.zeros((0, 6), np.int32)
+    a['later_ptr'], a['later_grp'] = _csr([[q for q, g in enumerate(lo)
+                                            if cp.links[g]['later'] == v] for v in range(n)])
+    sp = SearchPlan(cp, None)
+    a['need_al_ptr'], a['need_al'] = _csr([list(x) for x in sp.need_al])
+    a['need_ids_ptr'], a['need_ids'] = _csr([list(x) for x in sp.need_ids])
+    a['need_bits_ptr'], a['need_bits'] = _csr([list(x) for x in sp.need_bits])
+    a['unit_ptr'], a['unit_bits'] = _csr([list(cp._unit_bits[v]) for v in range(n)])
+    a['order'] = np.array(cp._enum_order, np.int32)
+    a['orient_bits'] = np.array(list(cp._orient_bits), np.int32)
+    a['pair_order'] = np.asarray(sp.pair_order, np.int32)
+    a['n_below'] = np.array(sp.n_below, np.int32)
+    a['targets'] = np.asarray(cp.targets, np.int32)
+    sizes = dict(n=n, B=B, W=W, NF=NF, no=no, P=int(pi.shape[0]), E=E, G=len(lo),
+                 nt=int(a['targets'].size))
+    return sizes, a, ev
+
+
+class Plan:
+    """A compiled pedigree in C memory (`plan(cp)`)."""
+
+    def __init__(self, cp):
+        lib = _lib()
+        sz, a, ev = _flatten(cp)
+        arrs = [np.ascontiguousarray(a[f], np.int32).ravel() for f in _FIELDS]
+        lens = [x.size for x in arrs]
+        offs = np.concatenate([[0], np.cumsum(lens)[:-1]]).astype(np.int64)
+        blob = np.concatenate(arrs + [np.zeros(1, np.int32)]).astype(np.int32)
+        hdr = np.array([sz[k] for k in ('n', 'B', 'W', 'NF', 'no', 'P', 'E', 'G', 'nt')]
+                       + offs.tolist() + lens, np.int32)
+        ev = ev.reshape(-1) if ev.size else np.zeros(1, np.uint64)
+        self.ptr = lib.tm_plan_new(_p(hdr), _p(blob), int(blob.size), _p(ev))
+        if not self.ptr:
+            raise MemoryError('tm_plan_new')
+        self.lib = lib
+        self.W, self.P = sz['W'], sz['P']
+        self.nbytes = max(1, (sz['B'] + 7) // 8)
+        weakref.finalize(self, lib.tm_plan_free, self.ptr)
+
+
+def fits(cp):
+    """True when the kernel handles states of this compiled pedigree (at most MAXW words)."""
+    lib = _lib()
+    return lib is not None and words(cp.B) <= lib.tm_maxw()
+
+
+def plan(cp):
+    return Plan(cp)
+
+
+# ---- K2 ------------------------------------------------------------------------------------
+
+def consistent(h, packed, codes):
+    """(k,) bool: `StateSpace.consistent` (non-lazy) of packed states."""
+    X = to_words(packed, h.W)
+    ok = np.zeros(X.shape[0], np.uint8)
+    if X.shape[0]:
+        h.lib.tm_consistent(h.ptr, _p(X), X.shape[0], _p(_i8(codes)), _p(ok))
+    return ok.astype(bool)
+
+
+def pair_codes(h, packed):
+    """(k, P) int8: `StateSpace.pair_codes` of packed states."""
+    X = to_words(packed, h.W)
+    out = np.zeros((X.shape[0], h.P), np.int8)
+    if X.shape[0] and h.P:
+        h.lib.tm_pair_codes(h.ptr, _p(X), X.shape[0], _p(out))
+    return out
+
+
+def check_moves(h, src, src_idx, ev, codes, prev):
+    """(k,) bool: consistent(src[src_idx] ^ event ev, codes), every source matching `prev`
+    (None: `codes`); checked incrementally."""
+    S = to_words(src, h.W)
+    src_idx, ev = _i64(src_idx), _i64(ev)
+    ok = np.zeros(src_idx.size, np.uint8)
+    if src_idx.size:
+        h.lib.tm_check_moves(h.ptr, _p(S), S.shape[0], _p(src_idx), _p(ev), src_idx.size,
+                             _p(_i8(codes)), None if prev is None else _p(_i8(prev)), _p(ok))
+    return ok.astype(bool)
+
+
+def closure(h, seeds, codes, events, budget, cap):
+    """`StateSpace.closure` (non-lazy): (packed states in any order, steps, status, size);
+    status 0 done, 1 over `budget` steps, 2 over `cap` states (None: no limit)."""
+    S = to_words(seeds, h.W)
+    events = _i64(events)
+    info = np.zeros(3, np.int64)
+    c = h.lib.tm_closure(h.ptr, _p(S), S.shape[0], _p(_i8(codes)), _p(events), events.size,
+                         -1 if budget is None else int(budget), -1 if cap is None else int(cap),
+                         _p(info))
+    try:
+        steps, status, size = (int(x) for x in info)
+        if status:
+            return np.zeros((0, h.nbytes), np.uint8), steps, status, size
+        out = np.empty((size, h.W), np.uint64)
+        if size:
+            h.lib.tm_closure_fetch(c, _p(out))
+        return to_packed(out, h.nbytes), steps, 0, size
+    finally:
+        h.lib.tm_closure_free(c)
+
+
+# ---- K1 ------------------------------------------------------------------------------------
+
+class SearchPlan:
+    """The search of one state space for its fixed bits, with the subtree memo every cursor of
+    it shares."""
+
+    def __init__(self, h, fixed):
+        self.h = h
+        fm, fv = fixed_words(fixed, h.W)
+        self.ptr = h.lib.tm_splan_new(h.ptr, _p(fm), _p(fv))
+        if _state['memo_min'] is not None:
+            h.lib.tm_splan_set_min_steps(self.ptr, _state['memo_min'])
+        weakref.finalize(self, h.lib.tm_splan_free, self.ptr)
+
+
+class Cursor:
+    """The resumable search of one code set (as `_search.SearchCursor`)."""
+
+    def __init__(self, splan, codes):
+        self.splan, self.h = splan, splan.h
+        self.ptr = self.h.lib.tm_cursor_new(splan.ptr, _p(_i8(codes)))
+        weakref.finalize(self, self.h.lib.tm_cursor_free, self.ptr)
+
+    @property
+    def memo_hits(self):
+        """Reuses of a stored subtree so far."""
+        return int(self.h.lib.tm_cursor_hits(self.ptr))
+
+    def query(self, cap=None, max_steps=None):
+        """(packed states in search order, steps, stopped: None, 'cap' or 'steps'), as
+        `SearchCursor.query`."""
+        info = np.zeros(2, np.int64)
+        r = int(self.h.lib.tm_query(self.ptr, -1 if cap is None else int(cap),
+                                    -1 if max_steps is None else int(max_steps), _p(info)))
+        k = r if r >= 0 else -1 - r
+        out = np.empty((k, self.h.W), np.uint64)
+        if k:
+            self.h.lib.tm_fetch(self.ptr, _p(out))
+        return to_packed(out, self.h.nbytes), int(info[0]), (None, 'cap', 'steps')[int(info[1])]
+
+
+# ---- K3 ------------------------------------------------------------------------------------
+
+def enum_partition(h, fixed, exp_codes, self_codes, final, max_steps, max_states):
+    """The plain search of a joint view (`CompiledPedigree._search` with a `Partition`): the
+    states whose observed partition is `final`, with the expected pair codes `exp_codes`
+    (`pair_index` order) and self codes `self_codes`, at most `max_states` of them.  Returns
+    (packed states in search order, steps, stopped: 0 ran to the end, 1 at `max_states`,
+    2 over `max_steps`)."""
+    fm, fv = fixed_words(fixed, h.W)
+    si = None if self_codes is None else _i8(self_codes)
+    cl = list(final.classes)
+    fl = np.array([len(g) for g in cl], np.int32)
+    fc = np.array([c for g in cl for c in g], np.int32)
+    if fc.size == 0:
+        fc = np.zeros(1, np.int32)
+    info = np.zeros(3, np.int64)
+    e = h.lib.tm_enum(h.ptr, _p(fm), _p(fv), _p(_i8(exp_codes)), _p(si), _p(fc), _p(fl),
+                      fl.size, int(max_steps), int(max_states), _p(info))
+    try:
+        k = int(info[2])
+        out = np.empty((k, h.W), np.uint64)
+        if k:
+            h.lib.tm_enum_fetch(e, _p(out))
+        return to_packed(out, h.nbytes), int(info[0]), int(info[1])
+    finally:
+        h.lib.tm_enum_free(e)
+
+
+# ---- K4 ------------------------------------------------------------------------------------
+
+class ClassTable:
+    """The key -> class id table of one `_lumped._Classes` (its slot codes and key bits)."""
+
+    def __init__(self, h, slot_codes, keybits):
+        self.h = h
+        sc = np.ascontiguousarray(slot_codes, np.int32)
+        kb = np.ascontiguousarray(keybits, np.int32)
+        self._keep = (sc, kb)
+        self.ptr = h.lib.tm_ctab_new(h.ptr, _p(sc), _p(kb) if kb.size else None, kb.size)
+        weakref.finalize(self, h.lib.tm_ctab_free, self.ptr)
+
+    def ids(self, packed, chunk):
+        """(ids (k,), new (m,)): `_Classes.ids` of packed states (-1 invalid), and the index
+        into `packed` of the first state of each class created, in creation order."""
+        X = to_words(packed, self.h.W)
+        k = X.shape[0]
+        ids = np.empty(k, np.int64)
+        new = np.empty(max(k, 1), np.int64)
+        nn = int(self.h.lib.tm_class_ids(self.ptr, self.h.ptr, _p(X), k, int(chunk), _p(ids),
+                                         _p(new))) if k else 0
+        return ids, new[:nn]

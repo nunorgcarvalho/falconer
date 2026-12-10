@@ -84,26 +84,41 @@ MAF_BINS = (0.01, 0.05, 0.1, 0.2, 0.5)
 THETA_BINS = (0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 0.999, 1.001)
 CLASSES = ('trio', 'parent', 'sibs2+', 'sib1', 'child', 'deg2', 'deg3', 'deg4', 'none')
 
+# Each entry is a popstatgensim population profile (`pop`, with its parameters `params`) and a
+# `generations` ascertainment profile (`fractions`, oldest of the last generations first); the
+# genome and the trait are slots filled by `simulate`.  `unlinked`: sites that assort
+# independently.  `n_mult`: the generation size is the size's `n_gen` times this.  The mapping is
+# in popstatgensim's docs/profiles/authoring.md, section 10.
+DISPERSED = (0.45, 0.10, 0.10, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02)
 POPS = {
-    'rm': dict(scenario='S1', gens=5),
-    'rm_unl': dict(scenario='S1u', gens=5, unlinked=True),
-    'bn005': dict(scenario='S2a', gens=5, demes=2, fst=0.005, mig=0.0),
-    'bn05': dict(scenario='S2b', gens=5, demes=2, fst=0.05, mig=0.0),
-    'mig05': dict(scenario='S2x', gens=5, demes=2, fst=0.05, mig=0.2),
-    'am3': dict(scenario='S3a', gens=8, am=0.3),
-    'am6': dict(scenario='S3b', gens=8, am=0.6),
+    'rm': dict(scenario='S1', pop='random_mating@1'),
+    'rm_unl': dict(scenario='S1u', pop='random_mating@1', unlinked=True,
+                   params=dict(track_origin=True, keep_genotypes='all')),
+    'bn005': dict(scenario='S2a', pop='demes@1', params=dict(fst=0.005, migration=0.0)),
+    'bn05': dict(scenario='S2b', pop='demes@1', params=dict(fst=0.05, migration=0.0)),
+    'mig05': dict(scenario='S2x', pop='demes@1', params=dict(fst=0.05, migration=0.2)),
+    'am3': dict(scenario='S3a', pop='assortative@1', params=dict(r=0.3)),
+    'am6': dict(scenario='S3b', pop='assortative@1', params=dict(r=0.6)),
     # BEN-2: a dense cohort (all of the last generation, half its parents' and a tenth of its
     # grandparents' generation genotyped, dispersed sibship sizes up to
-    # 9), for FI-7's capped neighborhoods; and biobank-like sparse sampling under structure,
-    # where most probands have no genotyped relative (4x the population, 3%, 6%, 12% sampled)
-    'dense': dict(scenario='S6', gens=5, fractions=(0.1, 0.5, 1.0), offspring='dispersed'),
-    'bn05_sparse': dict(scenario='S2b-sparse', gens=5, demes=2, fst=0.05, mig=0.0,
+    # 9; mean 2.12, retargeted to the exact total), for FI-7's capped neighborhoods; and
+    # biobank-like sparse sampling under structure, where most probands have no genotyped
+    # relative (4x the population, 3%, 6%, 12% sampled)
+    'dense': dict(scenario='S6', pop='random_mating@1', params=dict(offspring_pmf=DISPERSED),
+                  fractions=(0.1, 0.5, 1.0)),
+    'bn05_sparse': dict(scenario='S2b-sparse', pop='demes@1', params=dict(fst=0.05, migration=0.0),
                         fractions=(0.03, 0.06, 0.12), n_mult=4),
-    'mig05_sparse': dict(scenario='S2x-sparse', gens=5, demes=2, fst=0.05, mig=0.2,
-                         fractions=(0.03, 0.06, 0.12), n_mult=4),
+    'mig05_sparse': dict(scenario='S2x-sparse', pop='demes@1',
+                         params=dict(fst=0.05, migration=0.2), fractions=(0.03, 0.06, 0.12),
+                         n_mult=4),
 }
-# offspring-count pmf over 0..9 of the dense population (mean 2.12, retargeted to the exact total)
-DISPERSED = (0.45, 0.10, 0.10, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02)
+
+
+def is_structured(key):
+    """Whether the population has demes (the ones the PC benches run on)."""
+    return POPS[key]['pop'].startswith('demes')
+
+
 VARIANTS = {
     'base': dict(scenario=None),
     'miss_r01': dict(scenario='S4', miss=0.01),
@@ -283,14 +298,56 @@ def _ols_slopes(y, X):
     return coef[1:], np.sqrt(np.diag(cov)[1:])
 
 
+def _psgs_commit():
+    """The commit of the popstatgensim checkout that is imported, or None."""
+    import subprocess
+    import popstatgensim
+    d = os.path.dirname(os.path.abspath(popstatgensim.__file__))
+    try:
+        return subprocess.run(['git', '-C', d, 'rev-parse', 'HEAD'], capture_output=True,
+                              text=True, check=True).stdout.strip()
+    except Exception:                                            # noqa: BLE001
+        return None
+
+
+def profile_records(sc):
+    """What reproduces a simulated cohort: the popstatgensim commit and version, and the build
+    records of the population profile and the ascertainment profile (profile label with its
+    version, digest, parameters, seeds)."""
+    import popstatgensim
+    from popstatgensim import profiles
+    rec = profiles.build_record(sc)
+    return dict(psgs_commit=_psgs_commit(), psgs_version=popstatgensim.__version__,
+                population=rec['population'], ascertainment=rec['cohort'])
+
+
+def profile_summary(records):
+    """One line naming the profiles and the popstatgensim commit of `profile_records`."""
+    return 'profiles %s, %s; popstatgensim %s' % (
+        records['population']['profile'], records['ascertainment']['profile'],
+        (records['psgs_commit'] or 'unknown')[:8])
+
+
+def write_profiles(sim, path):
+    """Write the profile records of a `simulate` result as JSON at `path`; returns the summary."""
+    import json
+    with open(path, 'w') as f:
+        json.dump(sim['profiles'], f, indent=1, default=str)
+    return profile_summary(sim['profiles'])
+
+
 # ---- simulation ----------------------------------------------------------------------------------
+
+LAST_PROFILES = None      # the profile records of the latest `simulate` call (for the benches that
+                          # reach it through a setup function)
+
 
 def simulate(pop_key, size, seed):
     """The population, its cohort, the fam_impute input with truth, and the trait's effects."""
     _psgs()
     import popstatgensim as psg
-    from popstatgensim.cohort import Cohort
     from popstatgensim.cohort.famimpute import fam_impute_input
+    from popstatgensim import profiles
     P, Z = POPS[pop_key], SIZES[size]
     m = Z['m']
     if P.get('unlinked'):
@@ -304,36 +361,23 @@ def simulate(pop_key, size, seed):
     arch = psg.Architecture()
     arch.trait('y', psg.Additive(var=0.4, n_causal=Z['n_causal']),
                psg.ParentalGenetic(var=0.1, n_causal=Z['n_causal']), psg.Noise(var=0.5))
-    mating = dict(offspring=(psg.Offspring.pmf(np.asarray(DISPERSED))
-                             if P.get('offspring') == 'dispersed' else psg.Offspring.poisson()))
-    if P.get('am'):
-        mating['assortment'] = psg.Assortment(on='y', r=P['am'])
-    kw = {}
     n = Z['n_gen'] * P.get('n_mult', 1)
-    if P.get('demes'):
-        k = P['demes']
-        kw['founders'] = psg.founders.Structured.islands(k, n=n // k, fst=P['fst'])
-        kw['structure'] = psg.Structure.islands(k, n=n // k, m=P['mig'])
-    else:
-        kw['founders'] = psg.founders.Independent(n=n)
-    if P.get('unlinked'):
-        # the dense store keeps only 2 generations by default, and the founder origin (for the
-        # true IBD) only on request
-        kw['keep_genotypes'] = 'all'
-        kw['storage_options'] = {'track_origin': True}
-    pop = psg.Population(genome=gmap, traits=arch, mating=psg.Mating(**mating), seed=seed, **kw)
-    pop.run(P['gens'])
+    prof = profiles.population(P['pop'], **P.get('params', {}))
+    pop = prof.build(n, seed=seed, genome=gmap, traits=arch)
+    A = profiles.ascertainment('generations@1', fractions=tuple(P.get('fractions', FRACTIONS)))
+    sc = A.sample(pop, seed=seed + 1000)
     ind = pop.individuals
     gen = np.asarray(ind.generation)
     G = int(gen.max())
-    rng = np.random.default_rng(seed + 1000)
-    idx = np.sort(np.concatenate([np.flatnonzero((gen == G - 2 + i) & (rng.random(gen.size) < f))
-                                  for i, f in enumerate(P.get('fractions', FRACTIONS))]))
-    cohort = Cohort(pop, idx)
+    idx = np.asarray(sc.cohort.idx)
+    records = profile_records(sc)
+    global LAST_PROFILES
+    LAST_PROFILES = records
+    cohort = sc.cohort
     inp = fam_impute_input(cohort, window=3)
     # ancestry: founders' deme of birth (one-hot for deme 0), the parents' mean below
     anc = None
-    if P.get('demes'):
+    if is_structured(pop_key):
         mo, fa = np.asarray(ind.mother), np.asarray(ind.father)
         deme = np.asarray(ind.deme)
         a = np.where(deme == 0, 1.0, 0.0)
@@ -353,7 +397,7 @@ def simulate(pop_key, size, seed):
         h = pop.genome.haplotypes(cohort.idx, inp.sites)
         return np.ascontiguousarray(np.transpose(h, (0, 2, 1)))
 
-    return dict(pop=pop, cohort=cohort, inp=inp, anc=anc, y=y, g_dir=g_dir, g_par=g_par,
+    return dict(pop=pop, cohort=cohort, inp=inp, anc=anc, profiles=records, y=y, g_dir=g_dir, g_par=g_par,
                 haplotypes=haplotypes,
                 s_dir=np.asarray(s_dir), b_dir=np.asarray(b_dir), s_par=np.asarray(s_par),
                 b_par=np.asarray(b_par), gen=gen[idx], G=G)
@@ -1405,6 +1449,8 @@ def cmd_run(a):
     _reset_peak()
     sim = simulate(a.pop, a.size, a.seed)
     inp = sim['inp']
+    log(write_profiles(sim, os.path.join(a.work, 'profiles_%s_%s_s%d.json'
+                                         % (a.pop, a.size, a.seed))))
     log('== %s (%s) size %s seed %d: %d genotyped, %d graph nodes, %d SNPs, simulated in %.1f s'
         % (a.pop, POPS[a.pop]['scenario'], a.size, a.seed, inp.view.n, inp.nodes.size, inp.view.m,
            time.time() - t0))

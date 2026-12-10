@@ -266,7 +266,8 @@ def main():
         return
     res = run(a.pop, a.size, a.seed, a.preset, a.couples, a.error, a.links, a.budget,
               lumped=not a.no_lumped, lump_max_steps=a.lump_max_steps)
-    js = json.dumps(res)
+    res['profiles'] = tm2.bench.LAST_PROFILES
+    js = json.dumps(res, default=str)
     if a.out:
         open(a.out, 'w').write(js)
     report_tmp = a.out or '/dev/stdout'

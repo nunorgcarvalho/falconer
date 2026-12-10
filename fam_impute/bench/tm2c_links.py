@@ -456,6 +456,7 @@ def main(argv=None):
         R = bench_run(a.pop, a.preset, a.size, a.seed, a.couples, a.modes.split(','), opts,
                       a.max_links, a.chrom_seconds, a.budget, ck,
                       log=lambda *x: print(*x, flush=True))
+        R['profiles'] = tm2.bench.LAST_PROFILES
         if a.out:
             with open(a.out, 'w') as f:
                 json.dump(R, f)

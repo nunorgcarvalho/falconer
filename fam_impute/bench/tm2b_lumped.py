@@ -188,7 +188,8 @@ def run(a, log):
 
 
 def _save(a, rows, sites, n_ok):
-    R = dict(pop=a.pop, preset=a.preset, calls=a.calls, size=a.size, seed=a.seed,
+    R = dict(profiles=tm2.bench.LAST_PROFILES, pop=a.pop, preset=a.preset, calls=a.calls,
+             size=a.size, seed=a.seed,
              n_candidates=n_ok, rows=rows, sites=sites,
              opts=dict(max_live=a.max_live, max_steps=a.max_steps, prune=a.prune,
                        lump_max_steps=a.lump_max_steps,

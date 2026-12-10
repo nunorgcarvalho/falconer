@@ -130,6 +130,9 @@ def main(argv=None):
     fi = bench._falconer()
     t0 = time.time()
     sim = bench.simulate(a.pop, a.size, a.seed)
+    print(bench.profile_summary(sim['profiles']), flush=True)
+    if a.out:
+        bench.write_profiles(sim, a.out + '.profiles.json')
     inp = sim['inp']
     packed, n = inp.geno
     G = bench.unpack(packed, n)                                  # (n, m) float32 dosages

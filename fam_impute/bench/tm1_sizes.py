@@ -76,6 +76,8 @@ def window_sizes(fam, couple, d, caches, rng, draws, cap, max_steps=None):
 def run_pop(pop, size, seed, degrees, n_couples, draws, cap, log, budget=None, max_steps=None):
     t0 = time.time()
     sim = bench.simulate(pop, size, seed)
+    prof = sim['profiles']
+    log(bench.profile_summary(prof))
     fam = sim['inp'].fam
     cps = fam.couples()
     gen = fam.genotyped
@@ -131,7 +133,8 @@ def summarize(runs, cap):
                                 C_p90=float(np.percentile(per, 90)), C_p99=float(np.percentile(per, 99)),
                                 C_max=int(allsz.max()),
                                 over_cap=float(over.mean()), over_steps=float(stp.mean()), cap=cap,
-                                seconds_per_window=float(np.mean([x['seconds'] for x in rows]))))
+                                seconds_per_window=float(np.mean([x['seconds'] for x in rows])),
+                                profiles=prof))
     return out
 
 

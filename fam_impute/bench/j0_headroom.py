@@ -34,6 +34,7 @@ Stages (each reads the previous one's output in --work):
 popstatgensim through PYTHONPATH (its src/ directory).
 """
 import argparse
+import json
 import math
 import os
 import pickle
@@ -50,17 +51,18 @@ for p in (ROOT, HERE, os.path.join(ROOT, 'ped_impute', 'sim')):
         sys.path.insert(0, p)
 
 from falconer.ped_impute import types as T          # noqa: E402
+from vs_popstatgensim import DISPERSED, profile_records, profile_summary  # noqa: E402
 
-# demography as in vs_popstatgensim.POPS (generation size is the TM-1 'small' size times n_mult,
-# scaled by --n)
+# demography as in vs_popstatgensim.POPS: a popstatgensim population profile and a `generations`
+# ascertainment profile (generation size is the TM-1 'small' size times n_mult, scaled by --n)
 POPS = {
-    'rm': dict(n=6000, gens=5, fractions=(0.2, 0.35, 0.6), offspring='poisson'),
-    'dense': dict(n=6000, gens=5, fractions=(0.1, 0.5, 1.0), offspring='dispersed'),
-    'bn05_sparse': dict(n=24000, gens=5, demes=2, fst=0.05, mig=0.0,
-                        fractions=(0.03, 0.06, 0.12), offspring='poisson'),
-    'ukb_like': dict(ukb=True, n_cohort=10000),
+    'rm': dict(n=6000, pop='random_mating@1', fractions=(0.2, 0.35, 0.6)),
+    'dense': dict(n=6000, pop='random_mating@1', params=dict(offspring_pmf=DISPERSED),
+                  fractions=(0.1, 0.5, 1.0)),
+    'bn05_sparse': dict(n=24000, pop='demes@1', params=dict(fst=0.05, migration=0.0),
+                        fractions=(0.03, 0.06, 0.12)),
+    'ukb_like': dict(sim='ukb_like@3', n_cohort=10000),
 }
-DISPERSED = (0.45, 0.10, 0.10, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02)
 N_SITES = 4000
 MIN_CM = 3.0
 PHI_SIB = 0.15              # listed pairs at least this related get true IBD states (imputation)
@@ -85,39 +87,22 @@ def _load(path):
 # ---- prepare: simulate, sample, pair table, truth ----------------------------------------------
 
 def simulate(pop_key, seed, scale):
+    """(population, cohort, sorted cohort indices, profile records) of `pop_key`."""
     import popstatgensim as psg
     from popstatgensim import profiles
-    from popstatgensim.cohort import Cohort
-    from popstatgensim.mating import Mating, Offspring
-    from popstatgensim.population import BirthYearModel, assign_birth_years
     P = POPS[pop_key]
     gmap = psg.GenomeMap.human_like(N_SITES)
-    if P.get('ukb'):
-        sc = profiles.simulation('ukb_like').cohort(
+    if 'sim' in P:
+        sc = profiles.simulation(P['sim']).cohort(
             int(P['n_cohort'] * scale), population_seed=seed, sampling_seed=seed + 2,
             genome=gmap, storage='mosaic')
-        cohort = sc.cohort
-        return cohort.pop, cohort, np.asarray(cohort.idx)
-    n = int(P['n'] * scale)
-    mating = Mating(offspring=(Offspring.pmf(np.asarray(DISPERSED))
-                               if P['offspring'] == 'dispersed' else Offspring.poisson()))
-    kw = {}
-    if P.get('demes'):
-        k = P['demes']
-        kw['founders'] = psg.founders.Structured.islands(k, n=n // k, fst=P['fst'])
-        kw['structure'] = psg.Structure.islands(k, n=n // k, m=P['mig'])
     else:
-        kw['founders'] = psg.founders.Independent(n=n)
-    pop = psg.Population(genome=gmap, mating=mating, seed=seed, storage='mosaic', **kw)
-    pop.run(P['gens'])
-    assign_birth_years(pop, BirthYearModel(method='joint'), seed=seed + 1)
-    ind = pop.individuals
-    gen = np.asarray(ind.generation)
-    G = int(gen.max())
-    rng = np.random.default_rng(seed + 1000)
-    idx = np.sort(np.concatenate([np.flatnonzero((gen == G - 2 + i) & (rng.random(gen.size) < f))
-                                  for i, f in enumerate(P['fractions'])]))
-    return pop, Cohort(pop, idx), idx
+        pop = profiles.population(P['pop'], **P.get('params', {})).build(
+            int(P['n'] * scale), seed=seed, genome=gmap)
+        sc = profiles.ascertainment('generations@1', fractions=P['fractions']).sample(
+            pop, seed=seed + 1000)
+    cohort = sc.cohort
+    return cohort.pop, cohort, np.asarray(cohort.idx), profile_records(sc)
 
 
 def close_pairs(pop, idx, depth=3):
@@ -157,8 +142,11 @@ def stage_prepare(a):
     from popstatgensim.cohort.famimpute import fam_impute_input
     os.makedirs(a.work, exist_ok=True)
     t0 = time.time()
-    pop, cohort, idx = simulate(a.pop, a.seed, a.scale)
+    pop, cohort, idx, records = simulate(a.pop, a.seed, a.scale)
     n = idx.size
+    log(profile_summary(records))
+    with open(os.path.join(a.work, 'profiles.json'), 'w') as f:
+        json.dump(records, f, indent=1, default=str)
     log('%s seed %d: %d individuals, %d sampled (%.0f s)' % (a.pop, a.seed, pop.individuals.n, n,
                                                           time.time() - t0))
     t0 = time.time()
@@ -197,7 +185,8 @@ def stage_prepare(a):
     log('imputation inputs: %d sites, %d IBD pairs (%.0f s)' % (S.shape[1], cand.shape[0],
                                                               time.time() - t0))
     _dump(dict(pop=a.pop, seed=a.seed, scale=a.scale, inp=inp, truth=truth, idx=idx,
-               n_total=int(pop.individuals.n)), os.path.join(a.work, 'prep.pkl'))
+               n_total=int(pop.individuals.n), profiles=records),
+          os.path.join(a.work, 'prep.pkl'))
     _dump(imp, os.path.join(a.work, 'imp.pkl'))
 
 

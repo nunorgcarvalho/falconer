@@ -107,7 +107,8 @@ def run_pop(pop, size, seed, degrees, n_couples, draws, cap, log, budget=None, m
                       seconds=time.time() - t1, stopped_at_budget=stopped)
         log('  degree %d: %d windows, %d/%d shapes, %.0f s' % (d, len(rows), len(caches[0]),
                                                                len(caches[1]), time.time() - t1))
-    return dict(pop=pop, size=size, seed=seed, n_candidates=len(ok), degrees=res)
+    return dict(pop=pop, size=size, seed=seed, n_candidates=len(ok), degrees=res,
+                profiles=prof)
 
 
 def summarize(runs, cap):
@@ -133,8 +134,7 @@ def summarize(runs, cap):
                                 C_p90=float(np.percentile(per, 90)), C_p99=float(np.percentile(per, 99)),
                                 C_max=int(allsz.max()),
                                 over_cap=float(over.mean()), over_steps=float(stp.mean()), cap=cap,
-                                seconds_per_window=float(np.mean([x['seconds'] for x in rows])),
-                                profiles=prof))
+                                seconds_per_window=float(np.mean([x['seconds'] for x in rows]))))
     return out
 
 

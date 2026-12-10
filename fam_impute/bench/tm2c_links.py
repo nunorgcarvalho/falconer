@@ -317,7 +317,7 @@ def bench_run(pop_key, preset, size, seed, n_couples, modes, opts, max_links=Non
                                max_links=max_links))
     finally:
         signal.signal(signal.SIGALRM, old)
-    return dict(pop=pop_key, preset=preset, rows=rows, sites=sites, max_links=max_links)
+    return dict(profiles=tm2.bench.LAST_PROFILES, pop=pop_key, preset=preset, rows=rows, sites=sites, max_links=max_links)
 
 
 def bench_summary(R):
@@ -456,7 +456,6 @@ def main(argv=None):
         R = bench_run(a.pop, a.preset, a.size, a.seed, a.couples, a.modes.split(','), opts,
                       a.max_links, a.chrom_seconds, a.budget, ck,
                       log=lambda *x: print(*x, flush=True))
-        R['profiles'] = tm2.bench.LAST_PROFILES
         if a.out:
             with open(a.out, 'w') as f:
                 json.dump(R, f)

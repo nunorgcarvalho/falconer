@@ -135,6 +135,34 @@ them:
   genetic-value level with covariances from popstatgensim
   ([genetic_values.md](genetic_values.md)).
 
+## Benchmark populations
+
+The benches in `fam_impute/bench/` simulate with popstatgensim population profiles, not by hand:
+each population of `vs_popstatgensim.POPS` is a profile plus a `generations` ascertainment
+profile (the share of each of the last generations that is genotyped), with the genome and the
+trait filled in as slots. All are version 1 of the generic profiles
+(popstatgensim `docs/profiles/authoring.md`, section 10).
+
+| `POPS` key | population profile | `generations(fractions=...)` |
+|---|---|---|
+| `rm` | `random_mating@1` | 0.2, 0.35, 0.6 |
+| `rm_unl` | `random_mating@1(track_origin=True, keep_genotypes="all")`, unlinked sites | 0.2, 0.35, 0.6 |
+| `bn005`, `bn05` | `demes@1(fst=0.005 / 0.05, migration=0)` | 0.2, 0.35, 0.6 |
+| `mig05` | `demes@1(fst=0.05, migration=0.2)` | 0.2, 0.35, 0.6 |
+| `am3`, `am6` | `assortative@1(r=0.3 / 0.6)`, 8 generations | 0.2, 0.35, 0.6 |
+| `dense` | `random_mating@1(offspring_pmf=DISPERSED)` | 0.1, 0.5, 1.0 |
+| `bn05_sparse`, `mig05_sparse` | `demes@1` as above, 4 times the size | 0.03, 0.06, 0.12 |
+
+`j0_headroom.py` uses `rm`, `dense` and `bn05_sparse` the same way and the `ukb_like@3` simulation
+profile for its UK Biobank-like cohort. The population draws its own random numbers from the
+seed; the cohort is sampled with the seed plus 1000.
+
+Every bench writes a record of what it simulated next to its output: the popstatgensim commit and
+version, and for the population and the ascertainment the profile label with its version, digest,
+parameters and seeds (`profiles_*.json`, `*_profiles_*.json` or `*.profiles.json`; a `profiles` key
+in the JSON outputs of the transmission benches and `j0b_contradictions.py`). Rerun with that
+commit, those profiles and seeds to reproduce a run.
+
 ## Code
 
 `falconer/fam_impute/`: `_plan.py` (`LinearPlan`, `parent_moments`, `accuracy`),

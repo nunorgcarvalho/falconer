@@ -47,11 +47,15 @@ With --truth, the weight of the true configuration at sites away from interval e
 truth check) measures what the chain's posterior loses on called segments where it did not
 contradict.
 
-**Soft evidence (J-3).**  `--soft S|SFG|SFGU|SFGU-lazy` runs the chain on edited observations
-(`transmission._soft`) with the error model's start values matched to the call model: end
-error Laplace with rate 283 per Morgan (0.5 cM), false runs at `false_rate` per pair per genome
-with lengths beyond the threshold of mean `false_mean` cM, the call's threshold as the caller's
-minimum length; the other rates are `SoftModel`'s defaults.  Each chromosome also records its
+**Soft evidence (J-3).**  `--soft S|SFG|SFGU|SFGU-lazy|ST|SFGT|SFGTU|SFGTU-lazy` runs the chain
+on edited observations (`transmission._soft`) with the error model's start values matched to
+the call model.  For the assumed call models (`ASSUMED`): end error Laplace with rate 283 per
+Morgan (0.5 cM) and reach 2.5 cM, gaps and misses as the design first assumed.  For the
+measured ones ('meas', 'meas2': the caller census `J3_caller_errors.md`, where a phase switch
+per person at 0.033 per cM drops the short pieces of segments): `SoftModel`'s defaults, the
+measured start values.  In both, false runs at `false_rate` per pair per genome (1 when the
+call model has none) with lengths beyond the threshold of mean `false_mean` cM, the call's
+threshold as the caller's minimum length, and T's density the two people's switch rates summed.  Each chromosome also records its
 live states (summed over sites), the most live, the search steps and the chain that finished.
 
 Usage (popstatgensim through PYTHONPATH, its src/ directory):
@@ -89,6 +93,12 @@ CALLS = {
     'switch': dict(min_cm=2.0, switch_per_cm=0.01),
     'all': dict(min_cm=2.0, end_sd=0.5, false_rate=1.0, switch_per_cm=0.01),
     'all_tol': dict(min_cm=2.0, end_sd=0.5, false_rate=1.0, switch_per_cm=0.01, tol_cm=1.0),
+    # the measured caller (J3_caller_errors.md: hap-IBD, phasing errors at 0.1% of heterozygous
+    # sites): ends within 0.05 cM, and a phase switch per person at 0.033 per cM, whose short
+    # pieces the threshold drops (truncations, gaps, misses just above it); called at the
+    # pipeline's 4 cM or at 2 cM
+    'meas': dict(min_cm=4.0, end_sd=0.05, switch_per_cm=0.033, measured=True),
+    'meas2': dict(min_cm=2.0, end_sd=0.05, switch_per_cm=0.033, measured=True),
 }
 FALSE_MEAN = 1.0
 EPS_CM = 1.0
@@ -232,8 +242,13 @@ def call(T, cfg, people, maps, seed, couple, cname, phased, false_pairs=None):
     sd = float(cfg.get('end_sd', 0.0))
     if sd > 0 and src.size:
         ln = np.array([L[c] for c in T['chrom'][src].tolist()])
-        s = np.clip(s + rng.normal(0, sd, s.size), 0, ln)
-        e = np.clip(e + rng.normal(0, sd, e.size), 0, ln)
+        ds, de = rng.normal(0, sd, s.size), rng.normal(0, sd, e.size)
+        if cfg.get('measured'):
+            # only the true segment's own ends move; pieces cut by a switch abut
+            ds = np.where(s == T['start_cm'][src], ds, 0.0)
+            de = np.where(e == T['end_cm'][src], de, 0.0)
+        s = np.clip(s + ds, 0, ln)
+        e = np.clip(e + de, 0, ln)
     C = dict(id1=T['id1'][src], id2=T['id2'][src], hap1=h1, hap2=h2, chrom=T['chrom'][src],
              start_cm=s, end_cm=e, src=src, sw=swf)
     fr = float(cfg.get('false_rate', 0.0))
@@ -380,7 +395,12 @@ def rel_labels(S, people, cache):
 
 SOFT = {'S': dict(edits='S'), 'SFG': dict(edits='SFG'), 'SFGU': dict(edits='SFGU'),
         'SFGU-lazy': dict(edits='SFGU', lazy_u=True), 'SU': dict(edits='SU'),
-        'SF': dict(edits='SF'), 'SFU': dict(edits='SFU')}
+        'SF': dict(edits='SF'), 'SFU': dict(edits='SFU'), 'ST': dict(edits='ST'),
+        'SFGT': dict(edits='SFGT'), 'SFGTU': dict(edits='SFGTU'),
+        'SFGTU-lazy': dict(edits='SFGTU', lazy_u=True)}
+# the design's first assumptions, for J-0b's assumed call models (a 0.5 cM end error)
+ASSUMED = dict(rho=283.0, reach_cm=2.5, gap_rate=2.0, gap_nu=100.0, gap_max_cm=5.0, u_pi0=1.0,
+               kappa=200.0, q2=None)
 
 
 def soft_model(name, cfg):
@@ -389,10 +409,15 @@ def soft_model(name, cfg):
         return None
     from falconer.fam_impute.transmission import SoftModel
     kw = dict(SOFT[name])
+    if not cfg.get('measured'):
+        kw.update(ASSUMED)
     kw['min_cm'] = float(cfg.get('min_cm', 0.0))
     fr = float(cfg.get('false_rate', 0.0))
     kw['false_rate'] = (fr if fr > 0 else 1.0) / (GENOME_CM / 100.0)
     kw['false_mu'] = 100.0 / FALSE_MEAN
+    # T's density: the two people's switch rates summed (a tenth of the measured caller's
+    # when the call model has no switches)
+    kw['trunc_rate'] = 200.0 * float(cfg.get('switch_per_cm', 0.0)) or 0.66
     return SoftModel(**kw)
 
 

@@ -393,8 +393,8 @@ def score(work, cond):
         if any(b - a >= m for a, b in r):
             related.add(k // 32)
     out = dict(true_len=[], true_det=[], true_cov=[], true_ncall=[],
-               end_d=[], end_side=[], end_len=[], end_bridge=[],
-               gap_len=[], gap_true_len=[],
+               end_d=[], end_side=[], end_len=[], end_bridge=[], end_pos=[], end_pair=[],
+               gap_len=[], gap_true_len=[], gap_lo=[], gap_hi=[], gap_pair=[],
                false_len=[], false_related=[], over_len=[],
                ibd2_true_len=[], ibd2_det=[], ibd2_ibd1det=[], ibd2_false_len=[],
                lab_len=[], lab_changes=[], lab_wrong_len=[], lab_cov=[])
@@ -416,6 +416,9 @@ def score(work, cond):
             for x0, y0 in zip(ov[:-1], ov[1:]):
                 out['gap_len'].append(y0[0] - x0[1])
                 out['gap_true_len'].append(b - a)
+                out['gap_lo'].append(x0[1])
+                out['gap_hi'].append(y0[0])
+                out['gap_pair'].append(k)
             # ends (outward positive); a call that also overlaps another true run bridges it
             first, last = ov[0], ov[-1]
             for side, d, call, edge in ((0, a - first[0], first, a <= 1e-6),
@@ -427,6 +430,8 @@ def score(work, cond):
                 out['end_side'].append(side)
                 out['end_len'].append(b - a)
                 out['end_bridge'].append(br)
+                out['end_pos'].append(call[0] if side == 0 else call[1])
+                out['end_pair'].append(k)
         # false calls (no overlap with any true run of the pair, at >= TRUTH_MIN_CM)
         for x, y in cr:
             if not any(q > x and p < y for p, q in tr):
@@ -638,6 +643,98 @@ def stage_report(a):
             f.write(txt + '\n')
 
 
+DEPTH_BINS = (0, 0.1, 0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 7.5, 10, 15, 1e9)
+NEAR_CM = 0.1
+
+
+def _person_events(R, W):
+    """Events per (person, chromosome): truncated ends (inward beyond W) and gap edges, with
+    the pair they belong to. Returns sorted composite keys, positions and pair keys."""
+    keep = ~R['end_bridge'].astype(bool)
+    d, pos, pk = R['end_d'][keep], R['end_pos'][keep], R['end_pair'][keep]
+    tr = d < -W
+    ev_pos = np.concatenate([pos[tr], R['gap_lo'], R['gap_hi']])
+    ev_pair = np.concatenate([pk[tr], R['gap_pair'], R['gap_pair']]).astype(np.int64)
+    return (pos[tr], pk[tr].astype(np.int64)), (ev_pos, ev_pair)
+
+
+def _split(pk):
+    c = pk % 32
+    pair = pk // 32
+    return pair // 1_000_003, pair % 1_000_003, c
+
+
+def _near_share(q_pos, q_pair, ev_pos, ev_pair, shift=0.0):
+    """Share of queries (truncated ends) with an event of the same person in another pair on
+    the same chromosome within NEAR_CM (queries moved by `shift` cM for a chance baseline)."""
+    qi, qj, qc = _split(q_pair)
+    ei, ej, ec = _split(ev_pair)
+    # each event belongs to both its persons
+    p_all = np.concatenate([ei, ej])
+    key = (p_all * 32 + np.concatenate([ec, ec])).astype(float)
+    pos = np.concatenate([ev_pos, ev_pos])
+    pr = np.concatenate([ev_pair, ev_pair]) // 32
+    comp = key * 1000.0 + pos
+    o = np.argsort(comp, kind='stable')
+    comp, pr = comp[o], pr[o]
+    hit = np.zeros(q_pos.size, bool)
+    qp = q_pos + shift
+    for person in (qi, qj):
+        base = (person * 32 + qc).astype(float) * 1000.0
+        lo = np.searchsorted(comp, base + qp - NEAR_CM, 'left')
+        hi = np.searchsorted(comp, base + qp + NEAR_CM, 'right')
+        own = q_pair // 32
+        for n in np.flatnonzero(hi > lo):
+            if not hit[n] and np.any(pr[lo[n]:hi[n]] != own[n]):
+                hit[n] = True
+    return float(hit.mean()) if hit.size else float('nan')
+
+
+def stage_coinc(a):
+    rows = []
+    for w in a.work.split(','):
+        for cond in a.cond.split(','):
+            p = os.path.join(w, 'score_%s.npz' % cond)
+            if not os.path.exists(p):
+                continue
+            R = dict(np.load(p))
+            if 'end_pos' not in R:
+                log('%s %s: rescore first (no positions)' % (w, cond))
+                continue
+            (qp, qk), (ep, ek) = _person_events(R, W_CM)
+            d = R['end_d'][~R['end_bridge'].astype(bool)]
+            depth = -d
+            hist = [float(((depth >= DEPTH_BINS[b]) & (depth < DEPTH_BINS[b + 1])).mean())
+                    for b in range(len(DEPTH_BINS) - 1)]
+            row = dict(work=os.path.basename(w.rstrip('/')), cond=cond, truncated=int(qp.size),
+                       outward=float((d > 0).mean()), depth_hist=hist,
+                       near=_near_share(qp, qk, ep, ek),
+                       near_null=0.5 * (_near_share(qp, qk, ep, ek, 1.0)
+                                        + _near_share(qp, qk, ep, ek, -1.0)))
+            rows.append(row)
+            log('%s %s: %d truncated ends; near another pair of the same person %.3f (chance %.3f)'
+                % (row['work'], cond, qp.size, row['near'], row['near_null']))
+    with open(a.json, 'w') as f:
+        json.dump(rows, f, indent=1)
+    L = ['| run | cond | truncated ends | within %.1f cM of a truncated end or gap edge of the same person in another pair | same, positions moved by 1 cM (chance) |' % NEAR_CM,
+         '|---|---|---|---|---|']
+    for r in rows:
+        L.append('| %s | %s | %d | %.1f%% | %.1f%% |' % (r['work'], r['cond'], r['truncated'],
+                                                          100 * r['near'], 100 * r['near_null']))
+    L.append('')
+    lab = ['%g-%g' % (DEPTH_BINS[b], DEPTH_BINS[b + 1]) for b in range(len(DEPTH_BINS) - 2)] + ['>15']
+    L.append('| run | cond | outward | ' + ' | '.join(lab) + ' cM inward |')
+    L.append('|' + '---|' * (len(lab) + 3))
+    for r in rows:
+        L.append('| %s | %s | %.1f%% | ' % (r['work'], r['cond'], 100 * r['outward'])
+                 + ' | '.join('%.2f%%' % (100 * h) for h in r['depth_hist']) + ' |')
+    txt = '\n'.join(L)
+    print(txt)
+    if a.md:
+        with open(a.md, 'w') as f:
+            f.write(txt + '\n')
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest='stage', required=True)
@@ -659,6 +756,11 @@ def main():
     p.add_argument('--work', required=True)
     p.add_argument('--md')
     p.add_argument('--json')
+    q = sub.add_parser('coinc', help='truncations shared across pairs of one person; depth histogram')
+    q.add_argument('--work', required=True)
+    q.add_argument('--cond', default='ph1,ph3,ph1_m2')
+    q.add_argument('--json', required=True)
+    q.add_argument('--md')
     a = ap.parse_args()
     if a.stage == 'run':
         if a.founders != 'pinned' and not a.afreq:
@@ -668,6 +770,8 @@ def main():
             stage_score(argparse.Namespace(work=a.work, cond=a.cond))
     elif a.stage == 'score':
         stage_score(a)
+    elif a.stage == 'coinc':
+        stage_coinc(a)
     else:
         stage_report(a)
 

@@ -34,7 +34,7 @@ import scipy.linalg  # noqa: E402
 from falconer.fam_impute.transmission import ChainOptions, run_chain, SoftModel  # noqa: E402
 from falconer.fam_impute.transmission._chain import (_Runner, _beyond_one_person,  # noqa: E402
                                                      impossible_intervals)
-from falconer.fam_impute.transmission._soft import plus_one, n_shared  # noqa: E402
+from falconer.fam_impute.transmission._soft import plus_one, n_shared, flip_label  # noqa: E402
 from falconer.fam_impute.transmission._track import Track  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
@@ -123,6 +123,11 @@ class Ref:
                         if 'G' in M.edits and cb in plus_one(k, ca) and \
                                 self.x[t2] - x <= M.gap_max_cm:
                             out.append(((p, 'G', t2, cb), gw, False, p))
+                if 'T' in M.edits and ca >= 0 and n_shared(k, cb) > n_shared(k, ca) and \
+                        self.host_ahead(t, t, tr_):
+                    for side in (0, 1):
+                        if flip_label(k, cb, side) != cb and b == flip_label(k, cb, side):
+                            out.append(((p, 'Tp', t, b), 1.0, False, ('L', p, side)))
             else:
                 if b == cb:
                     out.append((None, 1.0, False, -1))
@@ -131,8 +136,11 @@ class Ref:
                         b == c[t2 + 1, p]:
                     out.append(((p, 'Sa', t2, b), sw * sl(self.x[t2] - x), False, -1))
                 if 'T' in M.edits and t2 is not None and self.x[t2] - x <= tr_ and \
-                        b == c[t2 + 1, p] and b >= 0 and n_shared(k, b) > n_shared(k, cb):
-                    out.append(((p, 'Ta', t2, b), self.tg(self.x[t2] - x), False, -1))
+                        c[t2 + 1, p] >= 0 and n_shared(k, c[t2 + 1, p]) > n_shared(k, cb):
+                    b1 = c[t2 + 1, p]
+                    if b in [b1] + [flip_label(k, b1, sd) for sd in (0, 1)
+                                    if flip_label(k, b1, sd) != b1]:
+                        out.append(((p, 'Ta', t2, b), self.tg(self.x[t2] - x), False, -1))
                 if allow_u and b in plus_one(k, cb):
                     if M.q2 is not None and cb != 0:
                         out.append(((p, 'U2', t, b), M.q2, False, -1))
@@ -142,9 +150,13 @@ class Ref:
         _, kd, anc, code = edit
         if kd in ('Sa', 'Ta', 'F', 'G'):
             if anc == t:
-                if b == code:
+                if b == code and code == ca:
                     out.append((None, {'Sa': sw, 'Ta': 1.0, 'F': fw, 'G': gw}[kd], False,
                                 {'Ta': p, 'G': p}.get(kd, -1)))
+                if kd == 'Ta' and ch and b == ca and code != ca:
+                    for side in (0, 1):
+                        if flip_label(k, code, side) != code and flip_label(k, code, side) == ca:
+                            out.append((None, 1.0, False, ('L', p, side)))
             elif not ch and b == code:
                 out.append((edit, 1.0, False, -1))
             return out
@@ -174,7 +186,7 @@ class Ref:
             out.append((None, u if kd == 'U' else 1.0, False, -1))
         return out
 
-    def outcomes(self, t, key, row, event, allow_u):
+    def outcomes(self, t, key, row, event, allow_u, lab=-1):
         ed = {e[0]: e for e in key if e[0] >= 0}
         toks = tuple(e for e in key if e[0] < 0 and abs(self.x[t] - self.x[e[2]]) <= self.M.reach_cm)
         a = self.ecode(t, key)
@@ -187,16 +199,31 @@ class Ref:
         res = {}
         for combo in itertools.product(*per):
             nh = sum(1 for _, _, h, _ in combo if h)
+            sp = self.spec.sp
+            who = lambda q: (int(sp.pair_a[q]), int(sp.pair_b[q]))
+            rest, hosted, bad = [], 0, False
+            for _, _, _, se in combo:
+                if isinstance(se, tuple):                 # phased T: needs that label switch
+                    if who(se[1])[se[2]] != lab:
+                        bad = True
+                    hosted += 1
+                elif se >= 0:
+                    if lab >= 0 and lab in who(se):
+                        hosted += 1
+                    else:
+                        rest.append(se)
+            if bad:
+                continue
+            nh += hosted
             if event and not nh:
                 continue
             edits = [e for e, _, _, _ in combo if e is not None]
             if sum(1 for e in edits if e[1] in ('F', 'G', 'U', 'U2')) > self.M.max_islands:
                 continue
             f = float(np.prod([f for _, f, _, _ in combo])) * (self.M.rho / 4) ** max(0, nh - 1)
-            sw = tuple(sorted(se for _, _, _, se in combo if se >= 0))
             tk = toks
-            if sw:
-                c, tk = self.R._switch(t, sw, toks)
+            if rest or hosted:
+                c, tk = self.R._switch(t, tuple(sorted(rest)), toks, lab if hosted else -1)
                 f *= c
             nk = tuple(sorted(edits + list(tk)))
             res[nk] = res.get(nk, 0.0) + f
@@ -247,7 +274,8 @@ class Ref:
                     if lam <= 0:
                         continue
                     s2 = self.flips[e][s]
-                    for nk, f in self.outcomes(t, key, self.codes[s2], True, allow_u).items():
+                    for nk, f in self.outcomes(t, key, self.codes[s2], True, allow_u,
+                                               int(R._lp[e])).items():
                         out.setdefault((key, nk), np.zeros((self.n, self.n)))[s, s2] += lam * f
         return out
 
@@ -382,6 +410,7 @@ CASES = [
     ('three sibs, unphased', dict(nkids=3), False, 0.0),
     ('two sibs, an aunt per side', dict(nkids=2, mat='aunt', pat='aunt'), False, 0.0),
     ('two sibs, a cousin, phased', dict(nkids=2, mat='cousin', lab=True), True, 0.0),
+    ('three sibs, phased, label switches', dict(nkids=3, lab=True), True, 3.0),
 ]
 
 # the design's first assumptions (J-0b's call models): a wide core, gaps and misses short
@@ -671,3 +700,56 @@ def test_exact_segments_match_strict():
                 if 'T' not in mn and 'F' not in mn:
                     assert diff(r1, runs[prune]) < 1e-9, (name, seed, prune, mn)
             assert diff(runs[1e-6], runs[1e-12]) < 1e-5, (name, seed, mn)
+
+
+def drop_after_switch(sp, track, max_cm):
+    """Exact codes with the caller's loss at the phased level: where a pair's code is switched
+    (same sharing, other labels) and its sharing ends within `max_cm`, the piece between is
+    dropped (the pair takes the code after the end)."""
+    c = track.codes.astype(int).copy()
+    hi = np.asarray(track.hi, float)
+    n = 0
+    for p in range(sp.n_pairs):
+        k = int(sp.pair_kind[p])
+        bps = [t for t in range(c.shape[0] - 1) if c[t, p] != c[t + 1, p]]
+        for t1, t2 in zip(bps, bps[1:]):
+            if n_shared(k, c[t1, p]) == n_shared(k, c[t1 + 1, p]) > 0 and \
+                    n_shared(k, c[t2 + 1, p]) < n_shared(k, c[t2, p]) and \
+                    hi[t2] - hi[t1] < max_cm:
+                c[t1 + 1:t2 + 1, p] = c[t2 + 1, p]
+                n += 1
+    tk = np.flatnonzero((c[1:] != c[:-1]).any(axis=1))         # transitions kept
+    x = hi[tk]
+    st, en = np.r_[0.0, x], np.r_[x, L]
+    return Track.manual('1', st, en, c[np.r_[0, tk + 1]].astype(np.int8)), n
+
+
+def test_phased_truncation():
+    """Phased T (design 9.1, J-3b): a person's phase switch is her label-switch event; at it
+    the pairs whose pieces are both called follow, and a pair whose piece beyond is dropped
+    opens T with the switched code.  The chain equals the dense reference on such tracks, and
+    the phased T paths carry weight (log Z moves when they are taken away)."""
+    import falconer.fam_impute.transmission._soft as S
+    M = _m('SFGTU', MEASURED, q2=0.04)
+    n = 0
+    for name, seed, spec, pts, rng in _cases():
+        if 'label' not in name:
+            continue
+        tr, nd = drop_after_switch(spec.sp, tc.track_from_path(spec.sp, pts, L), 2.0)
+        if not nd:
+            continue
+        opts = ChainOptions(prune=0.0, knot_cm=20.0, soft=M, root=0)
+        lz, post = Ref(spec, tr, opts).run()
+        res = run_chain(spec, tr, opts)
+        assert res.diagnostics['restarts'] == 0
+        assert max_err(spec.sp, res, post, Ref(spec, tr, opts).allst) < 1e-8
+        assert abs(res.log_z - lz) < 1e-7 * max(1, abs(lz))
+        orig = S.flip_label
+        try:
+            S.flip_label = lambda k, a, side: a
+            r0 = run_chain(spec, tr, opts)
+        finally:
+            S.flip_label = orig
+        assert res.log_z > r0.log_z + 1e-6 or r0.diagnostics['restarts'] > 0, (name, seed)
+        n += 1
+    assert n >= 1

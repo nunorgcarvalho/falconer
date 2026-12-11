@@ -41,12 +41,26 @@ caller drops.
 **Switch charges** (design 9.1).  T's end at the pair's breakpoint and both ends of G are
 switch ends: one person's phase switch, which cuts all of that person's pairs at once.  At a
 breakpoint the switch ends of a candidate are attributed to people: a pair with a person
-whose switch token is live is free; the rest go greedily to the person in most of them (ties
+whose switch token is live is a witness of that switch; the rest go greedily to the person in most of them (ties
 by index), who pays `switch_rate` once and gets a token (an entry (-1, 'W', transition,
 person) of the pattern) that stays live for W.  G's per-pair factors are divided by the
 charge, so an uncoupled G still weighs $\gamma\nu e^{-\nu l}$.  The attribution sees the tokens of
 the side already filtered, so the coupled charges depend slightly on the root (tested to 1e-3);
-`coupled=False` charges each switch end the two people's rates, exactly root-independent.  With `q2` set, a U on a pair that
+`coupled=False` charges each switch end the two people's rates, exactly root-independent.
+
+**Witnesses** (design 10).  Every breakpoint of every pair carries one factor per Morgan: the
+pairs that follow an event are its host (the event's rate) and witnesses at distance 0
+($\rho/4$ each); a pair whose end S shifts by d is a witness at $\tfrac\rho8(1+\rho d)e^{-\rho d}$
+(the square root of $\rho/8$ at each end, $\rho$ per Morgan while open, $1+\rho d$ where d is
+known); further switch ends of a person's switch are witnesses of it in the same way.  On
+exact segments every path pays the same $(\rho/4)^{k-1}$ at a breakpoint k pairs see, so S
+alone leaves the strict posterior unchanged.
+
+**Phased T.**  At the phased level a person's phase switch is her label-switch event, an event
+of the chain with its own rate.  At it, the pairs of hers whose pieces are both called follow
+(host and witnesses), and a pair whose piece beyond the switch is dropped opens T with the
+switched code (`flip_label`); in the other direction such a T closes at the switch.  Switch
+ends of her pairs at her label switch follow it and pay no switch charge.  With `q2` set, a U on a pair that
 already shares (IBD2 called as IBD1) has the weight `q2` instead of the length rule.
 
 **At a breakpoint** each live (state, pattern) either takes no event (every pair whose called
@@ -280,6 +294,21 @@ def n_shared(kind, a):
     return a % 3 + a // 3
 
 
+def flip_label(kind, a, side):
+    """Code `a` of a pair of `kind` after a label switch of its person on `side` (0 the pair's
+    first person, 1 its second); the same code when that person is unlabeled."""
+    a = int(a)
+    if a < 0:
+        return a
+    if kind == 0:
+        b = [(a >> i) & 1 for i in range(4)]          # bits (x, y) = (0,0) (0,1) (1,0) (1,1)
+        b = [b[2], b[3], b[0], b[1]] if side == 0 else [b[1], b[0], b[3], b[2]]
+        return b[0] | b[1] << 1 | b[2] << 2 | b[3] << 3
+    if (kind == 1 and side == 0) or (kind == 2 and side == 1):
+        return a // 3 + 3 * (a % 3)
+    return a
+
+
 def _letter(kind):
     return kind[0]
 
@@ -360,32 +389,36 @@ class _Pattern:
     coup     (switch-end pairs, tokens) -> (charge, new tokens): the switch charges"""
 
     __slots__ = ('before', 'fixed', 'open', 'open_tabs', 'base', 'multi', 'noevent', '_ev',
-                 'max_islands', 'tokens', 'coup', 'w0')
+                 'max_islands', 'tokens', 'coup', 'w0', 'pab', 'nob')
 
-    def event_combos(self, row):
+    def event_combos(self, row, lab=-1):
         """[(new pattern, factor)] of an event whose candidate has codes `row` on the open
-        pairs; it needs a host."""
-        key = tuple(int(v) for v in row)
+        pairs; it needs a host.  `lab`: the person whose label switch the event is, else -1."""
+        key = (tuple(int(v) for v in row), lab)
         out = self._ev.get(key)
         if out is not None:
             return out
         lists = list(self.multi)
-        for tb, b in zip(self.open_tabs, key):
+        for tb, b in zip(self.open_tabs, key[0]):
             lst = tb.get(b)
             if lst is None:
                 self._ev[key] = []
                 return []
             lists.append(lst)
-        out = _combine(self.base, lists, True, self.max_islands, self.tokens, self.coup, self.w0)
+        out = _combine(self.base, lists, True, self.max_islands, self.tokens, self.coup, self.w0,
+                       lab, self.pab, self.nob)
         self._ev[key] = out
         return out
 
 
-def _combine(base, lists, need_host, max_islands, tokens=(), coup=None, w=1.0):
+def _combine(base, lists, need_host, max_islands, tokens=(), coup=None, w=1.0, lab=-1,
+             pab=None, nob=1):
     """[(pattern, factor)] from the fixed outcomes `base` and one choice per option list; the
     switch ends of the choice are charged by `coup` (with the live `tokens`).  Of the pairs that
     follow the event, one is its host and each other is a witness at distance 0 with factor `w`
-    (design 10)."""
+    (design 10).  With `lab` >= 0 the event is the label switch of that person: switch ends of
+    her pairs are its witnesses (they follow it) and pay no switch charge; a switch end coded
+    -2 - (pair * nob + person) needs the label switch of that person (phased T)."""
     edits0, f0, h0, sw0 = base
     acc = {}
     for combo in itertools.product(*lists) if lists else [()]:
@@ -395,8 +428,23 @@ def _combine(base, lists, need_host, max_islands, tokens=(), coup=None, w=1.0):
             h += he
             if e is not None:
                 ed.append(e)
-            if se >= 0:
+            if se != -1:
                 sw.append(se)
+        rest, bad = [], False
+        hosted = 0
+        for se in sw:
+            if se <= -2:
+                if (-2 - se) % nob != lab:
+                    bad = True
+                    break
+                hosted += 1
+            elif lab >= 0 and lab in pab[se]:
+                hosted += 1
+            else:
+                rest.append(se)
+        if bad:
+            continue
+        h += hosted
         if need_host and not h:
             continue
         if h > 1:
@@ -404,8 +452,8 @@ def _combine(base, lists, need_host, max_islands, tokens=(), coup=None, w=1.0):
         if sum(1 for e in ed if e[1] in _ISLAND) > max_islands:
             continue
         toks = tokens
-        if sw:
-            c, toks = coup(tuple(sorted(sw)), tokens)
+        if rest or hosted:
+            c, toks = coup(tuple(sorted(rest)), tokens, lab if hosted else -1)
             f *= c
         nk = tuple(sorted(ed + list(toks)))
         acc[nk] = acc.get(nk, 0.0) + f
@@ -455,6 +503,14 @@ class SoftRunner(_Runner):
             raise ValueError('soft evidence needs a track without merged windows (tol_cm=0)')
         super().__init__(spec, track, opts)
         self.geo = _Geometry(track)
+        sp = self.sp
+        # per event, the observed index of the person whose labels it switches (else -1)
+        from ._compile import KIND_LABEL
+        obs = {int(v): j for j, v in enumerate(sp.observed.tolist())}
+        self._lp = np.array([obs.get(int(e.person), -1) if e.kind == KIND_LABEL else -1
+                             for e in sp.cp.events], np.int64)
+        self._nob = int(sp.observed.size)
+        self._pab = [(int(a), int(b)) for a, b in zip(sp.pair_a, sp.pair_b)]
         self._pcache = {}
         self._dcache = {}
         self._scache = {}
@@ -567,6 +623,10 @@ class SoftRunner(_Runner):
                 c[e[0]] = e[3]
         return c
 
+    def _lse(self, p, side):
+        """The switch end of pair p that needs the label switch of its person on `side`."""
+        return -2 - (p * self._nob + self._pab[p][side])
+
     def _cost(self, key):
         return sum(self.model.rate(e[1]) for e in key)
 
@@ -598,6 +658,13 @@ class SoftRunner(_Runner):
                 if 'T' in M.edits and ca >= 0 and n_shared(kind, cb) > n_shared(kind, ca) and \
                         self._host_ahead(t, t, d, M.t_reach_cm):
                     ab.append(((p, 'Tp', t, cb), 1.0, False, p))
+                    # phased T: the label switch of one of the pair's people at t, whose piece
+                    # beyond is dropped (the edited code is the switched one)
+                    for side in (0, 1):
+                        c2 = flip_label(kind, cb, side)
+                        if c2 != cb:
+                            tb.setdefault(c2, []).append(
+                                ((p, 'Tp', t, c2), 1.0, False, self._lse(p, side)))
                 t2 = g.next_bp(t, p, d)
                 if t2 is not None and g.after(t2, p, d) == cb:
                     if 'F' in M.edits and ca in plus_one(kind, cb):
@@ -621,6 +688,11 @@ class SoftRunner(_Runner):
                                 n_shared(kind, b) > n_shared(kind, cb):
                             tb.setdefault(b, []).append(((p, 'Ta', t2, b), M.tg(dd), False,
                                                          -1))
+                            for side in (0, 1):              # phased T (closes at a switch)
+                                b2 = flip_label(kind, b, side)
+                                if b2 != b:
+                                    tb.setdefault(b2, []).append(
+                                        ((p, 'Ta', t2, b2), M.tg(dd), False, -1))
                 if allow_u:
                     for b in plus_one(kind, cb):
                         if M.q2 is not None and cb != 0:
@@ -640,8 +712,16 @@ class SoftRunner(_Runner):
         changed = cb != ca
         if kind in ('Sa', 'Ta', 'F', 'G'):
             if anchor == t:
-                if not changed or ca != code:
+                if not changed:
                     return None
+                if ca != code:
+                    if kind != 'Ta':
+                        return None
+                    k_ = int(self.sp.pair_kind[p])
+                    lst = [(None, 1.0, False, self._lse(p, side)) for side in (0, 1)
+                           if flip_label(k_, code, side) != code and
+                           flip_label(k_, code, side) == ca]
+                    return {ca: lst} if lst else None
                 w, sw = {'Sa': (M.sw, -1), 'Ta': (1.0, p), 'F': (M.fw, -1),
                          'G': (M.gw, p)}[kind]
                 return {code: [(None, w, False, sw)]}
@@ -672,18 +752,19 @@ class SoftRunner(_Runner):
             tb[code] = [(e, 1.0, False, -1)]
         return tb
 
-    def _switch(self, t, sw, tokens):
+    def _switch(self, t, sw, tokens, lab=-1):
         """The switch charge of the T and G edits whose switch ends (pairs `sw`) are at
         transition t, given the live `tokens`, and the tokens after it (design 9.1 and 10).
         Coupled: a pair with a person whose token is live is a witness of that switch (the
         witness factor at its distance); the others go greedily to the person in most of them
         (ties by index), who pays `switch_rate` for the first and rho/4 for each further one,
         and gets a token.
-        Uncoupled: each pays the two people's rates."""
+        Uncoupled: each pays the two people's rates.  `lab` >= 0: the event is that person's
+        label switch, which some of the switch ends followed; she gets a token."""
         M = self.model
         if not M.coupled:
             return M.s_end ** len(sw), tokens
-        ck = (t, sw, tokens)
+        ck = (t, sw, tokens, lab)
         r = self._scache.get(ck)
         if r is not None:
             return r
@@ -708,7 +789,9 @@ class SoftRunner(_Runner):
             charge *= M.switch_rate * M.w0 ** (cnt[i] - 1)
             new.append((-1, 'W', int(t), i))
             rest = [p for p in rest if i not in (int(sp.pair_a[p]), int(sp.pair_b[p]))]
-        r = (charge, tuple(sorted(tokens + tuple(new))))
+        if lab >= 0:
+            new.append((-1, 'W', int(t), int(lab)))
+        r = (charge, tuple(sorted(set(tokens + tuple(new)))))
         self._scache[ck] = r
         return r
 
@@ -749,7 +832,7 @@ class SoftRunner(_Runner):
                     e, f, h, se = lst[0]
                     if e is not None:
                         ed.append(e)
-                    if se >= 0:
+                    if se != -1:
                         sw0.append(se)
                     f0 *= f
                     h0 += h
@@ -772,10 +855,12 @@ class SoftRunner(_Runner):
         P.multi = multi
         P.max_islands = int(self.model.max_islands)
         P.tokens = toks
-        P.coup = lambda sw, tk, t=t: self._switch(t, sw, tk)
+        P.coup = lambda sw, tk, lab=-1, t=t: self._switch(t, sw, tk, lab)
         P.w0 = self.model.w0
+        P.pab = self._pab
+        P.nob = self._nob
         P.noevent = _combine((tuple(ed), f0, 0, tuple(sw0)), multi + ne_lists, False,
-                             P.max_islands, toks, P.coup) if ne_ok else []
+                             P.max_islands, toks, P.coup, 1.0, -1, P.pab, P.nob) if ne_ok else []
         P._ev = {}
         self._pcache[ck] = P
         return P
@@ -868,8 +953,10 @@ class SoftRunner(_Runner):
             cand, w, si, ev = self._candidates(S, act, lam)
             if not cand.shape[0]:
                 continue
+            lpc = self._lp[ev]                      # label switch of whom, per candidate
             if self.has_links and sp.lazy:
                 cand, w, si = self._composite(cand, w, si, ev)
+                lpc = np.full(cand.shape[0], -1, np.int64)
             U, inv, ok, oc = self._check(S, si, ev, cand, pat)
             if not ok.any():
                 continue
@@ -880,17 +967,19 @@ class SoftRunner(_Runner):
             else:
                 ur, ui = np.zeros((1, 0), np.int8), np.zeros(oki.size, np.int64)
             for r in range(ur.shape[0]):
-                combos = pat.event_combos(ur[r])
-                if not combos:
-                    continue
                 mark = np.zeros(U.shape[0], bool)
                 mark[oki[ui == r]] = True
-                m = mark[inv]
-                if not m.any():
+                m0 = mark[inv]
+                if not m0.any():
                     continue
-                st, sr, sw = U[inv[m]], rows[si[m]], w[m]
-                for nk, f in combos:
-                    out.setdefault(nk, []).append((sr, st, sw * f))
+                for lab in np.unique(lpc[m0]).tolist():
+                    combos = pat.event_combos(ur[r], lab)
+                    if not combos:
+                        continue
+                    m = m0 & (lpc == lab)
+                    st, sr, sw = U[inv[m]], rows[si[m]], w[m]
+                    for nk, f in combos:
+                        out.setdefault(nk, []).append((sr, st, sw * f))
         return self._assemble(out, src.shape[0], alpha)
 
     def _assemble(self, out, n_src, alpha):
@@ -1135,7 +1224,7 @@ class SoftLumpedRunner(SoftRunner, LumpedRunner):
                 out.setdefault(nk, []).append((rows, src[rows], np.full(rows.size, f)))
             if not ev_on:
                 continue
-            sr, dc, w = [], [], []
+            sr, dc, w, lb = [], [], [], []
             for i in rows.tolist():
                 c = int(cids[i])
                 p = C.profile(c)
@@ -1146,9 +1235,11 @@ class SoftLumpedRunner(SoftRunner, LumpedRunner):
                 sr.append(np.full(int(m.sum()), i, np.int64))
                 dc.append(p.dc[m])
                 w.append(v[m])
+                lb.append(self._lp[p.de[m]])
             if not sr:
                 continue
             sr, dc, w = np.concatenate(sr), np.concatenate(dc), np.concatenate(w)
+            lb = np.concatenate(lb)
             D, inv = np.unique(dc, return_inverse=True)
             inv = inv.ravel()
             C.compatible(D.tolist(), np.full(self.sp.n_pairs, -1, np.int8))  # batch codes
@@ -1166,17 +1257,19 @@ class SoftLumpedRunner(SoftRunner, LumpedRunner):
             else:
                 ur, ui = np.zeros((1, 0), np.int8), np.zeros(oki.size, np.int64)
             for r in range(ur.shape[0]):
-                combos = pat.event_combos(ur[r])
-                if not combos:
-                    continue
                 mark = np.zeros(D.size, bool)
                 mark[oki[ui == r]] = True
-                m = mark[inv]
-                if not m.any():
+                m0 = mark[inv]
+                if not m0.any():
                     continue
-                st = C.rep_rows(D[inv[m]])
-                for nk, f in combos:
-                    out.setdefault(nk, []).append((sr[m], st, w[m] * f))
+                for lab in np.unique(lb[m0]).tolist():
+                    combos = pat.event_combos(ur[r], lab)
+                    if not combos:
+                        continue
+                    m = m0 & (lb == lab)
+                    st = C.rep_rows(D[inv[m]])
+                    for nk, f in combos:
+                        out.setdefault(nk, []).append((sr[m], st, w[m] * f))
         return self._assemble(out, src.shape[0], alpha)
 
     def run(self):

@@ -231,6 +231,28 @@ def region_spans(masked_regions, chrom, length, edge_cm=1e-3):
     return out
 
 
+def _clip_pieces(s, e, hx, hy, ty, mreg, min_cm):
+    """Segments split at the masked spans `mreg` into their pieces outside them; a piece a
+    span cut off (an end on a span's edge) shorter than `min_cm` is dropped."""
+    out = []
+    for q in range(s.size):
+        x0, x1 = float(s[q]), float(e[q])
+        cuts = [(a, b) for a, b in mreg if a < x1 and b > x0]
+        if not cuts:
+            out.append((x0, x1, q))
+            continue
+        cur = x0
+        for a, b in cuts:
+            if a > cur and (a - cur >= min_cm):
+                out.append((cur, a, q))
+            cur = max(cur, b)
+        if x1 > cur and (x1 - cur >= min_cm):
+            out.append((cur, x1, q))
+    ix = np.array([o[2] for o in out], np.int64)
+    return (np.array([o[0] for o in out], float), np.array([o[1] for o in out], float),
+            hx[ix], hy[ix], ty[ix])
+
+
 def _inside(spans, x):
     """(n,) bool: positions inside a span (closed)."""
     x = np.asarray(x, float)
@@ -411,7 +433,8 @@ def _codes_for_pair(kind, s, e, ha, hb, ty, mids):
 
 
 def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2, edge_cm=1e-3,
-                unconstrained=None, masked_regions=None, mask_midpoint=True):
+                unconstrained=None, masked_regions=None, mask_midpoint=True,
+                mask_min_piece_cm=0.0):
     """The `Track` of a chromosome (module notes).
 
     sp        `StateSpace` of the window (its observed people and pair order)
@@ -431,7 +454,10 @@ def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2, edge_cm=1e
     mask_midpoint  with `masked_regions`: drop a segment whose midpoint lies in a masked region
               (the pipeline's rule for the mask, shared with pedImpute; it removes artifact
               calls that reach past a region's edges) before clipping the others; False: clip
-              only"""
+              only
+    mask_min_piece_cm  with `masked_regions`: after clipping, a piece of a call that a region
+              cut off and that is shorter than this is dropped (an alternative to the midpoint
+              rule that keeps the outside parts of long true segments; 0: none dropped)"""
     chrom = str(chrom)
     L = float(length)
     cc = np.flatnonzero(np.asarray(segments.chroms).astype(str) == chrom)
@@ -460,8 +486,13 @@ def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2, edge_cm=1e
         ty = np.ones(int(m.sum()), np.int64)
         if sl is not None:
             ty = segments._t[sl[0]:sl[1]][m].astype(np.int64)
-        per.append((p, s[ok], e[ok], ps.hap_x[m][ok].astype(np.int64),
-                    ps.hap_y[m][ok].astype(np.int64), ty[ok]))
+        s, e, hx, hy, ty = (s[ok], e[ok], ps.hap_x[m][ok].astype(np.int64),
+                            ps.hap_y[m][ok].astype(np.int64), ty[ok])
+        if mreg and mask_min_piece_cm > 0:
+            s, e, hx, hy, ty = _clip_pieces(s, e, hx, hy, ty, mreg, float(mask_min_piece_cm))
+            if not s.size:
+                continue
+        per.append((p, s, e, hx, hy, ty))
     t0 = mreg[0][1] if mreg and mreg[0][0] <= 0.0 else 0.0          # the track's ends
     t1 = mreg[-1][0] if mreg and mreg[-1][1] >= L else L
     if t1 <= t0:

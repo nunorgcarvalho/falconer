@@ -3,8 +3,8 @@
 notes/fam_impute/J3_soft_evidence_design.md section 11; `_track` and `_chain` module notes).
 
 Checks:
-  * `build_track` drops calls whose midpoint lies in a region (the pipeline's rule; or not)
-    and clips the others at masked regions: no breakpoint inside one, a MASKED
+  * `build_track` drops calls whose midpoint lies in a region (the pipeline's rule; or not,
+    or drops the short pieces a region cuts off) and clips the others at masked regions: no breakpoint inside one, a MASKED
     transition across each inner region, the track shortened by terminal ones, and the codes
     outside the regions those of the path; `Track.masked` does the same on a given track;
   * the strict chain across masked regions equals forward-backward over every state with each
@@ -160,6 +160,14 @@ def test_midpoint_rule():
                     mask_midpoint=False)
     assert c.J > b.J or (c.codes != b.codes).any()
     assert not ((c.lo > 60.0) & (c.lo < 63.0)).any()
+    # clip, then drop the pieces a region cut off shorter than 3 cM: the long call keeps its
+    # outside parts, the artifact's 1 cM piece goes
+    d = build_track(sp, ids, SegmentIndex(extra), '1', L, masked_regions=reg,
+                    mask_midpoint=False, mask_min_piece_cm=3.0)
+    long_only = {k: v[:-1] for k, v in extra.items()}
+    e = build_track(sp, ids, SegmentIndex(long_only), '1', L, masked_regions=reg,
+                    mask_midpoint=False)
+    assert d.J == e.J and (d.codes == e.codes).all() and np.allclose(d.start, e.start)
 
 
 def test_strict_against_brute_force():

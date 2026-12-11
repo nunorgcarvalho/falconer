@@ -263,7 +263,8 @@ def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unorient
 
 def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constant_prior=None,
                    opts=None, tol_cm=0.0, kmax=2, edge_cm=1e-3, unconstrained=None,
-                   masked_regions=None, mask_midpoint=True, min_weight=1e-9, configs=True, lazy=False, config_links=False,
+                   masked_regions=None, mask_midpoint=True, mask_min_piece_cm=0.0,
+                   min_weight=1e-9, configs=True, lazy=False, config_links=False,
                    lumped=False):
     """Stage B on a compiled pedigree, per chromosome: {chrom: ChromTrace}.  No couple is
     assumed: the observed people are the compiled pedigree's genotyped ones and the targets
@@ -286,6 +287,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                pipeline.  A chromosome masked wholly is 'failed'.  The masked spans are in the
                diagnostics ('masked_regions'); the readout flags SNPs inside them
     mask_midpoint  drop segments whose midpoint lies in a masked region (`build_track`)
+    mask_min_piece_cm  drop pieces a masked region cut off shorter than this (`build_track`)
     min_weight configurations below it are left out of the map (mass in the diagnostics)
     lazy       links (TM-2c) only where the observation needs them, dormant values lumped
                with off (`StateSpace`); default False, the exact link model
@@ -331,7 +333,8 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         try:
             tr = build_track(sp, ids_obs, segments, ch, L, tol_cm=tol_cm, kmax=kmax,
                              edge_cm=edge_cm, unconstrained=unconstrained,
-                             masked_regions=masked_regions, mask_midpoint=mask_midpoint)
+                             masked_regions=masked_regions, mask_midpoint=mask_midpoint,
+                             mask_min_piece_cm=mask_min_piece_cm)
             prep = prepare_track(spec, tr, opts)
             try:
                 if lumped == 'always':

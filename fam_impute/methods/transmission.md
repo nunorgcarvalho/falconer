@@ -169,8 +169,15 @@ input: `build_track(..., masked_regions=...)` and `trace_pedigree` / `trace_coup
 `RegionMask` (from `read_region_mask`, a BED-like table with bp and cM bounds), a
 {chromosome: [(start cM, end cM)]} dict, or a list of spans.
 
-- **Track.** Segment ends inside a region, or on its edge, are not breakpoints; codes come from
-  the unmasked genome. A region between two intervals is a `MASKED` transition; a region at a
+- **Calls.** The pipeline's rule (shared with pedImpute): a call whose midpoint lies in a
+  region is dropped (`mask_midpoint=True`, the default). The chain works in cM, so it applies
+  the rule to the cM midpoint; `mask_calls(table, mask)` applies it to the bp midpoint of a call
+  table before the `SegmentIndex` is built, which also catches regions with no genetic length
+  (gaps of the map, kept in the mask in bp only). The pipeline's file
+  (`h2est/data/ibd_mask/hapibd_artifact_mask.bed`, from the 4 cM calls; a 2 cM run needs its own)
+  is read by `read_region_mask(path)`.
+- **Track.** The remaining calls are clipped: ends inside a region, or on its edge, are not
+  breakpoints; codes come from the unmasked genome. A region between two intervals is a `MASKED` transition; a region at a
   chromosome's end shortens the track. A chromosome masked wholly is 'failed'.
 - **Chain.** A masked transition is the merged window over the region: the observation inside
   is ignored and up to k events happen with their Haldane probabilities. k is the smallest

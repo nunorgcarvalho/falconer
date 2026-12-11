@@ -47,6 +47,13 @@ With --truth, the weight of the true configuration at sites away from interval e
 truth check) measures what the chain's posterior loses on called segments where it did not
 contradict.
 
+**Soft evidence (J-3).**  `--soft S|SFG|SFGU|SFGU-lazy` runs the chain on edited observations
+(`transmission._soft`) with the error model's start values matched to the call model: end
+error Laplace with rate 283 per Morgan (0.5 cM), false runs at `false_rate` per pair per genome
+with lengths beyond the threshold of mean `false_mean` cM, the call's threshold as the caller's
+minimum length; the other rates are `SoftModel`'s defaults.  Each chromosome also records its
+live states (summed over sites), the most live, the search steps and the chain that finished.
+
 Usage (popstatgensim through PYTHONPATH, its src/ directory):
 
     python3 fam_impute/bench/j0b_contradictions.py census --pop rm --preset unphased \
@@ -371,7 +378,27 @@ def rel_labels(S, people, cache):
     return cache
 
 
-def census_couple(S, c, cname, cfg, preset, seed, opts, truth, chrom_seconds, rcache, th):
+SOFT = {'S': dict(edits='S'), 'SFG': dict(edits='SFG'), 'SFGU': dict(edits='SFGU'),
+        'SFGU-lazy': dict(edits='SFGU', lazy_u=True), 'SU': dict(edits='SU'),
+        'SF': dict(edits='SF'), 'SFU': dict(edits='SFU')}
+
+
+def soft_model(name, cfg):
+    """The `SoftModel` of a --soft variant for a call model (module notes); None for ''."""
+    if not name:
+        return None
+    from falconer.fam_impute.transmission import SoftModel
+    kw = dict(SOFT[name])
+    kw['min_cm'] = float(cfg.get('min_cm', 0.0))
+    fr = float(cfg.get('false_rate', 0.0))
+    kw['false_rate'] = (fr if fr > 0 else 1.0) / (GENOME_CM / 100.0)
+    kw['false_mu'] = 100.0 / FALSE_MEAN
+    return SoftModel(**kw)
+
+
+def census_couple(S, c, cname, cfg, preset, seed, opts, truth, chrom_seconds, rcache, th,
+                  soft=''):
+    import dataclasses
     from falconer.fam_impute.transmission import LabelModel, couple_window
     from falconer.fam_impute.transmission._trace import outside_pairs
     from falconer.ped_impute.segments import SegmentIndex
@@ -386,6 +413,10 @@ def census_couple(S, c, cname, cfg, preset, seed, opts, truth, chrom_seconds, rc
     gl = people if phased else []
     labels = LabelModel.preset('phased' if phased else 'unphased', gl,
                                switch_per_cm=float(cfg.get('switch_per_cm', 0.0)) if phased else 0.0)
+    if soft:
+        if float(cfg.get('tol_cm', 0.0)) > 0:
+            return None                      # soft evidence replaces merged windows
+        opts = dataclasses.replace(opts, soft=soft_model(soft, cfg))
     t0 = time.time()
     cts, timed = trace(S, c, segs, labels, opts, cfg, truth, chrom_seconds)
     sec = time.time() - t0
@@ -405,6 +436,12 @@ def census_couple(S, c, cname, cfg, preset, seed, opts, truth, chrom_seconds, rc
             L = float(S['maps'].length(ch))
             rec = dict(chrom=ch, status=r.status, degree=int(r.degree), first=r.first_reason,
                        length=L, seconds=float(r.seconds), reason=r.reason)
+            if r.status == 'ok':
+                dg = r.diagnostics
+                rec.update(chain=r.chain, states=int(dg.get('states', 0)),
+                           max_live=int(dg.get('max_live', 0)), steps=int(dg.get('steps', 0)),
+                           sites=int(dg.get('sites', 0)),
+                           soft={k: v for k, v in dg.get('soft', {}).items() if k != 'model'})
             if r.status != 'ok':
                 out.append(rec)
                 continue
@@ -574,7 +611,10 @@ def cmd_census(a):
     th = _load('tm2_chain_tests', ('tests', 'api', 'test_transmission_chain.py')) if a.truth \
         else None
     calls = a.calls.split(',')
-    R = dict(profiles=S['profiles'], pop=a.pop, preset=a.preset + ('+merge' if a.merge_equal else ''), seed=a.seed, scale=a.scale, n_candidates=len(ok),
+    R = dict(profiles=S['profiles'], pop=a.pop,
+             preset=a.preset + ('+merge' if a.merge_equal else '') +
+             ('+soft:' + a.soft if a.soft else ''), soft=a.soft, seed=a.seed, scale=a.scale,
+             n_candidates=len(ok),
              calls={k: CALLS[k] for k in calls}, couples={k: [] for k in calls},
              opts=dict(max_live=opts.max_live, max_steps=opts.max_steps, prune=opts.prune,
                        chrom_seconds=a.chrom_seconds, eps_cm=EPS_CM, false_mean=FALSE_MEAN))
@@ -586,7 +626,7 @@ def cmd_census(a):
             break
         for cn in calls:
             r = census_couple(S, c, cn, CALLS[cn], a.preset, a.seed, opts, a.truth,
-                              a.chrom_seconds, rcache, th)
+                              a.chrom_seconds, rcache, th, soft=a.soft)
             if r is not None:
                 R['couples'][cn].append(r)
         if a.out:
@@ -921,6 +961,8 @@ def main(argv=None):
     c.add_argument('--merge-equal', action='store_true',
                    help='merge consecutive intervals with equal codes (bench-only patch)')
     c.add_argument('--part', default='0/1', help='k/n: this job traces couples k, k+n, ...')
+    c.add_argument('--soft', default='', choices=[''] + sorted(SOFT),
+                   help='soft evidence (J-3): the edits in use (module notes)')
     c.add_argument('--out')
     sn = sub.add_parser('snipar')
     sn.add_argument('--work', required=True, help="a J-0 work directory (prep.pkl, imp.pkl)")

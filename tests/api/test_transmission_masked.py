@@ -212,6 +212,13 @@ def test_artifact_region():
                                           masked_regions=art), o)
     dm = r_mask.diagnostics
     assert dm['restarts'] == 0 and not dm['skipped']
+    # artifacts reaching past the edges: only the pieces outside are dropped, not the region
+    spill = _artifacts(tab, ids, np.random.default_rng(2), art, per_pair=6, spill=0.4)
+    r_sp = run_chain(spec, build_track(sp, ids, SegmentIndex(spill), '1', L,
+                                       masked_regions=art), o)
+    for a, b in r_sp.diagnostics['skipped']:
+        assert not any(a < hi and b > lo for lo, hi in art), (a, b)
+        assert b - a <= 0.4 + 1e-9
     assert abs(r_mask.log_z - r_clean.log_z) < 1e-9
     e, n = _same_sites(r_mask, r_clean, sp)
     assert n == r_clean.pos.size and e < 1e-12

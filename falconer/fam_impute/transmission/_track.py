@@ -246,7 +246,7 @@ class Track:
 
     def drop(self, bad):
         """The track without the intervals marked in `bad` ((J,) bool), and the dropped spans
-        [(lo, hi)].  Where kept intervals are separated by dropped ones, the transition becomes
+        [(lo, hi)] (a masked region between dropped intervals is not part of a span).  Where kept intervals are separated by dropped ones, the transition becomes
         a RESTART over the gap (from the end of the one to the start of the other)."""
         bad = np.asarray(bad, bool)
         keep = np.flatnonzero(~bad)
@@ -257,11 +257,12 @@ class Track:
         while j < self.J:
             if bad[j]:
                 i = j
-                while j < self.J and bad[j]:
+                # a run of dropped intervals that abut (a masked region between two of them
+                # is not dropped genome: it ends the span)
+                while j + 1 < self.J and bad[j + 1] and self.kind[j] != MASKED:
                     j += 1
-                spans.append((float(self.start[i]), float(self.end[j - 1])))
-            else:
-                j += 1
+                spans.append((float(self.start[i]), float(self.end[j])))
+            j += 1
         kind, lo, hi, km = [], [], [], []
         for a, b in zip(keep[:-1], keep[1:]):
             if b == a + 1:

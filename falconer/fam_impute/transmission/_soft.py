@@ -19,12 +19,14 @@ the summed per-Morgan cost of its open edits.  Only the step at a breakpoint is 
   S      moved the pair's segment end from the        $\tfrac\rho4 e^{-\rho l}$, l <= W
          event's position to its breakpoint (the
          narrow core, both directions)
-  T      truncated the segment: the call ends before   $s$ for l <= m, $s e^{-(l-m)/c}$
-         the true end or starts after the true start   beyond; l <= m + 3c
+  T      truncated the segment: the call ends before   a switch charge, times 1 for
+         the true end or starts after the true start   l <= m, $e^{-(l-m)/c}$ beyond;
+                                                       l <= m + 3c
          (inward only: the edited code has more
          shared alleles than the called one)
   F      reported a false or background run           $\lambda\mu e^{-\mu(l-m)}$
   G      dropped a stretch inside a true segment      $\gamma\nu e^{-\nu l}$, l <= G_max
+                                                      (a switch at each end)
   U      missed a segment (one more shared allele)    1 for l <= m, $\pi_0 e^{-\kappa(l-m)}$
                                                       beyond; l <= m + 4/kappa
   =====  ===========================================  =====================================
@@ -32,10 +34,19 @@ the summed per-Morgan cost of its open edits.  Only the step at a breakpoint is 
 Each weight is split as the square root of its constant at the edit's opening and closing and
 its per-Morgan rate in the hidden moves while it is open ($\rho$ for S, $\mu$ for F, $\nu$ for
 G, none for T and U, whose length rules are applied where the length is known: U when it
-closes, T at the end that meets the event, its other end taking $\sqrt s$).  T is design
-section 9 (the caller census, `J3_caller_errors.md`): a phase switch near a segment end leaves a
-piece shorter than m that the caller drops.  Each pair's T is charged separately (one switch
-truncating several pairs of one person at once is section 9.1's coupled form, not built).  With `q2` set, a U on a pair that
+closes, T at the end that meets the event).  T is design section 9 (the caller census,
+`J3_caller_errors.md`): a phase switch near a segment end leaves a piece shorter than m that the
+caller drops.
+
+**Switch charges** (design 9.1).  T's end at the pair's breakpoint and both ends of G are
+switch ends: one person's phase switch, which cuts all of that person's pairs at once.  At a
+breakpoint the switch ends of a candidate are attributed to people: a pair with a person
+whose switch token is live is free; the rest go greedily to the person in most of them (ties
+by index), who pays `switch_rate` once and gets a token (an entry (-1, 'W', transition,
+person) of the pattern) that stays live for W.  G's per-pair factors are divided by the
+charge, so an uncoupled G still weighs $\gamma\nu e^{-\nu l}$.  The attribution sees the tokens of
+the side already filtered, so the coupled charges depend slightly on the root (tested to 1e-3);
+`coupled=False` charges each switch end the two people's rates, exactly root-independent.  With `q2` set, a U on a pair that
 already shares (IBD2 called as IBD1) has the weight `q2` instead of the length rule.
 
 **At a breakpoint** each live (state, pattern) either takes no event (every pair whose called
@@ -90,8 +101,8 @@ passes.  Live states (`max_live`, 'max_live', 'states') are counted over pattern
 
 **Approximations** (design 2, 7 and 9): the S weight uses the constant $\rho/4$ (exact at
 $d = 1/\rho$), events sit at breakpoints, the survival terms of F and G are left out, U is
-not represented at the root and at most `root_edits` other edits are, and T is per pair (not
-coupled through the person whose switch causes it).
+not represented at the root and at most `root_edits` other edits are, and the greedy switch
+attribution is not exactly the same from both sides.
 """
 import itertools
 import math
@@ -131,8 +142,12 @@ class SoftModel:
     gap_rate      gamma, gaps per Morgan of true sharing
     gap_nu        nu, the rate of their length
     gap_max_cm    G_max, the longest gap
-    trunc_rate    s, T's density per Morgan of depth up to m (the two people's phase-switch
-                  rates summed)
+    switch_rate   s_i, a person's phase switches per Morgan: the charge of the switch that
+                  causes a truncation or a gap edge (coupled: once per person and switch)
+    coupled       T and G coupled by person (design 9.1): the edits whose switch ends are at one
+                  breakpoint are attributed greedily to people, each person pays s_i once, and
+                  a token keeps the switch paid for W after it; False: each pays the two
+                  people's rates summed
     trunc_tail_cm c, the mean of T's depth beyond m (two close switches); T reaches m + 3c
     u_pi0         pi0, the chance a segment just longer than m is missed
     kappa         beyond m a missed segment's weight falls as pi0 exp(-kappa (l - m))
@@ -151,7 +166,8 @@ class SoftModel:
     gap_rate: float = 1.0
     gap_nu: float = 45.0
     gap_max_cm: float = 10.0
-    trunc_rate: float = 6.6
+    switch_rate: float = 2.5
+    coupled: bool = True
     trunc_tail_cm: float = 1.6
     u_pi0: float = 0.4
     kappa: float = 42.0
@@ -178,23 +194,25 @@ class SoftModel:
     def fw(self):
         return math.sqrt(self.false_rate * self.false_mu * math.exp(self.false_mu * self.m))
 
-    @property
-    def gw(self):
-        return math.sqrt(self.gap_rate * self.gap_nu)
 
     @property
-    def tw(self):
-        """T's factor at the end where its depth is not yet known."""
-        return math.sqrt(self.trunc_rate)
+    def s_end(self):
+        """The charge of one switch: a person's rate (coupled) or the pair's two summed."""
+        return self.switch_rate if self.coupled else 2.0 * self.switch_rate
+
+    @property
+    def gw(self):
+        """G's factor at each end besides the switch charge (gamma nu in all, uncoupled)."""
+        return math.sqrt(self.gap_rate * self.gap_nu) / self.s_end
 
     @property
     def t_reach_cm(self):
         return self.min_cm + 3.0 * self.trunc_tail_cm
 
     def tg(self, d_cm):
-        """T's factor at the end where its depth d (cM) is known: sqrt(s) times the depth law
-        (flat up to m, then exponential with mean c)."""
-        return self.tw * math.exp(-max(0.0, d_cm - self.min_cm) / self.trunc_tail_cm)
+        """T's factor at its event end, of depth d (cM): 1 up to m, then exponential with mean
+        c (the switch end pays the switch)."""
+        return math.exp(-max(0.0, d_cm - self.min_cm) / self.trunc_tail_cm)
 
     @property
     def u_reach_cm(self):
@@ -318,12 +336,14 @@ class _Pattern:
     before   (n_pairs,) edited codes before the breakpoint
     fixed    (n_pairs,) the one admissible code after it, -1 on open and unconstrained pairs
     open     indices of the open pairs (more than one admissible code), and their tables
-    base     (edits, factor, host) of the pairs with one admissible outcome
+    base     (edits, factor, host, switch-end pairs) of the pairs with one admissible outcome
     multi    option lists of the pairs with one admissible code but several outcomes
-    noevent  [(new pattern, factor)] without an event"""
+    noevent  [(new pattern, factor)] without an event
+    tokens   the live switch tokens of the pattern (kept in every new pattern)
+    coup     (switch-end pairs, tokens) -> (charge, new tokens): the switch charges"""
 
     __slots__ = ('before', 'fixed', 'open', 'open_tabs', 'base', 'multi', 'noevent', '_ev',
-                 'max_islands')
+                 'max_islands', 'tokens', 'coup')
 
     def event_combos(self, row):
         """[(new pattern, factor)] of an event whose candidate has codes `row` on the open
@@ -339,27 +359,34 @@ class _Pattern:
                 self._ev[key] = []
                 return []
             lists.append(lst)
-        out = _combine(self.base, lists, True, self.max_islands)
+        out = _combine(self.base, lists, True, self.max_islands, self.tokens, self.coup)
         self._ev[key] = out
         return out
 
 
-def _combine(base, lists, need_host, max_islands):
-    """[(pattern, factor)] from the fixed outcomes `base` and one choice per option list."""
-    edits0, f0, h0 = base
+def _combine(base, lists, need_host, max_islands, tokens=(), coup=None):
+    """[(pattern, factor)] from the fixed outcomes `base` and one choice per option list; the
+    switch ends of the choice are charged by `coup` (with the live `tokens`)."""
+    edits0, f0, h0, sw0 = base
     acc = {}
     for combo in itertools.product(*lists) if lists else [()]:
-        f, h, ed = f0, h0, list(edits0)
-        for e, fe, he in combo:
+        f, h, ed, sw = f0, h0, list(edits0), list(sw0)
+        for e, fe, he, se in combo:
             f *= fe
             h = h or he
             if e is not None:
                 ed.append(e)
+            if se >= 0:
+                sw.append(se)
         if need_host and not h:
             continue
         if sum(1 for e in ed if e[1] in _ISLAND) > max_islands:
             continue
-        nk = tuple(sorted(ed))
+        toks = tokens
+        if sw:
+            c, toks = coup(tuple(sorted(sw)), tokens)
+            f *= c
+        nk = tuple(sorted(ed + list(toks)))
         acc[nk] = acc.get(nk, 0.0) + f
     return sorted(acc.items())
 
@@ -409,6 +436,7 @@ class SoftRunner(_Runner):
         self.geo = _Geometry(track)
         self._pcache = {}
         self._dcache = {}
+        self._scache = {}
         self.lazy_u_passes = 0
         self.max_patterns = 1
         self.entries = 0
@@ -514,7 +542,8 @@ class SoftRunner(_Runner):
             return c
         c = c.copy()
         for e in key:
-            c[e[0]] = e[3]
+            if e[0] >= 0:
+                c[e[0]] = e[3]
         return c
 
     def _cost(self, key):
@@ -541,40 +570,42 @@ class SoftRunner(_Runner):
                 continue
             kind = int(sp.pair_kind[p])
             if cb != ca:
-                tb = {ca: [(None, 1.0, True)]}
+                tb = {ca: [(None, 1.0, True, -1)]}
                 ab = []
                 if 'S' in M.edits and self._host_ahead(t, t, d):
-                    ab.append(((p, 'Sp', t, cb), M.sw, False))
+                    ab.append(((p, 'Sp', t, cb), M.sw, False, -1))
                 if 'T' in M.edits and ca >= 0 and n_shared(kind, cb) > n_shared(kind, ca) and \
                         self._host_ahead(t, t, d, M.t_reach_cm):
-                    ab.append(((p, 'Tp', t, cb), M.tw, False))
+                    ab.append(((p, 'Tp', t, cb), 1.0, False, p))
                 t2 = g.next_bp(t, p, d)
                 if t2 is not None and g.after(t2, p, d) == cb:
                     if 'F' in M.edits and ca in plus_one(kind, cb):
-                        ab.append(((p, 'F', t2, cb), M.fw, False))
+                        ab.append(((p, 'F', t2, cb), M.fw, False, -1))
                     if 'G' in M.edits and cb in plus_one(kind, ca) and \
                             g.dist(t, t2) <= M.gap_max_cm:
-                        ab.append(((p, 'G', t2, cb), M.gw, False))
+                        ab.append(((p, 'G', t2, cb), M.gw, False, p))
                 if ab:
                     tb[cb] = ab
             else:
-                tb = {cb: [(None, 1.0, False)]}
+                tb = {cb: [(None, 1.0, False, -1)]}
                 if 'S' in M.edits or 'T' in M.edits:
                     t2 = g.next_bp(t, p, d)
                     if t2 is not None:
                         b = g.after(t2, p, d)
                         dd = g.dist(t, t2)
                         if 'S' in M.edits and dd <= M.reach_cm:
-                            tb.setdefault(b, []).append(((p, 'Sa', t2, b), M.sw, False))
+                            tb.setdefault(b, []).append(((p, 'Sa', t2, b), M.sw, False, -1))
                         if 'T' in M.edits and dd <= M.t_reach_cm and b >= 0 and \
                                 n_shared(kind, b) > n_shared(kind, cb):
-                            tb.setdefault(b, []).append(((p, 'Ta', t2, b), M.tg(dd), False))
+                            tb.setdefault(b, []).append(((p, 'Ta', t2, b), M.tg(dd), False,
+                                                         -1))
                 if allow_u:
                     for b in plus_one(kind, cb):
                         if M.q2 is not None and cb != 0:
-                            tb.setdefault(b, []).append(((p, 'U2', t, b), float(M.q2), False))
+                            tb.setdefault(b, []).append(((p, 'U2', t, b), float(M.q2), False,
+                                                         -1))
                         else:
-                            tb.setdefault(b, []).append(((p, 'U', t, b), 1.0, False))
+                            tb.setdefault(b, []).append(((p, 'U', t, b), 1.0, False, -1))
             out.append(tb)
         self._dcache[ck] = out
         return out
@@ -589,34 +620,65 @@ class SoftRunner(_Runner):
             if anchor == t:
                 if not changed or ca != code:
                     return None
-                w = {'Sa': M.sw, 'Ta': M.tw, 'F': M.fw, 'G': M.gw}[kind]
-                return {code: [(None, w, False)]}
+                w, sw = {'Sa': (M.sw, -1), 'Ta': (1.0, p), 'F': (M.fw, -1),
+                         'G': (M.gw, p)}[kind]
+                return {code: [(None, w, False, sw)]}
             if changed:
                 return None
-            return {code: [(e, 1.0, False)]}
+            return {code: [(e, 1.0, False, -1)]}
         if kind == 'Sp':
             if changed or g.dist(t, anchor) > M.reach_cm:
                 return None
-            tb = {cb: [(None, M.sw, False)]}
+            tb = {cb: [(None, M.sw, False, -1)]}
             if self._host_ahead(t, anchor, d):
-                tb[code] = [(e, 1.0, False)]
+                tb[code] = [(e, 1.0, False, -1)]
             return tb
         if kind == 'Tp':
             dd = g.dist(t, anchor)
             if changed or dd > M.t_reach_cm:
                 return None
-            tb = {cb: [(None, M.tg(dd), False)]}
+            tb = {cb: [(None, M.tg(dd), False, -1)]}
             if self._host_ahead(t, anchor, d, M.t_reach_cm):
-                tb[code] = [(e, 1.0, False)]
+                tb[code] = [(e, 1.0, False, -1)]
             return tb
         # U, U2
         if changed:
             return None
         lm = g.dist(t, anchor) / 100.0
-        tb = {cb: [(None, M.h(lm) if kind == 'U' else 1.0, False)]}
+        tb = {cb: [(None, M.h(lm) if kind == 'U' else 1.0, False, -1)]}
         if g.dist(t, anchor) <= M.u_reach_cm:
-            tb[code] = [(e, 1.0, False)]
+            tb[code] = [(e, 1.0, False, -1)]
         return tb
+
+    def _switch(self, t, sw, tokens):
+        """The switch charge of the T and G edits whose switch ends (pairs `sw`) are at
+        transition t, given the live `tokens`, and the tokens after it (design 9.1).  Coupled:
+        a pair with a person whose token is live is free; the others go greedily to the person
+        in most of them (ties by index), who pays `switch_rate` once and gets a token.
+        Uncoupled: each pays the two people's rates."""
+        M = self.model
+        if not M.coupled:
+            return M.s_end ** len(sw), tokens
+        ck = (t, sw, tokens)
+        r = self._scache.get(ck)
+        if r is not None:
+            return r
+        sp = self.sp
+        free = {e[3] for e in tokens}
+        rest = [p for p in sw if int(sp.pair_a[p]) not in free and int(sp.pair_b[p]) not in free]
+        charge, new = 1.0, []
+        while rest:
+            cnt = {}
+            for p in rest:
+                for i in (int(sp.pair_a[p]), int(sp.pair_b[p])):
+                    cnt[i] = cnt.get(i, 0) + 1
+            i = min(cnt, key=lambda q: (-cnt[q], q))
+            charge *= M.switch_rate
+            new.append((-1, 'W', int(t), i))
+            rest = [p for p in rest if i not in (int(sp.pair_a[p]), int(sp.pair_b[p]))]
+        r = (charge, tuple(sorted(tokens + tuple(new))))
+        self._scache[ck] = r
+        return r
 
     def _pattern(self, t, d, key, allow_u):
         """The `_Pattern` of `key` at transition t in direction d, or None when the pattern
@@ -627,7 +689,11 @@ class SoftRunner(_Runner):
         jb = t if d > 0 else t + 1
         before = self._ecodes(jb, key).copy()
         tabs = list(self._default_tables(t, d, allow_u))
+        # switch tokens (-1, 'W', transition paid, person) live within W of their switch
+        toks = tuple(e for e in key if e[0] < 0 and self.geo.dist(t, e[2]) <= self.model.reach_cm)
         for e in key:
+            if e[0] < 0:
+                continue
             tb = self._edit_table(t, d, e)
             if tb is None:
                 self._pcache[ck] = None
@@ -636,7 +702,7 @@ class SoftRunner(_Runner):
         P = _Pattern()
         P.before = np.asarray(before, np.int8)
         fixed = np.full(before.size, -1, np.int8)
-        ed, f0, h0 = [], 1.0, False
+        ed, f0, h0, sw0 = [], 1.0, False, []
         multi, opn, otabs = [], [], []
         ne_ok = True
         ne_lists = []
@@ -648,9 +714,11 @@ class SoftRunner(_Runner):
                 (b, lst), = tb.items()
                 fixed[p] = b
                 if len(lst) == 1:
-                    e, f, h = lst[0]
+                    e, f, h, se = lst[0]
                     if e is not None:
                         ed.append(e)
+                    if se >= 0:
+                        sw0.append(se)
                     f0 *= f
                     h0 = h0 or h
                 else:
@@ -668,11 +736,13 @@ class SoftRunner(_Runner):
         P.fixed = fixed
         P.open = np.array(opn, np.int64)
         P.open_tabs = otabs
-        P.base = (tuple(ed), f0, h0)
+        P.base = (tuple(ed), f0, h0, tuple(sw0))
         P.multi = multi
         P.max_islands = int(self.model.max_islands)
-        P.noevent = _combine((tuple(ed), f0, False), multi + ne_lists, False,
-                             P.max_islands) if ne_ok else []
+        P.tokens = toks
+        P.coup = lambda sw, tk, t=t: self._switch(t, sw, tk)
+        P.noevent = _combine((tuple(ed), f0, False, tuple(sw0)), multi + ne_lists, False,
+                             P.max_islands, toks, P.coup) if ne_ok else []
         P._ev = {}
         self._pcache[ck] = P
         return P
@@ -951,6 +1021,8 @@ class SoftRunner(_Runner):
             ek = {}
             for key, w in zip(keys, mass.tolist()):
                 for e in key:
+                    if e[0] < 0:
+                        continue
                     kk = (_letter(e[1]), int(e[0]))
                     ek[kk] = ek.get(kk, 0.0) + w
             edits[k] = ek

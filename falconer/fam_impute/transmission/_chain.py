@@ -152,6 +152,8 @@ class ChainOptions:
     on_contradiction  'restart' (default, design 3.4) or 'fail' (raise `ChainError`)
     probes      how impossible intervals are found (module notes): 'lazy' (default) or 'all'
     root        force the root interval (tests: the result does not depend on it)
+    soft        the error model of called segments (J-3, `_soft.SoftModel`): the chain runs on
+                edited observations (`_soft` module notes); None (default): the strict chain
 
   The lumped chain (TM-2b, `_lumped`; `run_chain(chain='lumped')`):
     lump_seed   states enumerated at a root candidate or a restart to seed its classes
@@ -181,6 +183,7 @@ class ChainOptions:
     on_contradiction: str = 'restart'
     probes: str = 'lazy'
     root: int = None
+    soft: object = None
     lump_seed: int = 2000
     lump_enum: int = 20000
     lump_enum_steps: int = 2_000_000
@@ -602,16 +605,7 @@ class _Runner:
             np.zeros(0, bool)
         self.has_links = bool(spec.links)
         self.restart_pos = []
-        # sites
-        pos, itv = [], []
-        for j in range(track.J):
-            a, b = float(track.start[j]), float(track.end[j])
-            n = max(1, int(np.ceil((b - a) / opts.knot_cm))) if b > a else 0
-            xs = [a] if n == 0 else list(np.linspace(a, b, n + 1))
-            pos += xs
-            itv += [j] * len(xs)
-        self.pos = np.array(pos)
-        self.itv = np.array(itv, np.int64)
+        self.pos, self.itv = self._sites(track, opts)
         self.K = self.pos.size
         self.first = np.r_[True, self.itv[1:] != self.itv[:-1]]
         # evidence per site: at the start site of the interval holding the position
@@ -623,6 +617,22 @@ class _Runner:
         self.cum = np.array([m.at(self.pos) for m in spec.maps]) / 100.0     # (n_maps, K)
 
     # -- helpers --------------------------------------------------------------------------
+
+    def _knots(self, a, b):
+        """Number of steps between the sites of an interval [a, b] (0: one site)."""
+        return max(1, int(np.ceil((b - a) / self.o.knot_cm))) if b > a else 0
+
+    def _sites(self, track, opts):
+        """(positions, interval) of the sites: every interval's start and end, and knots at
+        most `knot_cm` apart inside."""
+        pos, itv = [], []
+        for j in range(track.J):
+            a, b = float(track.start[j]), float(track.end[j])
+            n = self._knots(a, b)
+            xs = [a] if n == 0 else list(np.linspace(a, b, n + 1))
+            pos += xs
+            itv += [j] * len(xs)
+        return np.array(pos), np.array(itv, np.int64)
 
     def _mapidx(self, P):
         """(k, E) map index of every event for states P."""
@@ -670,16 +680,17 @@ class _Runner:
 
     # -- operators ------------------------------------------------------------------------
 
-    def _hidden(self, k, src, alpha):
-        """Hidden moves from site k to k+1 (same interval)."""
+    def _hidden(self, k, src, alpha, codes=None):
+        """Hidden moves from site k to k+1 (same interval), inside the compatible set of
+        `codes` (default: the interval's)."""
         sp = self.sp
         lens = self.cum[:, k + 1] - self.cum[:, k]
         act = self._active(lens)
         j = int(self.itv[k])
         if act.size == 0:
             return _Mat(sps.identity(src.shape[0], format='csr')), src, alpha.copy()
-        S, st = sp.closure(src, self.track.codes[j], act, budget=self._budget(),
-                           cap=self.o.closure_cap)
+        S, st = sp.closure(src, self.track.codes[j] if codes is None else codes, act,
+                           budget=self._budget(), cap=self.o.closure_cap)
         self._count(st)
         n = S.shape[0]
         mi = self._mapidx(S)[:, act]
@@ -1042,6 +1053,26 @@ def impossible_intervals(sp, track, max_steps=500_000, skip=None):
     return bad, steps
 
 
+def _beyond_one_person(sp, track, bad, max_steps=500_000):
+    """(J,) bool: the intervals of `bad` that stay impossible with all the pairs of any one
+    person unconstrained (no edits of one person's pairs, such as the truncations one phase
+    switch makes, can explain them; this covers any single pair's edit), and the search
+    steps."""
+    out = bad.copy()
+    steps = 0
+    people = np.unique(np.r_[sp.pair_a, sp.pair_b]).tolist()
+    for j in np.flatnonzero(bad).tolist():
+        for i in people:
+            codes = track.codes[j].copy()
+            codes[(sp.pair_a == i) | (sp.pair_b == i)] = -1
+            P, st, stopped = sp.start(codes, cap=1, max_steps=max_steps)
+            steps += int(st)
+            if P.shape[0] or stopped is not None:
+                out[j] = False
+                break
+    return out, steps
+
+
 def culprit_pairs(sp, track, bad, max_steps=500_000):
     """For up to 20 impossible intervals (`bad`, in order): (start, end, the pairs whose
     observation alone makes the interval impossible: with that pair unconstrained a state
@@ -1089,6 +1120,9 @@ def prepare_track(spec, track, opts=None):
     opts = opts or ChainOptions()
     if opts.probes not in ('lazy', 'all'):
         raise ValueError("probes must be 'lazy' or 'all'")
+    if opts.soft is not None and opts.probes != 'lazy':
+        raise ValueError("soft evidence finds impossible intervals lazily (probes='lazy'): an "
+                         "interval no state matches may still be explained by edits")
     p = Prepared(track)
     if opts.probes == 'all':
         sp, ms = spec.sp, _probe_steps(opts)
@@ -1140,12 +1174,20 @@ def run_chain(spec, track, opts=None, chain='exact', prepared=None):
             raise ChainError('no interval matches any state')
         run_track, spans = track.drop(p.bad) if p.bad.any() else (track, [])
         if exact:
-            r = _Runner(spec, run_track, opts)
+            if opts.soft is not None:
+                from ._soft import SoftRunner
+                r = SoftRunner(spec, run_track, opts)
+            else:
+                r = _Runner(spec, run_track, opts)
             r.steps = int(p.steps)
         else:
-            from ._lumped import LumpedRunner
-            r = LumpedRunner(spec, run_track, opts,
-                             mode='state' if chain == 'lumped-state' else 'config')
+            mode = 'state' if chain == 'lumped-state' else 'config'
+            if opts.soft is not None:
+                from ._soft import SoftLumpedRunner
+                r = SoftLumpedRunner(spec, run_track, opts, mode=mode)
+            else:
+                from ._lumped import LumpedRunner
+                r = LumpedRunner(spec, run_track, opts, mode=mode)
             r.steps = 0
         try:
             res = r.run()
@@ -1165,9 +1207,16 @@ def run_chain(spec, track, opts=None, chain='exact', prepared=None):
             if exact:
                 p.steps = r.steps                # the abandoned run's steps stay charged
             kept = np.flatnonzero(~p.bad)        # the run's intervals in `track`
+            # with soft evidence an interval no state matches as called may be explained by
+            # edits: the probe drops only those that no change of one person's pair codes
+            # explains (one switch edits a person's pairs); the rest are dropped when a run
+            # proves them impossible
             if not p.probed:
                 p.probed = True
                 more, st = impossible_intervals(sp, track, ms, skip=p.bad)
+                if opts.soft is not None:
+                    more, st2 = _beyond_one_person(sp, track, more, ms)
+                    st += st2
                 p.bad |= more
                 p.steps += st
             p.bad[kept[e.intervals]] = True

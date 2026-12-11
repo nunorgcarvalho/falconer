@@ -499,12 +499,20 @@ def read_configs(keys, W, ids, G, f, *, haps=None, site_error=0.0, side_post=Non
 
 # ---- weights from stage B, and from the single-locus prior ------------------------------------
 
-def chrom_weights(ct, snp_cm):
+def chrom_weights(ct, snp_cm, mix=None):
     """Per-SNP configuration weights from a `ChromTrace` (status 'ok'): (W (m, len(keys))
     sparse, side_post {id: (m,)}, interval (m,) index or -1 where no interval holds the SNP).
     Weights are linear between the two sites of the SNP's interval around it (the chain's
     sites: the interval's ends and knots); a SNP outside every interval (a dropped span, or
-    past the chromosome's ends) has no weights."""
+    past the chromosome's ends) has no weights.
+
+    mix     the end-error rate rho (per Morgan) of soft evidence (J-3, `_soft`): the chain
+            places an event exactly at a breakpoint, but the true position is within the end
+            error of it, so a SNP at distance d from a breakpoint between two abutting
+            intervals takes weight (1/2) exp(-rho d) from the site on the far side (design
+            `J3_soft_evidence_design.md` section 6, point 5), up to the model's reach.  None
+            (default): rho of the trace's soft model when it ran with one, else no mixing;
+            False: no mixing."""
     x = np.asarray(snp_cm, dtype=np.float64)
     m = x.size
     nk = len(ct.keys)
@@ -534,12 +542,40 @@ def chrom_weights(ct, snp_cm):
         d = ps[v] - ps[u]
         tt = np.where(d > 0, (x[sel] - ps[u]) / np.where(d > 0, d, 1.0), 0.0)
         k0[sel], k1[sel], t[sel] = s0[q] + u, s0[q] + v, np.clip(tt, 0.0, 1.0)
+    # mixing across breakpoints (soft evidence)
+    soft = (ct.diagnostics or {}).get('soft') or {}
+    reach = float(soft.get('model', {}).get('reach_cm', 0.0))
+    if mix is None:
+        mix = soft.get('model', {}).get('rho') if soft else None
+    if mix is False:
+        mix = None
+    wl = np.zeros(m)
+    wr = np.zeros(m)
+    kl = np.zeros(m, np.int64)
+    kr = np.zeros(m, np.int64)
+    if mix:
+        rho = float(mix)
+        reach = reach if reach > 0 else 7.0 / rho * 100.0
+        abut_l = np.r_[False, np.abs(a[1:] - b[:-1]) < 1e-9]
+        abut_r = np.r_[abut_l[1:], False]
+        sel = np.flatnonzero(inside)
+        q = jj[sel]
+        dl = x[sel] - a[q]
+        dr = b[q] - x[sel]
+        okl = abut_l[q] & (dl <= reach)
+        okr = abut_r[q] & (dr <= reach)
+        wl[sel[okl]] = 0.5 * np.exp(-rho * dl[okl] / 100.0)
+        kl[sel[okl]] = s1[q[okl] - 1]
+        wr[sel[okr]] = 0.5 * np.exp(-rho * dr[okr] / 100.0)
+        kr[sel[okr]] = s0[q[okr] + 1]
     rows, cols, vals = [], [], []
     site = [None] * K
     for k in range(K):
         site[k] = ct.configs[k]
     for i in np.flatnonzero(inside).tolist():
-        for kk, wt in ((k0[i], 1.0 - t[i]), (k1[i], t[i])):
+        wn = 1.0 - wl[i] - wr[i]
+        for kk, wt in ((k0[i], wn * (1.0 - t[i])), (k1[i], wn * t[i]), (kl[i], wl[i]),
+                       (kr[i], wr[i])):
             if wt <= 0:
                 continue
             ix, w = site[kk]
@@ -560,11 +596,11 @@ def chrom_weights(ct, snp_cm):
     return W, sp_, np.where(inside, jj, -1)
 
 
-def read_chrom(ct, snp_cm, ids, G, f, **kw):
+def read_chrom(ct, snp_cm, ids, G, f, mix=None, **kw):
     """`read_configs` on a `ChromTrace` (stage B on one chromosome) at SNPs `snp_cm`
-    (sex-averaged cM of the SNPs, the map stage B ran on); keywords as `read_configs`
-    (side_post comes from the trace)."""
-    W, side_post, _ = chrom_weights(ct, snp_cm)
+    (sex-averaged cM of the SNPs, the map stage B ran on); `mix` as `chrom_weights`; other
+    keywords as `read_configs` (side_post comes from the trace)."""
+    W, side_post, _ = chrom_weights(ct, snp_cm, mix)
     if ct.side_coded and 'side_post' not in kw:
         kw['side_post'] = side_post
     return read_configs(ct.keys or [], W, ids, G, f, **kw)

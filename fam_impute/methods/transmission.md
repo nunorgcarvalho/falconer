@@ -94,3 +94,42 @@ therefore the same posteriors and log Z. The Python methods are the reference; `
 (all of falconer's kernels) or `_kernel.use_kernel(False)` runs them, and stage B falls back to
 them when the kernel cannot be built. The tests run every transmission test on both paths
 (`tests/api/conftest.py`) and compare the paths directly (`test_transmission_kernel.py`).
+
+## Soft evidence for called segments (J-3)
+
+With `ChainOptions(soft=SoftModel(...))` the chain runs on edited observations
+(`transmission/_soft.py`; design `notes/fam_impute/J3_soft_evidence_design.md`): a live entry is
+a (state, pattern) pair, the pattern being the open edits (a shifted segment end, a truncated
+one, a false or background run, a gap, a missed segment) that fix each pair's edited code. Nothing new runs in C:
+the hidden moves call the closure with a pattern's edited codes, and the breakpoint step calls
+the same move check with -1 on the pairs that have a choice, then reads those pairs' codes with
+`pair_codes`. So the kernels stay exact against Python, and the decisions keep their rules:
+
+| site | decision | robust? |
+|---|---|---|
+| `SoftRunner.sfilter` (exact and lumped) | which entries are dropped | the pruning rule above, over entries ordered by pattern (sorted edit tuples) then state key |
+| `_Pattern`, `_combine` | which edits a candidate may open or close | combinatorial (codes, transition indices, distances against the reach) |
+| lazy U | whether U is tried at a breakpoint | combinatorial (no candidate survives without it) |
+| probe (`_beyond_one_person`) | which impossible intervals are dropped up front | combinatorial (a closure search per person) |
+| readout mixing (`chrom_weights`) | none (weights only) | - |
+| root patterns (`_root_patterns`) | which edits are enumerated open at the root | combinatorial (codes, distances; combinations only among at most 24 single edits) |
+
+The edits' weights (open and close factors, per-Morgan costs) only scale weights. The live-set
+limit counts entries (states times patterns).
+
+Impossible intervals: an interval no state matches as called may still be explained by edits, so
+the first failed run probes every interval and drops only those that stay impossible with all the
+pairs of any one person unconstrained (no edits of one person's pairs, such as the truncations one
+phase switch makes, can explain them); the others are dropped one at a time, when a
+run proves them impossible. Without the probe, contradiction-dense chromosomes took hundreds of
+reruns (224 on one called_rm chromosome, now one probe and about a tenth of the time).
+
+Start values: `SoftModel`'s defaults are those measured for hap-IBD at the pipeline's 4 cM with
+phasing errors at 0.1% of heterozygous sites (`notes/fam_impute/J3_caller_errors.md`, design
+section 9): a narrow end core (rho 3000 per Morgan, reach 0.3 cM), truncations T (density 6.6
+per Morgan of depth, flat up to m, tail of mean 1.6 cM beyond), gaps at 1 per Morgan of sharing
+(nu 45, at most 10 cM), misses above m at 0.4 exp(-0.42 per cM (l - m)), q2 0.04. F keeps the
+design's assumption until it is fitted on spouse and unrelated pairs. The minimum length m is a
+parameter (the design recommends calling at 2 cM for the chain). The J-0b bench runs its
+assumed call models with the design's first values (`ASSUMED` there) and its measured ones
+('meas', 'meas2') with these defaults.

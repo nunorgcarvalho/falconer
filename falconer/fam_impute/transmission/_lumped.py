@@ -411,23 +411,25 @@ class LumpedRunner(_Runner):
 
     # -- classes of an interval ---------------------------------------------------------------
 
-    def _compat(self, j, cids):
-        """Compatibility of classes with interval j's observation (cached)."""
-        cache = self._compat_cache.setdefault(int(j), {})
+    def _compat(self, j, cids, codes=None):
+        """Compatibility of classes with interval j's observation, or with `codes` (cached per
+        code set)."""
+        codes = self.track.codes[j] if codes is None else np.asarray(codes, np.int8)
+        cache = self._compat_cache.setdefault(codes.tobytes(), {})
         out = np.empty(len(cids), bool)
         todo = [i for i, c in enumerate(cids) if int(c) not in cache]
         if todo:
-            ok = self.C.compatible([cids[i] for i in todo], self.track.codes[j])
+            ok = self.C.compatible([cids[i] for i in todo], codes)
             for i, v in zip(todo, ok.tolist()):
                 cache[int(cids[i])] = v
         for i, c in enumerate(cids):
             out[i] = cache[int(c)]
         return out
 
-    def _closure(self, cids, j, cap=None):
-        """The classes compatible with interval j reached from `cids` by single events, and
-        whether the closure is complete (False when it passed `cap` classes: then the classes
-        found so far)."""
+    def _closure(self, cids, j, cap=None, codes=None):
+        """The classes compatible with interval j (or `codes`) reached from `cids` by single
+        events, and whether the closure is complete (False when it passed `cap` classes: then
+        the classes found so far)."""
         S = list(dict.fromkeys(int(c) for c in cids))
         inS = set(S)
         i = 0
@@ -439,7 +441,7 @@ class LumpedRunner(_Runner):
             d = [int(x) for x in np.unique(p.dc).tolist() if x not in inS]
             if not d:
                 continue
-            ok = self._compat(j, d)
+            ok = self._compat(j, d, codes)
             for x, v in zip(d, ok.tolist()):
                 if v:
                     S.append(x)
@@ -448,20 +450,22 @@ class LumpedRunner(_Runner):
                 raise LimitExceeded('live', 'class closure of %d classes' % len(S))
         return S, True
 
-    def _interval_classes(self, j, max_steps, cap=None):
-        """(classes of interval j, why the seed search stopped, closure complete): seeds from
-        a capped enumeration, then the class closure up to `cap` classes (module notes)."""
-        P, st, stopped = self.sp.start(self.track.codes[j], cap=self.o.lump_seed,
-                                       max_steps=max_steps)
+    def _interval_classes(self, j, max_steps, cap=None, codes=None):
+        """(classes of interval j (or of `codes`), why the seed search stopped, closure
+        complete): seeds from a capped enumeration, then the class closure up to `cap` classes
+        (module notes)."""
+        codes = self.track.codes[j] if codes is None else codes
+        P, st, stopped = self.sp.start(codes, cap=self.o.lump_seed, max_steps=max_steps)
         self._count(st)
         if P.shape[0] == 0:
             return [], stopped, True
         cids = self.C.ids(P)
         cids = np.unique(cids[cids >= 0])
-        cids = [int(c) for c, ok in zip(cids.tolist(), self._compat(j, cids.tolist())) if ok]
+        cids = [int(c) for c, ok in zip(cids.tolist(), self._compat(j, cids.tolist(), codes))
+                if ok]
         if not cids:
             return [], stopped, True
-        S, complete = self._closure(cids, j, cap)
+        S, complete = self._closure(cids, j, cap, codes)
         return S, stopped, complete
 
     def _root_candidates(self):
@@ -548,12 +552,13 @@ class LumpedRunner(_Runner):
             return _Dense(Ex, src_idx)
         return _Sparse(A, src_idx, n)
 
-    def _hidden(self, k, src, alpha):
+    def _hidden(self, k, src, alpha, codes=None):
         """Hidden moves over a stretch of interval j on a growing class set (finite-state
         projection): the compatible classes just outside the set absorb what flows to them;
         while more than `lump_fsp_tol` of the (normalized) mass is absorbed, the absorbing
         classes holding mass are added.  What is still absorbed at the end is dropped and
-        counted in the discarded mass (as pruning)."""
+        counted in the discarded mass (as pruning).  `codes`: the observation (default: the
+        interval's)."""
         lens = self.cum[:, k + 1] - self.cum[:, k]
         j = int(self.itv[k])
         if self._active(lens).size == 0:
@@ -566,7 +571,7 @@ class LumpedRunner(_Runner):
             A, (br, bc, bv) = self._generator(S, lens)
             if bc.size:
                 cand = np.unique(bc)
-                ok = self._compat(j, cand.tolist())
+                ok = self._compat(j, cand.tolist(), codes)
                 comp = set(cand[ok].tolist())
                 keep = np.array([c in comp for c in bc.tolist()], bool)
                 br, bc, bv = br[keep], bc[keep], bv[keep]
@@ -717,7 +722,10 @@ class LumpedRunner(_Runner):
     # -- run ----------------------------------------------------------------------------------
 
     def run(self):
-        res = super().run()
+        return self._lump_extras(super().run())
+
+    def _lump_extras(self, res):
+        """The lumped chain's additions to a result: bit means and diagnostics."""
         C = self.C
         res.bit_mean = [np.stack([C.profile(c).bitmean for c in C.of_reps(P)])
                         if P.shape[0] else np.zeros((0, self.sp.B)) for P in res.live]

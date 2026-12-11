@@ -777,6 +777,31 @@ def test_readout_truncation_mixing():
     assert np.allclose(W[3], [0, 0, 1])              # two pairs see the end at 20
 
 
+
+def test_zero_error_limit_is_strict():
+    """Implementation check (design 10): on exact segments, with every error rate at its zero
+    limit (F, G, the switch charge of T and G, U's mass beyond a tiny m, q2), the soft chain
+    with all edits reproduces the strict posterior at any pruning level."""
+    tiny = 1e-12
+    M = SoftModel(edits='SFGTU', false_rate=tiny, gap_rate=tiny, switch_rate=tiny, u_pi0=tiny,
+                  min_cm=1e-3, q2=tiny)
+    for name, seed, spec, pts, rng in _cases():
+        tr = tc.track_from_path(spec.sp, pts, L)
+        sp = spec.sp
+        for prune in (1e-6, 1e-12):
+            r1 = run_chain(spec, tr, ChainOptions(prune=prune, knot_cm=20.0))
+            r2 = run_chain(spec, tr, ChainOptions(prune=prune, knot_cm=20.0, soft=M))
+            at = {round(x, 9): k for k, x in enumerate(r1.pos)}
+            for kb, x in enumerate(r2.pos):
+                ka = at.get(round(x, 9))
+                if ka is None or r1.interval[ka] != r2.interval[kb]:
+                    continue
+                A = dict(zip(sp.to_ints(r1.live[ka]), r1.post[ka]))
+                B = dict(zip(sp.to_ints(r2.live[kb]), r2.post[kb]))
+                e = max(abs(A.get(s, 0) - B.get(s, 0)) for s in set(A) | set(B))
+                assert e < 1e-6, (name, seed, prune, e)
+
+
 if __name__ == '__main__':
     for name, fn in list(globals().items()):
         if name.startswith('test_') and callable(fn):

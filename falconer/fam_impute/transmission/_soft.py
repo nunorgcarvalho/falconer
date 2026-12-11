@@ -1152,6 +1152,7 @@ class SoftRunner(_Runner):
         postL = self.rerun(k0, liveL, opsL, pi * e0 * msgR[k0], msgL, -1)
         live, post, edits = [None] * self.K, [None] * self.K, [None] * self.K
         entries = 0
+        t_max = {}                     # each truncation: its largest posterior mass at a site
         for k in range(self.K):
             P, g, (keys, pidx) = (liveR[k], postR[k], patsR[k]) if k >= k0 else \
                 (liveL[k], postL[k], patsL[k])
@@ -1160,13 +1161,17 @@ class SoftRunner(_Runner):
             live[k] = U
             post[k] = np.bincount(inv, weights=g, minlength=U.shape[0])
             mass = np.bincount(pidx, weights=g, minlength=len(keys))
-            ek = {}
+            ek, tk = {}, {}
             for key, w in zip(keys, mass.tolist()):
                 for e in key:
                     if e[0] < 0:
                         continue
                     kk = (_letter(e[1]), int(e[0]))
                     ek[kk] = ek.get(kk, 0.0) + w
+                    if e[1] in ('Tp', 'Ta'):
+                        tk[e] = tk.get(e, 0.0) + w
+            for e, w in tk.items():
+                t_max[e] = max(t_max.get(e, 0.0), w)
             edits[k] = ek
         g0 = post[k0]
         orient = {}
@@ -1183,6 +1188,7 @@ class SoftRunner(_Runner):
                 seen[kl] = seen.get(kl, 0.0) + w
             for kl, w in seen.items():
                 kinds[kl] = kinds.get(kl, 0.0) + w / self.K
+        ends = self._end_table()
         diag = dict(root=int(j0), root_size=int(root.shape[0]), candidates=tried,
                     steps=int(self.steps), max_live=int(self.max_live),
                     discarded=float(self.discarded), restarts=int(self.restarts),
@@ -1195,7 +1201,8 @@ class SoftRunner(_Runner):
                               root_patterns=len(kR), max_patterns=int(self.max_patterns),
                               unique_states=int(sum(x.shape[0] for x in live)),
                               lazy_u_passes=int(self.lazy_u_passes), edit_mass=kinds,
-                              ends=self._end_table()))
+                              ends=ends, called_ends=int(sum(e[1] for e in ends)),
+                              trunc_expected=float(sum(t_max.values()))))
         if self.restarts:
             diag['log_z_pieces'] = True
         res = ChainResult(float(log_z), self.pos, self.itv, live, post, orient, diag, lzc,

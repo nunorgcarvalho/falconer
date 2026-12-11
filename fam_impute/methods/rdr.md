@@ -11,18 +11,18 @@ why, and how to change it. Notation as in [overview.md](overview.md).
 ## The rule
 
 A proband is used when some method imputed it and its target's
-$$\theta^\perp=1-\frac{\tau^2}{\tau^2_{\rm self}}\ \ge\ \texttt{min\_theta\_perp}\quad(\text{default } 0.02),$$
+$$\theta^\perp=1-\frac{\tau^2}{\tau^2_{\rm self}}\ \ge\ \texttt{min\_theta\_perp}\quad(\text{default } 0.01),$$
 the identifying accuracy every method reports (`theta_perp` in the result and in
 `probands.tsv`). $\theta^\perp$ is 0 for a lone proband imputed from allele frequencies (`uaf_*`), 1
 for a trio, and in between for everything relatives-based.
 
-| what imputed the proband | $\theta^\perp$ | left out at 0.02 |
+| what imputed the proband | $\theta^\perp$ | left out at 0.01 |
 |---|---|---|
 | `observed` (trio) | 1 | no |
 | `snipar_rel`, `snipar` (sibships, one-parent families) | 0.2 and above | no |
 | one genotyped full sib (BLUP) | 1/3 | no |
 | one half sib, grandparent, aunt or uncle (BLUP) | 1/15 | no |
-| one first cousin (BLUP) | 1/63 | yes |
+| one first cousin (BLUP) | 1/63 | no |
 | relatives of degree 4 only (`lin_eq4`) | about 0.005 | yes |
 | only genotyped children of the proband (glaive) | 0 | yes |
 | `uaf_pop`, `uaf_pc` (no genotyped relative) | 0 | yes |
@@ -65,8 +65,10 @@ second threshold ([profile.md](profile.md), Results).
 
 ## Calibration of the default
 
-The default, 0.02, comes from BEN-2's structured biobank-like samples (`pc_downstream.py
---thresholds`; decision D-0065). Two demes ($F_{ST}=0.05$), discrete (`bn05_sparse`, 2 seeds) or with
+The default, 0.01, is the user's choice (decision D-0137, 2026-12-11), lowered from BEN-2's 0.02
+(D-0065) so that probands whose only relative is a first cousin ($\theta^\perp=1/63$) are kept. The
+evidence is BEN-2's structured biobank-like samples (`pc_downstream.py --thresholds`), whose table
+below has the 0.01 column. Two demes ($F_{ST}=0.05$), discrete (`bn05_sparse`, 2 seeds) or with
 continuous admixture (`mig05_sparse`, 1 seed); 3%, 6% and 12% of the last three generations
 genotyped; 4,000 probands; the RDR model's phenotypes ($v_o=0.4$, $v_p=0.1$, $2\,\mathrm{cov}=0$),
 fitted with 10 PCs as covariates and the $R_{pp}+2P$ correction. The oracle (true parents) is
@@ -106,7 +108,7 @@ unbiased by construction.
   few to tell a residual instability from that. At 0.05 the SD drops to 0.27 to 0.33 and the means
   drift slightly lower.
 
-**Why 0.02 and not more.** At 0.02 the rule removes the groups with essentially no information
+**Why BEN-2 chose 0.02 and not more (now 0.01, D-0137).** At 0.02 the rule removes the groups with essentially no information
 (no genotyped relative, degree-4 relatives only, only the proband's own children, a single
 first cousin), brings the expected bias of the PC-aware cascade to the oracle's, and removes most
 failed REML fits. Going to 0.05 also removes probands whose only relative is one aunt, uncle,

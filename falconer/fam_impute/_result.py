@@ -27,7 +27,7 @@ STATUS_OBSERVED, STATUS_IMPUTED, STATUS_NONE = 0, 1, -1
 # RDR leaves out probands whose imputation knows almost nothing about their parents beyond their
 # own genotype (decision D-0065): theta_perp below this.  Calibrated on BEN-2's structured
 # designs; see fam_impute/methods/rdr.md.
-RDR_MIN_THETA_PERP = 0.02
+RDR_MIN_THETA_PERP = 0.01
 
 
 def rdr_information(theta_perp, source, min_theta_perp=RDR_MIN_THETA_PERP):

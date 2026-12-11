@@ -68,7 +68,14 @@ pairs of the window, as many as `art` / (1 - `art`) times the chromosome's real 
 calls in 6% of the length, as measured), each of length m plus an exponential of mean 1 cM
 inside its region, and a share `art_spill` reaching up to 0.5 cM past an edge (none in the
 'art0' models).  With 'mask'
-the chain gets the regions as masked regions (`build_track`'s `masked_regions`).  Truth is
+the chain gets the regions as masked regions (`build_track`'s `masked_regions`; calls whose
+midpoint lies in a region dropped, the others clipped; 'clip': clipped only).  The 'rart' and
+'rmask' models use the pipeline's mask (`--mask-file`, e.g. h2est's hapibd_artifact_mask.bed)
+placed on the simulated genome by chromosome (chr i on the i-th simulated chromosome) at the
+same cM positions (the simulated map is human-like, not the same map: an approximation;
+regions with no genetic length are left out), with artifact calls centered in a region chosen
+at random and of length m plus an exponential of mean 1 cM, so that they reach past short
+regions as on real data.  Truth is
 read at sites outside the regions in every arm ('sites_in_regions' counts the others);
 contradiction restarts and dropped spans are counted as before, mask restarts apart.
 
@@ -135,6 +142,11 @@ for _k in ('meas', 'meas2f', 'truem'):
     CALLS[_k + '_art_mask'] = dict(CALLS[_k], mask=True, **_ART)
     CALLS[_k + '_mask'] = dict(CALLS[_k], mask=True)
     CALLS[_k + '_art0_mask'] = dict(CALLS[_k], mask=True, art=_ART['art'], art_spill=0.0)
+    # the pipeline's mask (--mask-file) on the simulated genome, artifacts centered in it
+    CALLS[_k + '_rart'] = dict(CALLS[_k], real=True, art=_ART['art'])
+    CALLS[_k + '_rart_mask'] = dict(CALLS[_k], real=True, art=_ART['art'], mask=True)
+    CALLS[_k + '_rart_clip'] = dict(CALLS[_k], real=True, art=_ART['art'], mask=True, clip=True)
+    CALLS[_k + '_rmask'] = dict(CALLS[_k], real=True, mask=True)
 FALSE_MEAN = 1.0
 EPS_CM = 1.0
 KINDS = ('false', 'end', 'short', 'switch', 'other')
@@ -231,7 +243,7 @@ def call(T, cfg, people, maps, seed, couple, cname, phased, false_pairs=None):
     also 'sw' (the piece was cut or relabeled by a switch error).  False segments go on every
     pair of `people`, or on `false_pairs` when given."""
     # the arms of one call model with and without artifacts or a mask share their draws
-    cname = cname.split('_art')[0].split('_mask')[0]
+    cname = cname.split('_')[0]
     rng = _rng(seed, couple, cname)
     chroms = list(maps.chroms)
     L = {c: float(maps.length(c)) for c in chroms}
@@ -314,8 +326,17 @@ def call(T, cfg, people, maps, seed, couple, cname, phased, false_pairs=None):
     return C, truth
 
 
-def art_regions(cfg, length):
-    """The two simulated artifact regions of a chromosome of `length` cM (module notes)."""
+REAL_MASK = None          # a RegionMask (--mask-file) for the 'real' call models
+
+
+def art_regions(cfg, length, chrom=None):
+    """The artifact regions of a chromosome of `length` cM (module notes): the pipeline's
+    mask placed on the simulated genome for the 'real' call models, else two simulated ones."""
+    if cfg.get('real'):
+        if REAL_MASK is None:
+            raise SystemExit("the 'real' call models need --mask-file")
+        xs = REAL_MASK.spans(str(int(chrom) + 1))
+        return [(a, min(b, length)) for a, b in xs if a < length]
     m = float((cfg.get('soft') or {}).get('min_cm', cfg.get('min_cm', 0.0))) or 4.0
     out = []
     for c, f, extra in ((0.4, 0.03, 1.0), (0.8, 0.03, 1.0)):
@@ -338,9 +359,21 @@ def inject_artifacts(C, cfg, people, maps, rng):
         L = float(maps.length(ch))
         n_true = int(((C['chrom'] == ch) & (C['src'] >= 0)).sum())
         n = int(rng.poisson(frac / (1.0 - frac) * max(n_true, 1)))
-        regs = art_regions(cfg, L)
+        regs = art_regions(cfg, L, ch)
+        if not regs:
+            continue
         w = np.array([b - a for a, b in regs])
         for _ in range(n):
+            if cfg.get('real'):
+                # the pipeline's regions are often shorter than m: an artifact call is
+                # centered in its region and reaches past it, as on real data
+                a, b = regs[int(rng.integers(len(regs)))]
+                ln = m + rng.exponential(1.0)
+                mid = rng.uniform(a, b)
+                st, en = max(0.0, mid - ln / 2), min(L, mid + ln / 2)
+                x, y = pairs[int(rng.integers(len(pairs)))]
+                add.append((x, y, int(rng.integers(2)), int(rng.integers(2)), ch, st, en))
+                continue
             a, b = regs[int(rng.choice(len(regs), p=w / w.sum()))]
             ln = min(m + rng.exponential(1.0), b - a)
             st = rng.uniform(a, b - ln)
@@ -365,7 +398,7 @@ def mask_of(cfg, maps):
     """{chrom: regions} for a call model with 'mask', else None."""
     if not cfg.get('mask'):
         return None
-    return {ch: art_regions(cfg, float(maps.length(ch))) for ch in maps.chroms}
+    return {ch: art_regions(cfg, float(maps.length(ch)), ch) for ch in maps.chroms}
 
 
 def pair_rows(tab):
@@ -449,7 +482,7 @@ def trace(S, c, segs, labels, opts, cfg, truth, chrom_seconds):
     from falconer.fam_impute.transmission import trace_couple
     kw = dict(ids=S['ids'], degree=3, fallback_degree=2, fallback_scope='chromosome', opts=opts,
               configs=truth, mask_outside=True, tol_cm=float(cfg.get('tol_cm', 0.0)), kmax=2,
-              masked_regions=mask_of(cfg, S['maps']))
+              masked_regions=mask_of(cfg, S['maps']), mask_midpoint=not cfg.get('clip'))
     if not chrom_seconds:
         ct = trace_couple(S['fam'], c, segs, S['maps'], labels, **kw)
         return ([] if ct is None else [ct]), []
@@ -645,7 +678,7 @@ def census_couple(S, c, cname, cfg, preset, seed, opts, truth, chrom_seconds, rc
         for ct in cts:
             sites += truth_weights(th, S['pop'], S['gm'], S['fam'], S['ids'], ct, labels,
                                    S['names'], S['nodes'], switches,
-                                   regions=({ch: art_regions(cfg, float(S['maps'].length(ch)))
+                                   regions=({ch: art_regions(cfg, float(S['maps'].length(ch)), ch)
                                              for ch in S['maps'].chroms}
                                             if (cfg.get('art') or cfg.get('mask')) else None),
                                    skipped=skipped_reg)
@@ -731,7 +764,11 @@ def patch_merge_equal():
 
 
 def cmd_census(a):
+    global REAL_MASK
     from falconer.fam_impute.transmission import ChainOptions
+    if a.mask_file:
+        from falconer.fam_impute.transmission import read_region_mask
+        REAL_MASK = read_region_mask(a.mask_file)
     if a.merge_equal:
         patch_merge_equal()
     S = setup(a.pop, a.seed, a.scale)
@@ -752,7 +789,7 @@ def cmd_census(a):
     R = dict(profiles=S['profiles'], pop=a.pop,
              preset=a.preset + ('+merge' if a.merge_equal else '') +
              ('+soft:' + a.soft if a.soft else ''), soft=a.soft, seed=a.seed, scale=a.scale,
-             n_candidates=len(ok),
+             n_candidates=len(ok), mask_file=a.mask_file,
              calls={k: CALLS[k] for k in calls}, couples={k: [] for k in calls},
              opts=dict(max_live=opts.max_live, max_steps=opts.max_steps, prune=opts.prune,
                        chrom_seconds=a.chrom_seconds, eps_cm=EPS_CM, false_mean=FALSE_MEAN))
@@ -1114,6 +1151,8 @@ def main(argv=None):
     c.add_argument('--part', default='0/1', help='k/n: this job traces couples k, k+n, ...')
     c.add_argument('--soft', default='', choices=[''] + sorted(SOFT),
                    help='soft evidence (J-3): the edits in use (module notes)')
+    c.add_argument('--mask-file', default=None,
+                   help="a masked-regions file (read_region_mask) for the 'real' call models")
     c.add_argument('--out')
     sn = sub.add_parser('snipar')
     sn.add_argument('--work', required=True, help="a J-0 work directory (prep.pkl, imp.pkl)")

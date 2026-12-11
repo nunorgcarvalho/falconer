@@ -394,6 +394,8 @@ class Snipar(Method):
         Sm = np.where(c.called, c.gp + hm, 2.0 * hm)
         self._pcov_add(plan, block, c.S, Sm, V, D)
 
+    _v_freq32 = True       # V (`_snipar_pcov`) uses the core's float32 frequency
+
     def _pcov_add(self, plan, block, S, Sm, V, D, check=None):
         r"""Add the block's posterior variances to `plan.pcov_sums` (see `_snipar_pcov` and the
         explainer): per target, the sum over valid SNPs of $\bar V/(4\sigma^2)$ (the mean-parent
@@ -416,7 +418,14 @@ class Snipar(Method):
             V = np.where(mism & fin & np.isfinite(Sm), V + (S - Sm) ** 2, V)
             V = np.where(mism & fin & ~np.isfinite(Sm), np.nan, V)
             acc['mismatch'] += int(mism.sum())
+        # the scale at the frequency V was computed at (`_v_freq32`): the core's C float for
+        # snipar, the double for snipar_rel's posterior.  At near-monomorphic SNPs the float32
+        # rounding of 1 - p is ~1e-3 relative, enough to put a proband with no information (an
+        # MZ-twin sibship, V = 2p(1-p) exactly) at tau2 > tau2_self when the two differ.  On
+        # the PC mean the family frequencies differ from this one anyway.
         p = np.asarray(block.mu, dtype=np.float64) / 2.0
+        if self._v_freq32:
+            p = p.astype(np.float32).astype(np.float64)
         s2 = 2.0 * p * (1.0 - p)
         valid = ~np.asarray(block.invalid, dtype=bool) & (s2 > 0)
         with np.errstate(invalid='ignore', divide='ignore'):

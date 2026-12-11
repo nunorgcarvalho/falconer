@@ -31,7 +31,8 @@ import numpy as np  # noqa: E402
 import scipy.linalg  # noqa: E402
 
 from falconer.fam_impute.transmission import ChainOptions, run_chain, SoftModel  # noqa: E402
-from falconer.fam_impute.transmission._chain import _Runner  # noqa: E402
+from falconer.fam_impute.transmission._chain import (_Runner, _beyond_one_pair,  # noqa: E402
+                                                     impossible_intervals)
 from falconer.fam_impute.transmission._soft import plus_one  # noqa: E402
 from falconer.fam_impute.transmission._track import Track  # noqa: E402
 
@@ -446,6 +447,29 @@ def test_fewer_restarts_and_edits_reported():
             assert abs(soft.post[k].sum() - 1) < 1e-9
     assert rh < rs, (rh, rs)
     assert 'S' in used, used
+
+
+def test_probe_drops_only_beyond_one_pair():
+    """Under soft evidence the probe drops an interval only if it stays impossible with any one
+    pair unconstrained; an interval one pair's code explains is left to the edits."""
+    n_one = 0
+    for name, seed, spec, pts, rng in _cases():
+        sp = spec.sp
+        tr = noisy_track(sp, pts, rng, n_false=3, n_gap=2, n_miss=2)
+        bad, _ = impossible_intervals(sp, tr)
+        beyond, _ = _beyond_one_pair(sp, tr, bad)
+        assert not (beyond & ~bad).any()
+        for j in np.flatnonzero(bad).tolist():
+            ok = []
+            for q in np.flatnonzero(tr.codes[j] >= 0).tolist():
+                c = tr.codes[j].copy()
+                c[q] = -1
+                ok.append(sp.start(c, cap=1)[0].shape[0] > 0)
+            assert beyond[j] == (not any(ok))
+            n_one += bool(any(ok))
+        res = run_chain(spec, tr, ChainOptions(soft=SoftModel()))
+        assert res.diagnostics['reruns'] <= 1 + int((bad & ~beyond).sum())
+    assert n_one > 0
 
 
 def test_lumped():

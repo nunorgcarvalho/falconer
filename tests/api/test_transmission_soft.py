@@ -19,6 +19,7 @@ Simulated data only.
     python3 tests/api/test_transmission_soft.py        (or: pytest tests/api)
 """
 import importlib.util
+import itertools
 import math
 import os
 import sys
@@ -33,7 +34,7 @@ import scipy.linalg  # noqa: E402
 from falconer.fam_impute.transmission import ChainOptions, run_chain, SoftModel  # noqa: E402
 from falconer.fam_impute.transmission._chain import (_Runner, _beyond_one_pair,  # noqa: E402
                                                      impossible_intervals)
-from falconer.fam_impute.transmission._soft import plus_one  # noqa: E402
+from falconer.fam_impute.transmission._soft import plus_one, n_shared  # noqa: E402
 from falconer.fam_impute.transmission._track import Track  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
@@ -82,8 +83,13 @@ class Ref:
                 return u
         return None
 
-    def host_ahead(self, t, anchor):
-        return t + 1 < self.track.J - 1 and abs(self.x[t + 1] - self.x[anchor]) <= self.M.reach_cm
+    def host_ahead(self, t, anchor, reach=None):
+        reach = self.M.reach_cm if reach is None else reach
+        return t + 1 < self.track.J - 1 and abs(self.x[t + 1] - self.x[anchor]) <= reach
+
+    def tg(self, d):
+        M = self.M
+        return math.sqrt(M.trunc_rate) * math.exp(-max(0.0, d - M.min_cm) / M.trunc_tail_cm)
 
     def options(self, t, p, edit, a, b, allow_u):
         """[(new edit or None, factor, host)] of pair p (edited code a before, b after)."""
@@ -97,6 +103,8 @@ class Ref:
         sw = math.sqrt(M.rho / 4)
         fw = math.sqrt(M.false_rate * M.false_mu * math.exp(M.false_mu * M.min_cm / 100))
         gw = math.sqrt(M.gap_rate * M.gap_nu)
+        tw = math.sqrt(M.trunc_rate)
+        tr_ = M.min_cm + 3 * M.trunc_tail_cm
         out = []
         if edit is None:
             if ch:
@@ -105,6 +113,9 @@ class Ref:
                 if b == cb:
                     if 'S' in M.edits and self.host_ahead(t, t):
                         out.append(((p, 'Sp', t, cb), sw, False))
+                    if 'T' in M.edits and ca >= 0 and n_shared(k, cb) > n_shared(k, ca) and \
+                            self.host_ahead(t, t, tr_):
+                        out.append(((p, 'Tp', t, cb), tw, False))
                     t2 = self.nbp(t, p)
                     if t2 is not None and c[t2 + 1, p] == cb:
                         if 'F' in M.edits and ca in plus_one(k, cb):
@@ -119,6 +130,9 @@ class Ref:
                 if 'S' in M.edits and t2 is not None and self.x[t2] - x <= M.reach_cm and \
                         b == c[t2 + 1, p]:
                     out.append(((p, 'Sa', t2, b), sw, False))
+                if 'T' in M.edits and t2 is not None and self.x[t2] - x <= tr_ and \
+                        b == c[t2 + 1, p] and b >= 0 and n_shared(k, b) > n_shared(k, cb):
+                    out.append(((p, 'Ta', t2, b), self.tg(self.x[t2] - x), False))
                 if allow_u and b in plus_one(k, cb):
                     if M.q2 is not None and cb != 0:
                         out.append(((p, 'U2', t, b), M.q2, False))
@@ -126,10 +140,10 @@ class Ref:
                         out.append(((p, 'U', t, b), 1.0, False))
             return out
         _, kd, anc, code = edit
-        if kd in ('Sa', 'F', 'G'):
+        if kd in ('Sa', 'Ta', 'F', 'G'):
             if anc == t:
                 if b == code:
-                    out.append((None, {'Sa': sw, 'F': fw, 'G': gw}[kd], False))
+                    out.append((None, {'Sa': sw, 'Ta': tw, 'F': fw, 'G': gw}[kd], False))
             elif not ch and b == code:
                 out.append((edit, 1.0, False))
             return out
@@ -141,14 +155,22 @@ class Ref:
             if b == cb:
                 out.append((None, sw, False))
             return out
+        if kd == 'Tp':
+            if ch or x - self.x[anc] > tr_:
+                return out
+            if b == code and self.host_ahead(t, anc, tr_):
+                out.append((edit, 1.0, False))
+            if b == cb:
+                out.append((None, self.tg(x - self.x[anc]), False))
+            return out
         if ch:
             return out
         lm = (x - self.x[anc]) / 100
         if b == code and x - self.x[anc] <= M.min_cm + 400.0 / M.kappa:
             out.append((edit, 1.0, False))
         if b == cb:
-            out.append((None, math.exp(-M.kappa * max(0.0, lm - M.min_cm / 100))
-                        if kd == 'U' else 1.0, False))
+            u = 1.0 if lm <= M.min_cm / 100 else M.u_pi0 * math.exp(-M.kappa * (lm - M.min_cm / 100))
+            out.append((None, u if kd == 'U' else 1.0, False))
         return out
 
     def outcomes(self, t, key, row, event, allow_u):
@@ -163,7 +185,6 @@ class Ref:
                 return {}
             per.append(o)
         res = {}
-        import itertools
         for combo in itertools.product(*per):
             if event and not any(h for _, _, h in combo):
                 continue
@@ -280,11 +301,13 @@ def max_err(sp, res, post, allst):
 
 # ---- call errors on a simulated path ----------------------------------------------------------
 
-def noisy_track(sp, pts, rng, shift_sd=0.4, n_false=1, n_gap=1, n_miss=1, thr_cm=0.0):
+def noisy_track(sp, pts, rng, shift_sd=0.4, n_false=1, n_gap=1, n_miss=1, thr_cm=0.0,
+                n_trunc=0):
     """A track from a path's pair codes with errors: runs above both neighbors shorter than
-    `thr_cm` dropped (missed segments), every pair breakpoint moved by a normal error, false
-    runs (+1 allele), gaps (-1) and missed stretches (-1) of 0.5-3 cM.  Codes are unphased-like
-    integers per pair kind (plus_one / its inverse)."""
+    `thr_cm` dropped (missed segments), every pair breakpoint moved by a normal error,
+    `n_trunc` breakpoints moved inward (the stretch takes the code with fewer shared alleles)
+    by 0.5-5 cM, false runs (+1 allele), gaps (-1) and missed stretches (-1) of 0.5-3 cM.
+    Codes are unphased-like integers per pair kind (plus_one / its inverse)."""
     states = sp.pack_ints([s for _, s in pts])
     codes = sp.pair_codes(states).astype(int)
     xs = np.array([x for x, _ in pts] + [L])
@@ -311,6 +334,22 @@ def noisy_track(sp, pts, rng, shift_sd=0.4, n_false=1, n_gap=1, n_miss=1, thr_cm
             lo, hi = max(lo, 0), min(hi, grid.size)
             out[lo:hi, p] = col[i] if d > 0 else col[i + 1]
     kind = sp.pair_kind
+    for _ in range(n_trunc):
+        p = int(rng.integers(n_p))
+        col = out[:, p].copy()
+        ch = np.flatnonzero(col[1:] != col[:-1])
+        if not ch.size:
+            continue
+        i = int(rng.choice(ch))
+        lo_, hi_ = col[i], col[i + 1]
+        dep = int(rng.uniform(0.5, 5.0) / step)
+        k = int(kind[p])
+        if n_shared(k, lo_) > n_shared(k, hi_):           # an end: the call stops early
+            out[max(0, i + 1 - dep):i + 1, p] = np.where(
+                col[max(0, i + 1 - dep):i + 1] == lo_, hi_, col[max(0, i + 1 - dep):i + 1])
+        elif n_shared(k, hi_) > n_shared(k, lo_):         # a start: the call starts late
+            out[i + 1:i + 1 + dep, p] = np.where(col[i + 1:i + 1 + dep] == hi_, lo_,
+                                                 col[i + 1:i + 1 + dep])
     for _ in range(n_false + n_gap + n_miss):
         p = int(rng.integers(n_p))
         a = int(rng.integers(100, 2800))
@@ -337,12 +376,26 @@ CASES = [
     ('two sibs, a cousin, phased', dict(nkids=2, mat='cousin', lab=True), True, 0.0),
 ]
 
-MODELS = [   # (name, model, noise: false runs, gaps, misses)
-    ('S', SoftModel(edits='S'), (0, 0, 0)),
-    ('SFG', SoftModel(edits='SFG'), (1, 1, 1)),
-    ('SFGU', SoftModel(edits='SFGU', max_islands=2), (1, 1, 1)),
-    ('SU lazy', SoftModel(edits='SU', lazy_u=True), (0, 0, 0)),
-    ('SFGU q2', SoftModel(edits='SFGU', q2=0.2), (1, 1, 1)),
+# the design's first assumptions (J-0b's call models): a wide core, gaps and misses short
+ASSUMED = dict(rho=283.0, reach_cm=2.5, min_cm=2.0, gap_rate=2.0, gap_nu=100.0, gap_max_cm=5.0,
+               u_pi0=1.0, kappa=200.0, q2=None)
+# the measured caller (section 9), at a short minimum length to keep the cases small
+MEASURED = dict(min_cm=2.0)
+
+
+def _m(edits, base=ASSUMED, **kw):
+    return SoftModel(edits=edits, **(base | kw))
+
+
+MODELS = [   # (name, model, noise)
+    ('S', _m('S'), dict()),
+    ('SFG', _m('SFG'), dict(n_false=1, n_gap=1, n_miss=1)),
+    ('SFGU', _m('SFGU', max_islands=2), dict(n_false=1, n_gap=1, n_miss=1)),
+    ('SU lazy', _m('SU', lazy_u=True), dict(thr_cm=4.0)),
+    ('SFGU q2', _m('SFGU', q2=0.2), dict(n_false=1, n_gap=1, n_miss=1)),
+    ('ST', _m('ST', MEASURED), dict(shift_sd=0.03, n_trunc=2)),
+    ('SFGTU measured', _m('SFGTU', MEASURED, q2=0.04),
+     dict(shift_sd=0.03, n_trunc=2, n_false=1, n_gap=1, n_miss=1)),
 ]
 
 
@@ -385,10 +438,11 @@ def test_reference():
     """Each set of edits equals the dense reference (no pruning, root at the start)."""
     n = 0
     lazy = 0
+    nt = 0
     for name, seed, spec, pts, rng in _cases():
-        for mname, M, (nf, ng, nm) in MODELS:
-            tr = noisy_track(spec.sp, pts, np.random.default_rng(seed + 10), shift_sd=0.3,
-                             n_false=nf, n_gap=ng, n_miss=nm, thr_cm=4.0 if M.lazy_u else 0)
+        for mname, M, noise in MODELS:
+            nz = dict(shift_sd=0.3, n_false=0, n_gap=0, n_miss=0) | noise
+            tr = noisy_track(spec.sp, pts, np.random.default_rng(seed + 10), **nz)
             opts = ChainOptions(prune=0.0, knot_cm=20.0, soft=M, root=0)
             try:
                 lz, post = Ref(spec, tr, opts).run()
@@ -400,18 +454,22 @@ def test_reference():
             assert err < 1e-8, (name, seed, mname, err)
             assert abs(res.log_z - lz) < 1e-7 * max(1, abs(lz)), (name, seed, mname, res.log_z, lz)
             lazy += res.diagnostics['soft']['lazy_u_passes']
+            nt += 'T' in res.diagnostics['soft']['edit_mass']
             n += 1
-    assert n >= 18 and lazy > 0, (n, lazy)
+    assert n >= 24 and lazy > 0 and nt >= 4, (n, lazy, nt)
+
+
+ROOT_MODELS = [(_m('SFG'), dict()),
+               (_m('SFGT', MEASURED, root_edits=3), dict(shift_sd=0.03, n_trunc=3))]
 
 
 def test_root_independent():
-    """S, F and G (U is not represented at the root): the same posteriors and log Z wherever
+    """S, F, G and T (U is not represented at the root): the same posteriors and log Z wherever
     the root is, among intervals at least 2W long (the root's site at their midpoint, where no
     shift is open)."""
     n = 0
-    for name, seed, spec, pts, rng in _cases():
-        tr = noisy_track(spec.sp, pts, rng)
-        M = SoftModel(edits='SFG')
+    for (name, seed, spec, pts, rng), (M, noise) in itertools.product(_cases(), ROOT_MODELS):
+        tr = noisy_track(spec.sp, pts, np.random.default_rng(seed + 20), **noise)
         base = run_chain(spec, tr, ChainOptions(prune=0.0, knot_cm=20.0, soft=M, root=0))
         if base.diagnostics['restarts']:
             continue
@@ -426,7 +484,7 @@ def test_root_independent():
                 e = max(abs(A.get(s, 0) - B.get(s, 0)) for s in set(A) | set(B))
                 assert e < 1e-8, (name, seed, j, k, e)
             assert abs(res.log_z - base.log_z) < 1e-8 * max(1, abs(base.log_z)), (name, seed, j)
-    assert n >= 4, n
+    assert n >= 8, n
 
 
 def test_fewer_restarts_and_edits_reported():
@@ -437,7 +495,7 @@ def test_fewer_restarts_and_edits_reported():
     for name, seed, spec, pts, rng in _cases():
         tr = noisy_track(spec.sp, pts, rng)
         strict = run_chain(spec, tr, ChainOptions())
-        soft = run_chain(spec, tr, ChainOptions(soft=SoftModel()))
+        soft = run_chain(spec, tr, ChainOptions(soft=_m('SFGU')))
         rs += strict.diagnostics['restarts'] + len(strict.diagnostics['skipped'])
         rh += soft.diagnostics['restarts'] + len(soft.diagnostics['skipped'])
         for ek in soft.edits:
@@ -467,7 +525,7 @@ def test_probe_drops_only_beyond_one_pair():
                 ok.append(sp.start(c, cap=1)[0].shape[0] > 0)
             assert beyond[j] == (not any(ok))
             n_one += bool(any(ok))
-        res = run_chain(spec, tr, ChainOptions(soft=SoftModel()))
+        res = run_chain(spec, tr, ChainOptions(soft=_m('SFGU')))
         assert res.diagnostics['reruns'] <= 1 + int((bad & ~beyond).sum())
     assert n_one > 0
 
@@ -476,8 +534,8 @@ def test_lumped():
     """The lumped chain on edited observations: with every state its own class it is the exact
     soft chain; over configurations it stays close on unphased families."""
     for name, seed, spec, pts, rng in _cases():
-        tr = noisy_track(spec.sp, pts, rng)
-        M = SoftModel()
+        tr = noisy_track(spec.sp, pts, rng, n_trunc=2)
+        M = _m('SFGTU', MEASURED)
         o = ChainOptions(prune=0.0, knot_cm=20.0, soft=M)
         ex = run_chain(spec, tr, o)
         ls = run_chain(spec, tr, o, chain='lumped-state')

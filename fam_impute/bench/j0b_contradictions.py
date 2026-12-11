@@ -105,6 +105,12 @@ CALLS = {
     # an exponential of mean 0.17 cM) and its 2 cM start values for the soft model: U's pi0 and
     # kappa, gaps' nu, q2, and the switch charge at a seventh (with m halved, T's mass falls by
     # the census's factor of 14)
+    # exact segments read with the measured models (the ceilings of 'meas' and 'meas2f'): the
+    # model's m is the caller's, nothing is dropped from the calls
+    'truem': dict(min_cm=0.0, measured=True, soft=dict(min_cm=4.0, switch_rate=3.3)),
+    'truem2': dict(min_cm=0.0, measured=True,
+                   soft=dict(min_cm=2.0, false_rate=0.0018, false_mu=100.0 / 0.17, u_pi0=0.24,
+                             kappa=111.0, gap_nu=103.0, q2=0.009, switch_rate=3.3 / 7.0)),
     'meas2f': dict(min_cm=2.0, end_sd=0.05, switch_per_cm=0.033, measured=True,
                    false_rate=0.0018 * GENOME_CM / 100.0, false_mean=0.17,
                    soft=dict(u_pi0=0.24, kappa=111.0, gap_nu=103.0, q2=0.009,
@@ -430,6 +436,9 @@ def soft_model(name, cfg):
     # when the call model has no switches)
     kw['switch_rate'] = 100.0 * float(cfg.get('switch_per_cm', 0.0)) or 0.33
     kw.update(cfg.get('soft', {}))
+    if cfg.get('measured') and not fr and 'false_rate' not in cfg.get('soft', {}):
+        # the census found no false segments at 4 cM in the simulation: F is off
+        kw['edits'] = kw.get('edits', 'SFGTU').replace('F', '')
     return SoftModel(**kw)
 
 
@@ -478,7 +487,8 @@ def census_couple(S, c, cname, cfg, preset, seed, opts, truth, chrom_seconds, rc
                 rec.update(chain=r.chain, states=int(dg.get('states', 0)),
                            max_live=int(dg.get('max_live', 0)), steps=int(dg.get('steps', 0)),
                            sites=int(dg.get('sites', 0)),
-                           soft={k: v for k, v in dg.get('soft', {}).items() if k != 'model'})
+                           soft={k: v for k, v in dg.get('soft', {}).items()
+                                 if k not in ('model', 'ends')})
             if r.status != 'ok':
                 out.append(rec)
                 continue

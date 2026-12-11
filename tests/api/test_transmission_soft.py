@@ -34,7 +34,7 @@ import scipy.linalg  # noqa: E402
 from falconer.fam_impute.transmission import ChainOptions, run_chain, SoftModel  # noqa: E402
 from falconer.fam_impute.transmission._chain import (_Runner, _beyond_one_person,  # noqa: E402
                                                      impossible_intervals)
-from falconer.fam_impute.transmission._soft import plus_one, n_shared  # noqa: E402
+from falconer.fam_impute.transmission._soft import plus_one, n_shared, flip_label  # noqa: E402
 from falconer.fam_impute.transmission._track import Track  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
@@ -100,7 +100,8 @@ class Ref:
         ch = cb != ca
         k = self.kind[p]
         x = self.x[t]
-        sw = math.sqrt(M.rho / 4)
+        sw = math.sqrt(M.rho / 8)
+        sl = lambda d: 1 + M.rho * d / 100
         fw = math.sqrt(M.false_rate * M.false_mu * math.exp(M.false_mu * M.min_cm / 100))
         gw = math.sqrt(M.gap_rate * M.gap_nu) / M.s_end
         tr_ = M.min_cm + 3 * M.trunc_tail_cm
@@ -122,16 +123,24 @@ class Ref:
                         if 'G' in M.edits and cb in plus_one(k, ca) and \
                                 self.x[t2] - x <= M.gap_max_cm:
                             out.append(((p, 'G', t2, cb), gw, False, p))
+                if 'T' in M.edits and ca >= 0 and n_shared(k, cb) > n_shared(k, ca) and \
+                        self.host_ahead(t, t, tr_):
+                    for side in (0, 1):
+                        if flip_label(k, cb, side) != cb and b == flip_label(k, cb, side):
+                            out.append(((p, 'Tp', t, b), 1.0, False, ('L', p, side)))
             else:
                 if b == cb:
                     out.append((None, 1.0, False, -1))
                 t2 = self.nbp(t, p)
                 if 'S' in M.edits and t2 is not None and self.x[t2] - x <= M.reach_cm and \
                         b == c[t2 + 1, p]:
-                    out.append(((p, 'Sa', t2, b), sw, False, -1))
+                    out.append(((p, 'Sa', t2, b), sw * sl(self.x[t2] - x), False, -1))
                 if 'T' in M.edits and t2 is not None and self.x[t2] - x <= tr_ and \
-                        b == c[t2 + 1, p] and b >= 0 and n_shared(k, b) > n_shared(k, cb):
-                    out.append(((p, 'Ta', t2, b), self.tg(self.x[t2] - x), False, -1))
+                        c[t2 + 1, p] >= 0 and n_shared(k, c[t2 + 1, p]) > n_shared(k, cb):
+                    b1 = c[t2 + 1, p]
+                    if b in [b1] + [flip_label(k, b1, sd) for sd in (0, 1)
+                                    if flip_label(k, b1, sd) != b1]:
+                        out.append(((p, 'Ta', t2, b), self.tg(self.x[t2] - x), False, -1))
                 if allow_u and b in plus_one(k, cb):
                     if M.q2 is not None and cb != 0:
                         out.append(((p, 'U2', t, b), M.q2, False, -1))
@@ -141,9 +150,13 @@ class Ref:
         _, kd, anc, code = edit
         if kd in ('Sa', 'Ta', 'F', 'G'):
             if anc == t:
-                if b == code:
+                if b == code and code == ca:
                     out.append((None, {'Sa': sw, 'Ta': 1.0, 'F': fw, 'G': gw}[kd], False,
                                 {'Ta': p, 'G': p}.get(kd, -1)))
+                if kd == 'Ta' and ch and b == ca and code != ca:
+                    for side in (0, 1):
+                        if flip_label(k, code, side) != code and flip_label(k, code, side) == ca:
+                            out.append((None, 1.0, False, ('L', p, side)))
             elif not ch and b == code:
                 out.append((edit, 1.0, False, -1))
             return out
@@ -153,7 +166,7 @@ class Ref:
             if b == code and self.host_ahead(t, anc):
                 out.append((edit, 1.0, False, -1))
             if b == cb:
-                out.append((None, sw, False, -1))
+                out.append((None, sw * sl(x - self.x[anc]), False, -1))
             return out
         if kd == 'Tp':
             if ch or x - self.x[anc] > tr_:
@@ -173,7 +186,7 @@ class Ref:
             out.append((None, u if kd == 'U' else 1.0, False, -1))
         return out
 
-    def outcomes(self, t, key, row, event, allow_u):
+    def outcomes(self, t, key, row, event, allow_u, lab=-1):
         ed = {e[0]: e for e in key if e[0] >= 0}
         toks = tuple(e for e in key if e[0] < 0 and abs(self.x[t] - self.x[e[2]]) <= self.M.reach_cm)
         a = self.ecode(t, key)
@@ -185,16 +198,32 @@ class Ref:
             per.append(o)
         res = {}
         for combo in itertools.product(*per):
-            if event and not any(h for _, _, h, _ in combo):
+            nh = sum(1 for _, _, h, _ in combo if h)
+            sp = self.spec.sp
+            who = lambda q: (int(sp.pair_a[q]), int(sp.pair_b[q]))
+            rest, hosted, bad = [], 0, False
+            for _, _, _, se in combo:
+                if isinstance(se, tuple):                 # phased T: needs that label switch
+                    if who(se[1])[se[2]] != lab:
+                        bad = True
+                    hosted += 1
+                elif se >= 0:
+                    if lab >= 0 and lab in who(se):
+                        hosted += 1
+                    else:
+                        rest.append(se)
+            if bad:
+                continue
+            nh += hosted
+            if event and not nh:
                 continue
             edits = [e for e, _, _, _ in combo if e is not None]
             if sum(1 for e in edits if e[1] in ('F', 'G', 'U', 'U2')) > self.M.max_islands:
                 continue
-            f = float(np.prod([f for _, f, _, _ in combo]))
-            sw = tuple(sorted(se for _, _, _, se in combo if se >= 0))
+            f = float(np.prod([f for _, f, _, _ in combo])) * (self.M.rho / 4) ** max(0, nh - 1)
             tk = toks
-            if sw:
-                c, tk = self.R._switch(t, sw, toks)
+            if rest or hosted:
+                c, tk = self.R._switch(t, tuple(sorted(rest)), toks, lab if hosted else -1)
                 f *= c
             nk = tuple(sorted(edits + list(tk)))
             res[nk] = res.get(nk, 0.0) + f
@@ -245,7 +274,8 @@ class Ref:
                     if lam <= 0:
                         continue
                     s2 = self.flips[e][s]
-                    for nk, f in self.outcomes(t, key, self.codes[s2], True, allow_u).items():
+                    for nk, f in self.outcomes(t, key, self.codes[s2], True, allow_u,
+                                               int(R._lp[e])).items():
                         out.setdefault((key, nk), np.zeros((self.n, self.n)))[s, s2] += lam * f
         return out
 
@@ -380,6 +410,7 @@ CASES = [
     ('three sibs, unphased', dict(nkids=3), False, 0.0),
     ('two sibs, an aunt per side', dict(nkids=2, mat='aunt', pat='aunt'), False, 0.0),
     ('two sibs, a cousin, phased', dict(nkids=2, mat='cousin', lab=True), True, 0.0),
+    ('three sibs, phased, label switches', dict(nkids=3, lab=True), True, 3.0),
 ]
 
 # the design's first assumptions (J-0b's call models): a wide core, gaps and misses short
@@ -423,7 +454,8 @@ def _cases():
 # ---- tests ----------------------------------------------------------------------------------
 
 def test_no_edits_is_strict():
-    """SoftModel(edits='') runs the strict chain: the same posteriors and log Z."""
+    """SoftModel(edits='') runs the strict chain: the same posteriors, and log Z up to the
+    witnesses' factor rho/4 for each pair beyond the first that changes at a breakpoint."""
     for name, seed, spec, pts, rng in _cases():
         tr = tc.track_from_path(spec.sp, pts, L)
         r1 = run_chain(spec, tr, ChainOptions(prune=0.0, knot_cm=20.0))
@@ -437,7 +469,10 @@ def test_no_edits_is_strict():
             A = dict(zip(sp.to_ints(r1.live[ka]), r1.post[ka]))
             B = dict(zip(sp.to_ints(r2.live[kb]), r2.post[kb]))
             assert max(abs(A.get(s, 0) - B.get(s, 0)) for s in set(A) | set(B)) < 1e-12
-        assert abs(r1.log_z - r2.log_z) < 1e-9 * max(1, abs(r1.log_z)), (name, seed)
+        c = tr.codes.astype(int)
+        k = ((c[:-1] != c[1:]) & (c[:-1] >= 0)).sum(axis=1)
+        dz = np.maximum(k - 1, 0).sum() * math.log(SoftModel().rho / 4)
+        assert abs(r1.log_z + dz - r2.log_z) < 1e-9 * max(1, abs(r2.log_z)), (name, seed)
 
 
 def test_reference():
@@ -499,8 +534,8 @@ def test_root_independent():
 
 def test_switch_charges():
     """Design 9.1: switch ends at one breakpoint go greedily to the person in most of them,
-    each person paying s once and getting a token; a live token makes that person's pairs
-    free; uncoupled, each pays the two people's rates."""
+    each person paying s for the first and rho/4 for each further pair and getting a token;
+    a live token makes that person's pairs witnesses (design 10); uncoupled, each pays the two people's rates."""
     name, seed, spec, pts, rng = next(iter(_cases()))          # three sibs: pairs 01, 02, 12
     tr = noisy_track(spec.sp, pts, rng)
     sp = spec.sp
@@ -514,11 +549,15 @@ def test_switch_charges():
     a, b, c = p01[0], p02[0], p12[0]
     i = (who[a] & who[b]).pop()                      # the person in both
     f, tk = R._switch(5, (a, b), ())
-    assert f == M.switch_rate and tk == ((-1, 'W', 5, i),)
+    assert abs(f - M.switch_rate * M.rho / 4) < 1e-9 and tk == ((-1, 'W', 5, i),)
     f, tk = R._switch(5, (a, b, c), ())
-    assert abs(f - M.switch_rate ** 2) < 1e-12 and len(tk) == 2
-    f, tk2 = R._switch(6, (a,), ((-1, 'W', 5, i),))
-    assert f == 1.0 and tk2 == ((-1, 'W', 5, i),)
+    assert abs(f - M.switch_rate ** 2 * M.rho / 4) < 1e-9 and len(tk) == 2
+    f, tk2 = R._switch(6, (a,), ((-1, 'W', 6, i),))
+    assert abs(f - M.rho / 4) < 1e-9 and tk2 == ((-1, 'W', 6, i),)
+    d = 0.01                                          # a witness shifted by d (cM)
+    r = M.rho * d / 100
+    assert abs(M.witness(d) - M.rho / 8 * (1 + r) * math.exp(-r)) < 1e-12 * M.witness(d)
+    assert abs(2 * M.witness(1e-9) - M.witness(0.0)) < 1e-6 * M.witness(0.0)   # two placements
     R.model = _m('SFGT', MEASURED, coupled=False)
     f, tk = R._switch(5, (a, b), ())
     assert abs(f - (2 * M.switch_rate) ** 2) < 1e-12 and tk == ()
@@ -621,6 +660,146 @@ def test_readout_mixing():
     assert np.allclose(W.sum(axis=1), 1)
     W0 = chrom_weights(ct, x, mix=False)[0].toarray()
     assert np.allclose(W0[0], [0, 1, 0]) and np.allclose(W0[1], [1, 0, 0])
+
+
+
+def test_exact_segments_match_strict():
+    """Design 10: on exact segments every strict path has, at a breakpoint where k pairs
+    change, one host and k - 1 witnesses at distance 0, so with S (the witness edit) the soft
+    chain has the strict posterior, at any pruning level.  T and F are other explanations of a
+    breakpoint that one pair sees alone (a truncation, a false run), weighed against an event
+    by the model, so with them the posterior moves; it must still not depend on pruning."""
+    for name, seed, spec, pts, rng in _cases():
+        tr = tc.track_from_path(spec.sp, pts, L)
+        sp = spec.sp
+
+        def diff(ra, rb):
+            at = {round(x, 9): k for k, x in enumerate(ra.pos)}
+            e = 0.0
+            for kb, x in enumerate(rb.pos):
+                ka = at.get(round(x, 9))
+                if ka is None or ra.interval[ka] != rb.interval[kb]:
+                    continue
+                A = dict(zip(sp.to_ints(ra.live[ka]), ra.post[ka]))
+                B = dict(zip(sp.to_ints(rb.live[kb]), rb.post[kb]))
+                e = max(e, max(abs(A.get(s, 0) - B.get(s, 0)) for s in set(A) | set(B)))
+            return e
+
+        for mn, M in [('S', _m('S', MEASURED)), ('S default', SoftModel(edits='S')),
+                      ('SFGTU', _m('SFGTU', MEASURED))]:
+            runs = {}
+            for prune in (1e-6, 1e-12):
+                r1 = run_chain(spec, tr, ChainOptions(prune=prune, knot_cm=20.0))
+                runs[prune] = run_chain(spec, tr, ChainOptions(prune=prune, knot_cm=20.0, soft=M))
+                if 'T' not in mn and 'F' not in mn:
+                    assert diff(r1, runs[prune]) < 1e-9, (name, seed, prune, mn)
+            assert diff(runs[1e-6], runs[1e-12]) < 1e-5, (name, seed, mn)
+
+
+def drop_after_switch(sp, track, max_cm):
+    """Exact codes with the caller's loss at the phased level: where a pair's code is switched
+    (same sharing, other labels) and its sharing ends within `max_cm`, the piece between is
+    dropped (the pair takes the code after the end)."""
+    c = track.codes.astype(int).copy()
+    hi = np.asarray(track.hi, float)
+    n = 0
+    for p in range(sp.n_pairs):
+        k = int(sp.pair_kind[p])
+        bps = [t for t in range(c.shape[0] - 1) if c[t, p] != c[t + 1, p]]
+        for t1, t2 in zip(bps, bps[1:]):
+            if n_shared(k, c[t1, p]) == n_shared(k, c[t1 + 1, p]) > 0 and \
+                    n_shared(k, c[t2 + 1, p]) < n_shared(k, c[t2, p]) and \
+                    hi[t2] - hi[t1] < max_cm:
+                c[t1 + 1:t2 + 1, p] = c[t2 + 1, p]
+                n += 1
+    tk = np.flatnonzero((c[1:] != c[:-1]).any(axis=1))         # transitions kept
+    x = hi[tk]
+    st, en = np.r_[0.0, x], np.r_[x, L]
+    return Track.manual('1', st, en, c[np.r_[0, tk + 1]].astype(np.int8)), n
+
+
+def test_phased_truncation():
+    """Phased T (design 9.1, J-3b): a person's phase switch is her label-switch event; at it
+    the pairs whose pieces are both called follow, and a pair whose piece beyond is dropped
+    opens T with the switched code.  The chain equals the dense reference on such tracks, and
+    the phased T paths carry weight (log Z moves when they are taken away)."""
+    import falconer.fam_impute.transmission._soft as S
+    M = _m('SFGTU', MEASURED, q2=0.04)
+    n = 0
+    for name, seed, spec, pts, rng in _cases():
+        if 'label' not in name:
+            continue
+        tr, nd = drop_after_switch(spec.sp, tc.track_from_path(spec.sp, pts, L), 2.0)
+        if not nd:
+            continue
+        opts = ChainOptions(prune=0.0, knot_cm=20.0, soft=M, root=0)
+        lz, post = Ref(spec, tr, opts).run()
+        res = run_chain(spec, tr, opts)
+        assert res.diagnostics['restarts'] == 0
+        assert max_err(spec.sp, res, post, Ref(spec, tr, opts).allst) < 1e-8
+        assert abs(res.log_z - lz) < 1e-7 * max(1, abs(lz))
+        orig = S.flip_label
+        try:
+            S.flip_label = lambda k, a, side: a
+            r0 = run_chain(spec, tr, opts)
+        finally:
+            S.flip_label = orig
+        assert res.log_z > r0.log_z + 1e-6 or r0.diagnostics['restarts'] > 0, (name, seed)
+        n += 1
+    assert n >= 1
+
+
+def test_readout_truncation_mixing():
+    """Design 9.4: with T in the model, a SNP on the lower side of a called end one pair sees
+    alone, at distance d < m, takes s (m - d) from the far side besides the core's weight;
+    nothing for an end several pairs see."""
+    from types import SimpleNamespace
+    from falconer.fam_impute.transmission import chrom_weights
+    pos = np.array([0.0, 10.0, 10.0, 20.0, 20.0, 30.0])
+    itv = np.array([0, 0, 1, 1, 2, 2])
+    cfg = [(np.array([k]), np.array([1.0])) for k in (0, 0, 1, 1, 2, 2)]
+    rho, sw, m = 3000.0, 3.3, 4.0
+    model = dict(rho=rho, reach_cm=0.3, edits='SFGTU', switch_rate=sw, min_cm=m)
+    # end at 10: one pair, sharing falls (lower side right); end at 20: two pairs
+    ct = SimpleNamespace(status='ok', configs=cfg, keys=['a', 'b', 'c'], pos=pos, interval=itv,
+                         interval_start=np.array([0.0, 0, 10, 10, 20, 20]),
+                         interval_end=np.array([10.0, 10, 20, 20, 30, 30]), side_coded=[],
+                         label_post={},
+                         diagnostics=dict(soft=dict(model=model,
+                                                    ends=[(10.0, 1, 1), (20.0, 2, 0)])))
+    x = np.array([11.0, 10.1, 9.0, 21.0])
+    W = chrom_weights(ct, x)[0].toarray()
+    wt = 2 * sw * (m - 1.0) / 100
+    assert np.allclose(W[0], [wt, 1 - wt, 0])
+    wc = 0.5 * np.exp(-rho * 0.1 / 100) + 2 * sw * (m - 0.1) / 100
+    assert np.allclose(W[1], [wc, 1 - wc, 0])
+    assert np.allclose(W[2], [1, 0, 0])              # the upper side: no truncation weight
+    assert np.allclose(W[3], [0, 0, 1])              # two pairs see the end at 20
+
+
+
+def test_zero_error_limit_is_strict():
+    """Implementation check (design 10): on exact segments, with every error rate at its zero
+    limit (F, G, the switch charge of T and G, U's mass beyond a tiny m, q2), the soft chain
+    with all edits reproduces the strict posterior at any pruning level."""
+    tiny = 1e-12
+    M = SoftModel(edits='SFGTU', false_rate=tiny, gap_rate=tiny, switch_rate=tiny, u_pi0=tiny,
+                  min_cm=1e-3, q2=tiny)
+    for name, seed, spec, pts, rng in _cases():
+        tr = tc.track_from_path(spec.sp, pts, L)
+        sp = spec.sp
+        for prune in (1e-6, 1e-12):
+            r1 = run_chain(spec, tr, ChainOptions(prune=prune, knot_cm=20.0))
+            r2 = run_chain(spec, tr, ChainOptions(prune=prune, knot_cm=20.0, soft=M))
+            at = {round(x, 9): k for k, x in enumerate(r1.pos)}
+            for kb, x in enumerate(r2.pos):
+                ka = at.get(round(x, 9))
+                if ka is None or r1.interval[ka] != r2.interval[kb]:
+                    continue
+                A = dict(zip(sp.to_ints(r1.live[ka]), r1.post[ka]))
+                B = dict(zip(sp.to_ints(r2.live[kb]), r2.post[kb]))
+                e = max(abs(A.get(s, 0) - B.get(s, 0)) for s in set(A) | set(B))
+                assert e < 1e-6, (name, seed, prune, e)
 
 
 if __name__ == '__main__':

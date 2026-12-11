@@ -623,6 +623,26 @@ class SoftRunner(_Runner):
                 c[e[0]] = e[3]
         return c
 
+    def _end_table(self):
+        """The called ends for the readout (design 9.4): (position cM, pairs that change, and
+        for one pair alone the side its sharing is lower on, -1 left / 1 right, else 0) of
+        every point breakpoint."""
+        tr, sp = self.track, self.sp
+        c = np.asarray(tr.codes, np.int64)
+        out = []
+        for t in range(c.shape[0] - 1):
+            if int(tr.kind[t]) != POINT:
+                continue
+            ch = np.flatnonzero((c[t] != c[t + 1]) & (c[t] >= 0) & (c[t + 1] >= 0))
+            low = 0
+            if ch.size == 1:
+                p = int(ch[0])
+                k = int(sp.pair_kind[p])
+                d = n_shared(k, c[t + 1, p]) - n_shared(k, c[t, p])
+                low = -1 if d > 0 else (1 if d < 0 else 0)
+            out.append((float(tr.lo[t]), int(ch.size), low))
+        return out
+
     def _lse(self, p, side):
         """The switch end of pair p that needs the label switch of its person on `side`."""
         return -2 - (p * self._nob + self._pab[p][side])
@@ -1174,7 +1194,8 @@ class SoftRunner(_Runner):
                     soft=dict(model=self.model.as_dict(), root_site=int(k0),
                               root_patterns=len(kR), max_patterns=int(self.max_patterns),
                               unique_states=int(sum(x.shape[0] for x in live)),
-                              lazy_u_passes=int(self.lazy_u_passes), edit_mass=kinds))
+                              lazy_u_passes=int(self.lazy_u_passes), edit_mass=kinds,
+                              ends=self._end_table()))
         if self.restarts:
             diag['log_z_pieces'] = True
         res = ChainResult(float(log_z), self.pos, self.itv, live, post, orient, diag, lzc,

@@ -662,12 +662,6 @@ def test_readout_mixing():
     assert np.allclose(W0[0], [0, 1, 0]) and np.allclose(W0[1], [1, 0, 0])
 
 
-if __name__ == '__main__':
-    for name, fn in list(globals().items()):
-        if name.startswith('test_') and callable(fn):
-            fn()
-            print(name, 'ok')
-
 
 def test_exact_segments_match_strict():
     """Design 10: on exact segments every strict path has, at a breakpoint where k pairs
@@ -753,3 +747,38 @@ def test_phased_truncation():
         assert res.log_z > r0.log_z + 1e-6 or r0.diagnostics['restarts'] > 0, (name, seed)
         n += 1
     assert n >= 1
+
+
+def test_readout_truncation_mixing():
+    """Design 9.4: with T in the model, a SNP on the lower side of a called end one pair sees
+    alone, at distance d < m, takes s (m - d) from the far side besides the core's weight;
+    nothing for an end several pairs see."""
+    from types import SimpleNamespace
+    from falconer.fam_impute.transmission import chrom_weights
+    pos = np.array([0.0, 10.0, 10.0, 20.0, 20.0, 30.0])
+    itv = np.array([0, 0, 1, 1, 2, 2])
+    cfg = [(np.array([k]), np.array([1.0])) for k in (0, 0, 1, 1, 2, 2)]
+    rho, sw, m = 3000.0, 3.3, 4.0
+    model = dict(rho=rho, reach_cm=0.3, edits='SFGTU', switch_rate=sw, min_cm=m)
+    # end at 10: one pair, sharing falls (lower side right); end at 20: two pairs
+    ct = SimpleNamespace(status='ok', configs=cfg, keys=['a', 'b', 'c'], pos=pos, interval=itv,
+                         interval_start=np.array([0.0, 0, 10, 10, 20, 20]),
+                         interval_end=np.array([10.0, 10, 20, 20, 30, 30]), side_coded=[],
+                         label_post={},
+                         diagnostics=dict(soft=dict(model=model,
+                                                    ends=[(10.0, 1, 1), (20.0, 2, 0)])))
+    x = np.array([11.0, 10.1, 9.0, 21.0])
+    W = chrom_weights(ct, x)[0].toarray()
+    wt = 2 * sw * (m - 1.0) / 100
+    assert np.allclose(W[0], [wt, 1 - wt, 0])
+    wc = 0.5 * np.exp(-rho * 0.1 / 100) + 2 * sw * (m - 0.1) / 100
+    assert np.allclose(W[1], [wc, 1 - wc, 0])
+    assert np.allclose(W[2], [1, 0, 0])              # the upper side: no truncation weight
+    assert np.allclose(W[3], [0, 0, 1])              # two pairs see the end at 20
+
+
+if __name__ == '__main__':
+    for name, fn in list(globals().items()):
+        if name.startswith('test_') and callable(fn):
+            fn()
+            print(name, 'ok')

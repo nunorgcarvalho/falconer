@@ -512,7 +512,10 @@ def chrom_weights(ct, snp_cm, mix=None):
             intervals takes weight (1/2) exp(-rho d) from the site on the far side (design
             `J3_soft_evidence_design.md` section 6, point 5), up to the model's reach.  None
             (default): rho of the trace's soft model when it ran with one, else no mixing;
-            False: no mixing."""
+            False: no mixing.  With truncations (edit T) in the model, a called end that one
+            pair sees alone also gives a SNP on its lower side, at distance d below the
+            caller's minimum length m, the weight s (m - d) of the far side (s the two
+            people's switch rates summed: the chance the true end lies beyond d; design 9.4)."""
     x = np.asarray(snp_cm, dtype=np.float64)
     m = x.size
     nk = len(ct.keys)
@@ -568,6 +571,30 @@ def chrom_weights(ct, snp_cm, mix=None):
         kl[sel[okl]] = s1[q[okl] - 1]
         wr[sel[okr]] = 0.5 * np.exp(-rho * dr[okr] / 100.0)
         kr[sel[okr]] = s0[q[okr] + 1]
+        model = soft.get('model', {})
+        ends = soft.get('ends') or []
+        if 'T' in str(model.get('edits', '')) and ends:
+            s_ = 2.0 * float(model.get('switch_rate', 0.0))
+            mm = float(model.get('min_cm', 0.0))
+            ex = np.array([e[0] for e in ends])
+            elow = np.array([e[2] if e[1] == 1 else 0 for e in ends])
+
+            def low_at(xb):
+                """The lower side of the lone called end at xb (0: none)."""
+                i = np.clip(np.searchsorted(ex, xb), 0, ex.size - 1)
+                return np.where(np.abs(ex[i] - xb) < 1e-9, elow[i], 0)
+
+            # left boundary a[q], lower side right (the SNP's side): weight from the left
+            tl = abut_l[q] & (low_at(a[q]) == 1) & (dl < mm)
+            wl[sel[tl]] += s_ * (mm - dl[tl]) / 100.0
+            kl[sel[tl]] = s1[q[tl] - 1]
+            tr_ = abut_r[q] & (low_at(b[q]) == -1) & (dr < mm)
+            wr[sel[tr_]] += s_ * (mm - dr[tr_]) / 100.0
+            kr[sel[tr_]] = s0[q[tr_] + 1]
+            tot = wl + wr
+            big = tot > 1.0
+            wl[big] /= tot[big]
+            wr[big] /= tot[big]
     rows, cols, vals = [], [], []
     site = [None] * K
     for k in range(K):

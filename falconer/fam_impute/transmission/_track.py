@@ -51,6 +51,7 @@ from dataclasses import dataclass
 import numpy as np
 
 __all__ = ['Track', 'build_track', 'unconstrained_mask', 'RegionMask', 'read_region_mask',
+           'mask_calls',
            'POINT', 'WINDOW', 'RESTART', 'MASKED']
 
 POINT, WINDOW, RESTART, MASKED = 0, 1, 2, 3
@@ -121,12 +122,39 @@ class RegionMask:
         return (i >= 0) & (x <= hi[ii])
 
 
+def mask_calls(table, mask):
+    """The rows of a segments table (dict of arrays with 'chrom', and 'start_bp'/'end_bp' or
+    'start_cm'/'end_cm'; the id1/id2 table a `SegmentIndex` is built from) whose midpoint does
+    not lie in a region of `mask` (a `RegionMask`): the pipeline's rule for the mask.  With bp
+    columns and bp bounds in the mask the midpoint is physical (BED-style regions, [start,
+    end)), which also drops calls in regions with no genetic length (gaps of the map); else
+    it is the cM midpoint.  Returns (table, number of rows dropped)."""
+    ch = np.asarray(table['chrom']).astype(str)
+    keep = np.ones(ch.size, bool)
+    use_bp = 'start_bp' in table and 'end_bp' in table and bool(mask.bp)
+    if use_bp:
+        mid = 0.5 * (np.asarray(table['start_bp'], float) + np.asarray(table['end_bp'], float))
+    else:
+        mid = 0.5 * (np.asarray(table['start_cm'], float) + np.asarray(table['end_cm'], float))
+    for c in np.unique(ch).tolist():
+        sel = np.flatnonzero(ch == c)
+        if use_bp:
+            for a, b in mask.bp.get(_chrom_key(c), []):
+                keep[sel[(mid[sel] >= a) & (mid[sel] < b)]] = False
+        else:
+            keep[sel[mask.contains(c, mid[sel])]] = False
+    out = {k: (np.asarray(v)[keep] if np.ndim(v) and len(v) == ch.size else v)
+           for k, v in table.items()}
+    return out, int((~keep).sum())
+
+
 def read_region_mask(path):
     """A `RegionMask` from a BED-like text file: lines starting with '#' are comments; then
     either a header line naming the columns or none.  With a header, the columns are found by
     name: the chromosome ('chrom', 'chr', '#chrom'), the cM bounds (names with 'cm' and
     'start' or 'end'), the bp bounds (the other 'start' and 'end' columns).  Without one, the
-    columns are chromosome, start bp, end bp, start cM, end cM.  Whitespace or tab separated."""
+    columns are chromosome, start bp, end bp, start cM, end cM.  Whitespace or tab separated;
+    further columns are ignored."""
     rows, header = [], None
     with open(path) as f:
         for line in f:
@@ -135,9 +163,13 @@ def read_region_mask(path):
                 continue
             parts = t.split()
             if t.startswith('#'):
+                # a comment naming the columns ('# Columns: chr start_bp ...'): the last one
+                # before the data, labels ending in ':' left out
                 low = [x.lstrip('#').lower() for x in parts]
-                if header is None and not rows and any('cm' in x for x in low) and \
-                        any(x in ('chrom', 'chr', 'chromosome') for x in low):
+                low = [x for x in low if x and not x.endswith(':')]
+                if not rows and any(x in ('chrom', 'chr', 'chromosome') for x in low) and \
+                        any('cm' in x and 'start' in x for x in low) and \
+                        any('cm' in x and 'end' in x for x in low):
                     header = low
                 continue
             if header is None and not rows:
@@ -379,7 +411,7 @@ def _codes_for_pair(kind, s, e, ha, hb, ty, mids):
 
 
 def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2, edge_cm=1e-3,
-                unconstrained=None, masked_regions=None):
+                unconstrained=None, masked_regions=None, mask_midpoint=True):
     """The `Track` of a chromosome (module notes).
 
     sp        `StateSpace` of the window (its observed people and pair order)
@@ -395,12 +427,17 @@ def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2, edge_cm=1e
     masked_regions  regions where the calls are not observed (module notes): a `RegionMask`,
               {chrom: [(lo, hi)]} or [(lo, hi)] in cM; segment ends inside them (or on their
               edges) are no breakpoints, and each region between intervals is a MASKED
-              transition.  Raises ValueError when the whole chromosome is masked"""
+              transition.  Raises ValueError when the whole chromosome is masked
+    mask_midpoint  with `masked_regions`: drop a segment whose midpoint lies in a masked region
+              (the pipeline's rule for the mask, shared with pedImpute; it removes artifact
+              calls that reach past a region's edges) before clipping the others; False: clip
+              only"""
     chrom = str(chrom)
     L = float(length)
     cc = np.flatnonzero(np.asarray(segments.chroms).astype(str) == chrom)
     code = int(cc[0]) if cc.size else -1
     free = unconstrained_mask(sp, ids, unconstrained)
+    mreg = region_spans(masked_regions, chrom, L, edge_cm)
     per = []
     for p in range(sp.n_pairs):
         a, b = int(sp.pair_a[p]), int(sp.pair_b[p])
@@ -414,6 +451,9 @@ def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2, edge_cm=1e
         s = np.where(s < edge_cm, 0.0, s)
         e = np.where(e > L - edge_cm, L, e)
         ok = e > s
+        if mask_midpoint and mreg:
+            ok &= ~_inside(mreg, 0.5 * (np.asarray(ps.start[m], float) +
+                                        np.asarray(ps.end[m], float)))
         if not ok.any():
             continue
         sl = segments._slice(str(ids[a]), str(ids[b]))
@@ -422,7 +462,6 @@ def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2, edge_cm=1e
             ty = segments._t[sl[0]:sl[1]][m].astype(np.int64)
         per.append((p, s[ok], e[ok], ps.hap_x[m][ok].astype(np.int64),
                     ps.hap_y[m][ok].astype(np.int64), ty[ok]))
-    mreg = region_spans(masked_regions, chrom, L, edge_cm)
     t0 = mreg[0][1] if mreg and mreg[0][0] <= 0.0 else 0.0          # the track's ends
     t1 = mreg[-1][0] if mreg and mreg[-1][1] >= L else L
     if t1 <= t0:
@@ -492,10 +531,11 @@ def unconstrained_mask(sp, ids, unconstrained):
                      for p in range(sp.n_pairs)], bool)
 
 
-def people_with_segments(sp, ids, segments, chrom, masked_regions=None, length=None):
+def people_with_segments(sp, ids, segments, chrom, masked_regions=None, length=None,
+                         mask_midpoint=True):
     """(n_O,) bool: observed people with a segment on `chrom` with another observed person
     (with `masked_regions`, and the chromosome's `length`: a segment that lies wholly inside
-    masked regions does not count)."""
+    masked regions, or with `mask_midpoint` whose midpoint does, does not count)."""
     chrom = str(chrom)
     cc = np.flatnonzero(np.asarray(segments.chroms).astype(str) == chrom)
     out = np.zeros(len(ids), bool)
@@ -517,6 +557,8 @@ def people_with_segments(sp, ids, segments, chrom, masked_regions=None, length=N
             ii = np.clip(i, 0, lo.size - 1)
             hi = np.array([y for _, y in mreg])
             whole = (i >= 0) & (e <= hi[ii])
+            if mask_midpoint:
+                whole |= _inside(mreg, 0.5 * (s + e))
             if whole.all():
                 continue
         out[a] = out[b] = True

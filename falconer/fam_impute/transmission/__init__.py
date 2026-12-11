@@ -62,7 +62,7 @@ from ._window import couple_window, ShapeCache  # noqa: F401
 from ._maps import PiecewiseMap, SexMaps, LabelModel  # noqa: F401,E402
 from ._states import StateSpace, LimitExceeded  # noqa: F401,E402
 from ._track import (Track, build_track, POINT, WINDOW, MASKED, RegionMask,  # noqa: F401,E402
-                     read_region_mask)
+                     read_region_mask, mask_calls)
 from ._chain import (ChainOptions, ChainSpec, ChainResult, ChainError, run_chain,  # noqa: F401,E402
                      prepare_track, Prepared)
 from ._trace import (ChromTrace, CoupleTrace, trace_pedigree, trace_window,  # noqa: F401,E402

@@ -263,7 +263,7 @@ def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unorient
 
 def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constant_prior=None,
                    opts=None, tol_cm=0.0, kmax=2, edge_cm=1e-3, unconstrained=None,
-                   masked_regions=None, min_weight=1e-9, configs=True, lazy=False, config_links=False,
+                   masked_regions=None, mask_midpoint=True, min_weight=1e-9, configs=True, lazy=False, config_links=False,
                    lumped=False):
     """Stage B on a compiled pedigree, per chromosome: {chrom: ChromTrace}.  No couple is
     assumed: the observed people are the compiled pedigree's genotyped ones and the targets
@@ -285,6 +285,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                `J3_soft_evidence_design.md` section 11): the same mask as the caller's
                pipeline.  A chromosome masked wholly is 'failed'.  The masked spans are in the
                diagnostics ('masked_regions'); the readout flags SNPs inside them
+    mask_midpoint  drop segments whose midpoint lies in a masked region (`build_track`)
     min_weight configurations below it are left out of the map (mass in the diagnostics)
     lazy       links (TM-2c) only where the observation needs them, dormant values lumped
                with off (`StateSpace`); default False, the exact link model
@@ -309,7 +310,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         t0 = time.time()
         L = maps.length(ch)
         shares = people_with_segments(StateSpace(cp), ids_obs, segments, ch,
-                                      masked_regions, L)
+                                      masked_regions, L, mask_midpoint)
         fixed, own = {}, []
         for j, v in enumerate(cp.observed.tolist()):
             b = cp.label_bit.get(v)
@@ -330,7 +331,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         try:
             tr = build_track(sp, ids_obs, segments, ch, L, tol_cm=tol_cm, kmax=kmax,
                              edge_cm=edge_cm, unconstrained=unconstrained,
-                             masked_regions=masked_regions)
+                             masked_regions=masked_regions, mask_midpoint=mask_midpoint)
             prep = prepare_track(spec, tr, opts)
             try:
                 if lumped == 'always':

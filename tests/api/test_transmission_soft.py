@@ -100,7 +100,8 @@ class Ref:
         ch = cb != ca
         k = self.kind[p]
         x = self.x[t]
-        sw = math.sqrt(M.rho / 4)
+        sw = math.sqrt(M.rho / 8)
+        sl = lambda d: 1 + M.rho * d / 100
         fw = math.sqrt(M.false_rate * M.false_mu * math.exp(M.false_mu * M.min_cm / 100))
         gw = math.sqrt(M.gap_rate * M.gap_nu) / M.s_end
         tr_ = M.min_cm + 3 * M.trunc_tail_cm
@@ -128,7 +129,7 @@ class Ref:
                 t2 = self.nbp(t, p)
                 if 'S' in M.edits and t2 is not None and self.x[t2] - x <= M.reach_cm and \
                         b == c[t2 + 1, p]:
-                    out.append(((p, 'Sa', t2, b), sw, False, -1))
+                    out.append(((p, 'Sa', t2, b), sw * sl(self.x[t2] - x), False, -1))
                 if 'T' in M.edits and t2 is not None and self.x[t2] - x <= tr_ and \
                         b == c[t2 + 1, p] and b >= 0 and n_shared(k, b) > n_shared(k, cb):
                     out.append(((p, 'Ta', t2, b), self.tg(self.x[t2] - x), False, -1))
@@ -153,7 +154,7 @@ class Ref:
             if b == code and self.host_ahead(t, anc):
                 out.append((edit, 1.0, False, -1))
             if b == cb:
-                out.append((None, sw, False, -1))
+                out.append((None, sw * sl(x - self.x[anc]), False, -1))
             return out
         if kd == 'Tp':
             if ch or x - self.x[anc] > tr_:
@@ -185,12 +186,13 @@ class Ref:
             per.append(o)
         res = {}
         for combo in itertools.product(*per):
-            if event and not any(h for _, _, h, _ in combo):
+            nh = sum(1 for _, _, h, _ in combo if h)
+            if event and not nh:
                 continue
             edits = [e for e, _, _, _ in combo if e is not None]
             if sum(1 for e in edits if e[1] in ('F', 'G', 'U', 'U2')) > self.M.max_islands:
                 continue
-            f = float(np.prod([f for _, f, _, _ in combo]))
+            f = float(np.prod([f for _, f, _, _ in combo])) * (self.M.rho / 4) ** max(0, nh - 1)
             sw = tuple(sorted(se for _, _, _, se in combo if se >= 0))
             tk = toks
             if sw:
@@ -423,7 +425,8 @@ def _cases():
 # ---- tests ----------------------------------------------------------------------------------
 
 def test_no_edits_is_strict():
-    """SoftModel(edits='') runs the strict chain: the same posteriors and log Z."""
+    """SoftModel(edits='') runs the strict chain: the same posteriors, and log Z up to the
+    witnesses' factor rho/4 for each pair beyond the first that changes at a breakpoint."""
     for name, seed, spec, pts, rng in _cases():
         tr = tc.track_from_path(spec.sp, pts, L)
         r1 = run_chain(spec, tr, ChainOptions(prune=0.0, knot_cm=20.0))
@@ -437,7 +440,10 @@ def test_no_edits_is_strict():
             A = dict(zip(sp.to_ints(r1.live[ka]), r1.post[ka]))
             B = dict(zip(sp.to_ints(r2.live[kb]), r2.post[kb]))
             assert max(abs(A.get(s, 0) - B.get(s, 0)) for s in set(A) | set(B)) < 1e-12
-        assert abs(r1.log_z - r2.log_z) < 1e-9 * max(1, abs(r1.log_z)), (name, seed)
+        c = tr.codes.astype(int)
+        k = ((c[:-1] != c[1:]) & (c[:-1] >= 0)).sum(axis=1)
+        dz = np.maximum(k - 1, 0).sum() * math.log(SoftModel().rho / 4)
+        assert abs(r1.log_z + dz - r2.log_z) < 1e-9 * max(1, abs(r2.log_z)), (name, seed)
 
 
 def test_reference():
@@ -499,8 +505,8 @@ def test_root_independent():
 
 def test_switch_charges():
     """Design 9.1: switch ends at one breakpoint go greedily to the person in most of them,
-    each person paying s once and getting a token; a live token makes that person's pairs
-    free; uncoupled, each pays the two people's rates."""
+    each person paying s for the first and rho/4 for each further pair and getting a token;
+    a live token makes that person's pairs witnesses (design 10); uncoupled, each pays the two people's rates."""
     name, seed, spec, pts, rng = next(iter(_cases()))          # three sibs: pairs 01, 02, 12
     tr = noisy_track(spec.sp, pts, rng)
     sp = spec.sp
@@ -514,11 +520,15 @@ def test_switch_charges():
     a, b, c = p01[0], p02[0], p12[0]
     i = (who[a] & who[b]).pop()                      # the person in both
     f, tk = R._switch(5, (a, b), ())
-    assert f == M.switch_rate and tk == ((-1, 'W', 5, i),)
+    assert abs(f - M.switch_rate * M.rho / 4) < 1e-9 and tk == ((-1, 'W', 5, i),)
     f, tk = R._switch(5, (a, b, c), ())
-    assert abs(f - M.switch_rate ** 2) < 1e-12 and len(tk) == 2
-    f, tk2 = R._switch(6, (a,), ((-1, 'W', 5, i),))
-    assert f == 1.0 and tk2 == ((-1, 'W', 5, i),)
+    assert abs(f - M.switch_rate ** 2 * M.rho / 4) < 1e-9 and len(tk) == 2
+    f, tk2 = R._switch(6, (a,), ((-1, 'W', 6, i),))
+    assert abs(f - M.rho / 4) < 1e-9 and tk2 == ((-1, 'W', 6, i),)
+    d = 0.01                                          # a witness shifted by d (cM)
+    r = M.rho * d / 100
+    assert abs(M.witness(d) - M.rho / 8 * (1 + r) * math.exp(-r)) < 1e-12 * M.witness(d)
+    assert abs(2 * M.witness(1e-9) - M.witness(0.0)) < 1e-6 * M.witness(0.0)   # two placements
     R.model = _m('SFGT', MEASURED, coupled=False)
     f, tk = R._switch(5, (a, b), ())
     assert abs(f - (2 * M.switch_rate) ** 2) < 1e-12 and tk == ()
@@ -628,3 +638,36 @@ if __name__ == '__main__':
         if name.startswith('test_') and callable(fn):
             fn()
             print(name, 'ok')
+
+
+def test_exact_segments_match_strict():
+    """Design 10: on exact segments every strict path has, at a breakpoint where k pairs
+    change, one host and k - 1 witnesses at distance 0, so with S (the witness edit) the soft
+    chain has the strict posterior, at any pruning level.  T and F are other explanations of a
+    breakpoint that one pair sees alone (a truncation, a false run), weighed against an event
+    by the model, so with them the posterior moves; it must still not depend on pruning."""
+    for name, seed, spec, pts, rng in _cases():
+        tr = tc.track_from_path(spec.sp, pts, L)
+        sp = spec.sp
+
+        def diff(ra, rb):
+            at = {round(x, 9): k for k, x in enumerate(ra.pos)}
+            e = 0.0
+            for kb, x in enumerate(rb.pos):
+                ka = at.get(round(x, 9))
+                if ka is None or ra.interval[ka] != rb.interval[kb]:
+                    continue
+                A = dict(zip(sp.to_ints(ra.live[ka]), ra.post[ka]))
+                B = dict(zip(sp.to_ints(rb.live[kb]), rb.post[kb]))
+                e = max(e, max(abs(A.get(s, 0) - B.get(s, 0)) for s in set(A) | set(B)))
+            return e
+
+        for mn, M in [('S', _m('S', MEASURED)), ('S default', SoftModel(edits='S')),
+                      ('SFGTU', _m('SFGTU', MEASURED))]:
+            runs = {}
+            for prune in (1e-6, 1e-12):
+                r1 = run_chain(spec, tr, ChainOptions(prune=prune, knot_cm=20.0))
+                runs[prune] = run_chain(spec, tr, ChainOptions(prune=prune, knot_cm=20.0, soft=M))
+                if 'T' not in mn and 'F' not in mn:
+                    assert diff(r1, runs[prune]) < 1e-9, (name, seed, prune, mn)
+            assert diff(runs[1e-6], runs[1e-12]) < 1e-5, (name, seed, mn)

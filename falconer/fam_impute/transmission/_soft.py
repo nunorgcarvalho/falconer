@@ -187,8 +187,25 @@ class SoftModel:
 
     @property
     def sw(self):
-        """S's factor at its opening and at its closing."""
-        return math.sqrt(self.rho / 4.0)
+        """S's factor at each end besides the length term: the square root of rho/8."""
+        return math.sqrt(self.rho / 8.0)
+
+    def s_len(self, d_cm):
+        """S's length term 1 + rho d, at the end where the shift's length is known."""
+        return 1.0 + self.rho * d_cm / 100.0
+
+    @property
+    def w0(self):
+        """A witness of an event at the same breakpoint (distance 0): rho/4 (design 10)."""
+        return self.rho / 4.0
+
+    def witness(self, d_cm):
+        """A witness shifted by d (cM) from its event: (rho/8)(1 + rho d) e^{-rho d}; rho/4
+        at d = 0 (design 10)."""
+        if d_cm <= 0.0:
+            return self.w0
+        r = self.rho * d_cm / 100.0
+        return self.rho / 8.0 * (1.0 + r) * math.exp(-r)
 
     @property
     def fw(self):
@@ -343,7 +360,7 @@ class _Pattern:
     coup     (switch-end pairs, tokens) -> (charge, new tokens): the switch charges"""
 
     __slots__ = ('before', 'fixed', 'open', 'open_tabs', 'base', 'multi', 'noevent', '_ev',
-                 'max_islands', 'tokens', 'coup')
+                 'max_islands', 'tokens', 'coup', 'w0')
 
     def event_combos(self, row):
         """[(new pattern, factor)] of an event whose candidate has codes `row` on the open
@@ -359,27 +376,31 @@ class _Pattern:
                 self._ev[key] = []
                 return []
             lists.append(lst)
-        out = _combine(self.base, lists, True, self.max_islands, self.tokens, self.coup)
+        out = _combine(self.base, lists, True, self.max_islands, self.tokens, self.coup, self.w0)
         self._ev[key] = out
         return out
 
 
-def _combine(base, lists, need_host, max_islands, tokens=(), coup=None):
+def _combine(base, lists, need_host, max_islands, tokens=(), coup=None, w=1.0):
     """[(pattern, factor)] from the fixed outcomes `base` and one choice per option list; the
-    switch ends of the choice are charged by `coup` (with the live `tokens`)."""
+    switch ends of the choice are charged by `coup` (with the live `tokens`).  Of the pairs that
+    follow the event, one is its host and each other is a witness at distance 0 with factor `w`
+    (design 10)."""
     edits0, f0, h0, sw0 = base
     acc = {}
     for combo in itertools.product(*lists) if lists else [()]:
-        f, h, ed, sw = f0, h0, list(edits0), list(sw0)
+        f, h, ed, sw = f0, int(h0), list(edits0), list(sw0)
         for e, fe, he, se in combo:
             f *= fe
-            h = h or he
+            h += he
             if e is not None:
                 ed.append(e)
             if se >= 0:
                 sw.append(se)
         if need_host and not h:
             continue
+        if h > 1:
+            f *= w ** (h - 1)
         if sum(1 for e in ed if e[1] in _ISLAND) > max_islands:
             continue
         toks = tokens
@@ -594,7 +615,8 @@ class SoftRunner(_Runner):
                         b = g.after(t2, p, d)
                         dd = g.dist(t, t2)
                         if 'S' in M.edits and dd <= M.reach_cm:
-                            tb.setdefault(b, []).append(((p, 'Sa', t2, b), M.sw, False, -1))
+                            tb.setdefault(b, []).append(((p, 'Sa', t2, b), M.sw * M.s_len(dd), False,
+                                                         -1))
                         if 'T' in M.edits and dd <= M.t_reach_cm and b >= 0 and \
                                 n_shared(kind, b) > n_shared(kind, cb):
                             tb.setdefault(b, []).append(((p, 'Ta', t2, b), M.tg(dd), False,
@@ -629,7 +651,7 @@ class SoftRunner(_Runner):
         if kind == 'Sp':
             if changed or g.dist(t, anchor) > M.reach_cm:
                 return None
-            tb = {cb: [(None, M.sw, False, -1)]}
+            tb = {cb: [(None, M.sw * M.s_len(g.dist(t, anchor)), False, -1)]}
             if self._host_ahead(t, anchor, d):
                 tb[code] = [(e, 1.0, False, -1)]
             return tb
@@ -652,9 +674,11 @@ class SoftRunner(_Runner):
 
     def _switch(self, t, sw, tokens):
         """The switch charge of the T and G edits whose switch ends (pairs `sw`) are at
-        transition t, given the live `tokens`, and the tokens after it (design 9.1).  Coupled:
-        a pair with a person whose token is live is free; the others go greedily to the person
-        in most of them (ties by index), who pays `switch_rate` once and gets a token.
+        transition t, given the live `tokens`, and the tokens after it (design 9.1 and 10).
+        Coupled: a pair with a person whose token is live is a witness of that switch (the
+        witness factor at its distance); the others go greedily to the person in most of them
+        (ties by index), who pays `switch_rate` for the first and rho/4 for each further one,
+        and gets a token.
         Uncoupled: each pays the two people's rates."""
         M = self.model
         if not M.coupled:
@@ -663,17 +687,25 @@ class SoftRunner(_Runner):
         r = self._scache.get(ck)
         if r is not None:
             return r
-        sp = self.sp
-        free = {e[3] for e in tokens}
-        rest = [p for p in sw if int(sp.pair_a[p]) not in free and int(sp.pair_b[p]) not in free]
-        charge, new = 1.0, []
+        sp, g = self.sp, self.geo
+        wit = {}                              # person -> witness factor of its nearest token
+        for e in tokens:
+            wit[e[3]] = max(wit.get(e[3], 0.0), M.witness(g.dist(t, e[2])))
+        charge, new, rest = 1.0, [], []
+        for p in sw:
+            w = max(wit.get(int(sp.pair_a[p]), 0.0), wit.get(int(sp.pair_b[p]), 0.0))
+            if w > 0.0:
+                charge *= w
+            else:
+                rest.append(p)
         while rest:
             cnt = {}
             for p in rest:
                 for i in (int(sp.pair_a[p]), int(sp.pair_b[p])):
                     cnt[i] = cnt.get(i, 0) + 1
             i = min(cnt, key=lambda q: (-cnt[q], q))
-            charge *= M.switch_rate
+            # the first pair pays the switch, the others are its witnesses at distance 0
+            charge *= M.switch_rate * M.w0 ** (cnt[i] - 1)
             new.append((-1, 'W', int(t), i))
             rest = [p for p in rest if i not in (int(sp.pair_a[p]), int(sp.pair_b[p]))]
         r = (charge, tuple(sorted(tokens + tuple(new))))
@@ -702,7 +734,7 @@ class SoftRunner(_Runner):
         P = _Pattern()
         P.before = np.asarray(before, np.int8)
         fixed = np.full(before.size, -1, np.int8)
-        ed, f0, h0, sw0 = [], 1.0, False, []
+        ed, f0, h0, sw0 = [], 1.0, 0, []
         multi, opn, otabs = [], [], []
         ne_ok = True
         ne_lists = []
@@ -720,7 +752,7 @@ class SoftRunner(_Runner):
                     if se >= 0:
                         sw0.append(se)
                     f0 *= f
-                    h0 = h0 or h
+                    h0 += h
                 else:
                     multi.append(lst)
                 if b != a:
@@ -741,7 +773,8 @@ class SoftRunner(_Runner):
         P.max_islands = int(self.model.max_islands)
         P.tokens = toks
         P.coup = lambda sw, tk, t=t: self._switch(t, sw, tk)
-        P.noevent = _combine((tuple(ed), f0, False, tuple(sw0)), multi + ne_lists, False,
+        P.w0 = self.model.w0
+        P.noevent = _combine((tuple(ed), f0, 0, tuple(sw0)), multi + ne_lists, False,
                              P.max_islands, toks, P.coup) if ne_ok else []
         P._ev = {}
         self._pcache[ck] = P

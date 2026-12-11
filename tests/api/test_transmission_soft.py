@@ -89,7 +89,7 @@ class Ref:
 
     def tg(self, d):
         M = self.M
-        return math.sqrt(M.trunc_rate) * math.exp(-max(0.0, d - M.min_cm) / M.trunc_tail_cm)
+        return math.exp(-max(0.0, d - M.min_cm) / M.trunc_tail_cm)
 
     def options(self, t, p, edit, a, b, allow_u):
         """[(new edit or None, factor, host)] of pair p (edited code a before, b after)."""
@@ -102,82 +102,81 @@ class Ref:
         x = self.x[t]
         sw = math.sqrt(M.rho / 4)
         fw = math.sqrt(M.false_rate * M.false_mu * math.exp(M.false_mu * M.min_cm / 100))
-        gw = math.sqrt(M.gap_rate * M.gap_nu)
-        tw = math.sqrt(M.trunc_rate)
+        gw = math.sqrt(M.gap_rate * M.gap_nu) / M.s_end
         tr_ = M.min_cm + 3 * M.trunc_tail_cm
         out = []
         if edit is None:
             if ch:
                 if b == ca:
-                    out.append((None, 1.0, True))
+                    out.append((None, 1.0, True, -1))
                 if b == cb:
                     if 'S' in M.edits and self.host_ahead(t, t):
-                        out.append(((p, 'Sp', t, cb), sw, False))
+                        out.append(((p, 'Sp', t, cb), sw, False, -1))
                     if 'T' in M.edits and ca >= 0 and n_shared(k, cb) > n_shared(k, ca) and \
                             self.host_ahead(t, t, tr_):
-                        out.append(((p, 'Tp', t, cb), tw, False))
+                        out.append(((p, 'Tp', t, cb), 1.0, False, p))
                     t2 = self.nbp(t, p)
                     if t2 is not None and c[t2 + 1, p] == cb:
                         if 'F' in M.edits and ca in plus_one(k, cb):
-                            out.append(((p, 'F', t2, cb), fw, False))
+                            out.append(((p, 'F', t2, cb), fw, False, -1))
                         if 'G' in M.edits and cb in plus_one(k, ca) and \
                                 self.x[t2] - x <= M.gap_max_cm:
-                            out.append(((p, 'G', t2, cb), gw, False))
+                            out.append(((p, 'G', t2, cb), gw, False, p))
             else:
                 if b == cb:
-                    out.append((None, 1.0, False))
+                    out.append((None, 1.0, False, -1))
                 t2 = self.nbp(t, p)
                 if 'S' in M.edits and t2 is not None and self.x[t2] - x <= M.reach_cm and \
                         b == c[t2 + 1, p]:
-                    out.append(((p, 'Sa', t2, b), sw, False))
+                    out.append(((p, 'Sa', t2, b), sw, False, -1))
                 if 'T' in M.edits and t2 is not None and self.x[t2] - x <= tr_ and \
                         b == c[t2 + 1, p] and b >= 0 and n_shared(k, b) > n_shared(k, cb):
-                    out.append(((p, 'Ta', t2, b), self.tg(self.x[t2] - x), False))
+                    out.append(((p, 'Ta', t2, b), self.tg(self.x[t2] - x), False, -1))
                 if allow_u and b in plus_one(k, cb):
                     if M.q2 is not None and cb != 0:
-                        out.append(((p, 'U2', t, b), M.q2, False))
+                        out.append(((p, 'U2', t, b), M.q2, False, -1))
                     else:
-                        out.append(((p, 'U', t, b), 1.0, False))
+                        out.append(((p, 'U', t, b), 1.0, False, -1))
             return out
         _, kd, anc, code = edit
         if kd in ('Sa', 'Ta', 'F', 'G'):
             if anc == t:
                 if b == code:
-                    out.append((None, {'Sa': sw, 'Ta': tw, 'F': fw, 'G': gw}[kd], False))
+                    out.append((None, {'Sa': sw, 'Ta': 1.0, 'F': fw, 'G': gw}[kd], False,
+                                {'Ta': p, 'G': p}.get(kd, -1)))
             elif not ch and b == code:
-                out.append((edit, 1.0, False))
+                out.append((edit, 1.0, False, -1))
             return out
         if kd == 'Sp':
             if ch or x - self.x[anc] > M.reach_cm:
                 return out
             if b == code and self.host_ahead(t, anc):
-                out.append((edit, 1.0, False))
+                out.append((edit, 1.0, False, -1))
             if b == cb:
-                out.append((None, sw, False))
+                out.append((None, sw, False, -1))
             return out
         if kd == 'Tp':
             if ch or x - self.x[anc] > tr_:
                 return out
             if b == code and self.host_ahead(t, anc, tr_):
-                out.append((edit, 1.0, False))
+                out.append((edit, 1.0, False, -1))
             if b == cb:
-                out.append((None, self.tg(x - self.x[anc]), False))
+                out.append((None, self.tg(x - self.x[anc]), False, -1))
             return out
         if ch:
             return out
         lm = (x - self.x[anc]) / 100
         if b == code and x - self.x[anc] <= M.min_cm + 400.0 / M.kappa:
-            out.append((edit, 1.0, False))
+            out.append((edit, 1.0, False, -1))
         if b == cb:
             u = 1.0 if lm <= M.min_cm / 100 else M.u_pi0 * math.exp(-M.kappa * (lm - M.min_cm / 100))
-            out.append((None, u if kd == 'U' else 1.0, False))
+            out.append((None, u if kd == 'U' else 1.0, False, -1))
         return out
 
     def outcomes(self, t, key, row, event, allow_u):
-        ed = {e[0]: e for e in key}
-        a = self.c[t].copy()
-        for e in key:
-            a[e[0]] = e[3]
+        ed = {e[0]: e for e in key if e[0] >= 0}
+        toks = tuple(e for e in key if e[0] < 0 and abs(self.x[t] - self.x[e[2]]) <= self.M.reach_cm)
+        a = self.ecode(t, key)
         per = []
         for p in range(self.np_):
             o = self.options(t, p, ed.get(p), int(a[p]), int(row[p]), allow_u)
@@ -186,19 +185,26 @@ class Ref:
             per.append(o)
         res = {}
         for combo in itertools.product(*per):
-            if event and not any(h for _, _, h in combo):
+            if event and not any(h for _, _, h, _ in combo):
                 continue
-            edits = [e for e, _, _ in combo if e is not None]
+            edits = [e for e, _, _, _ in combo if e is not None]
             if sum(1 for e in edits if e[1] in ('F', 'G', 'U', 'U2')) > self.M.max_islands:
                 continue
-            nk = tuple(sorted(edits))
-            res[nk] = res.get(nk, 0.0) + float(np.prod([f for _, f, _ in combo]))
+            f = float(np.prod([f for _, f, _, _ in combo]))
+            sw = tuple(sorted(se for _, _, _, se in combo if se >= 0))
+            tk = toks
+            if sw:
+                c, tk = self.R._switch(t, sw, toks)
+                f *= c
+            nk = tuple(sorted(edits + list(tk)))
+            res[nk] = res.get(nk, 0.0) + f
         return res
 
     def ecode(self, j, key):
         e = self.c[j].copy()
         for x in key:
-            e[x[0]] = x[3]
+            if x[0] >= 0:
+                e[x[0]] = x[3]
         return e
 
     def hidden(self, k, key, a):
@@ -459,8 +465,12 @@ def test_reference():
     assert n >= 24 and lazy > 0 and nt >= 4, (n, lazy, nt)
 
 
-ROOT_MODELS = [(_m('SFG'), dict()),
-               (_m('SFGT', MEASURED, root_edits=3), dict(shift_sd=0.03, n_trunc=3))]
+# (model, noise, tolerance): coupled switch charges depend slightly on the direction (the
+# greedy attribution at one breakpoint sees the tokens of the side already filtered)
+ROOT_MODELS = [(_m('SFG'), dict(), 1e-8),
+               (_m('SFGT', MEASURED, root_edits=3, coupled=False), dict(shift_sd=0.03, n_trunc=3),
+                1e-8),
+               (_m('SFGT', MEASURED, root_edits=3), dict(shift_sd=0.03, n_trunc=3), 1e-3)]
 
 
 def test_root_independent():
@@ -468,7 +478,7 @@ def test_root_independent():
     the root is, among intervals at least 2W long (the root's site at their midpoint, where no
     shift is open)."""
     n = 0
-    for (name, seed, spec, pts, rng), (M, noise) in itertools.product(_cases(), ROOT_MODELS):
+    for (name, seed, spec, pts, rng), (M, noise, tol) in itertools.product(_cases(), ROOT_MODELS):
         tr = noisy_track(spec.sp, pts, np.random.default_rng(seed + 20), **noise)
         base = run_chain(spec, tr, ChainOptions(prune=0.0, knot_cm=20.0, soft=M, root=0))
         if base.diagnostics['restarts']:
@@ -482,9 +492,36 @@ def test_root_independent():
                 A = dict(zip(sp.to_ints(base.live[k]), base.post[k]))
                 B = dict(zip(sp.to_ints(res.live[k]), res.post[k]))
                 e = max(abs(A.get(s, 0) - B.get(s, 0)) for s in set(A) | set(B))
-                assert e < 1e-8, (name, seed, j, k, e)
-            assert abs(res.log_z - base.log_z) < 1e-8 * max(1, abs(base.log_z)), (name, seed, j)
-    assert n >= 8, n
+                assert e < tol, (name, seed, j, k, e)
+            assert abs(res.log_z - base.log_z) < tol * max(1, abs(base.log_z)), (name, seed, j)
+    assert n >= 12, n
+
+
+def test_switch_charges():
+    """Design 9.1: switch ends at one breakpoint go greedily to the person in most of them,
+    each person paying s once and getting a token; a live token makes that person's pairs
+    free; uncoupled, each pays the two people's rates."""
+    name, seed, spec, pts, rng = next(iter(_cases()))          # three sibs: pairs 01, 02, 12
+    tr = noisy_track(spec.sp, pts, rng)
+    sp = spec.sp
+    M = _m('SFGT', MEASURED)
+    from falconer.fam_impute.transmission._soft import SoftRunner
+    R = SoftRunner(spec, tr, ChainOptions(soft=M))
+    who = {p: {int(sp.pair_a[p]), int(sp.pair_b[p])} for p in range(sp.n_pairs)}
+    p01 = [p for p in who if len(who[p] & who[0]) == 1 and len(who[p] & who[1]) == 1]
+    p02 = [p for p in who if len(who[p] & who[0]) == 1 and len(who[p] & who[2]) == 1]
+    p12 = [p for p in who if len(who[p] & who[1]) == 1 and len(who[p] & who[2]) == 1]
+    a, b, c = p01[0], p02[0], p12[0]
+    i = (who[a] & who[b]).pop()                      # the person in both
+    f, tk = R._switch(5, (a, b), ())
+    assert f == M.switch_rate and tk == ((-1, 'W', 5, i),)
+    f, tk = R._switch(5, (a, b, c), ())
+    assert abs(f - M.switch_rate ** 2) < 1e-12 and len(tk) == 2
+    f, tk2 = R._switch(6, (a,), ((-1, 'W', 5, i),))
+    assert f == 1.0 and tk2 == ((-1, 'W', 5, i),)
+    R.model = _m('SFGT', MEASURED, coupled=False)
+    f, tk = R._switch(5, (a, b), ())
+    assert abs(f - (2 * M.switch_rate) ** 2) < 1e-12 and tk == ()
 
 
 def test_fewer_restarts_and_edits_reported():

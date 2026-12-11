@@ -1053,15 +1053,18 @@ def impossible_intervals(sp, track, max_steps=500_000, skip=None):
     return bad, steps
 
 
-def _beyond_one_pair(sp, track, bad, max_steps=500_000):
-    """(J,) bool: the intervals of `bad` that stay impossible with any one pair unconstrained
-    (no single-pair edit of the soft evidence can explain them), and the search steps."""
+def _beyond_one_person(sp, track, bad, max_steps=500_000):
+    """(J,) bool: the intervals of `bad` that stay impossible with all the pairs of any one
+    person unconstrained (no edits of one person's pairs, such as the truncations one phase
+    switch makes, can explain them; this covers any single pair's edit), and the search
+    steps."""
     out = bad.copy()
     steps = 0
+    people = np.unique(np.r_[sp.pair_a, sp.pair_b]).tolist()
     for j in np.flatnonzero(bad).tolist():
-        for q in np.flatnonzero(track.codes[j] >= 0).tolist():
+        for i in people:
             codes = track.codes[j].copy()
-            codes[q] = -1
+            codes[(sp.pair_a == i) | (sp.pair_b == i)] = -1
             P, st, stopped = sp.start(codes, cap=1, max_steps=max_steps)
             steps += int(st)
             if P.shape[0] or stopped is not None:
@@ -1205,14 +1208,14 @@ def run_chain(spec, track, opts=None, chain='exact', prepared=None):
                 p.steps = r.steps                # the abandoned run's steps stay charged
             kept = np.flatnonzero(~p.bad)        # the run's intervals in `track`
             # with soft evidence an interval no state matches as called may be explained by
-            # edits: the probe drops only those that no change of one pair's code explains (an
-            # edit changes one pair's code); the rest are dropped when a run proves them
-            # impossible
+            # edits: the probe drops only those that no change of one person's pair codes
+            # explains (one switch edits a person's pairs); the rest are dropped when a run
+            # proves them impossible
             if not p.probed:
                 p.probed = True
                 more, st = impossible_intervals(sp, track, ms, skip=p.bad)
                 if opts.soft is not None:
-                    more, st2 = _beyond_one_pair(sp, track, more, ms)
+                    more, st2 = _beyond_one_person(sp, track, more, ms)
                     st += st2
                 p.bad |= more
                 p.steps += st

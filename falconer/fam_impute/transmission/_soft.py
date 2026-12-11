@@ -88,8 +88,8 @@ approximations).
 
 **Restarts** happen only when no (state, pattern) survives a breakpoint: the data contradict
 the pedigree beyond the error model.  An interval no state matches as called is dropped up
-front only when no change of one pair's code explains it (`_chain._beyond_one_pair`, at the
-first failed run); otherwise only when the chain proves it impossible (a restart into it).  Merged windows (`tol_cm` > 0) are not supported: shifts replace them.
+front only when no change of one person's pair codes explains it (`_chain._beyond_one_person`,
+at the first failed run); otherwise only when the chain proves it impossible (a restart into it).  Merged windows (`tol_cm` > 0) are not supported: shifts replace them.
 
 **Lazy U** (`lazy_u`): U is tried only at a breakpoint where the chain would otherwise restart.
 

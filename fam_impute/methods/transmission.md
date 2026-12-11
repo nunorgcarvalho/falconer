@@ -110,7 +110,7 @@ the same move check with -1 on the pairs that have a choice, then reads those pa
 | `SoftRunner.sfilter` (exact and lumped) | which entries are dropped | the pruning rule above, over entries ordered by pattern (sorted edit tuples) then state key |
 | `_Pattern`, `_combine` | which edits a candidate may open or close | combinatorial (codes, transition indices, distances against the reach) |
 | lazy U | whether U is tried at a breakpoint | combinatorial (no candidate survives without it) |
-| probe (`_beyond_one_pair`) | which impossible intervals are dropped up front | combinatorial (a closure search per pair) |
+| probe (`_beyond_one_person`) | which impossible intervals are dropped up front | combinatorial (a closure search per person) |
 | readout mixing (`chrom_weights`) | none (weights only) | - |
 | root patterns (`_root_patterns`) | which edits are enumerated open at the root | combinatorial (codes, distances; combinations only among at most 24 single edits) |
 
@@ -118,8 +118,9 @@ The edits' weights (open and close factors, per-Morgan costs) only scale weights
 limit counts entries (states times patterns).
 
 Impossible intervals: an interval no state matches as called may still be explained by edits, so
-the first failed run probes every interval and drops only those that stay impossible with any one
-pair unconstrained (no single edit can explain them); the others are dropped one at a time, when a
+the first failed run probes every interval and drops only those that stay impossible with all the
+pairs of any one person unconstrained (no edits of one person's pairs, such as the truncations one
+phase switch makes, can explain them); the others are dropped one at a time, when a
 run proves them impossible. Without the probe, contradiction-dense chromosomes took hundreds of
 reruns (224 on one called_rm chromosome, now one probe and about a tenth of the time).
 

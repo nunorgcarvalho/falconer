@@ -32,7 +32,7 @@ import numpy as np  # noqa: E402
 import scipy.linalg  # noqa: E402
 
 from falconer.fam_impute.transmission import ChainOptions, run_chain, SoftModel  # noqa: E402
-from falconer.fam_impute.transmission._chain import (_Runner, _beyond_one_pair,  # noqa: E402
+from falconer.fam_impute.transmission._chain import (_Runner, _beyond_one_person,  # noqa: E402
                                                      impossible_intervals)
 from falconer.fam_impute.transmission._soft import plus_one, n_shared  # noqa: E402
 from falconer.fam_impute.transmission._track import Track  # noqa: E402
@@ -544,21 +544,23 @@ def test_fewer_restarts_and_edits_reported():
     assert 'S' in used, used
 
 
-def test_probe_drops_only_beyond_one_pair():
-    """Under soft evidence the probe drops an interval only if it stays impossible with any one
-    pair unconstrained; an interval one pair's code explains is left to the edits."""
+def test_probe_drops_only_beyond_one_person():
+    """Under soft evidence the probe drops an interval only if it stays impossible with all
+    the pairs of any one person unconstrained; an interval one person's codes explain is left
+    to the edits."""
     n_one = 0
     for name, seed, spec, pts, rng in _cases():
         sp = spec.sp
         tr = noisy_track(sp, pts, rng, n_false=3, n_gap=2, n_miss=2)
         bad, _ = impossible_intervals(sp, tr)
-        beyond, _ = _beyond_one_pair(sp, tr, bad)
+        beyond, _ = _beyond_one_person(sp, tr, bad)
         assert not (beyond & ~bad).any()
+        people = np.unique(np.r_[sp.pair_a, sp.pair_b])
         for j in np.flatnonzero(bad).tolist():
             ok = []
-            for q in np.flatnonzero(tr.codes[j] >= 0).tolist():
+            for i in people.tolist():
                 c = tr.codes[j].copy()
-                c[q] = -1
+                c[(sp.pair_a == i) | (sp.pair_b == i)] = -1
                 ok.append(sp.start(c, cap=1)[0].shape[0] > 0)
             assert beyond[j] == (not any(ok))
             n_one += bool(any(ok))

@@ -101,6 +101,14 @@ CALLS = {
     # pipeline's 4 cM or at 2 cM
     'meas': dict(min_cm=4.0, end_sd=0.05, switch_per_cm=0.033, measured=True),
     'meas2': dict(min_cm=2.0, end_sd=0.05, switch_per_cm=0.033, measured=True),
+    # 2 cM calls with the census's false segments at 2 cM (1.8e-3 per pair per Morgan, 2 cM plus
+    # an exponential of mean 0.17 cM) and its 2 cM start values for the soft model: U's pi0 and
+    # kappa, gaps' nu, q2, and the switch charge at a seventh (with m halved, T's mass falls by
+    # the census's factor of 14)
+    'meas2f': dict(min_cm=2.0, end_sd=0.05, switch_per_cm=0.033, measured=True,
+                   false_rate=0.0018 * GENOME_CM / 100.0, false_mean=0.17,
+                   soft=dict(u_pi0=0.24, kappa=111.0, gap_nu=103.0, q2=0.009,
+                             switch_rate=3.3 / 7.0)),
 }
 FALSE_MEAN = 1.0
 EPS_CM = 1.0
@@ -263,7 +271,7 @@ def call(T, cfg, people, maps, seed, couple, cname, phased, false_pairs=None):
             k = rng.poisson(fr)
             for _ in range(k):
                 c = int(rng.choice(len(chroms), p=lens / lens.sum()))
-                ln = float(cfg['min_cm']) + rng.exponential(FALSE_MEAN)
+                ln = float(cfg['min_cm']) + rng.exponential(cfg.get('false_mean', FALSE_MEAN))
                 st = rng.uniform(0, max(lens[c] - ln, 0.0))
                 add.append((x, y, int(rng.integers(2)), int(rng.integers(2)), chroms[c], st,
                             min(st + ln, lens[c])))
@@ -417,10 +425,11 @@ def soft_model(name, cfg):
     kw['min_cm'] = float(cfg.get('min_cm', 0.0))
     fr = float(cfg.get('false_rate', 0.0))
     kw['false_rate'] = (fr if fr > 0 else 1.0) / (GENOME_CM / 100.0)
-    kw['false_mu'] = 100.0 / FALSE_MEAN
+    kw['false_mu'] = 100.0 / float(cfg.get('false_mean', FALSE_MEAN))
     # the switch charge of T and G: a person's switch rate (a tenth of the measured caller's
     # when the call model has no switches)
     kw['switch_rate'] = 100.0 * float(cfg.get('switch_per_cm', 0.0)) or 0.33
+    kw.update(cfg.get('soft', {}))
     return SoftModel(**kw)
 
 

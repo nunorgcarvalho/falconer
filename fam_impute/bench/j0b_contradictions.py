@@ -47,7 +47,8 @@ With --truth, the weight of the true configuration at sites away from interval e
 truth check) measures what the chain's posterior loses on called segments where it did not
 contradict.
 
-**Soft evidence (J-3).**  `--soft S|SFG|SFGU|SFGU-lazy|ST|SFGT|SFGTU|SFGTU-lazy` runs the chain
+**Soft evidence (J-3).**  `--soft S|SFG|SFGU|SFGU-lazy|ST|SFGT|SFGTU|SFGTU-lazy|SFGTU-pp` (-pp:
+T and G per pair, not coupled by person) runs the chain
 on edited observations (`transmission._soft`) with the error model's start values matched to
 the call model.  For the assumed call models (`ASSUMED`): end error Laplace with rate 283 per
 Morgan (0.5 cM) and reach 2.5 cM, gaps and misses as the design first assumed.  For the
@@ -398,7 +399,8 @@ SOFT = {'S': dict(edits='S'), 'SFG': dict(edits='SFG'), 'SFGU': dict(edits='SFGU
         'SFGU-lazy': dict(edits='SFGU', lazy_u=True), 'SU': dict(edits='SU'),
         'SF': dict(edits='SF'), 'SFU': dict(edits='SFU'), 'ST': dict(edits='ST'),
         'SFGT': dict(edits='SFGT'), 'SFGTU': dict(edits='SFGTU'),
-        'SFGTU-lazy': dict(edits='SFGTU', lazy_u=True)}
+        'SFGTU-lazy': dict(edits='SFGTU', lazy_u=True),
+        'SFGTU-pp': dict(edits='SFGTU', coupled=False)}
 # the design's first assumptions, for J-0b's assumed call models (a 0.5 cM end error)
 ASSUMED = dict(rho=283.0, reach_cm=2.5, gap_rate=2.0, gap_nu=100.0, gap_max_cm=5.0, u_pi0=1.0,
                kappa=200.0, q2=None)

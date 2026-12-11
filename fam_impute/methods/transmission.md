@@ -107,7 +107,7 @@ the same move check with -1 on the pairs that have a choice, then reads those pa
 
 | site | decision | robust? |
 |---|---|---|
-| `SoftRunner.sfilter` (exact and lumped) | which entries are dropped | the pruning rule above, over entries ordered by pattern (sorted edit tuples) then state key |
+| `SoftRunner.sfilter` (exact and lumped) | which entries are dropped | the pruning rule above, over entries ordered by pattern (sorted edit tuples) then state key; edit-free entries pruned among themselves (`_sprune`) |
 | `_Pattern`, `_combine` | which edits a candidate may open or close | combinatorial (codes, transition indices, distances against the reach) |
 | lazy U | whether U is tried at a breakpoint | combinatorial (no candidate survives without it) |
 | probe (`_beyond_one_person`) | which impossible intervals are dropped up front | combinatorial (a closure search per person) |
@@ -116,6 +116,29 @@ the same move check with -1 on the pairs that have a choice, then reads those pa
 
 The edits' weights (open and close factors, per-Morgan costs) only scale weights. The live-set
 limit counts entries (states times patterns).
+
+Weights (design section 10): every breakpoint of every pair carries one factor per Morgan. The
+pairs that follow an event are its host (the event's rate) and witnesses at distance 0 (rho/4
+each); a shifted end (S) is a witness at (rho/8)(1 + rho d) e^{-rho d}; further pairs of one
+person's switch are its witnesses in the same way. On exact segments every path pays the same
+(rho/4)^(k-1) at a breakpoint k pairs see, so S alone gives the strict posterior.
+
+Pruning: entries with no open edit are pruned among themselves (relative to their own mass), as
+the strict chain would prune them, and entries with edits against the whole. With S, a path can
+take a breakpoint one pair sees alone near another event as that event's shifted witness (a
+different meiosis), saving a crossover; such paths can outweigh the strict path by more than
+the pruning threshold for a stretch and then die, and with plain pruning the chain restarted on
+exact rm segments (3 of 88 chromosomes with the narrow core, 10% with the assumed wide one).
+
+Phased level: a person's phase switch is her label-switch event. At it her pairs whose pieces
+are both called follow it, and a pair whose piece beyond is dropped opens T with the switched
+code (`flip_label`); switch ends of her pairs at her label switch pay no separate charge.
+
+Readout (`chrom_weights`, design 9.4): besides the core's mixing within the reach, a SNP on the
+lower side of a called end one pair sees alone, at distance d below m, takes the weight
+s (m - d) of the far side (s the two people's switch rates summed). The chain lists its called
+ends in `diagnostics['soft']['ends']`, with the posterior expected number of truncations
+(`trunc_expected`) against the called ends (`called_ends`), the check of T against the census.
 
 Impossible intervals: an interval no state matches as called may still be explained by edits, so
 the first failed run probes every interval and drops only those that stay impossible with all the
@@ -132,4 +155,6 @@ per Morgan of depth, flat up to m, tail of mean 1.6 cM beyond), gaps at 1 per Mo
 design's assumption until it is fitted on spouse and unrelated pairs. The minimum length m is a
 parameter (the design recommends calling at 2 cM for the chain). The J-0b bench runs its
 assumed call models with the design's first values (`ASSUMED` there) and its measured ones
-('meas', 'meas2') with these defaults.
+('meas', 'meas2', 'meas2f') with these defaults; F is off in measured models without false
+segments (the census found none at 4 cM in the simulation), and 'truem', 'truem2' read exact
+segments with the 4 cM and 2 cM models (the ceilings of the arms).

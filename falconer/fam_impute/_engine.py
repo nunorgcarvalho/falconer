@@ -31,6 +31,7 @@ megabytes).  Measured, simulated: 30,000 couples, 60,000 parental rows, 3,000 SN
 genotypes: 2.3 s; peak 1.06 GB with the 360 MB store in memory.
 """
 import time
+import warnings
 from dataclasses import replace
 
 import numpy as np
@@ -282,23 +283,54 @@ def _assemble_pcov(items, offsets, aux, aux_rel, n_extra, n_unc, R_s, R_f, R_d, 
     return P.tocsr()
 
 
+def _maf_sites(src, sites, min_maf, freq, freq_rows, nt, say):
+    """The `sites` whose minor allele frequency is at least `min_maf`: from `freq` (one entry
+    per SNP of geno) when given, else in-sample over `freq_rows`.  Sites with no usable
+    frequency are dropped."""
+    from ._freq import MeanModel
+    if not (0.0 <= min_maf < 0.5):
+        raise ValueError('min_maf must be in [0, 0.5), got %r' % (min_maf,))
+    if freq is not None:
+        f = MeanModel.given(freq, sites, src.m).freq
+    else:
+        f = MeanModel.pop(src, sites, freq_rows, nt).freq
+    with np.errstate(invalid='ignore'):
+        keep = np.isfinite(f) & (np.minimum(f, 1.0 - f) >= min_maf)
+    say('min_maf %g: %d of %d sites kept' % (min_maf, int(keep.sum()), int(sites.size)))
+    if not keep.any():
+        raise ValueError('min_maf=%g leaves no site' % min_maf)
+    return np.ascontiguousarray(sites[keep])
+
+
 def _block_accuracy(fam, pp, target, isblk, null_t, pcov, theta, theta_perp, tau2):
     r"""Accuracies of the targets served by a block method, from the posterior variances of the
     pass (in place): $\tau^2_t=P_{tt}$, the SNP average of the per-cell posterior variance of
     the mean parent ($\sigma^2$ units, `_assemble_pcov`, including a cascade's filled cells),
     $\theta_t=1-\tau^2_t/\mathrm{Var}(T_t)$ and $\theta^\perp_t=1-\tau^2_t/\tau^2_{\rm self}$
     with the moments of the target's couple (`parent_moments`), as a linear plan reports them.
-    Targets without a variance (a block plan with `pcov=false`) stay NaN."""
+    Targets without a variance (a block plan with `pcov=false`) stay NaN.
+
+    theta_perp in [-THETA_PERP_TOL, 0) is rounding (a target with nothing beyond the proband,
+    such as an MZ-twin sibship, has tau2 = tau2_self up to it) and is set to 0.  A clearly
+    negative value is kept: it is the realized posterior variance exceeding the proband-alone
+    one, possible under a relatives' prior at ultra-rare SNPs (fam_impute/methods/rdr.md,
+    "SNP set").  Returns (number clipped, number clearly negative, their minimum or NaN)."""
     from ._plan import parent_moments, accuracy
+    from .neff import THETA_PERP_TOL
     sel = np.flatnonzero(isblk & (target >= 0) & (target != null_t))
     if not sel.size:
-        return
+        return 0, 0, float('nan')
     cols, first = np.unique(target[sel], return_index=True)
     i = sel[first]
     d = np.asarray(pcov.diagonal(), dtype=np.float64)[cols]
     var_t, tau2_self, _ = parent_moments(fam, pp.mother[i], pp.father[i])
     th, tp = accuracy(d, var_t, tau2_self)
+    with np.errstate(invalid='ignore'):
+        rnd = (tp < 0) & (tp >= -THETA_PERP_TOL)
+        neg = tp < -THETA_PERP_TOL
+    tp = np.where(rnd, 0.0, tp)
     tau2[cols], theta[cols], theta_perp[cols] = d, th, tp
+    return int(rnd.sum()), int(neg.sum()), float(tp[neg].min()) if neg.any() else float('nan')
 
 
 def _block_gv_var(var, items, offsets, aux, aux_rel, R_s, R_f, R_d, fill_gv):
@@ -591,7 +623,7 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
            sites=None, block_snps=None, out=None, dtype='float32', n_threads=1, log=None,
            ids=None, bim=None, ibd=None, phased=None, pcs=None, chrom=None, pos=None, cm=None,
            kinship='expected', per_parent=False, betas=None, store=True, mean_options=None,
-           neff=True, neff_snps=20000):
+           neff=True, neff_snps=20000, min_maf=None):
     """Impute the parental sums of probands from their family (design 10.1).
 
     geno      genotypes as in falconer.grm.build: a falconer.geno.Bed, a (packed, n) tuple,
@@ -613,6 +645,12 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
               falconer.fam_impute._pcfreq), or a MeanModel (e.g. MeanModel.pc(...))
     freq_rows rows the in-sample frequencies are computed over (default: all rows of geno)
     sites     SNP indices to impute (default all); the result's `sites`
+    min_maf   None, or keep only the `sites` whose minor allele frequency (in-sample over
+              `freq_rows`, or `freq` when given) is at least this.  The result's `sites`, its
+              theta_perp and tau2 and the RDR GRM built from `rdr_args` (on the genotypes of
+              those sites) then share one SNP set.  Use the GRM's MAF floor: under the
+              standardized weighting a single ultra-rare cell can dominate a family's realized
+              tau2 (fam_impute/methods/rdr.md, "SNP set")
     block_snps  SNPs per block (default: sized to about 128 MB of working blocks, see the
               module docstring); results do not depend on it
     out       a path prefix: the fam_impute.v1 fileset is written there (par_sum.npy block by
@@ -676,6 +714,8 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
              else np.ascontiguousarray(np.asarray(sites, dtype=np.int64).reshape(-1)))
     if sites.size and (sites.min() < 0 or sites.max() >= m_all):
         raise ValueError('sites out of range [0, %d)' % m_all)
+    if min_maf is not None:
+        sites = _maf_sites(src, sites, float(min_maf), freq, freq_rows, nt, say)
     m = int(sites.size)
     if dtype not in ('float32', 'uint16'):
         raise ValueError("dtype must be 'float32' or 'uint16'")
@@ -1051,10 +1091,21 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
             say('cascade fill %s: %d SNP cells filled over %d target(s), %d probands marked'
                 % (key, d['cells'], d['targets'], d['probands']))
     pcov = None
+    tp_note = None
     if want_pcov:
         pcov = _assemble_pcov(items, offsets, aux, aux_rel, n_extra, n_unc, R_s, R_f, R_d,
                               fill_cnt)
-        _block_accuracy(fam, pp, target, isblk, null_t, pcov, theta, theta_perp, tau2)
+        n_rnd, n_neg, tp_min = _block_accuracy(fam, pp, target, isblk, null_t, pcov, theta,
+                                               theta_perp, tau2)
+        tp_note = {'n_rounding_clipped': n_rnd, 'n_negative': n_neg,
+                   'min_negative': None if not n_neg else tp_min}
+        if n_neg:
+            line = ('theta_perp: %d block-method target(s) below 0 (min %.3g): their realized '
+                    'posterior variance exceeds the proband-alone value, typically from a few '
+                    'ultra-rare SNPs under a relatives\' prior; impute with min_maf (the RDR '
+                    'GRM\'s MAF floor) to avoid it (methods/rdr.md, "SNP set")' % (n_neg, tp_min))
+            say(line)
+            warnings.warn(line, RuntimeWarning, stacklevel=2)
 
     gv = gv_var = None
     if gvacc is not None:
@@ -1102,6 +1153,8 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
         n_by[lab] = n_by.get(lab, 0) + 1
     diag = {'n_probands': n_by, 'n_uncovered': n_unc, 'n_blocks': n_blocks,
             'filled_cells': filled, 'cascade_fill': cascade_fill}
+    if tp_note is not None:
+        diag['theta_perp'] = tp_note
     if gvacc is not None:
         diag['gv'] = {'k': gvacc.k, 'n_sites_used': int(gvacc.valid.sum()), 'vg': gvacc.vg.tolist(),
                       'mu_gv': gvacc.mu_gv.tolist(), 'streamed': True, 'store': bool(store),

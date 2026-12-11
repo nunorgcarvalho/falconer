@@ -263,7 +263,7 @@ def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unorient
 
 def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constant_prior=None,
                    opts=None, tol_cm=0.0, kmax=2, edge_cm=1e-3, unconstrained=None,
-                   min_weight=1e-9, configs=True, lazy=False, config_links=False,
+                   masked_regions=None, min_weight=1e-9, configs=True, lazy=False, config_links=False,
                    lumped=False):
     """Stage B on a compiled pedigree, per chromosome: {chrom: ChromTrace}.  No couple is
     assumed: the observed people are the compiled pedigree's genotyped ones and the targets
@@ -281,6 +281,10 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
     tol_cm, kmax  merging of breakpoints (`build_track`)
     edge_cm       segment ends this close to a chromosome end are moved there (`build_track`)
     unconstrained pairs of person ids left unconstrained (`build_track`)
+    masked_regions  regions where the calls are unobserved (`build_track`, `RegionMask`; design
+               `J3_soft_evidence_design.md` section 11): the same mask as the caller's
+               pipeline.  A chromosome masked wholly is 'failed'.  The masked spans are in the
+               diagnostics ('masked_regions'); the readout flags SNPs inside them
     min_weight configurations below it are left out of the map (mass in the diagnostics)
     lazy       links (TM-2c) only where the observation needs them, dormant values lumped
                with off (`StateSpace`); default False, the exact link model
@@ -304,7 +308,8 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
     for ch in (maps.chroms if chroms is None else [str(c) for c in chroms]):
         t0 = time.time()
         L = maps.length(ch)
-        shares = people_with_segments(StateSpace(cp), ids_obs, segments, ch)
+        shares = people_with_segments(StateSpace(cp), ids_obs, segments, ch,
+                                      masked_regions, L)
         fixed, own = {}, []
         for j, v in enumerate(cp.observed.tolist()):
             b = cp.label_bit.get(v)
@@ -324,7 +329,8 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         exact_limit, exact_reason, exact_seconds = None, None, 0.0
         try:
             tr = build_track(sp, ids_obs, segments, ch, L, tol_cm=tol_cm, kmax=kmax,
-                             edge_cm=edge_cm, unconstrained=unconstrained)
+                             edge_cm=edge_cm, unconstrained=unconstrained,
+                             masked_regions=masked_regions)
             prep = prepare_track(spec, tr, opts)
             try:
                 if lumped == 'always':
@@ -349,7 +355,9 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                                  diagnostics=dict(B=int(cp.B), lumped_limit=None if
                                                   exact_limit is None else e.what))
             continue
-        except ChainError as e:
+        except (ChainError, ValueError) as e:
+            if isinstance(e, ValueError) and 'is masked' not in str(e):
+                raise
             out[ch] = ChromTrace(chrom=ch, degree=-1, status='failed', reason=str(e),
                                  seconds=time.time() - t0, diagnostics=dict(B=int(cp.B)))
             continue
@@ -497,7 +505,7 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
                     copy configurations (TM-2b, D-0106) before falling back; default True (for
                     imputation).  Lumped chromosomes have `chain='lumped'`
     other keywords: `trace_window` / `trace_pedigree` (unoriented, orientation_prior, opts,
-    tol_cm, kmax, edge_cm, min_weight, configs)"""
+    tol_cm, kmax, edge_cm, masked_regions, min_weight, configs)"""
     if fallback_scope not in ('chromosome', 'couple'):
         raise ValueError("fallback_scope must be 'chromosome' or 'couple'")
     if ids is None:

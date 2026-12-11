@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""falconer.fam_impute.transmission, J-3c: masked regions (design
+notes/fam_impute/J3_soft_evidence_design.md section 11; `_track` and `_chain` module notes).
+
+Checks:
+  * `build_track` clips segments at masked regions: no breakpoint inside one, a MASKED
+    transition across each inner region, the track shortened by terminal ones, and the codes
+    outside the regions those of the path; `Track.masked` does the same on a given track;
+  * the strict chain across masked regions equals forward-backward over every state with each
+    region a merged window (at an unbounded number of events), whatever the root;
+  * with a bound on the events the likelihood rises with the bound; a region that needs more
+    events than `mask_kmax` allows is crossed by a restart, counted as a mask restart and not
+    as a contradiction;
+  * calls with an artifact-heavy region injected: unmasked, the strict chain contradicts;
+    masked, the chain gives the same result as on clean calls with the same mask;
+  * soft evidence: with no edits it is the strict chain across the regions; no edit is open
+    at either side of a region; on noisy calls, junk codes inside the regions change nothing
+    once masked; the lumped runner crosses regions as the exact one;
+  * the readout gives SNPs inside a region the interpolated weights of its two sides and
+    flags them; `read_region_mask` reads a BED-like file with or without a header.
+Simulated data only.
+
+    python3 tests/api/test_transmission_masked.py        (or: pytest tests/api)
+"""
+import importlib.util
+import math
+import os
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import numpy as np  # noqa: E402
+
+from falconer.fam_impute.transmission import (ChainOptions, run_chain, build_track,  # noqa: E402
+                                              SoftModel, RegionMask, read_region_mask, MASKED,
+                                              masked_snps, chrom_weights)
+from falconer.fam_impute.transmission._trace import ChromTrace  # noqa: E402
+from falconer.ped_impute.segments import SegmentIndex  # noqa: E402
+
+_here = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load(name, fn):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(_here, fn))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+tc = _load('tm2_chain_tests_masked', 'test_transmission_chain.py')
+ts = _load('tm2_soft_tests_masked', 'test_transmission_soft.py')
+
+L = 150.0
+REGIONS = [(0.0, 3.0), (60.0, 63.0), (100.0, 100.8), (149.0, 150.0)]
+EXACT = dict(mask_kmax=60, mask_tail=1e-15)        # in effect no bound on the events
+
+
+def _family(kw):
+    P, tg = tc.proto(**kw)
+    return tc.compiled(P, tg, bool(kw.get('lab')))
+
+
+def _setup(seed=7, kw=None):
+    cp = _family(kw or dict(nkids=2, mat='aunt', pat='aunt'))
+    spec = tc.make_spec(cp, L=L)
+    pts = tc.simulate_path(spec, L, np.random.default_rng(seed))
+    ids = ['p%d' % j for j in range(cp.observed.size)]
+    return spec, pts, ids
+
+
+def _same_sites(ra, rb, sp):
+    """Largest posterior difference at the sites the two results share."""
+    at = {(round(x, 9), int(j)): k for k, (x, j) in enumerate(zip(ra.pos, ra.interval))}
+    e, n = 0.0, 0
+    for kb, (x, j) in enumerate(zip(rb.pos, rb.interval)):
+        ka = at.get((round(x, 9), int(j)))
+        if ka is None:
+            continue
+        A = dict(zip(sp.to_ints(ra.live[ka]), ra.post[ka]))
+        B = dict(zip(sp.to_ints(rb.live[kb]), rb.post[kb]))
+        e = max(e, max(abs(A.get(s, 0) - B.get(s, 0)) for s in set(A) | set(B)))
+        n += 1
+    return e, n
+
+
+def _artifacts(tab, ids, rng, regions, per_pair=4, spill=0.0):
+    """`tab` plus artifact calls inside `regions` on every pair (unphased, IBD1): each region
+    gets `per_pair` calls per pair, inside it; with `spill` > 0 they may reach that far past an
+    edge."""
+    rows = {k: list(v) for k, v in tab.items()}
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            for lo, hi in regions:
+                for _ in range(per_pair):
+                    s = rng.uniform(lo - spill, hi)
+                    e = min(s + rng.uniform(0.2, hi - lo + spill), hi + spill)
+                    for k_, v in zip(('id1', 'hap1', 'id2', 'hap2', 'chrom', 'start_cm',
+                                      'end_cm', 'ibd_type'), (a, -1, b, -1, '1', s, e, 1)):
+                        rows[k_].append(v)
+    return {k: np.array(v) for k, v in rows.items()}
+
+
+# ---- the track ------------------------------------------------------------------------------
+
+def test_track_clipped_at_regions():
+    spec, pts, ids = _setup()
+    sp = spec.sp
+    tab = tc.segments_from_path(sp, ids, pts, L, phased=False)
+    tr = build_track(sp, ids, SegmentIndex(tab), '1', L, masked_regions=REGIONS)
+    assert tr.start[0] == 3.0 and tr.end[-1] == 149.0
+    assert tr.masked_regions == REGIONS
+    m = tr.kind == MASKED
+    assert sorted(zip(tr.lo[m].tolist(), tr.hi[m].tolist())) == [(60.0, 63.0), (100.0, 100.8)]
+    for a, b in REGIONS:                               # no interval inside a region
+        assert not ((tr.start < b) & (tr.end > a)).any()
+    # the codes outside the regions are the path's
+    xs = np.array([p for p, _ in pts])
+    mids = 0.5 * (tr.start + tr.end)
+    st = [pts[int(np.searchsorted(xs, x, side='right') - 1)][1] for x in mids]
+    assert (sp.pair_codes(sp.pack_ints(st)) == tr.codes).all()
+    # no mask: the track as before; Track.masked on it gives the same track as build_track
+    tr0 = build_track(sp, ids, SegmentIndex(tab), '1', L)
+    assert not (tr0.kind == MASKED).any() and tr0.start[0] == 0.0
+    tm = tr0.masked(REGIONS)
+    assert np.allclose(tm.start, tr.start) and np.allclose(tm.end, tr.end)
+    assert (tm.codes == tr.codes).all() and (tm.kind == tr.kind).all()
+    # a RegionMask with 'chr' names reads the same; a fully masked chromosome is an error
+    rm = RegionMask({'chr1': REGIONS})
+    tr2 = build_track(sp, ids, SegmentIndex(tab), '1', L, masked_regions=rm)
+    assert (tr2.codes == tr.codes).all()
+    assert tc.raises(ValueError, build_track, sp, ids, SegmentIndex(tab), '1', L,
+                     masked_regions=[(0.0, L)])
+
+
+def test_strict_against_brute_force():
+    for kw, seed in ((None, 7), (dict(nkids=3, mat='gp'), 3),
+                     (dict(nkids=2, mat='aunt', pat='aunt', lab=True), 5)):
+        spec, pts, ids = _setup(seed, kw)
+        tr = tc.track_from_path(spec.sp, pts, L).masked(REGIONS)
+        o = ChainOptions(prune=0.0, **EXACT)
+        lz, post, allst = tc.brute(spec, tr, o)
+        for root in (None, 0, tr.J - 1):
+            o.root = root
+            res = run_chain(spec, tr, o)
+            assert tc.max_post_err(spec.sp, res, post, allst) < 1e-9, (kw, root)
+            assert abs(res.log_z - lz) < 1e-8 * max(1, abs(lz)), (kw, root, res.log_z, lz)
+            d = res.diagnostics
+            assert d['restarts'] == 0 and d['mask_restarts'] == 0
+            assert abs(d['masked_cm'] - sum(b - a for a, b in REGIONS)) < 1e-12
+            assert abs(d['observed_cm'] + d['masked_cm'] - L) < 1e-9
+
+
+def test_event_bound_and_mask_restarts():
+    spec, pts, ids = _setup()
+    tr = tc.track_from_path(spec.sp, pts, L).masked([(40.0, 52.0), (100.0, 100.8)])
+    exact = run_chain(spec, tr, ChainOptions(prune=0.0, **EXACT)).log_z
+    # a fixed bound k on the events of every region
+    from falconer.fam_impute.transmission._chain import _Runner
+    lzk = []
+    for k in (0, 1, 2, 4, 6):
+        orig = _Runner.mask_k
+        _Runner.mask_k = lambda self, j, k=k: k
+        try:
+            lzk.append(run_chain(spec, tr, ChainOptions(prune=0.0)).log_z)
+        finally:
+            _Runner.mask_k = orig
+    assert np.all(np.diff(lzk) >= -1e-12) and lzk[-1] <= exact + 1e-12
+    assert exact - lzk[-1] < 1e-4
+    # the default tail picks the fewest events whose tail is at most mask_tail
+    r = run_chain(spec, tr, ChainOptions(prune=0.0, mask_kmax=10))
+    ks = r.diagnostics['mask_k']
+    assert ks[0] > ks[1] >= 0 and r.diagnostics['mask_restarts'] == 0
+    # a 12 cM region with at most two events: a mask restart, not a contradiction
+    r = run_chain(spec, tr, ChainOptions(prune=0.0, mask_kmax=2))
+    d = r.diagnostics
+    assert d['mask_restarts'] == 1 and d['restarts'] == 0 and d['mask_k'][0] == -1
+    assert d['mask_restart_pos'] == [(40.0, 52.0)] and d.get('log_z_pieces')
+    # an expansion over closure_cap: a restart, not a limit
+    from falconer.fam_impute.transmission._states import LimitExceeded
+    orig = _Runner._window
+
+    def capped(self, *a, **k):
+        raise LimitExceeded('live', 'window expansion')
+    _Runner._window = capped
+    try:
+        r = run_chain(spec, tr, ChainOptions(prune=0.0, **EXACT))
+    finally:
+        _Runner._window = orig
+    assert r.diagnostics['mask_restarts'] == 2 and r.diagnostics['restarts'] == 0
+
+
+def test_artifact_region():
+    """Artifact calls in the regions: unmasked they contradict the pedigree; masked, the chain
+    is the one on clean calls with the same mask."""
+    spec, pts, ids = _setup(11)
+    sp = spec.sp
+    tab = tc.segments_from_path(sp, ids, pts, L, phased=False)
+    art = [(30.0, 34.0), (90.0, 92.0)]
+    bad = _artifacts(tab, ids, np.random.default_rng(1), art)
+    o = ChainOptions(prune=1e-9)
+    r_bad = run_chain(spec, build_track(sp, ids, SegmentIndex(bad), '1', L), o)
+    d = r_bad.diagnostics
+    assert d['restarts'] + len(d['skipped']) > 0
+    r_mask = run_chain(spec, build_track(sp, ids, SegmentIndex(bad), '1', L,
+                                         masked_regions=art), o)
+    r_clean = run_chain(spec, build_track(sp, ids, SegmentIndex(tab), '1', L,
+                                          masked_regions=art), o)
+    dm = r_mask.diagnostics
+    assert dm['restarts'] == 0 and not dm['skipped']
+    assert abs(r_mask.log_z - r_clean.log_z) < 1e-9
+    e, n = _same_sites(r_mask, r_clean, sp)
+    assert n == r_clean.pos.size and e < 1e-12
+
+
+# ---- soft evidence ----------------------------------------------------------------------------
+
+def test_soft_no_edits_is_strict():
+    for seed in (7, 8):
+        spec, pts, ids = _setup(seed)
+        tr = tc.track_from_path(spec.sp, pts, L).masked(REGIONS)
+        r1 = run_chain(spec, tr, ChainOptions(prune=0.0, knot_cm=20.0))
+        for M in (SoftModel(edits=''), SoftModel(edits='S', rho=1e9)):
+            r2 = run_chain(spec, tr, ChainOptions(prune=0.0, knot_cm=20.0, soft=M))
+            e, n = _same_sites(r1, r2, spec.sp)
+            assert n > 0 and e < 1e-9, (seed, M.edits, e)
+            assert r2.diagnostics['mask_k'] == r1.diagnostics['mask_k']
+
+
+def _edit_mass_at_regions(res):
+    """Largest posterior mass on patterns with an open edit at the sites next to a masked
+    transition (the last site before it, the first after it)."""
+    tr = res.track
+    out = 0.0
+    for t in np.flatnonzero(tr.kind == MASKED).tolist():
+        ks = np.flatnonzero(res.interval == t)
+        kn = np.flatnonzero(res.interval == t + 1)
+        for k in (int(ks[-1]), int(kn[0])):
+            out = max(out, sum(res.edits[k].values()))
+    return out
+
+
+def test_soft_no_edit_across_regions():
+    """On noisy calls with every edit kind, no edit is open next to a region (none stays open
+    across it, none opens against its edge), and artifacts inside the regions cost nothing."""
+    M = ts._m('SFGTU', ts.MEASURED, q2=0.04)
+    n_checked = 0
+    for name, seed, spec, pts, rng in ts._cases():
+        clean = ts.noisy_track(spec.sp, pts, rng, shift_sd=0.03, n_trunc=2, n_false=1,
+                               n_gap=1, n_miss=1)
+        regions = [(40.0, 44.0), (110.0, 111.5)]
+        tr = clean.masked(regions)
+        r = run_chain(spec, tr, ChainOptions(prune=1e-9, knot_cm=20.0, soft=M))
+        assert _edit_mass_at_regions(r) < 1e-12, (name, seed)
+        # artifacts in the regions: replace the codes there by junk; masked, nothing changes
+        codes = tr.codes.copy()
+        junk = clean.codes.copy()
+        inside = np.zeros(clean.J, bool)
+        for a, b in regions:
+            inside |= (clean.start >= a) & (clean.end <= b)
+        junk[inside] = np.where(junk[inside] < 1, junk[inside] + 1, junk[inside])
+        noisy = type(clean)(clean.chrom, clean.length, clean.start, clean.end, junk,
+                            clean.kind, clean.lo, clean.hi, clean.kmax, clean.n_active)
+        r2 = run_chain(spec, noisy.masked(regions), ChainOptions(prune=1e-9, knot_cm=20.0,
+                                                                  soft=M))
+        assert (noisy.masked(regions).codes == codes).all()
+        assert abs(r2.log_z - r.log_z) < 1e-9
+        n_checked += 1
+    assert n_checked
+
+
+def test_soft_lumped_across_regions():
+    spec, pts, ids = _setup(7)
+    tr = tc.track_from_path(spec.sp, pts, L).masked(REGIONS)
+    o = ChainOptions(prune=0.0, knot_cm=20.0, soft=SoftModel(edits=''))
+    a = run_chain(spec, tr, o)
+    b = run_chain(spec, tr, o, chain='lumped-state')
+    e, n = _same_sites(a, b, spec.sp)
+    assert n > 0 and e < 1e-9
+    assert abs(a.log_z - b.log_z) < 1e-8 * max(1, abs(a.log_z))
+    s = run_chain(spec, tr, ChainOptions(prune=0.0, knot_cm=20.0), chain='lumped-state')
+    s0 = run_chain(spec, tr, ChainOptions(prune=0.0, knot_cm=20.0))
+    assert abs(s.log_z - s0.log_z) < 1e-8 * max(1, abs(s0.log_z))
+
+
+# ---- readout and input ------------------------------------------------------------------------
+
+def test_readout_inside_regions():
+    """A SNP in a region between two intervals takes the two sides' weights, linear across
+    the region; in a terminal region the nearest site's; both are flagged."""
+    pos = np.array([3.0, 30.0, 60.0, 63.0, 100.0, 100.8, 149.0])
+    itv = np.array([0, 0, 0, 1, 1, 2, 2])
+    st = np.array([3.0, 63.0, 100.8])
+    en = np.array([60.0, 100.0, 149.0])
+    configs = [(np.array([k % 3]), np.array([1.0])) for k in range(pos.size)]
+    ct = ChromTrace(chrom='1', degree=3, status='ok', pos=pos, interval=itv,
+                    interval_start=st[itv], interval_end=en[itv], configs=configs,
+                    keys=['a', 'b', 'c'],
+                    diagnostics=dict(masked_regions=REGIONS))
+    x = np.array([1.0, 30.0, 61.5, 100.4, 149.5, 120.0])
+    W, _, j = chrom_weights(ct, x, mix=False)
+    W = W.toarray()
+    flags = masked_snps(ct, x)
+    assert flags.tolist() == [True, False, True, True, True, False]
+    assert np.allclose(W.sum(axis=1), 1.0)
+    # 61.5: halfway between the site at 60 (config 2) and the one at 63 (config 0)
+    assert np.allclose(W[2], [0.5, 0.0, 0.5])
+    # 100.4: halfway between 100 (config 1) and 100.8 (config 2)
+    assert np.allclose(W[3], [0.0, 0.5, 0.5])
+    # terminal regions: the nearest site
+    assert np.allclose(W[0], np.eye(3)[0]) and np.allclose(W[4], np.eye(3)[0])
+    assert j.tolist()[2] == -1
+
+
+def test_read_region_mask():
+    with tempfile.TemporaryDirectory() as d:
+        p1 = os.path.join(d, 'm1.bed')
+        with open(p1, 'w') as f:
+            f.write('# derived from call density\n#chrom\tstart_bp\tend_bp\tstart_cm\tend_cm\n'
+                    'chr1\t100\t200\t1.5\t2.5\nchr1\t150\t300\t2.0\t3.0\nchr2\t5\t9\t0.0\t0.4\n')
+        m = read_region_mask(p1)
+        assert m.spans('1') == [(1.5, 3.0)] and m.spans('chr2') == [(0.0, 0.4)]
+        assert abs(m.length_cm() - 1.9) < 1e-12
+        assert m.contains('1', [1.0, 2.0, 3.0]).tolist() == [False, True, True]
+        p2 = os.path.join(d, 'm2.bed')
+        with open(p2, 'w') as f:
+            f.write('1 100 200 1.5 2.5\n2 5 9 0.0 0.4\n')
+        m2 = read_region_mask(p2)
+        assert m2.spans('1') == [(1.5, 2.5)] and m2.bp['1'] == [(100, 200)]
+        p3 = os.path.join(d, 'm3.tsv')
+        with open(p3, 'w') as f:
+            f.write('cm_start\tcm_end\tchrom\tbp_start\tbp_end\n1.5\t2.5\t1\t100\t200\n')
+        assert read_region_mask(p3).spans('1') == [(1.5, 2.5)]
+
+
+if __name__ == '__main__':
+    for name, fn in list(globals().items()):
+        if name.startswith('test_') and callable(fn):
+            fn()
+            print(name, 'ok')

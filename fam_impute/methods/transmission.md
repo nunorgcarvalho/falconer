@@ -20,6 +20,7 @@ make none of these decisions, so the rule stays in one place, the Python chain.
 | `filter`, `run`, `_jump`, `_to_op` | `s > 0`, `z0 > 0`, `w > 0` (exact zeros) | not noise-sensitive |
 | enumeration, closure, consistency checks | which states match an observation | combinatorial |
 | `max_live`, `max_steps`, `closure_cap`, root choice | counts compared with limits | combinatorial |
+| `_Runner.mask_k` | how many events may cross a masked region, or a restart | scalar `math` on map values (the same libm on every node) |
 
 Everything else that decides (the searches, the step counting, the choice of root by the size
 of its compatible set) works on integers and bit patterns, so it is the same on every CPU once
@@ -158,3 +159,32 @@ assumed call models with the design's first values (`ASSUMED` there) and its mea
 ('meas', 'meas2', 'meas2f') with these defaults; F is off in measured models without false
 segments (the census found none at 4 cM in the simulation), and 'truem', 'truem2' read exact
 segments with the 4 cM and 2 cM models (the ceilings of the arms).
+
+## Masked regions (J-3c)
+
+On real data most of the 4 cM calls fall in a few percent of the genetic length (around
+centromeres and gaps of the map). Design `J3_soft_evidence_design.md` section 11 makes those
+regions **unobserved**, with the same mask as pedImpute and the kinship pipeline. The mask is an
+input: `build_track(..., masked_regions=...)` and `trace_pedigree` / `trace_couple` take a
+`RegionMask` (from `read_region_mask`, a BED-like table with bp and cM bounds), a
+{chromosome: [(start cM, end cM)]} dict, or a list of spans.
+
+- **Track.** Segment ends inside a region, or on its edge, are not breakpoints; codes come from
+  the unmasked genome. A region between two intervals is a `MASKED` transition; a region at a
+  chromosome's end shortens the track. A chromosome masked wholly is 'failed'.
+- **Chain.** A masked transition is the merged window over the region: the observation inside
+  is ignored and up to k events happen with their Haldane probabilities. k is the smallest
+  number up to `mask_kmax` (default 3) whose tail, the probability of more than k events, is at
+  most `mask_tail` (default 1e-3). Without such a k, or when the window's expansion reaches
+  `closure_cap`, the chain restarts on the far side: a **mask restart**, counted apart from
+  contradictions (`mask_restarts`, `mask_restart_pos`; log Z is then a sum over pieces, as after
+  any restart). These two defaults are internal limits, like `kmax` for merged windows.
+- **Soft evidence.** No edit stays open across a region and none opens against its edge: a
+  region is a barrier for the edits' geometry, entries with an open edit end at it, and the
+  edit-free entries cross it as in the strict chain.
+- **Error-rate fitting.** Masked genome has no breakpoints and no sites, so the edits' posterior
+  masses, the called ends and the expected truncations come from unmasked genome only;
+  `observed_cm` in the diagnostics is that length.
+- **Readout.** A SNP in a region takes the weights of the two sites on either side, linear in
+  its position across the region (the nearest site in a region at a chromosome's end), and
+  `Readout.masked` (`masked_snps`) flags it: nothing was observed there.

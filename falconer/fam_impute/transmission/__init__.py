@@ -20,7 +20,8 @@ TM-2, stage B: the chain over transmission states (design 4.5.2):
     memoized and resumable (`_search`) and its move checks incremental (`_moves`), exactly
     (D-0110: the same states and the same step counts, in algorithm steps).
   * `Track`, `build_track`: a chromosome's intervals from a SegmentIndex (points, or merged
-    windows within a tolerance).
+    windows within a tolerance); `RegionMask`, `read_region_mask`: masked regions (design
+    `J3_soft_evidence_design.md` section 11), unobserved, crossed as merged windows.
   * `ChainSpec`, `ChainOptions`, `run_chain` -> `ChainResult`: rooted two-way forward-backward
     with pruning; log Z per chromosome is a complete density, comparable between pedigrees
     unless restarts occurred (reported); `ChainError`.  Impossible intervals are found
@@ -60,11 +61,12 @@ from ._links import PairLaw, LinkLaw  # noqa: F401,E402
 from ._window import couple_window, ShapeCache  # noqa: F401
 from ._maps import PiecewiseMap, SexMaps, LabelModel  # noqa: F401,E402
 from ._states import StateSpace, LimitExceeded  # noqa: F401,E402
-from ._track import Track, build_track, POINT, WINDOW  # noqa: F401,E402
+from ._track import (Track, build_track, POINT, WINDOW, MASKED, RegionMask,  # noqa: F401,E402
+                     read_region_mask)
 from ._chain import (ChainOptions, ChainSpec, ChainResult, ChainError, run_chain,  # noqa: F401,E402
                      prepare_track, Prepared)
 from ._trace import (ChromTrace, CoupleTrace, trace_pedigree, trace_window,  # noqa: F401,E402
                      trace_couple)
 from ._soft import SoftModel  # noqa: F401,E402
 from ._readout import (Readout, read_configs, read_chrom, chrom_weights,  # noqa: F401,E402
-                       single_locus_weights, parse_config, ERROR_RATE)
+                       single_locus_weights, parse_config, ERROR_RATE, masked_snps)

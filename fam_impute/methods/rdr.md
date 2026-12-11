@@ -143,6 +143,45 @@ relative.
 - `falconer.grm.rdr` itself takes whatever parental sums and rows it is given; the rule lives in
   the fam_impute hand-offs above.
 
+## SNP set, and negative $\theta^\perp$
+
+A block method's $\tau^2$ (snipar, `snipar_rel`) is the realized posterior variance of the mean
+parent averaged over the SNPs in $\sigma^2=2p(1-p)$ units: the same standardized ($\alpha=-1$)
+weighting as $R_{pp}$'s diagonal, which is what RDR sees, so $\theta^\perp$ keeps that definition.
+Two things follow.
+
+- **Rounding.** A proband whose family adds nothing (an MZ-twin sibship: snipar reads the twins
+  as an IBD2 pair and imputes from one child) has $\tau^2=\tau^2_{\rm self}=1/4$ exactly. The
+  scale is taken at the frequency the posterior used (the core's float32 for snipar, the double
+  for `snipar_rel`); before that fix, float32 rounding of $1-p$ at near-monomorphic SNPs put such
+  snipar probands at $\theta^\perp\approx-10^{-6}$. Values in $[-10^{-6},0)$
+  (`neff.THETA_PERP_TOL`) are rounding and are set to 0 where they are produced.
+- **Ultra-rare SNPs.** Under a relatives' prior (`snipar_rel`) a latent parent's genotype can be
+  *more* uncertain than Hardy-Weinberg at a rare allele a relative carries (about a 1/3 carrier
+  where HWE says about $p$). Bayes allows a realized posterior variance above the prior's, and in
+  $\sigma^2$ units one such cell at minor allele frequency $2.5\times10^{-5}$ weighs about 1100:
+  in the imputation-ladder pilot (20,036 people, 10,000 simulated sites, no MAF floor) it moved
+  one duo from $\theta^\perp\approx0.53$ to $-0.012$. Over the pilot's 1,847 `snipar_rel`
+  probands, dropping the cells below MAF $10^{-3}$ changes $\theta^\perp$ with SD 0.015 per
+  proband (about 0.019 per family), mean +0.0025; 1% of probands drop by more than 0.039, the
+  largest by 0.55. With a floor of $10^{-2}$: SD 0.016, mean +0.005, 0.9% drop by more than 0.039.
+  Plain snipar (HWE prior) has no such tail (SD 0.0014 and 0.0022). The same cell inflates that
+  family's $R_{pp}$ diagonal: the tail belongs to the SNP set, not to $\theta^\perp$.
+
+**Use the GRM's SNP set.** $\theta^\perp$ and $\tau^2$ are computed over the imputation's `sites`,
+the SNPs `rdr_args` hands to `grm.rdr`. Impute with the MAF floor the GRM would use,
+`fi.impute(..., min_maf=0.01)` (or pass `sites=`), and give `grm.rdr` the genotypes of
+`res.sites`. With a floor of $10^{-3}$ or $10^{-2}$ the pilot has no negative $\theta^\perp$; the
+mean is 0.0025 or 0.005 lower (common SNPs carry slightly less information each).
+
+**What happens to a negative value.** Nothing raises. The engine logs and warns with the count
+(`diagnostics['theta_perp']`: `n_rounding_clipped`, `n_negative`, `min_negative`);
+`rdr_information` counts them (`n_negative`), leaves them out with any threshold above 0, and
+warns when it keeps them (`min_theta_perp=None`); `neff.neff_rdr` counts them as 0, with a
+warning and `n_negative` in its result. The direct-effect N_eff formulas still refuse
+$\theta^\perp<0$ (condition C2: `af_*` gives $-1$); fgwas leaves those rows out of its a-priori
+prediction.
+
 ## Fitting with PCs: the non-direct total
 
 In RDR, $v_p$ and the cross-term coefficient $c_{op}=2\,\mathrm{cov}$ are a catch-all for
@@ -359,6 +398,8 @@ uninformative. Tests: `tests/api/test_rdr_api.py` (`test_pc_direct_identificatio
 
 `falconer/fam_impute/_result.py` (`RDR_MIN_THETA_PERP`, `rdr_information`,
 `FamImputeResult.rdr_filter`, `rdr_args`), `_sink.py` (`rdr_inputs`), `greml/makegrm.py` (the
-CLI). Tests: `tests/api/test_fam_impute_rdr.py` (`test_information_rule`); the PC fit in `falconer/rdr.py`,
+CLI); negative $\theta^\perp$: `_engine.py` (`_block_accuracy`, `min_maf`), `neff.py`
+(`clip_theta_perp`). Tests: `tests/api/test_fam_impute_rdr.py` (`test_information_rule`),
+`test_fam_impute_theta_perp_sign.py` (MZ-only sibship, the ultra-rare duo, `min_maf`); the PC fit in `falconer/rdr.py`,
 tested in `tests/api/test_rdr_api.py` (also the identification flag), `test_rdr_pcfit.py` and `test_rdr_within.py` (`pc_within_family`). The calibration:
 `fam_impute/bench/pc_downstream.py --thresholds`.

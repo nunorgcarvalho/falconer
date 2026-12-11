@@ -23,7 +23,10 @@ Conditions used throughout (the note's C1-C3):
   C3  outbred, random-mating parents in Hardy-Weinberg equilibrium.
 Results are large-sample ("exact" means exact to O(p / N), p the number of columns).  Inputs with
 theta_perp < 0 (`af_*`: the imputation ignores the proband, C2 fails) are refused with a
-ValueError; the caller leaves those probands out.
+ValueError by the direct-effect formulas; the caller leaves those probands out.  The RDR
+information counts them as 0 with a RuntimeWarning (`clip_theta_perp`: a block method's realized
+theta_perp can fall below 0 at ultra-rare SNPs, methods/rdr.md "SNP set").  Values in
+[-THETA_PERP_TOL, 0) are rounding and count as 0 everywhere.
 
 Unit (D-0084, choice 1): trio-equivalents.  N_eff of an estimate is the number of unrelated trios
 (one phenotyped child, both parents genotyped) giving the same sampling variance:
@@ -62,7 +65,7 @@ __all__ = ['TARGETS', 'RDR_COMPONENTS', 'CALIBRATION_TOL', 'OMEGA',
            'theta_perp_from_omega', 'theta_perp_linear_sibship', 'omega_linear_sibship',
            'theta_perp_ibd_unphased',
            'pooled_m1', 'pooled_m2', 'neff_direct', 'neff_sibdiff', 'neff_stratified_sum',
-           'rdr_he_information', 'neff_rdr',
+           'rdr_he_information', 'neff_rdr', 'clip_theta_perp', 'THETA_PERP_TOL',
            'neff_table', 'summarize', 'log_line',
            'neff_from_se', 'predicted_se', 'to_tan', 'from_tan', 'residual_inflation',
            'theta_perp_empirical', 'calibration']
@@ -87,7 +90,8 @@ OMEGA = {
 }
 
 
-_NEG_TOL = 1e-6             # theta_perp in [-_NEG_TOL, 0) is rounding and is clipped to 0
+THETA_PERP_TOL = 1e-6       # theta_perp in [-THETA_PERP_TOL, 0) is rounding and is clipped to 0
+_NEG_TOL = THETA_PERP_TOL
 
 
 def _check_c2(tp, what='theta_perp'):
@@ -99,6 +103,30 @@ def _check_c2(tp, what='theta_perp'):
                          'proband (condition C2, e.g. af_* methods); leave those probands out'
                          % (int(bad.sum()), what))
     return np.where(np.isfinite(tp) & (tp < 0), 0.0, tp)
+
+
+def clip_theta_perp(tp, what='theta_perp', warn=True):
+    """theta_perp for the RDR information: values in [-THETA_PERP_TOL, 0) are rounding and
+    become 0; clearly negative values also become 0 (their imputation carries no information
+    about v_p beyond the proband's own genotype) with a RuntimeWarning giving their count and
+    minimum.  A block method's realized theta_perp can be clearly negative: one ultra-rare SNP
+    where a relatives' prior leaves a latent parent's genotype more uncertain than
+    Hardy-Weinberg dominates the standardized average (methods/rdr.md, "SNP set"); an `af_*`
+    method (theta_perp -1) is one too, and is better left out (`rdr_information`).  Returns
+    (clipped array, number clearly negative)."""
+    tp = np.asarray(tp, dtype=np.float64)
+    with np.errstate(invalid='ignore'):
+        neg = np.isfinite(tp) & (tp < -THETA_PERP_TOL)
+        low = np.isfinite(tp) & (tp < 0)
+    n = int(neg.sum())
+    if n and warn:
+        import warnings
+        warnings.warn('%d entries have %s < 0 (min %.3g), counted as 0: a realized posterior '
+                      'variance above the proband-alone one (ultra-rare SNPs under a relatives\' '
+                      'prior: impute with min_maf, methods/rdr.md "SNP set") or an imputation that '
+                      'ignores the proband (af_*)' % (n, what, float(tp[neg].min())),
+                      RuntimeWarning, stacklevel=3)
+    return np.where(low, 0.0, tp), n
 
 
 def _out(x):
@@ -536,8 +564,10 @@ def rdr_he_information(theta_perp, count=None):
     """Haseman-Elston information (per 1 / (M sigma^4)) of RDR's three off-diagonal designs for
     unrelated probands with the given theta_perp (neff_design.md 4.2):
         i1 = N (N - 1) / 2,  i2 = (N - 1) Theta,  i3 = (Theta^2 - sum theta_perp^2) / 2.
-    Returns (N, Theta, (i1, i2, i3)).  NaN entries (nothing imputed) are skipped."""
-    t = _check_c2(np.asarray(theta_perp, dtype=np.float64).reshape(-1))
+    Returns (N, Theta, (i1, i2, i3)).  NaN entries (nothing imputed) are skipped; negative
+    entries count as 0 (`clip_theta_perp`: rounding silently, clearly negative ones with a
+    RuntimeWarning and their count)."""
+    t, _ = clip_theta_perp(np.asarray(theta_perp, dtype=np.float64).reshape(-1))
     w = _as_rows(count, t.size, 'count', 1)
     ok = np.isfinite(t)
     t, w = t[ok], w[ok]
@@ -564,12 +594,14 @@ def neff_rdr(theta_perp, ncomp=3, count=None, M=None):
     inverts N_e (N_e - 1) = kappa_v / Var: in the three-component fit N_eff(v_p) solves
     N_e (N_e - 1) = Theta^2 - sum theta_perp^2, i.e. N_eff(v_p) ~ Theta.
 
-    theta_perp  per kept proband (after any D-0065 information rule); NaN skipped
+    theta_perp  per kept proband (after any D-0065 information rule); NaN skipped; negative
+                values count as 0 (`clip_theta_perp`: a RuntimeWarning with the count when any
+                is below -THETA_PERP_TOL, reported as 'n_negative')
     ncomp       3 (v_o, v_p, c) or 2 (v_o, v_p with c = 0)
     count       multiplicity per entry (configuration tables)
     M           number of SNPs: if given, 'var' is the sampling variance for a standardized
                 phenotype; otherwise it is Var / (M sigma^4)
-    Returns {'N', 'Theta', 'ncomp', 'info': (i1, i2, i3), 'v_o': {...}, 'v_p': {...}[, 'c': {...}]}
+    Returns {'N', 'Theta', 'ncomp', 'info': (i1, i2, i3), 'n_negative', 'v_o': {...}, 'v_p': {...}[, 'c': {...}]}
     with per component 'neff', 'var', 'estimable'.
 
     Assumptions: C1-C3; unrelated probands (relative pairs among probands add sibling-regression
@@ -584,7 +616,9 @@ def neff_rdr(theta_perp, ncomp=3, count=None, M=None):
     N, T, info = rdr_he_information(theta_perp, count)
     E, Ep = _rdr_cov(np.array(info), ncomp)
     _, Kp = _rdr_cov(np.array([0.5, 1.0, 0.5]), ncomp)       # trio reference at N_e (N_e - 1) = 1
-    out = {'N': N, 'Theta': T, 'ncomp': ncomp, 'info': info}
+    out = {'N': N, 'Theta': T, 'ncomp': ncomp, 'info': info,
+           'n_negative': clip_theta_perp(np.asarray(theta_perp, dtype=np.float64).reshape(-1),
+                                         warn=False)[1]}
     for k, name in enumerate(RDR_COMPONENTS[:ncomp]):
         c = np.zeros(ncomp)
         c[k] = 1.0

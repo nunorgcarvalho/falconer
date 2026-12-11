@@ -49,8 +49,16 @@ def rdr_information(theta_perp, source, min_theta_perp=RDR_MIN_THETA_PERP):
     methods run with `pcov=false` now report the expected value) is kept: the block methods
     cover only sibships and one-parent families, which are informative.
 
+    A negative $\theta^\perp$ below rounding (-THETA_PERP_TOL) is counted ('n_negative'):
+    with a threshold above 0 those probands are left out with the rest; without one they are
+    kept with a RuntimeWarning (`neff.neff_rdr` counts them as 0).  A block method's realized
+    $\theta^\perp$ can be negative when a few ultra-rare SNPs dominate its standardized
+    average (methods/rdr.md, "SNP set"); `af_*` methods give -1.
+
     Returns a dict: keep ((n_o,) bool: imputed and informative), min_theta_perp, n_imputed,
-    n_kept, n_excluded, excluded_by_source ({source: count}), n_unknown (NaN, kept), message."""
+    n_kept, n_excluded, excluded_by_source ({source: count}), n_unknown (NaN, kept),
+    n_negative (covered, below -THETA_PERP_TOL), message."""
+    from .neff import THETA_PERP_TOL
     tp = np.asarray(theta_perp, dtype=np.float64).reshape(-1)
     src = np.asarray(source).astype(str).reshape(-1)
     if tp.shape != src.shape:
@@ -81,9 +89,21 @@ def rdr_information(theta_perp, source, min_theta_perp=RDR_MIN_THETA_PERP):
             msg += ': ' + ', '.join('%s %d' % kv for kv in by.items())
     if unknown.any():
         msg += '; %d with no theta_perp kept' % int(unknown.sum())
+    with np.errstate(invalid='ignore'):
+        neg = covered & (tp < -THETA_PERP_TOL)
+    n_neg, n_neg_kept = int(neg.sum()), int((neg & keep).sum())
+    if n_neg:
+        msg += ('; %d with theta_perp < 0 (min %.3g), %d of them kept'
+                % (n_neg, float(tp[neg].min()), n_neg_kept))
+    if n_neg_kept:
+        import warnings
+        warnings.warn('RDR: %d kept probands have theta_perp < 0 (min %.3g); they count as 0 '
+                      'in N_eff.  Ultra-rare SNPs under a relatives\' prior: impute with min_maf '
+                      '(methods/rdr.md, "SNP set")' % (n_neg_kept, float(tp[neg & keep].min())),
+                      RuntimeWarning, stacklevel=2)
     return {'keep': keep, 'min_theta_perp': min_theta_perp, 'n_imputed': n_imp,
             'n_kept': int(keep.sum()), 'n_excluded': n_low, 'excluded_by_source': by,
-            'n_unknown': int(unknown.sum()), 'message': msg}
+            'n_unknown': int(unknown.sum()), 'n_negative': n_neg, 'message': msg}
 
 
 def _rows_1d(x, name, n=None, dtype=np.int64):

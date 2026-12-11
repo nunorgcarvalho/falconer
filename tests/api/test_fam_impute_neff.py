@@ -356,13 +356,20 @@ def test_pooled_identities():
     # pooled with trios, half sibs contribute under Model 2
     mix = ne.neff_direct(omega=[O['trio'], O['halfsib_maternal_blup']], count=[100, 2000], model='m2')
     assert mix['delta'] > ne.neff_direct(omega=[O['trio']], count=[100], model='m2')['delta']
-    for fn in (ne.neff_direct, ne.neff_rdr, ne.neff_stratified_sum):   # af_* (C2 fails)
+    for fn in (ne.neff_direct, ne.neff_stratified_sum):   # af_* (C2 fails)
         try:
             fn([0.5, -1.0])
         except ValueError:
             pass
         else:
             raise AssertionError('theta_perp < 0 must raise')
+    # RDR counts a negative theta_perp as 0, with a warning (methods/rdr.md, "SNP set")
+    import warnings
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        r = ne.neff_rdr([0.5, -1.0])
+    assert r['n_negative'] == 1 and close(r['Theta'], 0.5) and any(
+        issubclass(x.category, RuntimeWarning) for x in w)
     assert close(ne.neff_direct([0.5, -1e-9])['Theta'], 0.5)          # rounding is clipped
     try:
         ne.neff_direct([0.5], model='m2')

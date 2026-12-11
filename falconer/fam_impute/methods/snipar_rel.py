@@ -368,6 +368,8 @@ class SniparRel(Snipar):
         return ParentPrior(Hm, Hf, joint=np.concatenate(joints, axis=0),
                            joint_rows=st.fam_of_t[t])
 
+    _v_freq32 = False      # V (`_snipar_lik`) is at the run's double-precision frequency
+
     def _freq_arrays(self, plan, block):
         if plan.state.use_pc:
             return _pc_freq_arrays(plan.state, block)

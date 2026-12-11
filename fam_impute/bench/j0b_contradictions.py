@@ -69,7 +69,8 @@ calls in 6% of the length, as measured), each of length m plus an exponential of
 inside its region, and a share `art_spill` reaching up to 0.5 cM past an edge (none in the
 'art0' models).  With 'mask'
 the chain gets the regions as masked regions (`build_track`'s `masked_regions`; calls whose
-midpoint lies in a region dropped, the others clipped; 'clip': clipped only).  The 'rart' and
+midpoint lies in a region dropped, the others clipped; 'clip': clipped only; 'piece': clipped,
+and the pieces a region cut off shorter than the model's threshold dropped).  The 'rart' and
 'rmask' models use the pipeline's mask (`--mask-file`, e.g. h2est's hapibd_artifact_mask.bed)
 placed on the simulated genome by chromosome (chr i on the i-th simulated chromosome) at the
 same cM positions (the simulated map is human-like, not the same map: an approximation;
@@ -147,6 +148,10 @@ for _k in ('meas', 'meas2f', 'truem'):
     CALLS[_k + '_rart_mask'] = dict(CALLS[_k], real=True, art=_ART['art'], mask=True)
     CALLS[_k + '_rart_clip'] = dict(CALLS[_k], real=True, art=_ART['art'], mask=True, clip=True)
     CALLS[_k + '_rmask'] = dict(CALLS[_k], real=True, mask=True)
+    # the piece rule: clip, then drop the pieces a region cut off shorter than the threshold
+    CALLS[_k + '_rart_piece'] = dict(CALLS[_k], real=True, art=_ART['art'], mask=True,
+                                     clip=True, piece=True)
+    CALLS[_k + '_rpiece'] = dict(CALLS[_k], real=True, mask=True, clip=True, piece=True)
 FALSE_MEAN = 1.0
 EPS_CM = 1.0
 KINDS = ('false', 'end', 'short', 'switch', 'other')
@@ -482,7 +487,8 @@ def trace(S, c, segs, labels, opts, cfg, truth, chrom_seconds):
     from falconer.fam_impute.transmission import trace_couple
     kw = dict(ids=S['ids'], degree=3, fallback_degree=2, fallback_scope='chromosome', opts=opts,
               configs=truth, mask_outside=True, tol_cm=float(cfg.get('tol_cm', 0.0)), kmax=2,
-              masked_regions=mask_of(cfg, S['maps']), mask_midpoint=not cfg.get('clip'))
+              masked_regions=mask_of(cfg, S['maps']), mask_midpoint=not cfg.get('clip'),
+              mask_min_piece_cm=float(cfg.get('min_cm', 0.0)) if cfg.get('piece') else 0.0)
     if not chrom_seconds:
         ct = trace_couple(S['fam'], c, segs, S['maps'], labels, **kw)
         return ([] if ct is None else [ct]), []

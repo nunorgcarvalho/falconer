@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""falconer.fam_impute.transmission, J-3: soft evidence for called segments (`_soft`; design
+notes/fam_impute/J3_soft_evidence_design.md).
+
+Checks:
+  * with no edit kinds the soft runner is the strict chain (posteriors, log Z);
+  * exactness against a dense reference of the edited chain, written independently: every
+    state of the compiled pedigree, a dictionary of patterns, the design's table of outcomes
+    applied pair by pair to each (state, event), forward from the chromosome's start and
+    backward on the stored steps; posteriors at every site and log Z, for each set of edits
+    (S, S+F+G, S+F+G+U, lazy U), on calls with shifted ends, false runs, gaps and missed
+    segments;
+  * the result does not depend on the root (S, F and G open at the root are represented);
+  * on calls with errors the soft chain restarts less than the strict chain and reports the
+    edits it used (`ChainResult.edits`);
+  * the readout's mixing near breakpoints (`chrom_weights` with soft traces).
+Simulated data only.
+
+    python3 tests/api/test_transmission_soft.py        (or: pytest tests/api)
+"""
+import importlib.util
+import math
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import numpy as np  # noqa: E402
+import scipy.linalg  # noqa: E402
+
+from falconer.fam_impute.transmission import ChainOptions, run_chain, SoftModel  # noqa: E402
+from falconer.fam_impute.transmission._chain import _Runner  # noqa: E402
+from falconer.fam_impute.transmission._soft import plus_one  # noqa: E402
+from falconer.fam_impute.transmission._track import Track  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location(
+    'tm2_chain_tests_soft', os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         'test_transmission_chain.py'))
+tc = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(tc)
+
+L = 150.0
+
+
+# ---- the dense reference ----------------------------------------------------------------------
+
+class Ref:
+    """The edited chain over every state (module notes), forward from 0 with no edit open."""
+
+    def __init__(self, spec, track, opts):
+        self.spec, self.track, self.M = spec, track, opts.soft
+        sp = spec.sp
+        cp = sp.cp
+        # the soft runner's sites (a midpoint in long intervals)
+        from falconer.fam_impute.transmission._soft import SoftRunner
+        self.R = SoftRunner(spec, track, opts)
+        R = self.R
+        fm = sum(1 << b for b in sp.fixed)
+        fv = sum(v << b for b, v in sp.fixed.items())
+        self.allst = [s for s in range(2 ** cp.B) if (s & fm) == fv]
+        self.P = sp.pack_ints(self.allst)
+        self.n = len(self.allst)
+        idx = {s: i for i, s in enumerate(self.allst)}
+        self.codes = sp.pair_codes(self.P).astype(int)
+        self.mi = R._mapidx(self.P)
+        self.flips = [np.array([idx[s ^ ev.mask] for s in self.allst]) for ev in cp.events]
+        self.kind = sp.pair_kind.astype(int)
+        self.np_ = sp.n_pairs
+        c = track.codes.astype(int)
+        self.c = c
+        self.x = np.asarray(track.lo, float)
+        self.bps = [[t for t in range(track.J - 1) if c[t, p] != c[t + 1, p]]
+                    for p in range(self.np_)]
+
+    # geometry, forward only
+    def nbp(self, t, p):
+        for u in self.bps[p]:
+            if u > t:
+                return u
+        return None
+
+    def host_ahead(self, t, anchor):
+        return t + 1 < self.track.J - 1 and abs(self.x[t + 1] - self.x[anchor]) <= self.M.reach_cm
+
+    def options(self, t, p, edit, a, b, allow_u):
+        """[(new edit or None, factor, host)] of pair p (edited code a before, b after)."""
+        M, c = self.M, self.c
+        cb, ca = c[t, p], c[t + 1, p]
+        if cb < 0:
+            return [(None, 1.0, False)]
+        ch = cb != ca
+        k = self.kind[p]
+        x = self.x[t]
+        sw = math.sqrt(M.rho / 4)
+        fw = math.sqrt(M.false_rate * M.false_mu * math.exp(M.false_mu * M.min_cm / 100))
+        gw = math.sqrt(M.gap_rate * M.gap_nu)
+        out = []
+        if edit is None:
+            if ch:
+                if b == ca:
+                    out.append((None, 1.0, True))
+                if b == cb:
+                    if 'S' in M.edits and self.host_ahead(t, t):
+                        out.append(((p, 'Sp', t, cb), sw, False))
+                    t2 = self.nbp(t, p)
+                    if t2 is not None and c[t2 + 1, p] == cb:
+                        if 'F' in M.edits and ca in plus_one(k, cb):
+                            out.append(((p, 'F', t2, cb), fw, False))
+                        if 'G' in M.edits and cb in plus_one(k, ca) and \
+                                self.x[t2] - x <= M.gap_max_cm:
+                            out.append(((p, 'G', t2, cb), gw, False))
+            else:
+                if b == cb:
+                    out.append((None, 1.0, False))
+                t2 = self.nbp(t, p)
+                if 'S' in M.edits and t2 is not None and self.x[t2] - x <= M.reach_cm and \
+                        b == c[t2 + 1, p]:
+                    out.append(((p, 'Sa', t2, b), sw, False))
+                if allow_u and b in plus_one(k, cb):
+                    if M.q2 is not None and cb != 0:
+                        out.append(((p, 'U2', t, b), M.q2, False))
+                    else:
+                        out.append(((p, 'U', t, b), 1.0, False))
+            return out
+        _, kd, anc, code = edit
+        if kd in ('Sa', 'F', 'G'):
+            if anc == t:
+                if b == code:
+                    out.append((None, {'Sa': sw, 'F': fw, 'G': gw}[kd], False))
+            elif not ch and b == code:
+                out.append((edit, 1.0, False))
+            return out
+        if kd == 'Sp':
+            if ch or x - self.x[anc] > M.reach_cm:
+                return out
+            if b == code and self.host_ahead(t, anc):
+                out.append((edit, 1.0, False))
+            if b == cb:
+                out.append((None, sw, False))
+            return out
+        if ch:
+            return out
+        lm = (x - self.x[anc]) / 100
+        if b == code and x - self.x[anc] <= M.min_cm + 400.0 / M.kappa:
+            out.append((edit, 1.0, False))
+        if b == cb:
+            out.append((None, math.exp(-M.kappa * max(0.0, lm - M.min_cm / 100))
+                        if kd == 'U' else 1.0, False))
+        return out
+
+    def outcomes(self, t, key, row, event, allow_u):
+        ed = {e[0]: e for e in key}
+        a = self.c[t].copy()
+        for e in key:
+            a[e[0]] = e[3]
+        per = []
+        for p in range(self.np_):
+            o = self.options(t, p, ed.get(p), int(a[p]), int(row[p]), allow_u)
+            if not o:
+                return {}
+            per.append(o)
+        res = {}
+        import itertools
+        for combo in itertools.product(*per):
+            if event and not any(h for _, _, h in combo):
+                continue
+            edits = [e for e, _, _ in combo if e is not None]
+            if sum(1 for e in edits if e[1] in ('F', 'G', 'U', 'U2')) > self.M.max_islands:
+                continue
+            nk = tuple(sorted(edits))
+            res[nk] = res.get(nk, 0.0) + float(np.prod([f for _, f, _ in combo]))
+        return res
+
+    def ecode(self, j, key):
+        e = self.c[j].copy()
+        for x in key:
+            e[x[0]] = x[3]
+        return e
+
+    def hidden(self, k, key, a):
+        R = self.R
+        j = R.itv[k]
+        lens = R.cum[:, k + 1] - R.cum[:, k]
+        C = np.flatnonzero(np.all((self.codes == self.ecode(j, key)) |
+                                  (self.ecode(j, key) < 0), axis=1))
+        pos = -np.ones(self.n, int)
+        pos[C] = np.arange(C.size)
+        A = np.zeros((C.size, C.size))
+        for e in R._active(lens):
+            f = pos[self.flips[e][C]]
+            v = lens[self.mi[C, e]]
+            ok = f >= 0
+            A[np.flatnonzero(ok), f[ok]] += v[ok]
+            A[np.arange(C.size), np.arange(C.size)] -= v
+        cost = sum(self.M.rate(e[1]) for e in key) * (R.pos[k + 1] - R.pos[k]) / 100
+        E = scipy.linalg.expm(A) * math.exp(-cost)
+        out = np.zeros((self.n, self.n))
+        out[np.ix_(C, C)] = E
+        return out
+
+    def jump(self, t, keys, allow_u):
+        """{(key, newkey): (n, n) matrix} at breakpoint t."""
+        R = self.R
+        rates = np.array([m.slope(self.x[t]) for m in self.spec.maps])
+        act = R._active(rates)
+        out = {}
+        for key in keys:
+            a = self.ecode(t, key)
+            ok = np.all((self.codes == a) | (a < 0), axis=1)
+            for s in np.flatnonzero(ok):
+                for nk, f in self.outcomes(t, key, a, False, allow_u).items():
+                    out.setdefault((key, nk), np.zeros((self.n, self.n)))[s, s] += f
+                for e in act:
+                    lam = rates[self.mi[s, e]]
+                    if lam <= 0:
+                        continue
+                    s2 = self.flips[e][s]
+                    for nk, f in self.outcomes(t, key, self.codes[s2], True, allow_u).items():
+                        out.setdefault((key, nk), np.zeros((self.n, self.n)))[s, s2] += lam * f
+        return out
+
+    def run(self):
+        R, M = self.R, self.M
+        c0 = self.c[0]
+        a = R._pi(self.P) * np.all((self.codes == c0) | (c0 < 0), axis=1)
+        fw = {(): a}
+        logz = 0.0
+        s = a.sum()
+        logz += np.log(s)
+        fw = {(): a / s}
+        hist = [fw]
+        steps = []
+        for k in range(R.K - 1):
+            if R.itv[k] == R.itv[k + 1]:
+                ops = {(key, key): self.hidden(k, key, None) for key in fw}
+            else:
+                t = int(R.itv[k])
+                allow = 'U' in M.edits and not M.lazy_u
+                ops = self.jump(t, list(fw), allow)
+                tot = sum((fw[kk] @ m).sum() for (kk, _), m in ops.items())
+                if not tot > 0 and 'U' in M.edits and M.lazy_u:
+                    ops = self.jump(t, list(fw), True)
+            new = {}
+            for (kk, nk), m in ops.items():
+                v = fw[kk] @ m
+                new[nk] = new.get(nk, 0.0) + v
+            new = {kk: v for kk, v in new.items() if v.sum() > 0}
+            s = sum(v.sum() for v in new.values())
+            assert s > 0, 'the reference needs a track without restarts'
+            logz += np.log(s)
+            fw = {kk: v / s for kk, v in new.items()}
+            hist.append(fw)
+            steps.append(ops)
+        b = {kk: np.ones(self.n) for kk in fw}
+        post = [None] * R.K
+        for k in range(R.K - 1, -1, -1):
+            p = sum(hist[k][kk] * b.get(kk, 0.0) for kk in hist[k])
+            post[k] = p / p.sum()
+            if k:
+                nb = {}
+                for (kk, nk), m in steps[k - 1].items():
+                    if nk in b:
+                        nb[kk] = nb.get(kk, 0.0) + m @ b[nk]
+                tot = max(v.max() for v in nb.values())
+                b = {kk: v / tot for kk, v in nb.items()}
+        return logz, post
+
+
+def max_err(sp, res, post, allst):
+    err = 0.0
+    for k in range(len(post)):
+        mine = dict(zip(sp.to_ints(res.live[k]), res.post[k]))
+        for i, s in enumerate(allst):
+            err = max(err, abs(mine.get(s, 0.0) - post[k][i]))
+    return err
+
+
+# ---- call errors on a simulated path ----------------------------------------------------------
+
+def noisy_track(sp, pts, rng, shift_sd=0.4, n_false=1, n_gap=1, n_miss=1, thr_cm=0.0):
+    """A track from a path's pair codes with errors: runs above both neighbors shorter than
+    `thr_cm` dropped (missed segments), every pair breakpoint moved by a normal error, false
+    runs (+1 allele), gaps (-1) and missed stretches (-1) of 0.5-3 cM.  Codes are unphased-like
+    integers per pair kind (plus_one / its inverse)."""
+    states = sp.pack_ints([s for _, s in pts])
+    codes = sp.pair_codes(states).astype(int)
+    xs = np.array([x for x, _ in pts] + [L])
+    grid = np.linspace(0, L, 3001)
+    seg = np.searchsorted(xs, grid, side='right') - 1
+    G = codes[np.clip(seg, 0, len(pts) - 1)]                  # (grid, pairs)
+    n_p = codes.shape[1]
+    step = L / 3000
+    for p in range(n_p):
+        col = G[:, p]
+        ch = np.r_[0, np.flatnonzero(col[1:] != col[:-1]) + 1, col.size]
+        for a, b in zip(ch[1:-2], ch[2:-1]):                   # inner runs [a, b)
+            c0, c1 = col[a - 1], col[b]
+            if c0 == c1 and col[a] in plus_one(int(sp.pair_kind[p]), c0) and \
+                    (b - a) * step < thr_cm:
+                G[a:b, p] = c0
+    out = G.copy()
+    for p in range(n_p):
+        col = G[:, p]
+        ch = np.flatnonzero(col[1:] != col[:-1])
+        for i in ch:                                          # shift each breakpoint
+            d = int(round(rng.normal(0, shift_sd) / (L / 3000)))
+            lo, hi = sorted((i + 1, i + 1 + d))
+            lo, hi = max(lo, 0), min(hi, grid.size)
+            out[lo:hi, p] = col[i] if d > 0 else col[i + 1]
+    kind = sp.pair_kind
+    for _ in range(n_false + n_gap + n_miss):
+        p = int(rng.integers(n_p))
+        a = int(rng.integers(100, 2800))
+        ln = int(rng.integers(10, 60))
+        c = out[a, p]
+        if _ < n_false:
+            up = plus_one(int(kind[p]), c)
+            if up:
+                out[a:a + ln, p] = np.where(out[a:a + ln, p] == c, up[0], out[a:a + ln, p])
+        else:
+            dn = [v for v in range(16) if c in plus_one(int(kind[p]), v)]
+            if dn:
+                out[a:a + ln, p] = np.where(out[a:a + ln, p] == c, dn[0], out[a:a + ln, p])
+    ch = np.flatnonzero((out[1:] != out[:-1]).any(axis=1))
+    st = np.r_[0.0, grid[ch + 1]]
+    en = np.r_[grid[ch + 1], L]
+    cs = np.r_[out[:1], out[ch + 1]]
+    return Track.manual('1', st, en, cs.astype(np.int8))
+
+
+CASES = [
+    ('three sibs, unphased', dict(nkids=3), False, 0.0),
+    ('two sibs, an aunt per side', dict(nkids=2, mat='aunt', pat='aunt'), False, 0.0),
+    ('two sibs, a cousin, phased', dict(nkids=2, mat='cousin', lab=True), True, 0.0),
+]
+
+MODELS = [   # (name, model, noise: false runs, gaps, misses)
+    ('S', SoftModel(edits='S'), (0, 0, 0)),
+    ('SFG', SoftModel(edits='SFG'), (1, 1, 1)),
+    ('SFGU', SoftModel(edits='SFGU', max_islands=2), (1, 1, 1)),
+    ('SU lazy', SoftModel(edits='SU', lazy_u=True), (0, 0, 0)),
+    ('SFGU q2', SoftModel(edits='SFGU', q2=0.2), (1, 1, 1)),
+]
+
+
+def _family(kw, labeled):
+    P, tg = tc.proto(**kw)
+    return tc.compiled(P, tg, labeled)
+
+
+def _cases():
+    for name, kw, labeled, switch in CASES:
+        cp = _family(kw, labeled)
+        spec = tc.make_spec(cp, L=L, ratio=1.6, switch=switch)
+        for seed in (1, 2):
+            rng = np.random.default_rng(seed)
+            pts = tc.simulate_path(spec, L, rng)
+            yield name, seed, spec, pts, rng
+
+
+# ---- tests ----------------------------------------------------------------------------------
+
+def test_no_edits_is_strict():
+    """SoftModel(edits='') runs the strict chain: the same posteriors and log Z."""
+    for name, seed, spec, pts, rng in _cases():
+        tr = tc.track_from_path(spec.sp, pts, L)
+        r1 = run_chain(spec, tr, ChainOptions(prune=0.0, knot_cm=20.0))
+        r2 = run_chain(spec, tr, ChainOptions(prune=0.0, knot_cm=20.0, soft=SoftModel(edits='')))
+        sp = spec.sp
+        at = {round(x, 9): k for k, x in enumerate(r1.pos)}
+        for kb, x in enumerate(r2.pos):
+            ka = at.get(round(x, 9))
+            if ka is None or r1.interval[ka] != r2.interval[kb]:
+                continue
+            A = dict(zip(sp.to_ints(r1.live[ka]), r1.post[ka]))
+            B = dict(zip(sp.to_ints(r2.live[kb]), r2.post[kb]))
+            assert max(abs(A.get(s, 0) - B.get(s, 0)) for s in set(A) | set(B)) < 1e-12
+        assert abs(r1.log_z - r2.log_z) < 1e-9 * max(1, abs(r1.log_z)), (name, seed)
+
+
+def test_reference():
+    """Each set of edits equals the dense reference (no pruning, root at the start)."""
+    n = 0
+    lazy = 0
+    for name, seed, spec, pts, rng in _cases():
+        for mname, M, (nf, ng, nm) in MODELS:
+            tr = noisy_track(spec.sp, pts, np.random.default_rng(seed + 10), shift_sd=0.3,
+                             n_false=nf, n_gap=ng, n_miss=nm, thr_cm=4.0 if M.lazy_u else 0)
+            opts = ChainOptions(prune=0.0, knot_cm=20.0, soft=M, root=0)
+            try:
+                lz, post = Ref(spec, tr, opts).run()
+            except AssertionError:
+                continue                                  # the reference does not restart
+            res = run_chain(spec, tr, opts)
+            assert res.diagnostics['restarts'] == 0, (name, seed, mname)
+            err = max_err(spec.sp, res, post, Ref(spec, tr, opts).allst)
+            assert err < 1e-8, (name, seed, mname, err)
+            assert abs(res.log_z - lz) < 1e-7 * max(1, abs(lz)), (name, seed, mname, res.log_z, lz)
+            lazy += res.diagnostics['soft']['lazy_u_passes']
+            n += 1
+    assert n >= 18 and lazy > 0, (n, lazy)
+
+
+def test_root_independent():
+    """S, F and G (U is not represented at the root): the same posteriors and log Z wherever
+    the root is, among intervals at least 2W long (the root's site at their midpoint, where no
+    shift is open)."""
+    n = 0
+    for name, seed, spec, pts, rng in _cases():
+        tr = noisy_track(spec.sp, pts, rng)
+        M = SoftModel(edits='SFG')
+        base = run_chain(spec, tr, ChainOptions(prune=0.0, knot_cm=20.0, soft=M, root=0))
+        if base.diagnostics['restarts']:
+            continue
+        sp = spec.sp
+        js = np.flatnonzero(tr.end - tr.start >= 2 * M.reach_cm)
+        n += js.size > 1
+        for j in js[1::max(1, js.size // 4)].tolist():
+            res = run_chain(spec, tr, ChainOptions(prune=0.0, knot_cm=20.0, soft=M, root=j))
+            for k in range(res.pos.size):
+                A = dict(zip(sp.to_ints(base.live[k]), base.post[k]))
+                B = dict(zip(sp.to_ints(res.live[k]), res.post[k]))
+                e = max(abs(A.get(s, 0) - B.get(s, 0)) for s in set(A) | set(B))
+                assert e < 1e-8, (name, seed, j, k, e)
+            assert abs(res.log_z - base.log_z) < 1e-8 * max(1, abs(base.log_z)), (name, seed, j)
+    assert n >= 4, n
+
+
+def test_fewer_restarts_and_edits_reported():
+    """On noisy calls the soft chain restarts less than the strict chain, and its edit
+    posteriors name the pairs and kinds it used."""
+    rs, rh = 0, 0
+    used = set()
+    for name, seed, spec, pts, rng in _cases():
+        tr = noisy_track(spec.sp, pts, rng)
+        strict = run_chain(spec, tr, ChainOptions())
+        soft = run_chain(spec, tr, ChainOptions(soft=SoftModel()))
+        rs += strict.diagnostics['restarts'] + len(strict.diagnostics['skipped'])
+        rh += soft.diagnostics['restarts'] + len(soft.diagnostics['skipped'])
+        for ek in soft.edits:
+            assert all(0 <= w <= 1 + 1e-9 for w in ek.values())
+            used |= {kd for (kd, p), w in ek.items() if w > 0.5}
+        for k in range(soft.pos.size):
+            assert abs(soft.post[k].sum() - 1) < 1e-9
+    assert rh < rs, (rh, rs)
+    assert 'S' in used, used
+
+
+def test_lumped():
+    """The lumped chain on edited observations: with every state its own class it is the exact
+    soft chain; over configurations it stays close on unphased families."""
+    for name, seed, spec, pts, rng in _cases():
+        tr = noisy_track(spec.sp, pts, rng)
+        M = SoftModel()
+        o = ChainOptions(prune=0.0, knot_cm=20.0, soft=M)
+        ex = run_chain(spec, tr, o)
+        ls = run_chain(spec, tr, o, chain='lumped-state')
+        sp = spec.sp
+        for k in range(ex.pos.size):
+            A = dict(zip(sp.to_ints(ex.live[k]), ex.post[k]))
+            B = dict(zip(sp.to_ints(ls.live[k]), ls.post[k]))
+            e = max(abs(A.get(s, 0) - B.get(s, 0)) for s in set(A) | set(B))
+            assert e < 1e-6, (name, seed, k, e)
+        assert abs(ex.log_z - ls.log_z) < 1e-6 * max(1, abs(ex.log_z)), (name, seed)
+        assert ls.diagnostics['soft']['max_patterns'] >= 1 and ls.bit_mean is not None
+        lc = run_chain(spec, tr, ChainOptions(soft=M), chain='lumped')
+        assert lc.diagnostics['restarts'] <= ex.diagnostics['restarts'] + 1, (name, seed)
+
+
+def test_readout_mixing():
+    """chrom_weights with a soft trace: a SNP at distance d from a breakpoint between abutting
+    intervals takes (1/2) exp(-rho d) from the far side's site; none across a gap, none beyond
+    the reach, none with mix=False."""
+    from types import SimpleNamespace
+    from falconer.fam_impute.transmission import chrom_weights
+    # intervals [0, 10], [10, 20], gap, [25, 40]; sites at ends
+    pos = np.array([0.0, 10.0, 10.0, 20.0, 25.0, 40.0])
+    itv = np.array([0, 0, 1, 1, 2, 2])
+    cfg = [(np.array([0]), np.array([1.0])), (np.array([0]), np.array([1.0])),
+           (np.array([1]), np.array([1.0])), (np.array([1]), np.array([1.0])),
+           (np.array([2]), np.array([1.0])), (np.array([2]), np.array([1.0]))]
+    rho = 283.0
+    ct = SimpleNamespace(status='ok', configs=cfg, keys=['a', 'b', 'c'], pos=pos, interval=itv,
+                         interval_start=np.array([0.0, 0, 10, 10, 25, 25]),
+                         interval_end=np.array([10.0, 10, 20, 20, 40, 40]), side_coded=[],
+                         label_post={},
+                         diagnostics=dict(soft=dict(model=dict(rho=rho, reach_cm=2.5))))
+    x = np.array([10.2, 9.9, 15.0, 20.0, 25.1, 12.6])
+    W = chrom_weights(ct, x)[0].toarray()
+    w = 0.5 * np.exp(-rho * 0.2 / 100)
+    assert np.allclose(W[0], [w, 1 - w, 0])
+    w = 0.5 * np.exp(-rho * 0.1 / 100)
+    assert np.allclose(W[1], [1 - w, w, 0])
+    assert np.allclose(W[2], [0, 1, 0])              # beyond the reach
+    assert np.allclose(W[3], [0, 1, 0])              # a gap follows: nothing to mix
+    assert np.allclose(W[4], [0, 0, 1])
+    assert np.allclose(W[5], [0, 1, 0])              # 2.6 cM: beyond the reach
+    assert np.allclose(W.sum(axis=1), 1)
+    W0 = chrom_weights(ct, x, mix=False)[0].toarray()
+    assert np.allclose(W0[0], [0, 1, 0]) and np.allclose(W0[1], [1, 0, 0])
+
+
+if __name__ == '__main__':
+    for name, fn in list(globals().items()):
+        if name.startswith('test_') and callable(fn):
+            fn()
+            print(name, 'ok')

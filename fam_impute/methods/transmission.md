@@ -94,3 +94,23 @@ therefore the same posteriors and log Z. The Python methods are the reference; `
 (all of falconer's kernels) or `_kernel.use_kernel(False)` runs them, and stage B falls back to
 them when the kernel cannot be built. The tests run every transmission test on both paths
 (`tests/api/conftest.py`) and compare the paths directly (`test_transmission_kernel.py`).
+
+## Soft evidence for called segments (J-3)
+
+With `ChainOptions(soft=SoftModel(...))` the chain runs on edited observations
+(`transmission/_soft.py`; design `notes/fam_impute/J3_soft_evidence_design.md`): a live entry is
+a (state, pattern) pair, the pattern being the open edits (a shifted segment end, a false or
+background run, a gap, a missed segment) that fix each pair's edited code. Nothing new runs in C:
+the hidden moves call the closure with a pattern's edited codes, and the breakpoint step calls
+the same move check with -1 on the pairs that have a choice, then reads those pairs' codes with
+`pair_codes`. So the kernels stay exact against Python, and the decisions keep their rules:
+
+| site | decision | robust? |
+|---|---|---|
+| `SoftRunner.sfilter` (exact and lumped) | which entries are dropped | the pruning rule above, over entries ordered by pattern (sorted edit tuples) then state key |
+| `_Pattern`, `_combine` | which edits a candidate may open or close | combinatorial (codes, transition indices, distances against the reach) |
+| lazy U | whether U is tried at a breakpoint | combinatorial (no candidate survives without it) |
+| readout mixing (`chrom_weights`) | none (weights only) | - |
+
+The edits' weights (open and close factors, per-Morgan costs) only scale weights. The live-set
+limit counts entries (states times patterns).

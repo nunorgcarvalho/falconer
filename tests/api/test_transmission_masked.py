@@ -178,6 +178,8 @@ def test_event_bound_and_mask_restarts():
     d = r.diagnostics
     assert d['mask_restarts'] == 1 and d['restarts'] == 0 and d['mask_k'][0] == -1
     assert d['mask_restart_pos'] == [(40.0, 52.0)] and d.get('log_z_pieces')
+    r2 = run_chain(spec, tr, ChainOptions(prune=0.0, mask_kmax=2, on_contradiction='fail'))
+    assert r2.diagnostics['mask_restarts'] == 1 and abs(r2.log_z - r.log_z) < 1e-12
     # an expansion over closure_cap: a restart, not a limit
     from falconer.fam_impute.transmission._states import LimitExceeded
     orig = _Runner._window

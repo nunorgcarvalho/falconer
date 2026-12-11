@@ -90,8 +90,8 @@ ignored and up to $k$ events happen, with their Haldane probabilities over the r
 $k$ is the smallest number, at most `mask_kmax`, whose tail (the probability of more than $k$
 events, the events independent, each at its largest probability over the orientation bits) is
 at most `mask_tail`; a region where no such $k$ exists, or whose expansion reaches
-`closure_cap`, is crossed by a restart on the far side.  These **mask restarts** are counted
-apart from the restarts of contradictions (diagnostics 'mask_restarts', 'mask_restart_pos'),
+`closure_cap`, is crossed by a restart on the far side.  These **mask restarts** (allowed with
+on_contradiction='fail' too) are counted apart from the restarts of contradictions (diagnostics 'mask_restarts', 'mask_restart_pos'),
 and like them they make log Z a sum over pieces.  The choice of $k$ is computed with scalar
 `math` on the map values, so it is the same on every CPU.  With soft evidence no edit stays
 open across a masked region (`_soft`).  Diagnostics 'masked_regions', 'masked_cm' and
@@ -847,7 +847,7 @@ class _Runner:
         return op, op.dst, np.maximum(op.fwd(alpha), 0.0)
 
     def _restart(self, src, j_next, where=None):
-        if self.o.on_contradiction == 'fail':
+        if self.o.on_contradiction == 'fail' and not getattr(self, '_masking', False):
             raise ChainError('no compatible state is reached at %s' % (where,))
         P, st, stopped = self._enumerate(j_next, cap=self.o.max_live,
                                          max_steps=max(1, min(self.o.start_steps, self._budget())))
@@ -925,7 +925,11 @@ class _Runner:
     def _mask_restart(self, src, jn, where):
         """A restart on the far side of a masked region, counted apart from contradictions."""
         n0 = len(self.restart_pos)
-        op, P = self._restart(src, jn, where)
+        self._masking = True                  # not a contradiction: allowed with 'fail' too
+        try:
+            op, P = self._restart(src, jn, where)
+        finally:
+            self._masking = False
         self.restarts -= 1
         del self.restart_pos[n0:]
         self.mask_restarts += 1

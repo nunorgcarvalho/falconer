@@ -47,6 +47,11 @@ TM-3, stage C: the per-SNP readout (`_readout`; design 4.1, 3.3, 6.2):
     readout of spans with no map and, with only the children's IBD, `snipar_lin`'s exact
     Mendelian prior.
 
+J-3, soft evidence for called segments (`_soft`, design `J3_soft_evidence_design.md`):
+  * `SoftModel`: the error model of called segments (shifted ends, false or background runs,
+    gaps, missed segments); `ChainOptions(soft=SoftModel(...))` runs the exact chain on
+    edited observations, restarting only where the data contradict the pedigree beyond it.
+
 Not yet a fam_impute method: nothing here is registered or changes a default."""
 from ._compile import (compile_pedigree, CompiledPedigree, Partition, PairObservation,  # noqa: F401
                        CompatibleSet, Event, KIND_MEIOSIS, KIND_LABEL, KIND_ORIENTATION,
@@ -60,5 +65,6 @@ from ._chain import (ChainOptions, ChainSpec, ChainResult, ChainError, run_chain
                      prepare_track, Prepared)
 from ._trace import (ChromTrace, CoupleTrace, trace_pedigree, trace_window,  # noqa: F401,E402
                      trace_couple)
+from ._soft import SoftModel  # noqa: F401,E402
 from ._readout import (Readout, read_configs, read_chrom, chrom_weights,  # noqa: F401,E402
                        single_locus_weights, parse_config, ERROR_RATE)

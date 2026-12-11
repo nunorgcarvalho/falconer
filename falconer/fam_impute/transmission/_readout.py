@@ -67,7 +67,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import scipy.sparse as sps
 
-__all__ = ['Readout', 'parse_config', 'read_configs', 'read_chrom', 'chrom_weights',
+__all__ = ['Readout', 'parse_config', 'read_configs', 'read_chrom', 'chrom_weights', 'masked_snps',
            'single_locus_weights', 'ERROR_RATE']
 
 ERROR_RATE = 1e-3                 # default per-call genotyping-error rate (D-0076 item 7)
@@ -254,6 +254,9 @@ class Readout:
     alleles     {proband id: dict(mother_transmitted, mother_untransmitted, father_transmitted,
                 father_untransmitted)}: P(the allele is 1); the variance of each is p (1 - p)
     n_configs   (m,) configurations with weight at the SNP
+    masked      (m,) bool: the SNP lies in a masked region (`read_chrom`; design
+                `J3_soft_evidence_design.md` section 11): nothing was observed there, and its
+                configurations are the chain's posterior across the region
     diagnostics dict"""
     status: np.ndarray
     log_lik: np.ndarray
@@ -268,6 +271,7 @@ class Readout:
     alleles: dict = field(default_factory=dict)
     n_configs: np.ndarray = None
     diagnostics: dict = field(default_factory=dict)
+    masked: np.ndarray = None
 
 
 def _as_rows(x, ids, m, name):
@@ -515,7 +519,13 @@ def chrom_weights(ct, snp_cm, mix=None):
             False: no mixing.  With truncations (edit T) in the model, a called end that one
             pair sees alone also gives a SNP on its lower side, at distance d below the
             caller's minimum length m, the weight s (m - d) of the far side (s the two
-            people's switch rates summed: the chance the true end lies beyond d; design 9.4)."""
+            people's switch rates summed: the chance the true end lies beyond d; design 9.4).
+
+    A SNP in a masked region (the trace's diagnostics 'masked_regions'; design section 11)
+    between two intervals takes the weights of the two sites on either side of the region,
+    linear in its position across the region (the chain crosses the region in one step, so
+    this is its posterior there up to the interpolation); in a masked region at a chromosome's
+    end, the weights of the nearest site.  `masked_snps` flags them."""
     x = np.asarray(snp_cm, dtype=np.float64)
     m = x.size
     nk = len(ct.keys)
@@ -595,11 +605,28 @@ def chrom_weights(ct, snp_cm, mix=None):
             big = tot > 1.0
             wl[big] /= tot[big]
             wr[big] /= tot[big]
+    # SNPs in masked regions: the sites on either side of the region
+    msk = _in_masked(ct, x) & ~inside
+    for i in np.flatnonzero(msk).tolist():
+        lo_, hi_ = _masked_span(ct, x[i])
+        ql = np.flatnonzero(np.abs(b - lo_) < 1e-9)
+        qr = np.flatnonzero(np.abs(a - hi_) < 1e-9)
+        if ql.size and qr.size:
+            k0[i], k1[i] = s1[ql[0]], s0[qr[0]]
+            t[i] = min(1.0, max(0.0, (x[i] - lo_) / (hi_ - lo_))) if hi_ > lo_ else 0.0
+        elif ql.size and ql[0] == a.size - 1:
+            k0[i] = k1[i] = s1[ql[0]]
+            t[i] = 0.0
+        elif qr.size and qr[0] == 0:
+            k0[i] = k1[i] = s0[qr[0]]
+            t[i] = 0.0
+        else:
+            msk[i] = False                    # next to a dropped span: no weights
     rows, cols, vals = [], [], []
     site = [None] * K
     for k in range(K):
         site[k] = ct.configs[k]
-    for i in np.flatnonzero(inside).tolist():
+    for i in np.flatnonzero(inside | msk).tolist():
         wn = 1.0 - wl[i] - wr[i]
         for kk, wt in ((k0[i], wn * (1.0 - t[i])), (k1[i], wn * t[i]), (kl[i], wl[i]),
                        (kr[i], wr[i])):
@@ -618,9 +645,38 @@ def chrom_weights(ct, snp_cm, mix=None):
             continue
         lp = np.asarray(lp, float)
         v = np.full(m, 0.5)
-        v[inside] = (1.0 - t[inside]) * lp[k0[inside]] + t[inside] * lp[k1[inside]]
+        on = inside | msk
+        v[on] = (1.0 - t[on]) * lp[k0[on]] + t[on] * lp[k1[on]]
         sp_[pid] = v
     return W, sp_, np.where(inside, jj, -1)
+
+
+def _masked_regions(ct):
+    return [tuple(map(float, x)) for x in ((ct.diagnostics or {}).get('masked_regions') or [])]
+
+
+def _in_masked(ct, x):
+    mr = _masked_regions(ct)
+    x = np.asarray(x, float)
+    out = np.zeros(x.shape, bool)
+    for lo, hi in mr:
+        out |= (x >= lo) & (x <= hi)
+    return out
+
+
+def _masked_span(ct, x):
+    for lo, hi in _masked_regions(ct):
+        if lo <= x <= hi:
+            return lo, hi
+    return None
+
+
+def masked_snps(ct, snp_cm):
+    """(m,) bool: SNPs (sex-averaged cM) inside a masked region of the trace (design
+    `J3_soft_evidence_design.md` section 11): nothing was observed there; `chrom_weights`
+    gives them the chain's posterior across the region.  A SNP on a region's edge counts as
+    inside."""
+    return _in_masked(ct, snp_cm)
 
 
 def read_chrom(ct, snp_cm, ids, G, f, mix=None, **kw):
@@ -630,7 +686,9 @@ def read_chrom(ct, snp_cm, ids, G, f, mix=None, **kw):
     W, side_post, _ = chrom_weights(ct, snp_cm, mix)
     if ct.side_coded and 'side_post' not in kw:
         kw['side_post'] = side_post
-    return read_configs(ct.keys or [], W, ids, G, f, **kw)
+    rd = read_configs(ct.keys or [], W, ids, G, f, **kw)
+    rd.masked = masked_snps(ct, snp_cm)
+    return rd
 
 
 def single_locus_weights(cp, ids, codes, *, max_states=200000, max_steps=5_000_000):

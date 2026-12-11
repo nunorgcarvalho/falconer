@@ -701,7 +701,7 @@ class LumpedRunner(_Runner):
         return op, dst, np.maximum(op.fwd(alpha), 0.0)
 
     def _restart(self, src, j_next, where=None):
-        if self.o.on_contradiction == 'fail':
+        if self.o.on_contradiction == 'fail' and not getattr(self, '_masking', False):
             raise ChainError('no compatible state is reached at %s' % (where,))
         S, stopped, complete = self._interval_classes(
             j_next, max(1, min(self.o.start_steps, self._budget())), self.o.lump_root_cap)

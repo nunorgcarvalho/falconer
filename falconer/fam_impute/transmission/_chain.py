@@ -84,6 +84,19 @@ two give the same result wherever both finish; 'lazy' charges fewer steps when n
 impossible, so it can finish where 'all' reaches the step limit, and it never runs probes 'all'
 would not.
 
+**Masked regions** (design `J3_soft_evidence_design.md` section 11; `_track` module notes).  A
+masked transition is the merged-window transition over the region: the observation inside is
+ignored and up to $k$ events happen, with their Haldane probabilities over the region's length.
+$k$ is the smallest number, at most `mask_kmax`, whose tail (the probability of more than $k$
+events, the events independent, each at its largest probability over the orientation bits) is
+at most `mask_tail`; a region where no such $k$ exists, or whose expansion reaches
+`closure_cap`, is crossed by a restart on the far side.  These **mask restarts** (allowed with
+on_contradiction='fail' too) are counted apart from the restarts of contradictions (diagnostics 'mask_restarts', 'mask_restart_pos'),
+and like them they make log Z a sum over pieces.  The choice of $k$ is computed with scalar
+`math` on the map values, so it is the same on every CPU.  With soft evidence no edit stays
+open across a masked region (`_soft`).  Diagnostics 'masked_regions', 'masked_cm' and
+'mask_k' (per region the $k$ used, -1 for a restart).
+
 **Label evidence (3.3).**  `origin_prior` is a likelihood at the chromosome's start and
 `origin_evidence` at its records' midpoints, on "haplotype 1 is truly maternal"
 $=\sigma_i\oplus o$; switches are events.  A labeled person who shares no segment with the
@@ -112,7 +125,7 @@ from scipy.sparse.linalg import expm_multiply
 
 from ._compile import KIND_MEIOSIS, KIND_LINK
 from ._states import LimitExceeded
-from ._track import WINDOW, RESTART
+from ._track import WINDOW, RESTART, MASKED
 
 __all__ = ['ChainOptions', 'ChainSpec', 'ChainResult', 'run_chain', 'prepare_track', 'Prepared',
            'two_state_posterior', 'ChainError']
@@ -154,6 +167,9 @@ class ChainOptions:
     root        force the root interval (tests: the result does not depend on it)
     soft        the error model of called segments (J-3, `_soft.SoftModel`): the chain runs on
                 edited observations (`_soft` module notes); None (default): the strict chain
+    mask_kmax   most events across a masked region (module notes, "Masked regions")
+    mask_tail   a masked region is crossed with the fewest events (at most mask_kmax) whose
+                tail probability is at most this; else by a restart on the far side
 
   The lumped chain (TM-2b, `_lumped`; `run_chain(chain='lumped')`):
     lump_seed   states enumerated at a root candidate or a restart to seed its classes
@@ -184,6 +200,8 @@ class ChainOptions:
     probes: str = 'lazy'
     root: int = None
     soft: object = None
+    mask_kmax: int = 3
+    mask_tail: float = 1e-3
     lump_seed: int = 2000
     lump_enum: int = 20000
     lump_enum_steps: int = 2_000_000
@@ -382,7 +400,9 @@ class ChainResult:
                  dropped as impossible), skipped_cm, skipped_pairs [(start, end, pairs)]
                  (for up to 20 impossible intervals, the pairs whose observation alone makes
                  them impossible), states (sum of live sizes over sites),
-                 limits (max_live, max_steps, prune)"""
+                 limits (max_live, max_steps, prune); masked regions (module notes):
+                 mask_restarts, mask_restart_pos, masked_regions, masked_cm, mask_k,
+                 observed_cm (the length of the intervals, unmasked and not dropped)"""
     log_z: float
     pos: np.ndarray
     interval: np.ndarray
@@ -605,6 +625,10 @@ class _Runner:
             np.zeros(0, bool)
         self.has_links = bool(spec.links)
         self.restart_pos = []
+        self.mask_restarts = 0
+        self.mask_restart_pos = []
+        self._mask_k = {}
+        self._mask_restarted = set()
         self.pos, self.itv = self._sites(track, opts)
         self.K = self.pos.size
         self.first = np.r_[True, self.itv[1:] != self.itv[:-1]]
@@ -823,7 +847,7 @@ class _Runner:
         return op, op.dst, np.maximum(op.fwd(alpha), 0.0)
 
     def _restart(self, src, j_next, where=None):
-        if self.o.on_contradiction == 'fail':
+        if self.o.on_contradiction == 'fail' and not getattr(self, '_masking', False):
             raise ChainError('no compatible state is reached at %s' % (where,))
         P, st, stopped = self._enumerate(j_next, cap=self.o.max_live,
                                          max_steps=max(1, min(self.o.start_steps, self._budget())))
@@ -851,6 +875,8 @@ class _Runner:
         if tr.kind[j] == RESTART:
             op, P = self._restart(src, jn, (float(tr.lo[j]), float(tr.hi[j])))
             return op, P, op.fwd(alpha)
+        if tr.kind[j] == MASKED:
+            return self._masked(k, kn, src, alpha, j, jn)
         if tr.kind[j] == WINDOW:
             r = self._window(k, src, alpha, jn, tr.lo[j], tr.hi[j], int(tr.kmax[j]), kn < k)
         else:
@@ -862,6 +888,87 @@ class _Runner:
 
     def _hidden_dir(self, lo_k, src, alpha):
         return self._hidden(lo_k, src, alpha)
+
+    # -- masked regions -------------------------------------------------------------------
+
+    def mask_k(self, j):
+        """The most events across the masked transition j (module notes), or None: restart."""
+        if j in self._mask_k:
+            return self._mask_k[j]
+        import math
+        tr, spec, o = self.track, self.spec, self.o
+        lo, hi = float(tr.lo[j]), float(tr.hi[j])
+        lens = [(float(m.at(hi)) - float(m.at(lo))) / 100.0 for m in spec.maps]
+        kmax = int(o.mask_kmax)
+        # tail of the number of events: a Poisson-binomial law, by its first kmax + 2 terms
+        dist = [1.0] + [0.0] * (kmax + 1)
+        for e in self._active(np.array(lens, float)).tolist():
+            mis = [int(spec.ev_base[e])]
+            if spec.ev_orient[e] >= 0:
+                mis.append(mis[0] ^ 1)
+            if self.link_ev[e]:
+                p = max(1.0 - math.exp(-lens[mi]) for mi in mis)
+            else:
+                p = max(0.5 * (1.0 - math.exp(-2.0 * lens[mi])) for mi in mis)
+            for n in range(kmax + 1, 0, -1):
+                dist[n] = dist[n] * (1.0 - p) + dist[n - 1] * p
+            dist[0] *= 1.0 - p
+        k, acc = None, 0.0
+        for n in range(kmax + 1):
+            acc += dist[n]
+            if 1.0 - acc <= o.mask_tail:
+                k = n
+                break
+        self._mask_k[j] = k
+        return k
+
+    def _mask_restart(self, src, jn, where):
+        """A restart on the far side of a masked region, counted apart from contradictions."""
+        n0 = len(self.restart_pos)
+        self._masking = True                  # not a contradiction: allowed with 'fail' too
+        try:
+            op, P = self._restart(src, jn, where)
+        finally:
+            self._masking = False
+        self.restarts -= 1
+        del self.restart_pos[n0:]
+        self.mask_restarts += 1
+        self.mask_restart_pos.append(where)
+        return op, P
+
+    def _masked(self, k, kn, src, alpha, j, jn):
+        """The masked transition j (module notes): a merged window of at most `mask_k(j)`
+        events, else a restart on the far side."""
+        tr = self.track
+        where = (float(tr.lo[j]), float(tr.hi[j]))
+        km = self.mask_k(j)
+        r = None
+        if km is not None and src.shape[0]:
+            try:
+                r = self._window(k, src, alpha, jn, where[0], where[1], int(km), kn < k)
+                if r is not None:
+                    # the backward pass expands from the far side: check it fits too
+                    r[0].back(np.ones(r[1].shape[0]))
+            except LimitExceeded as e:
+                if e.what != 'live':
+                    raise
+                r = None
+        if r is None:
+            self._mask_restarted.add(j)
+            op, P = self._mask_restart(src, jn, where)
+            return op, P, op.fwd(alpha)
+        return r
+
+    def _mask_diag(self):
+        tr = self.track
+        mr = [tuple(map(float, x)) for x in getattr(tr, 'masked_regions', ())]
+        ks = [(-1 if (self._mask_k.get(j) is None or j in self._mask_restarted)
+               else int(self._mask_k[j]))
+              for j in np.flatnonzero(np.asarray(tr.kind) == MASKED).tolist()]
+        return dict(mask_restarts=int(self.mask_restarts),
+                    mask_restart_pos=list(self.mask_restart_pos), masked_regions=mr,
+                    masked_cm=float(sum(b - a for a, b in mr)), mask_k=ks,
+                    observed_cm=float(np.sum(np.asarray(tr.end) - np.asarray(tr.start))))
 
     def _prune(self, a):
         """Indices kept after pruning a normalized vector, and the mass dropped."""
@@ -1032,7 +1139,8 @@ class _Runner:
                                 prune=float(o.prune)),
                     states=int(sum(x.shape[0] for x in live)), sites=int(self.K),
                     intervals=int(tr.J))
-        if self.restarts:
+        diag.update(self._mask_diag())
+        if self.restarts or self.mask_restarts:
             diag['log_z_pieces'] = True
         return ChainResult(float(log_z), self.pos, self.itv, live, post, orient, diag, lzc,
                            list(self.const))

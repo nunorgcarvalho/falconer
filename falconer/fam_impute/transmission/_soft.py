@@ -105,6 +105,15 @@ the pedigree beyond the error model.  An interval no state matches as called is 
 front only when no change of one person's pair codes explains it (`_chain._beyond_one_person`,
 at the first failed run); otherwise only when the chain proves it impossible (a restart into it).  Merged windows (`tol_cm` > 0) are not supported: shifts replace them.
 
+**Masked regions** (design section 11, `_chain` module notes).  A masked transition is a
+barrier for the edits, as a restart is: no edit stays open across it (entries with an open edit
+end there; switch tokens lapse), none opens against its edge (no host, breakpoint or run end
+is looked for beyond it), and the edit-free entries cross it by the strict chain's masked step
+(a merged window of a bounded number of events, or a restart on the far side, counted apart).
+Masked genome has no breakpoints and no sites, so the edits' posterior masses, the called ends
+and the expected truncations (the counts an error-rate fit uses) come from unmasked genome
+only; diagnostics 'observed_cm' is its length.
+
 **Lazy U** (`lazy_u`): U is tried only at a breakpoint where the chain would otherwise restart.
 
 **Output.**  `ChainResult.live` and `post` sum over patterns (one row per state, as the strict
@@ -127,7 +136,7 @@ import scipy.sparse as sps
 
 from ._chain import _Runner, _Op, _Mat, _Restart, ChainError, _Impossible, ChainResult
 from ._states import LimitExceeded
-from ._track import POINT, RESTART
+from ._track import POINT, RESTART, MASKED
 from ._lumped import LumpedRunner
 
 __all__ = ['SoftModel', 'SoftRunner', 'SoftLumpedRunner', 'plus_one', 'n_shared']
@@ -458,6 +467,22 @@ def _combine(base, lists, need_host, max_islands, tokens=(), coup=None, w=1.0, l
         nk = tuple(sorted(ed + list(toks)))
         acc[nk] = acc.get(nk, 0.0) + f
     return sorted(acc.items())
+
+
+class _Chain2(_Op):
+    """Two operators in a row (the first not restricted)."""
+
+    def __init__(self, a, b):
+        self.a, self.b = a, b
+
+    def fwd(self, v):
+        return self.b.fwd(self.a.fwd(v))
+
+    def back(self, v):
+        return self.a.back(self.b.back(v))
+
+    def restrict(self, kept):
+        self.b.restrict(kept)
 
 
 class _Blocks(_Op):
@@ -1057,6 +1082,8 @@ class SoftRunner(_Runner):
         d = 1 if kn > k else -1
         tr = self.track
         where = (float(tr.lo[t]), float(tr.hi[t]))
+        if tr.kind[t] == MASKED:
+            return self._smasked(k, kn, src, spt, alpha, t, jn)
         if tr.kind[t] != RESTART:
             M = self.model
             u = 'U' in M.edits
@@ -1068,6 +1095,32 @@ class SoftRunner(_Runner):
             if r is not None:
                 return r
         op, P = self._restart(src, jn, where)
+        return op, P, ([()], np.zeros(P.shape[0], np.int64)), op.fwd(alpha)
+
+    def _smasked(self, k, kn, src, spt, alpha, t, jn):
+        """A masked transition (module notes): the edit-free entries cross it by the strict
+        chain's masked step; entries with an open edit end here."""
+        keys, pidx = spt
+        free = np.array([all(e[0] < 0 for e in key) for key in keys], bool)
+        rows = np.flatnonzero(free[pidx]) if pidx.size else np.zeros(0, np.int64)
+        if rows.size:
+            sub, a_sub = src[rows], alpha[rows]
+            # the edit-free entries may still differ by their switch tokens: one row per state
+            U, inv = self.sp.unique(sub)
+            if U.shape[0] < sub.shape[0]:
+                G = sps.csr_matrix((np.ones(rows.size), (np.arange(rows.size), inv)),
+                                   shape=(rows.size, U.shape[0]))
+                a_u = G.T @ a_sub
+            else:
+                G, a_u = None, a_sub
+            op, P, an = self._masked(k, kn, U, a_u, t, jn)
+            if G is not None:
+                op = _Chain2(_Mat(G), op)
+            op = _Blocks(src.shape[0], [(rows, op, P.shape[0], 1.0)])
+            return op, P, ([()], np.zeros(P.shape[0], np.int64)), an
+        # no edit-free entry reaches the region: restart on the far side
+        op, P = self._mask_restart(src, jn, (float(self.track.lo[t]), float(self.track.hi[t])))
+        self._mask_restarted.add(t)
         return op, P, ([()], np.zeros(P.shape[0], np.int64)), op.fwd(alpha)
 
     # -- the chain ------------------------------------------------------------------------------
@@ -1218,13 +1271,14 @@ class SoftRunner(_Runner):
                     limits=dict(max_live=int(o.max_live), max_steps=int(o.max_steps),
                                 prune=float(o.prune)),
                     states=int(entries), sites=int(self.K), intervals=int(tr.J),
+                    **self._mask_diag(),
                     soft=dict(model=self.model.as_dict(), root_site=int(k0),
                               root_patterns=len(kR), max_patterns=int(self.max_patterns),
                               unique_states=int(sum(x.shape[0] for x in live)),
                               lazy_u_passes=int(self.lazy_u_passes), edit_mass=kinds,
                               ends=ends, called_ends=int(sum(e[1] for e in ends)),
                               trunc_expected=float(sum(t_max.values()))))
-        if self.restarts:
+        if self.restarts or self.mask_restarts:
             diag['log_z_pieces'] = True
         res = ChainResult(float(log_z), self.pos, self.itv, live, post, orient, diag, lzc,
                           list(self.const))

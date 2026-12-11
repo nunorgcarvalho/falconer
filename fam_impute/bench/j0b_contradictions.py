@@ -55,7 +55,8 @@ measured ones ('meas', 'meas2': the caller census `J3_caller_errors.md`, where a
 per person at 0.033 per cM drops the short pieces of segments): `SoftModel`'s defaults, the
 measured start values.  In both, false runs at `false_rate` per pair per genome (1 when the
 call model has none) with lengths beyond the threshold of mean `false_mean` cM, the call's
-threshold as the caller's minimum length, and T's density the two people's switch rates summed.  Each chromosome also records its
+threshold as the caller's minimum length, and the switch charge of T and G a person's switch
+rate (T and G coupled by person, design 9.1).  Each chromosome also records its
 live states (summed over sites), the most live, the search steps and the chain that finished.
 
 Usage (popstatgensim through PYTHONPATH, its src/ directory):
@@ -415,9 +416,9 @@ def soft_model(name, cfg):
     fr = float(cfg.get('false_rate', 0.0))
     kw['false_rate'] = (fr if fr > 0 else 1.0) / (GENOME_CM / 100.0)
     kw['false_mu'] = 100.0 / FALSE_MEAN
-    # T's density: the two people's switch rates summed (a tenth of the measured caller's
+    # the switch charge of T and G: a person's switch rate (a tenth of the measured caller's
     # when the call model has no switches)
-    kw['trunc_rate'] = 200.0 * float(cfg.get('switch_per_cm', 0.0)) or 0.66
+    kw['switch_rate'] = 100.0 * float(cfg.get('switch_per_cm', 0.0)) or 0.33
     return SoftModel(**kw)
 
 

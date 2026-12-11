@@ -643,6 +643,27 @@ class SoftRunner(_Runner):
             out.append((float(tr.lo[t]), int(ch.size), low))
         return out
 
+    def _sprune(self, an, pt):
+        """Pruning with the edit-free entries kept as the strict chain would keep them: those
+        are pruned among themselves (normalized to their own mass), the entries with edits
+        against the whole.  On exact segments the strict chain's paths then survive every
+        lighter-than-prune stretch where edited paths lead (they end later when the data
+        contradict them)."""
+        keys, pidx = pt
+        free = np.array([all(e[0] < 0 for e in k) for k in keys], bool)
+        f = free[pidx] if pidx.size else np.zeros(0, bool)
+        if not f.any() or f.all():
+            return self._prune(an)
+        keep_all, _ = self._prune(an)
+        fi = np.flatnonzero(f)
+        kf, _ = self._prune(an[fi] / an[fi].sum())
+        mask = np.zeros(an.size, bool)
+        mask[keep_all] = True
+        mask[fi] = False
+        mask[fi[kf]] = True
+        keep = np.flatnonzero(mask)
+        return keep, float(an.sum() - an[keep].sum())
+
     def _lse(self, p, side):
         """The switch end of pair p that needs the label switch of its person on `side`."""
         return -2 - (p * self._nob + self._pab[p][side])
@@ -1070,7 +1091,7 @@ class SoftRunner(_Runner):
                 if not s > 0:
                     raise ChainError('no weight after a restart')
             an = an / s
-            keep, dropped = self._prune(an)
+            keep, dropped = self._sprune(an, pt)
             if keep.size < an.size:
                 op.restrict(keep)
                 P = P[keep]

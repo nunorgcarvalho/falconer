@@ -17,16 +17,25 @@ the summed per-Morgan cost of its open edits.  Only the step at a breakpoint is 
   edit   what the caller did                          weight of the whole stretch, length l
   =====  ===========================================  =====================================
   S      moved the pair's segment end from the        $\tfrac\rho4 e^{-\rho l}$, l <= W
-         event's position to its breakpoint
+         event's position to its breakpoint (the
+         narrow core, both directions)
+  T      truncated the segment: the call ends before   $s$ for l <= m, $s e^{-(l-m)/c}$
+         the true end or starts after the true start   beyond; l <= m + 3c
+         (inward only: the edited code has more
+         shared alleles than the called one)
   F      reported a false or background run           $\lambda\mu e^{-\mu(l-m)}$
   G      dropped a stretch inside a true segment      $\gamma\nu e^{-\nu l}$, l <= G_max
-  U      missed a segment (one more shared allele)    1 for l <= m, $e^{-\kappa(l-m)}$
+  U      missed a segment (one more shared allele)    1 for l <= m, $\pi_0 e^{-\kappa(l-m)}$
                                                       beyond; l <= m + 4/kappa
   =====  ===========================================  =====================================
 
 Each weight is split as the square root of its constant at the edit's opening and closing and
 its per-Morgan rate in the hidden moves while it is open ($\rho$ for S, $\mu$ for F, $\nu$ for
-G, none for U, whose length rule is applied when it closes).  With `q2` set, a U on a pair that
+G, none for T and U, whose length rules are applied where the length is known: U when it
+closes, T at the end that meets the event, its other end taking $\sqrt s$).  T is design
+section 9 (the caller census, `J3_caller_errors.md`): a phase switch near a segment end leaves a
+piece shorter than m that the caller drops.  Each pair's T is charged separately (one switch
+truncating several pairs of one person at once is section 9.1's coupled form, not built).  With `q2` set, a U on a pair that
 already shares (IBD2 called as IBD1) has the weight `q2` instead of the length rule.
 
 **At a breakpoint** each live (state, pattern) either takes no event (every pair whose called
@@ -38,9 +47,11 @@ one allele above the codes on both sides) or a G (a run one allele below them, a
 long); a pair whose called code does not change keeps its code, or opens an advanced S (its
 next breakpoint, within W, shows the new code) or a U (one more shared allele); open edits stay
 or close as the table says, and any other change of a pair's called code while it has an edit
-open ends the path.  An event needs a host.  At most `max_islands` F, G and U edits are open at
-once; S is not capped (one event seen by k pairs opens up to k - 1 of them).  A postponed S
-stays only while a breakpoint ahead within W of its own could still host the event.
+open ends the path.  T opens like S, at a pair's breakpoint where its shared alleles fall
+(postponed) or with the event before a breakpoint where they rise (advanced).  An event needs a
+host.  At most `max_islands` F, G and U edits are open at once; S and T are not capped (one
+event seen by k pairs opens up to k - 1 of them).  A postponed S or T stays only while a
+breakpoint ahead within its reach could still host the event.
 
 The test of a candidate move runs the existing consistency check (`consistent_moves`: the C
 kernel or the Python reference, exactly as the strict chain) with each pattern's fixed codes
@@ -57,13 +68,17 @@ transition where a postponed S or a U opened, the one where an advanced S, an F 
 
 **Root.**  The root's site is the midpoint of a root interval at least 2W long where possible
 (soft runs put a site there), so that no S can be open at it, and the root is enumerated under
-no edit and under an F or G for each called run that covers it (one `start` search each).  A
-U open at the root is not represented (stated approximation).
+no edit, under an F or G for each called run that covers it, under a T for each pair whose
+nearest breakpoint on either side is within T's reach, and under combinations of up to
+`root_edits` of these on distinct pairs (when there are at most 24 single ones); one `start`
+search each.  An interval no state matches as called can be the root through its edited
+patterns.  A U open at the root, and more edits than that, are not represented (stated
+approximations).
 
 **Restarts** happen only when no (state, pattern) survives a breakpoint: the data contradict
-the pedigree beyond the error model.  An interval no state matches as called is dropped only
-when the chain proves it impossible (a restart into it), never by probing, since edits may
-explain it.  Merged windows (`tol_cm` > 0) are not supported: shifts replace them.
+the pedigree beyond the error model.  An interval no state matches as called is dropped up
+front only when no change of one pair's code explains it (`_chain._beyond_one_pair`, at the
+first failed run); otherwise only when the chain proves it impossible (a restart into it).  Merged windows (`tol_cm` > 0) are not supported: shifts replace them.
 
 **Lazy U** (`lazy_u`): U is tried only at a breakpoint where the chain would otherwise restart.
 
@@ -73,9 +88,10 @@ chain's), so the readout is unchanged; `ChainResult.edits[k]` is the posterior m
 'soft' holds the model, the live entries (states times patterns), the patterns and the lazy U
 passes.  Live states (`max_live`, 'max_live', 'states') are counted over patterns.
 
-**Approximations** (design 2 and 7): the S weight uses the constant $\rho/4$ (exact at
-$d = 1/\rho$), events sit at breakpoints, the survival terms of F and G are left out, and U is
-not represented at the root.
+**Approximations** (design 2, 7 and 9): the S weight uses the constant $\rho/4$ (exact at
+$d = 1/\rho$), events sit at breakpoints, the survival terms of F and G are left out, U is
+not represented at the root and at most `root_edits` other edits are, and T is per pair (not
+coupled through the person whose switch causes it).
 """
 import itertools
 import math
@@ -89,9 +105,10 @@ from ._states import LimitExceeded
 from ._track import POINT, RESTART
 from ._lumped import LumpedRunner
 
-__all__ = ['SoftModel', 'SoftRunner', 'SoftLumpedRunner', 'plus_one']
+__all__ = ['SoftModel', 'SoftRunner', 'SoftLumpedRunner', 'plus_one', 'n_shared']
 
 _ISLAND = ('F', 'G', 'U', 'U2')
+_ROOT_COMBOS = 24          # several edits open at the root only among at most this many single ones
 
 
 @dataclass
@@ -99,38 +116,54 @@ class SoftModel:
     """The error model of called segments (module notes).  Rates per Morgan of the
     sex-averaged map; lengths in cM.
 
-    edits        the edits in use, a subset of 'SFGU'
-    rho          end-error rate (Laplace; 283 is a standard deviation of 0.5 cM)
-    reach_cm     W, the largest shift of a segment end
-    min_cm       m, the caller's minimum segment length
-    false_rate   lambda, false or background runs per Morgan per pair
-    false_mu     mu, the rate of their length beyond m
-    gap_rate     gamma, gaps per Morgan of true sharing
-    gap_nu       nu, the rate of their length
-    gap_max_cm   G_max, the longest gap
-    kappa        detection beyond m: a missed segment longer than m costs kappa per Morgan
-    q2           with a value, the weight of a U on a pair that already shares (IBD2 called
-                 as IBD1) instead of the length rule
-    max_islands  F, G and U edits open at once
-    lazy_u       U only where the chain would otherwise restart"""
-    edits: str = 'SFGU'
-    rho: float = 283.0
-    reach_cm: float = 2.5
-    min_cm: float = 2.0
+    The defaults are the start values measured for hap-IBD at m = 4 cM with phasing errors at
+    0.1% of heterozygous sites (`notes/fam_impute/J3_caller_errors.md`, design section 9),
+    except F's, which are the design's assumption (the simulation has no false segments at
+    4 cM; F is to be fitted on spouse and unrelated pairs).
+
+    edits         the edits in use, a subset of 'SFGTU'
+    rho           S, the narrow end-error core: Laplace rate (3000 is a sd of 0.05 cM)
+    reach_cm      W, the largest core shift of a segment end
+    min_cm        m, the caller's minimum segment length (a parameter: 4 cM is the pipeline's,
+                  2 cM the design's recommendation for the chain)
+    false_rate    lambda, false or background runs per Morgan per pair
+    false_mu      mu, the rate of their length beyond m
+    gap_rate      gamma, gaps per Morgan of true sharing
+    gap_nu        nu, the rate of their length
+    gap_max_cm    G_max, the longest gap
+    trunc_rate    s, T's density per Morgan of depth up to m (the two people's phase-switch
+                  rates summed)
+    trunc_tail_cm c, the mean of T's depth beyond m (two close switches); T reaches m + 3c
+    u_pi0         pi0, the chance a segment just longer than m is missed
+    kappa         beyond m a missed segment's weight falls as pi0 exp(-kappa (l - m))
+    q2            with a value, the weight of a U on a pair that already shares (IBD2 called
+                  as IBD1) instead of the length rule
+    max_islands   F, G and U edits open at once
+    lazy_u        U only where the chain would otherwise restart
+    root_edits    the most edits (F, G, T) represented open together at the root (on distinct
+                  pairs; an approximation, module notes)"""
+    edits: str = 'SFGTU'
+    rho: float = 3000.0
+    reach_cm: float = 0.3
+    min_cm: float = 4.0
     false_rate: float = 1.0 / 35.6
     false_mu: float = 100.0
-    gap_rate: float = 2.0
-    gap_nu: float = 100.0
-    gap_max_cm: float = 5.0
-    kappa: float = 200.0
-    q2: float = None
+    gap_rate: float = 1.0
+    gap_nu: float = 45.0
+    gap_max_cm: float = 10.0
+    trunc_rate: float = 6.6
+    trunc_tail_cm: float = 1.6
+    u_pi0: float = 0.4
+    kappa: float = 42.0
+    q2: float = 0.04
     max_islands: int = 2
     lazy_u: bool = False
+    root_edits: int = 2
 
     def __post_init__(self):
-        self.edits = ''.join(sorted(set(self.edits), key='SFGU'.index)) if self.edits else ''
-        if set(self.edits) - set('SFGU'):
-            raise ValueError("edits must be a subset of 'SFGU'")
+        self.edits = ''.join(sorted(set(self.edits), key='SFGTU'.index)) if self.edits else ''
+        if set(self.edits) - set('SFGTU'):
+            raise ValueError("edits must be a subset of 'SFGTU'")
 
     @property
     def m(self):
@@ -150,12 +183,29 @@ class SoftModel:
         return math.sqrt(self.gap_rate * self.gap_nu)
 
     @property
+    def tw(self):
+        """T's factor at the end where its depth is not yet known."""
+        return math.sqrt(self.trunc_rate)
+
+    @property
+    def t_reach_cm(self):
+        return self.min_cm + 3.0 * self.trunc_tail_cm
+
+    def tg(self, d_cm):
+        """T's factor at the end where its depth d (cM) is known: sqrt(s) times the depth law
+        (flat up to m, then exponential with mean c)."""
+        return self.tw * math.exp(-max(0.0, d_cm - self.min_cm) / self.trunc_tail_cm)
+
+    @property
     def u_reach_cm(self):
         return self.min_cm + 100.0 * 4.0 / self.kappa
 
     def h(self, l):
-        """U's weight for a missed stretch of l Morgans."""
-        return math.exp(-self.kappa * max(0.0, l - self.m))
+        """U's weight for a missed stretch of l Morgans: 1 up to m, then
+        pi0 exp(-kappa (l - m))."""
+        if l <= self.m:
+            return 1.0
+        return self.u_pi0 * math.exp(-self.kappa * (l - self.m))
 
     def rate(self, kind):
         """Per-Morgan cost of an open edit."""
@@ -183,6 +233,16 @@ def plus_one(kind, a):
         return [a | (1 << i) for i in range(4) if not a & (1 << i)]
     c0, c1 = a % 3, a // 3
     return ([a + 1] if c0 < 2 else []) + ([a + 3] if c1 < 2 else [])
+
+
+def n_shared(kind, a):
+    """Shared alleles of code `a` of a pair of `kind` (the count `plus_one` adds one to)."""
+    a = int(a)
+    if kind == 3:
+        return a
+    if kind == 0:
+        return bin(a).count('1')
+    return a % 3 + a // 3
 
 
 def _letter(kind):
@@ -247,6 +307,9 @@ class _Geometry:
 
     def dist(self, t1, t2):
         return abs(float(self.x[t1]) - float(self.x[t2]))
+
+    def dist_x(self, t, x):
+        return abs(float(self.x[t]) - x)
 
 
 class _Pattern:
@@ -391,18 +454,36 @@ class SoftRunner(_Runner):
         g, M = self.geo, self.model
         out = []
         codes = self.track.codes[j0]
+        xr = float(self.pos[self._root_site(j0)])
         for p in range(self.sp.n_pairs):
             c_in = int(codes[p])
             if c_in < 0:
                 continue
+            kind = int(self.sp.pair_kind[p])
             tR = g.bp_at_or_after(j0, p, 1)
             tL = g.bp_at_or_after(j0, p, -1)
+            if 'T' in M.edits:
+                # a truncation open at the root: the pair's call ends (or starts) on one side
+                # of it and the true sharing reaches across
+                for ta, side in ((tL, -1), (tR, 1)):
+                    if ta is None or g.dist_x(ta, xr) > M.t_reach_cm:
+                        continue
+                    # the other side needs a transition within the reach to host the event
+                    th = j0 if side < 0 else j0 - 1
+                    if th < 0 or th >= g.T or g.barrier[th] or g.dist(th, ta) > M.t_reach_cm:
+                        continue
+                    c = int(self.track.codes[ta if side < 0 else ta + 1, p])
+                    if c < 0 or n_shared(kind, c) <= n_shared(kind, c_in):
+                        continue
+                    e = codes.copy()
+                    e[p] = c
+                    kp, ka = (p, 'Tp', ta, c), (p, 'Ta', ta, c)
+                    out.append(((kp,), (ka,), e) if side < 0 else ((ka,), (kp,), e))
             if tR is None or tL is None:
                 continue
             c = int(self.track.codes[tR + 1, p])
             if int(self.track.codes[tL, p]) != c:
                 continue
-            kind = int(self.sp.pair_kind[p])
             for k_, ok in (('F', 'F' in M.edits and c_in in plus_one(kind, c)),
                            ('G', 'G' in M.edits and c in plus_one(kind, c_in)
                             and g.dist(tL, tR) <= M.gap_max_cm)):
@@ -410,6 +491,19 @@ class SoftRunner(_Runner):
                     e = codes.copy()
                     e[p] = c
                     out.append((((p, k_, tR, c),), ((p, k_, tL, c),), e))
+        # several edits open at once, on distinct pairs (at most max_islands of F and G)
+        single = list(out)
+        for r in range(2, int(M.root_edits) + 1 if len(single) <= _ROOT_COMBOS else 2):
+            for combo in itertools.combinations(single, r):
+                ps = [kr[0][0] for kr, _, _ in combo]
+                if len(set(ps)) < r or sum(kr[0][1] in _ISLAND for kr, _, _ in combo) > \
+                        M.max_islands:
+                    continue
+                e = codes.copy()
+                for kr, _, _ in combo:
+                    e[kr[0][0]] = kr[0][3]
+                out.append((tuple(sorted(kr[0] for kr, _, _ in combo)),
+                            tuple(sorted(kl[0] for _, kl, _ in combo)), e))
         return out
 
     # -- patterns -------------------------------------------------------------------------------
@@ -426,9 +520,10 @@ class SoftRunner(_Runner):
     def _cost(self, key):
         return sum(self.model.rate(e[1]) for e in key)
 
-    def _host_ahead(self, t, anchor, d):
+    def _host_ahead(self, t, anchor, d, reach=None):
         t2 = self.geo.next_t(t, d)
-        return t2 is not None and self.geo.dist(t2, anchor) <= self.model.reach_cm
+        reach = self.model.reach_cm if reach is None else reach
+        return t2 is not None and self.geo.dist(t2, anchor) <= reach
 
     def _default_tables(self, t, d, allow_u):
         """Per pair, the outcomes without an open edit: {code after: [(edit, factor,
@@ -450,6 +545,9 @@ class SoftRunner(_Runner):
                 ab = []
                 if 'S' in M.edits and self._host_ahead(t, t, d):
                     ab.append(((p, 'Sp', t, cb), M.sw, False))
+                if 'T' in M.edits and ca >= 0 and n_shared(kind, cb) > n_shared(kind, ca) and \
+                        self._host_ahead(t, t, d, M.t_reach_cm):
+                    ab.append(((p, 'Tp', t, cb), M.tw, False))
                 t2 = g.next_bp(t, p, d)
                 if t2 is not None and g.after(t2, p, d) == cb:
                     if 'F' in M.edits and ca in plus_one(kind, cb):
@@ -461,11 +559,16 @@ class SoftRunner(_Runner):
                     tb[cb] = ab
             else:
                 tb = {cb: [(None, 1.0, False)]}
-                if 'S' in M.edits:
+                if 'S' in M.edits or 'T' in M.edits:
                     t2 = g.next_bp(t, p, d)
-                    if t2 is not None and g.dist(t, t2) <= M.reach_cm:
+                    if t2 is not None:
                         b = g.after(t2, p, d)
-                        tb.setdefault(b, []).append(((p, 'Sa', t2, b), M.sw, False))
+                        dd = g.dist(t, t2)
+                        if 'S' in M.edits and dd <= M.reach_cm:
+                            tb.setdefault(b, []).append(((p, 'Sa', t2, b), M.sw, False))
+                        if 'T' in M.edits and dd <= M.t_reach_cm and b >= 0 and \
+                                n_shared(kind, b) > n_shared(kind, cb):
+                            tb.setdefault(b, []).append(((p, 'Ta', t2, b), M.tg(dd), False))
                 if allow_u:
                     for b in plus_one(kind, cb):
                         if M.q2 is not None and cb != 0:
@@ -482,11 +585,11 @@ class SoftRunner(_Runner):
         p, kind, anchor, code = e
         cb, ca = g.before(t, p, d), g.after(t, p, d)
         changed = cb != ca
-        if kind in ('Sa', 'F', 'G'):
+        if kind in ('Sa', 'Ta', 'F', 'G'):
             if anchor == t:
                 if not changed or ca != code:
                     return None
-                w = M.sw if kind == 'Sa' else (M.fw if kind == 'F' else M.gw)
+                w = {'Sa': M.sw, 'Ta': M.tw, 'F': M.fw, 'G': M.gw}[kind]
                 return {code: [(None, w, False)]}
             if changed:
                 return None
@@ -496,6 +599,14 @@ class SoftRunner(_Runner):
                 return None
             tb = {cb: [(None, M.sw, False)]}
             if self._host_ahead(t, anchor, d):
+                tb[code] = [(e, 1.0, False)]
+            return tb
+        if kind == 'Tp':
+            dd = g.dist(t, anchor)
+            if changed or dd > M.t_reach_cm:
+                return None
+            tb = {cb: [(None, M.tg(dd), False)]}
+            if self._host_ahead(t, anchor, d, M.t_reach_cm):
                 tb[code] = [(e, 1.0, False)]
             return tb
         # U, U2
@@ -766,17 +877,31 @@ class SoftRunner(_Runner):
     def _choose_root(self):
         """The strict chain's root choice (on the soft candidates), then the root's patterns:
         (j0, P, pattern index, right keys, left keys, tried)."""
-        j0, P0, tried = super()._choose_root()
-        Ps, pid, kR, kL = [P0], [np.zeros(P0.shape[0], np.int64)], [()], [()]
-        for keyR, keyL, codes in self._root_patterns(j0):
-            P = self._root_states(j0, codes)
-            if P is None:
-                continue
-            Ps.append(P)
-            pid.append(np.full(P.shape[0], len(kR), np.int64))
-            kR.append(keyR)
-            kL.append(keyL)
-        return j0, np.concatenate(Ps), np.concatenate(pid), kR, kL, tried
+        try:
+            j0, P0, tried = super()._choose_root()
+            cands = [j0]
+        except _Impossible as e:
+            # no state matches a candidate as called: edits open at the root may explain it
+            j0, P0, tried, cands = None, None, [], self._root_candidates()
+            err = e
+        for j in cands:
+            Ps, pid, kR, kL = [], [], [], []
+            if P0 is not None:
+                Ps, pid, kR, kL = [P0], [np.zeros(P0.shape[0], np.int64)], [()], [()]
+            for keyR, keyL, codes in self._root_patterns(j):
+                P = self._root_states(j, codes)
+                if P is None:
+                    continue
+                if not kR:                               # no row without an edit
+                    Ps, pid, kR, kL = [P[:0]], [np.zeros(0, np.int64)], [()], [()]
+                Ps.append(P)
+                pid.append(np.full(P.shape[0], len(kR), np.int64))
+                kR.append(keyR)
+                kL.append(keyL)
+            if kR:
+                return j, np.concatenate(Ps), np.concatenate(pid), kR, kL, tried or \
+                    [(int(j), 0, None)]
+        raise err
 
     def _root_states(self, j0, codes):
         """The root's live states under edited codes (None: none, or a limit reached)."""

@@ -48,8 +48,8 @@ TM-3, stage C: the per-SNP readout (`_readout`; design 4.1, 3.3, 6.2):
     Mendelian prior.
 
 J-3, soft evidence for called segments (`_soft`, design `J3_soft_evidence_design.md`):
-  * `SoftModel`: the error model of called segments (shifted ends, false or background runs,
-    gaps, missed segments); `ChainOptions(soft=SoftModel(...))` runs the exact chain on
+  * `SoftModel`: the error model of called segments (shifted ends, truncations, false or
+    background runs, gaps, missed segments); `ChainOptions(soft=SoftModel(...))` runs the chain on
     edited observations, restarting only where the data contradict the pedigree beyond it.
 
 Not yet a fam_impute method: nothing here is registered or changes a default."""

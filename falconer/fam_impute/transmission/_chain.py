@@ -1053,6 +1053,23 @@ def impossible_intervals(sp, track, max_steps=500_000, skip=None):
     return bad, steps
 
 
+def _beyond_one_pair(sp, track, bad, max_steps=500_000):
+    """(J,) bool: the intervals of `bad` that stay impossible with any one pair unconstrained
+    (no single-pair edit of the soft evidence can explain them), and the search steps."""
+    out = bad.copy()
+    steps = 0
+    for j in np.flatnonzero(bad).tolist():
+        for q in np.flatnonzero(track.codes[j] >= 0).tolist():
+            codes = track.codes[j].copy()
+            codes[q] = -1
+            P, st, stopped = sp.start(codes, cap=1, max_steps=max_steps)
+            steps += int(st)
+            if P.shape[0] or stopped is not None:
+                out[j] = False
+                break
+    return out, steps
+
+
 def culprit_pairs(sp, track, bad, max_steps=500_000):
     """For up to 20 impossible intervals (`bad`, in order): (start, end, the pairs whose
     observation alone makes the interval impossible: with that pair unconstrained a state
@@ -1187,11 +1204,16 @@ def run_chain(spec, track, opts=None, chain='exact', prepared=None):
             if exact:
                 p.steps = r.steps                # the abandoned run's steps stay charged
             kept = np.flatnonzero(~p.bad)        # the run's intervals in `track`
-            # with soft evidence only the intervals the run proved impossible are dropped: an
-            # interval no state matches as called may be explained by edits
-            if not p.probed and opts.soft is None:
+            # with soft evidence an interval no state matches as called may be explained by
+            # edits: the probe drops only those that no change of one pair's code explains (an
+            # edit changes one pair's code); the rest are dropped when a run proves them
+            # impossible
+            if not p.probed:
                 p.probed = True
                 more, st = impossible_intervals(sp, track, ms, skip=p.bad)
+                if opts.soft is not None:
+                    more, st2 = _beyond_one_pair(sp, track, more, ms)
+                    st += st2
                 p.bad |= more
                 p.steps += st
             p.bad[kept[e.intervals]] = True

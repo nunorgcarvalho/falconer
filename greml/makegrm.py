@@ -9,7 +9,7 @@ files `falconer greml`, GCTA and MPH read.
                [--missing mean|pairwise] [--read-freq geno.afreq] [--format gcta|mph]
                [--threads 8]
   falconer grm --bfile geno --out out/rdr --rdr [--keep ...] [--extract ...] [--maf ...]
-               [--parental-sum fam_impute_prefix [--min-theta-perp 0.02 | --all-probands]]
+               [--parental-sum fam_impute_prefix [--min-theta-perp 0.01 | --all-probands]]
   falconer grm --bfile geno --out out/am  --dgrm [between_chroms|genome_wide] [--keep ...]
 
 K = Z Z' / D, Z the genotypes (copies of the .bim A1) centred at 2p and scaled by
@@ -35,7 +35,7 @@ the targets, shared by full sibs, are expanded to offspring block by block.  The
 the probands the fileset imputed (--keep / --remove choose among them), less those whose
 imputation knows almost nothing about their parents beyond their own genotype: theta_perp (the
 probands.tsv column; 0 for a lone proband imputed from allele frequencies, 1 for a trio) below
---min-theta-perp, default 0.02.  Their imputed parental sum is their own genotype plus a mean, so
+--min-theta-perp, default 0.01.  Their imputed parental sum is their own genotype plus a mean, so
 they identify nothing in RDR and, under population structure, can wreck the fit.  The count by
 method is logged and the probands left out are listed in <out>.rdr_excluded.tsv (FID IID source
 theta_perp); --all-probands keeps everyone.  See fam_impute/methods/rdr.md.  Other imputed or
@@ -98,7 +98,7 @@ def build_parser():
         help='--rdr: parental sums from a fam_impute.v1 fileset (falconer fam-impute --out PREFIX) instead of the .fam parents')
     add('--min-theta-perp', type=float, default=None, metavar='T',
         help='--parental-sum: leave out probands whose theta_perp (information about their parents beyond their own '
-             'genotype) is below T (default 0.02)')
+             'genotype) is below T (default 0.01)')
     add('--all-probands', action='store_true',
         help='--parental-sum: keep every imputed proband, however little is known about its parents')
     add('--dgrm', nargs='?', const='between_chroms', default=None, choices=['between_chroms', 'genome_wide'],

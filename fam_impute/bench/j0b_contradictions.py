@@ -66,7 +66,8 @@ the genetic length (centromeres, map gaps), which the pipeline masks.  The call 
 80% of its length, each 3% of it and at least m + 1 cM), and artifact calls in them on random
 pairs of the window, as many as `art` / (1 - `art`) times the chromosome's real calls (78% of
 calls in 6% of the length, as measured), each of length m plus an exponential of mean 1 cM
-inside its region, and a share `art_spill` reaching up to 0.5 cM past an edge.  With 'mask'
+inside its region, and a share `art_spill` reaching up to 0.5 cM past an edge (none in the
+'art0' models).  With 'mask'
 the chain gets the regions as masked regions (`build_track`'s `masked_regions`).  Truth is
 read at sites outside the regions in every arm ('sites_in_regions' counts the others);
 contradiction restarts and dropped spans are counted as before, mask restarts apart.
@@ -133,6 +134,7 @@ for _k in ('meas', 'meas2f', 'truem'):
     CALLS[_k + '_art'] = dict(CALLS[_k], **_ART)
     CALLS[_k + '_art_mask'] = dict(CALLS[_k], mask=True, **_ART)
     CALLS[_k + '_mask'] = dict(CALLS[_k], mask=True)
+    CALLS[_k + '_art0_mask'] = dict(CALLS[_k], mask=True, art=_ART['art'], art_spill=0.0)
 FALSE_MEAN = 1.0
 EPS_CM = 1.0
 KINDS = ('false', 'end', 'short', 'switch', 'other')

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""falconer.fam_impute lin family (task FI-2): lin_FS, lin_eq1..4 and lin_leq1..4, with equal
-weights (per proband, h2est's lin, exact missingness) and BLUP weights (per couple).
+"""falconer.fam_impute lin family (task FI-2): lin_FS, lin_eq2..4 and lin_leq1..4, with equal
+weights (h2est's lin, exact missingness) and BLUP weights, both per proband over the strict
+set of the class (D-0154).
 Simulated and synthetic data only.
 
 Checks:
@@ -9,9 +10,10 @@ Checks:
   * the identity theta_perp = (K^-1)_ii - 1;
   * equal weights reproduce h2est's lin logic (lin/lin_imputation_utils.py: per-row mean over
     the non-missing members, 2 p when all are missing) on a synthetic fixture;
-  * the parent rule: a genotyped parent is included in BLUP mode (one parent:
-    G_p / 2 + Ghat_p' / 2) and excluded in equal mode;
-  * MZ twins as one node, repairs by cause, targets per couple or per proband, invariance.
+  * the strict sets (D-0154): lin_eqK holds no sib and no parent, lin_FS only full sibs,
+    lin_leqK full sibs and degrees 2..K; a genotyped parent and the proband's offspring are
+    never members in either mode; there is no lin_eq1;
+  * MZ twins as one node, repairs by cause, one target per proband, invariance.
 
     python3 tests/api/test_fam_impute_lin.py        (or: pytest tests/api)
 """
@@ -144,8 +146,9 @@ def moments(That, T, p):
 
 def test_registry_labels_and_coverage():
     keys = {r['key']: r for r in fi.methods()}
-    want = ['lin_FS'] + ['lin_eq%d' % k for k in range(1, 5)] + ['lin_leq%d' % k for k in range(1, 5)]
-    assert set(want) <= set(keys)
+    want = ['lin_FS'] + ['lin_eq%d' % k for k in range(2, 5)] + ['lin_leq%d' % k for k in range(1, 5)]
+    assert set(want) <= set(keys) and 'lin_eq1' not in keys          # D-0154: lin_FS is it
+    assert raises(KeyError, fi.resolve, 'lin_eq1')
     assert keys['lin_FS']['requires'] == ['FS'] and keys['lin_eq3']['requires'] == ['deg_eq3']
     assert keys['lin_leq4']['requires'] == ['deg_leq4'] and keys['lin_eq2']['kind'] == 'linear'
     assert keys['lin_eq2']['label'] == 'lin_eq2[blup]'                    # BLUP by default
@@ -166,22 +169,22 @@ def test_registry_labels_and_coverage():
     #                                                         4 half sib, 5/6 cousins, 7 child
     cov = {}
     for wt in ('blup', 'equal'):
-        for key in ('lin_FS', 'lin_eq1', 'lin_eq2', 'lin_eq3', 'lin_leq1', 'lin_leq2', 'lin_leq3'):
+        for key in ('lin_FS', 'lin_eq2', 'lin_eq3', 'lin_leq1', 'lin_leq2', 'lin_leq3'):
             cov[key, wt] = fi.resolve('%s:weights=%s' % (key, wt)).covers(g, rows)
-    # BLUP: the tokens of h2est and both parents defined in the graph
-    tok = fi.Coverage(g, rows)
-    for key, t in (('lin_FS', 'FS'), ('lin_eq2', 'deg_eq2'), ('lin_leq3', 'deg_leq3')):
-        want_c = tok.token(t) & (g.parents_of(rows).couple >= 0)
-        assert cov[key, 'blup'].tolist() == want_c.tolist()
-    # equal: the genotyped parent does not count.  The child (row 7) of a genotyped sib has the
-    # genotyped parent as its only degree-1 relative, so leq1 covers it with BLUP weights (the
-    # parent is an observation) but not with equal weights
+    # the same strict sets in both modes (D-0154); BLUP also needs both parents in the graph,
+    # which every row of the design has
+    assert (g.parents_of(rows).couple >= 0).all()
+    for key in ('lin_FS', 'lin_eq2', 'lin_eq3', 'lin_leq1', 'lin_leq2', 'lin_leq3'):
+        assert cov[key, 'blup'].tolist() == cov[key, 'equal'].tolist(), key
+    # the genotyped parent does not count.  The child (row 7) of a genotyped sib has the
+    # genotyped parent as its only degree-1 relative: the token holds, but leq1 (full sibs at
+    # degree 1) does not cover
     assert fi.Coverage(g, rows).token('deg_eq1')[7]
-    assert cov['lin_leq1', 'blup'][7] and not cov['lin_leq1', 'equal'][7]
+    assert not cov['lin_leq1', 'blup'][7] and not cov['lin_leq1', 'equal'][7]
     sibs_only = [True, True, True, True, False, False, False, False]    # aunt and uncle are sibs
-    assert cov['lin_FS', 'equal'].tolist() == sibs_only
-    assert cov['lin_leq1', 'equal'].tolist() == sibs_only
-    assert cov['lin_FS', 'blup'].tolist() == sibs_only
+    for wt in ('blup', 'equal'):
+        assert cov['lin_FS', wt].tolist() == sibs_only
+        assert cov['lin_leq1', wt].tolist() == sibs_only
 
 
 # ---- Table A1: closed forms ----------------------------------------------------------------------
@@ -301,7 +304,7 @@ def test_theta_perp_identity():
     for key in ('lin_FS', 'lin_eq2', 'lin_leq2', 'lin_leq3'):
         pl = fi.plan(g, key, targets=[2])
         c = g.parents_of([2]).couple[0]
-        indptr, A = linmod._blup_sets(g, np.array([c]), linmod._parse_key(key)[0])
+        _, indptr, A = linmod._strict_sets(g, np.array([2]), linmod._parse_key(key)[0])
         A = A[indptr[0]:indptr[1]]
         K = 2 * g.kinship_matrix(A)
         Kinv = np.linalg.inv(K)
@@ -311,7 +314,9 @@ def test_theta_perp_identity():
         w_full = np.zeros(A.size)
         w_full[np.searchsorted(A, g.node_of(rows))] = w
         assert np.allclose(w_full, Kinv @ s)
-        for row in (2, 3):                                   # either sib is "the" proband i
+        for row in (2, 3):                                   # either sib in the set is "the"
+            if g.row_node[row] not in A:                     # proband i (lin_eq2: only row 2)
+                continue
             i = int(np.flatnonzero(A == g.row_node[row])[0])
             s_id = K[i].copy()
             s_id[i] = 0.5                                    # Cov(T, g_i) = 1/2, the rest K_il
@@ -412,14 +417,20 @@ def test_equal_weights_reproduce_h2est():
                 rel = [u for u in gen_nodes if u != v and g.mother[u] == g.mother[v]
                        and g.father[u] == g.father[v] and g.mother[v] >= 0]
             else:
-                lo, hi = (1, int(key[-1])) if key.startswith('lin_leq') else (int(key[-1]),) * 2
+                # D-0154: lin_leqK is the full sibs and degrees 2..K (h2est's leqK also took
+                # the proband's offspring)
+                lo, hi = (2, int(key[-1])) if key.startswith('lin_leq') else (int(key[-1]),) * 2
+                sib = [u for u in gen_nodes if u != v and g.mother[u] == g.mother[v]
+                       and g.father[u] == g.father[v] and g.mother[v] >= 0]
                 rel = [u for u in gen_nodes if u != v and lo <= deg[v, u] <= hi
                        and u not in (g.mother[v], g.father[v])]
+                if key.startswith('lin_leq'):
+                    rel = sorted(set(rel) | set(sib))
             if rel:
                 sets[int(r)] = [int(r)] + [node_row[int(u)] for u in rel]
         return sets
 
-    for key in ('lin_FS', 'lin_eq1', 'lin_eq2', 'lin_eq3', 'lin_leq1', 'lin_leq2', 'lin_leq3'):
+    for key in ('lin_FS', 'lin_eq2', 'lin_eq3', 'lin_leq1', 'lin_leq2', 'lin_leq3'):
         sets = oracle(key)
         res = fi.impute(X, g, key + ':weights=equal', targets=probands, freq=pfreq, block_snps=64)
         assert res.source[0].endswith('[equal]') or res.source[0] == ''
@@ -445,79 +456,135 @@ def test_equal_weights_reproduce_h2est():
 
 # ---- the parent rule ----------------------------------------------------------------------------------
 
-def test_one_parent_family_is_half_parent_plus_half_imputed_parent():
-    # genotyped mother (row 0), latent father, one child (row 1)
+def test_genotyped_parent_is_never_a_member():
+    """D-0154: a genotyped parent is observed data, a different rung; lin never conditions on
+    it, in either mode."""
+    # genotyped mother (row 0), latent father, one child (row 1): the child's only genotyped
+    # relative is its parent, so no lin key covers it
     g = F([-1, -1, 0], [-1, -1, 1], [0, -1, 1])
-    for key in ('lin_leq1', 'lin_eq1'):
-        pl = fi.plan(g, key, targets=[1])
-        rows, w = pl.weights_of(0)
-        assert rows.tolist() == [0, 1] and np.allclose(w, [1 / 3, 1 / 3]), key
-        assert np.isclose(pl.tau2[0], 1 / 6) and np.isclose(pl.theta[0], 2 / 3)
-        assert pl.status[0].tolist() == [0, 1]                  # the mother enters exactly
-    # T_hat = G_p / 2 + Ghat_p' / 2 with Ghat_p' = mu + (2/3)(x - y/2), x the child's and y the
-    # mother's deviation (BLUP of the father given the child and the mother)
-    C = np.array([[1, .5], [.5, 1.]])                           # (y, x)
-    c_fa = np.array([0, .5])                                    # Cov(G_f, (y, x))
-    w_fa = np.linalg.solve(C, c_fa)
-    assert np.allclose(0.5 * np.array([1, 0]) + 0.5 * w_fa, [1 / 3, 1 / 3])
-    # a genotyped mother and two sibs, lin_FS: Cov among (G_m, g1, g2) from the pedigree
+    for key in ('lin_leq1', 'lin_leq3'):
+        for wt in ('blup', 'equal'):
+            k = '%s:weights=%s' % (key, wt)
+            assert not fi.resolve(k).covers(g, np.array([1]))[0], k
+            assert raises(ValueError, fi.plan, g, k, targets=[1]), k
+    # a genotyped mother and two sibs, lin_FS: the mother is left out, the sibs' BLUP is the
+    # N = 2 full-sib closed form (1/3 each), and the plan marks both parents imputed
     g2 = F([-1, -1, 0, 0], [-1, -1, 1, 1], [0, -1, 1, 2])
-    pl = fi.plan(g2, 'lin_FS', targets=[1])
-    rows, w = pl.weights_of(0)
-    C = np.array([[1, .5, .5], [.5, 1, .5], [.5, .5, 1.]])
-    w_f = np.linalg.solve(C, np.array([0, .5, .5]))
-    want = 0.5 * np.array([1, 0, 0]) + 0.5 * w_f
-    assert rows.tolist() == [0, 1, 2] and np.allclose(w, want)
-    assert pl.status[0].tolist() == [0, 1]
-    # the same family with equal weights: the genotyped mother is excluded
-    pe = fi.plan(g2, 'lin_leq1:weights=equal', targets=[1, 2])
-    assert pe.rows.tolist() == [1, 2] and np.allclose(pe.W.toarray(), 0.5)
-    assert pe.status.tolist() == [[1, 1], [1, 1]]                # imputed, not observed
-    # a trio: both parents exact, the child's weight is zero (pruned), tau2 = 0, theta_perp = 1
+    for key in ('lin_FS', 'lin_leq1'):
+        pl = fi.plan(g2, key, targets=[1, 2])
+        assert pl.n_targets == 2 and pl.rows.tolist() == [1, 2], key
+        assert np.allclose(pl.W.toarray(), 1 / 3) and np.allclose(pl.theta_perp, 1 / 3), key
+        assert pl.status.tolist() == [[1, 1], [1, 1]], key
+        pe = fi.plan(g2, key + ':weights=equal', targets=[1, 2])
+        assert pe.rows.tolist() == [1, 2] and np.allclose(pe.W.toarray(), 0.5)
+        assert pe.status.tolist() == [[1, 1], [1, 1]]
+    # a trio: the child alone is not covered (the observed rung handles it)
     g3 = F([-1, -1, 0], [-1, -1, 1], [0, 1, 2])
-    pl = fi.plan(g3, 'lin_leq1', targets=[2])
-    rows, w = pl.weights_of(0)
-    assert rows.tolist() == [0, 1] and np.allclose(w, 0.5)
-    assert np.isclose(pl.tau2[0], 0) and np.isclose(pl.theta[0], 1) and np.isclose(pl.theta_perp[0], 1)
-    assert pl.status[0].tolist() == [0, 0]
-    # simulation: a one-parent family, BLUP error variance 1/6 and slope 1
-    rng = np.random.default_rng(3)
-    p, m = 0.3, 100000
-    G = simulate(g, np.full(m, p), m, rng)
-    X = G[g.row_node]
-    r, That, T = realized(g, X, 'lin_leq1', [1], p, m, G, None)
-    r2, slope, mse = moments(That, T, p)
-    assert abs(mse - 1 / 6) < 0.006 and abs(slope - 1) < 0.01 and abs(r2 - 2 / 3) < 0.006
-    # the engine: a missing mother call is filled with 2 p, so T_hat = mu + (1/3)(g_child - mu)
-    X2 = X.copy()
-    X2[0, :50] = np.nan
-    r = fi.impute(X2, g, 'lin_leq1', targets=[1], freq=np.full(m, p))
-    mu = 2 * p
-    assert np.allclose(np.asarray(r.par_sum)[0, :50], 2 * (mu + (X[1, :50] - mu) / 3), atol=1e-5)
+    assert not fi.resolve('lin_leq1').covers(g3, np.array([2]))[0]
+    # the proband's own offspring is never a member: a parent (row 0) of a genotyped child
+    # (row 1), the parent's own parents latent, is not covered by lin_leqK
+    g4 = F([-1, -1, 0, -1, 2], [-1, -1, 1, -1, 3], [-1, -1, 0, -1, 1])
+    for key in ('lin_leq1', 'lin_leq2', 'lin_leq4'):
+        for wt in ('blup', 'equal'):
+            assert not fi.resolve('%s:weights=%s' % (key, wt)).covers(g4, np.array([0]))[0]
 
 
-def test_one_target_per_couple_blup_and_per_proband_equal():
+def test_strict_sets_hold_one_class():
+    """D-0154: the BLUP set of lin_eqK (K >= 2) holds the proband and relatives of degree
+    exactly K, never a sib or a parent; lin_FS the proband and its full sibs only.  covers,
+    theta_perp, tau2 and n_relatives are those of the strict set."""
+    g = design_rich(child=False)
+    # give the sibs' mother a genotype: nodes 2 (mother), 6, 7 (sibs) and the rest as before
+    mo, fa = g.mother.tolist(), g.father.tolist()
+    row = [-1] * g.n_nodes
+    for v in (2, 3, 4, 6, 7, 8, 10, 12):
+        row[v] = sum(r >= 0 for r in row)
+    g = F(mo, fa, row)
+    sib_nodes = {6, 7}
+    for r in range(g.n_rows):
+        v = int(g.row_node[r])
+        if g.mother[v] < 0:
+            continue
+        parents = {int(g.mother[v]), int(g.father[v])}
+        sibs = {u for u in range(g.n_nodes) if u != v and g.mother[u] == g.mother[v]
+                and g.father[u] == g.father[v]}
+        deg = {}
+        for key in ('lin_FS', 'lin_eq2', 'lin_eq3', 'lin_eq4', 'lin_leq1', 'lin_leq2',
+                    'lin_leq3'):
+            cls = linmod._parse_key(key)[0]
+            _, ip, A = linmod._strict_sets(g, np.array([r]), cls)
+            A = set(A[ip[0]:ip[1]].tolist())
+            assert v in A and not (A & parents), (key, r)
+            others = A - {v}
+            gsibs = {u for u in sibs if g.genotyped[u]}
+            kids = {u for u in range(g.n_nodes) if v in (g.mother[u], g.father[u])}
+            assert not (others & kids), (key, r)
+            if key in ('lin_FS', 'lin_leq1'):
+                assert others == gsibs, (key, r)
+            elif key.startswith('lin_leq'):
+                with np.errstate(divide='ignore'):
+                    d = {u: int(np.rint(-np.log2(2 * g.kinship(v, u)))) for u in others - gsibs}
+                assert gsibs <= others and all(2 <= x <= int(key[-1]) for x in d.values())
+            else:
+                k = int(key[-1])
+                assert not (others & sibs), (key, r)
+                with np.errstate(divide='ignore'):
+                    d = {u: int(np.rint(-np.log2(2 * g.kinship(v, u)))) for u in others}
+                assert all(x == k for x in d.values()), (key, r, d)
+                deg[key] = others
+            m = fi.resolve(key)
+            cov = m.covers(g, np.array([r]))[0]
+            assert cov == (len(A) > 1), (key, r)
+            if not cov:
+                continue
+            pl = fi.plan(g, key, targets=[r])
+            assert pl.n_targets == 1 and pl.n_relatives[0] == len(A)
+            assert set(g.node_of(pl.rows).tolist()) <= A
+            assert pl.status[0].tolist() == [1, 1]
+            # theta_perp of the strict set, from the dense algebra
+            tau2, v_t, wn, _, _ = plan_stats(g, pl, 0)
+            assert np.isclose(pl.tau2[0], tau2), (key, r)
+            AA = sorted(A)
+            K = 2 * g.kinship_matrix(AA)
+            s = np.array([g.kinship(g.mother[v], u) + g.kinship(g.father[v], u) for u in AA])
+            assert np.isclose(pl.tau2[0], v_t - s @ np.linalg.solve(K, s)), (key, r)
+    # the sibs (rows of nodes 6, 7) with a genotyped mother: lin_eq3 sees only their cousins
+    r6 = int(g.row[6])
+    pl = fi.plan(g, 'lin_eq3', targets=[r6, int(g.row[7])])
+    assert pl.n_targets == 2
+    assert set(g.node_of(pl.weights_of(0)[0]).tolist()) <= {6, 10, 12}
+    # the information split puts a single class in its own column
+    assert np.allclose(pl.info_split[:, [0, 1, 3]], 0) and np.allclose(pl.info_split[:, 2],
+                                                                       pl.theta_perp)
+    pf = fi.plan(g, 'lin_FS', targets=[r6])
+    assert np.allclose(pf.info_split[0], [pf.theta_perp[0], 0, 0, 0])
+    # N_eff: families are the probands; the r = 0 headline is pooled Model 1 of the probands'
+    # theta_perp
+    from falconer.fam_impute import neff as N
+    tab = pl.neff()
+    row_ = tab[(tab.estimator == 'pooled_m1') & (tab.target == 'delta')].iloc[0]
+    assert row_['N'] == 2 and np.isclose(row_['Theta'], pl.theta_perp.sum())
+    assert np.isclose(row_['neff'], N.pooled_m1(2, pl.theta_perp.sum())['delta'])
+
+
+def test_one_target_per_proband_in_both_modes():
     g = design_rich()
-    # BLUP: sibs (rows 2, 3) share a target even though one has a genotyped child; equal: not
-    pb = fi.plan(g, 'lin_leq1', targets=[2, 3])
-    assert pb.n_targets == 1 and pb.target.tolist() == [0, 0]
-    rows, w = pb.weights_of(0)
-    # the genotyped child of a sib (row 7) is in the conditioning set but, given its parent's
-    # observed genotype, adds nothing about the grandparents' mean: weight exactly zero
-    assert rows.tolist() == [2, 3] and pb.n_relatives[0] == 3
-    pe = fi.plan(g, 'lin_leq1:weights=equal', targets=[2, 3])
-    assert pe.n_targets == 2 and pe.target.tolist() == [0, 1]
-    assert pe.weights_of(0)[0].tolist() == [2, 3, 7] and pe.weights_of(1)[0].tolist() == [2, 3]
-    assert np.allclose(pe.weights_of(0)[1], 1 / 3) and np.allclose(pe.weights_of(1)[1], 1 / 2)
-    # so siblings can carry different imputed parents in equal mode, not in BLUP mode
+    # sib row 2 has a genotyped child (row 7); the offspring is never a member, so both sibs'
+    # lin_leq1 sets are the two sibs, in both modes, one target each
+    for wt in ('blup', 'equal'):
+        pl = fi.plan(g, 'lin_leq1:weights=' + wt, targets=[2, 3])
+        assert pl.n_targets == 2 and pl.target.tolist() == [0, 1]
+        assert pl.weights_of(0)[0].tolist() == [2, 3] and pl.weights_of(1)[0].tolist() == [2, 3]
+        assert pl.n_relatives.tolist() == [2, 2]
+    # lin_eq2: the sibs share the degree-2 relatives (aunt, uncle, half sib), each set holds its
+    # own proband but not the other sib, so the imputations differ (in both modes)
     rng = np.random.default_rng(1)
     X = rng.binomial(2, 0.4, (8, 20)).astype(float)
-    re = fi.impute(X, g, 'lin_leq1:weights=equal', targets=[2, 3], freq=np.full(20, .4))
-    assert not np.allclose(re.par_sum[0], re.par_sum[1])
-    rb = fi.impute(X, g, 'lin_leq1', targets=[2, 3], freq=np.full(20, .4))
-    assert np.allclose(rb.par_sum[0], rb.par_sum[1]) and rb.n_targets == 1
-    # tau2 of the equal plan is per proband (the sibs' differ)
-    assert pe.tau2[0] != pe.tau2[1]
+    for wt in ('blup', 'equal'):
+        p2 = fi.plan(g, 'lin_eq2:weights=' + wt, targets=[2, 3])
+        assert 3 not in p2.weights_of(0)[0].tolist() and 2 not in p2.weights_of(1)[0].tolist()
+        r2 = fi.impute(X, g, 'lin_eq2:weights=' + wt, targets=[2, 3], freq=np.full(20, .4))
+        assert r2.n_targets == 2 and not np.allclose(r2.par_sum[0], r2.par_sum[1])
 
 
 # ---- MZ twins are one node -----------------------------------------------------------------------------
@@ -534,7 +601,7 @@ def test_mz_twins_are_one_node():
             # the twin group counts once: tau2, theta and the weights of the reduced graph
             assert np.allclose(pm.tau2[0], p1.tau2[0]) and np.allclose(pm.theta, p1.theta[0]), k
             if wt == 'blup':
-                assert pm.n_targets == 1 and pm.n_relatives[0] == 2
+                assert pm.n_targets == 3 and (pm.n_relatives == 2).all()
                 rows, w = pm.weights_of(0)
                 assert rows.tolist() == [0, 1, 2] and np.allclose(w, [1 / 6, 1 / 6, 1 / 3])
             else:

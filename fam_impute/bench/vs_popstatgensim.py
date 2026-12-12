@@ -154,7 +154,7 @@ CAPS = (10, 20, 50)
 # HB-4: the tempering of snipar_rel's Gaussian message (0.7, the default since HB-4, is `snipar_rel`;
 # 0.8 was the default before)
 KAPPAS = (0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
-LIN = [('lin_FS', 'lin_FS')] + [('lin_eq%d' % k, 'lin_eq%d' % k) for k in (1, 2, 3, 4)] + \
+LIN = [('lin_FS', 'lin_FS')] + [('lin_eq%d' % k, 'lin_eq%d' % k) for k in (2, 3, 4)] + \
       [('lin_leq%d' % k, 'lin_leq%d' % k) for k in (1, 2, 3, 4)]
 METHODS = ([('observed', 'observed', {}), ('af_pop', 'af_pop', {}), ('uaf_pop', 'uaf_pop', {}),
             ('af_pc', 'af_pc', {'pc': True}), ('uaf_pc', 'uaf_pc', {'pc': True})]

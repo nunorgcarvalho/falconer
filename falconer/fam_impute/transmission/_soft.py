@@ -138,6 +138,7 @@ from ._chain import _Runner, _Op, _Mat, _Restart, ChainError, _Impossible, Chain
 from ._states import LimitExceeded
 from ._track import POINT, RESTART, MASKED
 from ._lumped import LumpedRunner
+from ._rows import unique_rows
 
 __all__ = ['SoftModel', 'SoftRunner', 'SoftLumpedRunner', 'plus_one', 'n_shared']
 
@@ -981,8 +982,7 @@ class SoftRunner(_Runner):
                 rows = np.flatnonzero(ok)
                 full = codes[rows].copy()
                 full[:, self.track.codes[0] < 0] = -1
-                ur, ui = np.unique(full, axis=0, return_inverse=True)
-                ui = ui.ravel()
+                ur, ui = unique_rows(full)
                 for r in range(ur.shape[0]):
                     sel = rows[ui == r]
                     ok[sel] = sp.consistent(U[sel], ur[r])
@@ -1028,8 +1028,7 @@ class SoftRunner(_Runner):
                 continue
             oki = np.flatnonzero(ok)
             if oc.shape[1]:
-                ur, ui = np.unique(oc, axis=0, return_inverse=True)
-                ui = ui.ravel()
+                ur, ui = unique_rows(oc)
             else:
                 ur, ui = np.zeros((1, 0), np.int8), np.zeros(oki.size, np.int64)
             for r in range(ur.shape[0]):
@@ -1355,8 +1354,7 @@ class SoftLumpedRunner(SoftRunner, LumpedRunner):
             oki = np.flatnonzero(ok)
             oc = codes[oki][:, pat.open]
             if oc.shape[1]:
-                ur, ui = np.unique(oc, axis=0, return_inverse=True)
-                ui = ui.ravel()
+                ur, ui = unique_rows(oc)
             else:
                 ur, ui = np.zeros((1, 0), np.int8), np.zeros(oki.size, np.int64)
             for r in range(ur.shape[0]):

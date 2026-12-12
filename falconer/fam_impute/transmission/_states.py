@@ -54,6 +54,7 @@ from ._compile import (Partition, PairObservation, _SRC_OWN, _SRC_PIN)
 from ._moves import MoveChecker, INCREMENTAL_MIN
 from ._search import SearchPlan, SearchCursor
 from . import _kernel
+from ._rows import unique_rows
 
 __all__ = ['StateSpace', 'LimitExceeded']
 
@@ -498,8 +499,7 @@ class StateSpace:
         canon = np.empty_like(firstslot)
         np.put_along_axis(canon, order, firstslot, axis=1)
         canon = canon.astype(np.int16 if S < 30000 else np.int32)
-        rows, inv = np.unique(canon, axis=0, return_inverse=True)
-        inv = inv.ravel()
+        rows, inv = unique_rows(canon)
         cp = self.cp
         no = int(cp.observed.size)
         lab = self.lab_obs

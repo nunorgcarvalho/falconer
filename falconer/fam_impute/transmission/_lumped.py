@@ -66,6 +66,7 @@ import scipy.sparse as sps
 
 from ._states import LimitExceeded
 from . import _kernel
+from ._rows import unique_rows
 from ._chain import (_Runner, _Mat, _Dense, _Sparse, _Restart, ChainError, _Impossible,
                      _TIE_RTOL, _TIE_ATOL)
 
@@ -218,8 +219,7 @@ class _Classes:
             kb = bits[:, self.keybits].astype(np.int16) if self.keybits.size else \
                 np.zeros((Pc.shape[0], 0), np.int16)
             row = np.concatenate(parts + [kb], axis=1)
-            u, first, inv = np.unique(row, axis=0, return_index=True, return_inverse=True)
-            inv = inv.ravel()
+            u, first, inv = unique_rows(row, return_index=True)
             uid = np.empty(u.shape[0], np.int64)
             for q in range(u.shape[0]):
                 i0 = int(first[q])

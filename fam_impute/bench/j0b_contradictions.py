@@ -479,7 +479,11 @@ class _Timeout(Exception):
     pass
 
 
+_FIRED = [False]           # set by the alarm: library code can re-raise _Timeout as another type
+
+
 def _alarm(signum, frame):
+    _FIRED[0] = True
     raise _Timeout()
 
 
@@ -496,14 +500,20 @@ def trace(S, c, segs, labels, opts, cfg, truth, chrom_seconds):
     old = signal.signal(signal.SIGALRM, _alarm)
     try:
         for ch in S['maps'].chroms:
+            _FIRED[0] = False
             signal.setitimer(signal.ITIMER_REAL, float(chrom_seconds))
             try:
-                ct = trace_couple(S['fam'], c, segs, S['maps'], labels, chroms=[ch], **kw)
-            except _Timeout:
+                try:
+                    ct = trace_couple(S['fam'], c, segs, S['maps'], labels, chroms=[ch], **kw)
+                finally:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+            except Exception as e:
+                # an exception raised by the alarm handler inside numpy can come out as another
+                # type (np.unique(axis=0) turns it into a TypeError), so the flag decides
+                if not (isinstance(e, _Timeout) or _FIRED[0]):
+                    raise
                 timed.append(str(ch))
                 continue
-            finally:
-                signal.setitimer(signal.ITIMER_REAL, 0)
             if ct is None:
                 return [], []
             cts.append(ct)

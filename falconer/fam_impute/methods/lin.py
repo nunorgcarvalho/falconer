@@ -6,24 +6,31 @@ genotypes centered at the PC mean of task FI-4, as `glaive:mean=pc`, label `lin_
 BLUP weights only):
 
     lin_FS            the proband's genotyped full sibs
-    lin_eq1 .. lin_eq4    genotyped relatives of degree exactly $K$
-    lin_leq1 .. lin_leq4  genotyped relatives of degree $1..K$
+    lin_eq2 .. lin_eq4    genotyped relatives of degree exactly $K$
+    lin_leq1 .. lin_leq4  genotyped full sibs and relatives of degree $2..K$
 
 The label (`method`, `source`) carries the weights mode, `lin_eq2[blup]` or `lin_eq2[equal]`, so
 a number labeled `lin_FS` is never mistaken for h2est's.  All plans are on the mean-parent
 scale $T=(G_m+G_f)/2$ (the engine stores $S=2T$).
 
+Strict sets (D-0154)
+--------------------
+Both weight modes condition on the same set, one target **per proband**: the proband and its
+genotyped relatives of the key's class (`_class_rule`), nothing else.  A genotyped parent is
+never a member (observed data, another rung), and neither is the proband's offspring: without
+inbreeding a child carries nothing about the proband's parents beyond what the proband passed
+on, so full sibs are the only informative degree-1 relatives (`lin_FS`; there is no `lin_eq1`).
+Siblings may have different sets, hence different imputed parents.  A proband is covered when
+its set holds a relative besides itself, and, with BLUP weights, both its parents are defined in
+the graph (a latent parent counts).  An MZ group is one node and one column of $K_{AA}$.
+
 Equal weights (h2est's lin)
 ---------------------------
-One target **per proband**.  With $A$ the proband and its genotyped relatives of the class
-(full sibs, degree exactly $K$, or $1..K$), a genotyped parent of the proband excluded,
-
 $$\hat T=\sum_{\ell\in A}g_\ell\,o_\ell\Big/\sum_{\ell\in A}o_\ell ,$$
-
 the mean over the members called at the SNP ($o_\ell=1$ if called), and $\mu_T=2p$ when no member
-is called (mode `'renormalized'`, the only mode that renormalizes per SNP).  Siblings may have
-different sets, hence different imputed parents (for $K\ge2$).  The accuracies are those of the
-complete-data estimator $\hat T=w^\top g_A$ with $w=1/|A|$ on the kinship model of the graph:
+is called (mode `'renormalized'`, the only mode that renormalizes per SNP).  The accuracies are
+those of the complete-data estimator $\hat T=w^\top g_A$ with $w=1/|A|$ on the kinship model of
+the graph:
 
 $$\tau^2=V_T-2w^\top s+w^\top K_{AA}w,$$
 
@@ -33,19 +40,13 @@ for a proband with an unknown parent.
 
 BLUP weights (default)
 ----------------------
-One target **per couple**.  The conditioning set $A$ is all genotyped children of the couple, the
-genotyped parents of the couple, and (for `eqK`, `leqK`) the genotyped relatives of degree exactly
-$K$ (or $1..K$) of any of those children.  With $K_{AA}=2\Phi_{AA}$ and
-$s_\ell=\phi_{m\ell}+\phi_{f\ell}$ read from the pedigree (a latent parent included),
+With $K_{AA}=2\Phi_{AA}$ from the pedigree kinship and $s_\ell=\phi_{m\ell}+\phi_{f\ell}$ from
+the proband's parents (a latent parent included),
 
 $$w=K_{AA}^{-1}s,\qquad \hat T=\mu_T+w^\top(g_A-\mu_A),\qquad \tau^2=V_T-s^\top w,$$
 
-$\theta=1-\tau^2/V_T$, $\theta^\perp=1-\tau^2/\tau^2_{\rm self}$ (`parent_moments`).  A genotyped
-parent is an observation: for a one-parent family $\hat T=\tfrac12G_p+\tfrac12\hat G_{p'}$
-with no special case (the weights are those of the solve), and the parent's `status` is 0.  A
-proband is covered when its coverage token (`FS`, `deg_eqK`, `deg_leqK`) holds and its parents
-are both defined in the graph (a latent parent counts).  An MZ group is one node and one
-column of $K_{AA}$.
+$\theta=1-\tau^2/V_T$, $\theta^\perp=1-\tau^2/\tau^2_{\rm self}$ (`parent_moments`).  The
+parents' `status` is 1 (imputed) in both modes.
 
 Closed forms (Table A1; outbred, $\sigma^2$ units, proband plus the relatives):
 
@@ -85,7 +86,7 @@ from .._structure import realized_set_solve, soft_equal_plan, soft_relatives
 
 __all__ = ['Lin', 'blup_solve', 'REPAIR_CAUSES']
 
-_KEYS = (['lin_FS'] + ['lin_eq%d' % k for k in range(1, 5)]
+_KEYS = (['lin_FS'] + ['lin_eq%d' % k for k in range(2, 5)]
          + ['lin_leq%d' % k for k in range(1, 5)])
 REPAIR_CAUSES = ('nonfinite', 'indefinite', 'singular', 'tau2_clipped')
 _RTOL = 1e-9                 # eigenvalues within RTOL * the largest are zero
@@ -161,109 +162,106 @@ def _relatives_entries(fam, query, lo, hi):
 
 
 class _Class:
-    """The relative class of a key: FS, or degrees lo..hi."""
+    """The relative class of a key (`_class_rule`): kind 'FS' (full sibs), 'deg' (degree
+    exactly lo = hi >= 2) or 'leq' (full sibs and degrees lo = 2 .. hi)."""
 
     def __init__(self, kind, lo, hi):
         self.kind, self.lo, self.hi = kind, lo, hi
 
 
 def _parse_key(key):
-    m = re.fullmatch(r'lin_(FS|eq([1-4])|leq([1-4]))', key or '')
+    m = re.fullmatch(r'lin_(FS|eq([2-4])|leq([1-4]))', key or '')
     if not m:
-        raise ValueError('not a lin key: %r (lin_FS, lin_eq1..4, lin_leq1..4)' % (key,))
+        raise ValueError('not a lin key: %r (lin_FS, lin_eq2..4, lin_leq1..4)' % (key,))
     if m.group(1) == 'FS':
         return _Class('FS', 0, 0), frozenset({'FS'})
     if m.group(2):
         k = int(m.group(2))
         return _Class('deg', k, k), frozenset({'deg_eq%d' % k})
     k = int(m.group(3))
-    return _Class('deg', 1, k), frozenset({'deg_leq%d' % k})
+    return _Class('leq', 2, k), frozenset({'deg_leq%d' % k})
 
 
 def _soft(fam, cls, weights):
     """True when lin reads the pair table's soft membership (FamilyGraph.from_structure with
     a pair table): degree classes in both modes, full sibs with equal weights."""
     return (getattr(fam, 'pair_dist', None) is not None
-            and (cls.kind == 'deg' or weights == 'equal'))
+            and (cls.kind != 'FS' or weights == 'equal'))
 
 
-def _soft_counts(fam, probands, cls, exclude_parent):
+def _soft_counts(fam, probands, cls):
     """(p,) number of soft members of the class besides the proband and its genotyped
-    parents."""
+    parents (the parent mass excluded)."""
     pp = fam.parents_of(probands)
-    indptr, rel, _ = soft_relatives(fam, probands, cls.kind, cls.lo, cls.hi, exclude_parent)
+    indptr, rel, _ = soft_relatives(fam, probands, cls.kind, cls.lo, cls.hi, True)
     owner = np.repeat(np.arange(probands.size), np.diff(indptr))
-    ok = (rel != probands[owner])
-    if exclude_parent:
-        ok &= (rel != pp.mother_row[owner]) & (rel != pp.father_row[owner])
+    ok = (rel != probands[owner]) & (rel != pp.mother_row[owner]) & (rel != pp.father_row[owner])
     return np.bincount(owner[ok], minlength=probands.size)
 
 
-def _equal_sets(fam, probands, cls):
-    """Equal-weight sets: per proband the sorted distinct nodes of the proband and its
-    genotyped relatives of the class, its genotyped parents excluded.  Returns (pp, indptr,
-    nodes); a proband that is not in the graph has an empty set."""
+def _class_rule(cls):
+    """The one definition of a key's strict class (D-0154), shared by both weight modes,
+    `covers`, the plans and the information split: (full_sibs, lo, hi), whether the proband's
+    genotyped full sibs join it, and the degree range lo..hi of the further genotyped relatives
+    (empty when lo > hi).  A genotyped parent is never a member (observed data, another rung),
+    and neither is the proband's offspring: without inbreeding a child carries nothing about
+    the proband's parents beyond what the proband passed on, so full sibs are the only
+    informative degree-1 relatives (lin_FS; there is no lin_eq1)."""
+    if cls.kind == 'FS':
+        return True, 1, 0
+    if cls.kind == 'deg':
+        return False, cls.lo, cls.hi
+    return True, 2, cls.hi                                         # 'leq': sibs + 2..K
+
+
+def _strict_sets(fam, probands, cls, soft=False):
+    """The strict conditioning sets, one per proband (D-0154): the proband and its genotyped
+    relatives of the class (`_class_rule`).  soft: the degree part from the pair table's soft
+    membership (every relative with a positive probability of the class; for 'leq' the
+    pair table's full sibs too).  Returns (pp, indptr, nodes), sorted distinct nodes per
+    proband; a proband that is not in the graph has an empty set."""
     pp = fam.parents_of(probands)
     p = probands.size
     inn = np.flatnonzero(pp.node >= 0)
     tgt, nod = [inn], [pp.node[inn]]                                       # the proband itself
-    if cls.kind == 'FS':
-        cp = fam.couples()
-        withc = inn[pp.couple[inn] >= 0]
-        pos, owner = _ranges(cp.indptr, pp.couple[withc])
-        kids = cp.children[pos]
-        gen = fam.genotyped[kids]
-        tgt.append(withc[owner[gen]])
-        nod.append(kids[gen])
-    elif inn.size:
-        owner, rel = _relatives_entries(fam, pp.node[inn], cls.lo, cls.hi)
-        who = inn[owner]
-        notpar = (rel != pp.mother[who]) & (rel != pp.father[who])
-        tgt.append(who[notpar])
-        nod.append(rel[notpar])
-    indptr, nodes = _csr_from_coo(p, np.concatenate(tgt), np.concatenate(nod), fam.n_nodes)
+    fs, lo, hi = _class_rule(cls)
+    if soft and inn.size and cls.kind != 'FS':
+        ip, rrow, _ = soft_relatives(fam, probands[inn], cls.kind, cls.lo, cls.hi, True)
+        own = inn[np.repeat(np.arange(inn.size), np.diff(ip))]
+        rel = fam.row_node[rrow]
+        ok = rel >= 0
+        tgt.append(own[ok])
+        nod.append(rel[ok])
+    else:
+        if fs:
+            cp = fam.couples()
+            withc = inn[pp.couple[inn] >= 0]
+            pos, owner = _ranges(cp.indptr, pp.couple[withc])
+            kids = cp.children[pos]
+            gen = fam.genotyped[kids]
+            tgt.append(withc[owner[gen]])
+            nod.append(kids[gen])
+        if inn.size and lo <= hi:
+            owner, rel = _relatives_entries(fam, pp.node[inn], lo, hi)
+            tgt.append(inn[owner])
+            nod.append(rel)
+    t, n = np.concatenate(tgt), np.concatenate(nod)
+    keep = (n != pp.mother[t]) & (n != pp.father[t])                # never a parent
+    indptr, nodes = _csr_from_coo(p, t[keep], n[keep], fam.n_nodes)
     return pp, indptr, nodes
 
 
-def _cached_equal_sets(fam, probands, key, cls):
-    """`_equal_sets` computed once per (graph, probands, key): `covers` and `plan` share it."""
+def _cached_sets(fam, probands, key, cls, soft=False):
+    """`_strict_sets` computed once per (graph, probands, key, soft): `covers` and `plan`
+    share it."""
     probands = np.ascontiguousarray(np.asarray(probands, dtype=np.int64).reshape(-1))
-    store = fam.__dict__.setdefault('_lin_equal_cache', {})
-    k = (key, probands.size, probands.tobytes())
+    store = fam.__dict__.setdefault('_lin_set_cache', {})
+    k = (key, bool(soft), probands.size, probands.tobytes())
     if k not in store:
         if len(store) >= 4:
             store.pop(next(iter(store)))
-        store[k] = _equal_sets(fam, probands, cls)
+        store[k] = _strict_sets(fam, probands, cls, soft)
     return store[k]
-
-
-def _blup_sets(fam, couples, cls):
-    """BLUP sets per couple (see the module docstring): returns (indptr, nodes)."""
-    cp = fam.couples()
-    T = couples.size
-    pos, owner = _ranges(cp.indptr, couples)
-    kids = cp.children[pos]
-    gen = fam.genotyped[kids]
-    kid_t, kid_n = owner[gen], kids[gen]
-    tgt, nod = [kid_t], [kid_n]
-    for parents in (cp.mother[couples], cp.father[couples]):
-        g = fam.genotyped[parents]
-        tgt.append(np.flatnonzero(g))
-        nod.append(parents[g])
-    if cls.kind == 'deg' and kid_n.size:
-        if getattr(fam, 'pair_dist', None) is not None:
-            # soft membership: every relative of any child with a positive probability of
-            # the class enters (through the expected kinship)
-            ip, rrow, _ = soft_relatives(fam, fam.row[kid_n], 'deg', cls.lo, cls.hi, False)
-            owner2 = np.repeat(np.arange(kid_n.size), np.diff(ip))
-            rel = fam.row_node[rrow]
-            ok = rel >= 0
-            owner2, rel = owner2[ok], rel[ok]
-        else:
-            owner2, rel = _relatives_entries(fam, kid_n, cls.lo, cls.hi)
-        tgt.append(kid_t[owner2])
-        nod.append(rel)
-    return _csr_from_coo(T, np.concatenate(tgt), np.concatenate(nod), fam.n_nodes)
 
 
 # ---- the batched statistics of the sets --------------------------------------------------------
@@ -366,22 +364,22 @@ class Lin(Method):
         return ('%s[%s]' % (self.key, self.weights) if self.options['mean'] == 'pop'
                 else '%s[%s,pc]' % (self.key, self.weights))
 
+    def _soft_blup(self, fam):
+        """BLUP with a pair table and a degree class: the sets take the soft membership."""
+        return self.weights == 'blup' and _soft(fam, self._cls, 'blup')
+
     def covers(self, fam, probands):
-        """BLUP: the coverage token of the key (`FS`, `deg_eqK`, `deg_leqK`; h2est's) and
-        both parents defined in the graph.  Equal: at least one genotyped relative of the
-        class besides the proband's own parents (the parent is excluded, so a lone genotyped
-        parent does not cover a proband)."""
+        """At least one genotyped relative of the strict class besides the proband (its
+        genotyped parents are never members, so a lone genotyped parent does not cover); with
+        BLUP weights also both parents defined in the graph (a latent parent counts)."""
         probands = np.asarray(probands, dtype=np.int64).reshape(-1)
-        if _soft(fam, self._cls, self.weights):
-            cnt = _soft_counts(fam, probands, self._cls, self.weights == 'equal')
-            if self.weights == 'equal':
-                return cnt > 0
-            return (cnt > 0) & (fam.parents_of(probands).couple >= 0)
+        if self.weights == 'equal' and _soft(fam, self._cls, 'equal'):
+            return _soft_counts(fam, probands, self._cls) > 0
+        pp, indptr, _ = _cached_sets(fam, probands, self.key, self._cls, self._soft_blup(fam))
+        out = np.diff(indptr) > 1
         if self.weights == 'blup':
-            pp = fam.parents_of(probands)
-            return Coverage.of(fam, probands).all(self.requires) & (pp.couple >= 0)
-        _, indptr, _ = _cached_equal_sets(fam, probands, self.key, self._cls)
-        return np.diff(indptr) > 1
+            out &= pp.couple >= 0
+        return out
 
     def plan(self, ctx):
         fam, probands = ctx.fam, ctx.probands
@@ -396,7 +394,7 @@ class Lin(Method):
 
     def _plan_equal(self, fam, probands):
         p = probands.size
-        pp, indptr, nodes = _cached_equal_sets(fam, probands, self.key, self._cls)
+        pp, indptr, nodes = _cached_sets(fam, probands, self.key, self._cls)
         sizes = np.diff(indptr)
         if p and sizes.min() < 2:
             raise ValueError("%s needs a genotyped relative of the class (besides a parent) for "
@@ -416,73 +414,70 @@ class Lin(Method):
             target_ids=np.array(['p%d' % r for r in probands]), mode='renormalized',
             weights='equal', diagnostics={'weights': 'equal'})
 
-    # -- BLUP weights: one target per couple --------------------------------------------------
+    # -- BLUP weights: one target per proband (D-0154) ----------------------------------------
 
     def _plan_blup(self, fam, probands, kinship='expected'):
-        pp = fam.parents_of(probands)
-        if probands.size and (np.any(pp.node < 0) or np.any(pp.couple < 0)):
+        p = probands.size
+        soft = self._soft_blup(fam)
+        pp, indptr, nodes = _cached_sets(fam, probands, self.key, self._cls, soft)
+        sizes = np.diff(indptr)
+        if p and (np.any(pp.couple < 0) or sizes.min() < 2):
             raise ValueError("%s needs every proband in the graph with both parents defined "
-                             "(a latent parent counts); give the probands covers() selects, "
-                             "or use a cascade" % self.label)
-        cp = fam.couples()
-        uc, target = np.unique(pp.couple, return_inverse=True)
-        target = target.ravel()
-        T = uc.size
-        indptr, nodes = _blup_sets(fam, uc, self._cls)
+                             "(a latent parent counts) and a genotyped relative of the class "
+                             "(besides a parent); give the probands covers() selects, or use a "
+                             "cascade" % self.label)
         extra = {}
         if kinship == 'realized':
             w, tau2, v_t, tau2_self, repairs, extra = realized_set_solve(
-                fam, cp.mother[uc], cp.father[uc], indptr, nodes)
+                fam, pp.mother, pp.father, indptr, nodes)
         elif kinship == 'expected':
-            w, tau2, v_t, tau2_self, repairs = _solve_sets(fam, cp.mother[uc], cp.father[uc],
+            w, tau2, v_t, tau2_self, repairs = _solve_sets(fam, pp.mother, pp.father,
                                                            indptr, nodes, 'blup')
         else:
             raise ValueError("kinship must be 'expected' or 'realized', got %r" % (kinship,))
-        tgt = np.repeat(np.arange(T, dtype=np.int64), np.diff(indptr))
+        tgt = np.repeat(np.arange(p, dtype=np.int64), sizes)
         i_n, rows, wts = node_entries(fam, nodes, w)
         big = np.abs(wts) > _PRUNE
-        rows_u, W = assemble(T, tgt[i_n][big], rows[big], wts[big])
+        rows_u, W = assemble(p, tgt[i_n][big], rows[big], wts[big])
         theta, theta_perp = accuracy(tau2, v_t, tau2_self)
-        tids = np.array(['c%d' % c for c in uc])
+        tids = np.array(['p%d' % r for r in probands])
         diag = {'weights': 'blup', 'kinship': kinship,
                 'repairs': {c: int(v.size) for c, v in repairs.items()},
                 'repair_targets': {c: tids[v[:_REPAIR_IDS]].tolist()
                                    for c, v in repairs.items() if v.size}}
         diag.update(extra)
-        if getattr(fam, 'pair_dist', None) is not None and self._cls.kind == 'deg':
+        if soft:
             diag['membership'] = 'soft'
         split = None
         if kinship == 'expected':
-            split = self._info_split(fam, cp.mother[uc], cp.father[uc], uc, theta_perp)
-        return LinearPlan(
-            key=self.label, rows=rows_u, W=W, probands=probands, target=target, theta=theta,
-            theta_perp=theta_perp, tau2=tau2, var_target=v_t, status=pp.status.copy(),
-            n_relatives=np.diff(indptr).astype(np.float64),
-            eff_n_relatives=_effective_n(indptr, w), target_ids=tids, mode='centered',
-            weights='blup', diagnostics=diag, info_split=split)
+            split = self._info_split(fam, probands, pp, theta_perp, soft)
+        status = np.where(pp.status >= 0, 1, -1).astype(np.int8)      # a genotyped parent is
+        return LinearPlan(                                            # never a member: imputed
+            key=self.label, rows=rows_u, W=W, probands=probands, target=np.arange(p),
+            theta=theta, theta_perp=theta_perp, tau2=tau2, var_target=v_t, status=status,
+            n_relatives=sizes.astype(np.float64), eff_n_relatives=_effective_n(indptr, w),
+            target_ids=tids, mode='centered', weights='blup', diagnostics=diag,
+            info_split=split)
 
-    def _info_split(self, fam, mother, father, couples, total):
-        """(T, 4) theta_perp split [nuclear, deg2, deg3, deg4+] (`_profile`): nested BLUPs on
-        the couple's genotyped children and parents (the nuclear family), then the class's
-        relatives up to degree 2 and 3, as successive increments."""
+    def _info_split(self, fam, probands, pp, total, soft=False):
+        """(p, 4) theta_perp split [nuclear, deg2, deg3, deg4+] (`_profile`) from cumulative
+        theta_perp over the members of degree <= 1, <= 2, <= 3.  lin_FS is all nuclear (the
+        full sibs), lin_eqK all in its own degree's column; lin_leqK takes nested solves of
+        lin_FS, lin_leq2, lin_leq3."""
         from .._profile import split_from_cumulative
         cls = self._cls
         total = np.asarray(total, dtype=np.float64)
-
-        def tp_of(c):
-            ip, nd = _blup_sets(fam, couples, c)
-            _, t2, v_t, t2s, _ = _solve_sets(fam, mother, father, ip, nd, 'blup')
-            return accuracy(t2, v_t, t2s)[1]
-
-        if cls.kind == 'FS' or cls.hi <= 1:
+        if cls.kind == 'FS':
             return split_from_cumulative(np.column_stack([total] * 3), total)
-        nuc = tp_of(_Class('FS', 0, 0))
-        cum = [nuc]
-        for d in (2, 3):
+        cum = []
+        for d in (1, 2, 3):
             if d >= cls.hi:
                 cum.append(total)
-            elif cls.lo == 1:
-                cum.append(tp_of(_Class('deg', 1, d)))
+            elif cls.kind == 'deg':
+                cum.append(np.zeros_like(total))     # no member of degree <= d: proband alone
             else:
-                cum.append(nuc)
+                sub = _Class('FS', 0, 0) if d == 1 else _Class('leq', 2, d)
+                _, ip, nd = _strict_sets(fam, probands, sub, soft and d > 1)
+                _, t2, v_t, t2s, _ = _solve_sets(fam, pp.mother, pp.father, ip, nd, 'blup')
+                cum.append(accuracy(t2, v_t, t2s)[1])
         return split_from_cumulative(np.column_stack(cum), total)

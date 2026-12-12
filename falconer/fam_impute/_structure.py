@@ -1164,15 +1164,19 @@ def realized_set_solve(fam, mother, father, indptr, nodes):
 # ---- lin: soft pair membership -------------------------------------------------------------------
 
 def _class_mask(pd, kind, lo, hi, exclude_parent):
+    """Pair types of a lin class: 'FS' full sibs, 'deg' degrees lo..hi, 'leq' full sibs and
+    degrees lo..hi (lin_leqK: lo = 2, D-0154)."""
     if kind == 'FS':
         return pd['code'] == _FS
     m = (pd['deg'] >= lo) & (pd['deg'] <= hi)
+    if kind == 'leq':
+        m = m | (pd['code'] == _FS)
     return m & (pd['code'] != _PARENT) if exclude_parent else m
 
 
 def soft_relatives(fam, rows, kind, lo, hi, exclude_parent=True):
     """Soft membership of the pair table: for each genotype row in `rows`, its relatives of the
-    class (kind 'FS', or 'deg' with degrees lo..hi; with exclude_parent, the mass of the type
+    class (kind 'FS', 'deg' with degrees lo..hi, or 'leq' full sibs and degrees lo..hi; with exclude_parent, the mass of the type
     "is the row's parent" does not count) and their membership probability.  Returns (indptr
     over rows, relative rows, P)."""
     pd = fam.pair_dist

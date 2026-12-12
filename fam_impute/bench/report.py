@@ -15,8 +15,8 @@ import numpy as np
 C = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647']
 INK, INK2, GRID = '#191919', '#666666', '#d9d9d9'
 CLASSES = ('trio', 'parent', 'sibs2+', 'sib1', 'child', 'deg2', 'deg3', 'deg4', 'none')
-ACC_METHODS = ('uaf_pop', 'uaf_pc', 'lin_FS[blup]', 'lin_FS[equal]', 'lin_eq1[blup]',
-               'lin_eq1[equal]', 'lin_eq2[blup]', 'lin_eq2[equal]', 'lin_eq3[blup]',
+ACC_METHODS = ('uaf_pop', 'uaf_pc', 'lin_FS[blup]', 'lin_FS[equal]',
+               'lin_eq2[blup]', 'lin_eq2[equal]', 'lin_eq3[blup]',
                'lin_eq3[equal]', 'lin_eq4[blup]', 'lin_eq4[equal]', 'lin_leq3[blup]',
                'lin_leq3[equal]', 'lin_leq4[blup]', 'glaive', 'glaive[precision]', 'glaive[pc]',
                'snipar', 'snipar[backup]', 'snipar_pc', 'best', 'best[pc]')

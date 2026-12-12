@@ -203,7 +203,7 @@ def test_parity_known_pedigree():
         assert 'neighborhood' in set(fi.plan(sg, 'glaive:max_component=6', targets=targets).solver)
         # lin with BLUP weights (both parents in the pedigree; lin covers no phantom)
         both = rows[(fam.mother[nd] >= 0) & (fam.father[nd] >= 0)]
-        for key in ('lin_FS', 'lin_eq1', 'lin_eq2', 'lin_leq3'):
+        for key in ('lin_FS', 'lin_leq1', 'lin_eq2', 'lin_leq3'):
             p1 = fi.plan(fam, key, targets=both)
             p2 = fi.plan(sg, key, targets=both)
             check_same_plan(p1, p2)
@@ -640,7 +640,7 @@ def test_mendel_bound_repair(monkeypatch):
     monkeypatch.undo()
     assert np.allclose(dense_w(pm, pm.target[0], 2), [0.5, 0.5], atol=1e-8)
     assert abs(pm.tau2[pm.target[0]]) < 1e-8
-    assert pm.diagnostics['repairs']['mendel_bound'] == 1
+    assert pm.diagnostics['repairs']['mendel_bound'] == 2           # lin: one target per sib
     for key in ('glaive', 'lin_FS'):
         pl = fi.plan(g, key, targets=[0, 1], options=opts)
         t = pl.target[0]
@@ -649,8 +649,10 @@ def test_mendel_bound_repair(monkeypatch):
         assert np.allclose(dense_w(pl, t, 2), [w, w], atol=1e-8)
         assert np.isclose(pl.tau2[t], 0.5 - w, atol=1e-8)
         d = pl.diagnostics
-        assert d['repairs']['mendel_bound'] == 1 and d['repairs']['ill_conditioned'] == 1
-        assert d['repair_targets']['ill_conditioned'] == ['c0']
+        nt = 1 if key == 'glaive' else 2           # glaive per couple, lin per proband (D-0154)
+        assert d['repairs']['mendel_bound'] == nt and d['repairs']['ill_conditioned'] == nt
+        assert d['repair_targets']['ill_conditioned'] == (['c0'] if key == 'glaive'
+                                                          else ['p0', 'p1'])
     assert np.isclose(fi.plan(g, 'glaive', targets=[0, 1], options=opts)
                       .diagnostics['realized_alpha_min'], (0.5 - k) / 0.7, atol=1e-8)
     g2 = structure_of(mo, fa, nodes, realized={'row1': [0], 'row2': [1], 'phi': [0.15]})[1]
@@ -694,7 +696,7 @@ def test_realized_conditioning_guard(monkeypatch):
     assert np.abs(w).sum() < 2 and w @ Kb @ w <= V + 1e-8
     assert 0 < pl.tau2[t] < V
     assert np.allclose(dense_w(pn, pn.target[0], n), w, atol=1e-10)    # lin: the same solve
-    assert pn.diagnostics['repairs']['ill_conditioned'] == 1
+    assert pn.diagnostics['repairs']['ill_conditioned'] == 4            # one per proband
     monkeypatch.setattr(st, '_spread_ok', lambda *x: True)
     pu = fi.plan(g, 'glaive:degree=none', targets=targets, options=opts)
     monkeypatch.undo()
@@ -900,8 +902,11 @@ def test_realized_trio_exact():
         t = pl.target[0]
         assert np.allclose(dense_w(pl, t, n), [0, 0, 0.5, 0.5, 0, 0], atol=1e-12)
         assert abs(pl.tau2[t]) < 1e-12 and pl.diagnostics['repairs']['mendel_bound'] == 0
+        # lin never conditions on a genotyped parent (D-0154): no weight on the parents
         pn = fi.plan(g, 'lin_leq2', targets=[0, 1], options={'kinship': 'realized'})
-        assert np.allclose(dense_w(pn, pn.target[0], n), [0, 0, 0.5, 0.5, 0, 0], atol=1e-12)
+        for j in range(2):
+            wn = dense_w(pn, pn.target[j], n)
+            assert np.all(wn[2:4] == 0) and pn.tau2[pn.target[j]] > 0.05
 
 
 # ---- soft membership -----------------------------------------------------------------------------

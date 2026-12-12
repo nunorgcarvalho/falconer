@@ -155,7 +155,9 @@ def test_tiny_run_end_to_end():
     assert abs(v[('lin_FS[equal]', 'sib1', 'slope')] - 2 / 3) < 0.12
     assert abs(v[('lin_FS[blup]', 'sib1', 'slope')] - 1) < 0.12
     assert 0.8 < v[('glaive', 'all', 'tau2_ratio')] < 1.25
-    assert v[('lin_FS[blup]', 'trio', 'r2')] > 0.999
+    # lin never conditions on a genotyped parent (D-0154): a trio's sibs-only imputation is
+    # far from exact (the observed rung, not lin, passes the parents through)
+    assert v[('lin_FS[blup]', 'trio', 'r2')] < 0.99
     rows5 = bench.run_variant(sim, 'rm', 'ped_true', 'unit', 3, 1, ['glaive', 'lin_FS[blup]'],
                               lambda *a: None)
     v5 = {(r['method'], r['cls'], r['metric']): r['value'] for r in rows5}

@@ -4,9 +4,9 @@ and `NodeImputeResult` (arbitrary pedigree nodes), both derived from falconer.re
 Scales: a parental sum on 0..4 and a parent or node on 0..2, counting allele A1; NaN = not
 imputed.  Variances (tau2, pcov) are in sigma^2 = 2 p (1 - p) units.
 
-Targets.  Values are stored once per target: a couple-level method (BLUP lin, glaive, snipar,
-observed) has one target per couple, shared by full sibs; equal-weight lin_* has one target
-per proband (review M1).  `target` maps each proband to its target row, and the proband-level
+Targets.  Values are stored once per target: a couple-level method (glaive, snipar,
+observed) has one target per couple, shared by full sibs; lin_* (both weight modes, D-0154)
+has one target per proband.  `target` maps each proband to its target row, and the proband-level
 arrays (`par_sum`, `mother`, `father`) are views materialized on first access by indexing
 the target-level arrays with it.
 

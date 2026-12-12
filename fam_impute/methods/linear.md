@@ -4,7 +4,8 @@ Notation as in [overview.md](overview.md); everything in $\sigma^2$ units, outbr
 otherwise.
 
 `lin_*` imputes the mean parent from relatives of one class: full sibs (`lin_FS`), relatives of
-degree exactly $K$ (`lin_eqK`), or of degree $1..K$ (`lin_leqK`), for $K=1,\dots,4$. Each key takes
+degree exactly $K$ (`lin_eqK`, $K=2,3,4$), or full sibs and relatives of degree $2..K$
+(`lin_leqK`, $K=1,\dots,4$). Each key takes
 `weights=blup` (the default) or `weights=equal` (h2est's `lin`). The weights mode is part of the
 label (`lin_eq2[blup]`, `lin_eq2[equal]`), so a number labeled `lin_FS` is never mistaken for
 h2est's. BLUP keys also take `mean=pc` (label `lin_eq2[blup,pc]`): the same weights applied to
@@ -17,27 +18,45 @@ which is their weakness.
 
 ## Selection and conditioning sets
 
-Degrees come from kinship, $d=\mathrm{round}(-\log_2\phi-1)$, or from a pair table. The two
-weights modes use different sets:
+Degrees come from kinship, $d=\mathrm{round}(-\log_2\phi-1)$, or from a pair table. **The rungs
+are strict** (D-0154, amending D-0048 M1/M3): each key conditions on the proband and one relative
+class, nothing else, and both weights modes use the same set, one target per proband.
 
-| weights | target | `lin_FS` set | `lin_eqK` / `lin_leqK` set | a genotyped parent |
-|---|---|---|---|---|
-| `equal` (h2est) | one per proband | the proband and its genotyped full sibs | the proband and its genotyped relatives of degree exactly $K$ (or $1..K$) | excluded |
-| `blup` (default) | one per couple | all genotyped children of the couple | all genotyped children of the couple, plus genotyped relatives of degree exactly $K$ (or $1..K$) of any of them | included as an observation |
+| key | set (the proband plus its genotyped ...) |
+|---|---|
+| `lin_FS` | full sibs |
+| `lin_eqK`, $K=2,3,4$ | relatives of degree exactly $K$ (no sib and no parent, which are degree 1) |
+| `lin_leqK` | full sibs, and relatives of degree $2..K$ (`lin_leq1` is `lin_FS`) |
 
-- **With equal weights, siblings can carry different imputed parents**, because their averaging
-  sets differ (for $K\ge2$). The result's `target` column then has one target per proband.
-- **With BLUP weights** a couple has one target. The couple's genotyped children always enter,
-  since dropping the most informative relatives never helps, so `eqK` and `leqK` name the
-  *further* relatives. `lin_leqK` with BLUP weights is glaive with a degree cap.
+- **A genotyped parent is never a member**, in either mode: it is observed data, a different rung
+  (`observed`, and in a one-parent family `snipar`/`snipar_rel` or glaive). The plan's parent
+  `status` is 1 (imputed) for lin.
+- **Nor is the proband's offspring, and there is no `lin_eq1`.** The degree-1 relatives are the
+  parents, the full sibs and the offspring. Without inbreeding a child of the proband is
+  $g_c=\tfrac12g_i+\tfrac12g_{\rm mate}+$ Mendelian sampling, and neither the mate nor the
+  sampling is correlated with the proband's parents, so given $g_i$ the child carries nothing more
+  about $T$ (its BLUP weight is exactly 0: $s_c=\tfrac12s_i$ and $K_{ci}=\tfrac12$). Parents
+  being another rung, the full sibs are the only informative degree-1 relatives, so `lin_FS` is
+  what `lin_eq1` would have been, and `lin_leqK` takes the full sibs as its degree-1 part. (h2est's
+  `lin_eq1` and `lin_leqK` also average the offspring; equal-weight `lin_leqK` no longer
+  reproduces them where a proband has a genotyped child.)
+- **Siblings can carry different imputed parents**, because their sets differ (for $K\ge2$ each
+  sib's set holds itself but not its sibs). The result's `target` column has one target per
+  proband in both modes.
+- Why strict: the imputation ladder attributes information to one relative class per rung. The
+  per-couple BLUP lin it replaces conditioned on the whole sibship and any genotyped parents in
+  every rung, so `lin_eq3` was in effect glaive restricted to sibs plus cousins. glaive keeps the
+  BLUP over all classes.
 - An MZ twin group is one node, one column of $K_{AA}$; its genotype is the mean of its called
   members' ([gaussian.md](gaussian.md#mz-twins)).
 
-**Coverage** follows h2est's tokens. BLUP: the key's token (`FS`: another genotyped child of the
-couple; `deg_eqK`; `deg_leqK`) holds for the proband, and both parents are defined in the graph
-(a latent parent counts). Equal: at least one genotyped member of the class besides the proband
-and its parents. So `lin_FS` needs a genotyped sib in both modes, and a lone genotyped parent does
-not make a proband eligible for equal weights.
+**Coverage** is read from the strict set: at least one genotyped member besides the proband, and
+for BLUP weights both parents defined in the graph (a latent parent counts). So `lin_FS` needs a
+genotyped sib, and **a child whose only genotyped relative is a parent is not covered** by
+`lin_leq1` (it was, with BLUP weights, before D-0154; `lin_eq1`, which also covered it, is gone);
+glaive and snipar cover those families. A proband whose only genotyped relatives are its own
+children is not covered by any `lin_*` key either. The h2est tokens (`FS`, `deg_eqK`, `deg_leqK`) remain the methods' `requires`, but a
+token can hold through a parent alone, so `covers` is the stricter test.
 
 ## Equal weights (h2est's `lin`)
 
@@ -68,19 +87,26 @@ are kept only to reproduce h2est and as benchmark baselines.
 
 ## BLUP weights (default)
 
-For a couple target with set $A$, $K_{AA}=2\Phi_{AA}$ and
-$s_\ell=\mathrm{Cov}(T,g_\ell)=\phi_{m\ell}+\phi_{f\ell}$ read from the pedigree (a latent parent
-included):
+For a proband with strict set $A$, $T$ its parents' mean, $K_{AA}=2\Phi_{AA}$ from the
+pedigree kinship and $s_\ell=\mathrm{Cov}(T,g_\ell)=\phi_{m\ell}+\phi_{f\ell}$ from the proband's
+parents (a latent parent included):
 $$w=K_{AA}^{-1}s,\qquad \hat T=\mu_T+w^\top(g_A-\mu_A),\qquad \tau^2=\mathrm{Var}(T)-s^\top w .$$
 $\theta$ and $\theta^\perp$ follow from [overview.md](overview.md). The estimate is a BLUP, so its
 error is Berkson (slope 1).
 
-- **A genotyped parent** has $s=\phi_{pp}+\phi_{pp'}=\tfrac12$ (outbred, unrelated mates), so in a
-  one-parent family the solve returns $\hat T=\tfrac12G_p+\tfrac12\hat G_{p'}$ with no special
-  case, and that parent's `status` is 0 (observed).
-- **A descendant of a genotyped child** gets zero weight: given the child, it carries no further
-  information about the child's parents (an implementation-time note; it is what the solve
-  returns).
+- **A descendant of a member** other than the proband (a cousin's child in `lin_eq4` next to
+  the cousin) is weighted by the solve like anyone else; zero weights are pruned from $W$.
+- $\theta^\perp$, $\tau^2$, `n_relatives` and `eff_n_relatives` are those of the strict set, and the
+  information split (`info_split`, [profile.md](profile.md)) puts a single class in its own column
+  (`lin_FS` nuclear, `lin_eq2` degree 2, ...); `lin_leqK` takes nested solves.
+- **N_eff** ([neff.md](neff.md)): the $r=0$ headline (pooled Model 1) uses each proband's
+  marginal $\theta^\perp$ and is exact for any targets. The rows with sibling residual correlation
+  $r\ne0$ take families from the targets, so sibs with their own per-proband targets count as
+  separate families; their imputations are correlated, not shared, and that correlation is not
+  modeled (an approximation, as for equal weights).
+- **RDR** ([rdr.md](rdr.md)): the strict sets of `lin_eq3` and `lin_eq4` carry little
+  information (one first cousin $1/63$, one degree-4 relative $1/255$), so with the default
+  `min_theta_perp` of 0.01 most `lin_eq4` probands, and any with weak `lin_eq3` sets, are left out.
 - **The non-descendant shortcut.** For a relative $\ell$ that is neither a descendant of the
   proband $i$ nor its parent, $\phi_{i\ell}=\tfrac12(\phi_{m\ell}+\phi_{f\ell})$, so
   $s_\ell=2\phi_{i\ell}=K_{i\ell}$. The BLUP over such a set therefore needs only kinship among
@@ -118,12 +144,13 @@ genotyped full sibs, with its own bound and repairs ([pedimpute_input.md](pedimp
 ## Soft membership from pair probabilities
 
 With pedImpute's pair table (`FamilyGraph.from_structure`), a relative's membership in the class is
-its probability $P_\ell$ of a type in the class (degree exactly $K$, $1..K$, or full sib; for equal
+its probability $P_\ell$ of a type in the class (degree exactly $K$; full sib or degree $2..K$; or full sib; for equal
 weights without the mass of "$\ell$ is $i$'s parent"):
 
 - equal weights: $\hat T=\sum_{\ell\in A}P_\ell g_\ell o_\ell/\sum_{\ell\in A}P_\ell o_\ell$, with $P_i=1$;
-- BLUP weights: every relative of any of the couple's genotyped children with $P_\ell>0$ enters,
-  and the uncertainty is carried by the expected kinship.
+- BLUP weights: every relative of the proband with $P_\ell>0$ (without the parent mass) enters,
+  and the uncertainty is carried by the expected kinship. `lin_FS` with BLUP weights uses the
+  couple's children (hard membership).
 
 ## Repairs by cause
 
@@ -144,14 +171,15 @@ noisy realized moments ([pedimpute_input.md](pedimpute_input.md#realized-kinship
 ## `lin_*` in `best`
 
 `best` lists `lin_FS`, `lin_eq2`, `lin_eq3`, `lin_eq4` after `glaive`. Once glaive is in the
-cascade it covers every proband that BLUP `lin_*` would (any genotyped relative within degree 3),
+cascade it covers every proband that `lin_*` would (any genotyped relative within degree 3),
 so those entries never fire. They are there for runs without glaive: a pair table with no usable
 pedigree, or `best` configured without it ([best.md](best.md)).
 
 ## Code
 
-`falconer/fam_impute/methods/lin.py`: `Lin` (keys, `covers`, `_plan_equal`, `_plan_blup`),
-`_equal_sets`, `_blup_sets`, `_solve_sets`, `blup_solve`, `REPAIR_CAUSES`. Soft membership and the
+`falconer/fam_impute/methods/lin.py`: `Lin` (keys, `covers`, `_plan_equal`, `_plan_blup`,
+`_info_split`), `_class_rule` (the one definition of a key's class), `_strict_sets`,
+`_solve_sets`, `blup_solve`, `REPAIR_CAUSES`. Soft membership and the
 realized mode are in `_structure.py` (`soft_equal_plan`, `soft_relatives`, `realized_set_solve`).
 Tests: `tests/api/test_fam_impute_lin.py` (Table A1 from the solver, from pedigrees and by
-Mendelian simulation; the $(K^{-1})_{ii}$ identity).
+Mendelian simulation; the $(K^{-1})_{ii}$ identity; the strict sets of D-0154).

@@ -9,7 +9,7 @@ SNPs:
 
 with mu = 2 p from the run's mean model (uniform: the same for every individual, so mu_T is
 the same too).  Targets are rows of W.  A target is a couple (full sibs share it) for a
-couple-level method, or one proband (equal-weight lin_*, uaf); `target` maps each proband the
+couple-level method, or one proband (lin_*, uaf); `target` maps each proband the
 plan serves to its target.
 
 Modes.

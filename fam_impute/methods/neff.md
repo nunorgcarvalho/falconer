@@ -72,7 +72,10 @@ $\theta^\perp$: the closed form of a linear plan, and for a block method its exp
 - `result.neff(r=0)`: the cohort table (`neff_table`; columns estimator, target, N, Theta, neff,
   neff_per_proband, neff_tan, r, estimable, exact). For pooled Model 1 (and Model 2), it adds the
   median and harmonic mean over SNPs of the per-SNP value (`neff_median`, `neff_harmonic`,
-  `n_snps`). Families are the targets: sibs sharing an imputation are one family.
+  `n_snps`). Families are the targets: sibs sharing an imputation are one family. `lin_*`
+  has one target per proband (D-0154), so its sibs are separate families there: their
+  imputations are correlated, not shared, and the rows with $r\ne0$ do not model that (an
+  approximation); the $r=0$ headline uses only each proband's marginal $\theta^\perp$ and is exact.
 - `result.calibration()`: `calibration` per method (`source`) and over all, with the realized
   pooled direct N_eff that the empirical $\Theta$ implies (`neff_emp`). A method off by more
   than 5% is flagged.

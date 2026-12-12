@@ -80,6 +80,15 @@ regions as on real data.  Truth is
 read at sites outside the regions in every arm ('sites_in_regions' counts the others);
 contradiction restarts and dropped spans are counted as before, mask restarts apart.
 
+**Phased against unphased.**  'truem_lsw' and 'truem2_lsw' are exact segments with label
+switches only: the measured caller's switch process (its draws shared with 'meas' and
+'meas2f'), no threshold and no end error, so a switch relabels the rest of a segment without
+truncating it.  With --readout each traced chromosome is also read out (`readout_sums`, as the
+J-3 calibration bench): the parental sum's calibration and confident-wrong share at the sites
+the chain maps.  At the phased level the labeled people's haplotypes are the phased calls,
+switched at the calls' switch errors as a phased data set would be ('read'), and, for
+comparison, unswitched ('read_true').
+
 Usage (popstatgensim through PYTHONPATH, its src/ directory):
 
     python3 fam_impute/bench/j0b_contradictions.py census --pop rm --preset unphased \
@@ -135,7 +144,14 @@ CALLS = {
                    false_rate=0.0018 * GENOME_CM / 100.0, false_mean=0.17,
                    soft=dict(u_pi0=0.24, kappa=111.0, gap_nu=103.0, q2=0.009,
                              switch_rate=3.3 / 7.0)),
+    # exact segments with label switches only: the measured caller's switch process (0.033 per
+    # cM per person, its draws shared with 'meas' / 'meas2f' through 'draws'), every piece kept
+    # (no threshold, no end error), so a switch relabels the rest of a segment without
+    # truncating it; read with the models of 'truem' / 'truem2'
+    'truem_lsw': dict(min_cm=0.0, switch_per_cm=0.033, measured=True, draws='meas',
+                      soft=dict(min_cm=4.0, switch_rate=3.3)),
 }
+CALLS['truem2_lsw'] = dict(CALLS['truem2'], switch_per_cm=0.033, draws='meas2f')
 # J-3c: an artifact-heavy region injected into the calls, unmasked and masked (module notes)
 _ART = dict(art=0.78, art_spill=0.1)
 for _k in ('meas', 'meas2f', 'truem'):
@@ -248,7 +264,7 @@ def call(T, cfg, people, maps, seed, couple, cname, phased, false_pairs=None):
     also 'sw' (the piece was cut or relabeled by a switch error).  False segments go on every
     pair of `people`, or on `false_pairs` when given."""
     # the arms of one call model with and without artifacts or a mask share their draws
-    cname = cname.split('_')[0]
+    cname = cfg.get('draws', cname.split('_')[0])
     rng = _rng(seed, couple, cname)
     chroms = list(maps.chroms)
     L = {c: float(maps.length(c)) for c in chroms}
@@ -559,7 +575,7 @@ def soft_model(name, cfg):
 
 
 def census_couple(S, c, cname, cfg, preset, seed, opts, truth, chrom_seconds, rcache, th,
-                  soft=''):
+                  soft='', readout=False):
     import dataclasses
     from falconer.fam_impute.transmission import LabelModel, couple_window
     from falconer.fam_impute.transmission._trace import outside_pairs
@@ -688,8 +704,72 @@ def census_couple(S, c, cname, cfg, preset, seed, opts, truth, chrom_seconds, rc
                                              for ch in S['maps'].chroms}
                                             if (cfg.get('art') or cfg.get('mask')) else None),
                                    skipped=skipped_reg)
+    if readout:
+        ro = {}
+        for ct in cts:
+            ro.update(readout_sums(S, ct, labels, switches))
+        for rec in out:
+            if rec['chrom'] in ro:
+                rec['readout'] = ro[rec['chrom']]
     return dict(couple=int(c), rows=out, sites=sites, seconds=sec, n_people=len(people),
                 sites_in_regions=len(skipped_reg))
+
+
+def readout_sums(S, ct, labels, switches=None):
+    """Readout calibration of the parental sum per traced chromosome (as the J-3 calibration
+    bench, j3cal: `read_chrom` at every map site of the chromosome with genotyping error 1e-3,
+    realized founder frequencies; err = ((S - S_true) / 2)^2 / 2f(1-f) and var = V / 4 / 2f(1-f)
+    summed over the sites the chain maps; confident wrong: off by at least 1/2 allele with
+    z^2 > 16).  At the phased level the labeled people's haplotypes are passed as the phased
+    calls, switched at the calls' switch errors `switches` {(id, chrom): positions} as a phased
+    data set would be ('read'), and also unswitched, the true haplotypes ('read_true', as j3cal
+    passes them).  {chrom: {variant: dict(n, err, var, cw)}}."""
+    from falconer.fam_impute import transmission as TT
+    from falconer.fam_impute.transmission import read_chrom
+    pop, gm, fam, ids, glob = S['pop'], S['gm'], S['fam'], S['ids'], S['nodes']
+    store = pop.genome
+    if 'f_founders' not in S:
+        founders = np.flatnonzero(np.asarray(pop.individuals.generation) == 0)
+        S['f_founders'] = np.clip(store.allele_freq(founders), 1e-3, 1 - 1e-3)
+    site_cm, site_ch = np.asarray(gm.pos_cm), np.asarray(gm.chrom)
+    cps = fam.couples()
+    M, F = int(cps.mother[ct.couple]), int(cps.father[ct.couple])
+    out = {}
+    for ch, r in ct.chroms.items():
+        if r.status != 'ok':
+            continue
+        sel = np.flatnonzero(site_ch == S['names'].index(ch))
+        x, f = site_cm[sel], S['f_founders'][sel]
+        sig = 2 * f * (1 - f)
+        w = TT.couple_window(fam, ct.couple, r.degree)
+        obs = [int(v) for v in np.asarray(w['nodes'])[np.asarray(w['genotyped'], bool)].tolist()]
+        oid = [str(ids[v]) for v in obs]
+        G = store.genotypes(glob[obs], sel).astype(np.float64)
+        St = store.genotypes(glob[[M, F]], sel).astype(np.float64).sum(0)
+        variants = {'read': None}
+        if labels.labeled:
+            H0 = np.transpose(store.haplotypes(glob[obs], sel), (0, 2, 1)).astype(np.float64)
+            H = H0.copy()
+            for i, pid in enumerate(oid):
+                xs = (switches or {}).get((pid, ch))
+                if xs is not None and len(xs):
+                    odd = (np.searchsorted(xs, x) % 2).astype(bool)
+                    H[i, odd] = H[i, odd][:, ::-1]
+            variants = {'read': H, 'read_true': H0}
+        res = {}
+        for vn, H in variants.items():
+            rd = read_chrom(r, x, oid, G, f, haps=H, error=1e-3,
+                            couple=(str(ids[M]), str(ids[F])))
+            Sh, V = np.asarray(rd.par_sum, float), np.asarray(rd.par_var, float)
+            mp = np.isfinite(Sh)
+            V = np.where(np.isfinite(V), V, 0.0)
+            dev = np.abs(Sh - St)
+            z2 = dev ** 2 / np.maximum(V, 1e-12)
+            res[vn] = dict(n=int(mp.sum()), err=float((((Sh - St) / 2) ** 2 / sig)[mp].sum()),
+                           var=float((V / 4 / sig)[mp].sum()),
+                           cw=int((mp & (dev >= 0.5) & (z2 > 16)).sum()))
+        out[ch] = res
+    return out
 
 
 def truth_weights(th, pop, gm, fam, ids, ct, labels, names, glob, switches=None, regions=None,
@@ -807,7 +887,7 @@ def cmd_census(a):
             break
         for cn in calls:
             r = census_couple(S, c, cn, CALLS[cn], a.preset, a.seed, opts, a.truth,
-                              a.chrom_seconds, rcache, th, soft=a.soft)
+                              a.chrom_seconds, rcache, th, soft=a.soft, readout=a.readout)
             if r is not None:
                 R['couples'][cn].append(r)
         if a.out:
@@ -878,7 +958,16 @@ def summarize(R):
                       confident=float(conf.mean()),
                       confident_wrong=float((conf & (tw < 0.01)).mean()),
                       no_posterior=int(bad.sum()))
+        ro = {}
+        for r in ok:
+            for vn, d in r.get('readout', {}).items():
+                a_ = ro.setdefault(vn, dict(n=0, err=0.0, var=0.0, cw=0))
+                for k in a_:
+                    a_[k] += d[k]
+        for d in ro.values():
+            d['calib'] = d['err'] / d['var'] if d['var'] > 0 else float('nan')
         out.append(dict(
+            readout=ro,
             pop=R['pop'], preset=R['preset'], call=cn, couples=len(cps), chroms=len(rows),
             status={s: sum(1 for r in rows if r['status'] == s) for s in
                     sorted({r['status'] for r in rows})},
@@ -950,6 +1039,16 @@ def report_lines(runs):
                      % (r['pop'], r['preset'], r['call'], r['restarts'], r['spans'],
                         100 * r['span_cm_share'], r['mask_restarts'],
                         100 * r['masked_cm_share'], r['sites_in_regions']))
+    if any(r['readout'] for r in rows):
+        L.append('')
+        L.append('| population | level | calls | readout | mapped sites | calibration (sum err / '
+                 'sum var) | confident wrong |')
+        L.append('|---|---|---|---|---|---|---|')
+        for r in rows:
+            for vn, d in sorted(r['readout'].items()):
+                L.append('| %s | %s | %s | %s | %d | %.3f | %.2f%% |'
+                         % (r['pop'], r['preset'], r['call'], vn, d['n'], d['calib'],
+                            100 * d['cw'] / max(1, d['n'])))
     if any(r['truth'] for r in rows):
         L.append('')
         L.append('| population | level | calls | sites | mean weight on the truth | mean sum of '
@@ -1152,6 +1251,8 @@ def main(argv=None):
     c.add_argument('--chrom-seconds', type=float, default=120.0)
     c.add_argument('--budget', type=float, default=None)
     c.add_argument('--truth', action='store_true')
+    c.add_argument('--readout', action='store_true',
+                   help='readout calibration of the parental sum (readout_sums)')
     c.add_argument('--merge-equal', action='store_true',
                    help='merge consecutive intervals with equal codes (bench-only patch)')
     c.add_argument('--part', default='0/1', help='k/n: this job traces couples k, k+n, ...')

@@ -421,7 +421,14 @@ MEASURED = dict(min_cm=2.0)
 
 
 def _m(edits, base=ASSUMED, **kw):
-    return SoftModel(edits=edits, **(base | kw))
+    # eager U unless a test asks for lazy: these tests exercise U at every breakpoint
+    return SoftModel(edits=edits, **(base | dict(lazy_u=False) | kw))
+
+
+def test_lazy_u_is_the_default():
+    """D-0156: lazy U is the default for called segments; eager U stays an option."""
+    assert SoftModel().lazy_u is True
+    assert SoftModel(lazy_u=False).lazy_u is False
 
 
 MODELS = [   # (name, model, noise)

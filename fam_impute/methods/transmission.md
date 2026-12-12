@@ -101,7 +101,11 @@ them when the kernel cannot be built. The tests run every transmission test on b
 With `ChainOptions(soft=SoftModel(...))` the chain runs on edited observations
 (`transmission/_soft.py`; design `notes/fam_impute/J3_soft_evidence_design.md`): a live entry is
 a (state, pattern) pair, the pattern being the open edits (a shifted segment end, a truncated
-one, a false or background run, a gap, a missed segment) that fix each pair's edited code. Nothing new runs in C:
+one, a false or background run, a gap, a missed segment) that fix each pair's edited code.
+The missed-segment edit U is lazy by default (D-0156): it is tried only at a breakpoint where
+the chain would otherwise restart; `SoftModel(lazy_u=False)` tries it at every breakpoint (eager
+U: slightly fewer confident-wrong sites, lower weight on truth in dense families, about 3x the
+states). Nothing new runs in C:
 the hidden moves call the closure with a pattern's edited codes, and the breakpoint step calls
 the same move check with -1 on the pairs that have a choice, then reads those pairs' codes with
 `pair_codes`. So the kernels stay exact against Python, and the decisions keep their rules:

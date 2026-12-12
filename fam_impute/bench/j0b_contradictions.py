@@ -525,12 +525,14 @@ def rel_labels(S, people, cache):
     return cache
 
 
-SOFT = {'S': dict(edits='S'), 'SFG': dict(edits='SFG'), 'SFGU': dict(edits='SFGU'),
-        'SFGU-lazy': dict(edits='SFGU', lazy_u=True), 'SU': dict(edits='SU'),
-        'SF': dict(edits='SF'), 'SFU': dict(edits='SFU'), 'ST': dict(edits='ST'),
-        'SFGT': dict(edits='SFGT'), 'SFGTU': dict(edits='SFGTU'),
+# U arms name their mode explicitly (lazy U is the SoftModel default since D-0156)
+SOFT = {'S': dict(edits='S'), 'SFG': dict(edits='SFG'),
+        'SFGU': dict(edits='SFGU', lazy_u=False),
+        'SFGU-lazy': dict(edits='SFGU', lazy_u=True), 'SU': dict(edits='SU', lazy_u=False),
+        'SF': dict(edits='SF'), 'SFU': dict(edits='SFU', lazy_u=False), 'ST': dict(edits='ST'),
+        'SFGT': dict(edits='SFGT'), 'SFGTU': dict(edits='SFGTU', lazy_u=False),
         'SFGTU-lazy': dict(edits='SFGTU', lazy_u=True),
-        'SFGTU-pp': dict(edits='SFGTU', coupled=False)}
+        'SFGTU-pp': dict(edits='SFGTU', coupled=False, lazy_u=False)}
 # the design's first assumptions, for J-0b's assumed call models (a 0.5 cM end error)
 ASSUMED = dict(rho=283.0, reach_cm=2.5, gap_rate=2.0, gap_nu=100.0, gap_max_cm=5.0, u_pi0=1.0,
                kappa=200.0, q2=None)

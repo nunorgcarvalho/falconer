@@ -114,7 +114,8 @@ Masked genome has no breakpoints and no sites, so the edits' posterior masses, t
 and the expected truncations (the counts an error-rate fit uses) come from unmasked genome
 only; diagnostics 'observed_cm' is its length.
 
-**Lazy U** (`lazy_u`): U is tried only at a breakpoint where the chain would otherwise restart.
+**Lazy U** (`lazy_u`, the default, D-0156): U is tried only at a breakpoint where the chain would
+otherwise restart.  `lazy_u=False` (eager U) tries U at every breakpoint.
 
 **Output.**  `ChainResult.live` and `post` sum over patterns (one row per state, as the strict
 chain's), so the readout is unchanged; `ChainResult.edits[k]` is the posterior mass of each
@@ -177,7 +178,8 @@ class SoftModel:
     q2            with a value, the weight of a U on a pair that already shares (IBD2 called
                   as IBD1) instead of the length rule
     max_islands   F, G and U edits open at once
-    lazy_u        U only where the chain would otherwise restart
+    lazy_u        U only where the chain would otherwise restart (default True, D-0156);
+                  False tries U at every breakpoint (eager)
     root_edits    the most edits (F, G, T) represented open together at the root (on distinct
                   pairs; an approximation, module notes)"""
     edits: str = 'SFGTU'
@@ -196,7 +198,7 @@ class SoftModel:
     kappa: float = 42.0
     q2: float = 0.04
     max_islands: int = 2
-    lazy_u: bool = False
+    lazy_u: bool = True
     root_edits: int = 2
 
     def __post_init__(self):

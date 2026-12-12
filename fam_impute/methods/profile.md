@@ -56,7 +56,8 @@ Per target (a couple, shared by full sibs); in `res.frame()`, `res.profile`
 
 The increments are nested BLUPs, nuclear first: for glaive the cumulative $\theta^\perp$ of the
 proband plus relatives of degree $\le1,\le2,\le3$ (its sidecar `theta_perp_by`), for BLUP `lin_*`
-one small solve per class. A frequency fallback has all parts zero, `observed` all nuclear.
+one small solve per class (a strict single-class set, D-0154, puts all of $\theta^\perp$ in its own
+column: `lin_FS` nuclear, `lin_eqK` degree $K$). A frequency fallback has all parts zero, `observed` all nuclear.
 
 ## Block methods
 

@@ -114,8 +114,10 @@ relatives-based member on the PC mean (D-0115); `best:mean=pop` opts out.
   linear method cannot; `snipar_rel` adds the parents' other genotyped relatives for the alleles
   the children do not reveal. They cover only those two configurations, so run them inside
   `best` (which uses `snipar_rel`).
-- Reproducing h2est: the `lin_*` keys with `weights=equal`. With BLUP weights (the default)
-  they are glaive restricted to a degree class.
+- Reproducing h2est: the `lin_*` keys with `weights=equal` (except where a proband has genotyped
+  children: lin never uses offspring, and there is no `lin_eq1`). With BLUP weights (the default)
+  they are the BLUP over the strict class set, one target per proband: the proband and one
+  relative class, no parents and no other class (D-0154, [linear.md](linear.md)).
 - Pair tables without a pedigree (pedImpute's output): `glaive` or BLUP `lin_*` on
   `FamilyGraph.from_structure`.
 

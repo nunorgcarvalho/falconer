@@ -32,6 +32,9 @@ For one relative whose covariance with the mean parent is $c$ (in $\sigma^2$ uni
 sib, 1/4 for a half sib, grandparent, aunt or uncle, 1/8 for a first cousin, 1/16 at degree 4),
 $\theta^\perp=c^2/(1-c^2)$, for an outbred couple; several relatives add up. A proband's own
 children say nothing about its parents that its genotype does not.
+The `lin_*` rungs are strict (D-0154, [linear.md](linear.md)): `lin_eq3` and `lin_eq4` hold only
+their own degree, so their $\theta^\perp$ are the small values above. A `lin_eq4` proband needs
+about three unrelated degree-4 relatives to reach 0.01, and `min_theta_perp` leaves most out.
 
 ## Why $\theta^\perp$
 

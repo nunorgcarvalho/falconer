@@ -814,3 +814,9 @@ if __name__ == '__main__':
         if name.startswith('test_') and callable(fn):
             fn()
             print(name, 'ok')
+
+
+def test_switch_charge_is_the_label_rate():
+    """The T/G switch charge defaults to the label model's per-person switch rate (design 9.1)."""
+    from falconer.fam_impute.transmission import SWITCH_PER_CM
+    assert SoftModel().switch_rate == 100.0 * SWITCH_PER_CM

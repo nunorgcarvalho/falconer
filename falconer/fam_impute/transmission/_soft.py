@@ -137,6 +137,7 @@ import scipy.sparse as sps
 
 from ._chain import _Runner, _Op, _Mat, _Restart, ChainError, _Impossible, ChainResult
 from ._states import LimitExceeded
+from ._maps import SWITCH_PER_CM
 from ._track import POINT, RESTART, MASKED
 from ._lumped import LumpedRunner
 from ._rows import unique_rows
@@ -168,7 +169,9 @@ class SoftModel:
     gap_nu        nu, the rate of their length
     gap_max_cm    G_max, the longest gap
     switch_rate   s_i, a person's phase switches per Morgan: the charge of the switch that
-                  causes a truncation or a gap edge (coupled: once per person and switch)
+                  causes a truncation or a gap edge (coupled: once per person and switch);
+                  default 100 * SWITCH_PER_CM = 3.3, the label model's rate (design 9.1: every
+                  switch within depth m of an end truncates, so the two are one parameter)
     coupled       T and G coupled by person (design 9.1): the edits whose switch ends are at one
                   breakpoint are attributed greedily to people, each person pays s_i once, and
                   a token keeps the switch paid for W after it; False: each pays the two
@@ -192,7 +195,7 @@ class SoftModel:
     gap_rate: float = 1.0
     gap_nu: float = 45.0
     gap_max_cm: float = 10.0
-    switch_rate: float = 2.5
+    switch_rate: float = 100.0 * SWITCH_PER_CM
     coupled: bool = True
     trunc_tail_cm: float = 1.6
     u_pi0: float = 0.4

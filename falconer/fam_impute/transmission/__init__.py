@@ -14,7 +14,9 @@ TM-1, the pedigree compiler (`_compile`, `_window`):
 TM-2, stage B: the chain over transmission states (design 4.5.2):
   * `SexMaps`, `PiecewiseMap`: female and male maps as functions of the sex-averaged map
     (from popstatgensim genome maps; no rates compiled in); `LabelModel`: label states, origin
-    priors and evidence, switch-error maps (presets 'unphased', 'phased', 'origin').
+    priors and evidence, switch-error maps (presets 'unphased', 'phased', 'origin');
+    `resolve_labels`, `SWITCH_PER_CM`: stage B reads segments phased by default (D-0159),
+    with the J-3 census's switch rate, and `labels='unphased'` on request.
   * `StateSpace`: the state set behind one interface (packed bits, vectorized consistency
     check, closure from live states, configurations); `LimitExceeded`.  Its search is
     memoized and resumable (`_search`) and its move checks incremental (`_moves`), exactly
@@ -59,7 +61,7 @@ from ._compile import (compile_pedigree, CompiledPedigree, Partition, PairObserv
                        KIND_LINK, KIND_SIDE, KIND_NAMES, LinkInput)
 from ._links import PairLaw, LinkLaw  # noqa: F401,E402
 from ._window import couple_window, ShapeCache  # noqa: F401
-from ._maps import PiecewiseMap, SexMaps, LabelModel  # noqa: F401,E402
+from ._maps import PiecewiseMap, SexMaps, LabelModel, SWITCH_PER_CM, resolve_labels  # noqa: F401,E402
 from ._states import StateSpace, LimitExceeded  # noqa: F401,E402
 from ._track import (Track, build_track, POINT, WINDOW, MASKED, RegionMask,  # noqa: F401,E402
                      read_region_mask, mask_calls)

@@ -16,6 +16,10 @@ chromosome falls back only when that chain reaches a limit too.  A chromosome st
 limit at cap 2 (both chains), or whose observation no state matches, is
 'failed' (no transmission map; the method then falls back to `snipar_lin`, TM-4).
 
+Labels (D-0159): segments are read phased by default, every genotyped person labeled with the
+J-3 census's switch rate (`SWITCH_PER_CM`); `labels='unphased'` reads them without haplotype
+indices, and a `LabelModel` is used as given (`_maps.resolve_labels`).
+
 Per chromosome (`trace_window`): labeled people who share no segment with the window there have
 a free label; their label bit is fixed and their label posterior comes from their own evidence
 (4.5.2 point 4).  A label known exactly (origin prior 0 or 1, no switches, no orientation bit)
@@ -236,12 +240,15 @@ def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unorient
     ids        (N,) person id (str) of each graph node
     unoriented couples (graph nodes) whose orientation is not known
     orientation_prior  {(mother node, father node): P(the roles are the sexes)}
+    labels     None or 'phased' (the default, D-0159: every genotyped person of the window
+               labeled, switch rate `SWITCH_PER_CM`), 'unphased', or a `LabelModel`
+               (`resolve_labels`); phased reading of segments without haplotype indices raises
     links      `LinkInput`s in the window's local node indices (TM-2c; `outside_links`)"""
-    from ._maps import LabelModel
-    labels = labels or LabelModel()
+    from ._maps import resolve_labels
     nodes = np.asarray(win['nodes'])
     gid = [str(ids[v]) for v in nodes.tolist()]
     gen = np.asarray(win['genotyped'], bool)
+    labels = resolve_labels(labels, [g for g, x in zip(gid, gen) if x], segments)
     lab = np.array([gen[i] and labels.is_labeled(gid[i]) for i in range(nodes.size)], bool)
     loc = {int(v): i for i, v in enumerate(nodes.tolist())}
     uo = [(loc[int(a)], loc[int(b)]) for a, b in unoriented if int(a) in loc and int(b) in loc]
@@ -275,7 +282,12 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
     cp         `CompiledPedigree`
     ids        person id (str) of each input node of the compile (`cp.nodes` indexes it)
     segments   `SegmentIndex` (segments among the observed people; others are ignored)
-    maps       `SexMaps`;  labels: `LabelModel` (default: nobody labeled)
+    maps       `SexMaps`
+    labels     None or 'phased' (the default, D-0159: the compile's labeled people, switch rate
+               `SWITCH_PER_CM`), 'unphased', or a `LabelModel` (`resolve_labels`).  Who has a
+               label bit is the compile's choice (`compile_pedigree(labeled=...)`); the label
+               model gives their switch rates and evidence.  Phased reading of segments without
+               haplotype indices raises
     chroms     chromosomes (default every chromosome of `maps`)
     constant_prior  {constant bit: P(bit = 1)} (orientation bits; default 1/2)
     opts       `ChainOptions` (limits, pruning, on_contradiction)
@@ -299,11 +311,12 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                exact chain until the lumped chain's log Z is checked; `trace_couple`
                (imputation) turns it on.  'always': the lumped chain only (benches)"""
     import time
-    from ._maps import LabelModel
-    labels = labels or LabelModel()
+    from ._maps import resolve_labels
     opts = opts or ChainOptions()
     gid = [str(x) for x in ids]
     ids_obs = [gid[int(cp.nodes[v])] for v in cp.observed.tolist()]
+    labels = resolve_labels(labels, [ids_obs[j] for j, v in enumerate(cp.observed.tolist())
+                                     if cp.label_bit.get(v) is not None], segments)
     tids = [gid[int(cp.nodes[v])] for v in cp.targets.tolist()]
     cnames = {int(b): tuple(gid[int(cp.nodes[m])] for m in mem)
               for mem, b in cp.orientation_groups if b >= 0}
@@ -492,7 +505,11 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
 
     fam       FamilyGraph;  couple: index into `fam.couples()`
     segments  `SegmentIndex` of the genotyped people (ids as `ids`)
-    maps      `SexMaps`;  labels: `LabelModel`
+    maps      `SexMaps`
+    labels    None or 'phased' (the default, D-0159: every genotyped person labeled, switch rate
+              `SWITCH_PER_CM` = 0.033 per cM, the J-3 caller census's rate), 'unphased' (segments
+              read without haplotype indices), or a `LabelModel`; phased reading of segments
+              without haplotype indices raises a ValueError naming labels='unphased'
     ids       (N,) person id of each graph node (default: `fam.labels`, else the node index)
     fallback_scope  'chromosome' (default, D-0086) or 'couple'
     fallback_degree None: no fallback; chromosomes over a limit come back 'over_limit'

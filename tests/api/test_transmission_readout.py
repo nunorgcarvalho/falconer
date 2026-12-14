@@ -90,7 +90,7 @@ def family(kw, level='unphased', L=100.0, ratio=1.0, m=400, seed=0, miss=0.0, ex
     ids_obs = [gid[int(cp.nodes[v])] for v in cp.observed.tolist()]
     seg = segments_from_path(sp, ids_obs, pts, L, phased=phased)
     maps = SexMaps.uniform({'1': L}, ratio)
-    labels = LabelModel.preset(level, ids_obs)
+    labels = LabelModel.preset(level, ids_obs, switch_per_cm=0.0)
     ct = trace_pedigree(cp, gid, SegmentIndex(seg), maps, labels,
                         opts=opts or ChainOptions(prune=0.0))['1']
     assert ct.status == 'ok', ct.reason
@@ -475,7 +475,7 @@ def test_brute_force_readout():
     cp = compiled(P, tg, True)
     gid = ['n%d' % v for v in range(n)]
     ids_obs = [gid[int(cp.nodes[v])] for v in cp.observed.tolist()]
-    lm = LabelModel.preset('phased', ids_obs)
+    lm = LabelModel.preset('phased', ids_obs, switch_per_cm=0.0)
     child = [gid[v] for v in range(n) if P.gen[v] and P.mo[v] in tg][0]
     lm.origin_evidence.append((child, '1', 10.0, 30.0, 0.8))
     ct = trace_pedigree(cp, gid, tc._EmptySegs(), SexMaps.uniform({'1': 100.0}, 1.6), lm)['1']

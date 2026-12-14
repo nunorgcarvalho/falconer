@@ -80,10 +80,11 @@ def run(pop_key, size, seed, preset, n_couples, error, links, budget, lumped=Tru
     founders = np.flatnonzero(np.asarray(pop.individuals.generation) == 0)
     f_all = np.clip(store.allele_freq(founders), 1e-3, 1 - 1e-3)
     lab_ids = ids[gen]
+    # exact segments, no switch errors: the label switch rate is 0
     labels = LabelModel.preset('unphased' if preset == 'unphased' else 'origin', lab_ids,
-                               origin=None if preset == 'origin' else 0.5)
+                               origin=None if preset == 'origin' else 0.5, switch_per_cm=0.0)
     if preset == 'phased':
-        labels = LabelModel.preset('phased', lab_ids)
+        labels = LabelModel.preset('phased', lab_ids, switch_per_cm=0.0)
     cps = fam.couples()
     ok = [c for c in range(cps.n) if gen[cps.children_of(c)].any()
           and not (gen[cps.mother[c]] and gen[cps.father[c]])]

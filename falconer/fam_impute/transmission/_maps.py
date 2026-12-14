@@ -25,12 +25,30 @@ maternal).  `LabelModel.preset` gives the three data levels: 'unphased' (no one 
 probabilities given per person).  Each label's switch process becomes one more map
 (cumulative Morgans of switches along the sex-averaged position), so the chain treats
 crossovers and label switches alike.
+
+**The default reading is phased** (D-0159).  Stage B's entry points (`trace_window`,
+`trace_pedigree`, `trace_couple`) take `labels=None` (or 'phased') to mean: every genotyped
+person is labeled, with the switch rate `SWITCH_PER_CM`; `labels='unphased'` reads the
+segments without haplotype indices; a `LabelModel` is used as given (`resolve_labels`).
+Phased reading needs a haplotype index on both sides of every segment: segments without them
+raise an error that names `labels='unphased'` (no silent fallback).
+
+`SWITCH_PER_CM` = 0.033 label switches per cM (sex-averaged) per person, also the default of
+`LabelModel.preset('phased' | 'origin')`.  It is the rate the J-3 caller census measured
+(`notes/fam_impute/J3_caller_errors.md`: label changes along true IBD1 segments of hap-IBD
+calls, phasing errors at 0.1% of heterozygous sites on array-density founders with LD, about
+0.033 per cM), and the rate the J-3b benches used for both the label model and the soft
+model's switch charge (`fam_impute/bench/j0b_contradictions.py`, measured call models, 3.3
+per Morgan).
 """
 from dataclasses import dataclass, field
 
 import numpy as np
 
-__all__ = ['SexMaps', 'LabelModel', 'PiecewiseMap']
+__all__ = ['SexMaps', 'LabelModel', 'PiecewiseMap', 'SWITCH_PER_CM', 'resolve_labels']
+
+# label switches per cM per person of the phased reading (module notes: the J-3 census)
+SWITCH_PER_CM = 0.033
 
 
 class PiecewiseMap:
@@ -161,11 +179,13 @@ class LabelModel:
     origin_evidence: list = field(default_factory=list)
 
     @classmethod
-    def preset(cls, name, ids=(), *, switch_per_cm=0.0, origin=None):
+    def preset(cls, name, ids=(), *, switch_per_cm=None, origin=None):
         """'unphased' (nobody labeled), 'phased' (all `ids` labeled, switch rate
-        `switch_per_cm`), 'origin' (as phased, with `origin` {id: P(haplotype 1 maternal)}, or a
+        `switch_per_cm`, default `SWITCH_PER_CM` = 0.033 per cM, the J-3 census's rate; module
+        notes), 'origin' (as phased, with `origin` {id: P(haplotype 1 maternal)}, or a
         number for everyone; default 1, the parent of origin known)."""
         ids = {str(i) for i in ids}
+        switch_per_cm = SWITCH_PER_CM if switch_per_cm is None else switch_per_cm
         if name == 'unphased':
             return cls()
         if name == 'phased':
@@ -216,3 +236,26 @@ class LabelModel:
         pid, chrom = str(pid), str(chrom)
         return [(0.5 * (float(t[2]) + float(t[3])), float(t[4])) for t in self.origin_evidence
                 if str(t[0]) == pid and str(t[1]) == chrom]
+
+
+def resolve_labels(labels, ids, segments=None):
+    """The `LabelModel` of a stage-B call (module notes, D-0159).
+
+    labels    None or 'phased' (the default: every person of `ids` labeled, switch rate
+              `SWITCH_PER_CM`), 'unphased' (nobody labeled), or a `LabelModel` (as given)
+    ids       person ids of the genotyped people the phased reading labels
+    segments  `SegmentIndex`: the phased reading raises a ValueError when it has segments
+              without haplotype indices"""
+    if isinstance(labels, LabelModel):
+        return labels
+    if labels is None or labels == 'phased':
+        ids = [str(i) for i in ids]
+        if ids and segments is not None and getattr(segments, 'n', 0) and \
+                not getattr(segments, 'phased', True):
+            raise ValueError(
+                'the default reading of segments is phased (D-0159), but some segments have no '
+                'haplotype indices (hap1, hap2); pass labels=\'unphased\' to read them unphased')
+        return LabelModel.preset('phased', ids)
+    if labels == 'unphased':
+        return LabelModel()
+    raise ValueError("labels must be None, 'phased', 'unphased' or a LabelModel")

@@ -401,7 +401,8 @@ def _codes_for_pair(kind, s, e, ha, hb, ty, mids):
     J = mids.size
     if kind == 0:
         if (ha < 0).any() or (hb < 0).any():
-            raise ValueError('labeled people need phased segments (haplotype indices)')
+            raise ValueError('labeled people need phased segments (haplotype indices); '
+                             "read unphased segments with labels='unphased'")
         bit = (1 << (2 * ha + hb)).astype(np.int64)
         out = np.zeros(J, np.int64)
         for q in range(s.size):
@@ -410,7 +411,8 @@ def _codes_for_pair(kind, s, e, ha, hb, ty, mids):
     if kind in (1, 2):
         hx, hy = (ha, hb) if kind == 1 else (hb, ha)       # x: the labeled person
         if (hx < 0).any():
-            raise ValueError('labeled people need phased segments (haplotype indices)')
+            raise ValueError('labeled people need phased segments (haplotype indices); '
+                             "read unphased segments with labels='unphased'")
         c = np.zeros((2, J), np.int64)
         for x in (0, 1):
             m = hx == x

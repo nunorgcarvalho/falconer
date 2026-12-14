@@ -273,7 +273,7 @@ def run(pop_key, preset, size, seed, n_couples, opts, log, budget=None, truth=Fa
     if preset == 'phased' and not truth:
         tab = randomize_phase(tab, seed=seed)       # with --truth: true indices, prior 1/2
     segs = SegmentIndex(tab)
-    labels = LabelModel.preset(preset, ids[gen])
+    labels = LabelModel.preset(preset, ids[gen], switch_per_cm=0.0)   # no switch errors
     th = None
     if truth:
         th = _load('tm2_chain_tests', ('tests', 'api', 'test_transmission_chain.py'))

@@ -20,6 +20,14 @@ Labels (D-0159): segments are read phased by default, every genotyped person lab
 J-3 census's switch rate (`SWITCH_PER_CM`); `labels='unphased'` reads them without haplotype
 indices, and a `LabelModel` is used as given (`_maps.resolve_labels`).
 
+People without IBD calls (`called`): the calls may cover fewer people than the pedigree (a
+relative pedImpute links who is outside the called set).  Every pair with such a person is left
+unconstrained (missing evidence, not code 0, "shares nothing"); she stays observed, so the
+configurations name her alleles and the readout uses her genotypes, and under the phased
+default she is unlabeled (no segments, so no haplotype indices to label her).  Counts per
+chromosome are in the diagnostics ('uncalled', 'pairs_uncalled'); `fam_impute/methods/
+transmission.md` has the reasoning.
+
 Per chromosome (`trace_window`): labeled people who share no segment with the window there have
 a free label; their label bit is fixed and their label posterior comes from their own evidence
 (4.5.2 point 4).  A label known exactly (origin prior 0 or 1, no switches, no orientation bit)
@@ -81,7 +89,11 @@ class ChromTrace:
                     configurations name their alleles by side (labels 2, 3)
     orientation     {(mother id, father id) members: P(the graph's roles are the sexes)}
     unconstrained   pairs of observed ids left unconstrained (design 3.4.1: kinship differs
-                    between the full pedigree and the window, or given by the caller)
+                    between the full pedigree and the window, a member without IBD calls
+                    (`called`), or given by the caller)
+    uncalled        ids of the observed people without IBD calls (`called`): every pair with
+                    one of them is unconstrained.  The diagnostics count them ('uncalled')
+                    and their pairs ('pairs_uncalled')
     skipped         spans [(lo, hi)] (cM) dropped as matching no state (`run_chain`): no site
                     falls inside; stage C fills them with the single-locus readout (TM-4)
     diagnostics     the chain's, plus 'dropped_mass' (configurations below min_weight)
@@ -108,6 +120,7 @@ class ChromTrace:
     orientation: dict = None
     side_coded: list = field(default_factory=list)
     unconstrained: list = field(default_factory=list)
+    uncalled: list = field(default_factory=list)
     skipped: list = field(default_factory=list)
     diagnostics: dict = field(default_factory=dict)
     seconds: float = 0.0
@@ -231,8 +244,18 @@ def _config_key(part, cp, ids, tids, side_coded=()):
     return tuple(sorted(out))
 
 
+def _called_set(called):
+    """`called` as a frozenset of person ids (str), or None (everyone has calls).  A bare string
+    is refused: it would read as a collection of one-character ids."""
+    if called is None:
+        return None
+    if isinstance(called, (str, bytes)):
+        raise TypeError('called must be a collection of person ids, not a string')
+    return frozenset(str(x) for x in called)
+
+
 def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unoriented=(),
-                 orientation_prior=None, links=(), **kw):
+                 orientation_prior=None, links=(), called=None, **kw):
     """Stage B on a window (`couple_window` output), per chromosome: {chrom: ChromTrace}
     (`trace_pedigree`, whose keywords it takes).
 
@@ -241,14 +264,21 @@ def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unorient
     unoriented couples (graph nodes) whose orientation is not known
     orientation_prior  {(mother node, father node): P(the roles are the sexes)}
     labels     None or 'phased' (the default, D-0159: every genotyped person of the window
-               labeled, switch rate `SWITCH_PER_CM`), 'unphased', or a `LabelModel`
-               (`resolve_labels`); phased reading of segments without haplotype indices raises
-    links      `LinkInput`s in the window's local node indices (TM-2c; `outside_links`)"""
+               with IBD calls labeled, switch rate `SWITCH_PER_CM`), 'unphased', or a
+               `LabelModel` (`resolve_labels`); phased reading of segments without haplotype
+               indices raises.  Under the phased default a genotyped person without calls
+               (`called`) is unlabeled: her label is what segments' haplotype indices tell,
+               and she has none.  A `LabelModel` is used as given (her origin evidence, if
+               any, still labels her)
+    links      `LinkInput`s in the window's local node indices (TM-2c; `outside_links`)
+    called     ids of the people with IBD calls (`trace_pedigree`); None: everyone"""
     from ._maps import resolve_labels
     nodes = np.asarray(win['nodes'])
     gid = [str(ids[v]) for v in nodes.tolist()]
     gen = np.asarray(win['genotyped'], bool)
-    labels = resolve_labels(labels, [g for g, x in zip(gid, gen) if x], segments)
+    has = _called_set(called)
+    labels = resolve_labels(labels, [g for g, x in zip(gid, gen)
+                                     if x and (has is None or g in has)], segments)
     lab = np.array([gen[i] and labels.is_labeled(gid[i]) for i in range(nodes.size)], bool)
     loc = {int(v): i for i, v in enumerate(nodes.tolist())}
     uo = [(loc[int(a)], loc[int(b)]) for a, b in unoriented if int(a) in loc and int(b) in loc]
@@ -265,14 +295,14 @@ def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unorient
             if la >= 0 and cp.orient_of[la] >= 0:
                 cpri[int(cp.orient_of[la])] = 1.0 - float(pr)
     return trace_pedigree(cp, gid, segments, maps, labels, chroms=chroms,
-                          constant_prior=cpri, **kw)
+                          constant_prior=cpri, called=called, **kw)
 
 
 def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constant_prior=None,
                    opts=None, tol_cm=0.0, kmax=2, edge_cm=1e-3, unconstrained=None,
                    masked_regions=None, mask_midpoint=True, mask_min_piece_cm=0.0,
                    min_weight=1e-9, configs=True, lazy=False, config_links=False,
-                   lumped=False):
+                   lumped=False, called=None):
     """Stage B on a compiled pedigree, per chromosome: {chrom: ChromTrace}.  No couple is
     assumed: the observed people are the compiled pedigree's genotyped ones and the targets
     may be empty (then configurations are the observed partition alone).  A chromosome over a
@@ -294,6 +324,15 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
     tol_cm, kmax  merging of breakpoints (`build_track`)
     edge_cm       segment ends this close to a chromosome end are moved there (`build_track`)
     unconstrained pairs of person ids left unconstrained (`build_track`)
+    called     ids of the people with IBD calls (a collection of person ids; None: everyone).
+               An observed person outside it has no calls, which is missing evidence, not
+               "shares nothing": every pair with her is left unconstrained (her segments, if
+               any were given, are ignored), and she stays observed, so the configurations
+               still name her alleles and the readout uses her genotypes where they are
+               present.  Counts per chromosome: diagnostics 'uncalled', 'pairs_uncalled';
+               ids in `ChromTrace.uncalled`.  Who is labeled is the compile's choice: compile
+               her unlabeled (as `trace_window` does under the phased default); a label bit
+               she keeps has no segment evidence, so it is dropped as free (side-coded)
     masked_regions  regions where the calls are unobserved (`build_track`, `RegionMask`; design
                `J3_soft_evidence_design.md` section 11): the same mask as the caller's
                pipeline.  A chromosome masked wholly is 'failed'.  The masked spans are in the
@@ -320,12 +359,21 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
     tids = [gid[int(cp.nodes[v])] for v in cp.targets.tolist()]
     cnames = {int(b): tuple(gid[int(cp.nodes[m])] for m in mem)
               for mem, b in cp.orientation_groups if b >= 0}
+    # people without IBD calls: their pairs unconstrained (missing evidence, not code 0)
+    sp0 = StateSpace(cp)
+    has = _called_set(called)
+    unc_obs = np.array([has is not None and x not in has for x in ids_obs], bool)
+    by_calls = unc_obs[sp0.pair_a] | unc_obs[sp0.pair_b] if sp0.n_pairs else \
+        np.zeros(0, bool)
+    free = unconstrained_mask(sp0, ids_obs, unconstrained) | by_calls
+    uncalled = [x for x, u in zip(ids_obs, unc_obs.tolist()) if u]
+    base = dict(B=int(cp.B), uncalled=len(uncalled), pairs_uncalled=int(by_calls.sum()))
     out = {}
     for ch in (maps.chroms if chroms is None else [str(c) for c in chroms]):
         t0 = time.time()
         L = maps.length(ch)
-        shares = people_with_segments(StateSpace(cp), ids_obs, segments, ch,
-                                      masked_regions, L, mask_midpoint)
+        shares = people_with_segments(sp0, ids_obs, segments, ch, masked_regions, L,
+                                      mask_midpoint, unconstrained=free)
         fixed, own = {}, []
         for j, v in enumerate(cp.observed.tolist()):
             b = cp.label_bit.get(v)
@@ -345,7 +393,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         exact_limit, exact_reason, exact_seconds = None, None, 0.0
         try:
             tr = build_track(sp, ids_obs, segments, ch, L, tol_cm=tol_cm, kmax=kmax,
-                             edge_cm=edge_cm, unconstrained=unconstrained,
+                             edge_cm=edge_cm, unconstrained=free,
                              masked_regions=masked_regions, mask_midpoint=mask_midpoint,
                              mask_min_piece_cm=mask_min_piece_cm)
             prep = prepare_track(spec, tr, opts)
@@ -368,15 +416,16 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
             reason = 'exact: %s; lumped: %s' % (exact_reason, e) if both else str(e)
             out[ch] = ChromTrace(chrom=ch, degree=-1, status='over_limit',
                                  limit=exact_limit if both else e.what,
-                                 reason=reason, seconds=time.time() - t0,
-                                 diagnostics=dict(B=int(cp.B), lumped_limit=None if
+                                 reason=reason, seconds=time.time() - t0, uncalled=uncalled,
+                                 diagnostics=dict(base, lumped_limit=None if
                                                   exact_limit is None else e.what))
             continue
         except (ChainError, ValueError) as e:
             if isinstance(e, ValueError) and 'is masked' not in str(e):
                 raise
             out[ch] = ChromTrace(chrom=ch, degree=-1, status='failed', reason=str(e),
-                                 seconds=time.time() - t0, diagnostics=dict(B=int(cp.B)))
+                                 seconds=time.time() - t0, uncalled=uncalled,
+                                 diagnostics=dict(base))
             continue
         ct = ChromTrace(chrom=ch, degree=-1, status='ok', log_z=res.log_z, pos=res.pos,
                         interval=res.interval, interval_start=res.track.start[res.interval],
@@ -389,7 +438,8 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
             ct.diagnostics['exact_seconds'] = exact_seconds
         ct.const_names = [cnames.get(b, ()) for b in res.const_bits]
         ct.skipped = list(res.diagnostics.get('skipped', []))
-        free = unconstrained_mask(sp, ids_obs, unconstrained)
+        ct.uncalled = uncalled
+        ct.diagnostics.update(base)
         ct.unconstrained = [(ids_obs[int(sp.pair_a[p])], ids_obs[int(sp.pair_b[p])])
                             for p in np.flatnonzero(free).tolist()]
         ct.diagnostics['skipped_pairs'] = [
@@ -499,7 +549,8 @@ def outside_pairs(fam, win, ids, tol=1e-9):
 
 def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3,
                  fallback_degree=2, fallback_scope='chromosome', chroms=None,
-                 mask_outside=True, unconstrained=None, links=None, lumped=True, **kw):
+                 mask_outside=True, unconstrained=None, links=None, lumped=True, called=None,
+                 **kw):
     """Stage B on a couple (module notes): a `CoupleTrace`, or None when the couple has no
     window (no genotyped child, or no latent member).
 
@@ -525,6 +576,13 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
     lumped          on a chromosome where the exact chain reaches a limit, run the chain over
                     copy configurations (TM-2b, D-0106) before falling back; default True (for
                     imputation).  Lumped chromosomes have `chain='lumped'`
+    called          ids of the genotyped people with IBD calls (None: everyone).  A genotyped
+                    window member outside it (a relative pedImpute linked who is outside the
+                    called set) has every pair left unconstrained, is unlabeled under the
+                    phased default, and is read out from her genotypes alone
+                    (`trace_pedigree`, `trace_window`).  The outside mask and the links are
+                    built over the called members only: a link for a pair that is
+                    unconstrained anyway would only add bits
     other keywords: `trace_window` / `trace_pedigree` (unoriented, orientation_prior, opts,
     tol_cm, kmax, edge_cm, masked_regions, min_weight, configs)"""
     if fallback_scope not in ('chromosome', 'couple'):
@@ -538,9 +596,15 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
         return None
     tids = [str(ids[int(w['nodes'][t])]) for t in np.asarray(w['targets']).tolist()]
     extra = [tuple(map(str, x)) for x in (unconstrained or [])]
+    has = _called_set(called)
 
     def mask(win):
-        """(unconstrained pairs, links, builder info) of a window."""
+        """(unconstrained pairs, links, builder info) of a window (over its called members)."""
+        if has is not None:
+            gen = np.asarray(win['genotyped'], bool)
+            ok = np.array([str(ids[int(v)]) in has for v in np.asarray(win['nodes']).tolist()],
+                          bool)
+            win = dict(win, genotyped=gen & ok)
         if not mask_outside:
             return extra, [], None
         if links is None:
@@ -552,7 +616,7 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
     def run(win, chs_):
         unc, L, info = mask(win)
         out_ = trace_window(win, ids, segments, maps, labels, chroms=chs_, unconstrained=unc,
-                            links=L, lumped=lumped, **kw)
+                            links=L, lumped=lumped, called=has, **kw)
         if info is not None:
             for r in out_.values():
                 r.diagnostics['link_build'] = dict(info)

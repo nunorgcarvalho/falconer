@@ -43,7 +43,8 @@ import scipy.linalg  # noqa: E402
 
 from falconer.fam_impute import transmission as T  # noqa: E402
 from falconer.fam_impute.transmission._states import StateSpace, LimitExceeded  # noqa: E402
-from falconer.fam_impute.transmission._maps import SexMaps, PiecewiseMap, LabelModel  # noqa: E402
+from falconer.fam_impute.transmission._maps import (SexMaps, PiecewiseMap, LabelModel,  # noqa: E402
+                                                   SWITCH_PER_CM, resolve_labels)
 from falconer.fam_impute.transmission._track import Track, build_track  # noqa: E402
 from falconer.fam_impute.transmission._chain import (ChainSpec, ChainOptions, run_chain,  # noqa: E402
                                                      ChainError, two_state_posterior, _Runner)
@@ -690,7 +691,9 @@ def test_maps_and_labels():
     lm.switch_table.append(('x', '0', 10.0, 20.0, 0.5 - 1e-15))
     sw = lm.switch_map('x', '0', 50.0)
     assert abs(sw.at(10.0) - 0.1) < 1e-12 and sw.at(20.0) - sw.at(10.0) > 100
-    assert lm.has_switches('y', '0') and not LabelModel.preset('phased', ['y']).has_switches('y', '0')
+    assert lm.has_switches('y', '0')
+    assert not LabelModel.preset('phased', ['y'], switch_per_cm=0.0).has_switches('y', '0')
+    assert LabelModel.preset('phased', ['y']).switch_per_cm == SWITCH_PER_CM == 0.033
     lo = LabelModel.preset('origin', ['x'], origin={'x': 0.9})
     assert lo.prior('x') == 0.9 and lo.prior('z') == 0.5
     assert LabelModel.preset('unphased').labeled == set()
@@ -727,7 +730,7 @@ def test_dropped_label_side_coded():
     tab['start_cm'] = tab['start_cm'].astype(float)
     tab['end_cm'] = tab['end_cm'].astype(float)
     child = [i for i in range(n) if gen[i] and P.mo[i] >= 0 and P.mo[i] in tg][0]
-    lm = LabelModel.preset('phased', ids[gen])
+    lm = LabelModel.preset('phased', ids[gen], switch_per_cm=0.0)
     lm.origin_evidence.append((ids[child], '1', 10.0, 30.0, 0.8))
     maps = SexMaps.uniform({'1': 100.0}, 1.6)
     out = trace_window(win, ids, _EmptySegs(), maps, lm)['1']
@@ -736,6 +739,47 @@ def test_dropped_label_side_coded():
         abs(out.label_post[ids[child]].max() - 0.8) < 1e-9
     labs = {m[2] for key in out.keys for cls in key for m in cls if m[1] == ids[child]}
     assert labs <= {2, 3} and labs
+
+
+def test_default_labels_phased():
+    """D-0159: stage B reads segments phased by default (every genotyped person labeled, the
+    J-3 census's switch rate); 'unphased' on request; unphased segments under the default raise
+    an error naming the option."""
+    lm = resolve_labels(None, ['a', 'b'])
+    assert lm.labeled == {'a', 'b'} and lm.switch_per_cm == SWITCH_PER_CM
+    assert resolve_labels('phased', ['a']).labeled == {'a'}
+    assert resolve_labels('unphased', ['a', 'b']).labeled == set()
+    assert resolve_labels(lm, []) is lm
+    assert raises(ValueError, resolve_labels, 'bogus', ['a'])
+    # a window: an aunt and a niece, both genotyped
+    P, tg = proto(nkids=1, mat='aunt', lab=True)
+    a = P.args()
+    n = len(P.mo)
+    ids = np.array(['n%d' % i for i in range(n)])
+    gen = a['genotyped']
+    win = dict(nodes=np.arange(n), mother=a['mother'], father=a['father'], genotyped=gen,
+               sex=a['sex'], targets=np.array(tg))
+    maps = SexMaps.uniform({'1': 100.0}, 1.6)
+    d = trace_window(win, ids, _EmptySegs(), maps)['1']
+    e = trace_window(win, ids, _EmptySegs(), maps, LabelModel.preset('phased', ids[gen]))['1']
+    assert d.status == e.status == 'ok' and d.keys == e.keys and abs(d.log_z - e.log_z) < 1e-12
+    assert sorted(d.side_coded) == sorted(e.side_coded) and d.side_coded
+    u = trace_window(win, ids, _EmptySegs(), maps, 'unphased')['1']
+    assert u.status == 'ok' and not u.side_coded
+    # unphased segments: the default raises and names the option; 'unphased' reads them
+    g = ids[gen].tolist()
+    tab = dict(id1=np.array([g[0]]), id2=np.array([g[1]]), hap1=np.array([-1]),
+               hap2=np.array([-1]), chrom=np.array(['1']), start_cm=np.array([20.0]),
+               end_cm=np.array([40.0]))
+    segs = SegmentIndex(tab)
+    assert not segs.phased
+    try:
+        trace_window(win, ids, segs, maps)
+        assert False, 'the phased default must reject unphased segments'
+    except ValueError as err:
+        assert "labels='unphased'" in str(err)
+    assert raises(ValueError, resolve_labels, 'phased', g, segs)
+    assert trace_window(win, ids, segs, maps, 'unphased')['1'].status in ('ok', 'failed')
 
 
 class _EmptySegs:
@@ -885,7 +929,7 @@ def test_popstatgensim_truth():
     opts = ChainOptions(max_live=3000, max_steps=1_000_000)
     res = {}
     for preset in ('unphased', 'phased', 'origin'):
-        labels = LabelModel.preset(preset, ids[geno])
+        labels = LabelModel.preset(preset, ids[geno], switch_per_cm=0.0)
         rows = []
         for c in pick:
             ct = trace_couple(fam, c, segs, maps, labels, ids=ids, degree=3, opts=opts)
@@ -902,7 +946,7 @@ def test_popstatgensim_truth():
         assert (tw[conf] > 0.99).mean() > 0.97, (preset, res[preset])
     assert res['origin'][2] > 0.6 and res['origin'][0] > 0.8, res      # masked pairs inform less
     # tables, scopes, over-limit mode, trace_pedigree with no targets
-    labels = LabelModel.preset('phased', ids[geno])
+    labels = LabelModel.preset('phased', ids[geno], switch_per_cm=0.0)
     c = pick[0]
     ct = trace_couple(fam, c, segs, maps, labels, ids=ids)
     sites, configs = ct.tables(family=7)
@@ -933,7 +977,7 @@ def test_popstatgensim_truth():
     w = T.couple_window(fam, c, 2)
     cp0 = T.compile_pedigree(w['mother'], w['father'], genotyped=w['genotyped'], targets=[],
                              sex=w['sex'])
-    tp = trace_pedigree(cp0, [ids[v] for v in w['nodes']], segs, maps)
+    tp = trace_pedigree(cp0, [ids[v] for v in w['nodes']], segs, maps, 'unphased')
     for r in tp.values():
         assert r.status == 'ok' and np.isfinite(r.log_z)
         assert all(m[0] == 'obs' for key in r.keys for cls in key for m in cls)

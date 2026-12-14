@@ -92,7 +92,7 @@ def _tv(a, b):
 def run(a, log):
     t0 = time.time()
     pop, gm, fam, ids, gen, tab, maps, names, glob = tm2.setup(a.pop, a.size, a.seed)
-    labels = LabelModel.preset(a.preset, ids[gen])
+    labels = LabelModel.preset(a.preset, ids[gen], switch_per_cm=0.0)   # no switch errors
     th = _load('tm2_chain_tests', ('tests', 'api', 'test_transmission_chain.py'))
     j0b, cfg = None, None
     tol = 0.0

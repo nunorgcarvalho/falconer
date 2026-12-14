@@ -253,7 +253,7 @@ def bench_run(pop_key, preset, size, seed, n_couples, modes, opts, max_links=Non
     if preset == 'phased':
         pass                                       # true indices with origin prior 1/2
     segs = SegmentIndex(tab)
-    labels = LabelModel.preset(preset, ids[gen])
+    labels = LabelModel.preset(preset, ids[gen], switch_per_cm=0.0)   # no switch errors
     th = tm2._load('tm2_chain_tests', ('tests', 'api', 'test_transmission_chain.py'))
     cps = fam.couples()
     ok = [c for c in range(cps.n) if gen[cps.children_of(c)].any()

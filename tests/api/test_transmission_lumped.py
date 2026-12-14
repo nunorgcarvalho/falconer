@@ -336,7 +336,7 @@ def test_trace_uses_lumped_over_the_limit():
     done = False
     for c in cand[:40]:
         for preset in ('unphased', 'phased'):
-            labels = LabelModel.preset(preset, ids[gen])
+            labels = LabelModel.preset(preset, ids[gen], switch_per_cm=0.0)
             opts = ChainOptions(max_live=20)
             ct = trace_couple(fam, c, segs, maps, labels, ids=ids, degree=3, opts=opts)
             if ct is None:

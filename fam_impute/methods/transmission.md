@@ -10,6 +10,34 @@ states survive, the discarded mass, the step counts, and, near a limit, the outc
 lists the decisions and the rule that makes them CPU-independent. Stage B's C kernels (below)
 make none of these decisions, so the rule stays in one place, the Python chain.
 
+## Reading called segments: phased by default (D-0159)
+
+Stage B reads called segments **phased** unless told otherwise. With `labels=None` (or
+`'phased'`), `trace_window`, `trace_pedigree` and `trace_couple` label every genotyped person
+(in `trace_pedigree`, every person the compile labeled) and give each the label-switch rate
+`SWITCH_PER_CM` = 0.033 per cM (sex-averaged) per person. That is the rate the J-3 caller
+census measured: label changes along true IBD1 segments of hap-IBD calls with phasing errors at
+0.1% of heterozygous sites on array-density founders with LD
+(`notes/fam_impute/J3_caller_errors.md`). It is also the rate the J-3b benches used, for the
+label model and for the soft model's switch charge (3.3 per Morgan in `j0b_contradictions.py`'s
+measured call models), and the default of `LabelModel.preset('phased' | 'origin')`.
+
+The options (`resolve_labels` in `_maps.py`):
+
+| `labels` | reading |
+|---|---|
+| `None` or `'phased'` | every genotyped person labeled, switch rate `SWITCH_PER_CM` |
+| `'unphased'` | nobody labeled: haplotype indices are ignored |
+| a `LabelModel` | as given (`LabelModel.preset('phased', ids, switch_per_cm=...)`, `'origin'`, or a model with per-person rates, switch tables and origin evidence) |
+
+Phased reading needs a haplotype index on both sides of every segment. A `SegmentIndex` with
+segments lacking them (`SegmentIndex.phased` false) raises a ValueError under the default that
+names `labels='unphased'`; there is no silent fallback. On exact segments phasing costs nothing;
+the J-3b follow-up found that the cost of the phased level comes from independent label switches
+(at most about 4 points of truth weight on ukb_like), with the parental-sum readout at most about
+1% worse and better in dense pedigrees. A stress test with realistic phasing (rephased with a
+phasing tool, then called) is parked. Tests and benches name their reading explicitly.
+
 ## Where floating point decides something
 
 | site | decision | robust? |

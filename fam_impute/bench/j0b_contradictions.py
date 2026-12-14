@@ -507,8 +507,9 @@ def trace(S, c, segs, labels, opts, cfg, truth, chrom_seconds):
     from falconer.fam_impute.transmission import trace_couple
     kw = dict(ids=S['ids'], degree=3, fallback_degree=2, fallback_scope='chromosome', opts=opts,
               configs=truth, mask_outside=True, tol_cm=float(cfg.get('tol_cm', 0.0)), kmax=2,
-              masked_regions=mask_of(cfg, S['maps']), mask_midpoint=not cfg.get('clip'),
-              mask_min_piece_cm=float(cfg.get('min_cm', 0.0)) if cfg.get('piece') else 0.0)
+              masked_regions=mask_of(cfg, S['maps']),
+              mask_rule='piece' if cfg.get('piece') else 'clip' if cfg.get('clip') else 'midpoint',
+              mask_min_piece_cm=float(cfg.get('min_cm', 0.0)) if cfg.get('piece') else None)
     if not chrom_seconds:
         ct = trace_couple(S['fam'], c, segs, S['maps'], labels, **kw)
         return ([] if ct is None else [ct]), []

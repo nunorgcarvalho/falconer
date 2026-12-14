@@ -36,8 +36,12 @@ the pair is excluded rather than whole intervals dropped (`run_chain`).
 **Masked regions** (design `J3_soft_evidence_design.md` section 11; `RegionMask`).  Regions where
 the caller's output is mostly artifacts (around centromeres and gaps of the genetic map) are
 unobserved, with the same mask the caller of the pipeline (pedImpute, the kinship pipeline)
-uses.  Segments are clipped at the mask's edges: an end inside a masked region (or on its edge)
-is not a breakpoint, and the pair codes come from the unmasked genome only.  A masked region
+uses, and the same rule for calls that reach into it (`mask_rule`, D-0164): **piece** (the
+default) clips each call at the mask's edges and drops a piece a region cut off that is shorter
+than the call threshold (`mask_min_piece_cm`: 4 cM for 4 cM calls, 2 cM for 2 cM calls);
+**midpoint** drops a call whose midpoint lies in a region and clips the others; **clip** clips
+only.  After clipping, an end inside a masked region (or on its edge) is not a breakpoint, and
+the pair codes come from the unmasked genome only.  A masked region
 between two intervals is a **masked** transition (`MASKED`) from the interval that ends at its
 left edge to the one that starts at its right edge: the chain treats it as a merged window
 (the observation inside ignored, a bounded number of events with their probabilities over the
@@ -51,10 +55,35 @@ from dataclasses import dataclass
 import numpy as np
 
 __all__ = ['Track', 'build_track', 'unconstrained_mask', 'RegionMask', 'read_region_mask',
-           'mask_calls',
+           'mask_calls', 'MASK_RULES',
            'POINT', 'WINDOW', 'RESTART', 'MASKED']
 
 POINT, WINDOW, RESTART, MASKED = 0, 1, 2, 3
+
+MASK_RULES = ('piece', 'midpoint', 'clip')
+
+
+def check_mask_rule(rule, min_piece_cm, needed=True):
+    """Validate a mask rule (module notes) and its piece minimum; returns the minimum as a
+    float (None outside the piece rule).  The piece rule has no default minimum: it is the call
+    threshold of the segments, which only the caller knows (`needed`: a mask is applied)."""
+    if rule not in MASK_RULES:
+        raise ValueError('mask_rule must be one of %s, not %r' % (MASK_RULES, rule))
+    if rule != 'piece':
+        if min_piece_cm is not None:
+            raise ValueError("mask_min_piece_cm applies to mask_rule='piece' only")
+        return None
+    if min_piece_cm is None:
+        if needed:
+            raise ValueError(
+                "mask_rule='piece' (the default, D-0164) needs mask_min_piece_cm, the call "
+                "threshold of the segments in cM (4 for 4 cM calls, 2 for 2 cM calls); or "
+                "choose mask_rule='midpoint' or 'clip'")
+        return None
+    m = float(min_piece_cm)
+    if not m >= 0:
+        raise ValueError('mask_min_piece_cm must be >= 0')
+    return m
 
 
 def _chrom_key(c):
@@ -69,10 +98,18 @@ class RegionMask:
 
     spans   {chromosome: [(start cM, end cM)]}; bp optional {chromosome: [(start, end)]}
     Overlapping or abutting spans of a chromosome are merged.  Chromosome names match with or
-    without a leading 'chr'."""
+    without a leading 'chr'.  When `bp` lists a chromosome's regions in the order of `spans`
+    (one entry each, regions with no genetic length included), `regions(chrom)` pairs them
+    ([(start bp, end bp, start cM, end cM)]; `mask_calls` uses it to clip in bp)."""
 
     def __init__(self, spans, bp=None, source=None):
         self._cm = {}
+        self._rows = {}
+        for c, xs in (bp or {}).items():
+            ys = list((spans or {}).get(c, []))
+            if len(ys) == len(xs):
+                self._rows[_chrom_key(c)] = sorted(
+                    (int(a), int(b), float(y0), float(y1)) for (a, b), (y0, y1) in zip(xs, ys))
         for c, xs in (spans or {}).items():
             iv = sorted((float(a), float(b)) for a, b in xs if float(b) > float(a))
             out = []
@@ -105,6 +142,17 @@ class RegionMask:
         """[(start cM, end cM)] of a chromosome, sorted and merged ([] if none)."""
         return list(self._cm.get(_chrom_key(chrom), []))
 
+    def regions(self, chrom):
+        """[(start bp, end bp, start cM, end cM)] of a chromosome, sorted by start (not merged;
+        regions with no genetic length included), or None when the bp bounds are not paired
+        with cM ones (class notes)."""
+        if not self.bp:
+            return None
+        k = _chrom_key(chrom)
+        if k not in self.bp:
+            return []
+        return list(self._rows[k]) if k in self._rows else None
+
     def length_cm(self, chrom=None):
         cs = self._cm if chrom is None else {_chrom_key(chrom): self.spans(chrom)}
         return float(sum(b - a for v in cs.values() for a, b in v))
@@ -122,30 +170,113 @@ class RegionMask:
         return (i >= 0) & (x <= hi[ii])
 
 
-def mask_calls(table, mask):
-    """The rows of a segments table (dict of arrays with 'chrom', and 'start_bp'/'end_bp' or
-    'start_cm'/'end_cm'; the id1/id2 table a `SegmentIndex` is built from) whose midpoint does
-    not lie in a region of `mask` (a `RegionMask`): the pipeline's rule for the mask.  With bp
-    columns and bp bounds in the mask the midpoint is physical (BED-style regions, [start,
-    end)), which also drops calls in regions with no genetic length (gaps of the map); else
-    it is the cM midpoint.  Returns (table, number of rows dropped)."""
+def _pieces(x0, x1, y0, y1, regs):
+    """Pieces of a segment [x0, x1) (positions; y0, y1 its cM ends) outside regions `regs`
+    [(a, b, cM at a, cM at b)] sorted by a: [(x start, x end, cM start, cM end)] and whether a
+    region cut it."""
+    cuts = [r for r in regs if r[0] < x1 and r[1] > x0]
+    if not cuts:
+        return [(x0, x1, y0, y1)], False
+    out, cur, cy = [], x0, y0
+    for a, b, ya, yb in cuts:
+        if a > cur:
+            out.append((cur, a, cy, min(max(ya, cy), y1)))
+        if b > cur:
+            cur, cy = b, min(max(yb, cy), y1)
+    if x1 > cur:
+        out.append((cur, x1, cy, y1))
+    return out, True
+
+
+def mask_calls(table, mask, rule='piece', min_piece_cm=None):
+    """A segments table (dict of arrays with 'chrom', and 'start_bp'/'end_bp' and/or
+    'start_cm'/'end_cm'; the id1/id2 table a `SegmentIndex` is built from) with the mask
+    `mask` (a `RegionMask`) applied by `rule` (module notes, D-0164), before the
+    `SegmentIndex` is built.  Returns (table, number of input rows with nothing left).
+
+    rule          'piece' (default): each call is clipped at the regions and a piece a region
+                  cut off that is shorter than `min_piece_cm` (cM; required: the call
+                  threshold, 4 for 4 cM calls, 2 for 2 cM calls) is dropped; a call is split
+                  into one row per piece it keeps (its other columns repeated).  'clip': the
+                  same with no piece dropped.  'midpoint': a call whose midpoint lies in a
+                  region is dropped, the others are left whole (the chain clips them)
+    With bp columns and bp bounds in the mask the rule works in bp (BED-style regions, [start,
+    end)), which also covers regions with no genetic length (gaps of the map), which the chain
+    in cM cannot see: under 'piece' and 'clip' a call that spans such a region is cut there,
+    each piece keeps its cM length (the region adds none), and a piece shorter than the
+    minimum is dropped, as at any other region (under 'midpoint' a call whose bp midpoint lies
+    in it is dropped).  The cM ends of a piece cut at a region are the region's cM bounds,
+    so 'piece' and 'clip' need cM columns in the table and cM bounds paired with the bp ones
+    in the mask (`RegionMask.regions`).  Without bp the rule works on the cM spans."""
+    m = check_mask_rule(rule, min_piece_cm)
     ch = np.asarray(table['chrom']).astype(str)
-    keep = np.ones(ch.size, bool)
+    n = ch.size
+    has_cm = 'start_cm' in table and 'end_cm' in table
     use_bp = 'start_bp' in table and 'end_bp' in table and bool(mask.bp)
-    if use_bp:
-        mid = 0.5 * (np.asarray(table['start_bp'], float) + np.asarray(table['end_bp'], float))
-    else:
-        mid = 0.5 * (np.asarray(table['start_cm'], float) + np.asarray(table['end_cm'], float))
-    for c in np.unique(ch).tolist():
-        sel = np.flatnonzero(ch == c)
+    if not use_bp and not has_cm:
+        raise ValueError('mask_calls needs start_cm/end_cm columns, or bp columns and a mask '
+                         'with bp bounds')
+    if rule == 'midpoint':
+        keep = np.ones(n, bool)
         if use_bp:
-            for a, b in mask.bp.get(_chrom_key(c), []):
-                keep[sel[(mid[sel] >= a) & (mid[sel] < b)]] = False
+            mid = 0.5 * (np.asarray(table['start_bp'], float) +
+                         np.asarray(table['end_bp'], float))
         else:
-            keep[sel[mask.contains(c, mid[sel])]] = False
-    out = {k: (np.asarray(v)[keep] if np.ndim(v) and len(v) == ch.size else v)
+            mid = 0.5 * (np.asarray(table['start_cm'], float) +
+                         np.asarray(table['end_cm'], float))
+        for c in np.unique(ch).tolist():
+            sel = np.flatnonzero(ch == c)
+            if use_bp:
+                for a, b in mask.bp.get(_chrom_key(c), []):
+                    keep[sel[(mid[sel] >= a) & (mid[sel] < b)]] = False
+            else:
+                keep[sel[mask.contains(c, mid[sel])]] = False
+        out = {k: (np.asarray(v)[keep] if np.ndim(v) and len(v) == n else v)
+               for k, v in table.items()}
+        return out, int((~keep).sum())
+    if rule == 'piece' and not has_cm:
+        raise ValueError("mask_rule='piece' needs start_cm/end_cm columns (piece lengths in cM)")
+    if use_bp:
+        x0s, x1s = np.asarray(table['start_bp'], float), np.asarray(table['end_bp'], float)
+    else:
+        x0s, x1s = np.asarray(table['start_cm'], float), np.asarray(table['end_cm'], float)
+    y0s = np.asarray(table['start_cm'], float) if has_cm else x0s
+    y1s = np.asarray(table['end_cm'], float) if has_cm else x1s
+    src, px0, px1, py0, py1 = [], [], [], [], []
+    lost = 0
+    for c in np.unique(ch).tolist():
+        if use_bp:
+            regs = mask.regions(c)
+            if regs is None:
+                if has_cm:
+                    raise ValueError('mask: chromosome %s has bp bounds not paired with cM ones '
+                                     '(RegionMask.regions)' % c)
+                regs = [(a, b, 0.0, 0.0) for a, b in sorted(mask.bp.get(_chrom_key(c), []))]
+            regs = [(float(a), float(b), ya, yb) for a, b, ya, yb in regs]
+        else:
+            regs = [(a, b, a, b) for a, b in mask.spans(c)]
+        for q in np.flatnonzero(ch == c).tolist():
+            ps, cut = _pieces(x0s[q], x1s[q], y0s[q], y1s[q], regs)
+            if cut and m is not None:
+                ps = [p for p in ps if p[3] - p[2] >= m]
+            lost += not ps
+            for p in ps:
+                src.append(q), px0.append(p[0]), px1.append(p[1])
+                py0.append(p[2]), py1.append(p[3])
+    ix = np.array(src, np.int64)
+    out = {k: (np.asarray(v)[ix] if np.ndim(v) and len(v) == n else v)
            for k, v in table.items()}
-    return out, int((~keep).sum())
+    order = np.argsort(ix, kind='stable')                       # pieces in table order
+    out = {k: (v[order] if np.ndim(v) and len(v) == ix.size else v) for k, v in out.items()}
+    pos0, pos1 = np.array(px0)[order], np.array(px1)[order]
+    if use_bp:
+        dt = np.asarray(table['start_bp']).dtype
+        out['start_bp'], out['end_bp'] = pos0.astype(dt), pos1.astype(dt)
+    if has_cm:
+        dt = np.asarray(table['start_cm']).dtype
+        out['start_cm'] = np.array(py0, float)[order].astype(dt)
+        out['end_cm'] = np.array(py1, float)[order].astype(dt)
+    return out, int(lost)
 
 
 def read_region_mask(path):
@@ -435,8 +566,8 @@ def _codes_for_pair(kind, s, e, ha, hb, ty, mids):
 
 
 def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2, edge_cm=1e-3,
-                unconstrained=None, masked_regions=None, mask_midpoint=True,
-                mask_min_piece_cm=0.0):
+                unconstrained=None, masked_regions=None, mask_rule='piece',
+                mask_min_piece_cm=None):
     """The `Track` of a chromosome (module notes).
 
     sp        `StateSpace` of the window (its observed people and pair order)
@@ -453,19 +584,21 @@ def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2, edge_cm=1e
               {chrom: [(lo, hi)]} or [(lo, hi)] in cM; segment ends inside them (or on their
               edges) are no breakpoints, and each region between intervals is a MASKED
               transition.  Raises ValueError when the whole chromosome is masked
-    mask_midpoint  with `masked_regions`: drop a segment whose midpoint lies in a masked region
-              (the pipeline's rule for the mask, shared with pedImpute; it removes artifact
-              calls that reach past a region's edges) before clipping the others; False: clip
-              only
-    mask_min_piece_cm  with `masked_regions`: after clipping, a piece of a call that a region
-              cut off and that is shorter than this is dropped (an alternative to the midpoint
-              rule that keeps the outside parts of long true segments; 0: none dropped)"""
+    mask_rule  with `masked_regions`, the rule for calls that reach into a region (module
+              notes; the pipeline's rule, shared with pedImpute and kinship, D-0164):
+              'piece' (default): clip, then drop a piece a region cut off that is shorter than
+              `mask_min_piece_cm`; 'midpoint': drop a call whose midpoint lies in a region,
+              clip the others; 'clip': clip only
+    mask_min_piece_cm  the piece rule's minimum (cM): the call threshold of the segments (4
+              for 4 cM calls, 2 for 2 cM calls).  Required with `masked_regions` under the
+              piece rule (ValueError otherwise); not allowed under the other rules"""
     chrom = str(chrom)
     L = float(length)
     cc = np.flatnonzero(np.asarray(segments.chroms).astype(str) == chrom)
     code = int(cc[0]) if cc.size else -1
     free = unconstrained_mask(sp, ids, unconstrained)
     mreg = region_spans(masked_regions, chrom, L, edge_cm)
+    min_piece = check_mask_rule(mask_rule, mask_min_piece_cm, masked_regions is not None)
     per = []
     for p in range(sp.n_pairs):
         a, b = int(sp.pair_a[p]), int(sp.pair_b[p])
@@ -479,7 +612,7 @@ def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2, edge_cm=1e
         s = np.where(s < edge_cm, 0.0, s)
         e = np.where(e > L - edge_cm, L, e)
         ok = e > s
-        if mask_midpoint and mreg:
+        if mask_rule == 'midpoint' and mreg:
             ok &= ~_inside(mreg, 0.5 * (np.asarray(ps.start[m], float) +
                                         np.asarray(ps.end[m], float)))
         if not ok.any():
@@ -490,8 +623,8 @@ def build_track(sp, ids, segments, chrom, length, tol_cm=0.0, kmax=2, edge_cm=1e
             ty = segments._t[sl[0]:sl[1]][m].astype(np.int64)
         s, e, hx, hy, ty = (s[ok], e[ok], ps.hap_x[m][ok].astype(np.int64),
                             ps.hap_y[m][ok].astype(np.int64), ty[ok])
-        if mreg and mask_min_piece_cm > 0:
-            s, e, hx, hy, ty = _clip_pieces(s, e, hx, hy, ty, mreg, float(mask_min_piece_cm))
+        if mreg and mask_rule == 'piece':
+            s, e, hx, hy, ty = _clip_pieces(s, e, hx, hy, ty, mreg, min_piece)
             if not s.size:
                 continue
         per.append((p, s, e, hx, hy, ty))
@@ -565,11 +698,12 @@ def unconstrained_mask(sp, ids, unconstrained):
 
 
 def people_with_segments(sp, ids, segments, chrom, masked_regions=None, length=None,
-                         mask_midpoint=True, unconstrained=None):
+                         mask_rule='piece', mask_min_piece_cm=None, unconstrained=None):
     """(n_O,) bool: observed people with a segment on `chrom` with another observed person
-    (with `masked_regions`, and the chromosome's `length`: a segment that lies wholly inside
-    masked regions, or with `mask_midpoint` whose midpoint does, does not count).  Segments of
-    pairs left `unconstrained` (as `build_track`'s argument) do not count: the chain ignores
+    (with `masked_regions`, and the chromosome's `length`: a segment the mask rule leaves
+    nothing of does not count, as in `build_track`: wholly inside masked regions, under
+    'midpoint' with its midpoint in one, under 'piece' with every piece too short).  Segments
+    of pairs left `unconstrained` (as `build_track`'s argument) do not count: the chain ignores
     them."""
     chrom = str(chrom)
     cc = np.flatnonzero(np.asarray(segments.chroms).astype(str) == chrom)
@@ -579,6 +713,7 @@ def people_with_segments(sp, ids, segments, chrom, masked_regions=None, length=N
     mreg = region_spans(masked_regions, chrom, length if length is not None else np.inf) \
         if masked_regions is not None else []
     free = unconstrained_mask(sp, ids, unconstrained)
+    min_piece = check_mask_rule(mask_rule, mask_min_piece_cm, masked_regions is not None)
     for p in range(sp.n_pairs):
         if free[p]:
             continue
@@ -595,8 +730,12 @@ def people_with_segments(sp, ids, segments, chrom, masked_regions=None, length=N
             ii = np.clip(i, 0, lo.size - 1)
             hi = np.array([y for _, y in mreg])
             whole = (i >= 0) & (e <= hi[ii])
-            if mask_midpoint:
+            if mask_rule == 'midpoint':
                 whole |= _inside(mreg, 0.5 * (s + e))
+            elif mask_rule == 'piece' and not whole.all():
+                z = np.zeros(s.size, np.int64)
+                kept = _clip_pieces(s, e, z, z, z, mreg, min_piece)[0]
+                whole = np.ones(s.size, bool) if kept.size == 0 else whole
             if whole.all():
                 continue
         out[a] = out[b] = True

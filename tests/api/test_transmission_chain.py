@@ -782,6 +782,87 @@ def test_default_labels_phased():
     assert trace_window(win, ids, segs, maps, 'unphased')['1'].status in ('ok', 'failed')
 
 
+def _shares_with(ct, u, others):
+    """(K,) posterior weight of the configurations where an allele of `u` shares a class with
+    an allele of someone in `others`."""
+    out = np.zeros(ct.pos.size)
+    for k in range(ct.pos.size):
+        ix, w = ct.configs[k]
+        for i, wt in zip(ix.tolist(), w.tolist()):
+            if any({m[1] for m in cls} & {u} and {m[1] for m in cls} & set(others)
+                   for cls in ct.keys[i]):
+                out[k] += wt
+    return out
+
+
+def test_uncalled_member_unconstrained():
+    """A genotyped window member without IBD calls (`called`): every pair with her is left
+    unconstrained, not read as sharing nothing (code 0); her segments, if given, are ignored;
+    she is unlabeled under the phased default and stays in the configurations; the
+    diagnostics count her and her pairs.  Same through `trace_couple`."""
+    from falconer.fam_impute import FamilyGraph
+    P, tg = proto(nkids=2, mat='aunt', pat='aunt', lab=True)
+    a = P.args()
+    n = len(P.mo)
+    ids = np.array(['n%d' % i for i in range(n)])
+    gen = a['genotyped']
+    cp = compiled(P, tg, True)
+    spec = make_spec(cp, L=200.0)
+    pts = simulate_path(spec, 200.0, np.random.default_rng(7))
+    obs = [ids[int(cp.nodes[v])] for v in cp.observed.tolist()]
+    tab = segments_from_path(spec.sp, obs, pts, 200.0)
+    kids = [ids[i] for i in range(n) if P.mo[i] in tg]
+    aunt = [ids[i] for i in range(n) if gen[i] and ids[i] not in kids and P.mo[i] >= 0
+            and P.mo[i] == P.mo[tg[0]]][0]                    # the mother's genotyped sister
+    assert any((x == aunt and y in kids) or (y == aunt and x in kids)
+               for x, y in zip(tab['id1'], tab['id2'])), 'the seed must give aunt-niece sharing'
+    drop = (tab['id1'] == aunt) | (tab['id2'] == aunt)
+    full = SegmentIndex(tab)
+    cut = SegmentIndex({k: v[~drop] for k, v in tab.items()})
+    win = dict(nodes=np.arange(n), mother=a['mother'], father=a['father'], genotyped=gen,
+               sex=a['sex'], targets=np.array(tg))
+    maps = SexMaps.uniform({'1': 200.0}, 1.6)
+    called = [x for x in ids[gen].tolist() if x != aunt]
+    opts = ChainOptions(prune=0.0)
+    # without the guard: her missing calls read as "shares nothing"
+    ref = trace_window(win, ids, cut, maps, opts=opts)['1']
+    assert ref.status == 'ok' and ref.diagnostics['uncalled'] == 0
+    assert _shares_with(ref, aunt, kids).max() < 1e-12
+    # with it: her pairs unconstrained, and her segments ignored even when given
+    g = trace_window(win, ids, cut, maps, opts=opts, called=called)['1']
+    g2 = trace_window(win, ids, full, maps, opts=opts, called=called)['1']
+    no = int(gen.sum())
+    assert g.status == g2.status == 'ok'
+    assert g.uncalled == [aunt] and g.diagnostics['uncalled'] == 1
+    assert g.diagnostics['pairs_uncalled'] == no - 1
+    assert g.diagnostics['pairs_unconstrained'] >= no - 1
+    assert sum(aunt in pr for pr in g.unconstrained) == no - 1
+    assert g.keys == g2.keys and abs(g.log_z - g2.log_z) < 1e-9
+    assert all(np.allclose(x[1], y[1]) for x, y in zip(g.configs, g2.configs))
+    assert _shares_with(g, aunt, kids).max() > 0.05             # the pedigree prior
+    # unlabeled under the phased default: alleles named -1, no label posterior, not side-coded
+    labs = {m[2] for key in g.keys for cls in key for m in cls if m[1] == aunt}
+    assert labs == {-1} and aunt not in g.label_post and aunt not in g.side_coded
+    # the same as passing her pairs as unconstrained, with her unlabeled
+    pairs = [(aunt, x) for x in called]
+    h = trace_window(win, ids, cut, maps, LabelModel.preset('phased', called), opts=opts,
+                     unconstrained=pairs)['1']
+    assert h.keys == g.keys and abs(h.log_z - g.log_z) < 1e-9 and h.diagnostics['uncalled'] == 0
+    assert raises(TypeError, trace_window, win, ids, cut, maps, called=aunt)
+    # trace_couple: the couple's window, the outside mask over called members only
+    row = np.full(n, -1)
+    row[np.flatnonzero(gen)] = np.arange(int(gen.sum()))
+    fam = FamilyGraph(a['mother'], a['father'], row, sex=a['sex'])
+    cps = fam.couples()
+    c = int(np.flatnonzero((cps.mother == tg[0]) & (cps.father == tg[1]))[0])
+    ct = trace_couple(fam, c, full, maps, ids=ids, called=called, opts=opts)
+    r = ct.chroms['1']
+    assert r.status == 'ok' and r.uncalled == [aunt] and r.diagnostics['pairs_uncalled'] == no - 1
+    assert aunt not in r.label_post and _shares_with(r, aunt, kids).max() > 0.05
+    r0 = trace_couple(fam, c, cut, maps, ids=ids, opts=opts).chroms['1']
+    assert r0.diagnostics['uncalled'] == 0 and _shares_with(r0, aunt, kids).max() < 1e-12
+
+
 class _EmptySegs:
     """A SegmentIndex with no segments."""
     chroms = np.array(['1'])

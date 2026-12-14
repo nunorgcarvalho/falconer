@@ -565,10 +565,12 @@ def unconstrained_mask(sp, ids, unconstrained):
 
 
 def people_with_segments(sp, ids, segments, chrom, masked_regions=None, length=None,
-                         mask_midpoint=True):
+                         mask_midpoint=True, unconstrained=None):
     """(n_O,) bool: observed people with a segment on `chrom` with another observed person
     (with `masked_regions`, and the chromosome's `length`: a segment that lies wholly inside
-    masked regions, or with `mask_midpoint` whose midpoint does, does not count)."""
+    masked regions, or with `mask_midpoint` whose midpoint does, does not count).  Segments of
+    pairs left `unconstrained` (as `build_track`'s argument) do not count: the chain ignores
+    them."""
     chrom = str(chrom)
     cc = np.flatnonzero(np.asarray(segments.chroms).astype(str) == chrom)
     out = np.zeros(len(ids), bool)
@@ -576,7 +578,10 @@ def people_with_segments(sp, ids, segments, chrom, masked_regions=None, length=N
         return out
     mreg = region_spans(masked_regions, chrom, length if length is not None else np.inf) \
         if masked_regions is not None else []
+    free = unconstrained_mask(sp, ids, unconstrained)
     for p in range(sp.n_pairs):
+        if free[p]:
+            continue
         a, b = int(sp.pair_a[p]), int(sp.pair_b[p])
         ps = segments.pair(ids[a], ids[b])
         m = ps.chrom == cc[0]

@@ -38,6 +38,53 @@ the J-3b follow-up found that the cost of the phased level comes from independen
 1% worse and better in dense pedigrees. A stress test with realistic phasing (rephased with a
 phasing tool, then called) is parked. Tests and benches name their reading explicitly.
 
+## Window members without IBD calls (`called`)
+
+The IBD calls may cover fewer people than the pedigree does. The real UK Biobank 2 cM calls
+cover a set closed under KING degree 0-3 and IBDkin degree 3 or closer, but a couple's window
+takes its degrees from pedImpute's pedigree, and pedImpute can infer a degree-3 link that
+neither KING nor IBDkin reports. A window can then hold a genotyped relative who has no calls.
+Read as given, every pair with her would enter the chain as code 0 ("shares nothing"), which is
+wrong evidence, not missing evidence: the chain would rule out her sharing with the others.
+
+`trace_window`, `trace_pedigree` and `trace_couple` take `called`, the ids of the people with
+IBD calls (a collection of person ids; `None`, the default, means everyone). For an observed
+person outside it:
+
+- **Pairs.** Every pair with her is unconstrained (code -1 on the whole chromosome, as for the
+  outside mask of design 3.4.1). Segments of hers, if the `SegmentIndex` has any, are ignored.
+- **Readout.** She stays observed: the configurations name her alleles, with their sharing
+  given by the pedigree alone (and by the called people's segments through the meioses she
+  shares with them), and stage C uses her genotypes where they are present. Without
+  genotypes she has no edge in the readout, as any missing call.
+- **Labels.** Under the phased default she is **unlabeled**: a label is what a segment's
+  haplotype indices say about which of her haplotypes came from which parent, and she has no
+  segments, so a label bit would carry no evidence (it would be dropped as free and
+  side-coded with a posterior of 1/2). Unlabeled, the readout uses her unphased genotype,
+  which holds the same information per SNP. A `LabelModel` passed explicitly is used as given:
+  origin evidence for her (a parent-of-origin phasing) still labels her. `trace_pedigree`
+  takes labels from its compile, so its caller compiles her unlabeled, as `trace_window` does;
+  a label bit she keeps there is dropped as free.
+- **Free labels.** More generally, a person whose segments all lie in unconstrained pairs
+  counts as sharing nothing for the label rule (`people_with_segments` skips unconstrained
+  pairs), so her label bit is dropped as free rather than tracked without evidence.
+- **Outside mask and links.** `trace_couple` builds the outside mask (`outside_pairs`) and the
+  links (`outside_links`, TM-2c) over the called members only: a link for a pair left
+  unconstrained anyway would only add bits.
+
+Diagnostics, per chromosome of a window: `ChromTrace.uncalled` (her id and any other's),
+`diagnostics['uncalled']` (people) and `diagnostics['pairs_uncalled']` (pairs with at least one
+of them); `diagnostics['pairs_unconstrained']` is the total, the outside mask included. The
+counts are in the diagnostics of 'failed' and 'over_limit' chromosomes too.
+
+**A 4 cM fallback for these pairs** (not built). If a 4 cM call set covers the uncalled
+person (hap-IBD at 4 cM gives haplotype indices too), the plumbing is easy: merge those pairs'
+segments into the `SegmentIndex` and make `called` per pair rather than per person. The strict
+chain needs nothing else. The soft model does: `SoftModel.min_cm` is one number for every pair,
+and the truncation, miss and false-segment weights all depend on it, so mixing 2 cM and 4 cM
+pairs in one chain needs a per-pair minimum length. That is a moderate change to `_soft.py`,
+and the 4 cM pairs' call model (start values from the J-3 census at 4 cM) is a choice to make.
+
 ## Where floating point decides something
 
 | site | decision | robust? |

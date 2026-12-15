@@ -196,6 +196,14 @@ census measured: label changes along true IBD1 segments of hap-IBD calls with ph
 label model and for the soft model's switch charge (3.3 per Morgan in `j0b_contradictions.py`'s
 measured call models), and the default of `LabelModel.preset('phased' | 'origin')`.
 
+The label's switch process is a map in cM of switch events, read by the chain as Morgans (map /
+100, the expected number of switches), as the crossover maps are: a rate of r switches per cM is
+a slope of 100 r. Until the TM-5 follow-up the slope was r, so phased reading assumed 100 times
+fewer switches than its rate (0.033 per Morgan instead of per cM): labels were carried across
+unshared stretches with confidence they did not have, which made called segments overconfident
+and less accurate in relative-rich classes. Exact segments read with `switch_per_cm=0` were not
+affected.
+
 The options (`resolve_labels` in `_maps.py`):
 
 | `labels` | reading |

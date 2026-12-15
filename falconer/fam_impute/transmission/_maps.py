@@ -204,9 +204,10 @@ class LabelModel:
         return float(self.origin_prior.get(str(pid), 0.5))
 
     def switch_map(self, pid, chrom, length):
-        """The PiecewiseMap of person `pid`'s label switches on a chromosome (cumulative cM of
-        switches: its slope is the rate; a table entry adds -ln(1-2p)/2 Morgans spread over its
-        interval)."""
+        """The PiecewiseMap of person `pid`'s label switches on a chromosome, in cM of switch
+        events (cumulative Morgans x 100, the unit of the crossover maps: the chain reads the
+        expected number of switches as map / 100): its slope is 100 times the rate per cM; a
+        table entry adds -ln(1-2p)/2 Morgans spread over its interval."""
         pid, chrom = str(pid), str(chrom)
         r = float(self.switch.get(pid, self.switch_per_cm))
         rows = [t for t in self.switch_table if str(t[0]) == pid and str(t[1]) == chrom]
@@ -214,7 +215,9 @@ class LabelModel:
         for t in rows:
             x.update((max(0.0, float(t[2])), min(float(length), float(t[3]))))
         x = np.array(sorted(x))
-        rate = np.full(x.size - 1, r)
+        # the map is in cM of switch events (the chain reads Morgans as map / 100, the expected
+        # number of events, as for the crossover maps): r switches per cM is 100 r cM per cM
+        rate = np.full(x.size - 1, 100.0 * r)
         for t in rows:
             a, b = max(0.0, float(t[2])), min(float(length), float(t[3]))
             if b <= a:

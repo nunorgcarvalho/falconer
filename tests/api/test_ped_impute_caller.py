@@ -84,13 +84,22 @@ def test_count_model_thins_and_shortens():
     assert np.isfinite(lib.loglik(data, ['deg5'], dict(CALLER))).all()
 
 
-def _draw(lib, nu, n_po, n_fs, seed=0):
+def _draw(lib, nu, n_po, n_fs, seed=0, shape=None):
     rng = np.random.default_rng(seed)
     data = {'ibd1': [], 'ibd2': [], 'n_seg_merged': []}
     codes = []
     for c, n in ((PO, n_po), (FS, n_fs)):
-        st, m, C = lib._gauss(lib.entry(c), nu)
-        d = dict(zip(st, rng.multivariate_normal(m, C, size=n).T))
+        if shape is None:
+            st, m, C = lib._gauss(lib.entry(c), nu)
+            d = dict(zip(st, rng.multivariate_normal(m, C, size=n).T))
+        else:                       # a gamma error intensity per pair
+            rows = []
+            for w in rng.gamma(shape, 1.0 / shape, size=n):
+                nw = dict(nu, caller_gap_rate=nu['caller_gap_rate'] * w,
+                          caller_trunc_cm=nu['caller_trunc_cm'] * w)
+                st, m, C = lib._gauss(lib.entry(c), nw)
+                rows.append(rng.multivariate_normal(m, C))
+            d = dict(zip(st, np.array(rows).T))
         for k in data:
             data[k].append(d[k] if k in d else np.abs(rng.normal(0, 0.002, n)))
         codes += [c] * n
@@ -113,6 +122,23 @@ def test_fit_caller_recovers_the_parameters():
     # trimming leaves out the stated share of each type
     f2 = Le.fit_caller(lib, data, codes, trim=0.01)
     assert f2.n_trimmed == {PO: 8, FS: 20} and f2.n == {PO: 792, FS: 1980}
+
+
+def test_fit_caller_with_varying_intensity():
+    """A gamma-distributed error intensity per pair (caller_shape): the mixture density
+    recovers the shape and the mean rates."""
+    lib = _lib()
+    het = dict(CALLER, caller_shape=0.7)
+    data, codes = _draw(lib, lib._nuis(het), 600, 1500, seed=3, shape=0.7)
+    f = Le.fit_caller(lib, data, codes, trim=0)
+    assert f.converged
+    for k in ('caller_shape', 'caller_gap_rate', 'caller_trunc_cm'):
+        assert abs(f.values[k] - het[k]) < 4 * f.se[k] + 0.1 * het[k], (k, f.values[k], f.se[k])
+    # the mixture's means are the means over the intensity (linear in w)
+    m1, m0 = lib.mean(PO, het), lib.mean(PO, CALLER)
+    assert m1['n_seg_merged'] == pytest.approx(m0['n_seg_merged'], rel=1e-6)
+    assert len(lib._nodes(lib._nuis(het))) == Lb.CALLER_NODES
+    assert np.isfinite(lib.loglik(data, [PO, FS], het)).all()
 
 
 def test_layer1_with_the_caller_model():
@@ -145,3 +171,5 @@ def test_crude_adapter():
     assert a['n_seg_merged'][0] == 2 and b['n_seg_merged'][0] == 1
     assert a['ibd1'][0] == pytest.approx(0.17)
     assert b['ibd1'][0] == pytest.approx(0.17 / 0.95)
+    c = G.summarize_pairs(t, 17.5, **G.CRUDE_ADAPTER)        # 17/16.6 > 1: capped
+    assert c['ibd1'][0] == 1.0

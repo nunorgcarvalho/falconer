@@ -506,10 +506,11 @@ _CALLER_SPEC = {'caller_gap_rate': ('log', 0.5, (1e-4, 20.0)),
                 'caller_trunc_cm': ('log', 1.0, (1e-3, 30.0)),
                 'caller_ibd2_loss': ('logit', 0.05, (1e-5, 0.9)),
                 'caller_count_od': ('log', 0.5, (1e-4, 50.0)),
+                'caller_shape': ('log', 1.0, (0.05, 200.0)),
                 'ibd2_zero_sd': ('log', 0.002, (5e-4, 0.05))}
-#: What `fit_caller` fits by default: the five caller parameters and IBD2's scale at zero.
+#: What `fit_caller` fits by default: the six caller parameters and IBD2's scale at zero.
 CALLER_FIT_DEFAULT = ('caller_gap_rate', 'caller_gap_cm', 'caller_trunc_cm', 'caller_ibd2_loss',
-                      'caller_count_od', 'ibd2_zero_sd')
+                      'caller_count_od', 'caller_shape', 'ibd2_zero_sd')
 
 
 @dataclass

@@ -75,6 +75,10 @@ METHODS = {
     'snipar': ('snipar', ('pairs',)),
     'snipar_rel': ('snipar_rel', ('pairs',)),
     'best': ('best', ('pairs',)),
+    # snipar and snipar_rel with the true haplotypes as phased input (the design's level 2, as
+    # transmission reads exact segments)
+    'snipar_ph': ('snipar', ('pairs', 'phased')),
+    'snipar_rel_ph': ('snipar_rel', ('pairs', 'phased')),
     'tm': ('transmission', ('segs',), dict(switch_per_cm=0.0)),
     'tm_tilt': ('transmission', ('segs',), dict(switch_per_cm=0.0, tilt=True)),
     'tm_unph': ('transmission', ('segs',), dict(labels='unphased')),
@@ -494,6 +498,8 @@ def stage_run(a):
               n_threads=a.threads, targets=rows, neff=True)
     if 'pairs' in needs:
         kw['ibd'] = prep['pairs']
+    if 'phased' in needs:
+        kw['phased'] = prep['haps']
     if 'segs' in needs:
         kw['ibd'] = prep['segs']
         kw['phased'] = prep['haps']
@@ -697,6 +703,51 @@ def load_runs(work):
     return merged
 
 
+WIN_BINS = (1, 3, 6, 10, 15, 25, 10 ** 6)
+
+
+def stage_b_by_size(prep, traces, pop, seed, lab):
+    """Stage-B seconds per couple and per couple-chromosome by the size of the couple's
+    window (genotyped people at the degree cap 3), with the share of chromosomes on the
+    lumped chain, at the fallback cap and failed (a TM-7 input)."""
+    from falconer.fam_impute.transmission import couple_window
+    fam = _fam(prep)
+    cpl, sec, chain, deg, status = [], [], [], [], []
+    for tr in traces:
+        cpl += list(tr['couple'])
+        sec += list(tr['seconds'])
+        chain += list(tr['chain'])
+        deg += list(tr['degree'])
+        status += list(tr['status'])
+    cpl, sec = np.asarray(cpl), np.asarray(sec, float)
+    chain, deg, status = np.asarray(chain).astype(str), np.asarray(deg), np.asarray(status)
+    size = {}
+    for c in np.unique(cpl).tolist():
+        w = couple_window(fam, int(c), 3)
+        size[c] = 0 if w is None else int(np.asarray(w['genotyped']).sum())
+    ws = np.array([size[c] for c in cpl.tolist()])
+    b = np.digitize(ws, WIN_BINS) - 1
+    rows = []
+    for k in range(len(WIN_BINS) - 1):
+        sel = b == k
+        if not sel.any():
+            continue
+        u, inv = np.unique(cpl[sel], return_inverse=True)
+        per_c = np.bincount(inv, weights=sec[sel])
+        rows.append(dict(pop=pop, seed=seed, method=lab, scope='stageb_by_window',
+                         cls='%d-%d' % (WIN_BINS[k], WIN_BINS[k + 1] - 1), n=int(u.size),
+                         sec_couple_mean=float(per_c.mean()),
+                         sec_couple_median=float(np.median(per_c)),
+                         sec_couple_p90=float(np.quantile(per_c, 0.9)),
+                         sec_couple_max=float(per_c.max()),
+                         sec_chrom_mean=float(sec[sel].mean()),
+                         share_lumped=float((chain[sel] == 'lumped').mean()),
+                         share_cap2=float((deg[sel] < 3).mean()),
+                         share_failed=float((status[sel] != 'ok').mean()),
+                         sec_total=float(sec[sel].sum())))
+    return rows
+
+
 def stage_report(a):
     works = a.work.split(',')
     out_rows = []
@@ -768,6 +819,8 @@ def stage_report(a):
             nfam = np.unique(prep['couple'][r['rows']]).size
             row['n_couples'] = int(nfam)
             row['cpu_per_couple'] = c['cpu'] / max(nfam, 1)
+            if r['stage_b']:
+                out_rows.extend(stage_b_by_size(prep, r['stage_b'], pop, seed, lab))
             secs = []
             for tr in r['stage_b']:
                 if isinstance(tr, dict) and 'seconds' in tr:
@@ -821,6 +874,13 @@ def summary(df, out, min_n=20):
                 w = w[w['n'] >= min_n]
                 lines.append('\n### %s, %s probands: %s\n' % (pop, scope, val))
                 lines.append(_md(w))
+        sb = df[(df['pop'] == pop) & (df.scope == 'stageb_by_window')]
+        if not sb.empty:
+            cols = ['method', 'cls', 'n', 'sec_couple_mean', 'sec_couple_median', 'sec_couple_p90',
+                    'sec_couple_max', 'sec_chrom_mean', 'share_lumped', 'share_cap2',
+                    'share_failed']
+            lines.append('\n### %s: stage B by window size (genotyped people at cap 3)\n' % pop)
+            lines.append(_md(sb[cols], index=False, fmt='%.2f'))
         c = df[(df['pop'] == pop) & (df.scope == 'cost')]
         if not c.empty:
             cols = [x for x in ('method', 'n', 'n_couples', 'cpu', 'cpu_per_couple', 'peak_rss_gb',

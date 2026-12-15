@@ -96,6 +96,7 @@ it renormalizes over the members called at each SNP.
 | `snipar` | [snipar.md](snipar.md) | genotyped sibs and/or one parent, with IBD | Mendelian transmission, HWE at the pooled frequency |
 | `snipar_pc` | [snipar_pc.md](snipar_pc.md) | as snipar | as snipar, with ancestry-specific frequencies |
 | `snipar_rel` | [snipar_rel.md](snipar_rel.md) | as snipar, plus the latent parents' other genotyped relatives | snipar's likelihood; a tempered Gaussian (kinship-model) prior from the relatives |
+| `transmission` | [transmission.md](transmission.md) | every genotyped relative within the degree cap, with haplotype-level IBD segments along the genome | Mendelian transmission with recombination (Haldane), a known pedigree, HWE at the pooled frequency, segments taken as given |
 | `best` | [best.md](best.md) | per SNP and allele: the children (snipar_rel), relatives, frequencies | those of the method that served it |
 | `best_proband` | [best.md](best.md) | the first method that covers each proband (snipar in snipar_rel's slot) | those of the method that served it |
 

@@ -1,4 +1,177 @@
-# Transmission stage B: decisions that must not depend on the CPU
+# transmission: parental imputation from transmission states
+
+`transmission` imputes the latent parents of a genotyped proband from every genotyped relative
+of the couple within a degree cap, using where along the genome each relative shares which
+allele by descent. It is the generalized snipar (design `notes/fam_impute/descent_design.md`,
+D-0076): with no relatives it is snipar, cell by cell; with the IBD of the children only and no
+linkage it is `snipar_rel` with the exact Mendelian prior; with the true IBD partition it is the
+exact posterior of the multipoint model. The name comes from the transmission states of the
+relative-covariance writeup.
+
+Notation is that of [overview.md](overview.md).
+
+## The model in one paragraph
+
+For every meiosis of a couple's window and every position, a **transmission state** says which
+of the parent's two alleles was passed on; along the genome each state is a two-state Markov
+chain on the map of the transmitting parent's sex (Lander-Green). The genotypes depend on the
+states only through who shares which allele by descent among the genotyped people, which is what
+IBD segments report. So the problem splits:
+
+1. **Stage B, tracing** (`transmission/_trace.py`, `_chain.py`): a hidden Markov model over the
+   transmission states whose observations are the segments, not the SNPs. It returns, for each
+   stretch of genome, the posterior weights of the **copy configurations**: which alleles of the
+   genotyped people and of the parents are copies of the same founder allele.
+2. **Stage C, readout** (`transmission/_readout.py`): per SNP, the founder-allele graph of each
+   configuration (one node per founder allele with prior $f$, one edge per genotyped person
+   carrying her call) is summed out in closed form; the configurations are mixed with weights
+   $w_c\,\Pr(g\mid c)$.
+
+Stage B runs on the crossover scale (a few hundred events per family and genome) and is done
+once per couple; stage C costs about what the Mendelian prior of `snipar_rel` costs, per couple
+and SNP.
+
+## Using it
+
+```python
+from falconer.fam_impute import impute
+res = impute(geno, fam, 'transmission', ibd=segments, chrom=chrom, cm=cm, phased=haps)
+```
+
+- `fam` is a pedigree (`FamilyGraph`); for simulations the true one.
+- `ibd` holds **haplotype-level segments in cM**: a `SegmentIndex`, or a table with `id1`, `id2`
+  (or `row1`, `row2`), `hap1`, `hap2`, `chrom`, `start_cm`, `end_cm`. Ids are genotype rows by
+  default (an MZ group's smallest row), or the graph's labels with `segment_ids='labels'`.
+  Chromosome names must match `chrom` (as strings). For simulations: popstatgensim's exact
+  segments (`ibd_segments_among`, with global indices mapped to genotype rows).
+- `cm` (sex-averaged cM from the chromosome's start, per SNP of geno) places the SNPs on the
+  map. The chain's map is sex-averaged from `cm` unless a `SexMaps` is given
+  (`Transmission('transmission', maps=SexMaps.from_genome_map(gm))`), which is what makes the
+  parents' sides and an unoriented couple's orientation identifiable.
+- `phased` ((n_rows, m, 2), in the haplotype order of `hap1`/`hap2`) is used by the phased
+  readout; without it labeled people are read from their unphased calls.
+
+Called segments go through the same path with stage B's options (below): the soft model
+(`opts=ChainOptions(soft=SoftModel(...))`, lazy U by default, D-0156), the piece mask rule for the
+artifact mask (D-0164: `masked_regions` with `mask_rule='piece'`, its threshold from the soft
+model's `min_cm` or `mask_min_piece_cm`; `mask_calls` on the call table first), and
+`called` for window members without calls.
+
+### Parameters
+
+| parameter | default | meaning |
+|---|---|---|
+| `degree` | 3 | the window's degree cap, counted from the couple's children (D-0079) |
+| `fallback_degree` | 2 | cap for chromosomes over the chain's limits (`none`: no fallback) |
+| `fallback_scope` | `chromosome` | redo only the chromosomes over the limit (D-0086), or the whole couple |
+| `lumped` | true | run the chain over copy configurations before falling back (TM-2b, D-0106) |
+| `labels` | `phased` | stage B reads the segments phased (D-0159) or `unphased` |
+| `switch_per_cm` | 0.033 | label-switch rate of the phased reading (the J-3 census's; 0 for exact segments with perfect phase) |
+| `error` | 1e-3 | per-call genotyping-error rate of the readout (D-0076 item 7); 0 gives snipar's cells |
+| `site_error` | 0 | per-site phase error of labeled people in the readout |
+| `min_weight` | 1e-9 | configurations below it are left out of the map (mass in the diagnostics) |
+| `per_allele` | false | `true`: the four parental alleles per proband; `var`: and their variances |
+| `origin` | false | the parent-of-origin table of labeled probands |
+| `nodes` | none | `all` or graph nodes: other latent people of the windows (`NodeImputeResult`) |
+| `pcov` | true | per-target posterior variance (SNP average), which gives `tau2`, `theta`, `theta_perp` |
+| `tilt` | false | the kinship tilt of the relatives the chain does not trace (TM-4b; below) |
+| `tilt_kappa` | 1.0 | its tempering (`KAPPA_TILT`, provisional) |
+| `tilt_max_relatives` | 200 | at most this many tilt relatives per couple, the closest kept |
+| `mask_rule`, `mask_min_piece_cm` | `piece`, none | treatment of calls reaching into `masked_regions` (D-0164; `midpoint`, `clip`) |
+| objects | | `maps`, `segments`, `called`, `opts` (`ChainOptions`), `masked_regions`, `unoriented` (couple indices), `pedigrees` (not built) |
+
+## Coverage
+
+A proband is covered when both parents are nodes of the graph and at least one is latent: every
+configuration snipar and `snipar_rel` cover, and also lone children (decision 6; whether `best`
+hands them over follows TM-5's numbers). The run must give segments (`ibd`, run token `ibd`):
+without them the method is unusable and a cascade skips it. A proband without a known couple
+(no pedigree) is not covered and goes to the cascade's next method; in `best` that is
+`snipar_rel`, whose Gaussian prior is the design's fallback where only moment tables exist
+(design section 5).
+
+## Outputs
+
+One target per couple (`target_ids` `c<couple>`), shared by full sibs, as for snipar.
+
+| output | content |
+|---|---|
+| `par_sum`, `target_mother`, `target_father` | posterior mean of the parental sum and the two margins (`per_parent=True`); a genotyped parent's margin is her call |
+| `pcov`, `tau2`, `theta`, `theta_perp` | each target's per-cell posterior variance of the mean parent, averaged over SNPs, in $\sigma^2$ units: the same accumulator and scale as snipar (`Snipar._pcov_add`), so `rdr_args()` and the RDR filter (`min_theta_perp`, D-0137) treat it as snipar |
+| `gv_var` | per-cell error variance of genetic values, as snipar |
+| `alleles` | `mother_transmitted`, `mother_untransmitted`, `father_transmitted`, `father_untransmitted`, $(n_o,m)$: P(the allele is A1), relative to the row's proband; each parent's two sum to her margin, the two transmitted ones to the proband's call (exactly with `error=0`) |
+| `allele_var` | the same keys, $p(1-p)$ |
+| `origin` | per labeled proband and stage-B site: chromosome, position, the site's interval, the cap traced, and P(haplotype 1 is maternal) |
+| `couple_orientation` | with sex-specific maps, per target, P(the slot labeled mother is the mother): 1 for oriented couples; for couples passed as `unoriented`, the per-chromosome posteriors combined as a sum of log odds |
+| `nodes` | a `NodeImputeResult` of the other latent people asked for: dosage, `tau2` and `theta` (SNP average of the variance over $\sigma^2$), the per-cell variance in `options['variance']` |
+| `transmission` | stage B's `CoupleTrace` per couple (the transmission map: `tables()`, `gaps()`) |
+
+`diagnostics['transmission']` keeps every estimated component: per couple and chromosome the
+cap traced, status, chain (exact or lumped), the limit reached, log $Z_H$, the pruned mass and
+the dropped configuration mass (`traces`); counts of chromosomes at the fallback cap, on the
+lumped chain and without a map; and per SNP cell where the value came from (`cells`: chain,
+fallback window, nuclear family, NaN, impossible).
+
+## The kinship tilt (TM-4b)
+
+The chain traces the genotyped people of the couple's window (tier 1). With `tilt=true` the other
+genotyped relatives of the couple's pedigree component (tier 3: beyond the degree cap, and not
+descendants of the couple's children) enter stage C through a single-locus Gaussian message on
+the couple's genotypes: their likelihood of $(G_M,G_F)$ given the people the readout already
+conditions on (a genotyped parent and the window's genotyped people), under expected kinship,
+multiplied into every configuration's founder-allele graph (`read_configs(..., parent_tilt=)`).
+Alleles the children reveal stay pinned; the alleles the chain leaves unobserved move away from
+the frequency. With nothing traced it is `snipar_rel`'s relatives-only prior. The source is the
+module docstring of `transmission/_tilt.py`.
+
+- One message per couple and window cap used by a traced chromosome (`tier3_relatives`,
+  `TiltInput.from_kinship` on the pedigree, `kinship_tilt`), built in `prepare`.
+- `tilt_max_relatives` (default 200, as `snipar_rel`'s `max_relatives`) bounds the message's
+  solve in dense cohorts: the relatives with the highest kinship to the couple are kept.
+- SNPs read by a fallback (no map) get no tilt: those readouts keep their own prior.
+- The tilt uses the pooled frequency (no PC mean yet).
+- $\kappa$ = `tilt_kappa`, default `KAPPA_TILT` = 1, provisional: the user sets the default after
+  TM-5's numbers. `diagnostics['transmission']['tilt']` keeps per couple and cap the number of
+  relatives, the conditioning set's size, the tilted sides, $R^2$ with and without the window
+  (`r2`, `r2_rel`) and $\kappa$; `result.transmission['tilts']` holds the `KinshipTilt` objects
+  (weights, covariances, the likelihood precision).
+
+## Fallbacks
+
+Per couple and chromosome:
+
+1. the exact chain at cap `degree`; over a limit (live states or search steps), the lumped
+   chain; over its limit too, cap `fallback_degree` (per chromosome by default);
+2. a chromosome still without a map, and the SNPs of a traced chromosome no interval covers
+   (spans the chain dropped as impossible, a chromosome's ends): the **single-locus readout** of
+   the couple's window at `fallback_degree`, with only the children's pairs constrained by their
+   IBD count at the SNP. That is `snipar_rel` with the exact Mendelian prior (design 2.4); the
+   tests check it against `snipar_rel:prior=mendelian` end to end;
+3. when that enumeration is over its limit, the same on the nuclear family alone: snipar;
+4. a cell nothing could read stays NaN, and a cascade's next method fills it (`fill_nan`).
+
+**Pedigree uncertainty** (design 5) is not built: `_candidates` is the hook. With pedImpute's
+candidates each couple would be traced under each distinct local subpedigree with the summed
+weight and stage C's moments mixed over them.
+
+## Checks
+
+`tests/api/test_fam_impute_transmission.py` (a small Haldane simulator with exact segments):
+
+- equal to snipar (the fork's core with true IBD states) at every cell on sibships of two and
+  three and one-parent families of one and two children: largest difference 2.4e-7 (float32),
+  and `tau2`, `theta_perp` identical to snipar's realized values;
+- the forced fallback equal to `snipar_rel:prior=mendelian` (no difference);
+- identical imputations across block sizes and thread counts (`tau2` to 1e-12: block sums);
+- per-allele identities, origin probabilities, calibration of other latent people and of the
+  parental sum, coverage, cascades, `rdr_args`, errors.
+
+Stage B and stage C have their own tests (`test_transmission_*.py`): equality with brute force,
+with snipar cell by cell at the three data levels (TM-3), and the CPU-independence rules below.
+
+## Stage B: implementation notes
+
+### Decisions that must not depend on the CPU
 
 The `transmission` method's stage B (`falconer/fam_impute/transmission/_chain.py`, `_lumped.py`)
 runs a chain over transmission states and prunes light states as it goes. Its floating-point
@@ -10,7 +183,7 @@ states survive, the discarded mass, the step counts, and, near a limit, the outc
 lists the decisions and the rule that makes them CPU-independent. Stage B's C kernels (below)
 make none of these decisions, so the rule stays in one place, the Python chain.
 
-## Reading called segments: phased by default (D-0159)
+### Reading called segments: phased by default (D-0159)
 
 Stage B reads called segments **phased** unless told otherwise. With `labels=None` (or
 `'phased'`), `trace_window`, `trace_pedigree` and `trace_couple` label every genotyped person
@@ -38,7 +211,7 @@ the J-3b follow-up found that the cost of the phased level comes from independen
 1% worse and better in dense pedigrees. A stress test with realistic phasing (rephased with a
 phasing tool, then called) is parked. Tests and benches name their reading explicitly.
 
-## Window members without IBD calls (`called`)
+### Window members without IBD calls (`called`)
 
 The IBD calls may cover fewer people than the pedigree does. The real UK Biobank 2 cM calls
 cover a set closed under KING degree 0-3 and IBDkin degree 3 or closer, but a couple's window
@@ -85,7 +258,7 @@ and the truncation, miss and false-segment weights all depend on it, so mixing 2
 pairs in one chain needs a per-pair minimum length. That is a moderate change to `_soft.py`,
 and the 4 cM pairs' call model (start values from the J-3 census at 4 cM) is a choice to make.
 
-## Where floating point decides something
+### Where floating point decides something
 
 | site | decision | robust? |
 |---|---|---|
@@ -101,7 +274,7 @@ Everything else that decides (the searches, the step counting, the choice of roo
 of its compatible set) works on integers and bit patterns, so it is the same on every CPU once
 the live sets are.
 
-## The pruning rule
+### The pruning rule
 
 Pruning sorts the normalized weights $a$ of the live states from light to heavy and drops the
 lightest states whose cumulative weight is at most `prune` (default 1e-6). The pedigree's
@@ -136,7 +309,7 @@ heaviest under the same tolerance, it takes the first in class order.
 to noise can survive on one CPU only. It is a test setting.
 
 
-## The measurements
+### The measurements
 
 Traces of every pruning decision on the eleven phase-B benches (853 windows, 38,908 pruning
 decisions), run with falconer's Python on a Xeon 8468 node and on a Xeon E5-2683 v4 node:
@@ -154,7 +327,7 @@ decisions), run with falconer's Python on a Xeon 8468 node and on a Xeon E5-2683
   different step counts), all from those decisions: no outcome changes, log Z moves by at most
   9e-6 (median 6e-12), about the pruned mass, and the orientation posteriors do not move.
 
-## The C kernels
+### The C kernels
 
 Stage B's inner loops run in C when falconer's kernels are built (`fam_impute/_transmission.c`,
 bound by `transmission/_kernel.py`, D-0121): the memoized search (`StateSpace.start`), the
@@ -171,7 +344,7 @@ therefore the same posteriors and log Z. The Python methods are the reference; `
 them when the kernel cannot be built. The tests run every transmission test on both paths
 (`tests/api/conftest.py`) and compare the paths directly (`test_transmission_kernel.py`).
 
-## Soft evidence for called segments (J-3)
+### Soft evidence for called segments (J-3)
 
 With `ChainOptions(soft=SoftModel(...))` the chain runs on edited observations
 (`transmission/_soft.py`; design `notes/fam_impute/J3_soft_evidence_design.md`): a live entry is
@@ -239,7 +412,7 @@ assumed call models with the design's first values (`ASSUMED` there) and its mea
 segments (the census found none at 4 cM in the simulation), and 'truem', 'truem2' read exact
 segments with the 4 cM and 2 cM models (the ceilings of the arms).
 
-## Masked regions (J-3c)
+### Masked regions (J-3c)
 
 On real data most of the 4 cM calls fall in a few percent of the genetic length (around
 centromeres and gaps of the map). Design `J3_soft_evidence_design.md` section 11 makes those

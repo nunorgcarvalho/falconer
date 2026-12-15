@@ -1,0 +1,778 @@
+r"""`transmission`: parental imputation from transmission states, the generalized snipar (design
+notes/fam_impute/descent_design.md; explainer fam_impute/methods/transmission.md; D-0076).
+
+Per couple with a latent member and a genotyped child, stage B (`transmission.trace_couple`)
+traces the couple's window (degree cap `degree`, default 3) chromosome by chromosome over the
+IBD segments, and stage C (`transmission.read_configs`) reads the parents' alleles out SNP by
+SNP from the genotypes.  Stage B runs once, in `prepare`; stage C runs on every block.
+
+Coverage (per proband, from the family graph): both parents are nodes of the graph and at least
+one is latent.  That is every family configuration snipar and snipar_rel cover, plus lone
+children (decision 6).  A proband without a known couple (no pedigree) is not covered: in a
+cascade the next method takes it (`best`: snipar_rel with its Gaussian prior, design 5).
+
+Run inputs (`impute(...)` keywords):
+  ibd     the IBD segments, haplotype-level, in cM: a `SegmentIndex`, or a table (dict or
+          DataFrame) with id1, id2 (or row1, row2), hap1, hap2, chrom, start_cm, end_cm.  Ids are
+          genotype rows (an MZ group's smallest row; `segment_ids='rows'`, the default) or the
+          graph's labels (`segment_ids='labels'`).  Chromosome names are those of `chrom`
+          (as strings).  For simulations: the simulator's exact segments
+          (popstatgensim `ibd_segments_among`); called segments go through the same path, with
+          the stage-B options of the transmission explainer (`opts=ChainOptions(soft=...)`,
+          `masked_regions`, `called`)
+  chrom, cm   per SNP of geno: chromosome label and sex-averaged cM from the chromosome's start
+          (the SNPs' positions for stage C, and the map when `maps` is not given)
+  phased  (n_rows, m, 2) haplotypes in the haplotype order of the segments' hap1/hap2, for the
+          phased readout; without it the readout uses unphased calls
+
+Parameters (`transmission:degree=3,labels=unphased,error=0`; objects through
+`Transmission('transmission', maps=..., ...)`):
+  degree, fallback_degree, fallback_scope, lumped   stage B's window and fallback
+                (`trace_couple`; defaults 3, 2, 'chromosome', True)
+  labels        'phased' (default, D-0159) or 'unphased': how stage B reads the segments
+  switch_per_cm label-switch rate per cM of the phased reading (default `SWITCH_PER_CM`, the
+                J-3 caller census's; 0 for exact segments with perfect phase)
+  error         per-call genotyping-error rate of the readout (default `ERROR_RATE`; 0 gives
+                snipar's cells, NaN where impossible)
+  site_error    per-site phase error eta of labeled people in the readout (default 0)
+  min_weight    configurations below this weight are left out of the map (default 1e-9)
+  per_allele    False (default), True (the four parental alleles relative to each proband:
+                `result.alleles`), or 'var' (also their variances: `result.allele_var`)
+  origin        True: the parent-of-origin table of each labeled proband (`result.origin`)
+  nodes         None (default), 'all', or graph node indices: other latent people of the
+                windows imputed too (`result.nodes`, a `NodeImputeResult`)
+  pcov          each target's posterior variance in the result's `pcov` (default True; the
+                SNP average of the per-cell variance, on snipar's scale)
+  tilt          the kinship tilt of the relatives the chain does not trace (TM-4b,
+                `transmission._tilt`): per couple and window cap, the genotyped relatives of the
+                couple's pedigree component outside the window (`tier3_relatives`, at most
+                `tilt_max_relatives`, default 200, the closest kept), conditioned on the
+                window's genotyped people, multiplied into the readout of traced SNPs.  Default
+                False (the default is the user's to set after TM-5); the fallback readouts keep
+                their own prior; pooled frequencies only
+  tilt_kappa    its tempering (default `KAPPA_TILT`, provisional)
+  mask_rule, mask_min_piece_cm  how calls reaching into `masked_regions` are treated
+                (D-0164: 'piece' by default, its threshold from `opts.soft.min_cm` unless given;
+                'midpoint', 'clip'); clip the call table with `mask_calls` before building it
+  objects:      maps (`SexMaps`; default sex-averaged from chrom and cm), segments (instead of
+                ibd), called (ids with IBD calls), opts (`ChainOptions`), masked_regions,
+                unoriented (couple indices whose orientation is unknown), pedigrees (the
+                pedImpute mixture: not built yet, see `_candidates`)
+
+Fallbacks, per couple and chromosome (counts in `diagnostics['transmission']`):
+  * stage B: the exact chain at cap `degree`; over a limit, the lumped chain (TM-2b); over its
+    limit too, cap `fallback_degree` (per chromosome by default, D-0086);
+  * a chromosome still without a map ('failed'), and the SNPs of a traced chromosome that no
+    interval covers (spans dropped as impossible, the chromosome's ends): the single-locus
+    readout on the couple's window at `fallback_degree` with only the children's IBD
+    constrained, which is `snipar_rel` with the exact Mendelian prior (design 2.4,
+    `single_locus_weights`); when that enumeration is over its limit, the same on the nuclear
+    family alone, which is snipar;
+  * a cell no fallback could read stays NaN (`fill_nan`: a cascade's next method fills it).
+
+Outputs (design 6.2): `par_sum`, `target_mother` / `target_father` (per_parent), `pcov`, and
+from it `tau2`, `theta`, `theta_perp` (engine) and `gv_var`; on request the per-allele arrays,
+the origin table, `couple_orientation` (with sex-specific maps) and the `NodeImputeResult` of
+other latent people, set on the result by `finish`.  `diagnostics['transmission']['traces']`
+keeps stage B's per couple and chromosome figures (status, cap, chain, log Z, discarded mass);
+`plan.state.traces` (and `result.transmission['traces']`) the `CoupleTrace` objects themselves.
+"""
+import numpy as np
+
+from .._registry import Coverage, Method, register  # noqa: F401
+from .snipar import Snipar, _bool
+
+_FALLBACK_MAX_STATES = 200000
+_FALLBACK_MAX_STEPS = 5_000_000
+
+
+def _obj(s):
+    raise ValueError('this parameter takes an object, not a string: build the method as '
+                     "Transmission('transmission', name=object) and pass it as `method`")
+
+
+def _opt_int(s):
+    v = str(s).strip().lower()
+    return None if v in ('none', 'null', '') else int(v)
+
+
+def _choice(*opts):
+    def conv(s):
+        v = str(s).strip().lower()
+        if v not in opts:
+            raise ValueError('expected one of %s, got %r' % (', '.join(opts), s))
+        return v
+    return conv
+
+
+def _per_allele(s):
+    v = str(s).strip().lower()
+    if v == 'var':
+        return 'var'
+    return _bool(v)
+
+
+def _nodes(s):
+    v = str(s).strip().lower()
+    if v in ('none', ''):
+        return None
+    if v == 'all':
+        return 'all'
+    raise ValueError("nodes takes 'all', 'none', or graph node indices (an object)")
+
+
+def _candidates(ctx, pedigrees):
+    """The candidate pedigrees of the run with their weights: [(FamilyGraph, weight)].
+
+    The hook for pedImpute's mixture (design 5; TM-4 leaves it unbuilt): with candidates, each
+    couple would be traced under each distinct local subpedigree (deduplicated by the window it
+    sees, with the summed weight) and stage C's moments mixed over them (mean: weighted mean;
+    variance: weighted variance plus the between-candidate spread).  Today: the run's graph."""
+    if pedigrees is not None:
+        raise NotImplementedError('transmission: a mixture over candidate pedigrees is not built '
+                                  'yet (design 5); pass the pedigree as `fam`')
+    return [(ctx.fam, 1.0)]
+
+
+class _State:
+    pass
+
+
+def _segment_index(ibd, fam, rows_ids):
+    """A `SegmentIndex` from the run's `ibd` (module notes)."""
+    from ...ped_impute.segments import SegmentIndex
+    if isinstance(ibd, SegmentIndex):
+        return ibd
+    if isinstance(ibd, str):
+        raise ValueError("transmission needs IBD segments (a SegmentIndex or a table); "
+                         "ibd='infer' is snipar's")
+    cols = list(ibd.columns) if hasattr(ibd, 'columns') else list(ibd.keys()) \
+        if isinstance(ibd, dict) else None
+    if cols is None:
+        raise ValueError('transmission: ibd must be a SegmentIndex or a table with id1, id2 '
+                         '(or row1, row2), hap1, hap2, chrom, start_cm, end_cm')
+
+    def col(k):
+        x = ibd[k]
+        return x.to_numpy() if hasattr(x, 'to_numpy') else np.asarray(x)
+    if 'start_cm' not in cols or 'end_cm' not in cols:
+        raise ValueError('transmission reads segments in cM (start_cm, end_cm); a snipar IBD '
+                         'state table in bp is not enough')
+    tab = {k: col(k) for k in ('chrom', 'start_cm', 'end_cm', 'hap1', 'hap2') if k in cols}
+    if 'row1' in cols:
+        tab['id1'] = col('row1').astype(np.int64).astype(str)
+        tab['id2'] = col('row2').astype(np.int64).astype(str)
+    else:
+        tab['id1'], tab['id2'] = col('id1'), col('id2')
+    tab['chrom'] = np.asarray(tab['chrom']).astype(str)
+    return SegmentIndex(tab)
+
+
+def _maps_from_run(ctx, names, segs):
+    """Sex-averaged `SexMaps` from the run's chrom and cm (lengths: the last SNP or segment
+    end on each chromosome)."""
+    from ..transmission import SexMaps
+    if ctx.cm is None:
+        raise ValueError('transmission needs a genetic map: cm= (cM per SNP) or the maps '
+                         'parameter (a SexMaps)')
+    cm = np.asarray(ctx.cm, dtype=np.float64)
+    lab = (np.full(cm.size, names[0]) if ctx.chrom is None
+           else np.asarray(ctx.chrom).astype(str))
+    ci = np.array([names.index(x) for x in lab.tolist()], np.int64)
+    L = np.array([cm[ci == c].max() if (ci == c).any() else 0.0 for c in range(len(names))])
+    for c, nm in enumerate(names):
+        k = np.flatnonzero(segs.chroms == nm)
+        if k.size:
+            L[c] = max(L[c], float(segs._e[segs._c == k[0]].max(initial=0.0)))
+    L = L + 1e-6
+    return SexMaps.from_arrays(ci, cm, L, names=names)
+
+
+@register('transmission')
+class Transmission(Method):
+    kind = 'block'
+    fill_nan = True                 # cells no fallback could read stay NaN for a cascade
+    requires = frozenset({'ibd'})
+    targets = frozenset({'par_sum', 'parents', 'nodes'})
+    params = {'degree': (int, 3), 'fallback_degree': (_opt_int, 2),
+              'fallback_scope': (_choice('chromosome', 'couple'), 'chromosome'),
+              'lumped': (_bool, True), 'labels': (_choice('phased', 'unphased'), 'phased'),
+              'switch_per_cm': (float, None), 'error': (float, None),
+              'site_error': (float, 0.0), 'min_weight': (float, 1e-9),
+              'per_allele': (_per_allele, False), 'origin': (_bool, False),
+              'nodes': (_nodes, None), 'pcov': (_bool, True), 'tilt': (_bool, False),
+              'tilt_kappa': (float, None), 'tilt_max_relatives': (_opt_int, 200),
+              'segment_ids': (_choice('rows', 'labels'), 'rows'),
+              'maps': (_obj, None), 'segments': (_obj, None), 'called': (_obj, None),
+              'opts': (_obj, None), 'masked_regions': (_obj, None),
+              'mask_rule': (_choice('piece', 'midpoint', 'clip'), 'piece'),
+              'mask_min_piece_cm': (float, None), 'unoriented': (_obj, None),
+              'pedigrees': (_obj, None)}
+    _v_freq32 = False               # the readout's frequencies are float64 (`Snipar._pcov_add`)
+
+    # ---- coverage ------------------------------------------------------------------------
+
+    def covers(self, fam, probands):
+        """Both parents in the graph, at least one latent (module notes)."""
+        pp = fam.parents_of(np.asarray(probands, dtype=np.int64))
+        trio = (pp.status[:, 0] == 0) & (pp.status[:, 1] == 0)
+        return (pp.couple >= 0) & ~trio
+
+    # ---- the plan ------------------------------------------------------------------------
+
+    def prepare(self, ctx):
+        import time
+        from .._plan import BlockPlan
+        from ..transmission import trace_couple, LabelModel, SWITCH_PER_CM, couple_window
+        from ..transmission import ERROR_RATE
+        opt = self.options
+        fam, probands = ctx.fam, ctx.probands
+        _candidates(ctx, opt['pedigrees'])
+        if probands.size and not np.all(self.covers(fam, probands)):
+            raise ValueError('transmission needs probands that covers() selects (both parents '
+                             'in the graph, one latent at least); use a cascade for the rest')
+        if probands.size and ctx.ibd is None and opt['segments'] is None:
+            raise ValueError('transmission needs IBD segments: ibd= (a SegmentIndex or a table '
+                             'in cM)')
+        pp = fam.parents_of(probands)
+        cpl = fam.couples()
+        ucouple, target = np.unique(pp.couple, return_inverse=True)
+        target = target.ravel().astype(np.int64)
+        T = int(ucouple.size)
+        # person ids of the graph's nodes: genotype rows (or the labels), '~n<node>' if latent
+        gen = np.asarray(fam.genotyped, bool)
+        if opt['segment_ids'] == 'labels':
+            if fam.labels is None:
+                raise ValueError("segment_ids='labels' needs a FamilyGraph with labels")
+            ids = np.asarray(fam.labels).astype(str)
+        else:
+            ids = np.array([str(int(fam.row[v])) if gen[v] else '~n%d' % v
+                            for v in range(fam.n_nodes)], dtype=object).astype(str)
+        st = _State()
+        st.ids = ids
+        st.segs = _segment_index(opt['segments'] if opt['segments'] is not None else ctx.ibd,
+                                 fam, ids)
+        # chromosome names: the run's labels (as strings), else the segments' one chromosome
+        if ctx.chrom is not None:
+            lab = np.asarray(ctx.chrom).astype(str)
+            names = list(dict.fromkeys(lab[np.asarray(ctx.sites)].tolist())) \
+                if ctx.sites is not None else list(dict.fromkeys(lab.tolist()))
+            names = list(dict.fromkeys(names + [x for x in dict.fromkeys(lab.tolist())]))
+        else:
+            names = [str(x) for x in st.segs.chroms.tolist()] or ['1']
+            if len(names) != 1:
+                raise ValueError('transmission: segments on several chromosomes need chrom=')
+        maps = opt['maps'] if opt['maps'] is not None else _maps_from_run(ctx, names, st.segs)
+        st.maps = maps
+        st.default_chrom = names[0]
+        sw = SWITCH_PER_CM if opt['switch_per_cm'] is None else float(opt['switch_per_cm'])
+        st.label_mode = opt['labels']
+        st.error = ERROR_RATE if opt['error'] is None else float(opt['error'])
+        # other latent people to impute
+        want = opt['nodes']
+        extra = None
+        if want is not None:
+            extra = (np.flatnonzero(~gen) if isinstance(want, str)
+                     else np.asarray(want, dtype=np.int64).ravel())
+        uo_couples = set() if opt['unoriented'] is None else \
+            set(int(c) for c in np.asarray(opt['unoriented']).ravel())
+        # stage B, couple by couple
+        traces, wins = [], []
+        t0 = time.time()
+        rec = {k: [] for k in ('target', 'couple', 'chrom', 'degree', 'status', 'chain', 'limit',
+                               'first_reason', 'log_z', 'discarded', 'dropped_mass',
+                               'n_skipped', 'n_sites', 'seconds')}
+        for t, c in enumerate(ucouple.tolist()):
+            M, F = int(cpl.mother[c]), int(cpl.father[c])
+            labels = 'unphased'
+            kw = dict(ids=ids, degree=int(opt['degree']),
+                      fallback_degree=opt['fallback_degree'],
+                      fallback_scope=opt['fallback_scope'], lumped=bool(opt['lumped']),
+                      called=opt['called'], min_weight=float(opt['min_weight']),
+                      extra_targets=extra)
+            if opt['opts'] is not None:
+                kw['opts'] = opt['opts']
+            if opt['masked_regions'] is not None:
+                kw['masked_regions'] = opt['masked_regions']
+                kw['mask_rule'] = opt['mask_rule']
+                kw['mask_min_piece_cm'] = opt['mask_min_piece_cm']
+            if c in uo_couples:
+                kw['unoriented'] = [(M, F)]
+            if st.label_mode == 'phased':
+                # every genotyped person of the graph labeled at rate sw (D-0159); only those of
+                # the window are used.  Without haplotype indices this raises (D-0159)
+                if getattr(st.segs, 'n', 0) and not st.segs.phased:
+                    raise ValueError('the default reading of segments is phased (D-0159), but '
+                                     'some segments have no haplotype indices; use '
+                                     'transmission:labels=unphased')
+                labels = LabelModel.preset('phased', [ids[v] for v in np.flatnonzero(gen)],
+                                           switch_per_cm=sw)
+            ct = trace_couple(fam, c, st.segs, maps, labels, **kw)
+            if ct is None:
+                raise RuntimeError('transmission: couple %d has no window' % c)
+            traces.append(ct)
+            w = {}
+            for d in {int(opt['degree'])} | ({int(opt['fallback_degree'])}
+                                             if opt['fallback_degree'] is not None else set()) \
+                    | {1}:
+                w[d] = couple_window(fam, c, d)
+            wins.append(w)
+            for ch, r in ct.chroms.items():
+                rec['target'].append(t)
+                rec['couple'].append(int(c))
+                rec['chrom'].append(str(ch))
+                rec['degree'].append(int(r.degree))
+                rec['status'].append(r.status)
+                rec['chain'].append(r.chain)
+                rec['limit'].append(r.limit)
+                rec['first_reason'].append(r.first_reason)
+                rec['log_z'].append(float(r.log_z))
+                rec['discarded'].append(float(r.discarded))
+                rec['dropped_mass'].append(float((r.diagnostics or {}).get('dropped_mass',
+                                                                           float('nan'))))
+                rec['n_skipped'].append(len(r.skipped or []))
+                rec['n_sites'].append(0 if r.pos is None else int(r.pos.size))
+                rec['seconds'].append(float(r.seconds))
+        st.traces, st.wins = traces, wins
+        # the kinship tilt of the relatives the chain does not trace (TM-4b), one per couple
+        # and window cap used by a traced chromosome
+        st.tilts = [dict() for _ in traces]
+        tilt_rec = {k: [] for k in ('target', 'couple', 'degree', 'n_relatives',
+                                    'n_conditioned', 'sides', 'r2', 'r2_rel', 'kappa')}
+        st.tilt_kappa = None
+        if opt['tilt']:
+            from ..transmission._tilt import (TiltInput, kinship_tilt, tier3_relatives,
+                                              KAPPA_TILT)
+            st.tilt_kappa = KAPPA_TILT if opt['tilt_kappa'] is None else float(opt['tilt_kappa'])
+            for t, (c, ct) in enumerate(zip(ucouple.tolist(), traces)):
+                M, F = int(cpl.mother[c]), int(cpl.father[c])
+                for d in sorted({int(r.degree) for r in ct.chroms.values() if r.status == 'ok'}):
+                    win = wins[t].get(d)
+                    if win is None:
+                        win = couple_window(fam, c, d)
+                        wins[t][d] = win
+                    wn = np.asarray(win['nodes'], np.int64)
+                    rel = tier3_relatives(fam, c, wn, max_relatives=opt['tilt_max_relatives'])
+                    trc = wn[np.asarray(win['genotyped'], bool)]
+                    inp = TiltInput.from_kinship(fam.kinship, M, F, rel,
+                                                 given=(bool(gen[M]), bool(gen[F])),
+                                                 traced=trc, ids=lambda v: str(ids[int(v)]))
+                    tl = kinship_tilt(inp, kappa=st.tilt_kappa)
+                    tl.relative_nodes = rel
+                    st.tilts[t][d] = tl
+                    tilt_rec['target'].append(t)
+                    tilt_rec['couple'].append(int(c))
+                    tilt_rec['degree'].append(d)
+                    tilt_rec['n_relatives'].append(int(rel.size))
+                    tilt_rec['n_conditioned'].append(int(tl.n_traced))
+                    tilt_rec['sides'].append(tl.sides.tolist())
+                    tilt_rec['r2'].append(np.asarray(tl.r2).tolist())
+                    tilt_rec['r2_rel'].append(np.asarray(tl.r2_rel).tolist())
+                    tilt_rec['kappa'].append(float(tl.kappa))
+        st.couples, st.n_targets = ucouple, T
+        st.fam_t = np.arange(T, dtype=np.int64)           # `Snipar._pcov_add`'s family map
+        st.mother_id = [str(ids[int(cpl.mother[c])]) for c in ucouple.tolist()]
+        st.father_id = [str(ids[int(cpl.father[c])]) for c in ucouple.tolist()]
+        st.latent_parents = [[str(ids[v]) for v in (int(cpl.mother[c]), int(cpl.father[c]))
+                              if not gen[v]] for c in ucouple.tolist()]
+        # genotyped children of each couple (all, probands or not) and the probands' ids
+        st.kids = []
+        for c in ucouple.tolist():
+            k = cpl.children_of(c)
+            st.kids.append([str(ids[v]) for v in k[gen[k]].tolist()])
+        st.proband_id = np.array([str(ids[int(v)]) for v in pp.node.tolist()], dtype=object)
+        # rows of the plan: every genotyped person of every window
+        allg = set()
+        for w in wins:
+            for win in w.values():
+                if win is not None:
+                    nd = np.asarray(win['nodes'])
+                    allg.update(nd[np.asarray(win['genotyped'], bool)].tolist())
+        for c in ucouple.tolist():
+            for v in (int(cpl.mother[c]), int(cpl.father[c])):
+                if gen[v]:
+                    allg.add(v)
+        for td in st.tilts:
+            for tl in td.values():
+                allg.update(int(v) for v in tl.relative_nodes.tolist())
+        gnodes = np.array(sorted(allg), dtype=np.int64)
+        rows = np.unique(np.asarray(fam.row[gnodes], dtype=np.int64)) if gnodes.size else \
+            np.zeros(0, np.int64)
+        st.rows = rows
+        st.row_of_id = {str(ids[v]): int(np.searchsorted(rows, fam.row[v]))
+                        for v in gnodes.tolist()}
+        st.target_nodes = {}                              # extra node id -> (node, target)
+        if extra is not None:
+            for t, ct in enumerate(traces):
+                for tid in ct.targets:
+                    if tid in st.latent_parents[t] or tid in st.target_nodes:
+                        continue
+                    st.target_nodes[tid] = (int(tid[2:]), t)
+        st.sites = ctx.sites
+        st.chrom = None if ctx.chrom is None else np.asarray(ctx.chrom).astype(str)
+        st.cm = None if ctx.cm is None else np.asarray(ctx.cm, dtype=np.float64)
+        st.phased = None
+        if ctx.phased is not None and st.label_mode == 'phased':
+            ph = ctx.phased
+            if np.ndim(ph) != 3 or np.shape(ph)[2] != 2:
+                raise ValueError('phased must have shape (n_rows, m, 2)')
+            st.phased = ph
+        m = 0 if ctx.sites is None else int(np.asarray(ctx.sites).size)
+        st.m = m
+        p = int(probands.size)
+        st.per_allele = opt['per_allele']
+        st.alleles = None
+        if st.per_allele and m:
+            st.alleles = {k: np.full((p, m), np.nan, dtype=np.float32)
+                          for k in ('mother_transmitted', 'mother_untransmitted',
+                                    'father_transmitted', 'father_untransmitted')}
+        st.proband_t = target
+        st.node_dosage = st.node_var = None
+        if st.target_nodes and m:
+            st.node_dosage = np.full((len(st.target_nodes), m), np.nan, dtype=np.float32)
+            st.node_var = np.full((len(st.target_nodes), m), np.nan, dtype=np.float32)
+        st.node_order = list(st.target_nodes)
+        st.fallback_cache = {}
+        st.counts = {'cells': 0, 'cells_chain': 0, 'cells_fallback_window': 0,
+                     'cells_fallback_nuclear': 0, 'cells_nan': 0, 'cells_impossible': 0,
+                     'fallback_window_over_limit': 0}
+        st.options = dict(opt)
+        st.fam = fam
+        st.freq = np.full(m, np.nan)                      # the readout's frequency per SNP
+        T_ok = np.array([sum(1 for r in ct.chroms.values() if r.status == 'ok')
+                         for ct in traces], dtype=np.int64)
+        n_fb = sum(ct.n_fallback for ct in traces)
+        n_lump = sum(ct.n_lumped for ct in traces)
+        n_fail = sum(1 for ct in traces for r in ct.chroms.values() if r.status != 'ok')
+        diag = {'n_couples': T, 'n_chroms': int(len(rec['chrom'])),
+                'n_chroms_ok': int(T_ok.sum()), 'n_chroms_fallback_cap': int(n_fb),
+                'n_chroms_lumped': int(n_lump), 'n_chroms_failed': int(n_fail),
+                'labels': st.label_mode, 'switch_per_cm': sw if st.label_mode == 'phased'
+                else None, 'error': st.error, 'degree': int(opt['degree']),
+                'fallback_degree': opt['fallback_degree'],
+                'fallback_scope': opt['fallback_scope'], 'lumped': bool(opt['lumped']),
+                'sex_specific_maps': bool(maps.sex_specific),
+                'log_z': [ct.log_z for ct in traces], 'stage_b_seconds': time.time() - t0,
+                'traces': rec, 'cells': st.counts,
+                'tilt': {'on': bool(opt['tilt']), 'kappa': st.tilt_kappa,
+                         'max_relatives': opt['tilt_max_relatives'], 'couples': tilt_rec}}
+        pcov_sums = None
+        if bool(opt['pcov']):
+            pcov_sums = {'v': np.zeros(T), 'nan': np.zeros(T, dtype=np.int64), 'n': 0,
+                         'd': np.zeros(T), 'mismatch': 0}
+        ctx.say('transmission: %d couples traced in %.1f s; chromosomes %d ok (%d at the '
+                'fallback cap, %d on the lumped chain), %d without a map'
+                % (T, diag['stage_b_seconds'], diag['n_chroms_ok'], n_fb, n_lump, n_fail))
+        return BlockPlan(key=self.label, rows=rows, n_targets=T, probands=probands,
+                         target=target, status=pp.status,
+                         target_ids=np.array(['c%d' % c for c in ucouple]), state=st,
+                         diagnostics=diag, halo=0, split_chrom=True, pcov_sums=pcov_sums)
+
+    # ---- the fallback readout ------------------------------------------------------------
+
+    def _ibd_codes(self, st, kid_ids, chrom, x):
+        """(b, n_kid_pairs) IBD counts (0, 1, 2) of the children's pairs at positions x (cM),
+        from the segments (overlapping segments on distinct haplotype pairs count twice)."""
+        segs = st.segs
+        k = np.flatnonzero(segs.chroms == chrom)
+        out = []
+        called = None if st.options['called'] is None else \
+            set(str(v) for v in st.options['called'])
+        for i in range(len(kid_ids)):
+            for j in range(i + 1, len(kid_ids)):
+                a, b = kid_ids[i], kid_ids[j]
+                if called is not None and (a not in called or b not in called):
+                    out.append(np.full(x.size, -1, np.int64))
+                    continue
+                ps = segs.pair(a, b)
+                cnt = np.zeros(x.size, np.int64)
+                if k.size:
+                    sel = ps.chrom == k[0]
+                    for s, e in zip(ps.start[sel].tolist(), ps.end[sel].tolist()):
+                        cnt += (x >= s) & (x < e)
+                out.append(np.minimum(cnt, 2))
+        return np.stack(out, 1) if out else np.zeros((x.size, 0), np.int64)
+
+    def _fallback_read(self, st, t, chrom, x, G_of, f, kw):
+        """The single-locus readout of couple t at positions x (module notes): a `Readout`, and
+        which window served it ('window' or 'nuclear'), or (None, None)."""
+        from ..transmission import compile_pedigree, single_locus_weights, read_configs
+        from ..transmission import LimitExceeded
+        fd = st.options['fallback_degree']
+        degs = ([int(fd)] if fd is not None else []) + [1]
+        for d in degs:
+            win = st.wins[t].get(d)
+            if win is None:
+                continue
+            key = (t, d)
+            ent = st.fallback_cache.get(key)
+            if ent is None:
+                tg = np.asarray(win['targets'], np.int64)
+                if st.target_nodes:
+                    # extra targets in this window
+                    loc = {int(v): i for i, v in enumerate(np.asarray(win['nodes']).tolist())}
+                    gen_w = np.asarray(win['genotyped'], bool)
+                    add = [loc[n] for n, _ in st.target_nodes.values()
+                           if n in loc and not gen_w[loc[n]]]
+                    tg = np.unique(np.r_[tg, np.asarray(add, np.int64)])
+                cp = compile_pedigree(win['mother'], win['father'], genotyped=win['genotyped'],
+                                      targets=tg, sex=win['sex'], orientation='exchangeable')
+                gid = [str(st.ids[int(v)]) for v in np.asarray(win['nodes']).tolist()]
+                obs = [gid[int(cp.nodes[v])] for v in cp.observed.tolist()]
+                pos = {o: i for i, o in enumerate(obs)}
+                kids = [k for k in st.kids[t] if k in pos]
+                kp = []
+                for i in range(len(kids)):
+                    for j in range(i + 1, len(kids)):
+                        a, b = sorted((pos[kids[i]], pos[kids[j]]))
+                        kp.append(cp.pair_index.index((a, b)))
+                ent = dict(cp=cp, gid=gid, obs=obs, kids=kids, kp=kp, ok=True, rows={})
+                st.fallback_cache[key] = ent
+            if not ent['ok']:
+                continue
+            cp = ent['cp']
+            kc = self._ibd_codes(st, ent['kids'], chrom, x)
+            codes = np.full((x.size, len(cp.pair_index)), -1, np.int64)
+            if ent['kp']:
+                codes[:, ent['kp']] = kc
+            urow, inv = np.unique(codes, axis=0, return_inverse=True)
+            inv = inv.ravel()
+            try:
+                keys, Wr = single_locus_weights(cp, ent['gid'], urow,
+                                                max_states=_FALLBACK_MAX_STATES,
+                                                max_steps=_FALLBACK_MAX_STEPS)
+            except LimitExceeded:
+                ent['ok'] = False
+                st.counts['fallback_window_over_limit'] += 1
+                continue
+            W = Wr[inv]
+            ids_o = ent['obs']
+            G = np.stack([G_of(o) for o in ids_o]) if ids_o else np.zeros((0, x.size))
+            kw2 = dict(kw)
+            kw2.pop('haps', None)
+            kw2.pop('side_post', None)
+            kw2.pop('site_error', None)
+            kw2['probands'] = [p for p in kw2.get('probands', ()) if p in ids_o]
+            kw2['targets'] = [p for p in kw2.get('targets', ())
+                              if any(p == tt for tt in self._targets_in(keys))]
+            rd = read_configs(keys, W, ids_o, G, f, **kw2)
+            return rd, 'window' if d != 1 else 'nuclear'
+        return None, None
+
+    @staticmethod
+    def _targets_in(keys):
+        out = set()
+        for key in keys:
+            for cls in key:
+                for kind, pid, _ in cls:
+                    if kind == 'target':
+                        out.add(pid)
+        return out
+
+    # ---- one block -----------------------------------------------------------------------
+
+    def impute_block(self, plan, block):
+        from ..transmission import chrom_weights, read_configs
+        st = plan.state
+        T = st.n_targets
+        core = block.core
+        b = block.pos.stop - block.pos.start
+        cols = np.asarray(block.cols)
+        g = np.asarray(block.g)[:, core].astype(np.float64)            # (r, b)
+        f = np.asarray(block.mu, dtype=np.float64) / 2.0
+        inv = np.asarray(block.invalid, dtype=bool) | ~np.isfinite(f)
+        f = np.where(inv, 0.5, f)
+        st.freq[block.pos] = np.where(inv, np.nan, f)
+        chrom = block.chrom if block.chrom is not None else st.default_chrom
+        if st.cm is None:
+            raise ValueError('transmission needs cm= (the SNPs\' cM) for the readout')
+        x = st.cm[cols]
+        haps = None
+        if st.phased is not None:
+            haps = np.asarray(st.phased[st.rows[:, None], cols[None, :]], dtype=np.float64)
+            haps = np.where((haps >= 0) & (haps <= 1), haps, np.nan)
+        S = np.full((T, b), np.nan)
+        V = np.full((T, b), np.nan)
+        Mo = np.full((T, b), np.nan)
+        Fa = np.full((T, b), np.nan)
+        cnt = st.counts
+
+        def G_of(pid):
+            return g[st.row_of_id[pid]]
+        for t in range(T):
+            ct = st.traces[t].chroms.get(str(chrom))
+            mid, fid = st.mother_id[t], st.father_id[t]
+            kids = st.kids[t]
+            tg = list(st.latent_parents[t]) + [n for n, (_, tt) in st.target_nodes.items()
+                                               if tt == t]
+            kw = dict(error=st.error, couple=(mid, fid), probands=kids, targets=tg,
+                      site_error=float(st.options['site_error']))
+            res = {}
+            need = np.ones(b, bool)
+            if ct is not None and ct.status == 'ok':
+                W, side_post, _ = chrom_weights(ct, x)
+                ids_o = sorted({pid for key in ct.keys for cls in key
+                                for kind, pid, _ in cls if kind == 'obs'} |
+                               {p for p in (mid, fid) if p in st.row_of_id})
+                Gw = np.stack([G_of(o) for o in ids_o]) if ids_o else np.zeros((0, b))
+                H = None
+                if haps is not None:
+                    H = np.stack([haps[st.row_of_id[o]] for o in ids_o]) if ids_o else None
+                kwc = dict(kw)
+                kwc['targets'] = [p for p in tg if p in self._targets_in(ct.keys)]
+                tl = st.tilts[t].get(int(ct.degree))
+                if tl is not None and not tl.empty:
+                    gc = (np.stack([G_of(o) for o in tl.cond]) if len(tl.cond)
+                          else np.zeros((0, b)))
+                    kwc['parent_tilt'] = tl.log_factor(gc, f)
+                rd = read_configs(ct.keys or [], W, ids_o, Gw, f, haps=H,
+                                  side_post=side_post or None, **kwc)
+                okc = rd.status == 0
+                res['chain'] = (rd, okc)
+                need = rd.status == 1
+                cnt['cells_impossible'] += int((rd.status == 2).sum())
+            if need.any():
+                sel = np.flatnonzero(need)
+                rd2, how = self._fallback_read(st, t, str(chrom), x[sel], lambda o: G_of(o)[sel],
+                                               f[sel], kw)
+                if rd2 is not None:
+                    res['fb'] = (rd2, sel, how)
+            # assemble
+            out = {k: np.full(b, np.nan) for k in ('S', 'V', 'M', 'F')}
+            al = {}
+            nd = {}
+
+            def put(rd, idx, mask):
+                ii = idx[mask]
+                out['S'][ii] = rd.par_sum[mask]
+                out['V'][ii] = rd.par_var[mask]
+                out['M'][ii] = rd.mother[mask]
+                out['F'][ii] = rd.father[mask]
+                for pid, d in rd.alleles.items():
+                    a = al.setdefault(pid, {k: np.full(b, np.nan) for k in d})
+                    for k, v in d.items():
+                        a[k][ii] = v[mask]
+                for pid, (e, v) in rd.genotype.items():
+                    if pid in st.target_nodes:
+                        a = nd.setdefault(pid, (np.full(b, np.nan), np.full(b, np.nan)))
+                        a[0][ii] = e[mask]
+                        a[1][ii] = v[mask]
+            if 'chain' in res:
+                rd, okc = res['chain']
+                put(rd, np.arange(b), okc)
+                cnt['cells_chain'] += int((okc & ~inv).sum())
+            if 'fb' in res:
+                rd2, sel, how = res['fb']
+                ok2 = rd2.status == 0
+                put(rd2, sel, ok2)
+                cnt['cells_fallback_' + how] += int((ok2 & ~inv[sel]).sum())
+            for k in out:
+                out[k][inv] = np.nan
+            cnt['cells'] += int((~inv).sum())
+            cnt['cells_nan'] += int((~np.isfinite(out['S']) & ~inv).sum())
+            S[t], V[t], Mo[t], Fa[t] = out['S'], out['V'], out['M'], out['F']
+            # per-allele and other latent people
+            if st.alleles is not None:
+                for i in np.flatnonzero(st.proband_t == t).tolist():
+                    a = al.get(st.proband_id[i])
+                    if a is None:
+                        continue
+                    for k, v in a.items():
+                        vv = np.where(inv, np.nan, v)
+                        st.alleles[k][i, block.pos] = vv
+            if st.node_dosage is not None:
+                for pid, (e, v) in nd.items():
+                    q = st.node_order.index(pid)
+                    st.node_dosage[q, block.pos] = np.where(inv, np.nan, e)
+                    st.node_var[q, block.pos] = np.where(inv, np.nan, v)
+        if plan.pcov_sums is not None:
+            Snipar._pcov_add(self, plan, block, S, S, V, np.zeros_like(V))
+        S32 = S.T.astype(np.float32)
+        if not block.per_parent:
+            return S32
+        return S32, Mo.T.astype(np.float32), Fa.T.astype(np.float32)
+
+    # ---- after the pass: the outputs of design 6.2 ----------------------------------------
+
+    def finish(self, plan, res, offset):
+        """Set the per-allele arrays, the origin table, the couple orientation and the other
+        latent people on the result `res` (rows: its probands; targets from `offset`)."""
+        st = plan.state
+        n, m = res.n, res.m
+        loc = np.searchsorted(res.individuals, plan.probands)
+        tr = res.transmission if getattr(res, 'transmission', None) is not None else {}
+        tr['traces'] = st.traces
+        tr['tilts'] = st.tilts               # per target {window cap: KinshipTilt}, every term
+        tr['target_offset'] = int(offset)
+        if st.alleles is not None:
+            if res.alleles is None:
+                res.alleles = {k: np.full((n, m), np.nan, dtype=np.float32) for k in st.alleles}
+            for k, v in st.alleles.items():
+                res.alleles[k][loc] = v
+            if st.per_allele == 'var':
+                if res.allele_var is None:
+                    res.allele_var = {k: np.full((n, m), np.nan, dtype=np.float32)
+                                      for k in st.alleles}
+                for k, v in st.alleles.items():
+                    res.allele_var[k][loc] = v * (1.0 - v)
+        if st.options['origin']:
+            O = {k: [] for k in ('proband', 'chrom', 'pos_cm', 'start_cm', 'end_cm', 'degree',
+                                 'p_hap1_maternal')}
+            for i, row in enumerate(plan.probands.tolist()):
+                ct = st.traces[int(st.proband_t[i])]
+                pid = st.proband_id[i]
+                for ch, r in ct.chroms.items():
+                    lp = (r.label_post or {}).get(pid) if r.status == 'ok' else None
+                    if lp is None:
+                        continue
+                    k = r.pos.size
+                    O['proband'] += [int(row)] * k
+                    O['chrom'] += [str(ch)] * k
+                    O['pos_cm'] += r.pos.tolist()
+                    O['start_cm'] += np.asarray(r.interval_start, float).tolist()
+                    O['end_cm'] += np.asarray(r.interval_end, float).tolist()
+                    O['degree'] += [int(r.degree)] * k
+                    O['p_hap1_maternal'] += np.asarray(lp, float).tolist()
+            res.origin = {k: np.asarray(v) for k, v in O.items()}
+        if st.maps.sex_specific:
+            # genome-wide P(the slot labeled mother is the mother): 1 for oriented couples; an
+            # unoriented couple's per-chromosome posteriors (prior 1/2, independent
+            # chromosomes) combine as a sum of log odds
+            co = np.ones(st.n_targets)
+            for t, ct in enumerate(st.traces):
+                lo, any_ = 0.0, False
+                for r in ct.chroms.values():
+                    if r.status != 'ok' or not r.orientation:
+                        continue
+                    for _, p in r.orientation.items():
+                        p = min(max(float(p), 1e-300), 1 - 1e-16)
+                        lo += np.log(p) - np.log1p(-p)
+                        any_ = True
+                if any_:
+                    co[t] = 1.0 / (1.0 + np.exp(-lo))
+            if res.couple_orientation is None:
+                res.couple_orientation = np.full(res.n_targets, np.nan)
+            res.couple_orientation[offset:offset + st.n_targets] = co
+        if st.node_dosage is not None:
+            from .._result import NodeImputeResult
+            nodes = np.array([st.target_nodes[p][0] for p in st.node_order], dtype=np.int64)
+            o = np.argsort(nodes)
+            nodes = nodes[o]
+            dos, var = st.node_dosage[o], st.node_var[o]
+            f = st.freq
+            tau2 = np.full(nodes.size, np.nan)
+            theta = np.full(nodes.size, np.nan)
+            if f is not None:
+                s2 = 2 * f * (1 - f)
+                ok = s2 > 0
+                with np.errstate(invalid='ignore', divide='ignore'):
+                    r_ = np.where(ok[None, :] & np.isfinite(var), var / s2[None, :], np.nan)
+                tau2 = np.nanmean(r_, axis=1)
+                F = np.asarray(st.fam.inbreeding, dtype=np.float64)[nodes]
+                theta = 1.0 - tau2 / (1.0 + F)
+            res.nodes = NodeImputeResult(method=self.label, nodes=nodes, sites=res.sites,
+                                         dosage=dos, tau2=tau2, theta=theta,
+                                         rows=np.full(nodes.size, -1, np.int64),
+                                         options={'variance': var})
+        res.transmission = tr
+

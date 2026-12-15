@@ -76,6 +76,7 @@ model's `min_cm` or `mask_min_piece_cm`; `mask_calls` on the call table first), 
 | `pcov` | true | per-target posterior variance (SNP average), which gives `tau2`, `theta`, `theta_perp` |
 | `tilt` | false | the kinship tilt of the relatives the chain does not trace (TM-4b; below) |
 | `tilt_kappa` | 1.0 | its tempering (`KAPPA_TILT`; the user's default, D-0165) |
+| `tilt_maf_floor` | 0.05 | floor of the tilt message's variance scale (`TILT_MAF_FLOOR`): without it the Gaussian message overshoots at rare SNPs |
 | `tilt_max_relatives` | 200 | at most this many tilt relatives per couple, the closest kept |
 | `mask_rule`, `mask_min_piece_cm` | `piece`, none | treatment of calls reaching into `masked_regions` (D-0164; `midpoint`, `clip`) |
 | objects | | `maps`, `segments`, `called`, `opts` (`ChainOptions`), `masked_regions`, `unoriented` (couple indices), `pedigrees` (not built) |
@@ -131,6 +132,7 @@ module docstring of `transmission/_tilt.py`.
 - SNPs read by a fallback (no map) get no tilt: those readouts keep their own prior.
 - The tilt uses the pooled frequency (no PC mean yet).
 - $\kappa$ = `tilt_kappa`, default `KAPPA_TILT` = 1, the user's default (D-0165; a parameter). `diagnostics['transmission']['tilt']` keeps per couple and cap the number of
+- Rare SNPs: the message's variance scale is floored at MAF `tilt_maf_floor` = 0.05 (`TILT_MAF_FLOOR`). The Gaussian message is linear in the standardized genotype, so in genotype units its coefficients grow like 1/f, and without the floor a carrier cousin made a heterozygous parent near certain at rare SNPs (squared error / posterior variance 120-190 at MAF <= 0.001, 6-7 at 0.001-0.01, 1.12 at 0.01-0.05; `bench/tm4b_tilt_rare.py`). SNPs with MAF >= 0.05 are unchanged.
   relatives, the conditioning set's size, the tilted sides, $R^2$ with and without the window
   (`r2`, `r2_rel`) and $\kappa$; `result.transmission['tilts']` holds the `KinshipTilt` objects
   (weights, covariances, the likelihood precision).

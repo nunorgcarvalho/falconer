@@ -51,6 +51,8 @@ Parameters (`transmission:degree=3,labels=unphased,error=0`; objects through
                 False (the default is the user's to set after TM-5); the fallback readouts keep
                 their own prior; pooled frequencies only
   tilt_kappa    its tempering (default `KAPPA_TILT` = 1, D-0165)
+  tilt_maf_floor  the floor of its variance scale (default `TILT_MAF_FLOOR` = 0.05; the
+                Gaussian message overshoots at rare SNPs without it, `transmission._tilt`)
   mask_rule, mask_min_piece_cm  how calls reaching into `masked_regions` are treated
                 (D-0164: 'piece' by default, its threshold from `opts.soft.min_cm` unless given;
                 'midpoint', 'clip'); clip the call table with `mask_calls` before building it
@@ -201,7 +203,8 @@ class Transmission(Method):
               'site_error': (float, 0.0), 'min_weight': (float, 1e-9),
               'per_allele': (_per_allele, False), 'origin': (_bool, False),
               'nodes': (_nodes, None), 'pcov': (_bool, True), 'tilt': (_bool, False),
-              'tilt_kappa': (float, None), 'tilt_max_relatives': (_opt_int, 200),
+              'tilt_kappa': (float, None), 'tilt_maf_floor': (float, None),
+              'tilt_max_relatives': (_opt_int, 200),
               'segment_ids': (_choice('rows', 'labels'), 'rows'),
               'maps': (_obj, None), 'segments': (_obj, None), 'called': (_obj, None),
               'opts': (_obj, None), 'masked_regions': (_obj, None),
@@ -342,8 +345,10 @@ class Transmission(Method):
         st.tilt_kappa = None
         if opt['tilt']:
             from ..transmission._tilt import (TiltInput, kinship_tilt, tier3_relatives,
-                                              KAPPA_TILT)
+                                              KAPPA_TILT, TILT_MAF_FLOOR)
             st.tilt_kappa = KAPPA_TILT if opt['tilt_kappa'] is None else float(opt['tilt_kappa'])
+            st.tilt_maf_floor = (TILT_MAF_FLOOR if opt['tilt_maf_floor'] is None
+                                 else float(opt['tilt_maf_floor']))
             for t, (c, ct) in enumerate(zip(ucouple.tolist(), traces)):
                 M, F = int(cpl.mother[c]), int(cpl.father[c])
                 for d in sorted({int(r.degree) for r in ct.chroms.values() if r.status == 'ok'}):
@@ -357,7 +362,7 @@ class Transmission(Method):
                     inp = TiltInput.from_kinship(fam.kinship, M, F, rel,
                                                  given=(bool(gen[M]), bool(gen[F])),
                                                  traced=trc, ids=lambda v: str(ids[int(v)]))
-                    tl = kinship_tilt(inp, kappa=st.tilt_kappa)
+                    tl = kinship_tilt(inp, kappa=st.tilt_kappa, maf_floor=st.tilt_maf_floor)
                     tl.relative_nodes = rel
                     st.tilts[t][d] = tl
                     tilt_rec['target'].append(t)
@@ -455,6 +460,7 @@ class Transmission(Method):
                 'log_z': [ct.log_z for ct in traces], 'stage_b_seconds': time.time() - t0,
                 'traces': rec, 'cells': st.counts,
                 'tilt': {'on': bool(opt['tilt']), 'kappa': st.tilt_kappa,
+                         'maf_floor': getattr(st, 'tilt_maf_floor', None),
                          'max_relatives': opt['tilt_max_relatives'], 'couples': tilt_rec}}
         pcov_sums = None
         if bool(opt['pcov']):

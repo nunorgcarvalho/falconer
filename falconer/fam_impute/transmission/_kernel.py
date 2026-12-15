@@ -10,7 +10,8 @@ and as the fallback when the kernel cannot be built:
     live states, their distinct states, the incremental check and the matrix entries;
   * K6 the hidden moves' bookkeeping (`_chain._Runner._hidden`): the map indices of the
     events, the generator's off-diagonal entries, and the closure fetched in sorted order;
-  * K7 `StateSpace.unique` (sorted distinct rows, first occurrences, inverse).
+  * K7 `StateSpace.unique` (sorted distinct rows, first occurrences, inverse);
+  * K8 `StateSpace.configurations`' canonical slot labels (no links), by K4's row builder.
 K5 to K7 (TM-7) hold no floating-point arithmetic either: they move the rates the Python code
 would use into the entries it would build, in its order, and numpy/scipy then do the same
 arithmetic on the same arrays, so the posteriors are bit-identical to the Python path.
@@ -81,6 +82,7 @@ _SIG = {
     'tm_jump_fetch': (None, [VP, VP, VP, VP, VP]),
     'tm_jump_free': (None, [VP]),
     'tm_closure_fetch_sorted': (None, [VP, VP]),
+    'tm_class_rows': (None, [VP, VP, I64, VP, I64, VP, VP]),
 }
 
 # the plan's int32 fields, in the order of the C side's F_* enum
@@ -524,3 +526,16 @@ def jump(h, src, act, ev_base, ev_orient, rates, codes, prev):
         return nu, to_packed(out, h.nbytes), rows, cols, data
     finally:
         h.lib.tm_jump_free(j)
+
+
+def canon_rows(h, packed, S):
+    """(k, S) int16: the canonical slot labels of `StateSpace.configurations` (each slot
+    labeled by the first slot with its founder id; observed people's slots, then the
+    targets'), for a compiled pedigree without links (K4's row builder, part 0)."""
+    X = to_words(packed, h.W)
+    k = X.shape[0]
+    rows = np.empty((k, S), np.int16)
+    valid = np.empty(max(k, 1), np.uint8)
+    if k:
+        h.lib.tm_class_rows(h.ptr, _p(X), k, None, 0, _p(rows), _p(valid))
+    return rows

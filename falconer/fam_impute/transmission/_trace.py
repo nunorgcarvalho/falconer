@@ -501,6 +501,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         ct.side_coded = sorted(side_coded)
         if configs:
             keys, kidx = [], {}
+            kmemo = {}                                   # Partition -> its key
             per = []
             dropped = 0.0
             for k in range(res.pos.size):
@@ -509,7 +510,10 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                 dropped = max(dropped, float(w[~keep].sum()))
                 ix = []
                 for p in np.flatnonzero(keep).tolist():
-                    key = _config_key(parts[p], cp, ids_obs, tids, side_coded)
+                    key = kmemo.get(parts[p])
+                    if key is None:
+                        key = kmemo[parts[p]] = _config_key(parts[p], cp, ids_obs, tids,
+                                                            side_coded)
                     q = kidx.get(key)
                     if q is None:
                         q = kidx[key] = len(keys)

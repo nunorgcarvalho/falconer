@@ -117,6 +117,84 @@ def peak_rss_gb():
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 ** 2
 
 
+class PcovTap:
+    """Per-target sums of the posterior variances block methods report (`Snipar._pcov_add`, which
+    snipar, snipar_rel and transmission call per block), restricted to a SNP set, so that the
+    reported variance and the realized error cover the same SNPs.  The engine's tau2 averages
+    over every SNP polymorphic at the run's frequency; the bench's MSE used MAF >= 0.01 only, and
+    below it the variances can be far off (the tilt at rare SNPs), so the ratio of the two mixed
+    SNP sets.  Records, per SNP, the run's frequency and the engine's validity, and per target
+    (by target id) the sum of V / (4 sigma^2) over valid SNPs with MAF >= `min_maf` (at `freq`)
+    and their count, NaN cells counted as the prior 1/2 as the engine does."""
+
+    def __init__(self, freq, min_maf=0.01):
+        self.p_ref = np.asarray(freq, np.float64)
+        self.min_maf = float(min_maf)
+        self.freq_run = None
+        self.valid = None
+        self.sums = {}
+
+    def install(self):
+        from falconer.fam_impute.methods.snipar import Snipar
+        tap = self
+        orig = Snipar._pcov_add
+        self._orig = orig
+
+        def pcov_add(self_, plan, block, S, Sm, V, D, check=None):
+            try:
+                tap._add(self_, plan, block, S, V)
+            except Exception as e:                               # noqa: BLE001
+                log('PcovTap: %r' % (e,))
+            return orig(self_, plan, block, S, Sm, V, D, check)
+        Snipar._pcov_add = pcov_add
+
+    def remove(self):
+        from falconer.fam_impute.methods.snipar import Snipar
+        Snipar._pcov_add = self._orig
+
+    def _add(self, mth, plan, block, S, V):
+        st = plan.state
+        m = self.p_ref.size
+        if self.freq_run is None:
+            self.freq_run = np.full(m, np.nan)
+            self.valid = np.zeros(m, bool)
+        pos = np.arange(block.pos.start, block.pos.stop)
+        p = np.asarray(block.mu, dtype=np.float64) / 2.0
+        if getattr(mth, '_v_freq32', False):
+            p = p.astype(np.float32).astype(np.float64)
+        s2 = 2.0 * p * (1.0 - p)
+        valid = ~np.asarray(block.invalid, dtype=bool) & (s2 > 0)
+        self.freq_run[pos] = p
+        self.valid[pos] = valid
+        pr = self.p_ref[pos]
+        keep = valid & (np.minimum(pr, 1 - pr) >= self.min_maf)
+        fin = np.isfinite(S)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            v = V / (4.0 * s2[None, :])
+        v = np.where(fin & np.isfinite(v), v, 0.5)
+        v = np.where(keep[None, :], v, 0.0)
+        tids = np.asarray(plan.target_ids).astype(str)
+        ft = np.asarray(st.fam_t)
+        vs = np.zeros(len(tids))
+        np.add.at(vs, ft, v.sum(1))
+        key = (mth.label, id(plan))
+        ent = self.sums.setdefault(key, dict(ids=tids, v=np.zeros(len(tids)), n=0))
+        ent['v'] += vs
+        ent['n'] += int(keep.sum())
+
+    def tau2(self, res, sel):
+        """(len(sel),) the matched tau2 at MAF >= min_maf of the result rows `sel` (NaN for
+        targets of methods without block variances)."""
+        look = {}
+        for ent in self.sums.values():
+            n = max(ent['n'], 1)
+            for i, t in enumerate(ent['ids'].tolist()):
+                look[t] = ent['v'][i] / n
+        tids = np.asarray(res.target_ids).astype(str)
+        tgt = np.asarray(res.target)[sel]
+        return np.array([look.get(tids[t], np.nan) if t >= 0 else np.nan for t in tgt])
+
+
 # ---- prepare -----------------------------------------------------------------------------------
 
 def simulate(pop_key, seed, scale, n_sites, n_chrom=22):
@@ -370,7 +448,7 @@ def make_method(label, prep, extra=None):
     return key, needs
 
 
-def per_proband(res, prep, rows_sel):
+def per_proband(res, prep, rows_sel, tap=None):
     """Per-proband sums over the valid SNPs (MAF >= 0.01), on the mean-parent scale in sigma
     units: u = (S_hat - 4p) / (2 sigma), t the truth; and the reported quantities."""
     p = prep['freq'].astype(np.float64)
@@ -395,9 +473,28 @@ def per_proband(res, prep, rows_sel):
         acc['su'][i], acc['st'][i] = U0.sum(1), T0.sum(1)
         acc['suu'][i], acc['stt'][i] = (U0 ** 2).sum(1), (T0 ** 2).sum(1)
         acc['sut'][i], acc['see'][i] = (U0 * T0).sum(1), ((U0 - T0) ** 2).sum(1)
+    # matched to the reported variances (`PcovTap`): the run's frequency and validity, over
+    # every valid SNP ('all', the engine's tau2) and over those with MAF >= 0.01 ('m01')
+    if tap is not None and tap.valid is not None:
+        pr = tap.freq_run
+        ok = tap.valid & np.isfinite(pr)
+        m01 = ok & (maf >= 0.01)
+        for name, cols in (('all', np.flatnonzero(ok)), ('m01', np.flatnonzero(m01))):
+            sg = np.sqrt(2 * pr[cols] * (1 - pr[cols]))
+            mu_, s2_ = 4 * pr[cols], 2 * sg
+            n_, e_ = np.zeros(k), np.zeros(k)
+            for a in range(0, k, 1024):
+                i = slice(a, a + 1024)
+                U = (np.asarray(ps[sel[i]], dtype=np.float64)[:, cols] - mu_) / s2_
+                T = (S[rows_sel[i]][:, cols].astype(np.float64) - mu_) / s2_
+                fin = np.isfinite(U) & np.isfinite(T)
+                n_[i] = fin.sum(1)
+                e_[i] = np.where(fin, (U - T) ** 2, 0.0).sum(1)
+            acc['n_' + name], acc['see_' + name] = n_, e_
     tgt = np.asarray(res.target)[sel]
     out = dict(rows=rows_sel, acc=acc,
                tau2=np.asarray(res.tau2, np.float64)[tgt],
+               tau2_m01=(tap.tau2(res, sel) if tap is not None else np.full(k, np.nan)),
                theta=np.asarray(res.theta, np.float64)[tgt],
                theta_perp=np.asarray(res.theta_perp, np.float64)[tgt],
                pdiag=(np.asarray(res.pcov.diagonal(), np.float64)[tgt]
@@ -516,14 +613,19 @@ def stage_run(a):
     restore = _trace_cache(a, sfx) if label.startswith('tm') else None
     t0 = time.time()
     c0 = time.process_time()
-    res = impute((prep['packed'], n), fam, method, **kw)
+    tap = PcovTap(prep['freq'])
+    tap.install()
+    try:
+        res = impute((prep['packed'], n), fam, method, **kw)
+    finally:
+        tap.remove()
     wall, cpu = time.time() - t0, time.process_time() - c0
     if restore is not None:
         restore()
     src = np.asarray(res.source).astype(str)
     own = src != 'uaf_pop' if label != 'uaf_pop' else np.ones(src.size, bool)
     ind = np.asarray(res.individuals, np.int64)
-    pp_ = per_proband(res, prep, ind)
+    pp_ = per_proband(res, prep, ind, tap)
     diag = {}
     d = res.diagnostics or {}
     if 'transmission' in d:
@@ -683,9 +785,10 @@ def load_runs(work):
         per = [r['per'] for r in rs]
         rows = np.concatenate([p['rows'] for p in per])
         own = np.concatenate([r['own'] for r in rs])
-        acc = {q: np.concatenate([p['acc'][q] for p in per]) for q in per[0]['acc']}
-        oth = {q: np.concatenate([p[q] for p in per]) for q in
-               ('tau2', 'theta', 'theta_perp', 'pdiag', 'theta_perp_emp')}
+        acc = {q: np.concatenate([p['acc'][q] for p in per]) for q in per[0]['acc']
+               if all(q in p['acc'] for p in per)}
+        oth = {q: np.concatenate([p.get(q, np.full(p['rows'].size, np.nan)) for p in per])
+               for q in ('tau2', 'tau2_m01', 'theta', 'theta_perp', 'pdiag', 'theta_perp_emp')}
         allele = None
         if all('allele' in p for p in per):
             allele = {nm: {q: np.concatenate([p['allele'][nm][q] for p in per])
@@ -841,6 +944,21 @@ def stage_report(a):
                         row['tau2_rep'] = float(ta[fin].mean())
                         row['tau2_ratio'] = s2['mse'] / row['tau2_rep'] \
                             if row['tau2_rep'] > 0 else np.nan
+                        # matched SNP sets (`PcovTap`): all valid SNPs (the engine's tau2) and
+                        # MAF >= 0.01; tau2_ratio above mixes the two (kept for comparison)
+                        a_ = r['acc']
+                        if 'see_all' in a_:
+                            j = idx[fin]
+                            row['tau2_ratio_all'] = (a_['see_all'][j].sum() / a_['n_all'][j].sum()
+                                                     / row['tau2_rep'])
+                            t01 = r['tau2_m01'][j]
+                            f01 = np.isfinite(t01)
+                            if f01.any():
+                                jj = j[f01]
+                                row['tau2_rep_m01'] = float(t01[f01].mean())
+                                row['tau2_ratio_m01'] = (a_['see_m01'][jj].sum()
+                                                         / a_['n_m01'][jj].sum()
+                                                         / row['tau2_rep_m01'])
                     row['theta_perp_rep'] = float(np.nanmean(r['theta_perp'][idx])) \
                         if np.isfinite(r['theta_perp'][idx]).any() else np.nan
                     if uaf_see is not None:
@@ -912,7 +1030,8 @@ def summary(df, out, min_n=20):
             d = df[(df['pop'] == pop) & (df.scope == scope)]
             if d.empty:
                 continue
-            for val in ('theta', 'tau2_ratio', 'theta_perp_real', 'mother_untransmitted_r2'):
+            for val in ('theta', 'tau2_ratio_m01', 'tau2_ratio_all', 'tau2_ratio',
+                        'theta_perp_real', 'mother_untransmitted_r2'):
                 if val not in d or d[val].isna().all():
                     continue
                 w = d.pivot_table(index='cls', columns='method', values=val, aggfunc='mean')

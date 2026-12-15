@@ -132,10 +132,10 @@ module docstring of `transmission/_tilt.py`.
 - SNPs read by a fallback (no map) get no tilt: those readouts keep their own prior.
 - The tilt uses the pooled frequency (no PC mean yet).
 - $\kappa$ = `tilt_kappa`, default `KAPPA_TILT` = 1, the user's default (D-0165; a parameter). `diagnostics['transmission']['tilt']` keeps per couple and cap the number of
-- Rare SNPs: the message's variance scale is floored at MAF `tilt_maf_floor` = 0.05 (`TILT_MAF_FLOOR`). The Gaussian message is linear in the standardized genotype, so in genotype units its coefficients grow like 1/f, and without the floor a carrier cousin made a heterozygous parent near certain at rare SNPs (squared error / posterior variance 120-190 at MAF <= 0.001, 6-7 at 0.001-0.01, 1.12 at 0.01-0.05; `bench/tm4b_tilt_rare.py`). SNPs with MAF >= 0.05 are unchanged.
   relatives, the conditioning set's size, the tilted sides, $R^2$ with and without the window
   (`r2`, `r2_rel`) and $\kappa$; `result.transmission['tilts']` holds the `KinshipTilt` objects
   (weights, covariances, the likelihood precision).
+- Rare SNPs: the message's variance scale is floored at MAF `tilt_maf_floor` = 0.05 (`TILT_MAF_FLOOR`). The Gaussian message is linear in the standardized genotype, so in genotype units its coefficients grow like 1/f, and without the floor a carrier cousin made a heterozygous parent near certain at rare SNPs (squared error / posterior variance 120-190 at MAF <= 0.001, 6-7 at 0.001-0.01, 1.12 at 0.01-0.05; `bench/tm4b_tilt_rare.py`). SNPs with MAF >= 0.05 are unchanged.
 
 ## Fallbacks
 

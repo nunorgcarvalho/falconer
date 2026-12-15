@@ -343,7 +343,8 @@ def consistent(h, packed, codes):
     X = to_words(packed, h.W)
     ok = np.zeros(X.shape[0], np.uint8)
     if X.shape[0]:
-        h.lib.tm_consistent(h.ptr, _p(X), X.shape[0], _p(_i8(codes)), _p(ok))
+        cd = _i8(codes)
+        h.lib.tm_consistent(h.ptr, _a(X), X.shape[0], _a(cd), _a(ok))
     return ok.astype(bool)
 
 
@@ -374,9 +375,10 @@ def closure(h, seeds, codes, events, budget, cap):
     S = to_words(seeds, h.W)
     events = _i64(events)
     info = np.zeros(3, np.int64)
-    c = h.lib.tm_closure(h.ptr, _p(S), S.shape[0], _p(_i8(codes)), _p(events), events.size,
+    cd = _i8(codes)
+    c = h.lib.tm_closure(h.ptr, _a(S), S.shape[0], _a(cd), _a(events), events.size,
                          -1 if budget is None else int(budget), -1 if cap is None else int(cap),
-                         _p(info))
+                         _a(info))
     try:
         steps, status, size = (int(x) for x in info)
         if status:
@@ -528,9 +530,9 @@ def mapidx(h, packed, act, ev_base, ev_orient):
     act = _i64(act)
     out = np.empty((act.size, X.shape[0]), np.int64)
     if out.size:
-        h.lib.tm_mapidx(h.ptr, _p(X), X.shape[0], _p(act), act.size,
-                        _p(np.ascontiguousarray(ev_base, np.int32)),
-                        _p(np.ascontiguousarray(ev_orient, np.int32)), _p(out))
+        eb = np.ascontiguousarray(ev_base, np.int32)
+        eo = np.ascontiguousarray(ev_orient, np.int32)
+        h.lib.tm_mapidx(h.ptr, _a(X), X.shape[0], _a(act), act.size, _a(eb), _a(eo), _a(out))
     return out.T
 
 
@@ -542,8 +544,8 @@ def flip_entries(h, S, act):
     n = X.shape[0]
     m = n * act.size
     rows, cols, qs = (np.empty(m, np.int64) for _ in range(3))
-    ne = int(h.lib.tm_flip_entries(h.ptr, _p(X), n, _p(act), act.size, _p(rows), _p(cols),
-                                   _p(qs))) if m else 0
+    ne = int(h.lib.tm_flip_entries(h.ptr, _a(X), n, _a(act), act.size, _a(rows), _a(cols),
+                                   _a(qs))) if m else 0
     return rows[:ne], cols[:ne], qs[:ne]
 
 
@@ -553,18 +555,19 @@ def jump(h, src, act, ev_base, ev_orient, rates, codes, prev):
     S = to_words(src, h.W)
     act = _i64(act)
     info = np.zeros(3, np.int64)
-    j = h.lib.tm_jump(h.ptr, _p(S), S.shape[0], _p(act), act.size,
-                      _p(np.ascontiguousarray(ev_base, np.int32)),
-                      _p(np.ascontiguousarray(ev_orient, np.int32)),
-                      _p(np.ascontiguousarray(rates, np.float64)), _p(_i8(codes)),
-                      _p(_i8(prev)), _p(info))
+    eb = np.ascontiguousarray(ev_base, np.int32)
+    eo = np.ascontiguousarray(ev_orient, np.int32)
+    rt = np.ascontiguousarray(rates, np.float64)
+    cd, pv = _i8(codes), _i8(prev)
+    j = h.lib.tm_jump(h.ptr, _a(S), S.shape[0], _a(act), act.size, _a(eb), _a(eo), _a(rt),
+                      _a(cd), _a(pv), _a(info))
     try:
         nu, nok, ne = (int(x) for x in info)
         out = np.empty((nok, h.W), np.uint64)
         rows, cols = np.empty(ne, np.int64), np.empty(ne, np.int64)
         data = np.empty(ne, np.float64)
         if nok or ne:
-            h.lib.tm_jump_fetch(j, _p(out), _p(rows), _p(cols), _p(data))
+            h.lib.tm_jump_fetch(j, _a(out), _a(rows), _a(cols), _a(data))
         return nu, to_packed(out, h.nbytes), rows, cols, data
     finally:
         h.lib.tm_jump_free(j)
@@ -579,7 +582,7 @@ def canon_rows(h, packed, S):
     rows = np.empty((k, S), np.int16)
     valid = np.empty(max(k, 1), np.uint8)
     if k:
-        h.lib.tm_class_rows(h.ptr, _p(X), k, None, 0, _p(rows), _p(valid))
+        h.lib.tm_class_rows(h.ptr, _a(X), k, None, 0, _a(rows), _a(valid))
     return rows
 
 

@@ -12,8 +12,10 @@
  *   K5-K7 (TM-7) tm_jump (the chain's breakpoint step), tm_mapidx / tm_flip_entries /
  *       tm_closure_fetch_sorted (the hidden moves' bookkeeping), tm_unique
  *   K9  (TM-7) tm_nb_new / tm_nb_ids: the lumped chain's neighbors and their class ids
- *   K10 (TM-7) tm_coo_csr / tm_uexp: the hidden moves' matrix exponential applied to vectors
- *       by uniformization
+ *   K10 (TM-7) tm_coo_csr / tm_uexp / tm_uexp_io: the hidden moves' matrix exponential
+ *       applied to vectors by uniformization
+ *   K11 (TM-7) tm_hidden: a whole hidden step (closure, sorted states, generator, sources)
+ *   K12 (TM-7) tm_prune: the chain's pruning decision, exactly as the numpy code
  *
  * States are W little-endian uint64 words (W <= MAXW).  K1 to K9 equal falconer's Python
  * exactly: the same states in the same order, the same step counts (the memo and the
@@ -1774,4 +1776,163 @@ i64 tm_uexp(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const doub
     }
     free(dg);
     return prods;
+}
+
+/* exp(A) applied to a vector given on some states and read on others: x = 0, x[in_idx] = v,
+ * y = exp(A) x, out = y[out_idx] (the hidden-move operator's fwd and back) */
+void tm_uexp_io(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
+                i64 nin, const i64 *in_idx, const double *v, i64 nout, const i64 *out_idx,
+                double *out) {
+    double *x = (double *)xcalloc((size_t)(2 * n), sizeof(double));
+    double *y = x + n;
+    for (i64 i = 0; i < nin; i++) x[in_idx[i]] = v[i];
+    tm_uexp(n, ptr, idx, dat, L, x, y, 1);
+    for (i64 i = 0; i < nout; i++) out[i] = y[out_idx[i]];
+    free(x);
+}
+
+/* K11 (TM-7) a whole hidden step (`_Runner._hidden`, no links): the closure of src (K2c), its
+ * states sorted, the generator's off-diagonal entries as CSR (rows in sorted order, a row's
+ * entries in event order: the order tm_coo_csr gives K6b's entries), each state's total rate
+ * L (the rates of all active events, in event order), and the index of each source in the
+ * sorted set.  info: steps, status (0 done, 1 over budget, 2 over cap), size, non-finite
+ * rate (1). */
+typedef struct { i64 n, ne, ns; u64 *S; i64 *ptr, *idx, *sidx; double *dat, *L; int W; } hid_t;
+
+void tm_hidden_free(hid_t *H) {
+    if (!H) return;
+    free(H->S); free(H->ptr); free(H->idx); free(H->sidx); free(H->dat); free(H->L); free(H);
+}
+
+hid_t *tm_hidden(const plan_t *p, const u64 *src, i64 ns, const int8_t *codes, const i64 *act,
+                 i64 na, const i32 *ev_base, const i32 *ev_orient, const double *lens,
+                 i64 budget, i64 cap, i64 *info) {
+    int W = p->W;
+    i64 ci[3];
+    closure_t *c = tm_closure(p, src, ns, codes, act, na, budget, cap, ci);
+    info[0] = ci[0]; info[1] = ci[1]; info[2] = ci[2]; info[3] = 0;
+    if (ci[1]) { tm_closure_free(c); return NULL; }
+    hset_t *h = &c->hs;
+    i64 n = c->nS;
+    hid_t *H = (hid_t *)xcalloc(1, sizeof(hid_t));
+    H->W = W; H->n = n; H->ns = ns;
+    i64 *ord = (i64 *)xmalloc(sizeof(i64) * (size_t)(n + 1));
+    i64 k = 0;
+    for (i64 i = 0; i < h->n; i++) if (h->tag[i] == 1) ord[k++] = i;
+    sort_states(ord, k, h->st, W);
+    i64 *rank = (i64 *)xmalloc(sizeof(i64) * (size_t)(h->n + 1));
+    for (i64 i = 0; i < h->n; i++) rank[i] = -1;
+    for (i64 r = 0; r < n; r++) rank[ord[r]] = r;
+    H->S = (u64 *)xmalloc(sizeof(u64) * (size_t)(n * W + 1));
+    for (i64 r = 0; r < n; r++) memcpy(H->S + r * W, h->st + ord[r] * W, sizeof(u64) * W);
+    H->L = (double *)xmalloc(sizeof(double) * (size_t)(n + 1));
+    H->ptr = (i64 *)xmalloc(sizeof(i64) * (size_t)(n + 1));
+    i64 cap_e = n * na + 1;
+    H->idx = (i64 *)xmalloc(sizeof(i64) * (size_t)cap_e);
+    H->dat = (double *)xmalloc(sizeof(double) * (size_t)cap_e);
+    u64 t[MAXW];
+    i64 ne = 0;
+    int bad = 0;
+    H->ptr[0] = 0;
+    for (i64 r = 0; r < n; r++) {
+        const u64 *s = H->S + r * W;
+        double tot = 0.0;
+        for (i64 q = 0; q < na; q++) {
+            double l = lens[map_index(ev_base, ev_orient, s, (int)act[q])];
+            if (!isfinite(l)) bad = 1;
+            tot += l;
+            const u64 *mk = p->ev + act[q] * W;
+            for (int w = 0; w < W; w++) t[w] = s[w] ^ mk[w];
+            i64 j = hs_find(h, t, 0, 0, NULL);
+            if (j < 0 || h->tag[j] != 1) continue;
+            H->idx[ne] = rank[j]; H->dat[ne] = l; ne++;
+        }
+        H->L[r] = tot;
+        H->ptr[r + 1] = ne;
+    }
+    H->ne = ne;
+    H->sidx = (i64 *)xmalloc(sizeof(i64) * (size_t)(ns + 1));
+    for (i64 i = 0; i < ns; i++) {
+        i64 j = hs_find(h, src + i * W, 0, 0, NULL);
+        H->sidx[i] = j < 0 ? -1 : rank[j];
+    }
+    info[3] = bad;
+    free(ord); free(rank);
+    tm_closure_free(c);
+    return H;
+}
+
+/* sizes (n, ne) and the arrays */
+void tm_hidden_fetch(const hid_t *H, u64 *S, i64 *ptr, i64 *idx, double *dat, double *L,
+                     i64 *sidx) {
+    memcpy(S, H->S, sizeof(u64) * (size_t)(H->n * H->W));
+    memcpy(ptr, H->ptr, sizeof(i64) * (size_t)(H->n + 1));
+    memcpy(idx, H->idx, sizeof(i64) * (size_t)H->ne);
+    memcpy(dat, H->dat, sizeof(double) * (size_t)H->ne);
+    memcpy(L, H->L, sizeof(double) * (size_t)H->n);
+    memcpy(sidx, H->sidx, sizeof(i64) * (size_t)H->ns);
+}
+i64 tm_hidden_ne(const hid_t *H) { return H->ne; }
+
+/* K12 (TM-7) the chain's pruning decision (`_Runner._prune`, prune > 0, k > 1), exactly as
+ * falconer's numpy code: a stable sort by weight; tie groups (a neighbor more than rtol times
+ * the larger weight plus atol above the previous one starts a new group); inside a group the
+ * states in index order; the cumulative sum (sequential, as np.cumsum) in that order; the
+ * first nd states with cumulative weight <= prune are dropped (nd at most k - 1).  keep
+ * receives the kept indices in increasing order; returns their number; *dropped the mass. */
+static void msort_w(i64 *o, i64 *tmp, i64 n, const double *a) {
+    if (n < 2) return;
+    if (n <= 16) {
+        for (i64 i = 1; i < n; i++) {
+            i64 x = o[i], j = i;
+            while (j > 0 && a[o[j - 1]] > a[x]) { o[j] = o[j - 1]; j--; }
+            o[j] = x;
+        }
+        return;
+    }
+    i64 m = n / 2;
+    msort_w(o, tmp, m, a); msort_w(o + m, tmp, n - m, a);
+    i64 i = 0, j = m, k = 0;
+    while (i < m && j < n) tmp[k++] = (a[o[j]] < a[o[i]]) ? o[j++] : o[i++];
+    while (i < m) tmp[k++] = o[i++];
+    while (j < n) tmp[k++] = o[j++];
+    memcpy(o, tmp, sizeof(i64) * (size_t)n);
+}
+static int cmp_i64(const void *x, const void *y) {
+    i64 a = *(const i64 *)x, b = *(const i64 *)y;
+    return (a > b) - (a < b);
+}
+i64 tm_prune(const double *a, i64 n, double prune, double rtol, double atol, i64 *keep,
+             double *dropped) {
+    i64 *o = (i64 *)xmalloc(sizeof(i64) * (size_t)(2 * n + 1));
+    i64 *tmp = o + n;
+    for (i64 i = 0; i < n; i++) o[i] = i;
+    msort_w(o, tmp, n, a);
+    /* tie groups along the sorted order; inside each, indices ascending */
+    i64 g0 = 0;
+    for (i64 i = 1; i <= n; i++) {
+        int brk = (i == n) || (a[o[i]] - a[o[i - 1]] > rtol * a[o[i]] + atol);
+        if (brk) {
+            if (i - g0 > 1) qsort(o + g0, (size_t)(i - g0), sizeof(i64), cmp_i64);
+            g0 = i;
+        }
+    }
+    double c = 0.0, last = 0.0;
+    i64 nd = 0;
+    for (i64 i = 0; i < n; i++) {
+        c += a[o[i]];
+        if (c <= prune) { nd = i + 1; last = c; } else break;
+    }
+    if (nd > n - 1) {
+        nd = n - 1;
+        /* the cumulative weight at the cut, recomputed in the same order */
+        last = 0.0;
+        for (i64 i = 0; i < nd; i++) last += a[o[i]];
+    }
+    *dropped = nd > 0 ? last : 0.0;
+    i64 nk = n - nd;
+    memcpy(keep, o + nd, sizeof(i64) * (size_t)nk);
+    qsort(keep, (size_t)nk, sizeof(i64), cmp_i64);
+    free(o);
+    return nk;
 }

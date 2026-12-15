@@ -553,21 +553,17 @@ class _Unif(_Op):
     by uniformization, never formed; fwd and back are the same product, A being symmetric."""
 
     def __init__(self, gen, src_idx):
-        self.g, self.src_idx = gen, src_idx
-        self.kept = np.arange(gen.n)
+        self.g, self.src_idx = gen, np.ascontiguousarray(src_idx, np.int64)
+        self.kept = np.arange(gen.n, dtype=np.int64)
 
     def fwd(self, v):
-        x = np.zeros(self.g.n)
-        x[self.src_idx] = v
-        return self.g.expm(x)[self.kept]
+        return self.g.expm_io(self.src_idx, v, self.kept)
 
     def back(self, v):
-        x = np.zeros(self.g.n)
-        x[self.kept] = v
-        return self.g.expm(x)[self.src_idx]
+        return self.g.expm_io(self.kept, v, self.src_idx)
 
     def restrict(self, kept):
-        self.kept = self.kept[kept]
+        self.kept = np.ascontiguousarray(self.kept[kept], np.int64)
 
 
 class _Window(_Op):
@@ -773,11 +769,27 @@ class _Runner:
         j = int(self.itv[k])
         if act.size == 0:
             return _Mat(sps.identity(src.shape[0], format='csr')), src, alpha.copy()
-        S, st = sp.closure(src, self.track.codes[j] if codes is None else codes, act,
-                           budget=self._budget(), cap=self.o.closure_cap)
+        cj = self.track.codes[j] if codes is None else codes
+        h = sp._kernel()
+        if h is not None and not self.has_links and src.shape[0]:
+            # K11 (`_kernel.hidden`): closure, generator and source indices in one call; K10
+            # for the exponential (module notes)
+            st, status, size, S, g, sidx, bad = _kernel.hidden(
+                h, src, cj, act, self.spec.ev_base, self.spec.ev_orient, lens,
+                self._budget(), self.o.closure_cap)
+            if status == 1:
+                raise LimitExceeded('steps', 'closure')
+            if status == 2:
+                raise LimitExceeded('live', 'closure of %d states' % size)
+            self._count(st)
+            if bad:
+                raise ChainError('non-finite map length between %.6g and %.6g cM'
+                                 % (self.pos[k], self.pos[k + 1]))
+            op = _Unif(g, sidx)
+            return op, S, np.maximum(op.fwd(alpha), 0.0)
+        S, st = sp.closure(src, cj, act, budget=self._budget(), cap=self.o.closure_cap)
         self._count(st)
         n = S.shape[0]
-        h = sp._kernel()
         fast = h is not None and not self.has_links
         mi = _kernel.mapidx(h, S, act, self.spec.ev_base, self.spec.ev_orient) if fast else \
             self._mapidx(S)[:, act]
@@ -798,7 +810,8 @@ class _Runner:
             if not (np.isfinite(w0).all() and np.isfinite(L).all()):
                 raise ChainError('non-finite map length between %.6g and %.6g cM'
                                  % (self.pos[k], self.pos[k + 1]))
-            op = _Unif(_kernel.Generator(h.lib, n, r0, c0, w0, L), sp.lookup(S, src))
+            op = _Unif(_kernel.Generator(h.lib, n, r0, c0, w0, L),
+                       np.ascontiguousarray(sp.lookup(S, src), np.int64))
             return op, S, np.maximum(op.fwd(alpha), 0.0)
         else:
             rows, cols, vals = [], [], []
@@ -1073,6 +1086,9 @@ class _Runner:
         if self.o.prune <= 0 or a.size <= 1:
             return np.flatnonzero(a > 0) if a.size > 1 else np.arange(a.size), \
                 float(a[a <= 0].sum()) if a.size > 1 else 0.0
+        r = _kernel.prune(a, self.o.prune, _TIE_RTOL, _TIE_ATOL)   # K12: the same decision
+        if r is not None:
+            return r
         o = np.argsort(a, kind='stable')
         s = a[o]
         # tie groups (module notes, "CPU-robust pruning"): sorted neighbors closer than the

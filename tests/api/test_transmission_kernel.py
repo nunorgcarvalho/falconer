@@ -302,6 +302,31 @@ def test_uniformization_matches_expm():
     assert n_checked > 0
 
 
+@needs_kernel
+def test_prune_decision_equal():
+    """K12: the pruning decision (kept states, dropped mass) equals the numpy code exactly,
+    with exact ties, near ties inside the tolerance, zeros and every cut position."""
+    import types
+    from falconer.fam_impute.transmission import _chain
+    rng = np.random.default_rng(12)
+    for trial in range(3000):
+        n = int(rng.integers(2, 60))
+        a = rng.random(n) ** rng.integers(1, 12)
+        if trial % 3 == 0:                                 # exact and near ties
+            a[rng.integers(0, n, n // 2)] = a[0]
+            a[rng.integers(0, n, n // 4)] = a[0] * (1 + 1e-13)
+        if trial % 5 == 0:
+            a[rng.integers(0, n, n // 3)] = 0.0
+        a = a / a.sum()
+        for level in (1e-6, 1e-3, 0.3, 1.0):
+            r = types.SimpleNamespace(o=types.SimpleNamespace(prune=level))
+            with _kernel.use_kernel(True):
+                k1, d1 = _chain._Runner._prune(r, a)
+            with _kernel.use_kernel(False):
+                k2, d2 = _chain._Runner._prune(r, a)
+            assert np.array_equal(k1, k2) and d1 == d2, (trial, level)
+
+
 def _small_chain():
     name, cp, switch = ts.chain_cases()[-1]
     spec = ts._spec(cp, switch, True, True)

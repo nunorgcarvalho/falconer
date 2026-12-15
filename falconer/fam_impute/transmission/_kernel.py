@@ -17,7 +17,11 @@ and as the fallback when the kernel cannot be built:
     incrementally (only the nodes an event affects) and the classes created in the order of
     `ids(unique(candidates))`.
   * K10 the hidden moves' matrix exponential (`_chain._Runner._hidden`, no links): exp(A) x
-    by uniformization, applied to vectors (`Generator`; `_chain` module notes).
+    by uniformization, applied to vectors (`Generator`; `_chain` module notes);
+  * K11 a whole hidden step in one call (`hidden`): the closure, its sorted states, the
+    generator's entries and total rates, the sources' indices;
+  * K12 the chain's pruning decision (`prune`, `_chain._Runner._prune`): the same sort, tie
+    groups and sequential sums as the numpy code, so the same kept states exactly.
 K5 to K9 hold no floating-point arithmetic: they move the rates the Python code would use into
 the entries it would build, in its order.  K10 is floating point: it replaces the dense
 eigendecomposition and scipy's `expm_multiply`, and agrees with them to about 1e-15 absolute
@@ -98,6 +102,12 @@ _SIG = {
     'tm_nb_free': (None, [VP]),
     'tm_coo_csr': (None, [I64, I64, VP, VP, VP, VP, VP, VP]),
     'tm_uexp': (I64, [I64, VP, VP, VP, VP, VP, VP, I64]),
+    'tm_uexp_io': (None, [I64, VP, VP, VP, VP, I64, VP, VP, I64, VP, VP]),
+    'tm_hidden': (VP, [VP, VP, I64, VP, VP, I64, VP, VP, VP, I64, I64, VP]),
+    'tm_hidden_fetch': (None, [VP, VP, VP, VP, VP, VP, VP]),
+    'tm_hidden_ne': (I64, [VP]),
+    'tm_hidden_free': (None, [VP]),
+    'tm_prune': (I64, [VP, I64, C.c_double, C.c_double, C.c_double, VP, VP]),
 }
 
 # the plan's int32 fields, in the order of the C side's F_* enum
@@ -605,8 +615,72 @@ class Generator:
                        _a(self.dat))
         self._args = (_a(self.ptr), _a(self.idx), _a(self.dat), _a(self.L))
 
+    @classmethod
+    def from_csr(cls, lib, ptr, idx, dat, L):
+        g = cls.__new__(cls)
+        g.lib, g.n = lib, int(L.shape[0])
+        g.ptr, g.idx, g.dat, g.L = ptr, idx, dat, L
+        g._args = (_a(ptr), _a(idx), _a(dat), _a(L))
+        return g
+
     def expm(self, x):
         x = np.ascontiguousarray(x, np.float64)
         y = np.empty_like(x)
         self.lib.tm_uexp(self.n, *self._args, _a(x), _a(y), 1)
         return y
+
+    def expm_io(self, in_idx, v, out_idx):
+        """y = exp(A) x with x zero but x[in_idx] = v; returns y[out_idx]."""
+        v = np.ascontiguousarray(v, np.float64)
+        out = np.empty(out_idx.size, np.float64)
+        self.lib.tm_uexp_io(self.n, *self._args, in_idx.size, _a(in_idx), _a(v), out_idx.size,
+                            _a(out_idx), _a(out))
+        return out
+
+
+def hidden(h, src, codes, act, ev_base, ev_orient, lens, budget, cap):
+    """A whole hidden step (K11, `_Runner._hidden` without links): (steps, status, size,
+    sorted closure (packed), its `Generator`, the sources' indices in it, any non-finite
+    rate).  status as `closure`; on a nonzero status the rest is None."""
+    S = to_words(src, h.W)
+    act = _i64(act)
+    eb = np.ascontiguousarray(ev_base, np.int32)
+    eo = np.ascontiguousarray(ev_orient, np.int32)
+    ln = np.ascontiguousarray(lens, np.float64)
+    cd = _i8(codes)
+    info = np.zeros(4, np.int64)
+    H = h.lib.tm_hidden(h.ptr, _a(S), S.shape[0], _a(cd), _a(act), act.size, _a(eb), _a(eo),
+                        _a(ln), -1 if budget is None else int(budget),
+                        -1 if cap is None else int(cap), _a(info))
+    steps, status, size, bad = (int(x) for x in info)
+    if status:
+        return steps, status, size, None, None, None, bool(bad)
+    try:
+        n, ne = size, int(h.lib.tm_hidden_ne(H))
+        X = np.empty((n, h.W), np.uint64)
+        ptr = np.empty(n + 1, np.int64)
+        idx = np.empty(ne, np.int64)
+        dat = np.empty(ne, np.float64)
+        L = np.empty(n, np.float64)
+        sidx = np.empty(S.shape[0], np.int64)
+        h.lib.tm_hidden_fetch(H, _a(X), _a(ptr), _a(idx), _a(dat), _a(L), _a(sidx))
+    finally:
+        h.lib.tm_hidden_free(H)
+    return (steps, 0, size, to_packed(X, h.nbytes), Generator.from_csr(h.lib, ptr, idx, dat, L),
+            sidx, bool(bad))
+
+
+# ---- K12 (TM-7) --------------------------------------------------------------------------------
+
+def prune(a, level, rtol, atol):
+    """`_Runner._prune`'s decision (level > 0, a.size > 1): (kept indices, increasing; dropped
+    mass), exactly as the numpy code (the same sort, tie groups and sequential sums), or None
+    when the kernel is off."""
+    if not active():
+        return None
+    a = np.ascontiguousarray(a, np.float64)
+    keep = np.empty(a.size, np.int64)
+    dr = np.zeros(1)
+    nk = int(_lib().tm_prune(_a(a), a.size, float(level), float(rtol), float(atol), _a(keep),
+                             _a(dr)))
+    return keep[:nk], float(dr[0])

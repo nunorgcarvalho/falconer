@@ -58,6 +58,9 @@ from ._rows import unique_rows
 
 __all__ = ['StateSpace', 'LimitExceeded']
 
+# `unique` uses the kernel (K7) from this many rows (below it numpy's call is as cheap)
+_UNIQUE_C = 64
+
 
 class LimitExceeded(Exception):
     """A limit of stage B was reached: `what` is 'live' (live states after pruning), 'steps'
@@ -94,6 +97,7 @@ class StateSpace:
         self._cursors = {}                  # code set (bytes) -> its search cursor
         self._moves = None                  # the incremental checker, built on first use
         self._kplan = None                  # the C kernel's plan and search plan, on first use
+        self._part_memo = {}                # configurations: label row -> Partition
         self.incremental_min = INCREMENTAL_MIN
         self.has_links = bool(getattr(cp, 'links', None))
         if self.has_links:
@@ -178,6 +182,10 @@ class StateSpace:
         if packed.shape[0] == 0:
             z = np.zeros(0, np.int64)
             return (packed, z, z) if return_index else (packed, z)
+        if packed.shape[0] >= _UNIQUE_C and _kernel.active():
+            # K7: the same rows, first occurrences and inverse
+            U, first, inv = _kernel.unique(packed)
+            return (U, first, inv) if return_index else (U, inv)
         k = _void(packed)
         _, first, inv = np.unique(k, return_index=True, return_inverse=True)
         if return_index:
@@ -427,7 +435,7 @@ class StateSpace:
                 raise LimitExceeded('steps', 'closure')
             if status == 2:
                 raise LimitExceeded('live', 'closure of %d states' % size)
-            return self.unique(X)[0], steps
+            return X, steps                              # sorted and distinct (K6)
         events = np.asarray(events, dtype=np.int64)
         masks = self.event_masks[events]
         E = masks.shape[0]
@@ -486,21 +494,26 @@ class StateSpace:
         if k == 0:
             out = ([], np.zeros(0, np.int64))
             return out + (np.zeros(0),) if weights is not None else out
-        ids = self.slot_ids(packed, links)
-        S = ids.shape[1]
-        # canonical labels: each slot takes the position of the first slot with its founder id
-        order = np.argsort(ids, axis=1, kind='stable')
-        srt = np.take_along_axis(ids, order, axis=1)
-        newg = np.ones_like(srt, dtype=bool)
-        newg[:, 1:] = srt[:, 1:] != srt[:, :-1]
-        pos = np.where(newg, np.arange(S)[None, :], 0)
-        pos = np.maximum.accumulate(pos, axis=1)
-        firstslot = np.take_along_axis(order, pos, axis=1)
-        canon = np.empty_like(firstslot)
-        np.put_along_axis(canon, order, firstslot, axis=1)
-        canon = canon.astype(np.int16 if S < 30000 else np.int32)
-        rows, inv = unique_rows(canon)
         cp = self.cp
+        S = 2 * int(cp.observed.size) + 2 * int(cp.targets.size)
+        h = self._kernel(lazy_ok=True) if not self.has_links and S < 30000 else None
+        if h is not None:
+            canon = _kernel.canon_rows(h, packed, S)        # K8: the same labels
+        else:
+            ids = self.slot_ids(packed, links)
+            # canonical labels: each slot takes the position of the first slot with its
+            # founder id
+            order = np.argsort(ids, axis=1, kind='stable')
+            srt = np.take_along_axis(ids, order, axis=1)
+            newg = np.ones_like(srt, dtype=bool)
+            newg[:, 1:] = srt[:, 1:] != srt[:, :-1]
+            pos = np.where(newg, np.arange(S)[None, :], 0)
+            pos = np.maximum.accumulate(pos, axis=1)
+            firstslot = np.take_along_axis(order, pos, axis=1)
+            canon = np.empty_like(firstslot)
+            np.put_along_axis(canon, order, firstslot, axis=1)
+            canon = canon.astype(np.int16 if S < 30000 else np.int32)
+        rows, inv = unique_rows(canon)
         no = int(cp.observed.size)
         lab = self.lab_obs
         codes = []
@@ -510,11 +523,15 @@ class StateSpace:
             codes += [cp.target_slot(t, 0), cp.target_slot(t, 1)]
         parts, pidx = [], {}
         rmap = np.empty(rows.shape[0], dtype=np.int64)
+        memo = self._part_memo.setdefault(tuple(codes), {})
         for r in range(rows.shape[0]):
-            cls = {}
-            for s in range(S):
-                cls.setdefault(int(rows[r, s]), []).append(codes[s])
-            p = Partition(tuple(sorted(tuple(sorted(c)) for c in cls.values())))
+            rk = rows[r].tobytes()
+            p = memo.get(rk)                 # the partition of a label row seen before
+            if p is None:
+                cls = {}
+                for s, lab_s in enumerate(rows[r].tolist()):
+                    cls.setdefault(lab_s, []).append(codes[s])
+                p = memo[rk] = Partition(tuple(sorted(tuple(sorted(c)) for c in cls.values())))
             q = pidx.get(p)
             if q is None:
                 q = pidx[p] = len(parts)

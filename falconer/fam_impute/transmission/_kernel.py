@@ -5,14 +5,37 @@ and as the fallback when the kernel cannot be built:
   * K1 the memoized, resumable search (`StateSpace.start` through `StateSpace.cursor`);
   * K2 `StateSpace.consistent`, `consistent_moves` (incremental), `closure` and `pair_codes`;
   * K3 the lumped chain's class listing (`_lumped._Classes.members`);
-  * K4 the lumped chain's class ids (`_lumped._Classes.ids`).
+  * K4 the lumped chain's class ids (`_lumped._Classes.ids`);
+  * K5 the chain's breakpoint step (`_chain._Runner._jump`): the single-event moves of the
+    live states, their distinct states, the incremental check and the matrix entries;
+  * K6 the hidden moves' bookkeeping (`_chain._Runner._hidden`): the map indices of the
+    events, the generator's off-diagonal entries, and the closure fetched in sorted order;
+  * K7 `StateSpace.unique` (sorted distinct rows, first occurrences, inverse);
+  * K8 `StateSpace.configurations`' canonical slot labels (no links), by K4's row builder;
+  * K9 the lumped chain's neighbors (`_lumped._Classes._neighbors`, no links): the class ids
+    of every usable event applied to every sampled state, with the key rows computed
+    incrementally (only the nodes an event affects) and the classes created in the order of
+    `ids(unique(candidates))`.
+  * K10 the hidden moves' matrix exponential (`_chain._Runner._hidden`, no links): exp(A) x
+    by uniformization, applied to vectors (`Generator`; `_chain` module notes);
+  * K11 a whole hidden step in one call (`hidden`): the closure, its sorted states, the
+    generator's entries and total rates, the sources' indices;
+  * K12 the chain's pruning decision (`prune`, `_chain._Runner._prune`): the same sort, tie
+    groups and sequential sums as the numpy code, so the same kept states exactly.
+K5 to K9 hold no floating-point arithmetic: they move the rates the Python code would use into
+the entries it would build, in its order.  K10 is floating point: it replaces the dense
+eigendecomposition and scipy's `expm_multiply`, and agrees with them to about 1e-15 absolute
+on the weights (to a few ulps relative per entry, where they are accurate to ~1e-16 of the
+largest entry); the chain's posteriors then match the Python path to within 1e-12 and log Z to
+1e-10 relative, and its discrete outputs (live sets, step counts, stop reasons) exactly on the
+benchmarks (TM-7).
 Each method calls the kernel when `active()` holds and its state space allows it (states of at
 most `MAXW` 64-bit words; lazy links keep the Python path, as their check is not per state),
-and otherwise runs its Python code.  The two paths give the same outputs exactly: the same
-states in the same order, the same step counts in the same algorithm steps (D-0110), the same
-stop reasons; the chain around them is the same Python, so its posteriors are the same too.
-The kernels hold no floating point, so the chain's CPU-robust decisions (`_chain`, "CPU-robust
-pruning") are untouched by them.
+and otherwise runs its Python code.  K1 to K9 give the same outputs exactly: the same states
+in the same order, the same step counts in the same algorithm steps (D-0110), the same stop
+reasons.  K10's arithmetic is plain C (no BLAS), so its results are the same on every CPU, and
+its last-bit differences from numpy sit far below the chain's pruning tie tolerances (`_chain`,
+"CPU-robust pruning").
 
 `FSG_NO_KERNEL=1` turns off all of falconer's kernels; `use_kernel(False)` this one only (the
 reference path, for tests).  The memo stores only subtrees of at least `memo_min()` steps
@@ -66,6 +89,25 @@ _SIG = {
     'tm_class_ids': (I64, [VP, VP, VP, I64, I64, VP, VP]),
     'tm_pair_codes': (None, [VP, VP, I64, VP]),
     'tm_maxw': (C.c_int, []),
+    'tm_unique': (I64, [VP, I64, C.c_int, VP, VP, VP]),
+    'tm_mapidx': (None, [VP, VP, I64, VP, I64, VP, VP, VP]),
+    'tm_flip_entries': (I64, [VP, VP, I64, VP, I64, VP, VP, VP]),
+    'tm_jump': (VP, [VP, VP, I64, VP, I64, VP, VP, VP, VP, VP, VP]),
+    'tm_jump_fetch': (None, [VP, VP, VP, VP, VP]),
+    'tm_jump_free': (None, [VP]),
+    'tm_closure_fetch_sorted': (None, [VP, VP]),
+    'tm_class_rows': (None, [VP, VP, I64, VP, I64, VP, VP]),
+    'tm_nb_new': (VP, [VP, VP, VP, I64, VP, I64, VP]),
+    'tm_nb_ids': (I64, [VP, VP, I64, VP, VP]),
+    'tm_nb_free': (None, [VP]),
+    'tm_coo_csr': (None, [I64, I64, VP, VP, VP, VP, VP, VP]),
+    'tm_uexp': (I64, [I64, VP, VP, VP, VP, VP, VP, I64]),
+    'tm_uexp_io': (None, [I64, VP, VP, VP, VP, I64, VP, VP, I64, VP, VP]),
+    'tm_hidden': (VP, [VP, VP, I64, VP, VP, I64, VP, VP, VP, I64, I64, VP]),
+    'tm_hidden_fetch': (None, [VP, VP, VP, VP, VP, VP, VP]),
+    'tm_hidden_ne': (I64, [VP]),
+    'tm_hidden_free': (None, [VP]),
+    'tm_prune': (I64, [VP, I64, C.c_double, C.c_double, C.c_double, VP, VP]),
 }
 
 # the plan's int32 fields, in the order of the C side's F_* enum
@@ -176,6 +218,12 @@ def _csr(lists):
 
 def _p(a):
     return None if a is None else a.ctypes.data_as(VP)
+
+
+def _a(a):
+    """The address of an array's data as an int (cheaper than `_p`).  It does not keep the
+    array alive: pass only arrays the caller holds in a variable."""
+    return a.ctypes.data
 
 
 def _i8(x):
@@ -305,7 +353,8 @@ def consistent(h, packed, codes):
     X = to_words(packed, h.W)
     ok = np.zeros(X.shape[0], np.uint8)
     if X.shape[0]:
-        h.lib.tm_consistent(h.ptr, _p(X), X.shape[0], _p(_i8(codes)), _p(ok))
+        cd = _i8(codes)
+        h.lib.tm_consistent(h.ptr, _a(X), X.shape[0], _a(cd), _a(ok))
     return ok.astype(bool)
 
 
@@ -331,21 +380,22 @@ def check_moves(h, src, src_idx, ev, codes, prev):
 
 
 def closure(h, seeds, codes, events, budget, cap):
-    """`StateSpace.closure` (non-lazy): (packed states in any order, steps, status, size);
+    """`StateSpace.closure` (non-lazy): (packed states, sorted, steps, status, size);
     status 0 done, 1 over `budget` steps, 2 over `cap` states (None: no limit)."""
     S = to_words(seeds, h.W)
     events = _i64(events)
     info = np.zeros(3, np.int64)
-    c = h.lib.tm_closure(h.ptr, _p(S), S.shape[0], _p(_i8(codes)), _p(events), events.size,
+    cd = _i8(codes)
+    c = h.lib.tm_closure(h.ptr, _a(S), S.shape[0], _a(cd), _a(events), events.size,
                          -1 if budget is None else int(budget), -1 if cap is None else int(cap),
-                         _p(info))
+                         _a(info))
     try:
         steps, status, size = (int(x) for x in info)
         if status:
             return np.zeros((0, h.nbytes), np.uint8), steps, status, size
         out = np.empty((size, h.W), np.uint64)
         if size:
-            h.lib.tm_closure_fetch(c, _p(out))
+            h.lib.tm_closure_fetch_sorted(c, _p(out))
         return to_packed(out, h.nbytes), steps, 0, size
     finally:
         h.lib.tm_closure_free(c)
@@ -433,6 +483,27 @@ class ClassTable:
         self.ptr = h.lib.tm_ctab_new(h.ptr, _p(sc), _p(kb) if kb.size else None, kb.size)
         weakref.finalize(self, h.lib.tm_ctab_free, self.ptr)
 
+    def neighbors(self, packed, ev, chunk, count):
+        """K9: (ids (k, len(ev)), packed states of the classes created, in creation order) of
+        every event `ev` applied to every state, as `_Classes.ids(unique(candidates))[inv]`.
+        `count(n)` is called with the number of distinct candidates before any class is
+        created (it may raise: then nothing is created)."""
+        X = to_words(packed, self.h.W)
+        ev = _i64(ev)
+        k = X.shape[0]
+        info = np.zeros(1, np.int64)
+        b = self.h.lib.tm_nb_new(self.ptr, self.h.ptr, _p(X), k, _p(ev), ev.size, _p(info))
+        try:
+            nu = int(info[0])
+            count(nu)
+            ids = np.empty(k * ev.size, np.int64)
+            new = np.empty((max(nu, 1), self.h.W), np.uint64)
+            nn = int(self.h.lib.tm_nb_ids(b, self.ptr, int(chunk), _p(ids), _p(new))) \
+                if k * ev.size else 0
+            return ids.reshape(k, ev.size), to_packed(new[:nn], self.h.nbytes)
+        finally:
+            self.h.lib.tm_nb_free(b)
+
     def ids(self, packed, chunk):
         """(ids (k,), new (m,)): `_Classes.ids` of packed states (-1 invalid), and the index
         into `packed` of the first state of each class created, in creation order."""
@@ -443,3 +514,173 @@ class ClassTable:
         nn = int(self.h.lib.tm_class_ids(self.ptr, self.h.ptr, _p(X), k, int(chunk), _p(ids),
                                          _p(new))) if k else 0
         return ids, new[:nn]
+
+
+# ---- K5-K7 (TM-7) ------------------------------------------------------------------------------
+
+def unique(packed):
+    """(sorted distinct rows, first occurrence (nu,), inverse (k,)): `StateSpace.unique` of
+    packed rows (byte order, as their void view sorts)."""
+    lib = _lib()
+    P = np.asarray(packed, np.uint8)
+    k, nb = P.shape
+    W = words(8 * nb)
+    X = to_words(P, W)
+    U = np.empty((k, W), np.uint64)
+    first = np.empty(k, np.int64)
+    inv = np.empty(k, np.int64)
+    nu = int(lib.tm_unique(_p(X), k, W, _p(U), _p(first), _p(inv)))
+    return to_packed(U[:nu], nb), first[:nu], inv
+
+
+def mapidx(h, packed, act, ev_base, ev_orient):
+    """(k, len(act)) int64: `_Runner._mapidx(packed)[:, act]`, in the same (Fortran) memory
+    order as that column selection, so that reductions over its rows round the same."""
+    X = to_words(packed, h.W)
+    act = _i64(act)
+    out = np.empty((act.size, X.shape[0]), np.int64)
+    if out.size:
+        eb = np.ascontiguousarray(ev_base, np.int32)
+        eo = np.ascontiguousarray(ev_orient, np.int32)
+        h.lib.tm_mapidx(h.ptr, _a(X), X.shape[0], _a(act), act.size, _a(eb), _a(eo), _a(out))
+    return out.T
+
+
+def flip_entries(h, S, act):
+    """(rows, cols, q) of the hidden-move generator's off-diagonal entries of the sorted set
+    S: per event act[q] in turn, each state whose flip is in S, in index order."""
+    X = to_words(S, h.W)
+    act = _i64(act)
+    n = X.shape[0]
+    m = n * act.size
+    rows, cols, qs = (np.empty(m, np.int64) for _ in range(3))
+    ne = int(h.lib.tm_flip_entries(h.ptr, _a(X), n, _a(act), act.size, _a(rows), _a(cols),
+                                   _a(qs))) if m else 0
+    return rows[:ne], cols[:ne], qs[:ne]
+
+
+def jump(h, src, act, ev_base, ev_orient, rates, codes, prev):
+    """The breakpoint step's bookkeeping (`_Runner._jump`): (number of distinct candidates,
+    the consistent ones sorted (packed), entry rows, cols, data)."""
+    S = to_words(src, h.W)
+    act = _i64(act)
+    info = np.zeros(3, np.int64)
+    eb = np.ascontiguousarray(ev_base, np.int32)
+    eo = np.ascontiguousarray(ev_orient, np.int32)
+    rt = np.ascontiguousarray(rates, np.float64)
+    cd, pv = _i8(codes), _i8(prev)
+    j = h.lib.tm_jump(h.ptr, _a(S), S.shape[0], _a(act), act.size, _a(eb), _a(eo), _a(rt),
+                      _a(cd), _a(pv), _a(info))
+    try:
+        nu, nok, ne = (int(x) for x in info)
+        out = np.empty((nok, h.W), np.uint64)
+        rows, cols = np.empty(ne, np.int64), np.empty(ne, np.int64)
+        data = np.empty(ne, np.float64)
+        if nok or ne:
+            h.lib.tm_jump_fetch(j, _a(out), _a(rows), _a(cols), _a(data))
+        return nu, to_packed(out, h.nbytes), rows, cols, data
+    finally:
+        h.lib.tm_jump_free(j)
+
+
+def canon_rows(h, packed, S):
+    """(k, S) int16: the canonical slot labels of `StateSpace.configurations` (each slot
+    labeled by the first slot with its founder id; observed people's slots, then the
+    targets'), for a compiled pedigree without links (K4's row builder, part 0)."""
+    X = to_words(packed, h.W)
+    k = X.shape[0]
+    rows = np.empty((k, S), np.int16)
+    valid = np.empty(max(k, 1), np.uint8)
+    if k:
+        h.lib.tm_class_rows(h.ptr, _a(X), k, None, 0, _a(rows), _a(valid))
+    return rows
+
+
+# ---- K10 (TM-7) --------------------------------------------------------------------------------
+
+class Generator:
+    """A hidden-move generator A = O - diag(L) (O symmetric, nonnegative, from COO entries;
+    L each state's total rate) whose `expm(x)` is exp(A) x by uniformization (K10)."""
+
+    def __init__(self, lib, n, rows, cols, w, L):
+        self.lib, self.n = lib, int(n)
+        rows, cols = _i64(rows), _i64(cols)
+        w = np.ascontiguousarray(w, np.float64)
+        ne = rows.size
+        self.ptr = np.empty(self.n + 1, np.int64)
+        self.idx = np.empty(ne, np.int64)
+        self.dat = np.empty(ne, np.float64)
+        self.L = np.ascontiguousarray(L, np.float64)
+        lib.tm_coo_csr(self.n, ne, _a(rows), _a(cols), _a(w), _a(self.ptr), _a(self.idx),
+                       _a(self.dat))
+        self._args = (_a(self.ptr), _a(self.idx), _a(self.dat), _a(self.L))
+
+    @classmethod
+    def from_csr(cls, lib, ptr, idx, dat, L):
+        g = cls.__new__(cls)
+        g.lib, g.n = lib, int(L.shape[0])
+        g.ptr, g.idx, g.dat, g.L = ptr, idx, dat, L
+        g._args = (_a(ptr), _a(idx), _a(dat), _a(L))
+        return g
+
+    def expm(self, x):
+        x = np.ascontiguousarray(x, np.float64)
+        y = np.empty_like(x)
+        self.lib.tm_uexp(self.n, *self._args, _a(x), _a(y), 1)
+        return y
+
+    def expm_io(self, in_idx, v, out_idx):
+        """y = exp(A) x with x zero but x[in_idx] = v; returns y[out_idx]."""
+        v = np.ascontiguousarray(v, np.float64)
+        out = np.empty(out_idx.size, np.float64)
+        self.lib.tm_uexp_io(self.n, *self._args, in_idx.size, _a(in_idx), _a(v), out_idx.size,
+                            _a(out_idx), _a(out))
+        return out
+
+
+def hidden(h, src, codes, act, ev_base, ev_orient, lens, budget, cap):
+    """A whole hidden step (K11, `_Runner._hidden` without links): (steps, status, size,
+    sorted closure (packed), its `Generator`, the sources' indices in it, any non-finite
+    rate).  status as `closure`; on a nonzero status the rest is None."""
+    S = to_words(src, h.W)
+    act = _i64(act)
+    eb = np.ascontiguousarray(ev_base, np.int32)
+    eo = np.ascontiguousarray(ev_orient, np.int32)
+    ln = np.ascontiguousarray(lens, np.float64)
+    cd = _i8(codes)
+    info = np.zeros(4, np.int64)
+    H = h.lib.tm_hidden(h.ptr, _a(S), S.shape[0], _a(cd), _a(act), act.size, _a(eb), _a(eo),
+                        _a(ln), -1 if budget is None else int(budget),
+                        -1 if cap is None else int(cap), _a(info))
+    steps, status, size, bad = (int(x) for x in info)
+    if status:
+        return steps, status, size, None, None, None, bool(bad)
+    try:
+        n, ne = size, int(h.lib.tm_hidden_ne(H))
+        X = np.empty((n, h.W), np.uint64)
+        ptr = np.empty(n + 1, np.int64)
+        idx = np.empty(ne, np.int64)
+        dat = np.empty(ne, np.float64)
+        L = np.empty(n, np.float64)
+        sidx = np.empty(S.shape[0], np.int64)
+        h.lib.tm_hidden_fetch(H, _a(X), _a(ptr), _a(idx), _a(dat), _a(L), _a(sidx))
+    finally:
+        h.lib.tm_hidden_free(H)
+    return (steps, 0, size, to_packed(X, h.nbytes), Generator.from_csr(h.lib, ptr, idx, dat, L),
+            sidx, bool(bad))
+
+
+# ---- K12 (TM-7) --------------------------------------------------------------------------------
+
+def prune(a, level, rtol, atol):
+    """`_Runner._prune`'s decision (level > 0, a.size > 1): (kept indices, increasing; dropped
+    mass), exactly as the numpy code (the same sort, tie groups and sequential sums), or None
+    when the kernel is off."""
+    if not active():
+        return None
+    a = np.ascontiguousarray(a, np.float64)
+    keep = np.empty(a.size, np.int64)
+    dr = np.zeros(1)
+    nk = int(_lib().tm_prune(_a(a), a.size, float(level), float(rtol), float(atol), _a(keep),
+                             _a(dr)))
+    return keep[:nk], float(dr[0])

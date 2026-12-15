@@ -9,14 +9,22 @@
  *   K3  tm_enum (the plain search with a partition observation: the lumped chain's class
  *       listing)
  *   K4  tm_class_rows (class key rows), tm_ctab_new / tm_class_ids (class ids)
+ *   K5-K7 (TM-7) tm_jump (the chain's breakpoint step), tm_mapidx / tm_flip_entries /
+ *       tm_closure_fetch_sorted (the hidden moves' bookkeeping), tm_unique
+ *   K9  (TM-7) tm_nb_new / tm_nb_ids: the lumped chain's neighbors and their class ids
+ *   K10 (TM-7) tm_coo_csr / tm_uexp / tm_uexp_io: the hidden moves' matrix exponential
+ *       applied to vectors by uniformization
+ *   K11 (TM-7) tm_hidden: a whole hidden step (closure, sorted states, generator, sources)
+ *   K12 (TM-7) tm_prune: the chain's pruning decision, exactly as the numpy code
  *
- * States are W little-endian uint64 words (W <= MAXW).  Every output equals falconer's Python
+ * States are W little-endian uint64 words (W <= MAXW).  K1 to K9 equal falconer's Python
  * exactly: the same states in the same order, the same step counts (the memo and the
- * incremental checks change no output).  Only integer and bit operations: no decision here
- * depends on floating point, so the outputs are the same on every CPU (the chain's
- * floating-point decisions, pruning among them, stay in Python; _chain.py, "CPU-robust
- * pruning").  Single-threaded; no globals besides constants.
+ * incremental checks change no output), with only integer and bit operations.  K10 is the one
+ * floating-point kernel: plain C (no BLAS, -ffp-contract=off), so the same on every CPU; it
+ * makes no decision (pruning stays in Python; _chain.py, "CPU-robust pruning").
+ * Single-threaded; no globals besides constants.
  */
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1276,59 +1284,182 @@ static i32 part_key(const ctab_t *t, const int16_t *r, i32 *buf, i32 *gl, i32 *g
     return len;
 }
 
-/* ids (k), the states that become new classes' representatives (new_first, in creation
- * order; returns their number).  chunk: falconer's chunk (20000). */
-i64 tm_class_ids(ctab_t *t, const plan_t *p, const u64 *X, i64 k, i64 chunk, i64 *ids, i64 *new_first) {
+/* class ids of one chunk of key rows (n rows): ids (n), and the rows whose class is new
+ * (newi, chunk positions, in creation order); returns their number.  The distinct rows are
+ * keyed in sorted row order, as np.unique gives them to falconer's `_Classes.ids`. */
+static i64 ids_chunk(ctab_t *t, const int16_t *rows, const uint8_t *valid, i64 n, i64 *ids, i64 *newi) {
     int m = t->m, S = t->S;
-    i64 cs = chunk < k ? chunk : k, nnew = 0;
-    int16_t *rows = (int16_t *)xmalloc(sizeof(int16_t) * (size_t)(cs * m + 1));
-    uint8_t *valid = (uint8_t *)xmalloc((size_t)cs + 1);
-    i64 *idx = (i64 *)xmalloc(sizeof(i64) * (cs + 1)), *tmp = (i64 *)xmalloc(sizeof(i64) * (cs + 1));
-    i64 *gid = (i64 *)xmalloc(sizeof(i64) * (cs + 1));
+    i64 nnew = 0;
+    i64 *idx = (i64 *)xmalloc(sizeof(i64) * (n + 1)), *tmp = (i64 *)xmalloc(sizeof(i64) * (n + 1));
+    i64 *gid = (i64 *)xmalloc(sizeof(i64) * (n + 1));
     i32 *buf = (i32 *)xmalloc(sizeof(i32) * (S + 1)), *gl = (i32 *)xmalloc(sizeof(i32) * (S + 1));
     i32 *go = (i32 *)xmalloc(sizeof(i32) * (S + 1)), *gs = (i32 *)xmalloc(sizeof(i32) * (S + 1));
     uint8_t *key = (uint8_t *)xmalloc((size_t)t->nparts * (4 + 8 * S) + 2 * t->nkb + 8);
-    i64 hcap = 64; while (hcap < 2 * cs) hcap <<= 1;
-    i64 *hslot = (i64 *)xmalloc(sizeof(i64) * hcap), *rep = (i64 *)xmalloc(sizeof(i64) * (cs + 1));
-    i64 *tmp2 = (i64 *)xmalloc(sizeof(i64) * (cs + 1));
-    u64 *uhash = (u64 *)xmalloc(sizeof(u64) * (cs + 1));
+    i64 hcap = 64; while (hcap < 2 * n) hcap <<= 1;
+    i64 *hslot = (i64 *)xmalloc(sizeof(i64) * hcap), *rep = (i64 *)xmalloc(sizeof(i64) * (n + 1));
+    i64 *tmp2 = (i64 *)xmalloc(sizeof(i64) * (n + 1));
+    u64 *uhash = (u64 *)xmalloc(sizeof(u64) * (n + 1));
+    /* distinct rows by hashing (first occurrences, in order), then those sorted: the order
+       np.unique gives them */
+    i64 nu = 0, hm = hcap - 1;
+    memset(hslot, -1, sizeof(i64) * hcap);
+    for (i64 i = 0; i < n; i++) {
+        const int16_t *r = rows + i * m;
+        u64 hh = hbytes((const uint8_t *)r, 2 * (i64)m);
+        i64 q = (i64)(hh & (u64)hm);
+        for (;;) {
+            i64 u = hslot[q];
+            if (u < 0) { hslot[q] = nu; uhash[nu] = hh; idx[nu] = i; rep[i] = nu; nu++; break; }
+            if (uhash[u] == hh && !rowcmp(rows + idx[u] * m, r, m)) { rep[i] = u; break; }
+            q = (q + 1) & hm;
+        }
+    }
+    for (i64 u = 0; u < nu; u++) tmp2[u] = idx[u];
+    sort_rows(tmp2, tmp, nu, rows, m);
+    for (i64 q = 0; q < nu; q++) {
+        i64 i0 = tmp2[q];
+        i64 uid = -1;
+        if (valid[i0]) {
+            const int16_t *r = rows + i0 * m;
+            i32 len = 0;
+            for (int part = 0; part < t->nparts; part++) len += part_key(t, r + part * S, buf, gl, go, gs, key + len);
+            memcpy(key + len, r + t->nparts * S, sizeof(int16_t) * t->nkb); len += 2 * t->nkb;
+            int cr; uid = ctab_get(t, key, len, &cr);
+            if (cr) newi[nnew++] = i0;
+        }
+        gid[rep[i0]] = uid;          /* by distinct-row number */
+    }
+    for (i64 i = 0; i < n; i++) ids[i] = valid[i] ? gid[rep[i]] : -1;
+    free(idx); free(tmp); free(gid); free(buf); free(gl); free(go); free(gs); free(key);
+    free(hslot); free(rep); free(tmp2); free(uhash);
+    return nnew;
+}
+
+/* ids (k), the states that become new classes' representatives (new_first, in creation
+ * order; returns their number).  chunk: falconer's chunk (20000). */
+i64 tm_class_ids(ctab_t *t, const plan_t *p, const u64 *X, i64 k, i64 chunk, i64 *ids, i64 *new_first) {
+    int m = t->m;
+    i64 cs = chunk < k ? chunk : k, nnew = 0;
+    int16_t *rows = (int16_t *)xmalloc(sizeof(int16_t) * (size_t)(cs * m + 1));
+    uint8_t *valid = (uint8_t *)xmalloc((size_t)cs + 1);
+    i64 *newi = (i64 *)xmalloc(sizeof(i64) * (cs + 1));
     for (i64 a = 0; a < k; a += chunk) {
         i64 n = k - a < chunk ? k - a : chunk;
         tm_class_rows(p, X + a * p->W, n, t->kb, t->nkb, rows, valid);
-        /* distinct rows by hashing (first occurrences, in order), then those sorted: the
-           order np.unique gives them */
-        i64 nu = 0, hm = hcap - 1;
-        memset(hslot, -1, sizeof(i64) * hcap);
-        for (i64 i = 0; i < n; i++) {
-            const int16_t *r = rows + i * m;
-            u64 hh = hbytes((const uint8_t *)r, 2 * (i64)m);
-            i64 q = (i64)(hh & (u64)hm);
-            for (;;) {
-                i64 u = hslot[q];
-                if (u < 0) { hslot[q] = nu; uhash[nu] = hh; idx[nu] = i; rep[i] = nu; nu++; break; }
-                if (uhash[u] == hh && !rowcmp(rows + idx[u] * m, r, m)) { rep[i] = u; break; }
-                q = (q + 1) & hm;
-            }
-        }
-        for (i64 u = 0; u < nu; u++) tmp2[u] = idx[u];
-        sort_rows(tmp2, tmp, nu, rows, m);
-        for (i64 q = 0; q < nu; q++) {
-            i64 i0 = tmp2[q];
-            i64 uid = -1;
-            if (valid[i0]) {
-                const int16_t *r = rows + i0 * m;
-                i32 len = 0;
-                for (int part = 0; part < t->nparts; part++) len += part_key(t, r + part * S, buf, gl, go, gs, key + len);
-                memcpy(key + len, r + t->nparts * S, sizeof(int16_t) * t->nkb); len += 2 * t->nkb;
-                int cr; uid = ctab_get(t, key, len, &cr);
-                if (cr) new_first[nnew++] = a + i0;
-            }
-            gid[rep[i0]] = uid;          /* by distinct-row number */
-        }
-        for (i64 i = 0; i < n; i++) ids[a + i] = valid[i] ? gid[rep[i]] : -1;
+        i64 nn = ids_chunk(t, rows, valid, n, ids + a, newi);
+        for (i64 q = 0; q < nn; q++) new_first[nnew++] = a + newi[q];
     }
-    free(rows); free(valid); free(idx); free(tmp); free(gid); free(buf); free(gl); free(go); free(gs); free(key);
-    free(hslot); free(rep); free(tmp2); free(uhash);
+    free(rows); free(valid); free(newi);
+    return nnew;
+}
+
+/* ---------------------------------------------------------------------------------------- */
+/* K9 (TM-7) the lumped chain's neighbors (`_Classes._neighbors`, no links): every usable     */
+/* event applied to every sampled state, the key rows computed incrementally from each      */
+/* state's alleles (only the nodes the event affects), the distinct candidates sorted (as    */
+/* falconer's `unique`) and their class ids in falconer's chunks of that order.              */
+
+static void sort_states(i64 *idx, i64 k, const u64 *X, int W);
+
+typedef struct {
+    int W, m;
+    i64 n, ne, nc;               /* states, events, candidates (n*ne) */
+    hset_t h;                    /* distinct candidates, first-occurrence order */
+    int16_t *rows;               /* per distinct candidate: its key row */
+    i64 rcap;
+    i64 *inv;                    /* per candidate: its distinct index (insertion order) */
+} nb_t;
+
+void tm_nb_free(nb_t *b) { if (b) { hs_free(&b->h); free(b->rows); free(b->inv); free(b); } }
+
+/* the key row (part 0, then the key bits) of the state with alleles al and observed ids ids */
+static void key_row(const plan_t *p, const u64 *s, const i32 *ids_obs, const i32 *al_t, const i32 *kb,
+                    i64 nkb, i32 *first, i32 *slot, int16_t *row) {
+    int no = p->no, nt = p->nt, S = 2 * no + 2 * nt;
+    for (int j = 0; j < 2 * no; j++) slot[j] = ids_obs[j];
+    for (int t = 0; t < nt; t++) { slot[2 * no + 2 * t] = al_t[2 * t]; slot[2 * no + 2 * t + 1] = al_t[2 * t + 1]; }
+    for (int q = 0; q < S; q++) { if (first[slot[q]] < 0) first[slot[q]] = q; row[q] = (int16_t)first[slot[q]]; }
+    for (int q = 0; q < S; q++) first[slot[q]] = -1;
+    for (i64 q = 0; q < nkb; q++) row[S + q] = (int16_t)getbit(s, kb[q]);
+}
+
+/* info[0]: distinct candidates (the class evaluations falconer counts) */
+nb_t *tm_nb_new(const ctab_t *t, const plan_t *p, const u64 *X, i64 n, const i64 *ev, i64 ne, i64 *info) {
+    int W = p->W, no = p->no, nt = p->nt, nn = p->n;
+    nb_t *b = (nb_t *)xcalloc(1, sizeof(nb_t));
+    b->W = W; b->m = t->m; b->n = n; b->ne = ne; b->nc = n * ne;
+    hs_init(&b->h, W, n * ne + 16);
+    b->rcap = n * ne + 16;
+    b->rows = (int16_t *)xmalloc(sizeof(int16_t) * (size_t)b->rcap * b->m);
+    b->inv = (i64 *)xmalloc(sizeof(i64) * (size_t)(n * ne + 1));
+    i32 *al = (i32 *)xmalloc(sizeof(i32) * (2 * nn + 1)), *nal = (i32 *)xmalloc(sizeof(i32) * (2 * nn + 1));
+    i32 *ids = (i32 *)xmalloc(sizeof(i32) * (2 * no + 1)), *nids = (i32 *)xmalloc(sizeof(i32) * (2 * no + 1));
+    i32 *alt = (i32 *)xmalloc(sizeof(i32) * (2 * nt + 1));
+    i32 *first = (i32 *)xmalloc(sizeof(i32) * (p->NF + 1)), *slot = (i32 *)xmalloc(sizeof(i32) * (2 * no + 2 * nt + 1));
+    for (int q = 0; q <= p->NF; q++) first[q] = -1;
+    u64 tt[MAXW];
+    for (i64 i = 0; i < n; i++) {
+        const u64 *s = X + i * W;
+        alleles(p, s, NULL, al);
+        for (int j = 0; j < no; j++) obs_id(p, s, al, j, ids + 2 * j);
+        for (i64 q = 0; q < ne; q++) {
+            int e = (int)ev[q];
+            const u64 *mk = p->ev + (i64)e * W;
+            for (int w = 0; w < W; w++) tt[w] = s[w] ^ mk[w];
+            int cr; i64 u = hs_find(&b->h, tt, 1, 0, &cr);
+            b->inv[i * ne + q] = u;
+            if (!cr) continue;
+            /* the new candidate's row, from s's alleles and the nodes e affects */
+            const uint8_t *am = p->affm + (size_t)e * nn, *om = p->aobsm + (size_t)e * no;
+            for (int x = p->aff_ptr[e]; x < p->aff_ptr[e + 1]; x++) {
+                int v = p->aff[x];
+                for (int uu = 0; uu < 2; uu++) {
+                    int kd = SRC_KIND(p, v, uu), ar = SRC_ARG(p, v, uu);
+                    if (kd == OWN) { nal[2 * v + uu] = al[2 * v + uu]; continue; }
+                    const i32 *pa = am[ar] ? nal + 2 * ar : al + 2 * ar;
+                    nal[2 * v + uu] = kd == PIN ? pa[0] : pa[getbit(tt, SRC_BIT(p, v, uu))];
+                }
+            }
+            for (int j = 0; j < no; j++) {
+                if (om[j]) { int v = p->f[F_OBS_NODE][j]; obs_id(p, tt, am[v] ? nal : al, j, nids + 2 * j); }
+                else { nids[2 * j] = ids[2 * j]; nids[2 * j + 1] = ids[2 * j + 1]; }
+            }
+            for (int k = 0; k < nt; k++) {
+                int v = p->f[F_TARGETS][k];
+                const i32 *src = am[v] ? nal : al;
+                alt[2 * k] = src[2 * v]; alt[2 * k + 1] = src[2 * v + 1];
+            }
+            key_row(p, tt, nids, alt, t->kb, t->nkb, first, slot, b->rows + u * b->m);
+        }
+    }
+    free(al); free(nal); free(ids); free(nids); free(alt); free(first); free(slot);
+    info[0] = b->h.n;
+    return b;
+}
+
+/* the class ids of the candidates (n*ne, by candidate) and the representatives of the classes
+ * created (their states, in creation order); returns their number */
+i64 tm_nb_ids(nb_t *b, ctab_t *t, i64 chunk, i64 *ids, u64 *new_states) {
+    int W = b->W, m = b->m;
+    i64 nu = b->h.n, nnew = 0;
+    i64 *ord = (i64 *)xmalloc(sizeof(i64) * (size_t)(nu + 1));
+    for (i64 u = 0; u < nu; u++) ord[u] = u;
+    sort_states(ord, nu, b->h.st, W);
+    i64 cs = chunk < nu ? chunk : nu;
+    int16_t *rows = (int16_t *)xmalloc(sizeof(int16_t) * (size_t)(cs * m + 1));
+    uint8_t *valid = (uint8_t *)xmalloc((size_t)cs + 1);
+    memset(valid, 1, (size_t)cs + 1);
+    i64 *cid = (i64 *)xmalloc(sizeof(i64) * (cs + 1)), *newi = (i64 *)xmalloc(sizeof(i64) * (cs + 1));
+    i64 *uid = (i64 *)xmalloc(sizeof(i64) * (size_t)(nu + 1));
+    for (i64 a = 0; a < nu; a += chunk) {
+        i64 n = nu - a < chunk ? nu - a : chunk;
+        for (i64 r = 0; r < n; r++) memcpy(rows + r * m, b->rows + ord[a + r] * m, sizeof(int16_t) * m);
+        i64 nn = ids_chunk(t, rows, valid, n, cid, newi);
+        for (i64 r = 0; r < n; r++) uid[ord[a + r]] = cid[r];
+        for (i64 q = 0; q < nn; q++) { memcpy(new_states + nnew * W, b->h.st + ord[a + newi[q]] * W, sizeof(u64) * W); nnew++; }
+    }
+    for (i64 c = 0; c < b->nc; c++) ids[c] = uid[b->inv[c]];
+    free(ord); free(rows); free(valid); free(cid); free(newi); free(uid);
     return nnew;
 }
 
@@ -1348,4 +1479,460 @@ void tm_pair_codes(const plan_t *p, const u64 *X, i64 k, int8_t *out) {
         }
     }
     scratch_free(&sc);
+}
+
+/* ---------------------------------------------------------------------------------------- */
+/* K5-K7 (TM-7): the chain's set bookkeeping.  Rows are ordered as falconer's packed rows   */
+/* compare (bytes, lexicographic): on little-endian words that is the byte-swapped words,    */
+/* the first word first.                                                                     */
+
+static inline int keycmp(const u64 *a, const u64 *b, int W) {
+    for (int w = 0; w < W; w++) {
+        u64 x = __builtin_bswap64(a[w]), y = __builtin_bswap64(b[w]);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return 0;
+}
+
+/* stable merge sort of idx[0..k) by the rows X[idx] */
+static void sort_states(i64 *idx, i64 k, const u64 *X, int W) {
+    if (k < 2) return;
+    i64 *tmp = (i64 *)xmalloc(sizeof(i64) * (size_t)k);
+    /* insertion sort of runs of 16, then merges */
+    const i64 R = 16;
+    for (i64 lo = 0; lo < k; lo += R) {
+        i64 hi = lo + R < k ? lo + R : k;
+        for (i64 i = lo + 1; i < hi; i++) {
+            i64 x = idx[i], j = i;
+            while (j > lo && keycmp(X + idx[j - 1] * W, X + x * W, W) > 0) { idx[j] = idx[j - 1]; j--; }
+            idx[j] = x;
+        }
+    }
+    for (i64 w = R; w < k; w *= 2) {
+        for (i64 lo = 0; lo < k; lo += 2 * w) {
+            i64 mid = lo + w < k ? lo + w : k, hi = lo + 2 * w < k ? lo + 2 * w : k;
+            i64 a = lo, b = mid, o = lo;
+            if (mid >= hi || keycmp(X + idx[mid - 1] * W, X + idx[mid] * W, W) <= 0) {
+                memcpy(tmp + lo, idx + lo, sizeof(i64) * (size_t)(hi - lo));
+                continue;
+            }
+            while (a < mid && b < hi) tmp[o++] = keycmp(X + idx[b] * W, X + idx[a] * W, W) < 0 ? idx[b++] : idx[a++];
+            while (a < mid) tmp[o++] = idx[a++];
+            while (b < hi) tmp[o++] = idx[b++];
+        }
+        memcpy(idx, tmp, sizeof(i64) * (size_t)k);
+    }
+    free(tmp);
+}
+
+/* K7 falconer `StateSpace.unique`: the sorted distinct rows of X (k rows) into u (nu rows),
+ * the first occurrence of each (first), the inverse (inv, k).  Returns nu. */
+i64 tm_unique(const u64 *X, i64 k, int W, u64 *u, i64 *first, i64 *inv) {
+    if (k <= 0) return 0;
+    i64 tcap = 32; while (tcap < 2 * k) tcap <<= 1;
+    i64 *slot = (i64 *)xmalloc(sizeof(i64) * (size_t)tcap);
+    memset(slot, -1, sizeof(i64) * (size_t)tcap);
+    i64 *fo = (i64 *)xmalloc(sizeof(i64) * (size_t)k);      /* first occurrence, insertion order */
+    i64 *rep = (i64 *)xmalloc(sizeof(i64) * (size_t)k);
+    i64 nu = 0, mask = tcap - 1;
+    for (i64 i = 0; i < k; i++) {
+        const u64 *s = X + i * W;
+        i64 q = (i64)(hstate(s, W) & (u64)mask);
+        for (;;) {
+            i64 x = slot[q];
+            if (x < 0) { slot[q] = nu; fo[nu] = i; rep[i] = nu; nu++; break; }
+            const u64 *y = X + fo[x] * W;
+            int eq = 1;
+            for (int w = 0; w < W; w++) if (y[w] != s[w]) { eq = 0; break; }
+            if (eq) { rep[i] = x; break; }
+            q = (q + 1) & mask;
+        }
+    }
+    free(slot);
+    i64 *ord = (i64 *)xmalloc(sizeof(i64) * (size_t)nu);   /* first occurrences, by key */
+    for (i64 x = 0; x < nu; x++) ord[x] = fo[x];
+    sort_states(ord, nu, X, W);
+    i64 *rank = (i64 *)xmalloc(sizeof(i64) * (size_t)nu);
+    for (i64 r = 0; r < nu; r++) {
+        i64 i0 = ord[r];
+        rank[rep[i0]] = r;
+        first[r] = i0;
+        memcpy(u + r * W, X + i0 * W, sizeof(u64) * W);
+    }
+    for (i64 i = 0; i < k; i++) inv[i] = rank[rep[i]];
+    free(fo); free(rep); free(ord); free(rank);
+    return nu;
+}
+
+/* the map index of event e for state s (falconer `_Runner._mapidx`) */
+static inline int map_index(const i32 *ev_base, const i32 *ev_orient, const u64 *s, int e) {
+    int mi = ev_base[e];
+    if (ev_orient[e] >= 0) mi ^= getbit(s, ev_orient[e]);
+    return mi;
+}
+
+/* K6a `_Runner._mapidx(S)[:, act]`: map indices, event-major (na, k): the (k, na) Fortran
+ * layout that falconer's column selection has */
+void tm_mapidx(const plan_t *p, const u64 *S, i64 k, const i64 *act, i64 na, const i32 *ev_base,
+               const i32 *ev_orient, i64 *out) {
+    int W = p->W;
+    for (i64 q = 0; q < na; q++)
+        for (i64 i = 0; i < k; i++) out[q * k + i] = map_index(ev_base, ev_orient, S + i * W, (int)act[q]);
+}
+
+/* K6b the hidden-move generator's off-diagonal entries (`_Runner._hidden`): for each event
+ * act[q] in turn and each state i of the sorted set S (n rows) whose flip S[i] ^ ev is in S,
+ * the entry (i, index of the flip, q), in that order (the order falconer concatenates them).
+ * rows, cols, qs hold up to n*na entries; returns their number. */
+i64 tm_flip_entries(const plan_t *p, const u64 *S, i64 n, const i64 *act, i64 na, i64 *rows,
+                    i64 *cols, i64 *qs) {
+    int W = p->W;
+    hset_t h; hs_init(&h, W, n + 16);
+    for (i64 i = 0; i < n; i++) hs_find(&h, S + i * W, 1, 0, NULL);
+    u64 t[MAXW];
+    i64 ne = 0;
+    for (i64 q = 0; q < na; q++) {
+        const u64 *mk = p->ev + act[q] * W;
+        for (i64 i = 0; i < n; i++) {
+            const u64 *s = S + i * W;
+            for (int w = 0; w < W; w++) t[w] = s[w] ^ mk[w];
+            i64 j = hs_find(&h, t, 0, 0, NULL);
+            if (j < 0) continue;
+            rows[ne] = i; cols[ne] = j; qs[ne] = q; ne++;
+        }
+    }
+    hs_free(&h);
+    return ne;
+}
+
+/* K5 the chain's breakpoint step (`_Runner._jump`, no lazy links): every single-event move
+ * of the live states src (k rows) by the events act whose rate (rates[map index]) is
+ * positive; their distinct states, checked against codes incrementally (every source matches
+ * prev); the moves into consistent states as matrix entries (source, index among the
+ * consistent states in sorted order, rate), in falconer's order (source, then event). */
+typedef struct {
+    int W;
+    hset_t h;                    /* the distinct candidates, first-occurrence order */
+    i64 nok, ne;
+    i64 *okord;                  /* the consistent candidates (hset indices), sorted */
+    i64 *erow, *ecol; double *edat;
+} jump_t;
+
+void tm_jump_free(jump_t *j) {
+    if (!j) return;
+    hs_free(&j->h); free(j->okord); free(j->erow); free(j->ecol); free(j->edat); free(j);
+}
+
+/* info: [0] distinct candidates (the steps), [1] consistent ones, [2] entries */
+jump_t *tm_jump(const plan_t *p, const u64 *src, i64 k, const i64 *act, i64 na,
+                const i32 *ev_base, const i32 *ev_orient, const double *rates,
+                const int8_t *codes, const int8_t *prev, i64 *info) {
+    int W = p->W;
+    jump_t *J = (jump_t *)xcalloc(1, sizeof(jump_t));
+    J->W = W;
+    i64 cap = k * na + 1;
+    hs_init(&J->h, W, (k + 16) * 4);
+    i64 *csi = (i64 *)xmalloc(sizeof(i64) * (size_t)cap), *cu = (i64 *)xmalloc(sizeof(i64) * (size_t)cap);
+    double *cw = (double *)xmalloc(sizeof(double) * (size_t)cap);
+    i64 fcap = 1024, nc = 0;
+    i64 *fsi = (i64 *)xmalloc(sizeof(i64) * fcap); int *fev = (int *)xmalloc(sizeof(int) * fcap);
+    u64 t[MAXW];
+    for (i64 s = 0; s < k; s++) {
+        const u64 *x = src + s * W;
+        for (i64 q = 0; q < na; q++) {
+            int e = (int)act[q];
+            double w = rates[map_index(ev_base, ev_orient, x, e)];
+            if (!(w > 0)) continue;
+            const u64 *mk = p->ev + (i64)e * W;
+            for (int b = 0; b < W; b++) t[b] = x[b] ^ mk[b];
+            int cr; i64 u = hs_find(&J->h, t, 1, 0, &cr);
+            if (cr) {
+                if (u >= fcap) {
+                    fcap *= 2;
+                    fsi = (i64 *)realloc(fsi, sizeof(i64) * fcap); fev = (int *)realloc(fev, sizeof(int) * fcap);
+                }
+                fsi[u] = s; fev[u] = e;
+            }
+            csi[nc] = s; cu[nc] = u; cw[nc] = w; nc++;
+        }
+    }
+    i64 nu = J->h.n;
+    /* the check: each distinct candidate from its first source and event */
+    mover_t m; mover_init(&m, p, codes, prev);
+    mover_sources(&m, k);
+    uint8_t *ok = (uint8_t *)xmalloc((size_t)nu + 1);
+    i64 nok = 0;
+    for (i64 u = 0; u < nu; u++) {
+        ok[u] = (uint8_t)mover_check(&m, fsi[u], src + fsi[u] * W, fev[u], J->h.st + u * W);
+        nok += ok[u];
+    }
+    mover_free(&m);
+    J->okord = (i64 *)xmalloc(sizeof(i64) * (size_t)(nok + 1));
+    i64 a = 0;
+    for (i64 u = 0; u < nu; u++) if (ok[u]) J->okord[a++] = u;
+    sort_states(J->okord, nok, J->h.st, W);
+    i64 *newi = (i64 *)xmalloc(sizeof(i64) * (size_t)nu + 8);
+    for (i64 u = 0; u < nu; u++) newi[u] = -1;
+    for (i64 r = 0; r < nok; r++) newi[J->okord[r]] = r;
+    i64 ne = 0;
+    for (i64 c = 0; c < nc; c++) if (ok[cu[c]]) ne++;
+    J->erow = (i64 *)xmalloc(sizeof(i64) * (size_t)(ne + 1));
+    J->ecol = (i64 *)xmalloc(sizeof(i64) * (size_t)(ne + 1));
+    J->edat = (double *)xmalloc(sizeof(double) * (size_t)(ne + 1));
+    ne = 0;
+    for (i64 c = 0; c < nc; c++) {
+        if (!ok[cu[c]]) continue;
+        J->erow[ne] = csi[c]; J->ecol[ne] = newi[cu[c]]; J->edat[ne] = cw[c]; ne++;
+    }
+    J->nok = nok; J->ne = ne;
+    info[0] = nu; info[1] = nok; info[2] = ne;
+    free(csi); free(cu); free(cw); free(fsi); free(fev); free(ok); free(newi);
+    return J;
+}
+
+/* the consistent states (sorted, nok rows) and the entries */
+void tm_jump_fetch(const jump_t *J, u64 *states, i64 *rows, i64 *cols, double *data) {
+    int W = J->W;
+    for (i64 r = 0; r < J->nok; r++) memcpy(states + r * W, J->h.st + J->okord[r] * W, sizeof(u64) * W);
+    memcpy(rows, J->erow, sizeof(i64) * (size_t)J->ne);
+    memcpy(cols, J->ecol, sizeof(i64) * (size_t)J->ne);
+    memcpy(data, J->edat, sizeof(double) * (size_t)J->ne);
+}
+
+/* K6c the closure's states sorted (as falconer's `unique` of them) */
+void tm_closure_fetch_sorted(const closure_t *c, u64 *out) {
+    const hset_t *h = &c->hs;
+    i64 *idx = (i64 *)xmalloc(sizeof(i64) * (size_t)(c->nS + 1));
+    i64 k = 0;
+    for (i64 i = 0; i < h->n; i++) if (h->tag[i] == 1) idx[k++] = i;
+    sort_states(idx, k, h->st, h->W);
+    for (i64 r = 0; r < k; r++) memcpy(out + r * h->W, h->st + idx[r] * h->W, sizeof(u64) * h->W);
+    free(idx);
+}
+
+/* ---------------------------------------------------------------------------------------- */
+/* K10 (TM-7) the hidden moves' matrix exponential by uniformization                         */
+/*                                                                                           */
+/* The generator of the hidden moves (no links) is A = O - diag(L): O the symmetric           */
+/* off-diagonal rates of the flips that stay in the closure, L each state's total rate (flips */
+/* that leave the closure included).  With mu = max L, P = I + A / mu is nonnegative, and     */
+/* exp(A) x = sum_k Pois(k; mu) P^k x: every term is nonnegative, so the sum has no           */
+/* cancellation and each entry of the result is accurate to a few ulps relative (a dense      */
+/* eigendecomposition is accurate only to ~1e-16 of the largest entry).  The Poisson series   */
+/* is cut where its tail is below UEXP_TAIL; a mu above UEXP_CHUNK is split into equal        */
+/* chunks, exp(A) = exp(A / m)^m, so that exp(-mu / m) does not underflow.  The arithmetic is */
+/* plain C (no BLAS), so the result is the same on every CPU.                                 */
+
+#define UEXP_TAIL 1e-18
+#define UEXP_CHUNK 256.0
+
+/* COO entries (r, c, w) -> CSR (ptr (n+1), idx, dat), rows in order, entries of a row in
+ * their input order */
+void tm_coo_csr(i64 n, i64 ne, const i64 *r, const i64 *c, const double *w, i64 *ptr,
+                i64 *idx, double *dat) {
+    memset(ptr, 0, sizeof(i64) * (size_t)(n + 1));
+    for (i64 j = 0; j < ne; j++) ptr[r[j] + 1]++;
+    for (i64 i = 0; i < n; i++) ptr[i + 1] += ptr[i];
+    i64 *pos = (i64 *)xmalloc(sizeof(i64) * (size_t)(n + 1));
+    memcpy(pos, ptr, sizeof(i64) * (size_t)(n + 1));
+    for (i64 j = 0; j < ne; j++) { i64 p = pos[r[j]]++; idx[p] = c[j]; dat[p] = w[j]; }
+    free(pos);
+}
+
+/* y = exp(A) x for nv vectors (columns of x and y, each n long, stored one after another);
+ * returns the number of products by P per vector */
+i64 tm_uexp(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
+            const double *x, double *y, i64 nv) {
+    double mu = 0.0;
+    for (i64 i = 0; i < n; i++) if (L[i] > mu) mu = L[i];
+    if (!(mu > 0.0)) { memcpy(y, x, sizeof(double) * (size_t)(n * nv)); return 0; }
+    double inv = 1.0 / mu;
+    double *dg = (double *)xmalloc(sizeof(double) * (size_t)(3 * n));
+    double *u = dg + n, *v = dg + 2 * n;
+    for (i64 i = 0; i < n; i++) dg[i] = 1.0 - L[i] * inv;
+    i64 m = (i64)ceil(mu / UEXP_CHUNK);
+    double t = mu / (double)m, p0 = exp(-t);
+    i64 prods = 0;
+    for (i64 q = 0; q < nv; q++) {
+        double *yq = y + q * n;
+        memcpy(yq, x + q * n, sizeof(double) * (size_t)n);
+        for (i64 ch = 0; ch < m; ch++) {
+            memcpy(u, yq, sizeof(double) * (size_t)n);
+            for (i64 i = 0; i < n; i++) yq[i] = p0 * u[i];
+            double p = p0;
+            for (i64 k = 1; k < 100000; k++) {
+                for (i64 i = 0; i < n; i++) {
+                    double s = dg[i] * u[i];
+                    for (i64 jj = ptr[i]; jj < ptr[i + 1]; jj++) s += dat[jj] * inv * u[idx[jj]];
+                    v[i] = s;
+                }
+                p *= t / (double)k;
+                for (i64 i = 0; i < n; i++) yq[i] += p * v[i];
+                double *tmp = u; u = v; v = tmp;
+                if (q == 0) prods++;
+                if ((double)k > t && p * (double)(k + 1) / ((double)(k + 1) - t) < UEXP_TAIL) break;
+            }
+        }
+    }
+    free(dg);
+    return prods;
+}
+
+/* exp(A) applied to a vector given on some states and read on others: x = 0, x[in_idx] = v,
+ * y = exp(A) x, out = y[out_idx] (the hidden-move operator's fwd and back) */
+void tm_uexp_io(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
+                i64 nin, const i64 *in_idx, const double *v, i64 nout, const i64 *out_idx,
+                double *out) {
+    double *x = (double *)xcalloc((size_t)(2 * n), sizeof(double));
+    double *y = x + n;
+    for (i64 i = 0; i < nin; i++) x[in_idx[i]] = v[i];
+    tm_uexp(n, ptr, idx, dat, L, x, y, 1);
+    for (i64 i = 0; i < nout; i++) out[i] = y[out_idx[i]];
+    free(x);
+}
+
+/* K11 (TM-7) a whole hidden step (`_Runner._hidden`, no links): the closure of src (K2c), its
+ * states sorted, the generator's off-diagonal entries as CSR (rows in sorted order, a row's
+ * entries in event order: the order tm_coo_csr gives K6b's entries), each state's total rate
+ * L (the rates of all active events, in event order), and the index of each source in the
+ * sorted set.  info: steps, status (0 done, 1 over budget, 2 over cap), size, non-finite
+ * rate (1). */
+typedef struct { i64 n, ne, ns; u64 *S; i64 *ptr, *idx, *sidx; double *dat, *L; int W; } hid_t;
+
+void tm_hidden_free(hid_t *H) {
+    if (!H) return;
+    free(H->S); free(H->ptr); free(H->idx); free(H->sidx); free(H->dat); free(H->L); free(H);
+}
+
+hid_t *tm_hidden(const plan_t *p, const u64 *src, i64 ns, const int8_t *codes, const i64 *act,
+                 i64 na, const i32 *ev_base, const i32 *ev_orient, const double *lens,
+                 i64 budget, i64 cap, i64 *info) {
+    int W = p->W;
+    i64 ci[3];
+    closure_t *c = tm_closure(p, src, ns, codes, act, na, budget, cap, ci);
+    info[0] = ci[0]; info[1] = ci[1]; info[2] = ci[2]; info[3] = 0;
+    if (ci[1]) { tm_closure_free(c); return NULL; }
+    hset_t *h = &c->hs;
+    i64 n = c->nS;
+    hid_t *H = (hid_t *)xcalloc(1, sizeof(hid_t));
+    H->W = W; H->n = n; H->ns = ns;
+    i64 *ord = (i64 *)xmalloc(sizeof(i64) * (size_t)(n + 1));
+    i64 k = 0;
+    for (i64 i = 0; i < h->n; i++) if (h->tag[i] == 1) ord[k++] = i;
+    sort_states(ord, k, h->st, W);
+    i64 *rank = (i64 *)xmalloc(sizeof(i64) * (size_t)(h->n + 1));
+    for (i64 i = 0; i < h->n; i++) rank[i] = -1;
+    for (i64 r = 0; r < n; r++) rank[ord[r]] = r;
+    H->S = (u64 *)xmalloc(sizeof(u64) * (size_t)(n * W + 1));
+    for (i64 r = 0; r < n; r++) memcpy(H->S + r * W, h->st + ord[r] * W, sizeof(u64) * W);
+    H->L = (double *)xmalloc(sizeof(double) * (size_t)(n + 1));
+    H->ptr = (i64 *)xmalloc(sizeof(i64) * (size_t)(n + 1));
+    i64 cap_e = n * na + 1;
+    H->idx = (i64 *)xmalloc(sizeof(i64) * (size_t)cap_e);
+    H->dat = (double *)xmalloc(sizeof(double) * (size_t)cap_e);
+    u64 t[MAXW];
+    i64 ne = 0;
+    int bad = 0;
+    H->ptr[0] = 0;
+    for (i64 r = 0; r < n; r++) {
+        const u64 *s = H->S + r * W;
+        double tot = 0.0;
+        for (i64 q = 0; q < na; q++) {
+            double l = lens[map_index(ev_base, ev_orient, s, (int)act[q])];
+            if (!isfinite(l)) bad = 1;
+            tot += l;
+            const u64 *mk = p->ev + act[q] * W;
+            for (int w = 0; w < W; w++) t[w] = s[w] ^ mk[w];
+            i64 j = hs_find(h, t, 0, 0, NULL);
+            if (j < 0 || h->tag[j] != 1) continue;
+            H->idx[ne] = rank[j]; H->dat[ne] = l; ne++;
+        }
+        H->L[r] = tot;
+        H->ptr[r + 1] = ne;
+    }
+    H->ne = ne;
+    H->sidx = (i64 *)xmalloc(sizeof(i64) * (size_t)(ns + 1));
+    for (i64 i = 0; i < ns; i++) {
+        i64 j = hs_find(h, src + i * W, 0, 0, NULL);
+        H->sidx[i] = j < 0 ? -1 : rank[j];
+    }
+    info[3] = bad;
+    free(ord); free(rank);
+    tm_closure_free(c);
+    return H;
+}
+
+/* sizes (n, ne) and the arrays */
+void tm_hidden_fetch(const hid_t *H, u64 *S, i64 *ptr, i64 *idx, double *dat, double *L,
+                     i64 *sidx) {
+    memcpy(S, H->S, sizeof(u64) * (size_t)(H->n * H->W));
+    memcpy(ptr, H->ptr, sizeof(i64) * (size_t)(H->n + 1));
+    memcpy(idx, H->idx, sizeof(i64) * (size_t)H->ne);
+    memcpy(dat, H->dat, sizeof(double) * (size_t)H->ne);
+    memcpy(L, H->L, sizeof(double) * (size_t)H->n);
+    memcpy(sidx, H->sidx, sizeof(i64) * (size_t)H->ns);
+}
+i64 tm_hidden_ne(const hid_t *H) { return H->ne; }
+
+/* K12 (TM-7) the chain's pruning decision (`_Runner._prune`, prune > 0, k > 1), exactly as
+ * falconer's numpy code: a stable sort by weight; tie groups (a neighbor more than rtol times
+ * the larger weight plus atol above the previous one starts a new group); inside a group the
+ * states in index order; the cumulative sum (sequential, as np.cumsum) in that order; the
+ * first nd states with cumulative weight <= prune are dropped (nd at most k - 1).  keep
+ * receives the kept indices in increasing order; returns their number; *dropped the mass. */
+static void msort_w(i64 *o, i64 *tmp, i64 n, const double *a) {
+    if (n < 2) return;
+    if (n <= 16) {
+        for (i64 i = 1; i < n; i++) {
+            i64 x = o[i], j = i;
+            while (j > 0 && a[o[j - 1]] > a[x]) { o[j] = o[j - 1]; j--; }
+            o[j] = x;
+        }
+        return;
+    }
+    i64 m = n / 2;
+    msort_w(o, tmp, m, a); msort_w(o + m, tmp, n - m, a);
+    i64 i = 0, j = m, k = 0;
+    while (i < m && j < n) tmp[k++] = (a[o[j]] < a[o[i]]) ? o[j++] : o[i++];
+    while (i < m) tmp[k++] = o[i++];
+    while (j < n) tmp[k++] = o[j++];
+    memcpy(o, tmp, sizeof(i64) * (size_t)n);
+}
+static int cmp_i64(const void *x, const void *y) {
+    i64 a = *(const i64 *)x, b = *(const i64 *)y;
+    return (a > b) - (a < b);
+}
+i64 tm_prune(const double *a, i64 n, double prune, double rtol, double atol, i64 *keep,
+             double *dropped) {
+    i64 *o = (i64 *)xmalloc(sizeof(i64) * (size_t)(2 * n + 1));
+    i64 *tmp = o + n;
+    for (i64 i = 0; i < n; i++) o[i] = i;
+    msort_w(o, tmp, n, a);
+    /* tie groups along the sorted order; inside each, indices ascending */
+    i64 g0 = 0;
+    for (i64 i = 1; i <= n; i++) {
+        int brk = (i == n) || (a[o[i]] - a[o[i - 1]] > rtol * a[o[i]] + atol);
+        if (brk) {
+            if (i - g0 > 1) qsort(o + g0, (size_t)(i - g0), sizeof(i64), cmp_i64);
+            g0 = i;
+        }
+    }
+    double c = 0.0, last = 0.0;
+    i64 nd = 0;
+    for (i64 i = 0; i < n; i++) {
+        c += a[o[i]];
+        if (c <= prune) { nd = i + 1; last = c; } else break;
+    }
+    if (nd > n - 1) {
+        nd = n - 1;
+        /* the cumulative weight at the cut, recomputed in the same order */
+        last = 0.0;
+        for (i64 i = 0; i < nd; i++) last += a[o[i]];
+    }
+    *dropped = nd > 0 ? last : 0.0;
+    i64 nk = n - nd;
+    memcpy(keep, o + nd, sizeof(i64) * (size_t)nk);
+    qsort(keep, (size_t)nk, sizeof(i64), cmp_i64);
+    free(o);
+    return nk;
 }

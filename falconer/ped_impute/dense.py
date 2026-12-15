@@ -87,7 +87,14 @@ class DenseLayer3(Se.Layer3):
     searched blocks and pieces, keyed by their position in `pieces`) with
 
     method      (m,) int8: the source of each row's posterior, an index into `METHODS`
-    pieces      list of (Layer2, block id) of the exactly searched blocks, by key of `blocks`
+    pieces      list of (Layer2, block id) of the exactly searched blocks, by key of `blocks`:
+                the layer 2 the piece is a block of (the input layer 2 for a block within
+                budget, its re-blocked copy after the cousin fallback, or the rebuilt layer 2
+                of a decimation round) and its block id there
+    piece_block (n_pieces,) int: the block of the input layer 2 that holds each piece (every
+                piece lies inside one block; `outputs.assemble` reads it)
+    piece_round (n_pieces,) int: the round that searched each piece (a later round's piece
+                supersedes an earlier one over the same people)
     windows     per window searched: {'people', 'uncertain', 'targets', 'seconds',
                 'approximate', 'residual', 'round'}
     rounds      per round: counts and seconds
@@ -96,6 +103,8 @@ class DenseLayer3(Se.Layer3):
     """
     method: np.ndarray = None
     pieces: list = field(default_factory=list, repr=False)
+    piece_block: np.ndarray = None
+    piece_round: np.ndarray = None
     windows: list = field(default_factory=list, repr=False)
     rounds: list = field(default_factory=list)
     density: dict = None
@@ -277,6 +286,15 @@ def _cousin_level(res, post, rows, eps_cousin):
     return rows[post[rows][:, close].max(axis=1) < eps_cousin]
 
 
+def _input_block(L2, reps):
+    """The block of the input layer 2 that holds the people `reps` of a piece."""
+    b = np.unique(L2.block_of[np.asarray(reps, dtype=np.int64)])
+    if b.size != 1 or b[0] < 0:
+        raise RuntimeError('a piece of layer 3 spans blocks %s of the input layer 2'
+                           % b.tolist())
+    return int(b[0])
+
+
 def _individuals(L2):
     return {'iid': np.arange(L2.n).astype(str),
             'sex': S.sex_int8_to_names(np.asarray(L2._sex, dtype=np.int8)),
@@ -335,6 +353,7 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
     post = res.post.copy()
     method = np.zeros(m, dtype=np.int8)
     blocks_out, pieces, windows, round_stats = {}, [], [], []
+    piece_block, piece_round = [], []
     kw_block = dict(search_kw, time_limit=block_time_limit, depth=depth, min_gap=min_gap)
     kw_win = dict(search_kw, time_limit=window_time_limit, depth=depth, min_gap=min_gap)
     if not keep_partitions:
@@ -408,13 +427,16 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                 jobs.append(('window', key))
                 targets_of[key] = trs
         st['seconds_plan_windows'] = time.perf_counter() - t_plan
+        src = {}                           # job key -> (Layer2, block id) of the piece
         for (L2x, b, rows) in small:
             key = ('b', rnd, len(jobs))
             _JOBS[key] = (L2x, cur_res, b, rows, kw_block)
+            src[key] = (L2x, b)
             jobs.append(('block', key))
         for (L2x, b, rows) in pieces_small:
             key = ('b', rnd, len(jobs))
             _JOBS[key] = (L2x, res_sub, b, rows, kw_block)
+            src[key] = (L2x, b)
             jobs.append(('block', key))
         jobs.sort(key=lambda j: -len(_JOBS[j[1]][3]))      # the most pairs first
         try:
@@ -438,7 +460,10 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                                | {'targets': len(trs), 'round': rnd})
             else:
                 bid = len(pieces)
-                pieces.append((key, out.block))
+                L2x, bx = src[key]
+                pieces.append((L2x, bx))
+                piece_block.append(_input_block(L2, L2x.blocks[bx].reps))
+                piece_round.append(rnd)
                 blocks_out[bid] = out
                 for r, p in out.pair_post.items():
                     if r in fallback:     # not searched in the piece: keeps layer 1
@@ -473,5 +498,7 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                                'seconds': time.perf_counter() - t_all,
                                'density': dens,
                                **{k: v for k, v in search_kw.items()}},
-                       _res=res, _L2=L2, method=method, pieces=pieces, windows=windows,
+                       _res=res, _L2=L2, method=method, pieces=pieces,
+                       piece_block=np.array(piece_block, dtype=np.int64),
+                       piece_round=np.array(piece_round, dtype=np.int64), windows=windows,
                        rounds=round_stats, density=dens)

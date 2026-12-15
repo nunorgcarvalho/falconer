@@ -62,10 +62,30 @@ all (`max_people`, see `Layer3`) contributes its skeleton as the single pedigree
 in `components.flags` ('unsearched') and in `blocks` (`residual` 1, `approximate`).  Relatives
 known only by degree (layer 4) are not tabulated yet: pairs of different blocks have kinship 0.
 
+*The dense driver (`dense.DenseLayer3`, the default layer 3).*  Its exact searches are keyed by
+piece, and a block over budget is searched as several pieces (the blocks of a re-blocked layer
+2 after the cousin fallback), with windows for pieces still over budget.  `assemble` maps every
+piece back to the block of `L2` that holds it (`DenseLayer3.piece_block`; a later decimation
+round's piece supersedes an earlier one over the same people) and builds each block's pedigree
+set from its *groups*: the searched pieces, and the rest of the block's people under the
+skeleton (one pedigree).  The groups share no parent class, so a pedigree of the block is one
+pedigree per group and its weight is the product of theirs.  The moment tables and `latent`
+use this product exactly (the tables are per-group averages; kinship between groups is 0 at
+the pedigree level, the cousin-level pairs between them keep their layer-1 kinship through the
+blend); `pedigrees` and `pedigree_weights` list the product's most probable
+`max_joint_pedigrees` members (default `MAX_JOINT_PEDIGREES`), normalized over those listed,
+with the listed share of the product in `diagnostics['joint_listed_mass_min']`.  A block's
+residual is $1 - \prod_g (1 - r_g)$ over its groups.  The rest of a block with windowed pairs
+keeps its skeleton pedigree, with residual 1 and `approximate` (flag 'windowed'; its pair
+marginals in `pairs` are the windows'); a block searched as pieces is flagged 'split'.
+
 Public names: assemble, average_moments, joint_matrix, check_joint_psd, latent_table,
-read_ped, write_ped.
+read_ped, write_ped, MAX_JOINT_PEDIGREES.
 """
+import heapq
+import itertools
 from collections import defaultdict
+from dataclasses import dataclass
 
 import numpy as np
 import scipy.sparse as sp
@@ -77,7 +97,7 @@ from . import types as T
 from .result import FamilyStructure, PedImputeResult, moment_tables
 
 __all__ = ['assemble', 'average_moments', 'joint_matrix', 'check_joint_psd', 'latent_table',
-           'read_ped', 'write_ped']
+           'read_ped', 'write_ped', 'MAX_JOINT_PEDIGREES']
 
 _I64 = np.int64
 _MOMENT_NAMES = ('couples', 'proband_couple', 'couple_relative', 'couple_couple',
@@ -262,11 +282,10 @@ def _pad_names(names):
     return np.array(names, dtype=str)
 
 
-def _block_pedigree_rows(L2, b, tabs, iids):
-    """Add the non-representative twin rows of block `b` to the pedigree tables `tabs`: each
-    appears as a sibling of its twin, with the same parents."""
-    blk = L2.blocks[b]
-    extra = np.setdiff1d(blk.rows, blk.reps)
+def _block_pedigree_rows(L2, rows, reps, tabs, iids):
+    """Add the non-representative twin rows among `rows` (whose people are `reps`) to the
+    pedigree tables `tabs`: each appears as a sibling of its twin, with the same parents."""
+    extra = np.setdiff1d(rows, reps)
     if not extra.size:
         return tabs
     out = []
@@ -312,8 +331,129 @@ def _sorted_tables(parts):
     return out
 
 
+#: Most pedigrees listed for a block searched as several pieces (`assemble`, module notes).
+MAX_JOINT_PEDIGREES = 100
+
+
+@dataclass
+class _Group:
+    """People of one block searched together: the skeleton partition `P0` on the people
+    `reps` (rows, in partition order), the kept pedigrees `hyps` [(partition, p, log_score)],
+    the residual, the approximate flag, and the kind: 'block' (the whole block, one search),
+    'piece' (a piece after the cousin fallback), 'skeleton' (people with nothing uncertain
+    among them), 'windowed' or 'unsearched' (the skeleton pedigree in place of a search)."""
+    P0: object
+    reps: np.ndarray
+    hyps: list
+    residual: float
+    approximate: bool
+    kind: str
+
+
+def _hyps_of(br):
+    hyps = [(h.partition, h.p, h.log_score) for h in br.hypotheses]
+    if any(h[0] is None for h in hyps):
+        raise ValueError('block %d: the hypotheses have no partitions' % br.block)
+    return hyps
+
+
+def _restricted_skeleton(L2, b, people):
+    """(partition, reps): the skeleton of block `b` restricted to the people `people` (rows
+    among the block's reps), every slot keeping its class (as a window does)."""
+    P0, reps = L2.block_partition(b)
+    pos = np.flatnonzero(np.isin(reps, people))
+    if pos.size == reps.size:
+        return P0, reps
+    q = P0.quotient()
+    cls = q.cls.reshape(P0.n, P0.S)
+    r = reps[pos]
+    P = Sl.Partition(pos.size, L2._sex[r], L2._year[r], depth=P0.depth, min_gap=P0.min_gap)
+    return P._from_classes(cls[pos].ravel(), pinned=q.pinned), r
+
+
+def _block_groups(L2, L3):
+    """{block id of L2: [_Group]} for the blocks layer 3 searched (any part of).  A plain
+    `search.Layer3` is keyed by block already; a `dense.DenseLayer3` is keyed by piece and is
+    mapped back by `piece_block` (module notes)."""
+    if getattr(L3, 'piece_block', None) is None:
+        out = {}
+        for b, br in L3.blocks.items():
+            P0, reps = L2.block_partition(b)
+            out[b] = [_Group(P0, reps, _hyps_of(br), min(br.residual, 1.0), br.approximate,
+                             'block')]
+        return out
+    from .dense import METHODS
+    order = sorted(L3.blocks, key=lambda k: (-int(L3.piece_round[k]), k))
+    covered = np.zeros(L2.n, dtype=bool)
+    out = defaultdict(list)
+    for k in order:
+        L2x, bx = L3.pieces[k]
+        br = L3.blocks[k]
+        reps = np.asarray(L2x.blocks[bx].reps)
+        if covered[reps].any():                  # superseded by a later round
+            continue
+        covered[reps] = True
+        b = int(L3.piece_block[k])
+        P0, reps0 = L2x.block_partition(bx)
+        whole = L2x is L2 or np.array_equal(np.sort(reps0), np.sort(L2.blocks[b].reps))
+        out[b].append(_Group(P0, reps0, _hyps_of(br), min(br.residual, 1.0), br.approximate,
+                             'block' if whole else 'piece'))
+    # the rest of every block with a searched piece or a windowed pair
+    d = L3._res.data
+    rep = np.asarray(L2.rep)
+    a, c = rep[d.row1], rep[d.row2]
+    win = np.flatnonzero(L3.method == METHODS.index('window'))
+    fb = L3.method == METHODS.index('fallback')
+    todo = set(out) | {int(x) for x in L2.block_of[a[win]].tolist()}
+    for b in sorted(todo):
+        blk = L2.blocks[b]
+        rest = blk.reps[~covered[blk.reps]]
+        if not rest.size:
+            continue
+        inside = np.isin(a, rest) & np.isin(c, rest) & (a != c)
+        unc = np.zeros(d.row1.size, dtype=bool)
+        unc[np.asarray(blk.uncertain, dtype=np.int64)] = True
+        if (inside & (L3.method == METHODS.index('window'))).any():
+            kind, r_, ap = 'windowed', 1.0, True
+        elif (inside & unc & ~fb).any():
+            kind, r_, ap = 'unsearched', 1.0, True
+        else:
+            kind, r_, ap = 'skeleton', 0.0, False
+        P, reps = _restricted_skeleton(L2, b, rest)
+        out[b].append(_Group(P, reps, [(P, 1.0, 0.0)], r_, ap, kind))
+    return dict(out)
+
+
+def _joint_pedigrees(weights, cap):
+    """The most probable members of the product of the groups' pedigree sets: a list of
+    (index per group, product weight), most probable first, at most `cap` of them.  `weights`
+    is one array per group, normalized."""
+    logs = [np.log(np.maximum(np.asarray(w, float), 1e-300)) for w in weights]
+    sizes = [w.size for w in logs]
+    if np.prod(sizes, dtype=float) <= cap:
+        combos = [(idx, float(np.exp(sum(lw[i] for lw, i in zip(logs, idx)))))
+                  for idx in itertools.product(*[range(n) for n in sizes])]
+        combos.sort(key=lambda t: (-t[1], t[0]))
+        return combos
+    order = [np.argsort(-lw, kind='stable') for lw in logs]      # best-first per group
+    def score(pos):
+        return sum(lw[o[p]] for lw, o, p in zip(logs, order, pos))
+    start = (0,) * len(logs)
+    heap, seen, outl = [(-score(start), start)], {start}, []
+    while heap and len(outl) < cap:
+        s_, pos = heapq.heappop(heap)
+        outl.append((tuple(int(o[p]) for o, p in zip(order, pos)), float(np.exp(-s_))))
+        for g in range(len(pos)):
+            if pos[g] + 1 < sizes[g]:
+                nxt = pos[:g] + (pos[g] + 1,) + pos[g + 1:]
+                if nxt not in seen:
+                    seen.add(nxt)
+                    heapq.heappush(heap, (-score(nxt), nxt))
+    return outl
+
+
 def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pairwise_weight=None,
-             density=True):
+             density=True, max_joint_pedigrees=MAX_JOINT_PEDIGREES):
     r"""The `PedImputeResult` of layers 1 to 3 (module notes).
 
     res          pairs.PairResult
@@ -330,8 +470,12 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
                  0: pedigree level only, 1: pair by pair only); recorded in `params['pairwise_weight']`
     density      add the density headline to the diagnostics (default True; taken from a
                  `dense.DenseLayer3` when it has one, else computed from layers 1 and 2)
+    max_joint_pedigrees  most pedigrees listed for a block searched as several pieces (the
+                 product of the pieces' sets; module notes)
 
-    Needs `search.Layer3` partitions (a `Hypothesis.partition` that was not dropped).
+    Takes a plain `search.Layer3` (keyed by block) or the dense driver's `dense.DenseLayer3`
+    (keyed by piece; the default layer 3 of `multiway.infer_pedigrees`).  Needs the kept
+    pedigrees' partitions (a `Hypothesis.partition` that was not dropped).
     """
     from .search import Layer3, DEFAULT_PAIRWISE_WEIGHT
     pairwise_weight = (DEFAULT_PAIRWISE_WEIGHT if pairwise_weight is None
@@ -349,11 +493,19 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
     if L3 is None:
         L3 = Layer3(blocks={}, post=res.post.copy(), searched=np.zeros(res.post.shape[0], bool),
                     params={}, _res=res, _L2=L2)
+    groups_of = _block_groups(L2, L3)
+    comp = L2.components_table()
+    cpos = {int(b): q for q, b in enumerate(comp['block'].tolist())}
+    c_npd = comp['n_pedigrees'].copy()
+    c_ent = comp['entropy'].copy()
+    c_flags = comp['flags'].astype(object).copy()
     parts = {name: [] for name in _MOMENT_NAMES}
     ped_tabs, w_rows, latent_rows = [], [], []
     blk_rows = {'block': [], 'residual': [], 'approximate': []}
     unsearched = set()
+    n_split, n_windowed, n_truncated, listed_min = 0, 0, 0, 1.0
     offset = 0
+    rep = np.asarray(L2.rep)
     for blk in L2.blocks:
         b = blk.block
         if blk.rows.size == 1:                       # a lone row
@@ -365,51 +517,77 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
             blk_rows['residual'].append(0.0)
             blk_rows['approximate'].append(False)
             continue
-        P0, reps = L2.block_partition(b)
-        br = L3.blocks.get(b)
-        if br is not None:
-            hyps = [(h.partition, h.p) for h in br.hypotheses]
-            if any(h[0] is None for h in hyps):
-                raise ValueError('block %d: the hypotheses have no partitions' % b)
-            res_b, appr_b = min(br.residual, 1.0), br.approximate
-        else:
-            hyps = [(P0, 1.0)]
+        groups = groups_of.get(b)
+        if groups is None:
+            P0, reps = L2.block_partition(b)
             if blk.uncertain.size:
                 unsearched.add(b)
-                res_b, appr_b = 1.0, True
+                groups = [_Group(P0, reps, [(P0, 1.0, 0.0)], 1.0, True, 'unsearched')]
             else:
-                res_b, appr_b = 0.0, False
-        loc = {int(r): q for q, r in enumerate(reps.tolist())}
-        row_person = np.array([loc[int(L2.rep[r])] for r in blk.rows], dtype=_I64)
-        av = average_moments(P0, hyps, row_person, iids=iids[reps], block=b, pedigrees=True)
-        t = av['tables']
-        rows = blk.rows.astype(_I64)
-        t['couples']['couple_id'] = t['couples']['couple_id'] + offset
-        t['proband_couple'] = {'row': rows[t['proband_couple']['row']],
-                               'couple_id': t['proband_couple']['couple_id'] + offset}
-        t['couple_relative'] = dict(t['couple_relative'],
-                                    couple_id=t['couple_relative']['couple_id'] + offset,
-                                    genotyped_row=rows[t['couple_relative']['genotyped_row']])
-        t['couple_couple'] = dict(t['couple_couple'],
-                                  couple_id1=t['couple_couple']['couple_id1'] + offset,
-                                  couple_id2=t['couple_couple']['couple_id2'] + offset)
-        t['kinship_expected'] = dict(t['kinship_expected'],
-                                     row1=rows[t['kinship_expected']['row1']],
-                                     row2=rows[t['kinship_expected']['row2']])
-        for name in _MOMENT_NAMES:
-            parts[name].append(t[name])
-        offset += t['couples']['couple_id'].size
-        tabs = _block_pedigree_rows(L2, b, av['pedigrees'], iids)
-        ped_tabs.extend(tabs)
-        total = sum(h[1] for h in hyps)
-        for k, h in enumerate(hyps):
-            w_rows.append((b, k, br.hypotheses[k].log_score if br is not None else 0.0,
-                           float(h[1]) / total))
-        for name, p in av['latent'].items():
-            latent_rows.append((b, name, min(p, 1.0)))
+                groups = [_Group(P0, reps, [(P0, 1.0, 0.0)], 0.0, False, 'skeleton')]
+        kinds = {g.kind for g in groups}
+        n_split += int('piece' in kinds)
+        n_windowed += int('windowed' in kinds)
+        g_tabs, g_w, g_ls, g_ent = [], [], [], []
+        brow = blk.rows.astype(_I64)
+        for g in groups:
+            rows = brow[np.isin(rep[brow], g.reps)]
+            loc = {int(r): q for q, r in enumerate(g.reps.tolist())}
+            row_person = np.array([loc[int(rep[r])] for r in rows], dtype=_I64)
+            hyps = [(h[0], h[1]) for h in g.hyps]
+            av = average_moments(g.P0, hyps, row_person, iids=iids[g.reps], block=b,
+                                 pedigrees=True)
+            t = av['tables']
+            t['couples']['couple_id'] = t['couples']['couple_id'] + offset
+            t['proband_couple'] = {'row': rows[t['proband_couple']['row']],
+                                   'couple_id': t['proband_couple']['couple_id'] + offset}
+            t['couple_relative'] = dict(t['couple_relative'],
+                                        couple_id=t['couple_relative']['couple_id'] + offset,
+                                        genotyped_row=rows[t['couple_relative']['genotyped_row']])
+            t['couple_couple'] = dict(t['couple_couple'],
+                                      couple_id1=t['couple_couple']['couple_id1'] + offset,
+                                      couple_id2=t['couple_couple']['couple_id2'] + offset)
+            t['kinship_expected'] = dict(t['kinship_expected'],
+                                         row1=rows[t['kinship_expected']['row1']],
+                                         row2=rows[t['kinship_expected']['row2']])
+            for name in _MOMENT_NAMES:
+                parts[name].append(t[name])
+            offset += t['couples']['couple_id'].size
+            g_tabs.append(_block_pedigree_rows(L2, rows, g.reps, av['pedigrees'], iids))
+            w = np.array([h[1] for h in g.hyps], dtype=float)
+            w = w / w.sum()
+            g_w.append(w)
+            g_ls.append([float(h[2]) for h in g.hyps])
+            g_ent.append(float(-(w[w > 0] * np.log(w[w > 0])).sum()))
+            for name, p in av['latent'].items():
+                latent_rows.append((b, name, min(p, 1.0)))
+        if len(groups) == 1:
+            joint = [((k,), float(x)) for k, x in enumerate(g_w[0])]
+        else:
+            joint = _joint_pedigrees(g_w, max_joint_pedigrees)
+        listed = sum(x for _, x in joint)
+        if len(groups) > 1 and listed < 1.0 - 1e-12:
+            n_truncated += 1
+            listed_min = min(listed_min, listed)
+        for j, (idx, x) in enumerate(joint):
+            tabs = [g_tabs[gi][k] for gi, k in enumerate(idx)]
+            tab = _concat(tabs, tabs[0].keys())
+            tab['pedigree'] = np.full(tab['iid'].size, j, dtype=_I64)
+            ped_tabs.append(tab)
+            w_rows.append((b, j, sum(g_ls[gi][k] for gi, k in enumerate(idx)), x / listed))
+        res_b = 1.0 - float(np.prod([1.0 - g.residual for g in groups]))
+        appr_b = any(g.approximate for g in groups)
         blk_rows['block'].append(b)
-        blk_rows['residual'].append(res_b)
+        blk_rows['residual'].append(min(max(res_b, 0.0), 1.0))
         blk_rows['approximate'].append(appr_b)
+        q = cpos[b]
+        c_npd[q] = len(joint)
+        c_ent[q] = float(sum(g_ent))
+        extra = ['split'] * ('piece' in kinds) + ['windowed'] * ('windowed' in kinds)
+        if 'unsearched' in kinds and groups_of.get(b) is not None:
+            unsearched.add(b)
+        for f in extra:
+            c_flags[q] = c_flags[q] + ';' + f
     # rows in no block
     no_block = np.flatnonzero(L2.block_of < 0)
     if no_block.size:
@@ -431,19 +609,18 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
         'block': np.array(blk_rows['block'], dtype=_I64),
         'residual': np.array(blk_rows['residual'], dtype=float),
         'approximate': np.array(blk_rows['approximate'], dtype=bool)})
-    comp = L3.components_table()
-    if unsearched:
-        flags = comp['flags'].astype(object).copy()
-        pos = {int(b): q for q, b in enumerate(comp['block'].tolist())}
-        for b in unsearched:
-            flags[pos[b]] = flags[pos[b]] + ';unsearched'
-        comp = S.validate_table('components', dict(comp, flags=flags.astype(str)))
+    for b in unsearched:
+        c_flags[cpos[b]] = c_flags[cpos[b]] + ';unsearched'
+    comp = S.validate_table('components', dict(comp, n_pedigrees=c_npd, entropy=c_ent,
+                                               flags=c_flags.astype(str)))
     latent = {'block': np.array([r[0] for r in latent_rows], dtype=_I64),
               'iid': _pad_names([r[1] for r in latent_rows]),
               'p': np.array([r[2] for r in latent_rows], dtype=float)}
     p = dict(L3.params)
     p.update(params or {})
-    p['moment_weights'] = 'kept pedigrees, normalized (the residual mass is not averaged in)'
+    p['moment_weights'] = ('kept pedigrees, normalized (the residual mass is not averaged '
+                           'in); a block searched as pieces: the exact product of its pieces')
+    p['max_joint_pedigrees'] = int(max_joint_pedigrees)
     p['pairwise_weight'] = pairwise_weight
     p['moment_pairwise_weight'] = pairwise_weight
     p['moment_tables_blended'] = ['kinship_expected']
@@ -456,7 +633,9 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
             from .density import density as _density
             dens = _density(res, layer2=L2).headline()
         diag['density'] = dens
-    diag.update({'n_unsearched_blocks': len(unsearched), 'n_couples': int(offset)})
+    diag.update({'n_unsearched_blocks': len(unsearched), 'n_couples': int(offset),
+                 'n_split_blocks': n_split, 'n_windowed_blocks': n_windowed,
+                 'n_joint_truncated_blocks': n_truncated, 'joint_listed_mass_min': listed_min})
     return PedImputeResult(pairs=L3.pairs_table(min_p, pairwise_weight=pairwise_weight),
                            skeleton=L2.skeleton_table(),
                            pedigrees=pedigrees, pedigree_weights=weights, blocks=blocks,

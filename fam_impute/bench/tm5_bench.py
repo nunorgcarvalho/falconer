@@ -389,7 +389,12 @@ def per_proband(res, prep, rows_sel):
     units: u = (S_hat - 4p) / (2 sigma), t the truth; and the reported quantities."""
     p = prep['freq'].astype(np.float64)
     maf = np.minimum(p, 1 - p)
-    vc = np.flatnonzero(maf >= 0.01)
+    # columns of the result (`res.sites`, all SNPs unless the run was --maf-sites) and their
+    # global SNP indices, restricted to the scored SNPs (MAF >= 0.01)
+    sites = np.asarray(getattr(res, 'sites', None) if getattr(res, 'sites', None) is not None
+                       else np.arange(p.size), np.int64)
+    rc = np.flatnonzero(maf[sites] >= 0.01)
+    vc = sites[rc]
     sig = np.sqrt(2 * p * (1 - p))
     mu, s2 = 4 * p[vc], 2 * sig[vc]
     ind = np.asarray(res.individuals, np.int64)
@@ -401,7 +406,7 @@ def per_proband(res, prep, rows_sel):
     S = prep['S']
     for a in range(0, k, 1024):
         i = slice(a, a + 1024)
-        U = (np.asarray(ps[sel[i]], dtype=np.float64)[:, vc] - mu) / s2
+        U = (np.asarray(ps[sel[i]], dtype=np.float64)[:, rc] - mu) / s2
         T = (S[rows_sel[i]][:, vc].astype(np.float64) - mu) / s2
         fin = np.isfinite(U) & np.isfinite(T)
         U0, T0 = np.where(fin, U, 0.0), np.where(fin, T, 0.0)
@@ -438,7 +443,7 @@ def per_proband(res, prep, rows_sel):
             d = {q: np.zeros(k) for q in ('n', 'sp', 'st', 'spp', 'stt', 'spt', 'sv', 'hit')}
             for a in range(0, k, 1024):
                 i = slice(a, a + 1024)
-                P = np.asarray(A[sel[i]], dtype=np.float64)[:, vc]
+                P = np.asarray(A[sel[i]], dtype=np.float64)[:, rc]
                 T = truth[name](rows_sel[i])[:, vc]
                 fin = np.isfinite(P) & np.isfinite(T)
                 P0, T0 = np.where(fin, P, 0.0), np.where(fin, T, 0.0)
@@ -510,6 +515,12 @@ def stage_run(a):
         rows = rows[(pp.couple >= 0) & ~trio]
     kw = dict(chrom=prep['chrom'], pos=prep['pos'], cm=prep['cm'], per_parent=True,
               n_threads=a.threads, targets=rows, neff=True)
+    if a.maf_sites:
+        # impute only the scored SNPs (MAF >= 0.01 at the bench's frequency), so the reported
+        # tau2 and the realized MSE share one SNP set (the engine's `min_maf` rule, on the
+        # bench's own frequency)
+        p = prep['freq'].astype(np.float64)
+        kw['sites'] = np.flatnonzero(np.minimum(p, 1 - p) >= 0.01)
     if 'pairs' in needs:
         kw['ibd'] = prep['pairs']
     if 'phased' in needs:
@@ -976,6 +987,8 @@ def main(argv=None):
     p.add_argument('--threads', type=int, default=1)
     p.add_argument('--options', default=None, help='JSON of extra transmission options')
     p.add_argument('--tag', default=None, help='output label (default: the method)')
+    p.add_argument('--maf-sites', action='store_true',
+                   help='impute only the scored SNPs (MAF >= 0.01): tau2 on the MSE\'s SNP set')
     p.add_argument('--save-traces', action='store_true')
     p.add_argument('--load-traces', default=None)
     p = sub.add_parser('rdr')

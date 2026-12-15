@@ -45,7 +45,8 @@ covariance with the relatives by about $\kappa$.  Measured (`fam_impute/bench/tm
 1e6 SNP-replicates, first cousins and their children of each parent): the pooled ratio of the
 imputed to the true regression on tier-3 relatives is 1.00 to 1.03 at $\kappa=1$ and 0.87 to
 0.95 at 0.7 (0.51 to 0.79 without the tilt), with calibration within 1% for both; so 0.7 fails
-the check of 11.6 and 1 is used until the user decides.
+the check of 11.6 and 1 is the user's default (D-0165).  The tilt is off by default in the
+transmission method and in `best` for now, on once the rare-SNP fix lands (D-0168).
 
 **Inputs from pedImpute** (`TiltInput`).  Per couple: the tier-3 relatives and their expected
 kinship with each parent, among themselves, and optionally with the traced people.  Expected

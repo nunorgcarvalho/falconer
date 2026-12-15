@@ -6,8 +6,9 @@ relatives (grandparents, aunts and uncles, cousins) instead of from the allele f
 the snipar+glaive hybrid of the design note (`notes/fam_impute/hybrid_design.md`, where it is
 called `snipar_rel`; it was `snipar_lin` from decision D-0062 until D-0112 restored the name,
 with the priors renamed `mendelian` (was `peel`) and `linear` (was `gauss`)). With the exact
-Mendelian prior it is the default imputation of missing parents (D-0112): the slot of `best`
-that covers sibships and one-parent families ([best.md](best.md)).
+Mendelian prior it is `best`'s imputation of missing parents (D-0112): the slot of `best`
+that covers sibships and one-parent families when the run gives no haplotype IBD segments in cM;
+with segments, `best` runs `transmission` first (D-0167, [best.md](best.md)).
 
 **Terms.** A *nuclear family* is a couple and their children; a *family* is the whole related
 network. A *latent* parent is not genotyped. A parent's *eligible relatives* are the genotyped

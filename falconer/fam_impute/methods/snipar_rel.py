@@ -1,7 +1,8 @@
 r"""`snipar_rel`: snipar's posterior with a prior from the latent parents' other genotyped relatives
 (the snipar+glaive hybrid; design notes/fam_impute/hybrid_design.md, decisions D-0062, D-0065;
-task HB-3; named `snipar_lin` until D-0112).  With the exact Mendelian prior it is the default
-imputation of missing parents (D-0112; `falconer:best`).
+task HB-3; named `snipar_lin` until D-0112).  With the exact Mendelian prior it is `best`'s
+imputation of missing parents when the run gives no IBD segments in cM (D-0112; since D-0167
+`best` runs transmission first when it does).
 
 At one locus the genotyped children of a nuclear family are independent of the relatives outside
 it given the two parents' genotypes, so the posterior of the latent parents factorizes:

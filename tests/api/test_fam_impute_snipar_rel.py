@@ -346,11 +346,14 @@ def test_missing_fill_and_kappa_zero():
 
 @needs_fork
 def test_best_is_allele_level_and_best_proband_is_the_old_cascade():
-    """best: observed, snipar_rel, glaive, ...; every proband covered, a lone child with no
-    genotyped parent goes to glaive, snipar_rel's couples equal snipar_rel alone; best_proband
-    is the earlier list.  theta, theta_perp and tau2 of every target follow from pcov."""
+    """best: observed, transmission, snipar_rel, glaive, ...; with IBD states (not segments in
+    cM) transmission is skipped and the fallback cascade serves everyone: every proband covered,
+    a lone child with no genotyped parent goes to glaive, snipar_rel's couples equal snipar_rel
+    alone; best_proband is the earlier list.  theta, theta_perp and tau2 of every target follow
+    from pcov."""
     keys = {m['key']: m for m in fi.methods()}
-    assert keys['best']['members'] == ['observed', 'snipar_rel', 'glaive', 'lin_FS', 'lin_eq2',
+    assert keys['best']['members'] == ['observed', 'transmission:require_relative=true',
+                                       'snipar_rel', 'glaive', 'lin_FS', 'lin_eq2',
                                        'lin_eq3', 'lin_eq4', 'uaf_pc', 'uaf_pop', 'af_pc',
                                        'af_pop']
     assert keys['best_proband']['members'][1] == 'snipar'
@@ -573,7 +576,8 @@ def test_best_without_pcs_equals_the_population_mean_form():
         assert r.options['cascade_mean'] == 'pop'
     assert a.options['cascade_mean'] == 'pop' and a.options['mean_model']['kind'] != 'pc'
     assert raises(ValueError, run_clans, sim, 'best:mean=pc')            # given frequencies
-    for bad in ('best:mean=pca', 'best:foo=1', 'best_proband:mean=pop'):
+    for bad in ('best:mean=pca', 'best:foo=1', 'best_proband:mean=pop', 'best_proband:tilt=1',
+                'best:degree=2'):
         assert raises(ValueError, fi.resolve, bad)
     c = fi.resolve('best:mean=pc')
     assert not c.pcs_on_request and all(
@@ -596,7 +600,7 @@ def test_cascade_pc_form_is_not_used_on_an_ensemble():
     on_ens = c.for_mean(Context(ens, np.arange(3), _PC(), log=notes.append))
     on_ped = c.for_mean(Context(A, np.arange(3), _PC()))
     assert on_ens is c and notes and 'FamilyEnsemble' in notes[0]
-    assert on_ped.mean == 'pc' and on_ped.methods[1].label == 'snipar_rel[pc]'
+    assert on_ped.mean == 'pc' and on_ped.methods[2].label == 'snipar_rel[pc]'
 
 
 def test_lin_mean_pc():

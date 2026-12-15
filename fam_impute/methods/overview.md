@@ -97,16 +97,17 @@ it renormalizes over the members called at each SNP.
 | `snipar_pc` | [snipar_pc.md](snipar_pc.md) | as snipar | as snipar, with ancestry-specific frequencies |
 | `snipar_rel` | [snipar_rel.md](snipar_rel.md) | as snipar, plus the latent parents' other genotyped relatives | snipar's likelihood; a tempered Gaussian (kinship-model) prior from the relatives |
 | `transmission` | [transmission.md](transmission.md) | every genotyped relative within the degree cap, with haplotype-level IBD segments along the genome | Mendelian transmission with recombination (Haldane), a known pedigree, HWE at the pooled frequency, segments taken as given |
-| `best` | [best.md](best.md) | per SNP and allele: the children (snipar_rel), relatives, frequencies | those of the method that served it |
+| `best` | [best.md](best.md) | transmission with segments in cM; else per SNP and allele: the children (snipar_rel), relatives, frequencies | those of the method that served it |
 | `best_proband` | [best.md](best.md) | the first method that covers each proband (snipar in snipar_rel's slot) | those of the method that served it |
 
 Inputs from pedImpute (expected or realized kinship, mixtures over pedigrees, soft pair
 membership) are in [pedimpute_input.md](pedimpute_input.md); dense biobank cohorts in
 [dense_cohorts.md](dense_cohorts.md); genetic values in [genetic_values.md](genetic_values.md).
 
-**When to use which.** The default is `best` (`impute(geno, fam)`, D-0112): `snipar_rel` with
-the exact Mendelian prior where it covers a proband, glaive and the frequency methods elsewhere
-([best.md](best.md)). When the run has PCs (`pcs=` or a PC mean) `best` runs every
+**When to use which.** The default is `best` (`impute(geno, fam)`): `transmission` whenever the
+run gives a pedigree and haplotype IBD segments in cM (D-0167; its tilt on once the rare-SNP fix lands, D-0168), and otherwise
+`snipar_rel` with the exact Mendelian prior where it covers a proband, glaive and the frequency
+methods elsewhere ([best.md](best.md)). When the run has PCs (`pcs=` or a PC mean) `best` runs every
 relatives-based member on the PC mean (D-0115); `best:mean=pop` opts out.
 
 - Simulations and known pedigrees: `best` (or `glaive` alone). It uses every relative and returns

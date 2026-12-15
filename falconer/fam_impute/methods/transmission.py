@@ -8,8 +8,11 @@ SNP from the genotypes.  Stage B runs once, in `prepare`; stage C runs on every 
 
 Coverage (per proband, from the family graph): both parents are nodes of the graph and at least
 one is latent.  That is every family configuration snipar and snipar_rel cover, plus lone
-children (decision 6).  A proband without a known couple (no pedigree) is not covered: in a
-cascade the next method takes it (`best`: snipar_rel with its Gaussian prior, design 5).
+children (decision 6); with `require_relative`, only the probands with a genotyped relative.
+A proband without a known couple (no pedigree) is not covered: in a cascade the next method
+takes it.  `best` runs transmission first (D-0167) as `transmission:require_relative=true`, and
+skips it (`unavailable`) when the run has no segments in cM, no map, segments without haplotype
+indices under the phased reading, or a FamilyEnsemble (methods/best.py).
 
 Run inputs (`impute(...)` keywords):
   ibd     the IBD segments, haplotype-level, in cM: a `SegmentIndex`, or a table (dict or
@@ -48,9 +51,11 @@ Parameters (`transmission:degree=3,labels=unphased,error=0`; objects through
                 couple's pedigree component outside the window (`tier3_relatives`, at most
                 `tilt_max_relatives`, default 200, the closest kept), conditioned on the
                 window's genotyped people, multiplied into the readout of traced SNPs.  Default
-                False (the default is the user's to set after TM-5); the fallback readouts keep
-                their own prior; pooled frequencies only
+                `TILT_DEFAULT`: off for now, on once the rare-SNP fix lands (D-0168); the
+                fallback readouts keep their own prior; pooled frequencies only
   tilt_kappa    its tempering (default `KAPPA_TILT` = 1, D-0165)
+  require_relative  cover only probands with a genotyped relative (default False; `best` sets it,
+                D-0167: a lone child with no genotyped relative goes to uaf_pc / uaf_pop)
   mask_rule, mask_min_piece_cm  how calls reaching into `masked_regions` are treated
                 (D-0164: 'piece' by default, its threshold from `opts.soft.min_cm` unless given;
                 'midpoint', 'clip'); clip the call table with `mask_calls` before building it
@@ -76,13 +81,21 @@ the origin table, `couple_orientation` (with sex-specific maps) and the `NodeImp
 other latent people, set on the result by `finish`.  `diagnostics['transmission']['traces']`
 keeps stage B's per couple and chromosome figures (status, cap, chain, log Z, discarded mass);
 `plan.state.traces` (and `result.transmission['traces']`) the `CoupleTrace` objects themselves.
+Provenance (D-0167): `result.transmission['targets']`, per couple, the chromosomes traced, lumped,
+at the fallback cap and without a map, and the SNP cells read from the chain, from each
+single-locus readout and left NaN; `result.transmission['path']`, per proband of the result,
+'chain', 'fallback', 'chain+fallback' or '' (another method served it) (`_provenance`).
 """
 import numpy as np
 
 from .._registry import Coverage, Method, register  # noqa: F401
-from .snipar import Snipar, _bool
+from .snipar import Snipar, _bool, _ibd_kind
 
 _FALLBACK_MAX_STATES = 200000
+
+# the kinship tilt's default: off until the rare-SNP calibration fix lands, then on (D-0168,
+# task-20261215-020010); flipping it is this one line
+TILT_DEFAULT = False
 _FALLBACK_MAX_STEPS = 5_000_000
 
 
@@ -200,7 +213,8 @@ class Transmission(Method):
               'switch_per_cm': (float, None), 'error': (float, None),
               'site_error': (float, 0.0), 'min_weight': (float, 1e-9),
               'per_allele': (_per_allele, False), 'origin': (_bool, False),
-              'nodes': (_nodes, None), 'pcov': (_bool, True), 'tilt': (_bool, False),
+              'nodes': (_nodes, None), 'pcov': (_bool, True), 'tilt': (_bool, TILT_DEFAULT),
+              'require_relative': (_bool, False),
               'tilt_kappa': (float, None), 'tilt_max_relatives': (_opt_int, 200),
               'segment_ids': (_choice('rows', 'labels'), 'rows'),
               'maps': (_obj, None), 'segments': (_obj, None), 'called': (_obj, None),
@@ -213,10 +227,48 @@ class Transmission(Method):
     # ---- coverage ------------------------------------------------------------------------
 
     def covers(self, fam, probands):
-        """Both parents in the graph, at least one latent (module notes)."""
-        pp = fam.parents_of(np.asarray(probands, dtype=np.int64))
+        """Both parents in the graph, at least one latent (module notes); with
+        `require_relative`, also a genotyped relative (`best`, D-0167: a lone child with no
+        genotyped relative goes to uaf_pc / uaf_pop)."""
+        probands = np.asarray(probands, dtype=np.int64)
+        pp = fam.parents_of(probands)
         trio = (pp.status[:, 0] == 0) & (pp.status[:, 1] == 0)
-        return (pp.couple >= 0) & ~trio
+        ok = (pp.couple >= 0) & ~trio
+        if self.options['require_relative'] and ok.any():
+            ok &= Coverage.of(fam, probands).token('any_relative')
+        return ok
+
+    def unavailable(self, ctx):
+        """Why this run cannot use transmission at all, or None: the run's IBD is not haplotype
+        segments in cM (snipar's state table, ibd='infer'), there is no genetic map (cm= or
+        `maps`), the segments lack the haplotype indices the phased reading needs, or the
+        pedigree is a FamilyEnsemble (the mixture is not built yet, `_candidates`).  A cascade
+        (`best`, D-0167) then skips transmission with this note and its later members serve the
+        probands; a single method raises its own error in `prepare`."""
+        if ctx is None:
+            return None
+        from .._ensemble import FamilyEnsemble
+        opt = self.options
+        if isinstance(ctx.fam, FamilyEnsemble):
+            return 'a FamilyEnsemble pedigree (the mixture over candidate pedigrees is not built)'
+        if opt['segments'] is None:
+            kind = _ibd_kind(ctx.ibd)
+            if kind != 'segments':
+                return ('the run gives no haplotype IBD segments in cM (ibd= is %s)'
+                        % ('missing' if kind is None else "snipar's IBD states" if kind in
+                           ('states', 'infer') else 'not a segment table'))
+        if ctx.cm is None and opt['maps'] is None:
+            return 'the run gives no genetic map (cm= per SNP, or the maps parameter)'
+        if opt['labels'] == 'phased' and opt['segments'] is None:
+            ibd = ctx.ibd
+            cols = (list(ibd.columns) if hasattr(ibd, 'columns')
+                    else list(ibd.keys()) if isinstance(ibd, dict) else None)
+            unph = (cols is not None and not ('hap1' in cols and 'hap2' in cols)) or (
+                cols is None and getattr(ibd, 'n', 0) and not getattr(ibd, 'phased', True))
+            if unph:
+                return ('the segments have no haplotype indices (hap1, hap2), which the default '
+                        'phased reading needs (D-0159)')
+        return None
 
     # ---- the plan ------------------------------------------------------------------------
 
@@ -436,6 +488,9 @@ class Transmission(Method):
         st.counts = {'cells': 0, 'cells_chain': 0, 'cells_fallback_window': 0,
                      'cells_fallback_nuclear': 0, 'cells_nan': 0, 'cells_impossible': 0,
                      'fallback_window_over_limit': 0}
+        # the same per target (couple), for the provenance table of `finish`
+        st.target_cells = {k: np.zeros(T, np.int64) for k in
+                           ('cells', 'chain', 'fallback_window', 'fallback_nuclear', 'nan')}
         st.options = dict(opt)
         st.fam = fam
         st.freq = np.full(m, np.nan)                      # the readout's frequency per SNP
@@ -657,19 +712,27 @@ class Transmission(Method):
                         a = nd.setdefault(pid, (np.full(b, np.nan), np.full(b, np.nan)))
                         a[0][ii] = e[mask]
                         a[1][ii] = v[mask]
+            tc = st.target_cells
             if 'chain' in res:
                 rd, okc = res['chain']
                 put(rd, np.arange(b), okc)
-                cnt['cells_chain'] += int((okc & ~inv).sum())
+                k_ = int((okc & ~inv).sum())
+                cnt['cells_chain'] += k_
+                tc['chain'][t] += k_
             if 'fb' in res:
                 rd2, sel, how = res['fb']
                 ok2 = rd2.status == 0
                 put(rd2, sel, ok2)
-                cnt['cells_fallback_' + how] += int((ok2 & ~inv[sel]).sum())
+                k_ = int((ok2 & ~inv[sel]).sum())
+                cnt['cells_fallback_' + how] += k_
+                tc['fallback_' + how][t] += k_
             for k in out:
                 out[k][inv] = np.nan
+            k_ = int((~np.isfinite(out['S']) & ~inv).sum())
             cnt['cells'] += int((~inv).sum())
-            cnt['cells_nan'] += int((~np.isfinite(out['S']) & ~inv).sum())
+            cnt['cells_nan'] += k_
+            tc['cells'][t] += int((~inv).sum())
+            tc['nan'][t] += k_
             S[t], V[t], Mo[t], Fa[t] = out['S'], out['V'], out['M'], out['F']
             # per-allele and other latent people
             if st.alleles is not None:
@@ -694,6 +757,41 @@ class Transmission(Method):
 
     # ---- after the pass: the outputs of design 6.2 ----------------------------------------
 
+    @staticmethod
+    def _provenance(st, res, loc):
+        """Which part of transmission served each target and proband (D-0167).
+
+        Returns (targets, path).  `targets`: a dict of (T,) arrays, one entry per couple of the
+        plan (target `target_offset + t` of the result): couple, n_chroms, n_chroms_ok,
+        n_chroms_lumped (stage B on the lumped chain), n_chroms_fallback_cap (stage B at
+        `fallback_degree`), n_chroms_failed (no map: the single-locus readout), and SNP cells:
+        cells, cells_chain (read from the traced chain), cells_fallback_window and
+        cells_fallback_nuclear (the single-locus readouts), cells_nan (left for the cascade's
+        next method, which `source` then names: 'transmission+glaive').  `path`: (n,) str over
+        the result's probands, '' for the probands transmission did not serve, else 'chain'
+        (every read cell from the traced chain), 'fallback' (every read cell from a
+        single-locus readout) or 'chain+fallback'."""
+        tc = st.target_cells
+        T = st.n_targets
+        tab = {'couple': np.asarray(st.couples, np.int64)}
+        tab['n_chroms'] = np.array([len(ct.chroms) for ct in st.traces], np.int64)
+        tab['n_chroms_ok'] = np.array([sum(r.status == 'ok' for r in ct.chroms.values())
+                                       for ct in st.traces], np.int64)
+        tab['n_chroms_lumped'] = np.array([int(ct.n_lumped) for ct in st.traces], np.int64)
+        tab['n_chroms_fallback_cap'] = np.array([int(ct.n_fallback) for ct in st.traces],
+                                                np.int64)
+        tab['n_chroms_failed'] = tab['n_chroms'] - tab['n_chroms_ok']
+        for k in ('cells', 'chain', 'fallback_window', 'fallback_nuclear', 'nan'):
+            tab[k if k == 'cells' else 'cells_' + k] = tc[k].copy()
+        fbk = tc['fallback_window'] + tc['fallback_nuclear']
+        pt = np.full(T, '', dtype=object)
+        pt[(tc['chain'] > 0) & (fbk == 0)] = 'chain'
+        pt[(tc['chain'] == 0) & (fbk > 0)] = 'fallback'
+        pt[(tc['chain'] > 0) & (fbk > 0)] = 'chain+fallback'
+        path = np.full(res.n, '', dtype=object)
+        path[loc] = pt[st.proband_t]
+        return tab, path.astype(str)
+
     def finish(self, plan, res, offset):
         """Set the per-allele arrays, the origin table, the couple orientation and the other
         latent people on the result `res` (rows: its probands; targets from `offset`)."""
@@ -704,6 +802,7 @@ class Transmission(Method):
         tr['traces'] = st.traces
         tr['tilts'] = st.tilts               # per target {window cap: KinshipTilt}, every term
         tr['target_offset'] = int(offset)
+        tr['targets'], tr['path'] = self._provenance(st, res, loc)
         if st.alleles is not None:
             if res.alleles is None:
                 res.alleles = {k: np.full((n, m), np.nan, dtype=np.float32) for k in st.alleles}

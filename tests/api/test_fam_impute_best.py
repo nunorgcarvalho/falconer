@@ -460,14 +460,15 @@ def test_best_proband_is_registered_with_h2ests_order():
     assert keys['best_proband']['members'] == ['observed', 'snipar', 'glaive', 'lin_FS', 'lin_eq2',
                                                'lin_eq3', 'lin_eq4', 'uaf_pc', 'uaf_pop', 'af_pc',
                                                'af_pop']
-    # best is the same list with snipar_rel in snipar's slot (allele-level, D-0062)
-    assert keys['best']['members'] == ['snipar_rel' if k == 'snipar' else k
-                                       for k in keys['best_proband']['members']]
+    # best is the same list with snipar_rel in snipar's slot (allele-level, D-0062), led by
+    # transmission (D-0167)
+    assert keys['best']['members'] == ['observed', 'transmission:require_relative=true'] + [
+        'snipar_rel' if k == 'snipar' else k for k in keys['best_proband']['members'][1:]]
     assert 'snipar_pc' in keys and 'snipar_rel' in keys
     for key in ('best', 'best_proband'):
         c = fi.resolve(key)
-        assert [m.key for m in c.methods] == keys[key]['members'] and c.key == key
-        assert c.pcs_on_request
+        assert [m.key for m in c.methods] == [k.split(':')[0] for k in keys[key]['members']]
+        assert c.key == key and c.pcs_on_request
 
 
 def test_best_without_the_fork_skips_snipar_with_a_note():

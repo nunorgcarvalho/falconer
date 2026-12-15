@@ -30,9 +30,14 @@ FI-5 snipar):
     FI-5: block method on the snipar fork's `snipar.imputation.arrays`; needs the fork, see
     methods/snipar.py,
     `snipar_pc` (FI-8: the same core on PC frequencies, the one-parent mate's through the fork's
-    `mate_freqs`, backup on) and the `best` cascade (FI-8, methods/best.py: h2est's order; in a
-    cascade a block method's NaN SNPs are filled per SNP by the next covering method and the
-    probands marked 'snipar+glaive').
+    `mate_freqs`, backup on) and the `best` cascade (methods/best.py), the default of
+    `impute`: `transmission` first whenever the run gives a pedigree and haplotype IBD segments
+    in cM (D-0167; its kinship tilt off for now, on once the rare-SNP fix lands, D-0168; kappa 1, D-0165; `best:tilt=`, `best:tilt_kappa=`
+    pass through), then the fallback cascade snipar_rel, glaive, lin_*, uaf_*, af_* for the runs
+    and probands it does not serve; in a cascade a block method's NaN SNPs are filled per SNP
+    by the next covering method and the probands marked 'transmission+glaive').  `source`,
+    `result.transmission['path']` and `diagnostics['cascade_skipped']` record which method
+    served each proband.
 
 Gaussian engine, covariance form (task FI-3a): `glaive` (methods/gaussian.py) on
 `_gaussian.covariance_plan` (per-group conditional-Gaussian solves, theta, theta_perp and its

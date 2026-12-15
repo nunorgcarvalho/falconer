@@ -45,6 +45,9 @@ Parameters (`transmission:degree=3,labels=unphased,error=0`; objects through
                 SNP average of the per-cell variance, on snipar's scale)
   tilt          the kinship tilt of untraced relatives (TM-4b, `transmission._tilt`); default
                 False (the default is a question for the user after TM-5)
+  mask_rule, mask_min_piece_cm  how calls reaching into `masked_regions` are treated
+                (D-0164: 'piece' by default, its threshold from `opts.soft.min_cm` unless given;
+                'midpoint', 'clip'); clip the call table with `mask_calls` before building it
   objects:      maps (`SexMaps`; default sex-averaged from chrom and cm), segments (instead of
                 ibd), called (ids with IBD calls), opts (`ChainOptions`), masked_regions,
                 unoriented (couple indices whose orientation is unknown), pedigrees (the
@@ -194,7 +197,9 @@ class Transmission(Method):
               'nodes': (_nodes, None), 'pcov': (_bool, True), 'tilt': (_bool, False),
               'segment_ids': (_choice('rows', 'labels'), 'rows'),
               'maps': (_obj, None), 'segments': (_obj, None), 'called': (_obj, None),
-              'opts': (_obj, None), 'masked_regions': (_obj, None), 'unoriented': (_obj, None),
+              'opts': (_obj, None), 'masked_regions': (_obj, None),
+              'mask_rule': (_choice('piece', 'midpoint', 'clip'), 'piece'),
+              'mask_min_piece_cm': (float, None), 'unoriented': (_obj, None),
               'pedigrees': (_obj, None)}
     _v_freq32 = False               # the readout's frequencies are float64 (`Snipar._pcov_add`)
 
@@ -288,6 +293,8 @@ class Transmission(Method):
                 kw['opts'] = opt['opts']
             if opt['masked_regions'] is not None:
                 kw['masked_regions'] = opt['masked_regions']
+                kw['mask_rule'] = opt['mask_rule']
+                kw['mask_min_piece_cm'] = opt['mask_min_piece_cm']
             if c in uo_couples:
                 kw['unoriented'] = [(M, F)]
             if st.label_mode == 'phased':

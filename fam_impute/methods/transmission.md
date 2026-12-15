@@ -53,7 +53,8 @@ res = impute(geno, fam, 'transmission', ibd=segments, chrom=chrom, cm=cm, phased
 
 Called segments go through the same path with stage B's options (below): the soft model
 (`opts=ChainOptions(soft=SoftModel(...))`, lazy U by default, D-0156), the piece mask rule for the
-artifact mask (D-0164: `masked_regions`, and clip the calls before building the index), and
+artifact mask (D-0164: `masked_regions` with `mask_rule='piece'`, its threshold from the soft
+model's `min_cm` or `mask_min_piece_cm`; `mask_calls` on the call table first), and
 `called` for window members without calls.
 
 ### Parameters
@@ -74,6 +75,7 @@ artifact mask (D-0164: `masked_regions`, and clip the calls before building the 
 | `nodes` | none | `all` or graph nodes: other latent people of the windows (`NodeImputeResult`) |
 | `pcov` | true | per-target posterior variance (SNP average), which gives `tau2`, `theta`, `theta_perp` |
 | `tilt` | false | the kinship tilt of untraced relatives (TM-4b); not wired until TM-4b lands |
+| `mask_rule`, `mask_min_piece_cm` | `piece`, none | treatment of calls reaching into `masked_regions` (D-0164; `midpoint`, `clip`) |
 | objects | | `maps`, `segments`, `called`, `opts` (`ChainOptions`), `masked_regions`, `unoriented` (couple indices), `pedigrees` (not built) |
 
 ## Coverage

@@ -411,6 +411,26 @@ def test_errors():
         raise AssertionError('the pedigree mixture is not built yet')
 
 
+def test_masked_regions_piece_rule():
+    """A masked region (D-0164's piece rule) passes through to stage B: the chromosome is still
+    traced, the region's SNPs are read from the chain across it, and the piece rule without a
+    soft model needs its threshold."""
+    s = sim('nuclear')
+    seg = s.segments()
+    mask = {'0': [(40.0, 46.0)]}
+    t = Transmission('transmission', labels='unphased', masked_regions=mask,
+                     mask_min_piece_cm=1.0)
+    r = s.run(t, ibd=seg)
+    assert np.isfinite(r.par_sum).all()
+    assert r.diagnostics['transmission']['n_chroms_failed'] == 0
+    try:
+        s.run(Transmission('transmission', labels='unphased', masked_regions=mask), ibd=seg)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('the piece rule without a soft model needs mask_min_piece_cm')
+
+
 if __name__ == '__main__':
     for name, fn in sorted(globals().items()):
         if name.startswith('test_') and callable(fn):

@@ -1,18 +1,67 @@
 # `best` and `best_proband`: the cascades
 
-`best` works at the **allele level** (decision D-0062, task HB-3): within each SNP, the parental
-alleles the genotyped children reveal come from snipar exactly; the alleles they do not reveal
-(an IBD2 locus, a one-child family, no usable IBD) come from the next most accurate source,
-glaive's relatives-only prediction; with no genotyped relative, from allele frequencies. When
-the run has PCs every one of these sources is ancestry-specific (D-0115, "PCs given" below). `snipar_rel` does exactly this, jointly, through one
-posterior ([snipar_rel.md](snipar_rel.md)). So `best` is
+`best` is the default method of `fam_impute.impute` and of the `falconer fam-impute` command:
 
 ```
-observed, snipar_rel, glaive, lin_FS, lin_eq2, lin_eq3, lin_eq4, uaf_pc, uaf_pop, af_pc, af_pop
+observed, transmission, snipar_rel, glaive, lin_FS, lin_eq2, lin_eq3, lin_eq4, uaf_pc, uaf_pop, af_pc, af_pop
 ```
 
-and the earlier proband-level cascade (h2est's `best`, with glaive in place of h2est's Gaussian
-step) is kept as **`best_proband`** for comparison until the HB-4 benchmark:
+Each proband takes the first method that covers it, and `source` records which.
+
+## Transmission first (D-0167)
+
+Whenever the run gives a pedigree and haplotype IBD segments in cM with a genetic map
+(`ibd=` a segment table with `start_cm`, `end_cm`, `hap1`, `hap2`, or a `SegmentIndex`; `chrom=`
+and `cm=` per SNP), `best` runs [`transmission`](transmission.md) for every proband with both
+parents in the pedigree, one latent at least, and a genotyped relative. Transmission is the
+relatives-based method of record: it handles any pedigree, snipar's and snipar_rel's
+configurations included, and beat snipar, snipar_rel and glaive in every class of the TM-5
+benchmark. It runs with its own defaults: the phased reading of the segments (D-0159), and the
+kinship tilt of the relatives outside its window **on** (D-0168) with tempering
+$\kappa = 1$ (D-0165). The member key is `transmission:require_relative=true`.
+
+The rest of the list is **fallback only**:
+
+| case | what serves it |
+|---|---|
+| both parents genotyped | `observed` |
+| no segments: no `ibd=`, snipar's IBD states in bp, `ibd='infer'`, no `cm=`, segments without haplotype indices (the phased reading needs them), or a FamilyEnsemble pedigree | transmission is skipped with a note (`messages`; the reason in `diagnostics['cascade_skipped']`) and the cascade below serves the whole run, as before D-0167 |
+| no pedigree (the proband's parents are not in the graph, e.g. a pair table) | the cascade below |
+| a lone child with no genotyped relative | `uaf_pc` with PCs, else `uaf_pop` |
+| stage-B cap fallbacks | inside transmission: the exact chain, then the lumped chain, then the cap `fallback_degree`, then the single-locus readout (`snipar_rel` with the exact Mendelian prior), then snipar on the nuclear family ([transmission.md](transmission.md), "Fallbacks") |
+| cells none of those reads | filled per SNP by the next covering member (glaive with segments in cM; `snipar_rel` reads IBD states only); `source` reads `transmission+glaive` |
+
+**Options passed through.** `best:tilt=false` and `best:tilt_kappa=0.5` set those options on
+the transmission member (`register_cascade(..., passthrough=...)`); without them the method's
+defaults hold. They combine with the mean option: `best:mean=pop,tilt=false`. Any other
+parameter on `best` is an error.
+
+**Provenance.** Results can be broken down by what served each proband:
+
+- `result.source`: `observed`, `transmission`, `transmission+glaive` (some cells filled), or the
+  fallback method (`snipar_rel`, `glaive`, `uaf_pop`, ...); `diagnostics['n_probands']` counts
+  them;
+- `result.transmission['path']`, one entry per proband of the result: `chain` (every cell read
+  from the traced chain), `fallback` (every cell from a single-locus readout), `chain+fallback`,
+  or empty for probands another method served;
+- `result.transmission['targets']`, per couple (target `target_offset + t`): chromosomes traced,
+  on the lumped chain, at the fallback cap, without a map; SNP cells from the chain, from the
+  window and nuclear single-locus readouts, and left NaN;
+- `diagnostics['cascade_skipped']`: each member the run skipped and why (`transmission` when the
+  run has no segments in cM; `snipar_rel` when it has; `uaf_pc` without PCs).
+
+## The fallback cascade (D-0062)
+
+When transmission is skipped, or for the probands it does not cover, `best` works at the
+**allele level** (decision D-0062, task HB-3): within each SNP, the parental alleles the
+genotyped children reveal come from snipar exactly; the alleles they do not reveal (an IBD2
+locus, a one-child family, no usable IBD) come from the next most accurate source, glaive's
+relatives-only prediction; with no genotyped relative, from allele frequencies. When the run has
+PCs every one of these sources is ancestry-specific (D-0115, "PCs given" below). `snipar_rel`
+does exactly this, jointly, through one posterior ([snipar_rel.md](snipar_rel.md)).
+
+The earlier proband-level cascade (h2est's `best`, with glaive in place of h2est's Gaussian
+step) is kept as **`best_proband`** for comparison:
 
 ```
 observed, snipar, glaive, lin_FS, lin_eq2, lin_eq3, lin_eq4, uaf_pc, uaf_pop, af_pc, af_pop
@@ -20,13 +69,11 @@ observed, snipar, glaive, lin_FS, lin_eq2, lin_eq3, lin_eq4, uaf_pc, uaf_pop, af
 
 Any list of keys passed as `method=[...]` is a cascade too; `register_cascade` names one.
 
-**The default (D-0112).** `best` is the default of `fam_impute.impute` (`method='best'`; it was
-`'observed'` until D-0112) and of the `falconer fam-impute` command. Its imputing slot for
-sibships and one-parent families is `snipar_rel` with `prior='auto'`, which is the exact
-Mendelian prior on every pedigree (`from_pedigree`, `from_parents`, `from_table`, `from_pairs`)
-and the linear prior on moment tables and ensembles, where the Mendelian one is not defined. The
-transmission method is to take this slot once its readout (TM-3) is built and wins the benchmark.
-When the run has PCs, `best` is its PC form (D-0115, next section).
+**History.** `best` became the default in D-0112 (it was `'observed'`), with `snipar_rel`
+(`prior='auto'`: the exact Mendelian prior on every pedigree, the linear prior on moment tables
+and ensembles) as its imputing slot for sibships and one-parent families; D-0167 put
+transmission ahead of it once TM-5 showed it wins. When the run has PCs, the fallback cascade
+is its PC form (D-0115, next section).
 
 ## PCs given: the PC form (D-0115)
 
@@ -39,9 +86,11 @@ itself, because it was asked to), or `mean=MeanModel.pc(...)`. On the command li
 **The PC form.** With PCs given, `best` runs
 
 ```
-observed, snipar_rel:mean=pc, glaive:mean=pc, lin_FS:mean=pc, lin_eq2:mean=pc, lin_eq3:mean=pc,
-lin_eq4:mean=pc, uaf_pc, uaf_pop, af_pc, af_pop
+observed, transmission, snipar_rel:mean=pc, glaive:mean=pc, lin_FS:mean=pc, lin_eq2:mean=pc,
+lin_eq3:mean=pc, lin_eq4:mean=pc, uaf_pc, uaf_pop, af_pc, af_pop
 ```
+
+(transmission reads the pooled frequency of the PC model in both forms)
 
 so every estimate centers at an ancestry-specific mean: snipar_rel at each person's PC-mean
 frequency, its Mendelian prior's latent founders at their descendants' ancestry

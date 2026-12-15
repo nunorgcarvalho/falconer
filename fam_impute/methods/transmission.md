@@ -74,7 +74,8 @@ model's `min_cm` or `mask_min_piece_cm`; `mask_calls` on the call table first), 
 | `origin` | false | the parent-of-origin table of labeled probands |
 | `nodes` | none | `all` or graph nodes: other latent people of the windows (`NodeImputeResult`) |
 | `pcov` | true | per-target posterior variance (SNP average), which gives `tau2`, `theta`, `theta_perp` |
-| `tilt` | false | the kinship tilt of the relatives the chain does not trace (TM-4b; below) |
+| `tilt` | true | the kinship tilt of the relatives the chain does not trace (TM-4b; below; on by default, D-0168) |
+| `require_relative` | false | cover only probands with a genotyped relative (`best` sets it: a lone child with no genotyped relative goes to `uaf_pc` / `uaf_pop`, D-0167) |
 | `tilt_kappa` | 1.0 | its tempering (`KAPPA_TILT`; the user's default, D-0165) |
 | `tilt_max_relatives` | 200 | at most this many tilt relatives per couple, the closest kept |
 | `mask_rule`, `mask_min_piece_cm` | `piece`, none | treatment of calls reaching into `masked_regions` (D-0164; `midpoint`, `clip`) |
@@ -83,12 +84,20 @@ model's `min_cm` or `mask_min_piece_cm`; `mask_calls` on the call table first), 
 ## Coverage
 
 A proband is covered when both parents are nodes of the graph and at least one is latent: every
-configuration snipar and `snipar_rel` cover, and also lone children (decision 6; whether `best`
-hands them over follows TM-5's numbers). The run must give segments (`ibd`, run token `ibd`):
-without them the method is unusable and a cascade skips it. A proband without a known couple
-(no pedigree) is not covered and goes to the cascade's next method; in `best` that is
-`snipar_rel`, whose Gaussian prior is the design's fallback where only moment tables exist
-(design section 5).
+configuration snipar and `snipar_rel` cover, and also lone children (decision 6). The run must
+give segments (`ibd`, run token `ibd`): without them the method is unusable and a cascade skips
+it. A proband without a known couple (no pedigree) is not covered and goes to the cascade's next
+method.
+
+**In `best` (D-0167).** Transmission is `best`'s first method after `observed`, as
+`transmission:require_relative=true`: it serves every proband with both parents in the pedigree,
+one latent at least, and a genotyped relative, with the defaults of this page (tilt on, kappa 1).
+A cascade skips it, with a note and the reason in `diagnostics['cascade_skipped']`, when the
+run's IBD is not haplotype segments in cM (snipar's IBD states, `ibd='infer'`), there is no
+genetic map (`cm=` or `maps`), the segments lack haplotype indices under the phased reading, or
+the pedigree is a FamilyEnsemble (`Method.unavailable`); the earlier cascade (`snipar_rel`,
+glaive, ...) then serves the run. `best:tilt=...` and `best:tilt_kappa=...` pass through to it
+([best.md](best.md)).
 
 ## Outputs
 
@@ -104,7 +113,7 @@ One target per couple (`target_ids` `c<couple>`), shared by full sibs, as for sn
 | `origin` | per labeled proband and stage-B site: chromosome, position, the site's interval, the cap traced, and P(haplotype 1 is maternal) |
 | `couple_orientation` | with sex-specific maps, per target, P(the slot labeled mother is the mother): 1 for oriented couples; for couples passed as `unoriented`, the per-chromosome posteriors combined as a sum of log odds |
 | `nodes` | a `NodeImputeResult` of the other latent people asked for: dosage, `tau2` and `theta` (SNP average of the variance over $\sigma^2$), the per-cell variance in `options['variance']` |
-| `transmission` | stage B's `CoupleTrace` per couple (the transmission map: `tables()`, `gaps()`) |
+| `transmission` | stage B's `CoupleTrace` per couple (the transmission map: `tables()`, `gaps()`), the tilts, and the provenance: `targets`, a per-couple table (chromosomes traced, lumped, at the fallback cap, without a map; SNP cells from the chain, from each single-locus readout, left NaN), and `path`, per proband of the result: `chain`, `fallback`, `chain+fallback`, or empty for probands another method served |
 
 `diagnostics['transmission']` keeps every estimated component: per couple and chromosome the
 cap traced, status, chain (exact or lumped), the limit reached, log $Z_H$, the pruned mass and
@@ -114,7 +123,8 @@ fallback window, nuclear family, NaN, impossible).
 
 ## The kinship tilt (TM-4b)
 
-The chain traces the genotyped people of the couple's window (tier 1). With `tilt=true` the other
+The chain traces the genotyped people of the couple's window (tier 1). With `tilt=true` (the
+default since D-0168, also in `best`) the other
 genotyped relatives of the couple's pedigree component (tier 3: beyond the degree cap, and not
 descendants of the couple's children) enter stage C through a single-locus Gaussian message on
 the couple's genotypes: their likelihood of $(G_M,G_F)$ given the people the readout already

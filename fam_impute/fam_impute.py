@@ -20,7 +20,10 @@ Inputs
                        a header with IID1 IID2 KIND [P] [KINSHIP]; KIND is a relationship code
                        ('FS', 'PO', 'MZ', 'u2v1a2', ...) or a degree.  The .fam parents, where
                        it has any, are the skeleton
-  --ibd file           IBD segments for the snipar methods: IID1 IID2 CHR START_BP END_BP STATE
+  --ibd file           IBD segments for the snipar methods: IID1 IID2 CHR START_BP END_BP STATE.
+                       These are IBD states in bp, so --method best runs its fallback cascade
+                       (snipar_rel first); transmission, which best runs first on haplotype
+                       segments in cM (D-0167), is reached through the Python API for now
   --pcs file           principal components: FID IID PC1 PC2 ... (every .fam individual), for the
                        'pc' mean and the *_pc methods.  With PCs (or --mean pc) the default
                        --method best runs its PC form (decision D-0115); --method best:mean=pop

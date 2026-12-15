@@ -161,7 +161,7 @@ def stage_eval(a):
     codes = np.where(tc[cert] == FS, FS, PO)
     t0 = time.time()
     fit = Le.fit_caller(lib, data, codes)
-    nu = fit.caller()
+    nu = fit.nuisance()
     info['caller_fit'] = dict(fit.to_dict(), seconds=round(time.time() - t0, 1))
     log('caller fit', {k: (round(v, 4), round(fit.se[k], 4)) for k, v in fit.values.items()})
     for rel, c in (('PO', PO), ('FS', FS)):

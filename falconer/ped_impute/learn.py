@@ -546,6 +546,15 @@ class CallerFit:
         out.update({k: float(v) for k, v in self.fixed.items() if k in CALLER_PARAMS})
         return out
 
+    def nuisance(self):
+        """{name: value} of every fitted or fixed library nuisance value of the fit: the caller
+        parameters and IBD2's scale at zero, to hold fixed in `pairs.infer_pairs(params=
+        {'nuisance': ...})` (D-0109; it also spares the EM the 1-D searches over the mixture
+        density, the costly part of layer 1 under the caller model)."""
+        out = {k: float(v) for k, v in self.fixed.items()}
+        out.update({k: float(v) for k, v in self.values.items()})
+        return out
+
     def to_dict(self):
         return {'values': {k: float(v) for k, v in self.values.items()},
                 'se': {k: float(v) for k, v in self.se.items()},

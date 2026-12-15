@@ -117,6 +117,7 @@ def test_fit_caller_recovers_the_parameters():
         assert abs(f.values[k] - v) < 4 * f.se[k] + 0.05 * v, (k, f.values[k], f.se[k])
         assert f.se[k] > 0
     assert set(f.caller()) == set(Lb.CALLER_PARAMS)
+    assert f.nuisance()['ibd2_zero_sd'] == f.values['ibd2_zero_sd'] and 'ratio_fm' in f.nuisance()
     d = f.to_dict()
     assert d['n'] == {PO: 800, FS: 2000} and len(d['cov']) == len(f.names)
     # trimming leaves out the stated share of each type

@@ -190,51 +190,79 @@ def _edge(kind, g, h, r, eps):
     return F
 
 
-def _eliminate(n, factors, query, m):
-    """Sum out the classes not in `query` (sorted list) from `factors` [(vars, (m, 2, ...))]:
-    the joint (m, 2, ..., 2) over `query` (unnormalized) and its log scale (m,): the true joint
-    is joint * exp(scale)."""
-    scale = np.zeros(m)
-    fs = list(factors)
+_PLANS = {}
+
+
+def _elim_plan(n, vlist, query):
+    """The elimination plan of `_eliminate` for factors over the variable tuples `vlist`: the
+    greedy order depends on the structure only, so it is computed once per structure.  Returns
+    (steps, final): each step (hit, rest, subscripts, n_out) replaces the factors at positions
+    `hit` by their product summed over the eliminated variable, appended after those at `rest`;
+    `final` the subscripts of the joint (None: no factor left)."""
+    key = (n, vlist, query)
+    plan = _PLANS.get(key)
+    if plan is not None:
+        return plan
+    fs = list(vlist)
     keep = set(query)
     elim = [v for v in range(n) if v not in keep]
+    steps = []
     while elim:
         # greedy: the variable whose product table is smallest
         best, bsz = None, None
         for v in elim:
             u = set()
-            for vs, _ in fs:
+            for vs in fs:
                 if v in vs:
                     u.update(vs)
             if bsz is None or len(u) < bsz:
                 best, bsz = v, len(u)
         v = best
         elim.remove(v)
-        hit = [f for f in fs if v in f[0]]
-        fs = [f for f in fs if v not in f[0]]
+        hit = [i for i, vs in enumerate(fs) if v in vs]
+        rest = [i for i, vs in enumerate(fs) if v not in vs]
         if not hit:
             continue
-        allv = sorted(set().union(*[set(vs) for vs, _ in hit]))
+        allv = sorted(set().union(*[set(fs[i]) for i in hit]))
         out = [x for x in allv if x != v]
         loc = {x: _LETTERS[i] for i, x in enumerate(allv)}
-        sub = ','.join('Z' + ''.join(loc[x] for x in vs) for vs, _ in hit)
-        res = np.einsum(sub + '->Z' + ''.join(loc[x] for x in out), *[a for _, a in hit])
-        if out:
+        sub = ','.join('Z' + ''.join(loc[x] for x in fs[i]) for i in hit)
+        sub += '->Z' + ''.join(loc[x] for x in out)
+        steps.append((hit, rest, sub, len(out)))
+        fs = [fs[i] for i in rest] + [tuple(out)]
+    final = None
+    if fs:
+        loc = {x: _LETTERS[i] for i, x in enumerate(query)}
+        final = ','.join('Z' + ''.join(loc[x] for x in vs) for vs in fs)
+        final += '->Z' + ''.join(loc[x] for x in query)
+    plan = (steps, final)
+    if len(_PLANS) > 100000:
+        _PLANS.clear()
+    _PLANS[key] = plan
+    return plan
+
+
+def _eliminate(n, factors, query, m):
+    """Sum out the classes not in `query` (sorted list) from `factors` [(vars, (m, 2, ...))]:
+    the joint (m, 2, ..., 2) over `query` (unnormalized) and its log scale (m,): the true joint
+    is joint * exp(scale)."""
+    steps, final = _elim_plan(n, tuple(tuple(vs) for vs, _ in factors), tuple(query))
+    scale = np.zeros(m)
+    fs = [a for _, a in factors]
+    for hit, rest, sub, nout in steps:
+        res = np.einsum(sub, *[fs[i] for i in hit])
+        if nout:
             mx = res.reshape(m, -1).max(1)
         else:
             mx = res.reshape(m)
         good = mx > 0
         mxs = np.where(good, mx, 1.0)
-        res = res / mxs.reshape((m,) + (1,) * len(out))
+        res = res / mxs.reshape((m,) + (1,) * nout)
         scale += np.where(good, np.log(mxs), -np.inf)
-        fs.append((tuple(out), res))
-    q = list(query)
-    loc = {x: _LETTERS[i] for i, x in enumerate(q)}
-    joint = np.ones((m,) + (2,) * len(q))
-    if fs:
-        sub = ','.join('Z' + ''.join(loc[x] for x in vs) for vs, _ in fs)
-        joint = np.einsum(sub + '->Z' + ''.join(loc[x] for x in q), *[a for _, a in fs])
-    return joint, scale
+        fs = [fs[i] for i in rest] + [res]
+    if final is None:
+        return np.ones((m,) + (2,) * len(query)), scale
+    return np.einsum(final, *fs), scale
 
 
 # ---- the readout ------------------------------------------------------------------------------
@@ -386,6 +414,31 @@ def read_configs(keys, W, ids, G, f, *, haps=None, site_error=0.0, side_post=Non
     mom = np.full((W.nnz, len(names)), np.nan)
     snp = np.empty(W.nnz, np.int64)
     n_imp_cfg = 0
+    edges = {}
+
+    def _edge_full(pid, kind):
+        """A person's edge factor at every SNP (it is elementwise in the SNP, so each
+        configuration takes its SNPs' rows): (ok (m,), (F, its diagonal, F transposed)) or
+        (None, None) where every call is missing."""
+        i = row.get(pid)
+        if i is None:
+            raise ValueError('no calls for person %s of the configurations' % pid)
+        g = G[i]
+        h = None if (H is None or kind == 'u') else H[i]
+        r = None
+        if kind == 'l':
+            e = eta(pid)
+            r = np.zeros(m) if e is None else e
+        elif kind == 's':
+            e = eta(pid)
+            e = np.zeros(m) if e is None else e
+            qm = side_post.get(pid)
+            qm = np.full(m, 0.5) if qm is None else np.asarray(qm, float)
+            r = 1.0 - (qm * (1.0 - e) + (1.0 - qm) * e)
+        F = _edge(kind, g, h, r, error)
+        if F is None:
+            return None, None
+        return np.isfinite(g), (F, np.einsum('zaa->za', F), F.transpose(0, 2, 1))
     for c, cs in enumerate(structs):
         lo, hi = W.indptr[c], W.indptr[c + 1]
         if hi == lo:
@@ -398,28 +451,18 @@ def read_configs(keys, W, ids, G, f, *, haps=None, site_error=0.0, side_post=Non
         for q in range(cs.n):
             fac.append(((q,), prior[idx]))
         for pid, (kind, a, b) in cs.obs.items():
-            i = row.get(pid)
-            if i is None:
-                raise ValueError('no calls for person %s of the configurations' % pid)
-            g = G[i, idx]
-            h = None if (H is None or kind == 'u') else H[i, idx]
-            r = None
-            if kind == 'l':
-                e = eta(pid)
-                r = np.zeros(k) if e is None else e[idx]
-            elif kind == 's':
-                e = eta(pid)
-                e = np.zeros(k) if e is None else e[idx]
-                qm = side_post.get(pid)
-                qm = np.full(k, 0.5) if qm is None else np.asarray(qm, float)[idx]
-                r = 1.0 - (qm * (1.0 - e) + (1.0 - qm) * e)
-            F = _edge(kind, g, h, r, error)
-            if F is None:
+            ent = edges.get((pid, kind))
+            if ent is None:
+                ent = edges[(pid, kind)] = _edge_full(pid, kind)
+            ok_, F = ent
+            if F is None or not ok_[idx].any():
                 continue
             if a == b:
-                fac.append(((a,), np.einsum('zaa->za', F)))
+                fac.append(((a,), F[1][idx]))
+            elif a < b:
+                fac.append(((a, b), F[0][idx]))
             else:
-                fac.append(((a, b) if a < b else (b, a), F if a < b else F.transpose(0, 2, 1)))
+                fac.append(((b, a), F[2][idx]))
         # query classes
         qcls = {}
         for p in qpeople:
@@ -566,7 +609,21 @@ def chrom_weights(ct, snp_cm, mix=None):
     k0 = np.empty(m, np.int64)
     k1 = np.empty(m, np.int64)
     t = np.zeros(m)
-    for q in np.unique(jj[inside]).tolist():
+    if K and (pos[1:] >= pos[:-1]).all():
+        # sites sorted along the chromosome (the usual case): one search over all sites,
+        # clipped to the SNP's interval, equals the search within the interval
+        sel = np.flatnonzero(inside)
+        q = jj[sel]
+        xs = x[sel]
+        u = np.clip(np.searchsorted(pos, xs, side='right') - 1, s0[q], s1[q])
+        v = np.minimum(u + 1, s1[q])
+        d = pos[v] - pos[u]
+        tt = np.where(d > 0, (xs - pos[u]) / np.where(d > 0, d, 1.0), 0.0)
+        k0[sel], k1[sel], t[sel] = u, v, np.clip(tt, 0.0, 1.0)
+        intervals = ()
+    else:
+        intervals = np.unique(jj[inside]).tolist()
+    for q in intervals:
         sel = np.flatnonzero(inside & (jj == q))
         ps = pos[s0[q]:s1[q] + 1]
         u = np.clip(np.searchsorted(ps, x[sel], side='right') - 1, 0, ps.size - 1)
@@ -641,22 +698,8 @@ def chrom_weights(ct, snp_cm, mix=None):
             t[i] = 0.0
         else:
             msk[i] = False                    # next to a dropped span: no weights
-    rows, cols, vals = [], [], []
-    site = [None] * K
-    for k in range(K):
-        site[k] = ct.configs[k]
-    for i in np.flatnonzero(inside | msk).tolist():
-        wn = 1.0 - wl[i] - wr[i]
-        for kk, wt in ((k0[i], wn * (1.0 - t[i])), (k1[i], wn * t[i]), (kl[i], wl[i]),
-                       (kr[i], wr[i])):
-            if wt <= 0:
-                continue
-            ix, w = site[kk]
-            rows.extend([i] * len(ix))
-            cols.extend(ix.tolist())
-            vals.extend((wt * w).tolist())
-    W = sps.csr_matrix((vals, (rows, cols)), shape=(m, nk))
-    W.sum_duplicates()
+    W = _site_mix(ct.configs, K, np.flatnonzero(inside | msk), k0, k1, t, kl, kr, wl, wr,
+                  (m, nk))
     sp_ = {}
     for pid in (ct.side_coded or []):
         lp = (ct.label_post or {}).get(pid)
@@ -668,6 +711,37 @@ def chrom_weights(ct, snp_cm, mix=None):
         v[on] = (1.0 - t[on]) * lp[k0[on]] + t[on] * lp[k1[on]]
         sp_[pid] = v
     return W, sp_, np.where(inside, jj, -1)
+
+
+def _site_mix(configs, K, snps, k0, k1, t, kl, kr, wl, wr, shape):
+    """`chrom_weights`' sparse weights: SNP i takes the configurations of up to four sites
+    (k0, k1 linear in t, and the far sides kl, kr of soft evidence with weights wl, wr), each
+    scaled by its weight; sites with weight <= 0 are skipped.  Entries are laid out SNP by
+    SNP, site by site in that order, then each site's configurations in order, and duplicate
+    (SNP, configuration) entries are summed by scipy as before."""
+    nk = shape[1]
+    if snps.size == 0 or K == 0:
+        return sps.csr_matrix(shape)
+    ix = [np.asarray(configs[k][0], np.int64) for k in range(K)]
+    ww = [np.asarray(configs[k][1], np.float64) for k in range(K)]
+    L = np.array([a.size for a in ix], np.int64)
+    off = np.r_[0, np.cumsum(L)[:-1]]
+    IX = np.concatenate(ix) if L.sum() else np.zeros(0, np.int64)
+    WW = np.concatenate(ww) if L.sum() else np.zeros(0)
+    wn = 1.0 - wl[snps] - wr[snps]
+    ts = t[snps]
+    S = np.stack([k0[snps], k1[snps], kl[snps], kr[snps]], axis=1).ravel()
+    WT = np.stack([wn * (1.0 - ts), wn * ts, wl[snps], wr[snps]], axis=1).ravel()
+    keep = ~(WT <= 0)
+    es, ew = S[keep], WT[keep]
+    er = np.repeat(snps, 4)[keep]
+    lens = L[es]
+    tot = int(lens.sum())
+    rep = np.repeat(np.arange(es.size), lens)
+    gi = np.repeat(off[es] - (np.cumsum(lens) - lens), lens) + np.arange(tot)
+    W = sps.csr_matrix((ew[rep] * WW[gi], (er[rep], IX[gi])), shape=(shape[0], nk))
+    W.sum_duplicates()
+    return W
 
 
 def _masked_regions(ct):

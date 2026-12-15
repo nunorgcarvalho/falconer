@@ -82,6 +82,45 @@ Nuisance parameters (`Library.nuisance`, defaults in the file; pass overrides to
                                           (the spread beyond realized relatedness)
     ibs0_floor_sd    king_kin             half-normal scale of IBS0 for parent-offspring and twins
 
+The caller model (`segments` libraries; decisions D-0108 and D-0109).  The library is fitted on
+exact segments; a real caller (hap-IBD at 4 cM on statistically phased genotypes) reports
+fewer cM in more pieces: on UK Biobank, parent-offspring pairs cover about 0.95 of the genome in
+about 41 merged regions, where exact segments give 1.0 in about 22.  Five nuisance parameters
+carry a small error model of called segments from the true regions of a pair (total length
+$L$ cM, $k$ merged regions, IBD2 length $L_2$) to the called ones; all 0 (the defaults) is the
+exact library:
+
+    caller_gap_rate   gamma: gaps per Morgan of true sharing (a stretch inside a true segment
+                      the caller drops, G of D-0108, usually after a phase switch); each adds
+                      a merged region
+    caller_gap_cm     l_g: their mean length (cM, exponential)
+    caller_trunc_cm   tau: the mean length lost at each end of a true region (cM,
+                      exponential; T of D-0108, truncations and the missed ends of regions)
+    caller_ibd2_loss  q2: the fraction of true IBD2 called as IBD1 (one haplotype pairing
+                      missed)
+    caller_count_od   phi: overdispersion of the added regions (variance (1 + phi) times
+                      their mean; gaps of one person's phase switch cluster)
+
+For a type with a normal block the moments transform exactly as a linear map plus noise:
+with $r = \\gamma / 100$, $g = r\\,l_g$ the share of length the gaps remove and $G$ the
+library's map length,
+
+$$n_c = n + r L + \\epsilon_n, \\quad L_c = (1 - g)L - 2\\tau k + \\epsilon_L, \\quad
+L_{2,c} = (1 - q_2)(1 - g) L_2,$$
+
+with $\\mathrm{Var}\\,\\epsilon_n = rL(1 + \\phi)$, $\\mathrm{Var}\\,\\epsilon_L = 2 r L l_g^2 +
+2 k \\tau^2$ and $\\mathrm{Cov}(\\epsilon_n, \\epsilon_L) = -r L l_g$ evaluated at the type's
+means, and $\\mathrm{ibd1}_c = (L_c - L_{2,c}) / G$ (`_caller_gauss`).  For a degree class's
+count model each true segment ($t_{\\min}$ plus a gamma excess) keeps
+$(1 - g)\\,l - 2\\tau$ cM and is called only if that is at least $t_{\\min}$: the count is thinned
+by $P(\\text{kept})$ (a negative binomial keeps its size) and the excess of the kept segments
+is moment-matched by a gamma (`_components`); the few gaps inside short segments are left out.
+Two approximations for the normal block: regions that fall below the threshold are not removed
+from $n$, and the noise moments are taken at the type's means.  The parameters are fitted on
+pairs whose relationship is certain (KING parent-offspring and full siblings, genotyped trios)
+by `learn.fit_caller` and held fixed in `pairs.infer_pairs` (pass them as user nuisance
+values, `params={'nuisance': {...}}`).
+
 Limitations (also in each file's provenance): IBD is counted since the founders of the
 simulated pedigrees, so there is no background IBD and no 'UN' density for segment profiles
 (the background model is learned in the sample, A5); one sex-averaged map with no crossover
@@ -89,7 +128,7 @@ interference (Haldane); no genotyping error, no phasing, no linkage disequilibri
 KING training data; `segments` is fitted on exact segments, not on a real caller's.
 
 Public names: Library, load, available, theory_k, theory_mean, ersa_count, count_var_factor,
-fit_profile, pit, canonical, zero_logpdf, FORMAT, ZERO_EPS, ZERO_BG_CM.
+fit_profile, pit, canonical, zero_logpdf, FORMAT, ZERO_EPS, ZERO_BG_CM, CALLER_PARAMS.
 """
 import json
 import math
@@ -103,7 +142,7 @@ from . import types as T
 
 __all__ = ['Library', 'load', 'available', 'theory_k', 'theory_mean', 'ersa_count',
            'count_var_factor', 'fit_profile', 'pit', 'canonical', 'zero_logpdf', 'FORMAT',
-           'DATA_DIR', 'ZERO_EPS', 'ZERO_BG_CM']
+           'DATA_DIR', 'ZERO_EPS', 'ZERO_BG_CM', 'CALLER_PARAMS']
 
 FORMAT = 'falconer.ped_impute.library/1'
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'library_data')
@@ -121,6 +160,10 @@ _LOG2 = math.log(2.0)
 # background part of the density of IBD2 for k2 = 0 types (see the module notes)
 ZERO_EPS = 0.01
 ZERO_BG_CM = 15.0
+
+# the caller model of `segments` libraries (module notes): name -> default (the exact library)
+CALLER_PARAMS = {'caller_gap_rate': 0.0, 'caller_gap_cm': 0.0, 'caller_trunc_cm': 0.0,
+                 'caller_ibd2_loss': 0.0, 'caller_count_od': 0.0}
 
 
 # ---- theory -------------------------------------------------------------------------------
@@ -282,6 +325,11 @@ def load(profile, min_cm=None):
         return Library(json.load(f))
 
 
+def _caller_on(nu):
+    """True when the caller model is not the identity (module notes)."""
+    return any(nu.get(k, 0.0) for k in CALLER_PARAMS)
+
+
 def _halfnormal_logpdf(x, s):
     x = np.maximum(x, 0.0)
     return _LOG2 + stats.norm.logpdf(x, 0.0, s)
@@ -332,6 +380,9 @@ class Library:
         if 'ibd2_zero_sd' in self.nuisance:
             self.nuisance.setdefault('ibd2_zero_eps', ZERO_EPS)
             self.nuisance.setdefault('ibd2_zero_bg_cm', ZERO_BG_CM)
+        if 'n_seg_merged' in self.stats:
+            for k, v in CALLER_PARAMS.items():
+                self.nuisance.setdefault(k, v)
         self.sd_floor = dict(d.get('sd_floor', {}))
         self.provenance = d['provenance']
         self.checks = d.get('checks', {})
@@ -401,9 +452,77 @@ class Library:
         if 'n_seg_merged' in st and nu.get('ratio_fm', 1.0) != 1.0:
             q = st.index('n_seg_merged')
             cov[q, q] += mean[q] ** 2 * self._var_f(e, nu['ratio_fm'])
+        if _caller_on(nu) and 'n_seg_merged' in st:
+            mean, cov = self._caller_gauss(st, mean, cov, nu)
         if floor:
             cov = cov + np.diag([self.sd_floor.get(s, 0.0) ** 2 for s in st])
         return tuple(st), mean, cov
+
+    # -- the caller model (module notes) -------------------------------------------------------
+
+    def _caller_gauss(self, st, mean, cov, nu):
+        """(mean, cov) of a normal block over `st` (with 'n_seg_merged') under the caller
+        model: a linear map of the exact moments plus the noise of the added gaps and the
+        truncated ends, at the type's means."""
+        G = self.genome_cm
+        r = nu['caller_gap_rate'] / 100.0
+        lg, tau = nu['caller_gap_cm'], nu['caller_trunc_cm']
+        q2, phi = nu['caller_ibd2_loss'], nu['caller_count_od']
+        g = min(r * lg, 0.999)
+        idx = {s: q for q, s in enumerate(st)}
+        i1, i2, iN = idx.get('ibd1'), idx.get('ibd2'), idx['n_seg_merged']
+        p = len(st)
+        A = np.zeros((p, p))
+        # n_c = n + r G (ibd1 + ibd2)
+        A[iN, iN] = 1.0
+        for i in (i1, i2):
+            if i is not None:
+                A[iN, i] = r * G
+        if i2 is not None:
+            A[i2, i2] = (1.0 - q2) * (1.0 - g)
+        if i1 is not None:
+            # ibd1_c = (1 - g)(ibd1 + ibd2) - 2 tau n / G - ibd2_c
+            A[i1, i1] = 1.0 - g
+            if i2 is not None:
+                A[i1, i2] = (1.0 - g) - (1.0 - q2) * (1.0 - g)
+            A[i1, iN] = -2.0 * tau / G
+        m = A @ mean
+        u = sum(float(mean[i]) for i in (i1, i2) if i is not None)
+        L = max(u, 0.0) * G
+        k = max(float(mean[iN]), 0.0)
+        D = np.zeros((p, p))
+        D[iN, iN] = r * L * (1.0 + phi)
+        if i1 is not None:
+            D[i1, i1] = (2.0 * r * L * lg * lg + 2.0 * k * tau * tau) / (G * G)
+            D[i1, iN] = D[iN, i1] = -r * L * lg / G
+        return m, A @ cov @ A.T + D
+
+    def _components(self, cm, nu):
+        """The count model's components under the caller model (module notes): the mean count
+        thinned by the chance a segment is still called, the gamma excess moment-matched."""
+        comps = cm['components']
+        if not _caller_on(nu):
+            return comps
+        t = float(cm['min_cm'])
+        g = min(nu['caller_gap_rate'] / 100.0 * nu['caller_gap_cm'], 0.999)
+        tau = nu['caller_trunc_cm']
+        s = (t * g + 2.0 * tau) / (1.0 - g)        # excess a segment needs to stay called
+        out = []
+        for c in comps:
+            k, th = c['shape_mult'], c['scale_cm']
+            z = s / th
+            q0 = float(special.gammaincc(k, z))
+            if q0 < 1e-12:
+                p_keep, m1, v1 = 1e-12, th * k, th * th * k
+            else:
+                e1 = k * th * float(special.gammaincc(k + 1, z)) / q0
+                e2 = k * (k + 1) * th * th * float(special.gammaincc(k + 2, z)) / q0
+                p_keep, m1, v1 = q0, e1 - s, max(e2 - e1 * e1, 1e-9)
+            m1 = max((1.0 - g) * m1, 1e-6)
+            v1 = (1.0 - g) ** 2 * v1 + 2.0 * tau * tau
+            out.append(dict(c, mean=c['mean'] * p_keep, shape_mult=m1 * m1 / v1,
+                            scale_cm=v1 / m1))
+        return out
 
     def _var_f(self, e, ratio):
         members = e.get('members') or [e['code']]
@@ -422,7 +541,7 @@ class Library:
                 out[s] += eps * mu
         cm = e.get('count_model')
         if cm:
-            comps = cm['components']
+            comps = self._components(cm, nu)
             out[cm['stat']] = sum(c['weight'] * c['mean'] for c in comps)
             out[cm['length']] = sum(c['weight'] * c['mean'] * (c['shape_mult'] * c['scale_cm']
                                                               + cm['min_cm'])
@@ -494,7 +613,7 @@ class Library:
             y = x
         g, t = self.genome_cm, cm['min_cm']
         num = den = 0.0
-        for c in cm['components']:
+        for c in self._components(cm, nu):
             dist = self._comp_dist(c, nu)
             hi = int(c['mean'] + 12 * math.sqrt(c['mean'] + self._comp_extra_var(c, nu)) + 30)
             k = np.arange(1, hi + 1, dtype=float)
@@ -519,7 +638,7 @@ class Library:
         if cm and (stat == cm['length'] or stat == 'kinship' or stat == cm['stat']):
             # moments of the mixture, by the law of total variance over its components
             ms, vs, ws = [], [], []
-            for c in cm['components']:
+            for c in self._components(cm, nu):
                 lam, extra = c['mean'], self._comp_extra_var(c, nu)
                 if stat == cm['stat']:
                     ms.append(lam)
@@ -560,7 +679,7 @@ class Library:
 
     def _count_cdf(self, cm, n, nu):
         n = np.asarray(n, dtype=float)
-        return sum(c['weight'] * self._comp_dist(c, nu).cdf(n) for c in cm['components'])
+        return sum(c['weight'] * self._comp_dist(c, nu).cdf(n) for c in self._components(cm, nu))
 
     def _comp_length_logpdf(self, cm, c, n, ibd1):
         """log density, in ibd1 units, of the total length given n >= 1 segments."""
@@ -653,7 +772,7 @@ class Library:
         $\\log(1 - P_m(0))$ for a row with neither."""
         qn, ql = idx[cm['stat']], idx[cm['length']]
         has_n, has_l = obs[:, qn], obs[:, ql]
-        comps = cm['components']
+        comps = self._components(cm, nu)
         out = np.zeros((len(comps), X.shape[0]))
         dists = [self._comp_dist(c, nu) for c in comps]
         both = has_n & has_l
@@ -742,12 +861,13 @@ class Library:
             lo = (self._count_cdf(cm, nn - 1, nu) - f0) / (1 - f0)
             hi = (self._count_cdf(cm, nn, nu) - f0) / (1 - f0)
             out[cm['stat']] = lo + rng.random(nn.size) * (hi - lo)
+            comps = self._components(cm, nu)
             lw = np.array([math.log(c['weight']) + self._comp_dist(c, nu).logpmf(nn)
-                           for c in cm['components']])
+                           for c in comps])
             post = np.exp(lw - special.logsumexp(lw, axis=0))
             ex = self.genome_cm * ll - nn * cm['min_cm']
             cdf = np.array([stats.gamma.cdf(ex, c['shape_mult'] * np.maximum(nn, 1),
-                                            scale=c['scale_cm']) for c in cm['components']])
+                                            scale=c['scale_cm']) for c in comps])
             out[cm['length']] = (post * cdf).sum(axis=0)
         st, mu, cov = self._gauss(e, nu, floor=floor)
         skip = set(e.get('degenerate', ()))

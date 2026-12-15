@@ -397,6 +397,7 @@ class Transmission(Method):
             for v in (int(cpl.mother[c]), int(cpl.father[c])):
                 if gen[v]:
                     allg.add(v)
+        hapg = set(allg)                # the readout's people (haplotypes needed)
         for td in st.tilts:
             for tl in td.values():
                 allg.update(int(v) for v in tl.relative_nodes.tolist())
@@ -406,6 +407,11 @@ class Transmission(Method):
         st.rows = rows
         st.row_of_id = {str(ids[v]): int(np.searchsorted(rows, fam.row[v]))
                         for v in gnodes.tolist()}
+        # tier-3 relatives enter only through their calls (the tilt): the phased haplotypes are
+        # read for the readout's people alone (`hap_local`: plan-row index -> haplotype row)
+        hl = np.unique(np.array([st.row_of_id[str(ids[v])] for v in hapg], dtype=np.int64))
+        st.hap_rows = hl
+        st.hap_local = {int(r): i for i, r in enumerate(hl.tolist())}
         st.target_nodes = {}                              # extra node id -> (node, target)
         if extra is not None:
             for t, ct in enumerate(traces):
@@ -595,7 +601,8 @@ class Transmission(Method):
         x = st.cm[cols]
         haps = None
         if st.phased is not None:
-            haps = np.asarray(st.phased[st.rows[:, None], cols[None, :]], dtype=np.float64)
+            hr = st.rows[st.hap_rows]
+            haps = np.asarray(st.phased[hr[:, None], cols[None, :]], dtype=np.float64)
             haps = np.where((haps >= 0) & (haps <= 1), haps, np.nan)
         S = np.full((T, b), np.nan)
         V = np.full((T, b), np.nan)
@@ -623,7 +630,8 @@ class Transmission(Method):
                 Gw = np.stack([G_of(o) for o in ids_o]) if ids_o else np.zeros((0, b))
                 H = None
                 if haps is not None:
-                    H = np.stack([haps[st.row_of_id[o]] for o in ids_o]) if ids_o else None
+                    H = (np.stack([haps[st.hap_local[st.row_of_id[o]]] for o in ids_o])
+                         if ids_o else None)
                 kwc = dict(kw)
                 kwc['targets'] = [p for p in tg if p in self._targets_in(ct.keys)]
                 tl = st.tilts[t].get(int(ct.degree))

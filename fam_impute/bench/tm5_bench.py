@@ -706,6 +706,50 @@ def load_runs(work):
 WIN_BINS = (1, 3, 6, 10, 15, 25, 10 ** 6)
 
 
+def side_classes(prep):
+    """(n,) '<nuclear>|<label of one side>/<label of the other>' (sorted; 'obs' for a
+    genotyped parent) for the probands with a latent parent: the two sides of the design's
+    section 7 rows ('aunt/aunt' is an aunt or uncle on each side).  Labels as
+    `vs_popstatgensim.relative_classes` (strongest relative of each latent parent)."""
+    fam = _fam(prep)
+    gen = np.asarray(fam.genotyped, bool)
+    mo, fa = fam.mother, fam.father
+    cp = fam.couples()
+    gk = np.flatnonzero(gen)
+    ngk = np.zeros(fam.n_nodes, np.int64)
+    np.add.at(ngk, mo[gk][mo[gk] >= 0], 1)
+    np.add.at(ngk, fa[gk][fa[gk] >= 0], 1)
+    memo = {}
+
+    def side(p):
+        if p in memo:
+            return memo[p]
+        if gen[p]:
+            return 'obs'
+        n_gp = int(mo[p] >= 0 and gen[mo[p]]) + int(fa[p] >= 0 and gen[fa[p]])
+        n_aunt = n_cous = 0
+        c = cp.of_node[p]
+        if c >= 0:
+            sibs = cp.children_of(int(c))
+            sibs = sibs[sibs != p]
+            n_aunt = int(gen[sibs].sum())
+            n_cous = int(ngk[sibs].sum())
+        lab = ('2gp' if n_gp == 2 else 'gp' if n_gp == 1 else '2aunt' if n_aunt >= 2
+               else 'aunt' if n_aunt == 1 else 'cousin' if n_cous else 'rest')
+        memo[p] = lab
+        return lab
+    out = np.full(prep['n'], '', dtype=object)
+    rows = np.flatnonzero(np.isin(prep['nuc'], NUC))
+    pp = fam.parents_of(rows)
+    for i, r in enumerate(rows.tolist()):
+        a, b = sorted((side(int(pp.mother[i])), side(int(pp.father[i]))))
+        out[r] = '%s|%s/%s' % (prep['nuc'][r], a, b)
+    return out.astype(str)
+
+
+
+
+
 def stage_b_by_size(prep, traces, pop, seed, lab):
     """Stage-B seconds per couple and per couple-chromosome by the size of the couple's
     window (genotyped people at the degree cap 3), with the share of chromosomes on the
@@ -765,6 +809,9 @@ def stage_report(a):
         groups = [('all', np.isin(nuc, NUC))] + [(c, nuc == c) for c in NUC]
         for v in sorted(set(relcls[relcls != ''].tolist())):
             groups.append((v, relcls == v))
+        sides = side_classes(prep)
+        for v in sorted(set(sides[sides != ''].tolist())):
+            groups.append(('sides:' + v, sides == v))
         common = np.isin(nuc, NUC)
         for lab, r in runs.items():
             if lab in ('uaf_pop',):

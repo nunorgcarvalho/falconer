@@ -10,6 +10,11 @@ constant female-to-male map ratio of 1.6 (`with_sex_ratio`, as the design's prot
     bn05_sparse  two demes at F = 0.05, biobank-like sparse sampling (3/6/12% of 24,000)
     ukb_like     popstatgensim's UK Biobank-like preset (`simulation:ukb_like`, its default
                  version: realistic founders, D-0134/D-0135, and crossover interference)
+    ukb_like_h   its version 4: the same without interference (Haldane meiosis)
+    ukb_like_v3  its version 3: Haldane meiosis and simple founders
+
+`prepare --nu NU` sets gamma-renewal crossover interference of shape NU on rm and bn05_sparse's
+map (`GenomeMap.with_interference`; default none, Haldane's meiosis).
 
 A trait (direct 0.4, parental genetic 0.1, noise 0.5) is simulated for RDR.  Inputs are the
 true pedigree (`fam_impute_input(cohort, window=3)`), the true sib IBD states for snipar and
@@ -60,6 +65,10 @@ POPS = {
     'bn05_sparse': dict(n=24000, pop='demes@1', params=dict(fst=0.05, migration=0.0),
                         fractions=(0.03, 0.06, 0.12)),
     'ukb_like': dict(sim='ukb_like', n_cohort=10000),
+    # controls for crossover interference: version 4 is version 5 without it (Haldane meiosis;
+    # the same pedigree and cohort members for a seed), version 3 also has simple founders
+    'ukb_like_h': dict(sim='ukb_like@4', n_cohort=10000),
+    'ukb_like_v3': dict(sim='ukb_like@3', n_cohort=10000),
 }
 N_SITES = 4000
 RATIO_FM = 1.6
@@ -119,11 +128,15 @@ def peak_rss_gb():
 
 # ---- prepare -----------------------------------------------------------------------------------
 
-def simulate(pop_key, seed, scale, n_sites, n_chrom=22):
+def simulate(pop_key, seed, scale, n_sites, n_chrom=22, nu=None):
     import popstatgensim as psg
     from popstatgensim import profiles
     P = POPS[pop_key]
     gmap = psg.GenomeMap.human_like(n_sites, n_chrom=n_chrom).with_sex_ratio(RATIO_FM)
+    if nu is not None:
+        if 'sim' in P:
+            raise ValueError('--nu is for rm and bn05_sparse; ukb_like_h is the Haldane control')
+        gmap = gmap.with_interference(float(nu))
     arch = psg.Architecture()
     arch.trait('y', psg.Additive(var=0.4, n_causal=500),
                psg.ParentalGenetic(var=0.1, n_causal=500), psg.Noise(var=0.5))
@@ -164,7 +177,7 @@ def stage_prepare(a):
     from popstatgensim.cohort.relatedness import ibd_segments_among
     os.makedirs(a.work, exist_ok=True)
     t0 = time.time()
-    sc = simulate(a.pop, a.seed, a.scale, a.sites, a.chroms)
+    sc = simulate(a.pop, a.seed, a.scale, a.sites, a.chroms, a.nu)
     records = V.profile_records(sc)
     cohort = sc.cohort
     pop = cohort.pop
@@ -234,7 +247,8 @@ def stage_prepare(a):
     counts = {k: int(v) for k, v in zip(*np.unique(relcls[rows].astype(str),
                                                     return_counts=True))}
     log('classes:', json.dumps({k: v for k, v in sorted(counts.items())}))
-    prep = dict(pop=a.pop, seed=a.seed, scale=a.scale, n_chrom=a.chroms, profiles=records, n=int(n),
+    label = a.pop if a.nu is None else '%s_nu%g' % (a.pop, a.nu)
+    prep = dict(pop=label, seed=a.seed, scale=a.scale, n_chrom=a.chroms, profiles=records, n=int(n),
                 arrays=inp.arrays, packed=packed, S=S, Gm=Gm, Gf=Gf, freq=freq, chrom=chrom,
                 cm=cm, pos=np.asarray(inp.pos), pairs=pairs, segs=segs, haps=haps,
                 y=y, g_dir=g_dir, g_par=g_par, nuc=nuc.astype(str), relcls=relcls.astype(str),
@@ -948,6 +962,8 @@ def main(argv=None):
     p.add_argument('--seed', type=int, default=1)
     p.add_argument('--scale', type=float, default=1.0)
     p.add_argument('--sites', type=int, default=N_SITES)
+    p.add_argument('--nu', type=float, default=None,
+                   help='crossover interference (gamma shape) on rm/bn05_sparse; default none')
     p.add_argument('--chroms', type=int, default=22,
                    help='the first k human-like autosomes (stage B scales with them)')
     p.add_argument('--work', required=True)

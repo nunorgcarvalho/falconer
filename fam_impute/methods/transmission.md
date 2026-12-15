@@ -155,7 +155,7 @@ states survive, the discarded mass, the step counts, and, near a limit, the outc
 lists the decisions and the rule that makes them CPU-independent. Stage B's C kernels (below)
 make none of these decisions, so the rule stays in one place, the Python chain.
 
-## Reading called segments: phased by default (D-0159)
+### Reading called segments: phased by default (D-0159)
 
 Stage B reads called segments **phased** unless told otherwise. With `labels=None` (or
 `'phased'`), `trace_window`, `trace_pedigree` and `trace_couple` label every genotyped person
@@ -183,7 +183,7 @@ the J-3b follow-up found that the cost of the phased level comes from independen
 1% worse and better in dense pedigrees. A stress test with realistic phasing (rephased with a
 phasing tool, then called) is parked. Tests and benches name their reading explicitly.
 
-## Window members without IBD calls (`called`)
+### Window members without IBD calls (`called`)
 
 The IBD calls may cover fewer people than the pedigree does. The real UK Biobank 2 cM calls
 cover a set closed under KING degree 0-3 and IBDkin degree 3 or closer, but a couple's window
@@ -230,7 +230,7 @@ and the truncation, miss and false-segment weights all depend on it, so mixing 2
 pairs in one chain needs a per-pair minimum length. That is a moderate change to `_soft.py`,
 and the 4 cM pairs' call model (start values from the J-3 census at 4 cM) is a choice to make.
 
-## Where floating point decides something
+### Where floating point decides something
 
 | site | decision | robust? |
 |---|---|---|
@@ -246,7 +246,7 @@ Everything else that decides (the searches, the step counting, the choice of roo
 of its compatible set) works on integers and bit patterns, so it is the same on every CPU once
 the live sets are.
 
-## The pruning rule
+### The pruning rule
 
 Pruning sorts the normalized weights $a$ of the live states from light to heavy and drops the
 lightest states whose cumulative weight is at most `prune` (default 1e-6). The pedigree's
@@ -281,7 +281,7 @@ heaviest under the same tolerance, it takes the first in class order.
 to noise can survive on one CPU only. It is a test setting.
 
 
-## The measurements
+### The measurements
 
 Traces of every pruning decision on the eleven phase-B benches (853 windows, 38,908 pruning
 decisions), run with falconer's Python on a Xeon 8468 node and on a Xeon E5-2683 v4 node:
@@ -299,7 +299,7 @@ decisions), run with falconer's Python on a Xeon 8468 node and on a Xeon E5-2683
   different step counts), all from those decisions: no outcome changes, log Z moves by at most
   9e-6 (median 6e-12), about the pruned mass, and the orientation posteriors do not move.
 
-## The C kernels
+### The C kernels
 
 Stage B's inner loops run in C when falconer's kernels are built (`fam_impute/_transmission.c`,
 bound by `transmission/_kernel.py`, D-0121): the memoized search (`StateSpace.start`), the
@@ -316,7 +316,7 @@ therefore the same posteriors and log Z. The Python methods are the reference; `
 them when the kernel cannot be built. The tests run every transmission test on both paths
 (`tests/api/conftest.py`) and compare the paths directly (`test_transmission_kernel.py`).
 
-## Soft evidence for called segments (J-3)
+### Soft evidence for called segments (J-3)
 
 With `ChainOptions(soft=SoftModel(...))` the chain runs on edited observations
 (`transmission/_soft.py`; design `notes/fam_impute/J3_soft_evidence_design.md`): a live entry is
@@ -384,7 +384,7 @@ assumed call models with the design's first values (`ASSUMED` there) and its mea
 segments (the census found none at 4 cM in the simulation), and 'truem', 'truem2' read exact
 segments with the 4 cM and 2 cM models (the ceilings of the arms).
 
-## Masked regions (J-3c)
+### Masked regions (J-3c)
 
 On real data most of the 4 cM calls fall in a few percent of the genetic length (around
 centromeres and gaps of the map). Design `J3_soft_evidence_design.md` section 11 makes those

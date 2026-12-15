@@ -55,7 +55,9 @@ J-3, soft evidence for called segments (`_soft`, design `J3_soft_evidence_design
     background runs, gaps, missed segments); `ChainOptions(soft=SoftModel(...))` runs the chain on
     edited observations, restarting only where the data contradict the pedigree beyond it.
 
-Not yet a fam_impute method: nothing here is registered or changes a default."""
+TM-4, the fam_impute block method `transmission` (`methods/transmission.py`, explainer
+`fam_impute/methods/transmission.md`): stage B per couple, stage C per block, the fallbacks and
+the outputs of design 6.2.  It changes no default (`best` does not use it yet)."""
 from ._compile import (compile_pedigree, CompiledPedigree, Partition, PairObservation,  # noqa: F401
                        CompatibleSet, Event, KIND_MEIOSIS, KIND_LABEL, KIND_ORIENTATION,
                        KIND_LINK, KIND_SIDE, KIND_NAMES, LinkInput)

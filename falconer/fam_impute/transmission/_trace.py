@@ -547,10 +547,24 @@ def outside_pairs(fam, win, ids, tol=1e-9):
             for i, j in zip(a.tolist(), b.tolist())]
 
 
+def _with_targets(win, extra):
+    """The window `win` with the latent members among graph nodes `extra` added to its targets
+    (`trace_couple`'s extra_targets); `win` itself when there are none (or no window)."""
+    if win is None or extra is None:
+        return win
+    nodes = np.asarray(win['nodes'])
+    gen = np.asarray(win['genotyped'], bool)
+    loc = {int(v): i for i, v in enumerate(nodes.tolist())}
+    add = [loc[int(v)] for v in np.asarray(extra, np.int64).tolist()
+           if int(v) in loc and not gen[loc[int(v)]]]
+    tg = np.unique(np.r_[np.asarray(win['targets'], np.int64), np.asarray(add, np.int64)])
+    return dict(win, targets=tg.astype(np.int64))
+
+
 def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3,
                  fallback_degree=2, fallback_scope='chromosome', chroms=None,
                  mask_outside=True, unconstrained=None, links=None, lumped=True, called=None,
-                 **kw):
+                 extra_targets=None, **kw):
     """Stage B on a couple (module notes): a `CoupleTrace`, or None when the couple has no
     window (no genotyped child, or no latent member).
 
@@ -583,6 +597,10 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
                     (`trace_pedigree`, `trace_window`).  The outside mask and the links are
                     built over the called members only: a link for a pair that is
                     unconstrained anyway would only add bits
+    extra_targets   graph nodes of other latent people whose alleles are wanted too (a
+                    grandparent, a latent aunt; the `transmission` method's `nodes`): those in
+                    a window, and latent there, become targets of its compile (their alleles
+                    are named in the configurations; the chain itself does not change)
     other keywords: `trace_window` / `trace_pedigree` (unoriented, orientation_prior, opts,
     tol_cm, kmax, edge_cm, masked_regions, min_weight, configs)"""
     if fallback_scope not in ('chromosome', 'couple'):
@@ -591,7 +609,7 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
         lb = getattr(fam, 'labels', None)
         ids = np.asarray(lb).astype(str) if lb is not None else np.arange(fam.n_nodes).astype(str)
     chs = maps.chroms if chroms is None else [str(c) for c in chroms]
-    w = couple_window(fam, couple, degree)
+    w = _with_targets(couple_window(fam, couple, degree), extra_targets)
     if w is None:
         return None
     tids = [str(ids[int(w['nodes'][t])]) for t in np.asarray(w['targets']).tolist()]
@@ -629,7 +647,7 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
         out[c] = first[c]
     redo = over if fallback_scope == 'chromosome' else (chs if over else [])
     if redo and fallback_degree is not None:
-        w2 = couple_window(fam, couple, fallback_degree)
+        w2 = _with_targets(couple_window(fam, couple, fallback_degree), extra_targets)
         second = run(w2, redo) if w2 else {}
         for c in redo:
             why = first[c].limit if first[c].status == 'over_limit' else 'scope'

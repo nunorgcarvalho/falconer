@@ -56,6 +56,8 @@ Parameters (`transmission:degree=3,labels=unphased,error=0`; objects through
   tilt_kappa    its tempering (default `KAPPA_TILT` = 1, D-0165)
   require_relative  cover only probands with a genotyped relative (default False; `best` sets it,
                 D-0167: a lone child with no genotyped relative goes to uaf_pc / uaf_pop)
+  tilt_maf_floor  the floor of its variance scale (default `TILT_MAF_FLOOR` = 0.05; the
+                Gaussian message overshoots at rare SNPs without it, `transmission._tilt`)
   mask_rule, mask_min_piece_cm  how calls reaching into `masked_regions` are treated
                 (D-0164: 'piece' by default, its threshold from `opts.soft.min_cm` unless given;
                 'midpoint', 'clip'); clip the call table with `mask_calls` before building it
@@ -215,7 +217,8 @@ class Transmission(Method):
               'per_allele': (_per_allele, False), 'origin': (_bool, False),
               'nodes': (_nodes, None), 'pcov': (_bool, True), 'tilt': (_bool, TILT_DEFAULT),
               'require_relative': (_bool, False),
-              'tilt_kappa': (float, None), 'tilt_max_relatives': (_opt_int, 200),
+              'tilt_kappa': (float, None), 'tilt_maf_floor': (float, None),
+              'tilt_max_relatives': (_opt_int, 200),
               'segment_ids': (_choice('rows', 'labels'), 'rows'),
               'maps': (_obj, None), 'segments': (_obj, None), 'called': (_obj, None),
               'opts': (_obj, None), 'masked_regions': (_obj, None),
@@ -394,8 +397,10 @@ class Transmission(Method):
         st.tilt_kappa = None
         if opt['tilt']:
             from ..transmission._tilt import (TiltInput, kinship_tilt, tier3_relatives,
-                                              KAPPA_TILT)
+                                              KAPPA_TILT, TILT_MAF_FLOOR)
             st.tilt_kappa = KAPPA_TILT if opt['tilt_kappa'] is None else float(opt['tilt_kappa'])
+            st.tilt_maf_floor = (TILT_MAF_FLOOR if opt['tilt_maf_floor'] is None
+                                 else float(opt['tilt_maf_floor']))
             for t, (c, ct) in enumerate(zip(ucouple.tolist(), traces)):
                 M, F = int(cpl.mother[c]), int(cpl.father[c])
                 for d in sorted({int(r.degree) for r in ct.chroms.values() if r.status == 'ok'}):
@@ -409,7 +414,7 @@ class Transmission(Method):
                     inp = TiltInput.from_kinship(fam.kinship, M, F, rel,
                                                  given=(bool(gen[M]), bool(gen[F])),
                                                  traced=trc, ids=lambda v: str(ids[int(v)]))
-                    tl = kinship_tilt(inp, kappa=st.tilt_kappa)
+                    tl = kinship_tilt(inp, kappa=st.tilt_kappa, maf_floor=st.tilt_maf_floor)
                     tl.relative_nodes = rel
                     st.tilts[t][d] = tl
                     tilt_rec['target'].append(t)
@@ -444,6 +449,7 @@ class Transmission(Method):
             for v in (int(cpl.mother[c]), int(cpl.father[c])):
                 if gen[v]:
                     allg.add(v)
+        hapg = set(allg)                # the readout's people (haplotypes needed)
         for td in st.tilts:
             for tl in td.values():
                 allg.update(int(v) for v in tl.relative_nodes.tolist())
@@ -453,6 +459,11 @@ class Transmission(Method):
         st.rows = rows
         st.row_of_id = {str(ids[v]): int(np.searchsorted(rows, fam.row[v]))
                         for v in gnodes.tolist()}
+        # tier-3 relatives enter only through their calls (the tilt): the phased haplotypes are
+        # read for the readout's people alone (`hap_local`: plan-row index -> haplotype row)
+        hl = np.unique(np.array([st.row_of_id[str(ids[v])] for v in hapg], dtype=np.int64))
+        st.hap_rows = hl
+        st.hap_local = {int(r): i for i, r in enumerate(hl.tolist())}
         st.target_nodes = {}                              # extra node id -> (node, target)
         if extra is not None:
             for t, ct in enumerate(traces):
@@ -510,6 +521,7 @@ class Transmission(Method):
                 'log_z': [ct.log_z for ct in traces], 'stage_b_seconds': time.time() - t0,
                 'traces': rec, 'cells': st.counts,
                 'tilt': {'on': bool(opt['tilt']), 'kappa': st.tilt_kappa,
+                         'maf_floor': getattr(st, 'tilt_maf_floor', None),
                          'max_relatives': opt['tilt_max_relatives'], 'couples': tilt_rec}}
         pcov_sums = None
         if bool(opt['pcov']):
@@ -644,7 +656,8 @@ class Transmission(Method):
         x = st.cm[cols]
         haps = None
         if st.phased is not None:
-            haps = np.asarray(st.phased[st.rows[:, None], cols[None, :]], dtype=np.float64)
+            hr = st.rows[st.hap_rows]
+            haps = np.asarray(st.phased[hr[:, None], cols[None, :]], dtype=np.float64)
             haps = np.where((haps >= 0) & (haps <= 1), haps, np.nan)
         S = np.full((T, b), np.nan)
         V = np.full((T, b), np.nan)
@@ -672,7 +685,8 @@ class Transmission(Method):
                 Gw = np.stack([G_of(o) for o in ids_o]) if ids_o else np.zeros((0, b))
                 H = None
                 if haps is not None:
-                    H = np.stack([haps[st.row_of_id[o]] for o in ids_o]) if ids_o else None
+                    H = (np.stack([haps[st.hap_local[st.row_of_id[o]]] for o in ids_o])
+                         if ids_o else None)
                 kwc = dict(kw)
                 kwc['targets'] = [p for p in tg if p in self._targets_in(ct.keys)]
                 tl = st.tilts[t].get(int(ct.degree))

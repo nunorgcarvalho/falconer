@@ -77,6 +77,7 @@ model's `min_cm` or `mask_min_piece_cm`; `mask_calls` on the call table first), 
 | `tilt` | false | the kinship tilt of the relatives the chain does not trace (TM-4b; below); on once the rare-SNP fix lands (D-0168; `TILT_DEFAULT`) |
 | `require_relative` | false | cover only probands with a genotyped relative (`best` sets it: a lone child with no genotyped relative goes to `uaf_pc` / `uaf_pop`, D-0167) |
 | `tilt_kappa` | 1.0 | its tempering (`KAPPA_TILT`; the user's default, D-0165) |
+| `tilt_maf_floor` | 0.05 | floor of the tilt message's variance scale (`TILT_MAF_FLOOR`): without it the Gaussian message overshoots at rare SNPs |
 | `tilt_max_relatives` | 200 | at most this many tilt relatives per couple, the closest kept |
 | `mask_rule`, `mask_min_piece_cm` | `piece`, none | treatment of calls reaching into `masked_regions` (D-0164; `midpoint`, `clip`) |
 | objects | | `maps`, `segments`, `called`, `opts` (`ChainOptions`), `masked_regions`, `unoriented` (couple indices), `pedigrees` (not built) |
@@ -144,6 +145,7 @@ module docstring of `transmission/_tilt.py`.
   relatives, the conditioning set's size, the tilted sides, $R^2$ with and without the window
   (`r2`, `r2_rel`) and $\kappa$; `result.transmission['tilts']` holds the `KinshipTilt` objects
   (weights, covariances, the likelihood precision).
+- Rare SNPs: the message's variance scale is floored at MAF `tilt_maf_floor` = 0.05 (`TILT_MAF_FLOOR`). The Gaussian message is linear in the standardized genotype, so in genotype units its coefficients grow like 1/f, and without the floor a carrier cousin made a heterozygous parent near certain at rare SNPs (squared error / posterior variance 120-190 at MAF <= 0.001, 6-7 at 0.001-0.01, 1.12 at 0.01-0.05; `bench/tm4b_tilt_rare.py`). SNPs with MAF >= 0.05 are unchanged.
 
 ## Fallbacks
 
@@ -203,6 +205,14 @@ census measured: label changes along true IBD1 segments of hap-IBD calls with ph
 (`notes/fam_impute/J3_caller_errors.md`). It is also the rate the J-3b benches used, for the
 label model and for the soft model's switch charge (3.3 per Morgan in `j0b_contradictions.py`'s
 measured call models), and the default of `LabelModel.preset('phased' | 'origin')`.
+
+The label's switch process is a map in cM of switch events, read by the chain as Morgans (map /
+100, the expected number of switches), as the crossover maps are: a rate of r switches per cM is
+a slope of 100 r. Until the TM-5 follow-up the slope was r, so phased reading assumed 100 times
+fewer switches than its rate (0.033 per Morgan instead of per cM): labels were carried across
+unshared stretches with confidence they did not have, which made called segments overconfident
+and less accurate in relative-rich classes. Exact segments read with `switch_per_cm=0` were not
+affected.
 
 The options (`resolve_labels` in `_maps.py`):
 

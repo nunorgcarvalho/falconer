@@ -417,3 +417,32 @@ if __name__ == '__main__':
         if name.startswith('test_') and callable(fn):
             fn()
             print('ok', name)
+
+
+def test_rare_snp_floor():
+    """The variance floor (`maf_floor`): SNPs with MAF >= the floor are unchanged, and at a rare
+    SNP a carrier first cousin no longer makes the heterozygous parent near certain (the
+    unguarded Gaussian factor's log-odds grow like 1/f)."""
+    mo, fa, typed, (M, F) = COUSIN_ONLY
+    fam = graph(mo, fa, typed)
+    c = _couple_index(fam, M, F)
+    nodes = couple_window(fam, c, 3)['nodes']
+    rel = T.tier3_relatives(fam, c, nodes)
+    assert rel.size
+    inp = TiltInput.from_kinship(fam.kinship, M, F, rel)
+    t0 = kinship_tilt(inp, kappa=1.0, maf_floor=0.0)
+    t1 = kinship_tilt(inp, kappa=1.0)
+    assert t1.maf_floor == T.TILT_MAF_FLOOR == 0.05
+    p = np.array([0.001, 0.01, 0.05, 0.2, 0.5, 0.95, 0.999])
+    cond = [int(x) for x in t1.cond]
+    g = np.zeros((len(cond), p.size))
+    g[:] = 1.0                                   # every relative a heterozygous carrier
+    l0, l1 = t0.log_factor(g, p), t1.log_factor(g, p)
+    common = np.minimum(p, 1 - p) >= 0.05
+    assert np.abs(l0[common] - l1[common]).max() < 1e-12
+    # the mother's log-odds of 1 vs 0 copies (father at 0) at the rarest SNP
+    lo0 = l0[0, 1, 0] - l0[0, 0, 0]
+    lo1 = l1[0, 1, 0] - l1[0, 0, 0]
+    assert lo0 > 20.0 and lo1 < 8.0
+    # monotone in the floor between the two
+    assert np.all(np.abs(l1[~common]) <= np.abs(l0[~common]) + 1e-12)

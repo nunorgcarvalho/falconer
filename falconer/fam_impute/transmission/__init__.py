@@ -83,4 +83,4 @@ from ._soft import SoftModel  # noqa: F401,E402
 from ._readout import (Readout, read_configs, read_chrom, chrom_weights,  # noqa: F401,E402
                        single_locus_weights, parse_config, ERROR_RATE, masked_snps)
 from ._tilt import (TiltInput, KinshipTilt, kinship_tilt, kinship_from_degrees,  # noqa: F401,E402
-                    tier3_relatives, KAPPA_TILT)
+                    tier3_relatives, KAPPA_TILT, TILT_MAF_FLOOR)

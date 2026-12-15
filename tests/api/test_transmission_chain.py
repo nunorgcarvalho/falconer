@@ -690,7 +690,15 @@ def test_maps_and_labels():
     lm = LabelModel.preset('phased', ['x', 'y'], switch_per_cm=0.01)
     lm.switch_table.append(('x', '0', 10.0, 20.0, 0.5 - 1e-15))
     sw = lm.switch_map('x', '0', 50.0)
-    assert abs(sw.at(10.0) - 0.1) < 1e-12 and sw.at(20.0) - sw.at(10.0) > 100
+    # 0.01 switches per cM over 10 cM: 0.1 expected switches, 10 cM of the switch map (the chain
+    # reads map / 100 as the expected number of events)
+    assert abs(sw.at(10.0) - 10.0) < 1e-12 and sw.at(20.0) - sw.at(10.0) > 100
+    # the label's flip probability over 100 cM at the default rate: 3.3 expected switches
+    from falconer.fam_impute.transmission._chain import two_state_posterior
+    sm = LabelModel.preset('phased', ['z']).switch_map('z', '0', 100.0)
+    post = two_state_posterior(np.array([0.0, 100.0]), sm, 1.0 - 1e-12, [])
+    post = post[0] if isinstance(post, tuple) else post
+    assert abs(post[1] - 0.5 * (1.0 + np.exp(-2.0 * 3.3))) < 1e-9
     assert lm.has_switches('y', '0')
     assert not LabelModel.preset('phased', ['y'], switch_per_cm=0.0).has_switches('y', '0')
     assert LabelModel.preset('phased', ['y']).switch_per_cm == SWITCH_PER_CM == 0.033

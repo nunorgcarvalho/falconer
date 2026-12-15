@@ -48,6 +48,22 @@ imputed to the true regression on tier-3 relatives is 1.00 to 1.03 at $\kappa=1$
 the check of 11.6 and 1 is the user's default (D-0165).  The tilt is off by default in the
 transmission method and in `best` for now, on once the rare-SNP fix lands (D-0168).
 
+**Rare SNPs: the variance floor.** The message is linear in $x=(k-\mu)/\sigma$, and in genotype
+units its coefficients scale as $1/\sigma^2$. At a rare SNP a relative carrying the minor allele
+has $x_R\approx1/\sqrt{2f}$, and the factor's log-odds for a heterozygous parent grow like $1/f$
+(about +60 at $f=0.001$ for a parent's first cousin, against a true likelihood ratio of about
+$\log 60\approx4$): the Gaussian likelihood is right to first order only while $x$ is of order 1, and
+beyond it the discrete readout turns a weak relative into certainty. Measured on the tilt test's
+pedigree (lone child or two children, first cousins and their children as tier 3, MAF log-uniform;
+`fam_impute/bench/tm4b_tilt_rare.py`), the unguarded factor gave a squared error / posterior
+variance of 120 to 190 at MAF <= 0.001, 6 to 7 at 0.001-0.01 and 1.12 at 0.01-0.05 (1.04 to 1.08
+without the tilt), with R^2 below the untilted readout's in every bin under MAF 0.05. The guard:
+the message's variance scale is floored at $2f_0(1-f_0)$, $f_0$ = `TILT_MAF_FLOOR` = 0.05
+(`maf_floor`), the mean kept at $2f$, so the factor's coefficients stay bounded as $f\to0$ and SNPs
+with MAF >= 0.05 are unchanged. With it the tilt's R^2 is at or above the untilted readout's in
+every MAF bin (0.01-0.05: 0.543 vs 0.543 untilted vs 0.493 unguarded, lone child) and its
+calibration ratio 0.82-1.07 (1.10 at 0.01-0.05 with two children, vs 1.08 untilted).
+
 **Inputs from pedImpute** (`TiltInput`).  Per couple: the tier-3 relatives and their expected
 kinship with each parent, among themselves, and optionally with the traced people.  Expected
 kinship is linear in the posterior, so a posterior over each relative's relationship (degree,
@@ -64,9 +80,10 @@ import numpy as np
 from .._messages import _finish, _robust_solve, hwe
 
 __all__ = ['TiltInput', 'KinshipTilt', 'kinship_tilt', 'kinship_from_degrees', 'tier3_relatives',
-           'KAPPA_TILT']
+           'KAPPA_TILT', 'TILT_MAF_FLOOR']
 
 KAPPA_TILT = 1.0                # tempering of the tilt (module notes)
+TILT_MAF_FLOOR = 0.05           # the message's variance scale floor (module notes, rare SNPs)
 _VAR_EPS = 1e-12                # sigma^2 at or below this: a monomorphic SNP (no tilt)
 _K3 = np.arange(3.0)
 
@@ -253,6 +270,7 @@ class KinshipTilt:
     r2         (k,) $1-\Sigma_{1,pp}/A_{pp}$, the share of each side's variance explained by T
                and R together; r2_rel (k,) the gain over T alone, $1-\Sigma_{1,pp}/\Sigma_{0,pp}$
     kappa      the tempering
+    maf_floor  the variance scale's floor (module notes, rare SNPs; 0: none)
     diagnostics dict"""
     sides: np.ndarray
     cond: list
@@ -266,6 +284,7 @@ class KinshipTilt:
     r2: np.ndarray
     r2_rel: np.ndarray
     kappa: float = KAPPA_TILT
+    maf_floor: float = TILT_MAF_FLOOR
     diagnostics: dict = field(default_factory=dict)
 
     @property
@@ -273,8 +292,8 @@ class KinshipTilt:
         return self.sides.size == 0 or not np.any(self.W) and not np.any(self.J)
 
     def message(self, g, f, kappa=None):
-        r"""(eta (m, 2), lam (m, 2, 2)) in genotype units over (G_M, G_F), tempered; zero on
-        sides not tilted and at monomorphic SNPs.  g: (len(cond), m) calls of `cond` (NaN
+        r"""(eta (m, 2), lam (m, 2, 2)) in genotype units over (G_M, G_F), tempered, on the
+        floored variance scale (`maf_floor`); zero on sides not tilted and at monomorphic SNPs.  g: (len(cond), m) calls of `cond` (NaN
         missing: the mean); f (m,) allele frequencies."""
         kappa = self.kappa if kappa is None else float(kappa)
         f = np.asarray(f, float).reshape(-1)
@@ -282,7 +301,9 @@ class KinshipTilt:
         mu = 2.0 * f
         s2 = 2.0 * f * (1.0 - f)
         ok = s2 > _VAR_EPS
-        inv = np.where(ok, kappa / np.where(ok, s2, 1.0), 0.0)
+        f0 = min(max(float(self.maf_floor), 0.0), 0.5)
+        s2f = np.maximum(s2, 2.0 * f0 * (1.0 - f0))           # the floor (module notes)
+        inv = np.where(ok, kappa / np.where(ok, s2f, 1.0), 0.0)
         eta = np.zeros((m, 2))
         lam = np.zeros((m, 2, 2))
         k = self.sides.size
@@ -387,7 +408,7 @@ def _posterior(Om, k, cols):
     return B, A - B @ C.T, rep
 
 
-def kinship_tilt(inp, kappa=KAPPA_TILT):
+def kinship_tilt(inp, kappa=KAPPA_TILT, maf_floor=TILT_MAF_FLOOR):
     """The `KinshipTilt` of one couple's `TiltInput` (module notes)."""
     sides, cond, nt, Om = _cov_input(inp)
     k = sides.size
@@ -399,7 +420,7 @@ def kinship_tilt(inp, kappa=KAPPA_TILT):
         z = np.zeros((0, q))
         return KinshipTilt(sides, cond, nt, z, z, np.zeros((0, 0)), np.zeros((0, nt)),
                            np.zeros((0, 0)), np.zeros((0, 0)), np.zeros(0), np.zeros(0),
-                           float(kappa), diag)
+                           float(kappa), float(maf_floor), diag)
     B1, S1, rep1 = _posterior(Om, k, list(range(k, k + q)))
     B0, S0, rep0 = _posterior(Om, k, list(range(k, k + nt)))
     S0c, G0, _, c0, _ = _finish(Om[:k, :k], S0)          # G0 = Sigma_0^{-1}
@@ -412,4 +433,5 @@ def kinship_tilt(inp, kappa=KAPPA_TILT):
     r2_rel = 1.0 - np.diag(S1c) / np.diag(S0c)
     diag.update(solve_repairs=int(rep0) + int(rep1),
                 sigma_clipped=int(np.any(c0)) + int(np.any(c1)), j_clipped=int(np.any(cJ)))
-    return KinshipTilt(sides, cond, nt, W, B1, S1c, B0, S0c, J, r2, r2_rel, float(kappa), diag)
+    return KinshipTilt(sides, cond, nt, W, B1, S1c, B0, S0c, J, r2, r2_rel, float(kappa),
+                       float(maf_floor), diag)

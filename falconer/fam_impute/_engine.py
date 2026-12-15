@@ -1171,6 +1171,12 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
         target_mother=Mo, target_father=Fa, gv=gv, gv_var=gv_var, profile=profile,
         neff_snp=neff_snp, theta_perp_emp=theta_perp_emp)
     res.messages, res.timing, res.diagnostics = msgs, timing, diag
+    # block methods with outputs beyond the target arrays (transmission's per-allele arrays,
+    # origin table, couple orientation, other latent people) set them on the result
+    for (mth, _, p), o in zip(items, offsets):
+        fin = getattr(mth, 'finish', None) if p.kind == 'block' else None
+        if fin is not None:
+            fin(p, res, o)
     if nacc is not None:
         diag['neff'] = {'calibration_snps': int(nacc.n_calib_snps), 'notes': neff_notes}
         tab = res.neff(log=say)

@@ -159,6 +159,23 @@ class FamImputeResult(Result):
                     'Omega_pp', 'Omega_pm', 'Omega_mm' (their summed Omega~, paternal first;
                     NaN where a covered proband's per-parent covariance is unknown) and
                     'n_covered'; None when the run skipped it
+    alleles         {'mother_transmitted', 'mother_untransmitted', 'father_transmitted',
+                    'father_untransmitted': (n_o, m) float32}: each parent's allele passed to
+                    the row's proband and the one not passed, as P(allele is A1) (design 6.2;
+                    `transmission:per_allele=true`), NaN for probands of other methods; None
+                    unless asked for.  Each parent's two sum to her margin, the two
+                    transmitted ones to the proband's genotype where it is called
+    allele_var      the same keys: the variance p (1 - p) of each (`per_allele=var`), or None
+    origin          dict of arrays (proband, chrom, pos_cm, start_cm, end_cm, degree,
+                    p_hap1_maternal): parent of origin of labeled probands' haplotypes at
+                    stage B's sites (`transmission:origin=true`), or None
+    couple_orientation  (t,) P(the slot labeled mother is the mother), filled by transmission
+                    with sex-specific maps (1 for oriented couples, NaN for other methods'
+                    targets), else None
+    nodes           `NodeImputeResult` of other latent people (`transmission:nodes=...`), or
+                    None
+    transmission    stage B's per-couple traces (`CoupleTrace`) and the target offset, when
+                    `transmission` ran, else None
     theta_perp_emp  (n_o,) empirical theta_perp of each proband, the calibration statistic
                     (`neff.theta_perp_empirical` over the run's calibration SNPs); None when
                     not computed
@@ -197,13 +214,20 @@ class FamImputeResult(Result):
     options: dict = field(default_factory=dict)
     neff_snp: dict = field(default=None, repr=False)
     theta_perp_emp: np.ndarray = field(default=None, repr=False)
+    alleles: dict = field(default=None, repr=False)
+    allele_var: dict = field(default=None, repr=False)
+    origin: dict = field(default=None, repr=False)
+    couple_orientation: np.ndarray = field(default=None, repr=False)
+    nodes: object = field(default=None, repr=False)
+    transmission: dict = field(default=None, repr=False)
     _views: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     _dict_exclude = ('individuals', 'sites', 'target', 'target_par_sum', 'target_mother',
                      'target_father', 'parent_status', 'mother_row', 'father_row', 'source',
                      'theta', 'theta_perp', 'tau2', 'oriented', 'target_ids', 'pcov', 'profile',
                      'n_obs_alleles', 'gv',
-                     'gv_var', 'neff_snp', 'theta_perp_emp', '_views')
+                     'gv_var', 'neff_snp', 'theta_perp_emp', 'alleles', 'allele_var', 'origin',
+                     'couple_orientation', 'nodes', 'transmission', '_views')
 
     def __post_init__(self):
         self.individuals = _rows_1d(self.individuals, 'individuals')

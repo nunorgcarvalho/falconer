@@ -126,6 +126,7 @@ from scipy.sparse.linalg import expm_multiply
 from ._compile import KIND_MEIOSIS, KIND_LINK
 from ._states import LimitExceeded
 from ._track import WINDOW, RESTART, MASKED
+from . import _kernel
 
 __all__ = ['ChainOptions', 'ChainSpec', 'ChainResult', 'run_chain', 'prepare_track', 'Prepared',
            'two_state_posterior', 'ChainError']
@@ -717,7 +718,10 @@ class _Runner:
                            budget=self._budget(), cap=self.o.closure_cap)
         self._count(st)
         n = S.shape[0]
-        mi = self._mapidx(S)[:, act]
+        h = sp._kernel()
+        fast = h is not None and not self.has_links
+        mi = _kernel.mapidx(h, S, act, self.spec.ev_base, self.spec.ev_orient) if fast else \
+            self._mapidx(S)[:, act]
         ell = lens[mi]
         if self.has_links:
             # a link event into a state that is not valid (one value straight to another) is
@@ -725,17 +729,24 @@ class _Runner:
             for q, e in enumerate(act.tolist()):
                 if self.link_ev[e]:
                     ell[:, q] *= sp.valid(S ^ sp.event_masks[e])
-        rows, cols, vals = [], [], []
         idx = np.arange(n)
-        for q, e in enumerate(act.tolist()):
-            part = sp.lookup(S, S ^ sp.event_masks[e])
-            sel = part >= 0
-            rows.append(idx[sel])
-            cols.append(part[sel])
-            vals.append(ell[sel, q])
-        rows = np.concatenate(rows + [idx])
-        cols = np.concatenate(cols + [idx])
-        vals = np.concatenate(vals + [-ell.sum(axis=1)])
+        if fast:
+            # K6 (`_kernel.flip_entries`): the same entries in the same order
+            r0, c0, q0 = _kernel.flip_entries(h, S, act)
+            rows = np.concatenate([r0, idx])
+            cols = np.concatenate([c0, idx])
+            vals = np.concatenate([ell[r0, q0], -ell.sum(axis=1)])
+        else:
+            rows, cols, vals = [], [], []
+            for q, e in enumerate(act.tolist()):
+                part = sp.lookup(S, S ^ sp.event_masks[e])
+                sel = part >= 0
+                rows.append(idx[sel])
+                cols.append(part[sel])
+                vals.append(ell[sel, q])
+            rows = np.concatenate(rows + [idx])
+            cols = np.concatenate(cols + [idx])
+            vals = np.concatenate(vals + [-ell.sum(axis=1)])
         A = sps.csr_matrix((vals, (rows, cols)), shape=(n, n))
         src_idx = sp.lookup(S, src)
         if not np.isfinite(vals).all():
@@ -767,6 +778,19 @@ class _Runner:
         act = self._active(rates)
         if act.size == 0 or src.shape[0] == 0:
             return None
+        h = sp._kernel()
+        if h is not None and sp.incremental and not (self.has_links and sp.lazy):
+            # K5 (`_kernel.jump`): the same moves, distinct states, check and entries in C
+            nu, U, er, ec, ed = _kernel.jump(h, src, act, self.spec.ev_base,
+                                             self.spec.ev_orient, rates,
+                                             self.track.codes[j_next],
+                                             self.track.codes[int(self.itv[k])])
+            self._count(nu)
+            if U.shape[0] == 0:
+                return None
+            M = sps.csr_matrix((ed, (er, ec)), shape=(src.shape[0], U.shape[0]))
+            op = _Mat(M)
+            return op, U, np.maximum(op.fwd(alpha), 0.0)
         mi = self._mapidx(src)[:, act]
         lam = rates[mi]                                                # (k, Ea)
         cand = (src[:, None, :] ^ sp.event_masks[act][None, :, :]).reshape(-1, sp.nbytes)

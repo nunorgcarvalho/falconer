@@ -58,6 +58,9 @@ from ._rows import unique_rows
 
 __all__ = ['StateSpace', 'LimitExceeded']
 
+# `unique` uses the kernel (K7) from this many rows (below it numpy's call is as cheap)
+_UNIQUE_C = 64
+
 
 class LimitExceeded(Exception):
     """A limit of stage B was reached: `what` is 'live' (live states after pruning), 'steps'
@@ -178,6 +181,10 @@ class StateSpace:
         if packed.shape[0] == 0:
             z = np.zeros(0, np.int64)
             return (packed, z, z) if return_index else (packed, z)
+        if packed.shape[0] >= _UNIQUE_C and _kernel.active():
+            # K7: the same rows, first occurrences and inverse
+            U, first, inv = _kernel.unique(packed)
+            return (U, first, inv) if return_index else (U, inv)
         k = _void(packed)
         _, first, inv = np.unique(k, return_index=True, return_inverse=True)
         if return_index:
@@ -427,7 +434,7 @@ class StateSpace:
                 raise LimitExceeded('steps', 'closure')
             if status == 2:
                 raise LimitExceeded('live', 'closure of %d states' % size)
-            return self.unique(X)[0], steps
+            return X, steps                              # sorted and distinct (K6)
         events = np.asarray(events, dtype=np.int64)
         masks = self.event_masks[events]
         E = masks.shape[0]

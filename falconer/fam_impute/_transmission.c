@@ -1349,3 +1349,232 @@ void tm_pair_codes(const plan_t *p, const u64 *X, i64 k, int8_t *out) {
     }
     scratch_free(&sc);
 }
+
+/* ---------------------------------------------------------------------------------------- */
+/* K5-K7 (TM-7): the chain's set bookkeeping.  Rows are ordered as falconer's packed rows   */
+/* compare (bytes, lexicographic): on little-endian words that is the byte-swapped words,    */
+/* the first word first.                                                                     */
+
+static inline int keycmp(const u64 *a, const u64 *b, int W) {
+    for (int w = 0; w < W; w++) {
+        u64 x = __builtin_bswap64(a[w]), y = __builtin_bswap64(b[w]);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return 0;
+}
+
+/* stable merge sort of idx[0..k) by the rows X[idx] */
+static void sort_states(i64 *idx, i64 k, const u64 *X, int W) {
+    if (k < 2) return;
+    i64 *tmp = (i64 *)xmalloc(sizeof(i64) * (size_t)k);
+    /* insertion sort of runs of 16, then merges */
+    const i64 R = 16;
+    for (i64 lo = 0; lo < k; lo += R) {
+        i64 hi = lo + R < k ? lo + R : k;
+        for (i64 i = lo + 1; i < hi; i++) {
+            i64 x = idx[i], j = i;
+            while (j > lo && keycmp(X + idx[j - 1] * W, X + x * W, W) > 0) { idx[j] = idx[j - 1]; j--; }
+            idx[j] = x;
+        }
+    }
+    for (i64 w = R; w < k; w *= 2) {
+        for (i64 lo = 0; lo < k; lo += 2 * w) {
+            i64 mid = lo + w < k ? lo + w : k, hi = lo + 2 * w < k ? lo + 2 * w : k;
+            i64 a = lo, b = mid, o = lo;
+            if (mid >= hi || keycmp(X + idx[mid - 1] * W, X + idx[mid] * W, W) <= 0) {
+                memcpy(tmp + lo, idx + lo, sizeof(i64) * (size_t)(hi - lo));
+                continue;
+            }
+            while (a < mid && b < hi) tmp[o++] = keycmp(X + idx[b] * W, X + idx[a] * W, W) < 0 ? idx[b++] : idx[a++];
+            while (a < mid) tmp[o++] = idx[a++];
+            while (b < hi) tmp[o++] = idx[b++];
+        }
+        memcpy(idx, tmp, sizeof(i64) * (size_t)k);
+    }
+    free(tmp);
+}
+
+/* K7 falconer `StateSpace.unique`: the sorted distinct rows of X (k rows) into u (nu rows),
+ * the first occurrence of each (first), the inverse (inv, k).  Returns nu. */
+i64 tm_unique(const u64 *X, i64 k, int W, u64 *u, i64 *first, i64 *inv) {
+    if (k <= 0) return 0;
+    i64 tcap = 32; while (tcap < 2 * k) tcap <<= 1;
+    i64 *slot = (i64 *)xmalloc(sizeof(i64) * (size_t)tcap);
+    memset(slot, -1, sizeof(i64) * (size_t)tcap);
+    i64 *fo = (i64 *)xmalloc(sizeof(i64) * (size_t)k);      /* first occurrence, insertion order */
+    i64 *rep = (i64 *)xmalloc(sizeof(i64) * (size_t)k);
+    i64 nu = 0, mask = tcap - 1;
+    for (i64 i = 0; i < k; i++) {
+        const u64 *s = X + i * W;
+        i64 q = (i64)(hstate(s, W) & (u64)mask);
+        for (;;) {
+            i64 x = slot[q];
+            if (x < 0) { slot[q] = nu; fo[nu] = i; rep[i] = nu; nu++; break; }
+            const u64 *y = X + fo[x] * W;
+            int eq = 1;
+            for (int w = 0; w < W; w++) if (y[w] != s[w]) { eq = 0; break; }
+            if (eq) { rep[i] = x; break; }
+            q = (q + 1) & mask;
+        }
+    }
+    free(slot);
+    i64 *ord = (i64 *)xmalloc(sizeof(i64) * (size_t)nu);   /* first occurrences, by key */
+    for (i64 x = 0; x < nu; x++) ord[x] = fo[x];
+    sort_states(ord, nu, X, W);
+    i64 *rank = (i64 *)xmalloc(sizeof(i64) * (size_t)nu);
+    for (i64 r = 0; r < nu; r++) {
+        i64 i0 = ord[r];
+        rank[rep[i0]] = r;
+        first[r] = i0;
+        memcpy(u + r * W, X + i0 * W, sizeof(u64) * W);
+    }
+    for (i64 i = 0; i < k; i++) inv[i] = rank[rep[i]];
+    free(fo); free(rep); free(ord); free(rank);
+    return nu;
+}
+
+/* the map index of event e for state s (falconer `_Runner._mapidx`) */
+static inline int map_index(const i32 *ev_base, const i32 *ev_orient, const u64 *s, int e) {
+    int mi = ev_base[e];
+    if (ev_orient[e] >= 0) mi ^= getbit(s, ev_orient[e]);
+    return mi;
+}
+
+/* K6a `_Runner._mapidx(S)[:, act]`: map indices, event-major (na, k): the (k, na) Fortran
+ * layout that falconer's column selection has */
+void tm_mapidx(const plan_t *p, const u64 *S, i64 k, const i64 *act, i64 na, const i32 *ev_base,
+               const i32 *ev_orient, i64 *out) {
+    int W = p->W;
+    for (i64 q = 0; q < na; q++)
+        for (i64 i = 0; i < k; i++) out[q * k + i] = map_index(ev_base, ev_orient, S + i * W, (int)act[q]);
+}
+
+/* K6b the hidden-move generator's off-diagonal entries (`_Runner._hidden`): for each event
+ * act[q] in turn and each state i of the sorted set S (n rows) whose flip S[i] ^ ev is in S,
+ * the entry (i, index of the flip, q), in that order (the order falconer concatenates them).
+ * rows, cols, qs hold up to n*na entries; returns their number. */
+i64 tm_flip_entries(const plan_t *p, const u64 *S, i64 n, const i64 *act, i64 na, i64 *rows,
+                    i64 *cols, i64 *qs) {
+    int W = p->W;
+    hset_t h; hs_init(&h, W, n + 16);
+    for (i64 i = 0; i < n; i++) hs_find(&h, S + i * W, 1, 0, NULL);
+    u64 t[MAXW];
+    i64 ne = 0;
+    for (i64 q = 0; q < na; q++) {
+        const u64 *mk = p->ev + act[q] * W;
+        for (i64 i = 0; i < n; i++) {
+            const u64 *s = S + i * W;
+            for (int w = 0; w < W; w++) t[w] = s[w] ^ mk[w];
+            i64 j = hs_find(&h, t, 0, 0, NULL);
+            if (j < 0) continue;
+            rows[ne] = i; cols[ne] = j; qs[ne] = q; ne++;
+        }
+    }
+    hs_free(&h);
+    return ne;
+}
+
+/* K5 the chain's breakpoint step (`_Runner._jump`, no lazy links): every single-event move
+ * of the live states src (k rows) by the events act whose rate (rates[map index]) is
+ * positive; their distinct states, checked against codes incrementally (every source matches
+ * prev); the moves into consistent states as matrix entries (source, index among the
+ * consistent states in sorted order, rate), in falconer's order (source, then event). */
+typedef struct {
+    int W;
+    hset_t h;                    /* the distinct candidates, first-occurrence order */
+    i64 nok, ne;
+    i64 *okord;                  /* the consistent candidates (hset indices), sorted */
+    i64 *erow, *ecol; double *edat;
+} jump_t;
+
+void tm_jump_free(jump_t *j) {
+    if (!j) return;
+    hs_free(&j->h); free(j->okord); free(j->erow); free(j->ecol); free(j->edat); free(j);
+}
+
+/* info: [0] distinct candidates (the steps), [1] consistent ones, [2] entries */
+jump_t *tm_jump(const plan_t *p, const u64 *src, i64 k, const i64 *act, i64 na,
+                const i32 *ev_base, const i32 *ev_orient, const double *rates,
+                const int8_t *codes, const int8_t *prev, i64 *info) {
+    int W = p->W;
+    jump_t *J = (jump_t *)xcalloc(1, sizeof(jump_t));
+    J->W = W;
+    i64 cap = k * na + 1;
+    hs_init(&J->h, W, (k + 16) * 4);
+    i64 *csi = (i64 *)xmalloc(sizeof(i64) * (size_t)cap), *cu = (i64 *)xmalloc(sizeof(i64) * (size_t)cap);
+    double *cw = (double *)xmalloc(sizeof(double) * (size_t)cap);
+    i64 fcap = 1024, nc = 0;
+    i64 *fsi = (i64 *)xmalloc(sizeof(i64) * fcap); int *fev = (int *)xmalloc(sizeof(int) * fcap);
+    u64 t[MAXW];
+    for (i64 s = 0; s < k; s++) {
+        const u64 *x = src + s * W;
+        for (i64 q = 0; q < na; q++) {
+            int e = (int)act[q];
+            double w = rates[map_index(ev_base, ev_orient, x, e)];
+            if (!(w > 0)) continue;
+            const u64 *mk = p->ev + (i64)e * W;
+            for (int b = 0; b < W; b++) t[b] = x[b] ^ mk[b];
+            int cr; i64 u = hs_find(&J->h, t, 1, 0, &cr);
+            if (cr) {
+                if (u >= fcap) {
+                    fcap *= 2;
+                    fsi = (i64 *)realloc(fsi, sizeof(i64) * fcap); fev = (int *)realloc(fev, sizeof(int) * fcap);
+                }
+                fsi[u] = s; fev[u] = e;
+            }
+            csi[nc] = s; cu[nc] = u; cw[nc] = w; nc++;
+        }
+    }
+    i64 nu = J->h.n;
+    /* the check: each distinct candidate from its first source and event */
+    mover_t m; mover_init(&m, p, codes, prev);
+    mover_sources(&m, k);
+    uint8_t *ok = (uint8_t *)xmalloc((size_t)nu + 1);
+    i64 nok = 0;
+    for (i64 u = 0; u < nu; u++) {
+        ok[u] = (uint8_t)mover_check(&m, fsi[u], src + fsi[u] * W, fev[u], J->h.st + u * W);
+        nok += ok[u];
+    }
+    mover_free(&m);
+    J->okord = (i64 *)xmalloc(sizeof(i64) * (size_t)(nok + 1));
+    i64 a = 0;
+    for (i64 u = 0; u < nu; u++) if (ok[u]) J->okord[a++] = u;
+    sort_states(J->okord, nok, J->h.st, W);
+    i64 *newi = (i64 *)xmalloc(sizeof(i64) * (size_t)nu + 8);
+    for (i64 u = 0; u < nu; u++) newi[u] = -1;
+    for (i64 r = 0; r < nok; r++) newi[J->okord[r]] = r;
+    i64 ne = 0;
+    for (i64 c = 0; c < nc; c++) if (ok[cu[c]]) ne++;
+    J->erow = (i64 *)xmalloc(sizeof(i64) * (size_t)(ne + 1));
+    J->ecol = (i64 *)xmalloc(sizeof(i64) * (size_t)(ne + 1));
+    J->edat = (double *)xmalloc(sizeof(double) * (size_t)(ne + 1));
+    ne = 0;
+    for (i64 c = 0; c < nc; c++) {
+        if (!ok[cu[c]]) continue;
+        J->erow[ne] = csi[c]; J->ecol[ne] = newi[cu[c]]; J->edat[ne] = cw[c]; ne++;
+    }
+    J->nok = nok; J->ne = ne;
+    info[0] = nu; info[1] = nok; info[2] = ne;
+    free(csi); free(cu); free(cw); free(fsi); free(fev); free(ok); free(newi);
+    return J;
+}
+
+/* the consistent states (sorted, nok rows) and the entries */
+void tm_jump_fetch(const jump_t *J, u64 *states, i64 *rows, i64 *cols, double *data) {
+    int W = J->W;
+    for (i64 r = 0; r < J->nok; r++) memcpy(states + r * W, J->h.st + J->okord[r] * W, sizeof(u64) * W);
+    memcpy(rows, J->erow, sizeof(i64) * (size_t)J->ne);
+    memcpy(cols, J->ecol, sizeof(i64) * (size_t)J->ne);
+    memcpy(data, J->edat, sizeof(double) * (size_t)J->ne);
+}
+
+/* K6c the closure's states sorted (as falconer's `unique` of them) */
+void tm_closure_fetch_sorted(const closure_t *c, u64 *out) {
+    const hset_t *h = &c->hs;
+    i64 *idx = (i64 *)xmalloc(sizeof(i64) * (size_t)(c->nS + 1));
+    i64 k = 0;
+    for (i64 i = 0; i < h->n; i++) if (h->tag[i] == 1) idx[k++] = i;
+    sort_states(idx, k, h->st, h->W);
+    for (i64 r = 0; r < k; r++) memcpy(out + r * h->W, h->st + idx[r] * h->W, sizeof(u64) * h->W);
+    free(idx);
+}

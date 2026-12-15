@@ -4,8 +4,11 @@ equals the pure-Python reference path exactly, and stage B falls back to Python 
 
 Checks:
   * every replaced method (`StateSpace.start`, `consistent`, `consistent_moves`, `closure`,
-    `pair_codes`) gives the same states, order, step counts and stop reasons on both paths,
-    with links (lazy or not), fixed bits and every limit hit;
+    `pair_codes`, `unique`) gives the same states, order, step counts and stop reasons on both
+    paths, with links (lazy or not), fixed bits and every limit hit;
+  * the chain's breakpoint step (K5) and hidden-move bookkeeping (K6) give the same states,
+    matrix entries in the same order and the same (Fortran) memory layout of the map indices
+    as the Python code, so the floating-point results are bit-identical;
   * the exact and the lumped chain give the same outputs on both paths: live sets, posteriors
     and log Z bit for bit, every diagnostic;
   * without the extension (not built, or `FSG_NO_KERNEL=1`) stage B runs the Python path and
@@ -167,6 +170,72 @@ def test_chain_paths_equal():
         o = ChainOptions(prune=1e-4, knot_cm=25.0)
         a, b = _both(lambda: run_chain(tl.make_spec(cp, False), tr, o))
         same(a, b)
+
+
+@needs_kernel
+def test_tm7_helpers_equal():
+    """K5-K7 (TM-7): `unique`, the map indices, the generator's entries and the breakpoint
+    step equal the Python code they replace, entry for entry and in memory layout."""
+    import scipy.sparse as sps
+    from falconer.fam_impute.transmission import _chain
+    rng = np.random.default_rng(5)
+    for nb in (1, 3, 8, 9, 17):
+        P = rng.integers(0, 4, size=(3000, nb)).astype(np.uint8)
+        U, f, inv = _kernel.unique(P)
+        v = np.ascontiguousarray(P).view(np.dtype((np.void, nb))).ravel()
+        _, f2, inv2 = np.unique(v, return_index=True, return_inverse=True)
+        assert np.array_equal(U, P[f2]) and np.array_equal(f, f2)
+        assert np.array_equal(inv, inv2.ravel())
+    for name, cp, switch in ts.chain_cases():
+        spec = ts._spec(cp, switch, True, True)
+        sp = spec.sp
+        h = sp._kernel()
+        if h is None or not len(cp.events):
+            continue
+        tr = tc.track_from_path(sp, tc.simulate_path(spec, 200.0, np.random.default_rng(3)),
+                                200.0)
+        r = _chain._Runner(spec, tr, ChainOptions())
+        act = np.flatnonzero(r.free)
+        for j in range(min(tr.J - 1, 6)):
+            S, _ = sp.closure(sp.start(tr.codes[j], cap=500)[0], tr.codes[j], act)
+            if S.shape[0] == 0:
+                continue
+            mi_p = r._mapidx(S)[:, act]
+            mi_k = _kernel.mapidx(h, S, act, spec.ev_base, spec.ev_orient)
+            assert np.array_equal(mi_p, mi_k), name
+            assert mi_p.flags['F_CONTIGUOUS'] == mi_k.flags['F_CONTIGUOUS'], name
+            lens = rng.random(len(spec.maps))
+            assert np.array_equal(lens[mi_p].sum(axis=1), lens[mi_k].sum(axis=1)), name
+            rows, cols, qs = [], [], []
+            for q, e in enumerate(act.tolist()):
+                part = sp.lookup(S, S ^ sp.event_masks[e])
+                sel = np.flatnonzero(part >= 0)
+                rows.append(sel)
+                cols.append(part[sel])
+                qs.append(np.full(sel.size, q))
+            r0, c0, q0 = _kernel.flip_entries(h, S, act)
+            assert np.array_equal(np.concatenate(rows), r0), name
+            assert np.array_equal(np.concatenate(cols), c0), name
+            assert np.array_equal(np.concatenate(qs), q0), name
+            # the breakpoint step into the next interval, both ways
+            x = float(tr.lo[j])
+            alpha = rng.random(S.shape[0])
+            r.itv = np.full(r.itv.shape, j)              # the sources sit in interval j
+            a = r._jump(0, S, alpha, j + 1, x)
+            sp.incremental = False                      # the Python path
+            b = r._jump(0, S, alpha, j + 1, x)
+            sp.incremental = True
+            if a is None or b is None:
+                assert a is None and b is None, name
+                continue
+            assert np.array_equal(a[1], b[1]), name
+            assert np.array_equal(a[2], b[2]), name
+            Ma, Mb = a[0].M, b[0].M
+            assert np.array_equal(Ma.indptr, Mb.indptr) and np.array_equal(Ma.indices,
+                                                                         Mb.indices), name
+            assert np.array_equal(Ma.data, Mb.data), name
+            v = rng.random(Ma.shape[1])
+            assert np.array_equal(a[0].back(v), b[0].back(v)), name
 
 
 def _small_chain():

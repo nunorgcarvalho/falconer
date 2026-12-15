@@ -5,7 +5,15 @@ and as the fallback when the kernel cannot be built:
   * K1 the memoized, resumable search (`StateSpace.start` through `StateSpace.cursor`);
   * K2 `StateSpace.consistent`, `consistent_moves` (incremental), `closure` and `pair_codes`;
   * K3 the lumped chain's class listing (`_lumped._Classes.members`);
-  * K4 the lumped chain's class ids (`_lumped._Classes.ids`).
+  * K4 the lumped chain's class ids (`_lumped._Classes.ids`);
+  * K5 the chain's breakpoint step (`_chain._Runner._jump`): the single-event moves of the
+    live states, their distinct states, the incremental check and the matrix entries;
+  * K6 the hidden moves' bookkeeping (`_chain._Runner._hidden`): the map indices of the
+    events, the generator's off-diagonal entries, and the closure fetched in sorted order;
+  * K7 `StateSpace.unique` (sorted distinct rows, first occurrences, inverse).
+K5 to K7 (TM-7) hold no floating-point arithmetic either: they move the rates the Python code
+would use into the entries it would build, in its order, and numpy/scipy then do the same
+arithmetic on the same arrays, so the posteriors are bit-identical to the Python path.
 Each method calls the kernel when `active()` holds and its state space allows it (states of at
 most `MAXW` 64-bit words; lazy links keep the Python path, as their check is not per state),
 and otherwise runs its Python code.  The two paths give the same outputs exactly: the same
@@ -66,6 +74,13 @@ _SIG = {
     'tm_class_ids': (I64, [VP, VP, VP, I64, I64, VP, VP]),
     'tm_pair_codes': (None, [VP, VP, I64, VP]),
     'tm_maxw': (C.c_int, []),
+    'tm_unique': (I64, [VP, I64, C.c_int, VP, VP, VP]),
+    'tm_mapidx': (None, [VP, VP, I64, VP, I64, VP, VP, VP]),
+    'tm_flip_entries': (I64, [VP, VP, I64, VP, I64, VP, VP, VP]),
+    'tm_jump': (VP, [VP, VP, I64, VP, I64, VP, VP, VP, VP, VP, VP]),
+    'tm_jump_fetch': (None, [VP, VP, VP, VP, VP]),
+    'tm_jump_free': (None, [VP]),
+    'tm_closure_fetch_sorted': (None, [VP, VP]),
 }
 
 # the plan's int32 fields, in the order of the C side's F_* enum
@@ -331,7 +346,7 @@ def check_moves(h, src, src_idx, ev, codes, prev):
 
 
 def closure(h, seeds, codes, events, budget, cap):
-    """`StateSpace.closure` (non-lazy): (packed states in any order, steps, status, size);
+    """`StateSpace.closure` (non-lazy): (packed states, sorted, steps, status, size);
     status 0 done, 1 over `budget` steps, 2 over `cap` states (None: no limit)."""
     S = to_words(seeds, h.W)
     events = _i64(events)
@@ -345,7 +360,7 @@ def closure(h, seeds, codes, events, budget, cap):
             return np.zeros((0, h.nbytes), np.uint8), steps, status, size
         out = np.empty((size, h.W), np.uint64)
         if size:
-            h.lib.tm_closure_fetch(c, _p(out))
+            h.lib.tm_closure_fetch_sorted(c, _p(out))
         return to_packed(out, h.nbytes), steps, 0, size
     finally:
         h.lib.tm_closure_free(c)
@@ -443,3 +458,69 @@ class ClassTable:
         nn = int(self.h.lib.tm_class_ids(self.ptr, self.h.ptr, _p(X), k, int(chunk), _p(ids),
                                          _p(new))) if k else 0
         return ids, new[:nn]
+
+
+# ---- K5-K7 (TM-7) ------------------------------------------------------------------------------
+
+def unique(packed):
+    """(sorted distinct rows, first occurrence (nu,), inverse (k,)): `StateSpace.unique` of
+    packed rows (byte order, as their void view sorts)."""
+    lib = _lib()
+    P = np.asarray(packed, np.uint8)
+    k, nb = P.shape
+    W = words(8 * nb)
+    X = to_words(P, W)
+    U = np.empty((k, W), np.uint64)
+    first = np.empty(k, np.int64)
+    inv = np.empty(k, np.int64)
+    nu = int(lib.tm_unique(_p(X), k, W, _p(U), _p(first), _p(inv)))
+    return to_packed(U[:nu], nb), first[:nu], inv
+
+
+def mapidx(h, packed, act, ev_base, ev_orient):
+    """(k, len(act)) int64: `_Runner._mapidx(packed)[:, act]`, in the same (Fortran) memory
+    order as that column selection, so that reductions over its rows round the same."""
+    X = to_words(packed, h.W)
+    act = _i64(act)
+    out = np.empty((act.size, X.shape[0]), np.int64)
+    if out.size:
+        h.lib.tm_mapidx(h.ptr, _p(X), X.shape[0], _p(act), act.size,
+                        _p(np.ascontiguousarray(ev_base, np.int32)),
+                        _p(np.ascontiguousarray(ev_orient, np.int32)), _p(out))
+    return out.T
+
+
+def flip_entries(h, S, act):
+    """(rows, cols, q) of the hidden-move generator's off-diagonal entries of the sorted set
+    S: per event act[q] in turn, each state whose flip is in S, in index order."""
+    X = to_words(S, h.W)
+    act = _i64(act)
+    n = X.shape[0]
+    m = n * act.size
+    rows, cols, qs = (np.empty(m, np.int64) for _ in range(3))
+    ne = int(h.lib.tm_flip_entries(h.ptr, _p(X), n, _p(act), act.size, _p(rows), _p(cols),
+                                   _p(qs))) if m else 0
+    return rows[:ne], cols[:ne], qs[:ne]
+
+
+def jump(h, src, act, ev_base, ev_orient, rates, codes, prev):
+    """The breakpoint step's bookkeeping (`_Runner._jump`): (number of distinct candidates,
+    the consistent ones sorted (packed), entry rows, cols, data)."""
+    S = to_words(src, h.W)
+    act = _i64(act)
+    info = np.zeros(3, np.int64)
+    j = h.lib.tm_jump(h.ptr, _p(S), S.shape[0], _p(act), act.size,
+                      _p(np.ascontiguousarray(ev_base, np.int32)),
+                      _p(np.ascontiguousarray(ev_orient, np.int32)),
+                      _p(np.ascontiguousarray(rates, np.float64)), _p(_i8(codes)),
+                      _p(_i8(prev)), _p(info))
+    try:
+        nu, nok, ne = (int(x) for x in info)
+        out = np.empty((nok, h.W), np.uint64)
+        rows, cols = np.empty(ne, np.int64), np.empty(ne, np.int64)
+        data = np.empty(ne, np.float64)
+        if nok or ne:
+            h.lib.tm_jump_fetch(j, _p(out), _p(rows), _p(cols), _p(data))
+        return nu, to_packed(out, h.nbytes), rows, cols, data
+    finally:
+        h.lib.tm_jump_free(j)

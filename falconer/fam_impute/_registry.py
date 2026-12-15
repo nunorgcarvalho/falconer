@@ -47,7 +47,10 @@ FamilyGraph (kinship: parent, child, full sib = 1; half sib, grandparent, aunt =
 Cascade.  `method=[...]` (or a key made with `register_cascade`) gives each proband the first
 listed method whose `covers()` includes it; `source` records which.  Probands nothing covers
 are NaN with `source == ''`.  `register_cascade('best', [...])` names a cascade; `best` itself
-is registered in methods/best.py (task FI-8).
+is registered in methods/best.py (task FI-8; transmission first since D-0167).  A named cascade
+may pass parameters through to one member (`passthrough=`: `best:tilt=false` reaches its
+transmission member).  The members a run skips (a missing run token, `Method.unavailable`) and
+why are in the result's `diagnostics['cascade_skipped']`.
 
 In a cascade, a block method's NaN SNPs (snipar without backup, at SNPs the IBD does not cover)
 are filled per SNP by the next method that covers the proband; `source` then reads
@@ -364,12 +367,16 @@ class Cascade:
         """(K, p) bool: which methods cover which probands (a method whose run tokens the run
         lacks never does, nor, with `skip_unavailable`, one that is `unavailable`)."""
         out = np.zeros((len(self.methods), len(probands)), dtype=bool)
+        skipped = None if ctx is None else ctx.options.setdefault('cascade_skipped', {})
         for k, m in enumerate(self.methods):
             if ctx is not None and m.run_tokens_missing(ctx):
+                skipped[m.label] = 'the run does not supply %s' % ', '.join(
+                    m.run_tokens_missing(ctx))
                 continue
             why = m.unavailable(ctx) if skip_unavailable and ctx is not None else None
             if why:
                 ctx.say('%s is skipped: %s' % (m.label, why))
+                skipped[m.label] = why
                 continue
             out[k] = np.asarray(m.run_covers(fam, probands, ctx), dtype=bool)
         return out
@@ -416,16 +423,38 @@ def register(keys, factory=None, *, replace=False):
     return add if factory is None else add(factory)
 
 
-def register_cascade(key, keys, *, replace=False, pcs_on_request=False, pc_keys=None):
+def register_cascade(key, keys, *, replace=False, pcs_on_request=False, pc_keys=None,
+                     passthrough=None):
     """Register a named cascade of method keys (tried in order).  `pcs_on_request`: see
     `Cascade`.  `pc_keys`: the cascade's PC form, run in place of `keys` when the run has a PC
-    mean (`Cascade.for_mean`); the key then takes `mean=auto|pop|pc` (`'best:mean=pop'`)."""
+    mean (`Cascade.for_mean`); the key then takes `mean=auto|pop|pc` (`'best:mean=pop'`).
+    `passthrough`: {parameter: member base key}, parameters the cascade key takes and hands to
+    that member unchanged (`best:tilt=true` sets `tilt=true` on its transmission member,
+    D-0167); a member's own default holds when the parameter is not given."""
     if (key in _REGISTRY or key in _CASCADES) and not replace:
         raise ValueError('method key %r is already registered' % key)
+    pt = dict(passthrough or {})
+    if 'mean' in pt:
+        raise ValueError("'mean' is the cascade's own parameter, not a pass-through")
     _CASCADES[key] = [str(k) for k in keys]
     _CASCADE_OPTS[key] = {'pcs_on_request': bool(pcs_on_request),
-                          'pc_keys': None if pc_keys is None else [str(k) for k in pc_keys]}
+                          'pc_keys': None if pc_keys is None else [str(k) for k in pc_keys],
+                          'passthrough': pt}
     _REGISTRY.pop(key, None)
+
+
+def _with_params(keys, extra):
+    """The member keys with the pass-through parameters `extra` ({member base: {name: value}})
+    added to the members they name (`'transmission:require_relative=true'` with
+    {'transmission': {'tilt': 'true'}} -> `'transmission:require_relative=true,tilt=true'`)."""
+    out = []
+    for k in keys:
+        base, params = _split_key(k)
+        if base in extra:
+            params.update(extra[base])
+            k = base + (':' + ','.join('%s=%s' % kv for kv in params.items()) if params else '')
+        out.append(k)
+    return out
 
 
 def _split_key(spec):
@@ -461,16 +490,29 @@ def resolve(spec):
     if base in _CASCADES:
         opts = _CASCADE_OPTS.get(base, {})
         pc_keys = opts.get('pc_keys')
+        pt = opts.get('passthrough') or {}
         mean = 'auto' if pc_keys else ''
+        allowed = set(pt) | ({'mean'} if pc_keys else set())
         if params:
-            if not pc_keys or set(params) != {'mean'}:
-                raise ValueError('a cascade key takes no parameters: %r' % spec if not pc_keys
-                                 else "cascade %r takes only mean=auto|pop|pc: %r" % (base, spec))
-            mean = params['mean'].strip().lower()
-            if mean not in ('auto', 'pop', 'pc'):
-                raise ValueError("%s: mean must be 'auto', 'pop' or 'pc', got %r"
-                                 % (base, params['mean']))
-        c = resolve(pc_keys if mean == 'pc' else _CASCADES[base])
+            bad = sorted(set(params) - allowed)
+            if bad:
+                raise ValueError('a cascade key takes no parameters: %r' % spec if not allowed
+                                 else 'cascade %r takes only %s: %r (not %s)'
+                                 % (base, ', '.join(sorted(allowed)), spec, ', '.join(bad)))
+            if 'mean' in params:
+                mean = params['mean'].strip().lower()
+                if mean not in ('auto', 'pop', 'pc'):
+                    raise ValueError("%s: mean must be 'auto', 'pop' or 'pc', got %r"
+                                     % (base, params['mean']))
+        extra = {}
+        for name, val in params.items():
+            if name != 'mean':
+                extra.setdefault(pt[name], {})[name] = val
+        keys = _CASCADES[base]
+        if extra:
+            keys, pc_keys = _with_params(keys, extra), (None if pc_keys is None
+                                                        else _with_params(pc_keys, extra))
+        c = resolve(pc_keys if mean == 'pc' else keys)
         c.key = base
         c.pcs_on_request = opts.get('pcs_on_request', False) and mean != 'pc'
         c.mean = mean
@@ -494,5 +536,6 @@ def methods():
                      'targets': sorted(m.targets), 'label': m.label})
     for k in sorted(_CASCADES):
         rows.append({'key': k, 'kind': 'cascade', 'requires': [], 'targets': ['par_sum'],
-                     'members': list(_CASCADES[k]), 'label': k})
+                     'members': list(_CASCADES[k]), 'label': k,
+                     'passthrough': dict(_CASCADE_OPTS.get(k, {}).get('passthrough') or {})})
     return sorted(rows, key=lambda r: r['key'])

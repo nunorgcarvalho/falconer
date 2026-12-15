@@ -632,11 +632,14 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
     fam       the FamilyGraph (its n_rows must not exceed the rows of geno)
     method    a registry key (`'uaf_pop'`, `'lin_eq2:weights=equal'`), a Method, or a list of
               them: a cascade, each proband taking the first method that covers it.
-              `methods()` lists the registry.  Default 'best' (D-0112): observed parents,
-              then snipar_rel with the exact Mendelian prior on a pedigree, then glaive and
+              `methods()` lists the registry.  Default 'best' (D-0167): observed parents, then
+              `transmission` whenever the run gives a pedigree, haplotype IBD segments in cM
+              and cm= (tilt on, kappa 1; 'best:tilt=false', 'best:tilt_kappa=...' pass
+              through), then as fallback snipar_rel with the exact Mendelian prior, glaive and
               the frequency methods (methods/best.py); with PCs given (`pcs=`, mean='pc' or a
-              MeanModel.pc) its PC form, every relatives-based member on the PC mean
-              (D-0115; 'best:mean=pop' opts out)
+              MeanModel.pc) the fallback's PC form, every relatives-based member on the PC
+              mean (D-0115; 'best:mean=pop' opts out).  `source`, `transmission['path']` and
+              diagnostics['cascade_skipped'] record which method served each proband
     targets   the probands: None or 'parents' (every genotyped node with a known parent),
               genotype rows, or a boolean mask over the rows
     freq      (m,) external frequencies of A1, one per SNP of geno (mean='given')
@@ -666,8 +669,9 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
               per genotype row, the PC mean's given scores).  `chrom`
               (labels), `pos` (bp) and `cm` are (m,) arrays with one entry per SNP of geno
               (indexed like `sites`); a Bed supplies chrom and pos from its .bim when they
-              are not given.  `ibd` and `phased` are the `snipar` method's inputs (see
-              methods/snipar.py)
+              are not given.  `ibd`: snipar's IBD states in bp (methods/snipar.py) or
+              haplotype segments in cM, transmission's input (methods/transmission.py), which
+              `best` then runs first; `phased`: the haplotypes of either
     kinship   'expected' (pedigree-expected kinship) or 'realized' (realized kinship on both
               sides, for glaive and BLUP lin on FamilyGraph.from_structure(fs, realized=...);
               design 8.2); recorded in the manifest
@@ -1153,6 +1157,10 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
         n_by[lab] = n_by.get(lab, 0) + 1
     diag = {'n_probands': n_by, 'n_uncovered': n_unc, 'n_blocks': n_blocks,
             'filled_cells': filled, 'cascade_fill': cascade_fill}
+    if isinstance(casc, Cascade):
+        # the members the run skipped and why (a missing run token, `Method.unavailable`):
+        # `best` without segments in cM reads 'transmission' here (D-0167)
+        diag['cascade_skipped'] = dict(ctx.options.get('cascade_skipped', {}))
     if tp_note is not None:
         diag['theta_perp'] = tp_note
     if gvacc is not None:

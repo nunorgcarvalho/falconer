@@ -393,11 +393,26 @@ input: `build_track(..., masked_regions=...)` and `trace_pedigree` / `trace_coup
 `RegionMask` (from `read_region_mask`, a BED-like table with bp and cM bounds), a
 {chromosome: [(start cM, end cM)]} dict, or a list of spans.
 
-- **Calls.** The pipeline's rule (shared with pedImpute): a call whose midpoint lies in a
-  region is dropped (`mask_midpoint=True`, the default). The chain works in cM, so it applies
-  the rule to the cM midpoint; `mask_calls(table, mask)` applies it to the bp midpoint of a call
-  table before the `SegmentIndex` is built, which also catches regions with no genetic length
-  (gaps of the map, kept in the mask in bp only). The pipeline's file
+- **Calls.** The pipeline's rule, shared with pedImpute and kinship (D-0164, amending D-0157),
+  is `mask_rule='piece'`, the default: a call is clipped at the regions, and a piece a region
+  cut off that is shorter than the call threshold is dropped (`mask_min_piece_cm`: 4 cM for
+  4 cM calls, 2 cM for 2 cM calls); a call no region cuts is kept whole. The threshold has no
+  default number: `trace_pedigree` / `trace_couple` take it from the soft model
+  (`ChainOptions.soft.min_cm`, the caller's minimum length) when there is one; the strict
+  chain, and `build_track`, need it given, and raise a ValueError naming it otherwise. The
+  rule and threshold used are in the diagnostics (`mask_rule`, `mask_min_piece_cm`). The
+  other rules stay as options: `'midpoint'` drops a call whose midpoint lies in a region and
+  clips the others (D-0157's rule; on real 4 cM calls it lost most parent-offspring pairs),
+  and `'clip'` clips only.
+- **Regions with no genetic length.** Gaps of the map are kept in the mask in bp only; the
+  chain works in cM and cannot see them. `mask_calls(table, mask, rule, min_piece_cm)` applies
+  the same rule to a call table in bp before the `SegmentIndex` is built: under `'piece'`
+  (default) and `'clip'` a call that spans a region, a zero-cM gap included, is cut there into
+  one row per piece; a piece's cM ends at a cut are the region's cM bounds, so at a gap the
+  pieces keep the call's whole cM length between them, and under `'piece'` each one shorter
+  than the threshold is dropped, as at any other region. The kept pieces of a call abut in
+  cM, and the track merges them back (a point with no change of code is no transition).
+  Under `'midpoint'` a call whose bp midpoint lies in a region is dropped. The pipeline's file
   (`h2est/data/ibd_mask/hapibd_artifact_mask.bed`, from the 4 cM calls; a 2 cM run needs its own)
   is read by `read_region_mask(path)`.
 - **Track.** The remaining calls are clipped: ends inside a region, or on its edge, are not

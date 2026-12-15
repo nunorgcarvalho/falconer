@@ -3,8 +3,10 @@
 notes/fam_impute/J3_soft_evidence_design.md section 11; `_track` and `_chain` module notes).
 
 Checks:
-  * `build_track` drops calls whose midpoint lies in a region (the pipeline's rule; or not,
-    or drops the short pieces a region cuts off) and clips the others at masked regions: no breakpoint inside one, a MASKED
+  * `build_track` applies the mask rule (D-0164): by default 'piece', which clips calls at
+    the regions and drops the pieces a region cuts off shorter than the call threshold (which
+    must be given, or come from the soft model in `trace_pedigree`); 'midpoint' drops calls
+    whose midpoint lies in a region; 'clip' clips only.  Calls are clipped at masked regions: no breakpoint inside one, a MASKED
     transition across each inner region, the track shortened by terminal ones, and the codes
     outside the regions those of the path; `Track.masked` does the same on a given track;
   * the strict chain across masked regions equals forward-backward over every state with each
@@ -19,7 +21,8 @@ Checks:
     once masked; the lumped runner crosses regions as the exact one;
   * the readout gives SNPs inside a region the interpolated weights of its two sides and
     flags them; `read_region_mask` reads a BED-like file with or without a header (the
-    pipeline's format included), and `mask_calls` applies the bp midpoint rule to a table.
+    pipeline's format included), and `mask_calls` applies each rule to a table in bp, where a
+    region with no genetic length cuts a call like any other region.
 Simulated data only.
 
     python3 tests/api/test_transmission_masked.py        (or: pytest tests/api)
@@ -112,7 +115,8 @@ def test_track_clipped_at_regions():
     spec, pts, ids = _setup()
     sp = spec.sp
     tab = tc.segments_from_path(sp, ids, pts, L, phased=False)
-    tr = build_track(sp, ids, SegmentIndex(tab), '1', L, masked_regions=REGIONS)
+    tr = build_track(sp, ids, SegmentIndex(tab), '1', L, masked_regions=REGIONS,
+                     mask_rule='midpoint')
     assert tr.start[0] == 3.0 and tr.end[-1] == 149.0
     assert tr.masked_regions == REGIONS
     m = tr.kind == MASKED
@@ -132,15 +136,17 @@ def test_track_clipped_at_regions():
     assert (tm.codes == tr.codes).all() and (tm.kind == tr.kind).all()
     # a RegionMask with 'chr' names reads the same; a fully masked chromosome is an error
     rm = RegionMask({'chr1': REGIONS})
-    tr2 = build_track(sp, ids, SegmentIndex(tab), '1', L, masked_regions=rm)
+    tr2 = build_track(sp, ids, SegmentIndex(tab), '1', L, masked_regions=rm,
+                      mask_rule='midpoint')
     assert (tr2.codes == tr.codes).all()
     assert tc.raises(ValueError, build_track, sp, ids, SegmentIndex(tab), '1', L,
-                     masked_regions=[(0.0, L)])
+                     masked_regions=[(0.0, L)], mask_rule='midpoint')
 
 
 def test_midpoint_rule():
-    """With mask_midpoint (the default) a call whose midpoint lies in a region is dropped; the
-    others are clipped.  Without it every call is clipped."""
+    """Under mask_rule='midpoint' a call whose midpoint lies in a region is dropped; the
+    others are clipped.  Under 'clip' every call is clipped; under 'piece' the pieces a region
+    cut off shorter than the minimum are dropped."""
     spec, pts, ids = _setup()
     sp = spec.sp
     tab = tc.segments_from_path(sp, ids, pts, L, phased=False)
@@ -153,21 +159,77 @@ def test_midpoint_rule():
                           'ibd_type'), (ids[0], -1, ids[1], -1, '1', s0, e0, 1)):
             extra[k_].append(v)
     extra = {k: np.array(v) for k, v in extra.items()}
-    a = build_track(sp, ids, SegmentIndex(extra), '1', L, masked_regions=reg)
-    b = build_track(sp, ids, SegmentIndex(tab), '1', L, masked_regions=reg)
+    a = build_track(sp, ids, SegmentIndex(extra), '1', L, masked_regions=reg,
+                    mask_rule='midpoint')
+    b = build_track(sp, ids, SegmentIndex(tab), '1', L, masked_regions=reg,
+                    mask_rule='midpoint')
     assert a.J == b.J and (a.codes == b.codes).all()
     c = build_track(sp, ids, SegmentIndex(extra), '1', L, masked_regions=reg,
-                    mask_midpoint=False)
+                    mask_rule='clip')
     assert c.J > b.J or (c.codes != b.codes).any()
     assert not ((c.lo > 60.0) & (c.lo < 63.0)).any()
     # clip, then drop the pieces a region cut off shorter than 3 cM: the long call keeps its
     # outside parts, the artifact's 1 cM piece goes
     d = build_track(sp, ids, SegmentIndex(extra), '1', L, masked_regions=reg,
-                    mask_midpoint=False, mask_min_piece_cm=3.0)
+                    mask_rule='piece', mask_min_piece_cm=3.0)
     long_only = {k: v[:-1] for k, v in extra.items()}
     e = build_track(sp, ids, SegmentIndex(long_only), '1', L, masked_regions=reg,
-                    mask_midpoint=False)
+                    mask_rule='clip')
     assert d.J == e.J and (d.codes == e.codes).all() and np.allclose(d.start, e.start)
+
+
+def test_piece_rule_default():
+    """The piece rule is the default (D-0164): with a mask and no minimum, `build_track` raises
+    (no silent threshold); with one it is the explicit piece rule; a minimum under another rule
+    is refused.  `trace_pedigree` takes the minimum from the soft model (`SoftModel.min_cm`),
+    and the strict chain needs it given."""
+    from falconer.fam_impute.transmission import trace_pedigree, SexMaps
+    spec, pts, ids = _setup()
+    sp = spec.sp
+    tab = tc.segments_from_path(sp, ids, pts, L, phased=False)
+    reg = [(60.0, 63.0)]
+    extra = {k: list(v) for k, v in tab.items()}
+    for s0, e0 in ((50.0, 73.0), (61.0, 64.0)):
+        for k_, v in zip(('id1', 'hap1', 'id2', 'hap2', 'chrom', 'start_cm', 'end_cm',
+                          'ibd_type'), (ids[0], -1, ids[1], -1, '1', s0, e0, 1)):
+            extra[k_].append(v)
+    extra = {k: np.array(v) for k, v in extra.items()}
+    seg = SegmentIndex(extra)
+    try:
+        build_track(sp, ids, seg, '1', L, masked_regions=reg)
+        raise AssertionError('piece rule without a minimum must raise')
+    except ValueError as e:
+        assert 'mask_min_piece_cm' in str(e)
+    d = build_track(sp, ids, seg, '1', L, masked_regions=reg, mask_min_piece_cm=3.0)
+    p = build_track(sp, ids, seg, '1', L, masked_regions=reg, mask_rule='piece',
+                    mask_min_piece_cm=3.0)
+    assert d.J == p.J and (d.codes == p.codes).all() and np.allclose(d.start, p.start)
+    # no mask: no minimum needed
+    build_track(sp, ids, seg, '1', L)
+    assert tc.raises(ValueError, build_track, sp, ids, seg, '1', L, masked_regions=reg,
+                     mask_rule='midpoint', mask_min_piece_cm=3.0)
+    assert tc.raises(ValueError, build_track, sp, ids, seg, '1', L, masked_regions=reg,
+                     mask_rule='middle')
+    # trace_pedigree: ids of the compile's input nodes
+    cp = spec.sp.cp
+    gid = ['x%d' % v for v in range(int(np.max(cp.nodes)) + 1)]
+    for j, v in enumerate(cp.observed.tolist()):
+        gid[int(cp.nodes[v])] = ids[j]
+    maps = SexMaps.uniform({'1': L}, 1.0)
+    try:
+        trace_pedigree(cp, gid, seg, maps, 'unphased', opts=ChainOptions(prune=0.0),
+                       masked_regions=reg)
+        raise AssertionError('strict chain under the piece rule needs a minimum')
+    except ValueError as e:
+        assert 'mask_min_piece_cm' in str(e)
+    ct = trace_pedigree(cp, gid, seg, maps, 'unphased', opts=ChainOptions(prune=0.0),
+                        masked_regions=reg, mask_min_piece_cm=3.0)['1']
+    assert ct.status == 'ok' and ct.diagnostics['mask_rule'] == 'piece'
+    assert ct.diagnostics['mask_min_piece_cm'] == 3.0
+    so = ChainOptions(prune=0.0, knot_cm=20.0, soft=SoftModel(min_cm=2.5))
+    ct = trace_pedigree(cp, gid, seg, maps, 'unphased', opts=so, masked_regions=reg)['1']
+    assert ct.status == 'ok', ct.reason
+    assert ct.diagnostics['mask_min_piece_cm'] == 2.5
 
 
 def test_strict_against_brute_force():
@@ -242,15 +304,15 @@ def test_artifact_region():
     d = r_bad.diagnostics
     assert d['restarts'] + len(d['skipped']) > 0
     r_mask = run_chain(spec, build_track(sp, ids, SegmentIndex(bad), '1', L,
-                                         masked_regions=art), o)
+                                         masked_regions=art, mask_rule='midpoint'), o)
     r_clean = run_chain(spec, build_track(sp, ids, SegmentIndex(tab), '1', L,
-                                          masked_regions=art), o)
+                                          masked_regions=art, mask_rule='midpoint'), o)
     dm = r_mask.diagnostics
     assert dm['restarts'] == 0 and not dm['skipped']
     # artifacts reaching past the edges: only the pieces outside are dropped, not the region
     spill = _artifacts(tab, ids, np.random.default_rng(2), art, per_pair=6, spill=0.4)
     r_sp = run_chain(spec, build_track(sp, ids, SegmentIndex(spill), '1', L,
-                                       masked_regions=art, mask_midpoint=False), o)
+                                       masked_regions=art, mask_rule='clip'), o)
     for a, b in r_sp.diagnostics['skipped']:
         assert not any(a < hi and b > lo for lo, hi in art), (a, b)
         assert b - a <= 0.4 + 1e-9
@@ -262,10 +324,10 @@ def test_artifact_region():
     centered = np.r_[np.ones(n0, bool), RegionMask({'1': art}).contains('1', mid[n0:])]
     cen = {k: v[centered] for k, v in spill.items()}
     r_mid = run_chain(spec, build_track(sp, ids, SegmentIndex(cen), '1', L,
-                                        masked_regions=art), o)
+                                        masked_regions=art, mask_rule='midpoint'), o)
     assert not r_mid.diagnostics['skipped'] and abs(r_mid.log_z - r_clean.log_z) < 1e-9
     r_all = run_chain(spec, build_track(sp, ids, SegmentIndex(spill), '1', L,
-                                        masked_regions=art), o)
+                                        masked_regions=art, mask_rule='midpoint'), o)
     assert r_all.diagnostics['skipped_cm'] <= r_sp.diagnostics['skipped_cm'] + 1e-12
     assert abs(r_mask.log_z - r_clean.log_z) < 1e-9
     e, n = _same_sites(r_mask, r_clean, sp)
@@ -398,10 +460,40 @@ def test_read_region_mask():
         t = dict(chrom=np.array(['9', '9', '1', '1']), start_bp=np.array([300, 600, 0, 120]),
                  end_bp=np.array([600, 900, 50, 150]), start_cm=np.array([60., 64., 0., 1.6]),
                  end_cm=np.array([65., 70., 0.5, 1.9]), id1=np.array(['a'] * 4))
-        kept, n = mask_calls(t, m4)
+        kept, n = mask_calls(t, m4, rule='midpoint')
         assert n == 2 and kept['start_bp'].tolist() == [600, 0] and kept['id1'].size == 2
-        kept, n = mask_calls({k: v for k, v in t.items() if 'bp' not in k}, m4)
+        kept, n = mask_calls({k: v for k, v in t.items() if 'bp' not in k}, m4,
+                             rule='midpoint')
         assert n == 1                                   # cM midpoints: only the chr1 call
+        # the piece rule (default) needs the call threshold
+        assert tc.raises(ValueError, mask_calls, t, m4)
+        assert m4.regions('9') == [(400, 680, 64.3, 64.3)]
+        # clip: the chr9 calls cut at the map gap (no genetic length: the cM ends are the
+        # gap's), the chr1 call inside its region gone, the other one untouched
+        kept, n = mask_calls(t, m4, rule='clip')
+        assert n == 1 and kept['id1'].size == 3
+        assert kept['start_bp'].tolist() == [300, 680, 0]
+        assert kept['end_bp'].tolist() == [400, 900, 50]
+        assert np.allclose(kept['start_cm'], [60.0, 64.3, 0.0])
+        assert np.allclose(kept['end_cm'], [64.3, 70.0, 0.5])
+        # piece at 4 cM: the 4.3 cM and 5.7 cM pieces stay (an uncut call is kept whatever its
+        # length); at 5 cM the 4.3 cM piece goes
+        kept, n = mask_calls(t, m4, rule='piece', min_piece_cm=4.0)
+        assert n == 1 and kept['start_bp'].tolist() == [300, 680, 0]
+        kept, n = mask_calls(t, m4, min_piece_cm=5.0)
+        assert n == 2 and kept['start_bp'].tolist() == [680, 0]
+        # a call spanning the gap: two pieces, both kept, or none when both are short
+        t2 = dict(chrom=np.array(['9']), start_bp=np.array([100]), end_bp=np.array([1000]),
+                  start_cm=np.array([58.0]), end_cm=np.array([71.0]), id1=np.array(['a']))
+        kept, n = mask_calls(t2, m4, min_piece_cm=4.0)
+        assert n == 0 and kept['start_bp'].tolist() == [100, 680]
+        assert kept['end_cm'].tolist() == [64.3, 71.0]
+        kept, n = mask_calls(t2, m4, min_piece_cm=7.0)
+        assert n == 1 and kept['id1'].size == 0
+        # without bp: the cM spans (the gap is invisible)
+        kept, n = mask_calls({k: v for k, v in t.items() if 'bp' not in k}, m4,
+                             min_piece_cm=4.0)
+        assert n == 1 and kept['id1'].size == 3
         p3 = os.path.join(d, 'm3.tsv')
         with open(p3, 'w') as f:
             f.write('cm_start\tcm_end\tchrom\tbp_start\tbp_end\n1.5\t2.5\t1\t100\t200\n')

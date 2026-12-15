@@ -57,7 +57,7 @@ import numpy as np
 from ._compile import compile_pedigree
 from ._window import couple_window
 from ._states import StateSpace, LimitExceeded
-from ._track import build_track, people_with_segments, unconstrained_mask
+from ._track import build_track, check_mask_rule, people_with_segments, unconstrained_mask
 from ._chain import (ChainSpec, ChainOptions, run_chain, prepare_track, two_state_posterior,
                      ChainError)
 
@@ -300,7 +300,7 @@ def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unorient
 
 def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constant_prior=None,
                    opts=None, tol_cm=0.0, kmax=2, edge_cm=1e-3, unconstrained=None,
-                   masked_regions=None, mask_midpoint=True, mask_min_piece_cm=0.0,
+                   masked_regions=None, mask_rule='piece', mask_min_piece_cm=None,
                    min_weight=1e-9, configs=True, lazy=False, config_links=False,
                    lumped=False, called=None):
     """Stage B on a compiled pedigree, per chromosome: {chrom: ChromTrace}.  No couple is
@@ -337,8 +337,15 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                `J3_soft_evidence_design.md` section 11): the same mask as the caller's
                pipeline.  A chromosome masked wholly is 'failed'.  The masked spans are in the
                diagnostics ('masked_regions'); the readout flags SNPs inside them
-    mask_midpoint  drop segments whose midpoint lies in a masked region (`build_track`)
-    mask_min_piece_cm  drop pieces a masked region cut off shorter than this (`build_track`)
+    mask_rule  the rule for calls that reach into a masked region (`build_track`, D-0164):
+               'piece' (default: clip, drop pieces a region cut off shorter than the call
+               threshold), 'midpoint' or 'clip'
+    mask_min_piece_cm  the piece rule's minimum, the call threshold of the segments (cM).
+               Default None: the soft model's `min_cm` (`opts.soft`, the caller's minimum
+               length) when the chain runs with soft evidence; the strict chain has no
+               threshold of its own, so with `masked_regions` under the piece rule it must be
+               given (ValueError).  The rule and minimum used are in the diagnostics
+               ('mask_rule', 'mask_min_piece_cm')
     min_weight configurations below it are left out of the map (mass in the diagnostics)
     lazy       links (TM-2c) only where the observation needs them, dormant values lumped
                with off (`StateSpace`); default False, the exact link model
@@ -367,13 +374,20 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         np.zeros(0, bool)
     free = unconstrained_mask(sp0, ids_obs, unconstrained) | by_calls
     uncalled = [x for x, u in zip(ids_obs, unc_obs.tolist()) if u]
+    if (masked_regions is not None and mask_rule == 'piece' and mask_min_piece_cm is None
+            and opts.soft is not None):
+        mask_min_piece_cm = float(opts.soft.min_cm)
+    mask_min_piece_cm = check_mask_rule(mask_rule, mask_min_piece_cm, masked_regions is not None)
     base = dict(B=int(cp.B), uncalled=len(uncalled), pairs_uncalled=int(by_calls.sum()))
+    if masked_regions is not None:
+        base.update(mask_rule=mask_rule, mask_min_piece_cm=mask_min_piece_cm)
     out = {}
     for ch in (maps.chroms if chroms is None else [str(c) for c in chroms]):
         t0 = time.time()
         L = maps.length(ch)
         shares = people_with_segments(sp0, ids_obs, segments, ch, masked_regions, L,
-                                      mask_midpoint, unconstrained=free)
+                                      mask_rule=mask_rule, mask_min_piece_cm=mask_min_piece_cm,
+                                      unconstrained=free)
         fixed, own = {}, []
         for j, v in enumerate(cp.observed.tolist()):
             b = cp.label_bit.get(v)
@@ -394,7 +408,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         try:
             tr = build_track(sp, ids_obs, segments, ch, L, tol_cm=tol_cm, kmax=kmax,
                              edge_cm=edge_cm, unconstrained=free,
-                             masked_regions=masked_regions, mask_midpoint=mask_midpoint,
+                             masked_regions=masked_regions, mask_rule=mask_rule,
                              mask_min_piece_cm=mask_min_piece_cm)
             prep = prepare_track(spec, tr, opts)
             try:
@@ -602,7 +616,9 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
                     a window, and latent there, become targets of its compile (their alleles
                     are named in the configurations; the chain itself does not change)
     other keywords: `trace_window` / `trace_pedigree` (unoriented, orientation_prior, opts,
-    tol_cm, kmax, edge_cm, masked_regions, min_weight, configs)"""
+    tol_cm, kmax, edge_cm, masked_regions, mask_rule, mask_min_piece_cm, min_weight,
+    configs).  With `masked_regions` the piece rule (the default, D-0164) needs the call
+    threshold: `mask_min_piece_cm`, or a soft model in `opts`"""
     if fallback_scope not in ('chromosome', 'couple'):
         raise ValueError("fallback_scope must be 'chromosome' or 'couple'")
     if ids is None:

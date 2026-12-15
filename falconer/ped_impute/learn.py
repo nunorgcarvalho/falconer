@@ -48,7 +48,13 @@ with a stated pseudo-count, and never touching a value the user set:
 Provenance of every value: 'default', 'learned (n)' with n the effective number of pairs
 behind it, or 'user'.
 
-Public names: SampleParams, LEARNABLE, fit.
+**The caller model** (`library` module notes; D-0108, D-0109) is not learned by this EM: it is
+fitted once on pairs whose relationship is certain (`fit_caller`: maximum likelihood over the
+library's densities of the pairs' known types, standard errors from the observed information)
+and passed to `pairs.infer_pairs` as user nuisance values, held fixed.  Fitting it inside the
+EM would let the posteriors it shapes choose its values (circular, D-0109).
+
+Public names: SampleParams, LEARNABLE, fit, CallerFit, fit_caller, CALLER_FIT_DEFAULT.
 """
 import math
 from dataclasses import dataclass, field, replace
@@ -60,7 +66,7 @@ from . import ages as A
 from . import priors as P
 from . import types as T
 
-__all__ = ['SampleParams', 'LEARNABLE', 'fit']
+__all__ = ['SampleParams', 'LEARNABLE', 'fit', 'CallerFit', 'fit_caller', 'CALLER_FIT_DEFAULT']
 
 # nuisance parameters learned per library: name -> (transform, prior sd on that scale, bounds)
 LEARNABLE = {
@@ -490,3 +496,195 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
     lp = _normalize(_log_prior(sp, codes, S0))
     post = np.exp(_normalize(L + lp))
     return sp, post, L, lp, history
+
+
+# ---- the caller model, fitted on certain pairs ---------------------------------------------------
+
+# fitted parameter -> (transform, start, bounds on the natural scale)
+_CALLER_SPEC = {'caller_gap_rate': ('log', 0.5, (1e-4, 20.0)),
+                'caller_gap_cm': ('log', 3.0, (0.01, 50.0)),
+                'caller_trunc_cm': ('log', 1.0, (1e-3, 30.0)),
+                'caller_ibd2_loss': ('logit', 0.05, (1e-5, 0.9)),
+                'caller_count_od': ('log', 0.5, (1e-4, 50.0)),
+                'caller_shape': ('log', 1.0, (0.05, 200.0)),
+                'ibd2_zero_sd': ('log', 0.002, (5e-4, 0.05))}
+#: What `fit_caller` fits by default: the six caller parameters and IBD2's scale at zero.
+CALLER_FIT_DEFAULT = ('caller_gap_rate', 'caller_gap_cm', 'caller_trunc_cm', 'caller_ibd2_loss',
+                      'caller_count_od', 'caller_shape', 'ibd2_zero_sd')
+
+
+@dataclass
+class CallerFit:
+    """The caller model fitted on certain pairs (`fit_caller`).
+
+    values      {name: estimate} of every fitted parameter
+    se          {name: standard error} from the inverse observed information (NaN where the
+                estimate sits on a bound or the information is singular)
+    cov         (p, p) covariance of the estimates, in the order of `names`
+    names       the fitted parameters, in order
+    fixed       {name: value} of the nuisance values held at their given values
+    loglik      the maximized log likelihood (over the kept pairs)
+    n           {code: pairs kept}; n_trimmed {code: pairs left out as outliers}
+    converged   the optimizer's flag; message its message
+    """
+    values: dict
+    se: dict
+    cov: np.ndarray
+    names: tuple
+    fixed: dict
+    loglik: float
+    n: dict
+    n_trimmed: dict
+    converged: bool
+    message: str = ''
+
+    def caller(self):
+        """{name: value} of the caller parameters only, for `pairs.infer_pairs(params=
+        {'nuisance': ...})` (IBD2's scale at zero is left to the EM)."""
+        from .library import CALLER_PARAMS
+        out = {k: float(self.values[k]) for k in CALLER_PARAMS if k in self.values}
+        out.update({k: float(v) for k, v in self.fixed.items() if k in CALLER_PARAMS})
+        return out
+
+    def nuisance(self):
+        """{name: value} of every fitted or fixed library nuisance value of the fit: the caller
+        parameters and IBD2's scale at zero, to hold fixed in `pairs.infer_pairs(params=
+        {'nuisance': ...})` (D-0109; it also spares the EM the 1-D searches over the mixture
+        density, the costly part of layer 1 under the caller model)."""
+        out = {k: float(v) for k, v in self.fixed.items()}
+        out.update({k: float(v) for k, v in self.values.items()})
+        return out
+
+    def to_dict(self):
+        return {'values': {k: float(v) for k, v in self.values.items()},
+                'se': {k: float(v) for k, v in self.se.items()},
+                'cov': np.asarray(self.cov, float).tolist(), 'names': list(self.names),
+                'fixed': {k: float(v) for k, v in self.fixed.items()},
+                'loglik': float(self.loglik), 'n': dict(self.n),
+                'n_trimmed': dict(self.n_trimmed), 'converged': bool(self.converged),
+                'message': str(self.message)}
+
+
+def _to_z(name, x):
+    kind, _, (lo, hi) = _CALLER_SPEC[name]
+    x = min(max(float(x), lo), hi)
+    return math.log(x) if kind == 'log' else math.log(x / (1.0 - x))
+
+
+def _from_z(name, z):
+    kind = _CALLER_SPEC[name][0]
+    return math.exp(z) if kind == 'log' else 1.0 / (1.0 + math.exp(-z))
+
+
+def fit_caller(lib, data, codes, *, fit=CALLER_FIT_DEFAULT, start=None, nuisance=None,
+               trim=0.01, maxiter=500):
+    """Fit the caller model of a `segments` library on pairs of known type (D-0109).
+
+    lib       library.Library ('segments' profile)
+    data      {stat: (n,) array} of the pairs' statistics (ibd1, ibd2, n_seg_merged)
+    codes     (n,) the type of each pair (a code or label: 'PO'/'u1v0a1', 'FS'/'u1v1a2',
+              'MZ', any type the library has)
+    fit       the parameters to fit (default `CALLER_FIT_DEFAULT`); the others keep their
+              values in `nuisance` (or the library's defaults)
+    start     {name: start value} (default a generic start)
+    trim      within each type, leave out this fraction of pairs with the lowest log
+              likelihood under a first fit and fit again (pairs whose label is wrong, or whose
+              genome is unusual, would otherwise pull the estimates); 0 for none
+    Returns `CallerFit`.  Maximum likelihood over the library's densities of the pairs' types,
+    with the parameters on log (logit for `caller_ibd2_loss`) scales and bounds; standard
+    errors from the numerical Hessian of the log likelihood on the natural scale.
+    """
+    from scipy import optimize as opt
+    names = tuple(fit)
+    for k in names:
+        if k not in _CALLER_SPEC:
+            raise KeyError('cannot fit %r (fittable: %s)' % (k, sorted(_CALLER_SPEC)))
+        if k not in lib.nuisance:
+            raise KeyError('library %s has no nuisance parameter %r' % (lib.name, k))
+    codes = np.asarray([str(c) for c in codes])
+    base = lib._nuis(nuisance)
+    fixed = {k: base[k] for k in lib.nuisance if k not in names}
+    st0 = {k: _CALLER_SPEC[k][1] for k in names}
+    st0.update({k: base[k] for k in names if base.get(k)})
+    if start:
+        st0.update({k: v for k, v in start.items() if k in names})
+    data = {k: np.asarray(v, float) for k, v in data.items()}
+    groups = {}
+    for c in np.unique(codes):
+        groups[c] = np.flatnonzero(codes == c)
+
+    def nu_of(vals):
+        nu = dict(fixed)
+        nu.update(vals)
+        return nu
+
+    def ll_rows(vals, keep):
+        out = {}
+        nu = nu_of(vals)
+        for c, rows in groups.items():
+            r = rows[keep[rows]]
+            if r.size:
+                sub = {k: v[r] for k, v in data.items()}
+                out[c] = (r, lib.loglik(sub, [c], nu)[:, 0])
+        return out
+
+    def negll(z, keep):
+        vals = {k: _from_z(k, zz) for k, zz in zip(names, z)}
+        tot = 0.0
+        for _, v in ll_rows(vals, keep).values():
+            tot += float(np.sum(np.where(np.isfinite(v), v, -1e6)))
+        return -tot
+
+    bounds = [(_to_z(k, _CALLER_SPEC[k][2][0]), _to_z(k, _CALLER_SPEC[k][2][1])) for k in names]
+    z0 = np.array([_to_z(k, st0[k]) for k in names])
+    keep = np.ones(codes.size, dtype=bool)
+    r = opt.minimize(negll, z0, args=(keep,), method='L-BFGS-B', bounds=bounds,
+                     options={'maxiter': maxiter})
+    n_trim = {c: 0 for c in groups}
+    if trim and trim > 0:
+        vals = {k: _from_z(k, zz) for k, zz in zip(names, r.x)}
+        for c, (rows, v) in ll_rows(vals, keep).items():
+            k_out = int(math.floor(trim * rows.size))
+            if k_out:
+                worst = rows[np.argsort(v, kind='stable')[:k_out]]
+                keep[worst] = False
+                n_trim[c] = k_out
+        r = opt.minimize(negll, r.x, args=(keep,), method='L-BFGS-B', bounds=bounds,
+                         options={'maxiter': maxiter})
+    est = {k: _from_z(k, zz) for k, zz in zip(names, r.x)}
+    # observed information on the natural scale
+    x0 = np.array([est[k] for k in names])
+
+    def f_nat(x):
+        return negll(np.array([_to_z(k, xx) for k, xx in zip(names, x)]), keep)
+
+    p = x0.size
+    h = np.maximum(np.abs(x0) * 1e-3, 1e-7)
+    H = np.zeros((p, p))
+    f0 = f_nat(x0)
+    for i in range(p):
+        for j in range(i, p):
+            if i == j:
+                e = np.zeros(p)
+                e[i] = h[i]
+                H[i, i] = (f_nat(x0 + e) - 2 * f0 + f_nat(x0 - e)) / h[i] ** 2
+            else:
+                ei, ej = np.zeros(p), np.zeros(p)
+                ei[i], ej[j] = h[i], h[j]
+                H[i, j] = H[j, i] = (f_nat(x0 + ei + ej) - f_nat(x0 + ei - ej)
+                                     - f_nat(x0 - ei + ej) + f_nat(x0 - ei - ej)) / (4 * h[i] * h[j])
+    try:
+        cov = np.linalg.inv(H)
+        if not np.all(np.isfinite(cov)) or np.any(np.diag(cov) <= 0):
+            raise np.linalg.LinAlgError
+    except np.linalg.LinAlgError:
+        cov = np.full((p, p), np.nan)
+    se = {}
+    for q, k in enumerate(names):
+        lo, hi = _CALLER_SPEC[k][2]
+        on_bound = est[k] <= lo * (1 + 1e-6) or est[k] >= hi * (1 - 1e-6)
+        se[k] = float('nan') if on_bound else float(math.sqrt(cov[q, q])) \
+            if np.isfinite(cov[q, q]) and cov[q, q] > 0 else float('nan')
+    return CallerFit(values=est, se=se, cov=cov, names=names, fixed=fixed, loglik=-float(r.fun),
+                     n={c: int(keep[rows].sum()) for c, rows in groups.items()},
+                     n_trimmed=n_trim, converged=bool(r.success), message=str(r.message))

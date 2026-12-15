@@ -29,8 +29,17 @@ optionally switch errors at a rate per cM, which split the segments they fall in
 pair's sharing that lies on one haplotype of a person, chromosome by chromosome, for each
 member of the pair.
 
+The crude adapter (`CRUDE_ADAPTER`, a stopgap for real callers).  The likelihood library is
+fitted on exact segments; on real hap-IBD calls parent-offspring pairs cover about 0.95 of the
+genome in about twice the true number of regions (gaps after phase switches, truncated ends).
+`summarize_pairs(table, genome_cm, **CRUDE_ADAPTER)` merges gaps under 5 cM and divides by
+0.95 of the genome, which brings the statistics of close relatives back toward the library's.
+It is a blunt correction (it inflates every pair's sharing alike and merges true gaps of
+distant relatives); the caller model of `library` (fitted with `learn.fit_caller`) is the
+proper one.
+
 Public names: SegmentIndex, PairSegments, union, intersect, subtract, length, summarize_pairs,
-randomize_phase, HapScores, hap_scores.
+randomize_phase, HapScores, hap_scores, CRUDE_ADAPTER.
 """
 from collections import namedtuple
 from dataclasses import dataclass
@@ -38,7 +47,10 @@ from dataclasses import dataclass
 import numpy as np
 
 __all__ = ['SegmentIndex', 'PairSegments', 'union', 'intersect', 'subtract', 'length',
-           'summarize_pairs', 'randomize_phase', 'HapScores', 'hap_scores']
+           'summarize_pairs', 'randomize_phase', 'HapScores', 'hap_scores', 'CRUDE_ADAPTER']
+
+#: The crude adapter for real calls (module notes): `summarize_pairs(..., **CRUDE_ADAPTER)`.
+CRUDE_ADAPTER = {'merge_gap_cm': 5.0, 'genome_scale': 0.95}
 
 
 # ---- interval sets -----------------------------------------------------------------------------
@@ -238,14 +250,18 @@ class SegmentIndex:
 
 # ---- pair summaries ----------------------------------------------------------------------------
 
-def summarize_pairs(table, genome_cm, *, merge_gap_cm=1.0, min_cm=None, profile='segments'):
+def summarize_pairs(table, genome_cm, *, merge_gap_cm=1.0, min_cm=None, profile='segments',
+                    genome_scale=1.0):
     """The `segments` profile's pair statistics from a `segments` table: per pair with a
-    segment, `ibd1` and `ibd2` (fractions of `genome_cm`) and `n_seg_merged` (IBD regions of
-    either state after merging gaps under `merge_gap_cm`), as popstatgensim's
-    `pair_ibd_summary`.  IBD2 is where two haplotype segments of the pair overlap on different
+    segment, `ibd1` and `ibd2` (fractions of `genome_scale` times `genome_cm`) and
+    `n_seg_merged` (IBD regions of either state after merging gaps under `merge_gap_cm`), as
+    popstatgensim's `pair_ibd_summary`.  `genome_scale` other than 1 and a wider
+    `merge_gap_cm` are the crude adapter (`CRUDE_ADAPTER`, module notes); with a scaled
+    genome, IBD1 + IBD2 is capped at 1.  IBD2 is where two haplotype segments of the pair overlap on different
     haplotypes of both people (phased), or where segments with `ibd_type` 2 lie (unphased).
     Returns a `pair_summary` table (dict of arrays, canonical pairs) with `profile` filled."""
     idx = SegmentIndex(table, min_cm=min_cm)
+    genome_cm = float(genome_cm) * float(genome_scale)
     out = {'id1': [], 'id2': [], 'ibd1': [], 'ibd2': [], 'n_seg_merged': []}
     keys, first = np.unique(idx._key, return_index=True)
     ends = np.r_[first[1:], idx._key.size]
@@ -283,6 +299,9 @@ def summarize_pairs(table, genome_cm, *, merge_gap_cm=1.0, min_cm=None, profile=
         out['ibd2'].append(l2 / genome_cm)
         out['n_seg_merged'].append(nm)
     t = {k: np.array(v) for k, v in out.items()}
+    if genome_scale != 1.0 and t['ibd1'].size:     # the scaled genome can exceed 1: cap
+        t['ibd2'] = np.minimum(t['ibd2'].astype(float), 1.0)
+        t['ibd1'] = np.minimum(t['ibd1'].astype(float), 1.0 - t['ibd2'])
     t['id1'] = t['id1'].astype(str)
     t['id2'] = t['id2'].astype(str)
     t['n_seg_merged'] = t['n_seg_merged'].astype(np.int64)

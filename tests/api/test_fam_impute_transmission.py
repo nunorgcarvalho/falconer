@@ -431,6 +431,29 @@ def test_masked_regions_piece_rule():
         raise AssertionError('the piece rule without a soft model needs mask_min_piece_cm')
 
 
+def test_kinship_tilt():
+    """The kinship tilt (TM-4b) of relatives outside the window: at degree cap 1 the aunt and the
+    grandmother are not traced; with the tilt they enter the readout, the values move toward the
+    truth, and its quantities are in the diagnostics."""
+    s = sim('relatives')
+    seg = s.segments()
+    base = 'transmission:switch_per_cm=0,degree=1,fallback_degree=none'
+    off = s.run(base, ibd=seg, phased=s.phased)
+    on = s.run(base + ',tilt=true', ibd=seg, phased=s.phased)
+    d = on.diagnostics['transmission']['tilt']
+    assert d['on'] and d['kappa'] == 1.0
+    assert sum(d['couples']['n_relatives']) > 0
+    assert on.transmission['tilts'][0]
+    assert np.isfinite(on.par_sum).all()
+    assert np.abs(on.par_sum - off.par_sum).max() > 1e-3
+    cp = s.fam.parents_of(on.individuals)
+    true = s.hap[s.mother[cp.node]].sum(-1) + s.hap[s.father[cp.node]].sum(-1)
+    e_on = np.mean((on.par_sum - true) ** 2)
+    e_off = np.mean((off.par_sum - true) ** 2)
+    assert e_on < e_off, (e_on, e_off)
+    assert off.diagnostics['transmission']['tilt']['on'] is False
+
+
 if __name__ == '__main__':
     for name, fn in sorted(globals().items()):
         if name.startswith('test_') and callable(fn):

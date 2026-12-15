@@ -43,8 +43,14 @@ Parameters (`transmission:degree=3,labels=unphased,error=0`; objects through
                 windows imputed too (`result.nodes`, a `NodeImputeResult`)
   pcov          each target's posterior variance in the result's `pcov` (default True; the
                 SNP average of the per-cell variance, on snipar's scale)
-  tilt          the kinship tilt of untraced relatives (TM-4b, `transmission._tilt`); default
-                False (the default is a question for the user after TM-5)
+  tilt          the kinship tilt of the relatives the chain does not trace (TM-4b,
+                `transmission._tilt`): per couple and window cap, the genotyped relatives of the
+                couple's pedigree component outside the window (`tier3_relatives`, at most
+                `tilt_max_relatives`, default 200, the closest kept), conditioned on the
+                window's genotyped people, multiplied into the readout of traced SNPs.  Default
+                False (the default is the user's to set after TM-5); the fallback readouts keep
+                their own prior; pooled frequencies only
+  tilt_kappa    its tempering (default `KAPPA_TILT`, provisional)
   mask_rule, mask_min_piece_cm  how calls reaching into `masked_regions` are treated
                 (D-0164: 'piece' by default, its threshold from `opts.soft.min_cm` unless given;
                 'midpoint', 'clip'); clip the call table with `mask_calls` before building it
@@ -195,6 +201,7 @@ class Transmission(Method):
               'site_error': (float, 0.0), 'min_weight': (float, 1e-9),
               'per_allele': (_per_allele, False), 'origin': (_bool, False),
               'nodes': (_nodes, None), 'pcov': (_bool, True), 'tilt': (_bool, False),
+              'tilt_kappa': (float, None), 'tilt_max_relatives': (_opt_int, 200),
               'segment_ids': (_choice('rows', 'labels'), 'rows'),
               'maps': (_obj, None), 'segments': (_obj, None), 'called': (_obj, None),
               'opts': (_obj, None), 'masked_regions': (_obj, None),
@@ -227,12 +234,6 @@ class Transmission(Method):
         if probands.size and ctx.ibd is None and opt['segments'] is None:
             raise ValueError('transmission needs IBD segments: ibd= (a SegmentIndex or a table '
                              'in cM)')
-        if opt['tilt']:
-            try:
-                from ..transmission import _tilt  # noqa: F401
-            except ImportError as e:
-                raise NotImplementedError('transmission:tilt=true needs the kinship tilt '
-                                          '(TM-4b, transmission._tilt), not built yet') from e
         pp = fam.parents_of(probands)
         cpl = fam.couples()
         ucouple, target = np.unique(pp.couple, return_inverse=True)
@@ -333,6 +334,41 @@ class Transmission(Method):
                 rec['n_sites'].append(0 if r.pos is None else int(r.pos.size))
                 rec['seconds'].append(float(r.seconds))
         st.traces, st.wins = traces, wins
+        # the kinship tilt of the relatives the chain does not trace (TM-4b), one per couple
+        # and window cap used by a traced chromosome
+        st.tilts = [dict() for _ in traces]
+        tilt_rec = {k: [] for k in ('target', 'couple', 'degree', 'n_relatives',
+                                    'n_conditioned', 'sides', 'r2', 'r2_rel', 'kappa')}
+        st.tilt_kappa = None
+        if opt['tilt']:
+            from ..transmission._tilt import (TiltInput, kinship_tilt, tier3_relatives,
+                                              KAPPA_TILT)
+            st.tilt_kappa = KAPPA_TILT if opt['tilt_kappa'] is None else float(opt['tilt_kappa'])
+            for t, (c, ct) in enumerate(zip(ucouple.tolist(), traces)):
+                M, F = int(cpl.mother[c]), int(cpl.father[c])
+                for d in sorted({int(r.degree) for r in ct.chroms.values() if r.status == 'ok'}):
+                    win = wins[t].get(d)
+                    if win is None:
+                        win = couple_window(fam, c, d)
+                        wins[t][d] = win
+                    wn = np.asarray(win['nodes'], np.int64)
+                    rel = tier3_relatives(fam, c, wn, max_relatives=opt['tilt_max_relatives'])
+                    trc = wn[np.asarray(win['genotyped'], bool)]
+                    inp = TiltInput.from_kinship(fam.kinship, M, F, rel,
+                                                 given=(bool(gen[M]), bool(gen[F])),
+                                                 traced=trc, ids=lambda v: str(ids[int(v)]))
+                    tl = kinship_tilt(inp, kappa=st.tilt_kappa)
+                    tl.relative_nodes = rel
+                    st.tilts[t][d] = tl
+                    tilt_rec['target'].append(t)
+                    tilt_rec['couple'].append(int(c))
+                    tilt_rec['degree'].append(d)
+                    tilt_rec['n_relatives'].append(int(rel.size))
+                    tilt_rec['n_conditioned'].append(int(tl.n_traced))
+                    tilt_rec['sides'].append(tl.sides.tolist())
+                    tilt_rec['r2'].append(np.asarray(tl.r2).tolist())
+                    tilt_rec['r2_rel'].append(np.asarray(tl.r2_rel).tolist())
+                    tilt_rec['kappa'].append(float(tl.kappa))
         st.couples, st.n_targets = ucouple, T
         st.fam_t = np.arange(T, dtype=np.int64)           # `Snipar._pcov_add`'s family map
         st.mother_id = [str(ids[int(cpl.mother[c])]) for c in ucouple.tolist()]
@@ -356,6 +392,9 @@ class Transmission(Method):
             for v in (int(cpl.mother[c]), int(cpl.father[c])):
                 if gen[v]:
                     allg.add(v)
+        for td in st.tilts:
+            for tl in td.values():
+                allg.update(int(v) for v in tl.relative_nodes.tolist())
         gnodes = np.array(sorted(allg), dtype=np.int64)
         rows = np.unique(np.asarray(fam.row[gnodes], dtype=np.int64)) if gnodes.size else \
             np.zeros(0, np.int64)
@@ -414,7 +453,9 @@ class Transmission(Method):
                 'fallback_scope': opt['fallback_scope'], 'lumped': bool(opt['lumped']),
                 'sex_specific_maps': bool(maps.sex_specific),
                 'log_z': [ct.log_z for ct in traces], 'stage_b_seconds': time.time() - t0,
-                'traces': rec, 'cells': st.counts}
+                'traces': rec, 'cells': st.counts,
+                'tilt': {'on': bool(opt['tilt']), 'kappa': st.tilt_kappa,
+                         'max_relatives': opt['tilt_max_relatives'], 'couples': tilt_rec}}
         pcov_sums = None
         if bool(opt['pcov']):
             pcov_sums = {'v': np.zeros(T), 'nan': np.zeros(T, dtype=np.int64), 'n': 0,
@@ -579,6 +620,11 @@ class Transmission(Method):
                     H = np.stack([haps[st.row_of_id[o]] for o in ids_o]) if ids_o else None
                 kwc = dict(kw)
                 kwc['targets'] = [p for p in tg if p in self._targets_in(ct.keys)]
+                tl = st.tilts[t].get(int(ct.degree))
+                if tl is not None and not tl.empty:
+                    gc = (np.stack([G_of(o) for o in tl.cond]) if len(tl.cond)
+                          else np.zeros((0, b)))
+                    kwc['parent_tilt'] = tl.log_factor(gc, f)
                 rd = read_configs(ct.keys or [], W, ids_o, Gw, f, haps=H,
                                   side_post=side_post or None, **kwc)
                 okc = rd.status == 0
@@ -656,6 +702,7 @@ class Transmission(Method):
         loc = np.searchsorted(res.individuals, plan.probands)
         tr = res.transmission if getattr(res, 'transmission', None) is not None else {}
         tr['traces'] = st.traces
+        tr['tilts'] = st.tilts               # per target {window cap: KinshipTilt}, every term
         tr['target_offset'] = int(offset)
         if st.alleles is not None:
             if res.alleles is None:

@@ -74,7 +74,9 @@ model's `min_cm` or `mask_min_piece_cm`; `mask_calls` on the call table first), 
 | `origin` | false | the parent-of-origin table of labeled probands |
 | `nodes` | none | `all` or graph nodes: other latent people of the windows (`NodeImputeResult`) |
 | `pcov` | true | per-target posterior variance (SNP average), which gives `tau2`, `theta`, `theta_perp` |
-| `tilt` | false | the kinship tilt of untraced relatives (TM-4b); not wired until TM-4b lands |
+| `tilt` | false | the kinship tilt of the relatives the chain does not trace (TM-4b; below) |
+| `tilt_kappa` | 1.0 | its tempering (`KAPPA_TILT`, provisional) |
+| `tilt_max_relatives` | 200 | at most this many tilt relatives per couple, the closest kept |
 | `mask_rule`, `mask_min_piece_cm` | `piece`, none | treatment of calls reaching into `masked_regions` (D-0164; `midpoint`, `clip`) |
 | objects | | `maps`, `segments`, `called`, `opts` (`ChainOptions`), `masked_regions`, `unoriented` (couple indices), `pedigrees` (not built) |
 
@@ -109,6 +111,30 @@ cap traced, status, chain (exact or lumped), the limit reached, log $Z_H$, the p
 the dropped configuration mass (`traces`); counts of chromosomes at the fallback cap, on the
 lumped chain and without a map; and per SNP cell where the value came from (`cells`: chain,
 fallback window, nuclear family, NaN, impossible).
+
+## The kinship tilt (TM-4b)
+
+The chain traces the genotyped people of the couple's window (tier 1). With `tilt=true` the other
+genotyped relatives of the couple's pedigree component (tier 3: beyond the degree cap, and not
+descendants of the couple's children) enter stage C through a single-locus Gaussian message on
+the couple's genotypes: their likelihood of $(G_M,G_F)$ given the people the readout already
+conditions on (a genotyped parent and the window's genotyped people), under expected kinship,
+multiplied into every configuration's founder-allele graph (`read_configs(..., parent_tilt=)`).
+Alleles the children reveal stay pinned; the alleles the chain leaves unobserved move away from
+the frequency. With nothing traced it is `snipar_rel`'s relatives-only prior. The source is the
+module docstring of `transmission/_tilt.py`.
+
+- One message per couple and window cap used by a traced chromosome (`tier3_relatives`,
+  `TiltInput.from_kinship` on the pedigree, `kinship_tilt`), built in `prepare`.
+- `tilt_max_relatives` (default 200, as `snipar_rel`'s `max_relatives`) bounds the message's
+  solve in dense cohorts: the relatives with the highest kinship to the couple are kept.
+- SNPs read by a fallback (no map) get no tilt: those readouts keep their own prior.
+- The tilt uses the pooled frequency (no PC mean yet).
+- $\kappa$ = `tilt_kappa`, default `KAPPA_TILT` = 1, provisional: the user sets the default after
+  TM-5's numbers. `diagnostics['transmission']['tilt']` keeps per couple and cap the number of
+  relatives, the conditioning set's size, the tilted sides, $R^2$ with and without the window
+  (`r2`, `r2_rel`) and $\kappa$; `result.transmission['tilts']` holds the `KinshipTilt` objects
+  (weights, covariances, the likelihood precision).
 
 ## Fallbacks
 

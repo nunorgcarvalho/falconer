@@ -42,10 +42,10 @@ default is the user's to set.  `snipar_rel` uses 0.7 (HB-4) because a close rela
 message is sharper than the discrete likelihood.  Tier-3 messages are weak, where the Gaussian
 likelihood is right to first order and a tempering $\kappa$ shrinks the imputed parent's
 covariance with the relatives by about $\kappa$.  Measured (`fam_impute/bench/tm4b_tilt.py`,
-2e5 SNP-replicates, first cousins and their children of each parent): the pooled ratio of the
-imputed to the true regression on tier-3 relatives is 1.02 to 1.05 at $\kappa=1$ and 0.89 to
-0.95 at 0.7 (0.54 to 0.79 without the tilt), with calibration near 1 for both; so 0.7 fails the
-check of 11.6 and 1 is used until the user decides.
+1e6 SNP-replicates, first cousins and their children of each parent): the pooled ratio of the
+imputed to the true regression on tier-3 relatives is 1.00 to 1.03 at $\kappa=1$ and 0.87 to
+0.95 at 0.7 (0.51 to 0.79 without the tilt), with calibration within 1% for both; so 0.7 fails
+the check of 11.6 and 1 is used until the user decides.
 
 **Inputs from pedImpute** (`TiltInput`).  Per couple: the tier-3 relatives and their expected
 kinship with each parent, among themselves, and optionally with the traced people.  Expected

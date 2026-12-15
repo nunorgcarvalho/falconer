@@ -164,7 +164,8 @@ class TiltInput:
 
     @classmethod
     def from_posterior(cls, relatives, posteriors, phi_rel=None, *, given=(None, None),
-                       phi_couple=None):
+                       phi_couple=None, traced=None, phi_traced=None, phi_traced_parents=None,
+                       phi_traced_rel=None, phi_given_rel=None):
         """The moments from per-relative posteriors over relationship and side (pedImpute's).
 
         posteriors  per relative either (phi_mother, phi_father) already averaged, or a list of
@@ -173,7 +174,10 @@ class TiltInput:
                     (keys 'degrees', 'p_mother', 'p_descendant')
         phi_rel     (n, n) expected kinship among the relatives (pedImpute's pair posteriors);
                     None: unrelated to each other (diagonal 1/2)
-        The relatives are taken as independent of the traced people given the parents."""
+        traced, phi_traced, phi_traced_parents, phi_traced_rel, phi_given_rel   as the
+                    fields (pedImpute's pair posteriors between tier-3 and traced people);
+                    without phi_traced_rel the relatives are taken as independent of the
+                    traced people given the parents."""
         n = len(relatives)
         pp = np.zeros((n, 2))
         for i, post in enumerate(posteriors):
@@ -188,15 +192,18 @@ class TiltInput:
         if phi_rel is None:
             phi_rel = 0.5 * np.eye(n)
         return cls(relatives=relatives, phi_parents=pp, phi_rel=phi_rel, phi_couple=phi_couple,
-                   given=given, meta={'source': 'posterior'})
+                   given=given, traced=traced, phi_traced=phi_traced,
+                   phi_traced_parents=phi_traced_parents, phi_traced_rel=phi_traced_rel,
+                   phi_given_rel=phi_given_rel, meta={'source': 'posterior'})
 
 
-def tier3_relatives(fam, couple, window_nodes, degree=None):
+def tier3_relatives(fam, couple, window_nodes, degree=None, max_relatives=None):
     """Tier-3 relatives of couple `couple` (index into `fam.couples()`) on a pedigree: genotyped
     nodes related to a parent (within `degree` of a parent, or the whole component when None)
     that are not in the window (`couple_window(...)['nodes']`), not the couple, and not
     descendants of the couple's children (their kinship with the untransmitted alleles is
-    zero; design 11.6).  Returns sorted node indices."""
+    zero; design 11.6).  max_relatives: keep at most this many, those with the highest
+    kinship to the couple (ties by node).  Returns sorted node indices."""
     cp = fam.couples()
     M, F = int(cp.mother[couple]), int(cp.father[couple])
     gen = np.asarray(fam.genotyped, bool)
@@ -222,7 +229,10 @@ def tier3_relatives(fam, couple, window_nodes, degree=None):
         # l descends from c iff 2 phi(l, c) - phi(l, M) - phi(l, F) > 0
         dev = 2.0 * fam.kinship(np.full(cand.size, c), cand) - phim - phif
         keep &= ~(dev > 1e-9)
-    return np.sort(cand[keep])
+    cand, sc = cand[keep], (phim + phif)[keep]
+    if max_relatives is not None and cand.size > int(max_relatives):
+        cand = cand[np.lexsort((cand, -sc))[:int(max_relatives)]]
+    return np.sort(cand)
 
 
 # ---- the message ------------------------------------------------------------------------------

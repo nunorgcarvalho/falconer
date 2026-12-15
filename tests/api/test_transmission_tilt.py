@@ -194,6 +194,7 @@ def test_children_and_tilt_equal_snipar_rel_linear():
     cp, nodes, ids_obs, keys, W = window_readout_inputs(fam, c, lab, g, 'kids')
     rel = tier3_relatives(fam, c, nodes)
     assert rel.tolist() == [7, 9]
+    assert tier3_relatives(fam, c, nodes, max_relatives=1).tolist() == [7]
     tl = kinship_tilt(TiltInput.from_kinship(fam.kinship, M, F, rel), kappa=0.7)
     cond = [int(x) for x in tl.cond]
     G = np.stack([g[int(x)] for x in ids_obs])
@@ -259,6 +260,15 @@ def test_posterior_inputs():
     assert np.allclose(post.phi_parents, ped.phi_parents)
     a, b_ = kinship_tilt(ped), kinship_tilt(post)
     assert np.allclose(a.W, b_.W) and np.allclose(a.J, b_.J)
+    # traced moments pass through from_posterior as from_kinship
+    mo2, fa2, typed2, (M2, F2) = AUNT_COUSIN
+    fam2 = graph(mo2, fa2, typed2)
+    k2 = TiltInput.from_kinship(fam2.kinship, M2, F2, [5], traced=[3])
+    p2 = TiltInput.from_posterior(['5'], [k2.phi_parents[0]], k2.phi_rel, traced=['3'],
+                                  phi_traced=k2.phi_traced,
+                                  phi_traced_parents=k2.phi_traced_parents,
+                                  phi_traced_rel=k2.phi_traced_rel)
+    assert np.allclose(kinship_tilt(p2).W, kinship_tilt(k2).W)
     mix = TiltInput.from_posterior(['x'], [[(0.25, 0.125, 0.0), (0.75, 0.0, 0.0625)]])
     assert np.allclose(mix.phi_parents[0], [0.25 * 0.125, 0.75 * 0.0625])
     assert np.allclose(kinship_from_degrees({2: 1.0}, 0.5, p_descendant=1.0), 0.0)

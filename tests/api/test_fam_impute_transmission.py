@@ -432,15 +432,16 @@ def test_masked_regions_piece_rule():
 
 
 def test_kinship_tilt():
-    """The kinship tilt (TM-4b) of relatives outside the window, on by default (D-0168): at
-    degree cap 1 the aunt and the grandmother are not traced; with the tilt they enter the
+    """The kinship tilt (TM-4b) of relatives outside the window (off by default until the
+    rare-SNP fix lands, then on: D-0168, `TILT_DEFAULT`): at degree cap 1 the aunt and the grandmother are not traced; with the tilt they enter the
     readout, the values move toward the truth, and its quantities are in the diagnostics."""
     s = sim('relatives')
     seg = s.segments()
     base = 'transmission:switch_per_cm=0,degree=1,fallback_degree=none'
     off = s.run(base + ',tilt=false', ibd=seg, phased=s.phased)
-    on = s.run(base, ibd=seg, phased=s.phased)
-    assert Transmission('transmission').options['tilt'] is True
+    on = s.run(base + ',tilt=true', ibd=seg, phased=s.phased)
+    from falconer.fam_impute.methods.transmission import TILT_DEFAULT
+    assert Transmission('transmission').options['tilt'] is TILT_DEFAULT
     d = on.diagnostics['transmission']['tilt']
     assert d['on'] and d['kappa'] == 1.0
     assert sum(d['couples']['n_relatives']) > 0

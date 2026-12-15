@@ -15,8 +15,9 @@ cM with a genetic map (`ibd=` a segment table or `SegmentIndex`, `chrom=`, `cm=`
 with both parents in the pedigree, at least one of them latent, and a genotyped relative takes
 `transmission` (methods/transmission.py, explainer transmission.md): it is the relatives-based
 method of record, snipar's and snipar_rel's configurations included.  It runs with its own
-defaults: the phased reading of the segments (D-0159), the kinship tilt of the relatives outside
-its window on (D-0168) with tempering kappa 1 (D-0165).  The cascade after it is fallback only:
+defaults: the phased reading of the segments (D-0159), and the kinship tilt of the relatives
+outside its window off for now, on once the rare-SNP fix lands (D-0168; `best:tilt=true` turns
+it on), with tempering kappa 1 (D-0165).  The cascade after it is fallback only:
 
 * **No pedigree or no segments.**  The run lacks IBD, gives snipar's IBD states in bp or
   `ibd='infer'`, has no `cm=`, gives segments without haplotype indices (the phased reading needs
@@ -31,9 +32,9 @@ its window on (D-0168) with tempering kappa 1 (D-0165).  The cascade after it is
   filled per SNP by the next covering method (glaive; snipar_rel when the run's IBD is states),
   and `source` reads 'transmission+glaive' for those probands.
 
-The two transmission options pass through: `best:tilt=false` and `best:tilt_kappa=0.5` set them on
+The two transmission options pass through: `best:tilt=true` and `best:tilt_kappa=0.5` set them on
 the transmission member (`register_cascade(..., passthrough=...)`); their defaults are the
-method's.  They combine with `mean=` (`'best:mean=pop,tilt=false'`).
+method's.  They combine with `mean=` (`'best:mean=pop,tilt=true'`).
 
 **Provenance.**  `result.source` names the method of each proband ('observed',
 'transmission', 'transmission+glaive', 'snipar_rel', 'uaf_pop', ...) and

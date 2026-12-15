@@ -51,8 +51,8 @@ Parameters (`transmission:degree=3,labels=unphased,error=0`; objects through
                 couple's pedigree component outside the window (`tier3_relatives`, at most
                 `tilt_max_relatives`, default 200, the closest kept), conditioned on the
                 window's genotyped people, multiplied into the readout of traced SNPs.  Default
-                True (D-0168); the fallback readouts keep their own prior; pooled frequencies
-                only
+                `TILT_DEFAULT`: off for now, on once the rare-SNP fix lands (D-0168); the
+                fallback readouts keep their own prior; pooled frequencies only
   tilt_kappa    its tempering (default `KAPPA_TILT` = 1, D-0165)
   require_relative  cover only probands with a genotyped relative (default False; `best` sets it,
                 D-0167: a lone child with no genotyped relative goes to uaf_pc / uaf_pop)
@@ -92,6 +92,10 @@ from .._registry import Coverage, Method, register  # noqa: F401
 from .snipar import Snipar, _bool, _ibd_kind
 
 _FALLBACK_MAX_STATES = 200000
+
+# the kinship tilt's default: off until the rare-SNP calibration fix lands, then on (D-0168,
+# task-20261215-020010); flipping it is this one line
+TILT_DEFAULT = False
 _FALLBACK_MAX_STEPS = 5_000_000
 
 
@@ -209,7 +213,7 @@ class Transmission(Method):
               'switch_per_cm': (float, None), 'error': (float, None),
               'site_error': (float, 0.0), 'min_weight': (float, 1e-9),
               'per_allele': (_per_allele, False), 'origin': (_bool, False),
-              'nodes': (_nodes, None), 'pcov': (_bool, True), 'tilt': (_bool, True),
+              'nodes': (_nodes, None), 'pcov': (_bool, True), 'tilt': (_bool, TILT_DEFAULT),
               'require_relative': (_bool, False),
               'tilt_kappa': (float, None), 'tilt_max_relatives': (_opt_int, 200),
               'segment_ids': (_choice('rows', 'labels'), 'rows'),

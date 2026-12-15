@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """falconer.fam_impute `best` runs `transmission` first whenever the run gives a pedigree and
-haplotype IBD segments in cM (decision D-0167), with the tilt on and kappa 1 (D-0168, D-0165).
+haplotype IBD segments in cM (decision D-0167), with kappa 1 (D-0165) and the tilt off by default
+until the rare-SNP fix lands (then on, D-0168; `TILT_DEFAULT`); both settings are checked.
 
 Checks:
   * with segments, `best` returns transmission's result on every proband transmission covers
@@ -74,10 +75,10 @@ def raises(exc, f, *a, **k):
 
 # ---- transmission first --------------------------------------------------------------------
 
-def test_best_is_transmission_first_with_segments():
+def _check_transmission_first(tilt):
     s = mixed()
     seg = s.segments()
-    r = s.run('best', ibd=seg, phased=s.phased, per_parent=True)
+    r = s.run('best:tilt=%s' % tilt, ibd=seg, phased=s.phased, per_parent=True)
     src = r.source.astype(str)
     ind = r.individuals
     lone = np.isin(ind, lone_rows(s))
@@ -86,8 +87,8 @@ def test_best_is_transmission_first_with_segments():
     assert (src[trio] == 'observed').all()
     tm = ~lone & ~trio
     assert tm.any() and (src[tm] == 'transmission').all()
-    # equal to transmission alone (its defaults: tilt on, kappa 1) on the probands it serves
-    one = s.run('transmission', ibd=seg, phased=s.phased, per_parent=True,
+    # equal to transmission alone (kappa 1, the same tilt setting) on the probands it serves
+    one = s.run('transmission:tilt=%s' % tilt, ibd=seg, phased=s.phased, per_parent=True,
                 targets=ind[tm])
     a = np.asarray(r.par_sum, np.float64)[tm]
     b = np.asarray(one.par_sum, np.float64)
@@ -96,7 +97,9 @@ def test_best_is_transmission_first_with_segments():
     assert np.allclose(np.asarray(r.target_mother)[r.target[tm]],
                        np.asarray(one.target_mother)[one.target], atol=1e-6, equal_nan=True)
     d = r.diagnostics['transmission']
-    assert d['tilt']['on'] is True and d['tilt']['kappa'] == 1.0
+    assert d['tilt']['on'] is tilt
+    if tilt:
+        assert d['tilt']['kappa'] == 1.0
     # provenance
     path = r.transmission['path']
     assert path.shape == (ind.size,)
@@ -111,12 +114,29 @@ def test_best_is_transmission_first_with_segments():
     assert 'transmission' not in sk and 'segments in cM' in sk['snipar_rel']
 
 
+def test_best_is_transmission_first_with_segments_tilt_off():
+    _check_transmission_first(False)
+
+
+def test_best_is_transmission_first_with_segments_tilt_on():
+    _check_transmission_first(True)
+
+
+def test_tilt_default_is_one_constant():
+    """The tilt default lives in one constant (off until the rare-SNP fix lands, D-0168), and
+    `best` without the option takes it."""
+    assert Transmission('transmission').options['tilt'] is tmod.TILT_DEFAULT
+    assert fi.resolve('best').methods[1].options['tilt'] is tmod.TILT_DEFAULT
+    with mock.patch.dict(Transmission.params, {'tilt': (tmod._bool, True)}):
+        assert fi.resolve('best').methods[1].options['tilt'] is True
+
+
 def test_pass_through_tilt_and_kappa():
     c = fi.resolve('best:tilt=false,tilt_kappa=0.5')
     t = c.methods[1]
     assert t.key == 'transmission' and t.options['tilt'] is False
     assert t.options['tilt_kappa'] == 0.5 and t.options['require_relative'] is True
-    assert fi.resolve('best').methods[1].options['tilt'] is True
+    assert fi.resolve('best:tilt=true').methods[1].options['tilt'] is True
     pc = fi.resolve('best:mean=pc,tilt=false')
     assert pc.methods[1].key == 'transmission' and pc.methods[1].options['tilt'] is False
     auto = fi.resolve('best:tilt_kappa=0.25')
@@ -127,7 +147,8 @@ def test_pass_through_tilt_and_kappa():
     assert rows['best']['passthrough'] == {'tilt': 'transmission', 'tilt_kappa': 'transmission'}
     # through a run: the diagnostics show the options
     s = mixed()
-    r = s.run('best:tilt_kappa=0.5', ibd=s.segments(), phased=s.phased)
+    r = s.run('best:tilt=true,tilt_kappa=0.5', ibd=s.segments(), phased=s.phased)
+    assert r.diagnostics['transmission']['tilt']['on'] is True
     assert r.diagnostics['transmission']['tilt']['kappa'] == 0.5
     r = s.run('best:tilt=false', ibd=s.segments(), phased=s.phased)
     assert r.diagnostics['transmission']['tilt']['on'] is False

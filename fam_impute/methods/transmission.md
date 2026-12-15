@@ -74,7 +74,7 @@ model's `min_cm` or `mask_min_piece_cm`; `mask_calls` on the call table first), 
 | `origin` | false | the parent-of-origin table of labeled probands |
 | `nodes` | none | `all` or graph nodes: other latent people of the windows (`NodeImputeResult`) |
 | `pcov` | true | per-target posterior variance (SNP average), which gives `tau2`, `theta`, `theta_perp` |
-| `tilt` | true | the kinship tilt of the relatives the chain does not trace (TM-4b; below; on by default, D-0168) |
+| `tilt` | false | the kinship tilt of the relatives the chain does not trace (TM-4b; below); on once the rare-SNP fix lands (D-0168; `TILT_DEFAULT`) |
 | `require_relative` | false | cover only probands with a genotyped relative (`best` sets it: a lone child with no genotyped relative goes to `uaf_pc` / `uaf_pop`, D-0167) |
 | `tilt_kappa` | 1.0 | its tempering (`KAPPA_TILT`; the user's default, D-0165) |
 | `tilt_max_relatives` | 200 | at most this many tilt relatives per couple, the closest kept |
@@ -91,7 +91,7 @@ method.
 
 **In `best` (D-0167).** Transmission is `best`'s first method after `observed`, as
 `transmission:require_relative=true`: it serves every proband with both parents in the pedigree,
-one latent at least, and a genotyped relative, with the defaults of this page (tilt on, kappa 1).
+one latent at least, and a genotyped relative, with the defaults of this page (tilt off until the rare-SNP fix lands, D-0168; kappa 1).
 A cascade skips it, with a note and the reason in `diagnostics['cascade_skipped']`, when the
 run's IBD is not haplotype segments in cM (snipar's IBD states, `ibd='infer'`), there is no
 genetic map (`cm=` or `maps`), the segments lack haplotype indices under the phased reading, or
@@ -124,7 +124,7 @@ fallback window, nuclear family, NaN, impossible).
 ## The kinship tilt (TM-4b)
 
 The chain traces the genotyped people of the couple's window (tier 1). With `tilt=true` (the
-default since D-0168, also in `best`) the other
+default, also in `best`, once the rare-SNP fix lands: D-0168) the other
 genotyped relatives of the couple's pedigree component (tier 3: beyond the degree cap, and not
 descendants of the couple's children) enter stage C through a single-locus Gaussian message on
 the couple's genotypes: their likelihood of $(G_M,G_F)$ given the people the readout already

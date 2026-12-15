@@ -17,8 +17,8 @@ parents in the pedigree, one latent at least, and a genotyped relative. Transmis
 relatives-based method of record: it handles any pedigree, snipar's and snipar_rel's
 configurations included, and beat snipar, snipar_rel and glaive in every class of the TM-5
 benchmark. It runs with its own defaults: the phased reading of the segments (D-0159), and the
-kinship tilt of the relatives outside its window **on** (D-0168) with tempering
-$\kappa = 1$ (D-0165). The member key is `transmission:require_relative=true`.
+kinship tilt of the relatives outside its window **off** for now, on once the rare-SNP fix lands
+(D-0168; `best:tilt=true` turns it on), with tempering $\kappa = 1$ (D-0165). The member key is `transmission:require_relative=true`.
 
 The rest of the list is **fallback only**:
 
@@ -31,9 +31,9 @@ The rest of the list is **fallback only**:
 | stage-B cap fallbacks | inside transmission: the exact chain, then the lumped chain, then the cap `fallback_degree`, then the single-locus readout (`snipar_rel` with the exact Mendelian prior), then snipar on the nuclear family ([transmission.md](transmission.md), "Fallbacks") |
 | cells none of those reads | filled per SNP by the next covering member (glaive with segments in cM; `snipar_rel` reads IBD states only); `source` reads `transmission+glaive` |
 
-**Options passed through.** `best:tilt=false` and `best:tilt_kappa=0.5` set those options on
+**Options passed through.** `best:tilt=true` and `best:tilt_kappa=0.5` set those options on
 the transmission member (`register_cascade(..., passthrough=...)`); without them the method's
-defaults hold. They combine with the mean option: `best:mean=pop,tilt=false`. Any other
+defaults hold. They combine with the mean option: `best:mean=pop,tilt=true`. Any other
 parameter on `best` is an error.
 
 **Provenance.** Results can be broken down by what served each proband:

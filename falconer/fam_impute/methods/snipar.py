@@ -120,6 +120,29 @@ def _bool(s):
     raise ValueError('expected true or false, got %r' % (s,))
 
 
+def _ibd_kind(ibd):
+    """What kind of IBD input `ibd` is: None, 'infer', 'states' (snipar's IBD state table in
+    bp: row1, row2, chrom, start_bp, end_bp, state, or a 6-tuple), 'segments' (haplotype-level
+    segments in cM, the transmission method's input: a SegmentIndex or a table with start_cm,
+    end_cm), or 'unknown'.  A cascade uses it to skip the members that cannot read the run's
+    IBD (`best`: transmission reads segments, snipar and snipar_rel read states)."""
+    if ibd is None:
+        return None
+    if isinstance(ibd, str):
+        return 'infer' if ibd == 'infer' else 'unknown'
+    if type(ibd).__name__ == 'SegmentIndex':
+        return 'segments'
+    cols = (list(ibd.columns) if hasattr(ibd, 'columns')
+            else list(ibd.keys()) if isinstance(ibd, dict) else None)
+    if cols is None:
+        return 'states' if isinstance(ibd, (tuple, list)) and len(ibd) == 6 else 'unknown'
+    if 'start_cm' in cols and 'end_cm' in cols:
+        return 'segments'
+    if 'start_bp' in cols and 'end_bp' in cols and 'state' in cols:
+        return 'states'
+    return 'unknown'
+
+
 def _array_only(s):
     raise ValueError("mate_freqs takes an array, not a string: build the method as "
                      "Snipar('snipar', mate_freqs=array) and pass the object as `method`")
@@ -164,11 +187,16 @@ class Snipar(Method):
     # ---- coverage ------------------------------------------------------------------------
 
     def unavailable(self, ctx):
-        """The fork is not installed (a cascade, `best`, then skips snipar with this note)."""
+        """The fork is not installed, or the run's IBD is haplotype segments in cM (the
+        transmission method's input, which snipar does not read): a cascade, `best`, then skips
+        snipar with this note."""
         try:
             _import_fork()
         except ImportError:
             return 'the snipar fork (snipar.imputation.arrays) is not installed: ' + _INSTALL
+        if ctx is not None and _ibd_kind(ctx.ibd) == 'segments':
+            return ('the run\'s IBD is haplotype segments in cM (transmission\'s input); '
+                    'snipar reads IBD states in bp (row1, row2, chrom, start_bp, end_bp, state)')
         return None
 
     def covers(self, fam, probands):

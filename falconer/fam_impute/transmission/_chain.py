@@ -72,6 +72,19 @@ The lumped chain's finite-state projection breaks ties the same way when it adds
 absorbing class.  (Decisions with `prune=0`, which keep the states of positive weight, are not
 made robust: there a weight that is zero up to noise can survive on one CPU only.)
 
+**The exponential of the hidden moves (TM-7).**  Without links, with the C kernel, the
+generator $Q_{CC}=O-\mathrm{diag}(L)$ ($O$ the symmetric rates of the flips that stay in the
+closure, $L$ each state's total rate) is never formed as a matrix: $e^{Q}x$ is applied to each
+vector by uniformization, $\sum_k \mathrm{Pois}(k;\mu)P^kx$ with $\mu=\max L$ and
+$P=I+Q/\mu\ge0$ (`_kernel.Generator`, K10).  Every term is nonnegative, so each entry is
+accurate to a few ulps relative, where the dense eigendecomposition is accurate to about 1e-16
+of the largest entry; the cost is a few sparse products per application instead of a cubic
+eigendecomposition (and `dense_max` no longer applies).  The two agree to about 1e-15 absolute
+on the weights; the arithmetic is plain C, the same on every CPU.  The breakpoint step's
+entries are applied with `np.bincount` (`_Coo`), which sums in another order than scipy's
+sparse product: the last bits differ, below the pruning tie tolerances.  With links, or
+without the kernel, the dense (`eigh`) and sparse (`expm_multiply`) paths stay.
+
 **Impossible intervals** (an observation no state matches) cannot be restarted into; they are
 dropped from the track (`run_chain`).  They are found by **probes**, a search for one state of
 each interval.  With `probes='lazy'` (the default, D-0110) the chain first runs without probing;
@@ -161,7 +174,8 @@ class ChainOptions:
     n_start     candidate root intervals (the most active segments)
     start_steps search steps per candidate root enumeration
     knot_cm     largest distance between sites inside an interval
-    dense_max   live sets up to this size use a dense matrix exponential
+    dense_max   live sets up to this size use a dense matrix exponential (with links or
+                without the kernel; module notes)
     closure_cap a closure larger than this many states stops the chain ('live')
     on_contradiction  'restart' (default, design 3.4) or 'fail' (raise `ChainError`)
     probes      how impossible intervals are found (module notes): 'lazy' (default) or 'all'
@@ -477,6 +491,29 @@ class _Mat(_Op):
         self.M = self.M[:, kept].tocsr()
 
 
+class _Coo(_Op):
+    """A sparse step from COO entries (src row, dst column, weight), applied with bincount
+    (no scipy matrix: the steps are small and many)."""
+
+    def __init__(self, rows, cols, data, n_src, n_dst):
+        self.r, self.c, self.d = rows, cols, data
+        self.ns, self.nd = int(n_src), int(n_dst)
+
+    def fwd(self, v):
+        return np.bincount(self.c, weights=self.d * v[self.r], minlength=self.nd)
+
+    def back(self, v):
+        return np.bincount(self.r, weights=self.d * v[self.c], minlength=self.ns)
+
+    def restrict(self, kept):
+        new = np.full(self.nd, -1, np.int64)
+        new[kept] = np.arange(kept.size)
+        nc = new[self.c]
+        sel = nc >= 0
+        self.r, self.c, self.d = self.r[sel], nc[sel], self.d[sel]
+        self.nd = int(kept.size)
+
+
 class _Dense(_Op):
     def __init__(self, E, src_idx):
         self.E = E[src_idx]                           # rows: src, columns: the closure set
@@ -506,6 +543,28 @@ class _Sparse(_Op):
         x = np.zeros(self.n)
         x[self.kept] = v
         return expm_multiply(self.A, x)[self.src_idx]
+
+    def restrict(self, kept):
+        self.kept = self.kept[kept]
+
+
+class _Unif(_Op):
+    """exp(A) of the hidden moves without links (K10, `_kernel.Generator`): applied to vectors
+    by uniformization, never formed; fwd and back are the same product, A being symmetric."""
+
+    def __init__(self, gen, src_idx):
+        self.g, self.src_idx = gen, src_idx
+        self.kept = np.arange(gen.n)
+
+    def fwd(self, v):
+        x = np.zeros(self.g.n)
+        x[self.src_idx] = v
+        return self.g.expm(x)[self.kept]
+
+    def back(self, v):
+        x = np.zeros(self.g.n)
+        x[self.kept] = v
+        return self.g.expm(x)[self.src_idx]
 
     def restrict(self, kept):
         self.kept = self.kept[kept]
@@ -731,11 +790,16 @@ class _Runner:
                     ell[:, q] *= sp.valid(S ^ sp.event_masks[e])
         idx = np.arange(n)
         if fast:
-            # K6 (`_kernel.flip_entries`): the same entries in the same order
+            # K6 (`_kernel.flip_entries`) for the entries, K10 (`_kernel.Generator`) for the
+            # exponential: uniformization, applied to vectors (module notes)
             r0, c0, q0 = _kernel.flip_entries(h, S, act)
-            rows = np.concatenate([r0, idx])
-            cols = np.concatenate([c0, idx])
-            vals = np.concatenate([ell[r0, q0], -ell.sum(axis=1)])
+            w0 = ell[r0, q0]
+            L = ell.sum(axis=1)
+            if not (np.isfinite(w0).all() and np.isfinite(L).all()):
+                raise ChainError('non-finite map length between %.6g and %.6g cM'
+                                 % (self.pos[k], self.pos[k + 1]))
+            op = _Unif(_kernel.Generator(h.lib, n, r0, c0, w0, L), sp.lookup(S, src))
+            return op, S, np.maximum(op.fwd(alpha), 0.0)
         else:
             rows, cols, vals = [], [], []
             for q, e in enumerate(act.tolist()):
@@ -774,7 +838,7 @@ class _Runner:
     def _jump(self, k, src, alpha, j_next, x):
         """A point breakpoint at x: exactly one event, into interval j_next."""
         sp = self.sp
-        rates = np.array([m.slope(x) for m in self.spec.maps], float)
+        rates = self._rates(x)
         act = self._active(rates)
         if act.size == 0 or src.shape[0] == 0:
             return None
@@ -788,8 +852,7 @@ class _Runner:
             self._count(nu)
             if U.shape[0] == 0:
                 return None
-            M = sps.csr_matrix((ed, (er, ec)), shape=(src.shape[0], U.shape[0]))
-            op = _Mat(M)
+            op = _Coo(er, ec, ed, src.shape[0], U.shape[0])
             return op, U, np.maximum(op.fwd(alpha), 0.0)
         mi = self._mapidx(src)[:, act]
         lam = rates[mi]                                                # (k, Ea)
@@ -818,6 +881,17 @@ class _Runner:
         M = sps.csr_matrix((w[m], (si[m], newi[inv[m]])), shape=(src.shape[0], int(ok.sum())))
         op = _Mat(M)
         return op, U[ok], np.maximum(op.fwd(alpha), 0.0)
+
+    def _rates(self, x):
+        """Per-map local rates (slopes) at x: for the transitions' left ends, all at once on
+        first use (the same arithmetic as one slope call per map and position)."""
+        jr = getattr(self, '_jr', None)
+        if jr is None:
+            X = np.asarray(self.track.lo, float)
+            R = np.array([m.slope(X) for m in self.spec.maps], float).reshape(-1, X.size)
+            jr = self._jr = {float(X[j]): np.ascontiguousarray(R[:, j]) for j in range(X.size)}
+        r = jr.get(float(x))
+        return r if r is not None else np.array([m.slope(x) for m in self.spec.maps], float)
 
     def _composite(self, cand, w, si, ev):
         """Lazy links (`StateSpace.lazy`): a lazy chain holds a link off while it is not

@@ -11,17 +11,27 @@ and as the fallback when the kernel cannot be built:
   * K6 the hidden moves' bookkeeping (`_chain._Runner._hidden`): the map indices of the
     events, the generator's off-diagonal entries, and the closure fetched in sorted order;
   * K7 `StateSpace.unique` (sorted distinct rows, first occurrences, inverse);
-  * K8 `StateSpace.configurations`' canonical slot labels (no links), by K4's row builder.
-K5 to K7 (TM-7) hold no floating-point arithmetic either: they move the rates the Python code
-would use into the entries it would build, in its order, and numpy/scipy then do the same
-arithmetic on the same arrays, so the posteriors are bit-identical to the Python path.
+  * K8 `StateSpace.configurations`' canonical slot labels (no links), by K4's row builder;
+  * K9 the lumped chain's neighbors (`_lumped._Classes._neighbors`, no links): the class ids
+    of every usable event applied to every sampled state, with the key rows computed
+    incrementally (only the nodes an event affects) and the classes created in the order of
+    `ids(unique(candidates))`.
+  * K10 the hidden moves' matrix exponential (`_chain._Runner._hidden`, no links): exp(A) x
+    by uniformization, applied to vectors (`Generator`; `_chain` module notes).
+K5 to K9 hold no floating-point arithmetic: they move the rates the Python code would use into
+the entries it would build, in its order.  K10 is floating point: it replaces the dense
+eigendecomposition and scipy's `expm_multiply`, and agrees with them to about 1e-15 absolute
+on the weights (to a few ulps relative per entry, where they are accurate to ~1e-16 of the
+largest entry); the chain's posteriors then match the Python path to within 1e-12 and log Z to
+1e-10 relative, and its discrete outputs (live sets, step counts, stop reasons) exactly on the
+benchmarks (TM-7).
 Each method calls the kernel when `active()` holds and its state space allows it (states of at
 most `MAXW` 64-bit words; lazy links keep the Python path, as their check is not per state),
-and otherwise runs its Python code.  The two paths give the same outputs exactly: the same
-states in the same order, the same step counts in the same algorithm steps (D-0110), the same
-stop reasons; the chain around them is the same Python, so its posteriors are the same too.
-The kernels hold no floating point, so the chain's CPU-robust decisions (`_chain`, "CPU-robust
-pruning") are untouched by them.
+and otherwise runs its Python code.  K1 to K9 give the same outputs exactly: the same states
+in the same order, the same step counts in the same algorithm steps (D-0110), the same stop
+reasons.  K10's arithmetic is plain C (no BLAS), so its results are the same on every CPU, and
+its last-bit differences from numpy sit far below the chain's pruning tie tolerances (`_chain`,
+"CPU-robust pruning").
 
 `FSG_NO_KERNEL=1` turns off all of falconer's kernels; `use_kernel(False)` this one only (the
 reference path, for tests).  The memo stores only subtrees of at least `memo_min()` steps
@@ -83,6 +93,11 @@ _SIG = {
     'tm_jump_free': (None, [VP]),
     'tm_closure_fetch_sorted': (None, [VP, VP]),
     'tm_class_rows': (None, [VP, VP, I64, VP, I64, VP, VP]),
+    'tm_nb_new': (VP, [VP, VP, VP, I64, VP, I64, VP]),
+    'tm_nb_ids': (I64, [VP, VP, I64, VP, VP]),
+    'tm_nb_free': (None, [VP]),
+    'tm_coo_csr': (None, [I64, I64, VP, VP, VP, VP, VP, VP]),
+    'tm_uexp': (I64, [I64, VP, VP, VP, VP, VP, VP, I64]),
 }
 
 # the plan's int32 fields, in the order of the C side's F_* enum
@@ -193,6 +208,12 @@ def _csr(lists):
 
 def _p(a):
     return None if a is None else a.ctypes.data_as(VP)
+
+
+def _a(a):
+    """The address of an array's data as an int (cheaper than `_p`).  It does not keep the
+    array alive: pass only arrays the caller holds in a variable."""
+    return a.ctypes.data
 
 
 def _i8(x):
@@ -450,6 +471,27 @@ class ClassTable:
         self.ptr = h.lib.tm_ctab_new(h.ptr, _p(sc), _p(kb) if kb.size else None, kb.size)
         weakref.finalize(self, h.lib.tm_ctab_free, self.ptr)
 
+    def neighbors(self, packed, ev, chunk, count):
+        """K9: (ids (k, len(ev)), packed states of the classes created, in creation order) of
+        every event `ev` applied to every state, as `_Classes.ids(unique(candidates))[inv]`.
+        `count(n)` is called with the number of distinct candidates before any class is
+        created (it may raise: then nothing is created)."""
+        X = to_words(packed, self.h.W)
+        ev = _i64(ev)
+        k = X.shape[0]
+        info = np.zeros(1, np.int64)
+        b = self.h.lib.tm_nb_new(self.ptr, self.h.ptr, _p(X), k, _p(ev), ev.size, _p(info))
+        try:
+            nu = int(info[0])
+            count(nu)
+            ids = np.empty(k * ev.size, np.int64)
+            new = np.empty((max(nu, 1), self.h.W), np.uint64)
+            nn = int(self.h.lib.tm_nb_ids(b, self.ptr, int(chunk), _p(ids), _p(new))) \
+                if k * ev.size else 0
+            return ids.reshape(k, ev.size), to_packed(new[:nn], self.h.nbytes)
+        finally:
+            self.h.lib.tm_nb_free(b)
+
     def ids(self, packed, chunk):
         """(ids (k,), new (m,)): `_Classes.ids` of packed states (-1 invalid), and the index
         into `packed` of the first state of each class created, in creation order."""
@@ -539,3 +581,29 @@ def canon_rows(h, packed, S):
     if k:
         h.lib.tm_class_rows(h.ptr, _p(X), k, None, 0, _p(rows), _p(valid))
     return rows
+
+
+# ---- K10 (TM-7) --------------------------------------------------------------------------------
+
+class Generator:
+    """A hidden-move generator A = O - diag(L) (O symmetric, nonnegative, from COO entries;
+    L each state's total rate) whose `expm(x)` is exp(A) x by uniformization (K10)."""
+
+    def __init__(self, lib, n, rows, cols, w, L):
+        self.lib, self.n = lib, int(n)
+        rows, cols = _i64(rows), _i64(cols)
+        w = np.ascontiguousarray(w, np.float64)
+        ne = rows.size
+        self.ptr = np.empty(self.n + 1, np.int64)
+        self.idx = np.empty(ne, np.int64)
+        self.dat = np.empty(ne, np.float64)
+        self.L = np.ascontiguousarray(L, np.float64)
+        lib.tm_coo_csr(self.n, ne, _a(rows), _a(cols), _a(w), _a(self.ptr), _a(self.idx),
+                       _a(self.dat))
+        self._args = (_a(self.ptr), _a(self.idx), _a(self.dat), _a(self.L))
+
+    def expm(self, x):
+        x = np.ascontiguousarray(x, np.float64)
+        y = np.empty_like(x)
+        self.lib.tm_uexp(self.n, *self._args, _a(x), _a(y), 1)
+        return y

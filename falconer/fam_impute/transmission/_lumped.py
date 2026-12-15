@@ -67,10 +67,32 @@ import scipy.sparse as sps
 from ._states import LimitExceeded
 from . import _kernel
 from ._rows import unique_rows
-from ._chain import (_Runner, _Mat, _Dense, _Sparse, _Restart, ChainError, _Impossible,
+from ._chain import (_Runner, _Op, _Mat, _Dense, _Sparse, _Restart, ChainError, _Impossible,
                      _TIE_RTOL, _TIE_ATOL)
 
 __all__ = ['LumpedRunner']
+
+
+class _UnifT(_Op):
+    """exp(A) of a generator that is not symmetric, by uniformization (K10): back applies
+    exp(A), fwd exp(A^T)."""
+
+    def __init__(self, g, gt, src_idx, n):
+        self.g, self.gt, self.src_idx, self.n = g, gt, src_idx, int(n)
+        self.kept = np.arange(self.n)
+
+    def fwd(self, v):
+        x = np.zeros(self.n)
+        x[self.src_idx] = v
+        return self.gt.expm(x)[self.kept]
+
+    def back(self, v):
+        x = np.zeros(self.n)
+        x[self.kept] = v
+        return self.g.expm(x)[self.src_idx]
+
+    def restrict(self, kept):
+        self.kept = self.kept[kept]
 
 
 def joint_view(cp):
@@ -290,6 +312,22 @@ class _Classes:
     def _neighbors(self, X):
         """Class ids (len(X), Ef) of every usable event applied to the states X."""
         n = X.shape[0]
+        if self._kon and not self.sp.has_links and self.Ef:
+            # K9: the same ids and classes, created in the same order
+            if self._ktab is None:
+                self._ktab = _kernel.ClassTable(self.sp._kplan[0], self.slot_codes, self.keybits)
+
+            def count(k):
+                if k == 0:
+                    return
+                self.steps += k
+                if self.steps > self.o.lump_max_steps:
+                    raise LimitExceeded('steps', 'lumped chain: %d class evaluations'
+                                        % self.steps)
+            D, new = self._ktab.neighbors(X, self.ev, 20000, count)
+            for r in new:
+                self._new(r)
+            return D, None
         cand = (X[:, None, :] ^ self.masks[None, :, :]).reshape(-1, self.sp.nbytes)
         U, inv = self.sp.unique(cand)
         return self.ids(U)[inv].reshape(n, self.Ef), cand.reshape(n, self.Ef, -1)
@@ -343,7 +381,14 @@ class _Classes:
             self.steps += int(info.get('steps', 0))
             complete = len(out) <= cap and not info.get('stopped')
             X = sp.pack_ints(out[:cap]) if out else seed
-        X = X[self.ids(X) == c]                       # the rest of the key (links)
+        if self._kj and not sp.has_links:
+            # every state listed has the class's configuration (the search's final check)
+            # and its key bits (fixed), so `ids(X)` is c for each: count them as `ids` would
+            self.steps += X.shape[0]
+            if self.steps > self.o.lump_max_steps:
+                raise LimitExceeded('steps', 'lumped chain: %d class evaluations' % self.steps)
+        else:
+            X = X[self.ids(X) == c]                   # the rest of the key (links)
         if X.shape[0] == 0 or sp.lookup(sp.unique(X)[0], seed)[0] < 0:
             X = np.concatenate([seed, X])
         return X, complete
@@ -546,11 +591,28 @@ class LumpedRunner(_Runner):
 
     def _expm_op(self, A, src_idx):
         n = A.shape[0]
+        g = self._gen(A)
+        if g is not None:
+            # K10: uniformization, applied to vectors (`_chain`, module notes); the lumped
+            # generator is not symmetric, so fwd uses its transpose
+            return _UnifT(g, self._gen(A.T), src_idx, n)
         if n <= max(self.o.dense_max, 2000):
             Ex = scipy.linalg.expm(A.toarray())
             np.maximum(Ex, 0.0, out=Ex)
             return _Dense(Ex, src_idx)
         return _Sparse(A, src_idx, n)
+
+    def _gen(self, A):
+        """`_kernel.Generator` of a sparse generator (nonnegative off the diagonal), or None
+        without the kernel or with links."""
+        if self.has_links or not _kernel.active():
+            return None
+        A = sps.coo_matrix(A)
+        off = A.row != A.col
+        n = A.shape[0]
+        L = np.zeros(n)
+        np.add.at(L, A.row[~off], -A.data[~off])
+        return _kernel.Generator(_kernel._lib(), n, A.row[off], A.col[off], A.data[off], L)
 
     def _hidden(self, k, src, alpha, codes=None):
         """Hidden moves over a stretch of interval j on a growing class set (finite-state
@@ -587,8 +649,12 @@ class LumpedRunner(_Runner):
                              [sps.csr_matrix((nb, n)), sps.csr_matrix((nb, nb))]]).tocsr()
             x = np.zeros(n + nb)
             x[:len(cids)] = a0
-            from scipy.sparse.linalg import expm_multiply
-            y = np.maximum(expm_multiply(Aext.T.tocsr(), x), 0.0)
+            g = self._gen(Aext.T)
+            if g is not None:
+                y = np.maximum(g.expm(x), 0.0)                 # K10
+            else:
+                from scipy.sparse.linalg import expm_multiply
+                y = np.maximum(expm_multiply(Aext.T.tocsr(), x), 0.0)
             yb = y[n:]
             lost = float(yb.sum())
             if lost <= tol or len(S) >= self.o.closure_cap:

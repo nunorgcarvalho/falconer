@@ -382,6 +382,8 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
     if masked_regions is not None:
         base.update(mask_rule=mask_rule, mask_min_piece_cm=mask_min_piece_cm)
     out = {}
+    part_memo = {}                  # configurations' label row -> Partition, for every chromosome
+    key_memo = {}                   # (Partition, side-coded people) -> configuration key
     for ch in (maps.chroms if chroms is None else [str(c) for c in chroms]):
         t0 = time.time()
         L = maps.length(ch)
@@ -403,6 +405,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                 fixed[b] = 0                             # free: dropped, side-coded
                 own.append((pid, b))
         sp = StateSpace(cp, fixed, lazy=lazy)
+        sp._part_memo = part_memo                        # keyed by the slot codes (cp only)
         spec = ChainSpec.build(sp, maps, ch, labels, ids_obs, const_prior=constant_prior)
         exact_limit, exact_reason, exact_seconds = None, None, 0.0
         try:
@@ -463,13 +466,29 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         ct.diagnostics['pairs_unconstrained'] = int(free.sum())
         # label posteriors
         lp = {}
+        bm = getattr(res, 'bit_mean', None)
+        lab = []                                         # (j, label bit, orientation bit)
         for j, v in enumerate(cp.observed.tolist()):
             b = cp.label_bit.get(v)
-            if b is None or b in fixed:
-                continue
-            o = int(cp.label_orientation.get(b, -1))
+            if b is not None and b not in fixed:
+                lab.append((j, b, int(cp.label_orientation.get(b, -1))))
+        if lab and bm is None:
+            # all labels at once per site: P(bit b, xor its orientation bit, is 1)
+            bb = np.array([b for _, b, _ in lab], np.int64)
+            ob = np.array([o for _, _, o in lab], np.int64)
+            arrs = np.empty((len(lab), res.pos.size))
+            for k in range(res.pos.size):
+                P = res.live[k]
+                bits = np.unpackbits(P, axis=1, bitorder='little')
+                t = bits[:, bb]
+                if (ob >= 0).any():
+                    t = t ^ np.where(ob >= 0, bits[:, np.maximum(ob, 0)], 0).astype(t.dtype)
+                arrs[:, k] = np.asarray(res.post[k], float) @ t
+            for q, (j, _, _) in enumerate(lab):
+                lp[ids_obs[j]] = arrs[q]
+            lab = []
+        for j, b, o in lab:
             arr = np.empty(res.pos.size)
-            bm = getattr(res, 'bit_mean', None)
             for k in range(res.pos.size):
                 P = res.live[k]
                 if bm is not None:                       # lumped: the share within a class
@@ -501,11 +520,20 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         ct.side_coded = sorted(side_coded)
         if configs:
             keys, kidx = [], {}
-            kmemo = {}                                   # Partition -> its key
+            kmemo = key_memo.setdefault(frozenset(side_coded), {})   # Partition -> key
             per = []
             dropped = 0.0
+            prev = None                                  # (live set, parts, index)
             for k in range(res.pos.size):
-                parts, _, w = sp.configurations(res.live[k], res.post[k], links=config_links)
+                P = res.live[k]
+                if prev is not None and (P is prev[0] or (P.shape == prev[0].shape
+                                                          and np.array_equal(P, prev[0]))):
+                    parts, pix = prev[1], prev[2]  # the same live set as the site before
+                else:
+                    parts, pix = sp.configurations(P, links=config_links)
+                    prev = (P, parts, pix)
+                w = np.bincount(pix, weights=np.asarray(res.post[k], float),
+                                minlength=len(parts))
                 keep = w >= min_weight
                 dropped = max(dropped, float(w[~keep].sum()))
                 ix = []

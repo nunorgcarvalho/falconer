@@ -75,7 +75,7 @@ model's `min_cm` or `mask_min_piece_cm`; `mask_calls` on the call table first), 
 | `nodes` | none | `all` or graph nodes: other latent people of the windows (`NodeImputeResult`) |
 | `pcov` | true | per-target posterior variance (SNP average), which gives `tau2`, `theta`, `theta_perp` |
 | `tilt` | false | the kinship tilt of the relatives the chain does not trace (TM-4b; below) |
-| `tilt_kappa` | 1.0 | its tempering (`KAPPA_TILT`, provisional) |
+| `tilt_kappa` | 1.0 | its tempering (`KAPPA_TILT`; the user's default, D-0165) |
 | `tilt_max_relatives` | 200 | at most this many tilt relatives per couple, the closest kept |
 | `mask_rule`, `mask_min_piece_cm` | `piece`, none | treatment of calls reaching into `masked_regions` (D-0164; `midpoint`, `clip`) |
 | objects | | `maps`, `segments`, `called`, `opts` (`ChainOptions`), `masked_regions`, `unoriented` (couple indices), `pedigrees` (not built) |
@@ -130,8 +130,7 @@ module docstring of `transmission/_tilt.py`.
   solve in dense cohorts: the relatives with the highest kinship to the couple are kept.
 - SNPs read by a fallback (no map) get no tilt: those readouts keep their own prior.
 - The tilt uses the pooled frequency (no PC mean yet).
-- $\kappa$ = `tilt_kappa`, default `KAPPA_TILT` = 1, provisional: the user sets the default after
-  TM-5's numbers. `diagnostics['transmission']['tilt']` keeps per couple and cap the number of
+- $\kappa$ = `tilt_kappa`, default `KAPPA_TILT` = 1, the user's default (D-0165; a parameter). `diagnostics['transmission']['tilt']` keeps per couple and cap the number of
   relatives, the conditioning set's size, the tilted sides, $R^2$ with and without the window
   (`r2`, `r2_rel`) and $\kappa$; `result.transmission['tilts']` holds the `KinshipTilt` objects
   (weights, covariances, the likelihood precision).

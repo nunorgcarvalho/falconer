@@ -50,7 +50,7 @@ Parameters (`transmission:degree=3,labels=unphased,error=0`; objects through
                 window's genotyped people, multiplied into the readout of traced SNPs.  Default
                 False (the default is the user's to set after TM-5); the fallback readouts keep
                 their own prior; pooled frequencies only
-  tilt_kappa    its tempering (default `KAPPA_TILT`, provisional)
+  tilt_kappa    its tempering (default `KAPPA_TILT` = 1, D-0165)
   mask_rule, mask_min_piece_cm  how calls reaching into `masked_regions` are treated
                 (D-0164: 'piece' by default, its threshold from `opts.soft.min_cm` unless given;
                 'midpoint', 'clip'); clip the call table with `mask_calls` before building it

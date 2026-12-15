@@ -37,8 +37,8 @@ The factor is normalized per SNP so that its mean under Hardy-Weinberg at $f$ on
 the readout's `log_lik` then adds $\log$ of the relatives' predictive ratio.
 
 **Tempering.**  $\kappa$ multiplies the log-factor; it is a parameter (`kinship_tilt(...,
-kappa=)`, `KinshipTilt.log_factor(..., kappa=)`), and `KAPPA_TILT` = 1 is **provisional**: the
-default is the user's to set.  `snipar_rel` uses 0.7 (HB-4) because a close relative's Gaussian
+kappa=)`, `KinshipTilt.log_factor(..., kappa=)`), and `KAPPA_TILT` = 1 is the user's
+default (D-0165).  `snipar_rel` uses 0.7 (HB-4) because a close relative's Gaussian
 message is sharper than the discrete likelihood.  Tier-3 messages are weak, where the Gaussian
 likelihood is right to first order and a tempering $\kappa$ shrinks the imputed parent's
 covariance with the relatives by about $\kappa$.  Measured (`fam_impute/bench/tm4b_tilt.py`,

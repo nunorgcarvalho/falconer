@@ -55,6 +55,13 @@ J-3, soft evidence for called segments (`_soft`, design `J3_soft_evidence_design
     background runs, gaps, missed segments); `ChainOptions(soft=SoftModel(...))` runs the chain on
     edited observations, restarting only where the data contradict the pedigree beyond it.
 
+TM-4b, the kinship tilt (`_tilt`, design 4.3 and 11.6, D-0082): genotyped relatives the chain
+does not trace enter stage C through a single-locus Gaussian message on the couple's genotypes:
+  * `TiltInput` (per couple: tier-3 relatives and their expected kinships, from a pedigree's
+    kinship or from posteriors over relationship and side, `kinship_from_degrees`),
+    `tier3_relatives`; `kinship_tilt` -> `KinshipTilt`, whose `log_factor` is
+    `read_configs(..., parent_tilt=)`.  With nothing traced it is `snipar_rel`'s linear prior.
+
 Not yet a fam_impute method: nothing here is registered or changes a default."""
 from ._compile import (compile_pedigree, CompiledPedigree, Partition, PairObservation,  # noqa: F401
                        CompatibleSet, Event, KIND_MEIOSIS, KIND_LABEL, KIND_ORIENTATION,
@@ -72,3 +79,5 @@ from ._trace import (ChromTrace, CoupleTrace, trace_pedigree, trace_window,  # n
 from ._soft import SoftModel  # noqa: F401,E402
 from ._readout import (Readout, read_configs, read_chrom, chrom_weights,  # noqa: F401,E402
                        single_locus_weights, parse_config, ERROR_RATE, masked_snps)
+from ._tilt import (TiltInput, KinshipTilt, kinship_tilt, kinship_from_degrees,  # noqa: F401,E402
+                    tier3_relatives, KAPPA_TILT)

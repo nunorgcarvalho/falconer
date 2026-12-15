@@ -317,7 +317,7 @@ def _transmission(cs, child, mother, father):
 
 def read_configs(keys, W, ids, G, f, *, haps=None, site_error=0.0, side_post=None,
                  error=ERROR_RATE, couple=None, probands=(), persons=(), keep_calls=True,
-                 targets=None):
+                 targets=None, parent_tilt=None):
     r"""The readout of configurations with per-SNP weights (module notes).
 
     keys        list of configuration keys (`ChromTrace.keys` format)
@@ -336,6 +336,11 @@ def read_configs(keys, W, ids, G, f, *, haps=None, site_error=0.0, side_post=Non
     persons     genotyped ids whose genotype posterior is wanted too (missing calls)
     keep_calls  a genotyped parent's margin is her call where called (variance 0)
     targets     target ids to report (default every target of the configurations)
+    parent_tilt (m, 3, 3) log-factor over (G_mother, G_father) of the couple, or None: the
+                kinship tilt of untraced relatives (TM-4b, `_tilt.KinshipTilt.log_factor`),
+                multiplied into every configuration's founder-allele graph (it reweights the
+                configurations and tilts the alleles the graph leaves unobserved); needs
+                `couple`.  `log_lik` then includes the log of the factor's predictive ratio
     Returns a `Readout`."""
     G = np.asarray(G, dtype=np.float64)
     if G.ndim != 2:
@@ -361,6 +366,12 @@ def read_configs(keys, W, ids, G, f, *, haps=None, site_error=0.0, side_post=Non
     persons = [str(p) for p in persons]
     probands = [str(p) for p in probands]
     couple = None if couple is None else (str(couple[0]), str(couple[1]))
+    if parent_tilt is not None:
+        if couple is None:
+            raise ValueError('parent_tilt needs couple')
+        parent_tilt = np.asarray(parent_tilt, dtype=np.float64)
+        if parent_tilt.shape != (m, 3, 3):
+            raise ValueError('parent_tilt must be (%d, 3, 3)' % m)
     qpeople = list(dict.fromkeys(targets + persons + ([] if couple is None else list(couple))))
     # per (config, SNP) entries: log weight, and the moments
     names = []
@@ -421,6 +432,17 @@ def read_configs(keys, W, ids, G, f, *, haps=None, site_error=0.0, side_post=Non
             raise ValueError('too many query classes (%d) in one configuration' % len(Q))
         joint, scale = _eliminate(cs.n, fac, Q, k)
         J = joint.reshape(k, -1)
+        # values of the query classes in the joint's cells
+        cells = (np.arange(J.shape[1])[:, None] >> np.arange(len(Q))[::-1][None, :]) & 1
+        val = {x: cells[:, j].astype(float) for j, x in enumerate(Q)}
+        if parent_tilt is not None and all(p in qcls for p in couple):
+            # the kinship tilt (TM-4b): lambda(G_M, G_F) per cell, rescaled per SNP
+            gmi = (val[qcls[couple[0]][0]] + val[qcls[couple[0]][1]]).astype(np.int64)
+            gfi = (val[qcls[couple[1]][0]] + val[qcls[couple[1]][1]]).astype(np.int64)
+            lt = parent_tilt[idx][:, gmi, gfi]                          # (k, cells)
+            lmx = lt.max(1)
+            J = J * np.exp(lt - lmx[:, None])
+            scale = scale + lmx
         Z = J.sum(1)
         ok = Z > 0
         n_imp_cfg += int((~ok).sum())
@@ -428,9 +450,6 @@ def read_configs(keys, W, ids, G, f, *, haps=None, site_error=0.0, side_post=Non
             logp[lo:hi] = np.where(ok, np.log(np.where(ok, Z, 1.0)) + scale, -np.inf) + \
                 np.log(np.maximum(w, 1e-300))
         J = J / np.where(ok, Z, 1.0)[:, None]
-        # values of the query classes in the joint's cells
-        cells = (np.arange(J.shape[1])[:, None] >> np.arange(len(Q))[::-1][None, :]) & 1
-        val = {x: cells[:, j].astype(float) for j, x in enumerate(Q)}
         for p, (x, y) in qcls.items():
             gv = val[x] + val[y]
             mom[lo:hi, col['m1:' + p]] = J @ gv
@@ -497,7 +516,7 @@ def read_configs(keys, W, ids, G, f, *, haps=None, site_error=0.0, side_post=Non
                 'father_transmitted': mix('tf:' + ch), 'father_untransmitted': mix('uf:' + ch)}
     res.diagnostics = dict(configs=len(keys), impossible_cells=int((status == 2).sum()),
                            no_map=int((status == 1).sum()), impossible_config_cells=n_imp_cfg,
-                           error=float(error))
+                           error=float(error), tilt=parent_tilt is not None)
     return res
 
 

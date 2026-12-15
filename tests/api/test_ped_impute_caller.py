@@ -139,6 +139,9 @@ def test_fit_caller_with_varying_intensity():
     assert m1['n_seg_merged'] == pytest.approx(m0['n_seg_merged'], rel=1e-6)
     assert len(lib._nodes(lib._nuis(het))) == Lb.CALLER_NODES
     assert np.isfinite(lib.loglik(data, [PO, FS], het)).all()
+    w = lib.caller_intensity({k: v[:600] for k, v in data.items()}, PO, het)
+    assert w.shape == (600,) and abs(w.mean() - 1) < 0.2 and w.std() > 0.2
+    np.testing.assert_array_equal(lib.caller_intensity(data, PO, CALLER), 1.0)
 
 
 def test_layer1_with_the_caller_model():

@@ -490,6 +490,24 @@ class Library:
                                         caller_trunc_cm=nu['caller_trunc_cm'] * w)))
         return out
 
+    def caller_intensity(self, data, code, nuisance=None):
+        """Posterior mean of each pair's error intensity w (mean 1 a priori; `caller_shape`)
+        given its statistics, for pairs of the known type `code`; all ones without variation.
+        A diagnostic: the share of pairs with a high w is the share the fit treats as heavily
+        fragmented."""
+        nu = self._nuis(nuisance)
+        nodes = self._nodes(nu)
+        X, obs = self._matrix(data)
+        if len(nodes) == 1:
+            return np.ones(X.shape[0])
+        e = self._entry(code)
+        ll = np.array([lw + self._loglik_one(e, X, obs, nk) for lw, nk in nodes])
+        post = np.exp(ll - special.logsumexp(ll, axis=0))
+        w = np.array([nk['caller_gap_rate'] / nu['caller_gap_rate'] if nu['caller_gap_rate']
+                      else nk['caller_trunc_cm'] / max(nu['caller_trunc_cm'], 1e-300)
+                      for _, nk in nodes])
+        return w @ post
+
     def _caller_gauss(self, st, mean, cov, nu):
         """(mean, cov) of a normal block over `st` (with 'n_seg_merged') under the caller
         model: a linear map of the exact moments plus the noise of the added gaps and the

@@ -78,7 +78,17 @@ METHODS = {
     'tm': ('transmission', ('segs',), dict(switch_per_cm=0.0)),
     'tm_tilt': ('transmission', ('segs',), dict(switch_per_cm=0.0, tilt=True)),
     'tm_unph': ('transmission', ('segs',), dict(labels='unphased')),
+    # called segments (`calls` stage: the measured caller at 2 cM, phased with switch errors),
+    # read with the method's defaults (D-0159: phased, switch rate 0.033 per cM) and the soft
+    # model with the caller's start values
+    'tm_called': ('transmission', ('called',), {}),
+    'tm_called_tilt': ('transmission', ('called',), dict(tilt=True)),
 }
+# the measured caller (j0b_contradictions CALLS['meas2']; J3_caller_errors.md): 2 cM threshold,
+# true ends moved by N(0, 0.05 cM), a phase switch per person at 0.033 per cM (sex-averaged)
+CALL_MIN_CM = 2.0
+CALL_END_SD = 0.05
+CALL_SWITCH_PER_CM = 0.033
 ALLELES = ('mother_transmitted', 'mother_untransmitted', 'father_transmitted',
            'father_untransmitted')
 
@@ -238,6 +248,87 @@ def stage_prepare(a):
     log('prepared; peak RSS %.1f GB' % peak_rss_gb())
 
 
+# ---- called segments ---------------------------------------------------------------------------
+
+def stage_calls(a):
+    """Called segments from the exact ones: per person and chromosome a Poisson process of
+    phase switches (`CALL_SWITCH_PER_CM`); a segment is cut at every switch of either person and
+    the pieces after an odd number of a person's switches carry her other haplotype index; true
+    ends move by N(0, `CALL_END_SD`); pieces below `CALL_MIN_CM` are lost.  The phased
+    haplotypes are switched at the same points (a phased data set with those errors)."""
+    prep = _load(os.path.join(a.work, 'prep.pkl'))
+    rng = np.random.default_rng([prep['seed'], 5150])
+    n = prep['n']
+    M = prep['map_arrays']
+    names = prep['names']
+    L = np.asarray(M['chrom_cm'], float)
+    C = L.size
+    # switch points per (person, chromosome)
+    k = rng.poisson(CALL_SWITCH_PER_CM * L[None, :], size=(n, C))
+    sw = {}
+    for i, c in zip(*np.nonzero(k)):
+        sw[(int(i), int(c))] = np.sort(rng.uniform(0.0, L[c], k[i, c]))
+    S = prep['segs']
+    ci = {nm: q for q, nm in enumerate(names)}
+    keep = (S['end_cm'] - S['start_cm']) >= CALL_MIN_CM - 4 * CALL_END_SD
+    idx = np.flatnonzero(keep)
+    z = np.zeros(0)
+    out = {q: [] for q in ('row1', 'row2', 'hap1', 'hap2', 'chrom', 'start_cm', 'end_cm')}
+    r1, r2 = S['row1'][idx], S['row2'][idx]
+    h1, h2 = S['hap1'][idx], S['hap2'][idx]
+    ch = np.array([ci[x] for x in S['chrom'][idx].tolist()], np.int64)
+    s0 = S['start_cm'][idx] + rng.normal(0, CALL_END_SD, idx.size)
+    e0 = S['end_cm'][idx] + rng.normal(0, CALL_END_SD, idx.size)
+    s0 = np.clip(s0, 0, L[ch])
+    e0 = np.clip(e0, 0, L[ch])
+    for q in range(idx.size):
+        x1 = sw.get((int(r1[q]), int(ch[q])), z)
+        x2 = sw.get((int(r2[q]), int(ch[q])), z)
+        s, e = float(s0[q]), float(e0[q])
+        if e - s < CALL_MIN_CM:
+            continue
+        if not x1.size and not x2.size:
+            b = (s, e)
+        else:
+            cuts = np.unique(np.r_[x1, x2])
+            cuts = cuts[(cuts > s) & (cuts < e)]
+            b = np.r_[s, cuts, e]
+        for j in range(len(b) - 1):
+            if b[j + 1] - b[j] < CALL_MIN_CM:
+                continue
+            mid = 0.5 * (b[j] + b[j + 1])
+            f1 = int(np.searchsorted(x1, mid) % 2)
+            f2 = int(np.searchsorted(x2, mid) % 2)
+            out['row1'].append(r1[q])
+            out['row2'].append(r2[q])
+            out['hap1'].append(int(h1[q]) ^ f1)
+            out['hap2'].append(int(h2[q]) ^ f2)
+            out['chrom'].append(names[int(ch[q])])
+            out['start_cm'].append(b[j])
+            out['end_cm'].append(b[j + 1])
+    segs = dict(row1=np.asarray(out['row1'], np.int64), row2=np.asarray(out['row2'], np.int64),
+                hap1=np.asarray(out['hap1'], np.int64), hap2=np.asarray(out['hap2'], np.int64),
+                chrom=np.asarray(out['chrom']), start_cm=np.asarray(out['start_cm'], float),
+                end_cm=np.asarray(out['end_cm'], float))
+    # the phased haplotypes, switched at the same points
+    H = prep['haps'].copy()
+    sc = np.array([ci[x] for x in prep['chrom'].tolist()], np.int64)
+    cm = np.asarray(prep['cm'], float)
+    for (i, c), x in sw.items():
+        cols = np.flatnonzero(sc == c)
+        if not cols.size:
+            continue
+        flip = (np.searchsorted(x, cm[cols]) % 2) == 1
+        cc = cols[flip]
+        H[i, cc, 0], H[i, cc, 1] = prep['haps'][i, cc, 1], prep['haps'][i, cc, 0]
+    _dump(dict(segs=segs, haps=H, min_cm=CALL_MIN_CM, end_sd=CALL_END_SD,
+               switch_per_cm=CALL_SWITCH_PER_CM, n_switches=int(k.sum())),
+          os.path.join(a.work, 'called.pkl'))
+    log('called segments: %d (of %d exact, %d at least %.1f cM); %d phase switches'
+        % (segs['row1'].size, S['row1'].size,
+           int(((S['end_cm'] - S['start_cm']) >= CALL_MIN_CM).sum()), CALL_MIN_CM, int(k.sum())))
+
+
 # ---- run ---------------------------------------------------------------------------------------
 
 def _fam(prep):
@@ -263,6 +354,13 @@ def make_method(label, prep, extra=None):
     key, needs = spec[0], spec[1]
     if key == 'transmission':
         kw = dict(spec[2]) if len(spec) > 2 else {}
+        if 'called' in needs:
+            from falconer.fam_impute.transmission import SoftModel, ChainOptions
+            # the soft model's measured start values at the caller's threshold; no false
+            # segments in the call model, so F is off (as j0b's measured arms)
+            kw['opts'] = ChainOptions(soft=SoftModel(min_cm=CALL_MIN_CM,
+                                                     switch_rate=100.0 * CALL_SWITCH_PER_CM,
+                                                     edits='SGTU'))
         kw.update(extra or {})
         return Transmission('transmission', maps=_maps(prep), **kw), needs
     return key, needs
@@ -399,6 +497,10 @@ def stage_run(a):
     if 'segs' in needs:
         kw['ibd'] = prep['segs']
         kw['phased'] = prep['haps']
+    if 'called' in needs:
+        cal = _load(os.path.join(a.work, 'called.pkl'))
+        kw['ibd'] = cal['segs']
+        kw['phased'] = cal['haps']
     if label.startswith('tm'):
         m.options['per_allele'] = True
     method = [m, 'uaf_pop'] if label != 'uaf_pop' else 'uaf_pop'
@@ -454,7 +556,7 @@ def _result_params(r):
             out[nm] = np.asarray(v).tolist()
     f = getattr(r, 'fit', None)
     if f is not None:
-        for nm in ('var', 'var_se', 'cov', 'var_cov', 'vcov', 'ai_inv', 'logl'):
+        for nm in ('var', 'var_se', 'cov', 'pve', 'pve_se', 'pve_cov', 'logL', 'converged'):
             v = getattr(f, nm, None)
             if v is not None:
                 out['fit_' + nm] = np.asarray(v).tolist()
@@ -503,11 +605,19 @@ def stage_rdr(a):
     out = dict(rows=rows.size, fits={}, true=dict(
         v_o=float(np.var(prep['g_dir'][rows])), v_p=float(np.var(prep['g_par'][rows])),
         c_op=float(2 * np.cov(prep['g_dir'][rows], prep['g_par'][rows])[0, 1])))
-    for lab in labels:
+    R_true = None
+    for lab in ['truth'] + [x for x in labels if x != 'truth']:
         S = prep['S'][rows][:, vc] if lab == 'truth' else ps[lab][0][rows][:, vc]
         t0 = time.time()
         G = grm.rdr(X, parental_sum=S.astype(np.float32), n_threads=a.threads)
-        fits = {}
+        # the expected Haseman-Elston bias given the genotypes (no phenotype noise), against
+        # the true parents' matrices, at the simulated components (vs_popstatgensim)
+        R = [G.columns(j, np.arange(rows.size)).astype(np.float64) for j in range(3)]
+        if lab == 'truth':
+            R_true = R
+        eb = V._expected_he_bias(R, R_true)
+        fits = {'he_expected_bias': dict(zip(('v_o', 'v_p', 'c_op'), map(float, eb)))}
+        del R
         for meth in ('reml', 'he'):
             try:
                 r = rdr.fit(G, y, method=meth, n_threads=a.threads)
@@ -676,6 +786,51 @@ def stage_report(a):
     os.makedirs(a.out, exist_ok=True)
     df.to_csv(os.path.join(a.out, 'tm5_table.csv'), index=False)
     log('wrote %d rows to %s' % (len(df), os.path.join(a.out, 'tm5_table.csv')))
+    summary(df, a.out)
+
+
+def _md(df, index=True, fmt='%.3f'):
+    """A markdown table without tabulate."""
+    d = df.reset_index() if index else df
+    cols = [str(c) for c in d.columns]
+
+    def f(v):
+        if isinstance(v, (float, np.floating)):
+            return '' if not np.isfinite(v) else fmt % v
+        return str(v)
+    rows = ['| ' + ' | '.join(cols) + ' |', '|' + '---|' * len(cols)]
+    rows += ['| ' + ' | '.join(f(v) for v in r) + ' |' for r in d.itertuples(index=False)]
+    return '\n'.join(rows)
+
+
+def summary(df, out, min_n=20):
+    """Wide tables (markdown): theta = 1 - MSE / Var(T) per class and method, on the probands
+    every method of the common set imputed; with the class size and theta's SE."""
+    lines = []
+    for pop in df['pop'].unique():
+        for scope in ('common', 'own'):
+            d = df[(df['pop'] == pop) & (df.scope == scope)]
+            if d.empty:
+                continue
+            for val in ('theta', 'tau2_ratio', 'theta_perp_real', 'mother_untransmitted_r2'):
+                if val not in d or d[val].isna().all():
+                    continue
+                w = d.pivot_table(index='cls', columns='method', values=val, aggfunc='mean')
+                n = d.pivot_table(index='cls', columns='method', values='n', aggfunc='max')
+                w.insert(0, 'n', n.max(axis=1))
+                w = w[w['n'] >= min_n]
+                lines.append('\n### %s, %s probands: %s\n' % (pop, scope, val))
+                lines.append(_md(w))
+        c = df[(df['pop'] == pop) & (df.scope == 'cost')]
+        if not c.empty:
+            cols = [x for x in ('method', 'n', 'n_couples', 'cpu', 'cpu_per_couple', 'peak_rss_gb',
+                                'stageb_mean', 'stageb_median', 'stageb_p99', 'stageb_max')
+                    if x in c]
+            lines.append('\n### %s: cost (CPU s; stage B s per couple)\n' % pop)
+            lines.append(_md(c[cols], index=False, fmt='%.2f'))
+    with open(os.path.join(out, 'tm5_summary.md'), 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    log('wrote', os.path.join(out, 'tm5_summary.md'))
 
 
 def main(argv=None):
@@ -686,6 +841,8 @@ def main(argv=None):
     p.add_argument('--seed', type=int, default=1)
     p.add_argument('--scale', type=float, default=1.0)
     p.add_argument('--sites', type=int, default=N_SITES)
+    p.add_argument('--work', required=True)
+    p = sub.add_parser('calls')
     p.add_argument('--work', required=True)
     p = sub.add_parser('run')
     p.add_argument('--work', required=True)
@@ -706,7 +863,7 @@ def main(argv=None):
     p.add_argument('--out', required=True)
     p.add_argument('--common', default='snipar_rel,lin_FS,glaive,tm,tm_tilt')
     a = ap.parse_args(argv)
-    {'prepare': stage_prepare, 'run': stage_run, 'rdr': stage_rdr,
+    {'prepare': stage_prepare, 'calls': stage_calls, 'run': stage_run, 'rdr': stage_rdr,
      'report': stage_report}[a.cmd](a)
 
 

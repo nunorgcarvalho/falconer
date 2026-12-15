@@ -119,11 +119,11 @@ def peak_rss_gb():
 
 # ---- prepare -----------------------------------------------------------------------------------
 
-def simulate(pop_key, seed, scale, n_sites):
+def simulate(pop_key, seed, scale, n_sites, n_chrom=22):
     import popstatgensim as psg
     from popstatgensim import profiles
     P = POPS[pop_key]
-    gmap = psg.GenomeMap.human_like(n_sites).with_sex_ratio(RATIO_FM)
+    gmap = psg.GenomeMap.human_like(n_sites, n_chrom=n_chrom).with_sex_ratio(RATIO_FM)
     arch = psg.Architecture()
     arch.trait('y', psg.Additive(var=0.4, n_causal=500),
                psg.ParentalGenetic(var=0.1, n_causal=500), psg.Noise(var=0.5))
@@ -164,7 +164,7 @@ def stage_prepare(a):
     from popstatgensim.cohort.relatedness import ibd_segments_among
     os.makedirs(a.work, exist_ok=True)
     t0 = time.time()
-    sc = simulate(a.pop, a.seed, a.scale, a.sites)
+    sc = simulate(a.pop, a.seed, a.scale, a.sites, a.chroms)
     records = V.profile_records(sc)
     cohort = sc.cohort
     pop = cohort.pop
@@ -234,7 +234,7 @@ def stage_prepare(a):
     counts = {k: int(v) for k, v in zip(*np.unique(relcls[rows].astype(str),
                                                     return_counts=True))}
     log('classes:', json.dumps({k: v for k, v in sorted(counts.items())}))
-    prep = dict(pop=a.pop, seed=a.seed, scale=a.scale, profiles=records, n=int(n),
+    prep = dict(pop=a.pop, seed=a.seed, scale=a.scale, n_chrom=a.chroms, profiles=records, n=int(n),
                 arrays=inp.arrays, packed=packed, S=S, Gm=Gm, Gf=Gf, freq=freq, chrom=chrom,
                 cm=cm, pos=np.asarray(inp.pos), pairs=pairs, segs=segs, haps=haps,
                 y=y, g_dir=g_dir, g_par=g_par, nuc=nuc.astype(str), relcls=relcls.astype(str),
@@ -901,6 +901,8 @@ def main(argv=None):
     p.add_argument('--seed', type=int, default=1)
     p.add_argument('--scale', type=float, default=1.0)
     p.add_argument('--sites', type=int, default=N_SITES)
+    p.add_argument('--chroms', type=int, default=22,
+                   help='the first k human-like autosomes (stage B scales with them)')
     p.add_argument('--work', required=True)
     p = sub.add_parser('calls')
     p.add_argument('--work', required=True)

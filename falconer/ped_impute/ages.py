@@ -39,6 +39,17 @@ density of $\\Delta$ given $b_i$ and that $b_j$ lies in the recruitment window, 
 `learn` maximizes; it reads a parent-offspring pair from the parent's side, since the
 child's year given the parent's does not depend on the cohort's distribution of birth years.
 
+Known participation (`Participation`).  A flat window is not enough when eligibility is on age
+at a visit and participation varies with that age (UK Biobank: aged 40-69 on the visit date,
+participation about 3% at 40-44 and 9% at 60 and over).  Given $b_i$, the sampled relative $j$
+with visit year $v_j$ has $b_j$ with density proportional to $g_R(b_j - b_i)\, w(v_j - b_j)$,
+$w$ the relative participation by age at the visit, zero outside the eligible ages:
+`log_window_mass` then integrates $g_R$ against $w$, band by band (`log_density_window` omits
+the factor $w(v_j - b_j)$ itself, free of the age parameters).  The visit date enters per
+pair; rows without one keep the flat window.  The factor cancels between types for posteriors
+with known ages, so it matters only where age parameters are learned.  The participation is a
+known (user) input, not fitted.
+
 The joint form (layer 3).  On a whole pedigree hypothesis the same model is one Gaussian over
 the birth years of everyone in it, with the latent people and the couples' centers integrated
 out (`joint_log_density`).  Founders have a flat density, so the result is a density of the
@@ -47,7 +58,7 @@ people related by one path it is the Gaussian part of $g_R$ for the path's sexes
 person whose year is missing has it drawn from a normal with the cohort's mean and variance (a
 Gaussian stand-in for the average over $h$ of the pair form).
 
-Public names: AgeParams, Ages, gap_components, joint_log_density.
+Public names: AgeParams, Participation, Ages, gap_components, joint_log_density.
 """
 import itertools
 import math
@@ -59,7 +70,7 @@ from scipy import special, stats
 from . import priors as P
 from . import types as T
 
-__all__ = ['AgeParams', 'Ages', 'gap_components', 'joint_log_density']
+__all__ = ['AgeParams', 'Participation', 'Ages', 'gap_components', 'joint_log_density']
 
 _SEXES = (0, 1, -1)       # female, male, unknown (schema coding)
 
@@ -105,6 +116,65 @@ class AgeParams:
 
     def replace(self, **kw):
         return replace(self, **kw)
+
+
+@dataclass(frozen=True)
+class Participation:
+    """Known participation of the sampled people by age at their visit (module notes).
+
+    edges     ascending ages (years) bounding the bands [edges[k], edges[k + 1])
+    weights   relative participation in each band (only ratios matter; zero outside the
+              bands, i.e. not eligible)
+    source    where the values come from (free text, kept in the outputs)
+    """
+    edges: tuple
+    weights: tuple
+    source: str = ''
+
+    def __post_init__(self):
+        e = tuple(float(x) for x in self.edges)
+        w = tuple(float(x) for x in self.weights)
+        if len(e) != len(w) + 1 or len(w) < 1:
+            raise ValueError('Participation: need len(edges) == len(weights) + 1 >= 2')
+        if any(b <= a for a, b in zip(e[:-1], e[1:])):
+            raise ValueError('Participation: edges must be strictly ascending')
+        if any(not math.isfinite(x) or x < 0 for x in w) or max(w) <= 0:
+            raise ValueError('Participation: weights must be finite, nonnegative, not all zero')
+        object.__setattr__(self, 'edges', e)
+        object.__setattr__(self, 'weights', w)
+
+    @classmethod
+    def from_dict(cls, d):
+        """From {'age_edges': [...], 'weights': [...], 'source': str} (or an instance)."""
+        if isinstance(d, cls):
+            return d
+        return cls(edges=tuple(d['age_edges']), weights=tuple(d['weights']),
+                   source=str(d.get('source', '')))
+
+    def to_dict(self):
+        return {'age_edges': list(self.edges), 'weights': list(self.weights),
+                'source': self.source}
+
+    def weight_at(self, age):
+        """Relative participation at ages (array); zero outside the bands."""
+        age = np.asarray(age, dtype=float)
+        k = np.searchsorted(np.asarray(self.edges), age, side='right') - 1
+        ok = (k >= 0) & (k < len(self.weights))
+        return np.where(ok, np.asarray(self.weights)[np.clip(k, 0, len(self.weights) - 1)], 0.0)
+
+
+def _interval_mass(l, h, m, sd, sgn, a_min):
+    """Mass on [l, h] of one normal component (mean m, SD sd), truncated at the minimum
+    parent age when sgn is +1 or -1 (as in `Ages.components`), per row."""
+    z = 1.0
+    if sgn == 1:
+        l = np.maximum(l, a_min)
+        z = stats.norm.sf(a_min, m, sd)
+    elif sgn == -1:
+        h = np.minimum(h, -a_min)
+        z = stats.norm.cdf(-a_min, m, sd)
+    pm = np.clip(stats.norm.cdf(h, m, sd) - stats.norm.cdf(l, m, sd), 0.0, None)
+    return pm / np.maximum(z, 1e-300)
 
 
 def _binom_steps(m, ap):
@@ -314,22 +384,38 @@ class Ages:
                         out[kk] = special.logsumexp(lg + ww)
         return out
 
-    def log_density_window(self, code, b_i, b_j, sex_i, sex_j, extra_var, window):
-        """$\\log$ of the density of $b_j$ given $b_i$ and that $b_j$ lies in the recruitment
-        window (lo, hi): $g_R(b_j - b_i) / \\int_{lo}^{hi} g_R(b - b_i)\\,db$.  The
-        likelihood `learn` maximizes for the age parameters."""
+    def log_density_window(self, code, b_i, b_j, sex_i, sex_j, extra_var, window,
+                           visit=None, participation=None):
+        """$\\log$ of the density of $b_j$ given $b_i$ and that $j$ was sampled: with a flat
+        window (lo, hi), $g_R(b_j - b_i) / \\int_{lo}^{hi} g_R(b - b_i)\\,db$; with known
+        `participation` and $j$'s visit years `visit` (n,), the window is replaced, row by row
+        where the visit is known, by the participation by age at the visit (module notes;
+        the factor $w(v_j - b_j)$, free of the parameters, is left out).  The likelihood
+        `learn` maximizes for the age parameters."""
         lg = self.log_density(code, np.asarray(b_j, float) - np.asarray(b_i, float),
                               sex_i, sex_j, extra_var)
-        return lg - self.log_window_mass(code, b_i, sex_i, sex_j, extra_var, window)
+        return lg - self.log_window_mass(code, b_i, sex_i, sex_j, extra_var, window,
+                                         visit=visit, participation=participation)
 
-    def log_window_mass(self, code, b_i, sex_i, sex_j, extra_var, window):
-        """$\\log \\int_{lo}^{hi} g_R(b - b_i)\\,db$ per pair (with truncation)."""
+    def log_window_mass(self, code, b_i, sex_i, sex_j, extra_var, window, visit=None,
+                        participation=None):
+        """$\\log \\int g_R(b - b_i)\\, w(b)\\,db$ per pair (with truncation): $w$ is the
+        indicator of the window (lo, hi), or, where `participation` is given and the visit
+        year $v_j$ of $j$ is known, the participation by age at that visit ($w(b)$ is
+        band $k$'s weight for $v_j - b$ in band $k$)."""
         lo, hi = float(window[0]), float(window[1])
         b_i = np.atleast_1d(np.asarray(b_i, float))
         n = b_i.size
         si = np.broadcast_to(np.asarray(sex_i), (n,))
         sj = np.broadcast_to(np.asarray(sex_j), (n,))
         ev = np.broadcast_to(np.asarray(extra_var, dtype=float), (n,))
+        if participation is not None and visit is not None:
+            vis = np.broadcast_to(np.asarray(visit, dtype=float), (n,))
+            edges = np.asarray(participation.edges)
+            wts = np.asarray(participation.weights)
+        else:
+            vis = np.full(n, np.nan)
+            edges = wts = np.zeros(0)
         t = T.get_type(code)
         si_eff = si if (t.explicit and t.u == 0 and t.v > 0) else np.full(n, -1)
         sj_eff = sj if (t.explicit and t.v == 0 and t.u > 0) else np.full(n, -1)
@@ -343,22 +429,25 @@ class Ages:
                 w, m, v, sgn = self.components(t.code, a, b)
                 sd = np.sqrt(np.maximum(v[None, :] + self.params.rounding_var + ev[k][:, None],
                                         1e-12))
-                dlo = lo - b_i[k][:, None]
-                dhi = hi - b_i[k][:, None]
-                mass = np.zeros((k.sum(), w.size))
-                for q in range(w.size):
-                    l, h = dlo[:, 0], dhi[:, 0]
-                    z = 1.0
-                    if sgn[q] == 1:
-                        l = np.maximum(l, a_min)
-                        z = stats.norm.sf(a_min, m[q], sd[:, q])
-                    elif sgn[q] == -1:
-                        h = np.minimum(h, -a_min)
-                        z = stats.norm.cdf(-a_min, m[q], sd[:, q])
-                    pm = np.clip(stats.norm.cdf(h, m[q], sd[:, q]) -
-                                 stats.norm.cdf(l, m[q], sd[:, q]), 0.0, None)
-                    mass[:, q] = w[q] * pm / np.maximum(z, 1e-300)
-                out[k] = np.log(np.maximum(mass.sum(axis=1), 1e-300))
+                bi, vk = b_i[k], vis[k]
+                has_v = np.isfinite(vk)
+                # intervals of Delta = b - b_i and their weights, per row: the flat window
+                # where the visit is unknown, else one interval per participation band
+                ivs = [(lo - bi, hi - bi, np.where(has_v, 0.0, 1.0))]
+                if has_v.any():
+                    for q in range(wts.size):
+                        if wts[q] > 0:      # age in [e_q, e_q+1)  <=>  b in (v - e_q+1, v - e_q]
+                            ivs.append((vk - edges[q + 1] - bi, vk - edges[q] - bi,
+                                        np.where(has_v, wts[q], 0.0)))
+                mass = np.zeros(bi.size)
+                for l, h, ww in ivs:
+                    use = ww > 0
+                    if not use.any():
+                        continue
+                    for q in range(w.size):
+                        mass[use] += w[q] * ww[use] * _interval_mass(
+                            l[use], h[use], m[q], sd[use, q], sgn[q], a_min)
+                out[k] = np.log(np.maximum(mass, 1e-300))
         return out
 
     def moments(self, code, sex_i=-1, sex_j=-1):

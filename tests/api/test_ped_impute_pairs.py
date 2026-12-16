@@ -544,3 +544,77 @@ if __name__ == '__main__':
         if name.startswith('test_') and callable(f):
             f()
             print('ok', name)
+
+
+# ---- known participation by age at the visit (D-0193) -------------------------------------------
+
+def test_participation_mass_reduces_to_windows():
+    """One band of weight 1 is the flat window of the birth years eligible at the visit; two
+    bands are the weighted sum of their windows; rows without a visit keep the flat window."""
+    ag = A.Ages()
+    bi = np.array([1940.0, 1955.0, 1950.0])
+    vis = np.array([2008.0, 2007.25, np.nan])
+    win = (1930.0, 1975.0)
+    one = A.Participation((40, 70), (1.0,))
+    m1 = ag.log_window_mass('CHI', bi, 0, -1, 0.0, win, visit=vis, participation=one)
+    for q in range(2):
+        ref = ag.log_window_mass('CHI', bi[q:q + 1], 0, -1, 0.0, (vis[q] - 70, vis[q] - 40))
+        assert math.isclose(m1[q], ref[0], rel_tol=1e-9)
+    assert math.isclose(m1[2], ag.log_window_mass('CHI', bi[2:], 0, -1, 0.0, win)[0],
+                        rel_tol=1e-9)
+    two = A.Participation((40, 55, 70), (0.03, 0.09))
+    m2 = ag.log_window_mass('FS', bi[:1], -1, -1, 0.0, win, visit=vis[:1], participation=two)
+    a = np.exp(ag.log_window_mass('FS', bi[:1], -1, -1, 0.0, (2008 - 55, 2008 - 40)))
+    b = np.exp(ag.log_window_mass('FS', bi[:1], -1, -1, 0.0, (2008 - 70, 2008 - 55)))
+    assert math.isclose(float(np.exp(m2[0])), float(0.03 * a[0] + 0.09 * b[0]), rel_tol=1e-9)
+    assert np.allclose(two.weight_at([39.9, 40.0, 54.9, 55.0, 69.9, 70.0]),
+                       [0, 0.03, 0.03, 0.09, 0.09, 0])
+    assert A.Participation.from_dict(two.to_dict()) == two
+
+
+def _selected_po(rng, ap, part, n=40000):
+    """Parent-offspring pairs from the model, both sampled with probability proportional to
+    the participation at their age at a visit drawn in 2006-2010 (parents born 1936-1952)."""
+    bp = rng.uniform(1936, 1952, n)
+    sexp = rng.integers(0, 2, n)
+    mu = np.where(sexp == 1, ap.mean_father, ap.mean_mother)
+    bc = bp + mu + rng.normal(0, math.sqrt(ap.step_var), n)
+    vp, vc = rng.uniform(2006, 2010.5, n), rng.uniform(2006, 2010.5, n)
+    wmax = max(part.weights)
+    keep = ((rng.random(n) < part.weight_at(vp - bp) / wmax)
+            & (rng.random(n) < part.weight_at(vc - bc) / wmax) & (bc - bp >= ap.min_parent_age))
+    return bp[keep], bc[keep], sexp[keep].astype(np.int8), vp[keep], vc[keep]
+
+
+def test_participation_recovers_ages_that_a_flat_window_biases():
+    """Under an age gradient in participation (3% at 40-44 rising to 9% at 60-69), the flat
+    window misreads the parents' ages and the participation-weighted likelihood recovers them;
+    SEs are reported for every learned value."""
+    from types import SimpleNamespace
+    rng = np.random.default_rng(7)
+    truth = A.AgeParams(27.5, 30.5, 3.5, 3.5)
+    part = A.Participation((40, 45, 50, 55, 60, 70), (0.03, 0.045, 0.06, 0.075, 0.09))
+    bp, bc, sexp, vp, vc = _selected_po(rng, truth, part)
+    n = bp.size
+    assert n > 500
+    pd = SimpleNamespace(b1=bp, b2=bc, sex1=sexp, sex2=np.full(n, -1, np.int8),
+                         extra_var=np.zeros(n), v1=vp, v2=vc,
+                         window=(math.floor(min(bp.min(), bc.min())) - 0.5,
+                                 math.floor(max(bp.max(), bc.max())) + 0.5))
+    codes = ['u0v1a1']
+    gamma = np.ones((n, 1))
+    fixed = {'ages.sd_interval', 'ages.sd_spacing'}
+    est = {}
+    for label, rec in (('flat', None), ('part', part)):
+        sp = Le.SampleParams(rates={}, enrich={}, ages=truth.replace(mean_mother=25.0,
+                                                                     mean_father=28.0),
+                             family=P.FamilyModel.default(), nuisance={}, recruitment=rec)
+        sp, n_po, _ = Le._update_ages(sp, pd, codes, gamma, fixed, age_pseudo=0.0)
+        assert n_po == n
+        est[label] = sp
+    sp = est['part']
+    assert abs(sp.ages.mean_mother - truth.mean_mother) < 4 * sp.ages_se['mean_mother'] + 0.1
+    assert abs(sp.ages.mean_father - truth.mean_father) < 4 * sp.ages_se['mean_father'] + 0.1
+    assert set(sp.ages_se) == {'mean_mother', 'mean_father'}
+    bias_flat = abs(est['flat'].ages.mean_father - truth.mean_father)
+    assert bias_flat > abs(sp.ages.mean_father - truth.mean_father) + 0.5

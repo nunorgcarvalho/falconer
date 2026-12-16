@@ -31,7 +31,13 @@ with a stated pseudo-count, and never touching a value the user set:
   the child biased the means by several years at a 30-year window).  Full siblings are
   symmetric and use the approximation of a flat density of couple centers.  Maximized over $(\\mu_f, \\mu_m, \\log\\sigma_G, \\log\\sigma_S)$ with a normal
   prior at the defaults (SD 3 years for the means, 0.3 for the log SDs, at the default
-  `age_pseudo` = 10; its precision scales with `age_pseudo`).
+  `age_pseudo` = 10; its precision scales with `age_pseudo`).  With a known participation
+  by age at the visit (user value 'recruitment', `ages.Participation`) and visit years in the
+  individuals table, the flat window is replaced, pair by pair, by that participation (the
+  selection model of `ages`; D-0193).  Age values the user sets are held fixed (for UK Biobank
+  the means and sd_interval come from external births data, and only sd_spacing is learned).
+  Standard errors of the learned age values (`SampleParams.ages_se`) come from a numerical
+  Hessian of the penalized likelihood at the optimum (the delta method on the log SDs).
 * **nuisance parameters** of the library (`LEARNABLE`), one at a time by bounded 1-D
   maximization of the expected complete log likelihood plus a weak normal prior at the
   default; `ratio_fm` is never learned (1 in simulation, set about 1.6 for real data).
@@ -93,6 +99,9 @@ class SampleParams:
     background  pairs.Background or None
     distant     distant.KinshipDistant ('DS' of king_kin) or None (segment profiles keep
                 their 'DS' in `background`)
+    recruitment ages.Participation (user) or None: the known participation by age at the
+                visit used when age parameters are learned
+    ages_se     {field: SE} of the learned age values (penalized-likelihood Hessian)
     provenance  {name: 'default' | 'learned (n)' | 'user'} for 'rates.<g>', 'enrich.<code>',
                 'ages.<field>', 'family.<field>', 'nuisance.<name>', 'background'
     """
@@ -104,6 +113,8 @@ class SampleParams:
     background: object = None
     provenance: dict = field(default_factory=dict)
     distant: object = None
+    recruitment: object = None
+    ages_se: dict = field(default_factory=dict)
 
     def to_dict(self):
         """Every value with its provenance, as plain JSON values."""
@@ -112,6 +123,8 @@ class SampleParams:
                'nuisance': dict(self.nuisance),
                'background': None if self.background is None else self.background.to_dict(),
                'distant': None if self.distant is None else self.distant.to_dict(),
+               'recruitment': None if self.recruitment is None else self.recruitment.to_dict(),
+               'ages_se': dict(self.ages_se),
                'provenance': dict(self.provenance)}
         return out
 
@@ -143,6 +156,9 @@ def _apply_user(sp, user):
             getattr(sp, part)[k] = float(v)
             sp.provenance['%s.%s' % (part, k)] = 'user'
             fixed.add('%s.%s' % (part, k))
+    if user.get('recruitment'):
+        sp.recruitment = A.Participation.from_dict(user['recruitment'])
+        sp.provenance['recruitment'] = 'user'
     if user.get('background'):
         for k, v in user['background'].items():
             setattr(sp.background, k, float(v))
@@ -280,15 +296,19 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
         return replace(sp.ages, mean_mother=full[0], mean_father=full[1],
                        sd_interval=math.exp(full[2]), sd_spacing=math.exp(full[3]))
 
+    part = sp.recruitment
+
     def nll(x):
         ap = unpack(x)
         ag = A.Ages(ap, sp.family)
         tot = 0.0
         for rows, c, flip in sel:
             b1, b2, s1, s2 = pd.b1[rows], pd.b2[rows], pd.sex1[rows], pd.sex2[rows]
+            vj = pd.v1[rows] if flip else pd.v2[rows]      # the visit of the conditioned j
             if flip:
                 b1, b2, s1, s2 = b2, b1, s2, s1
-            v = ag.log_density_window(c, b1, b2, s1, s2, pd.extra_var[rows], pd.window)
+            v = ag.log_density_window(c, b1, b2, s1, s2, pd.extra_var[rows], pd.window,
+                                      visit=vj, participation=part)
             v = np.where(np.isfinite(v), v, -50.0)
             tot += v.sum()
         z = (np.where(free_mask, x, x0) - prior_mu) / prior_sd
@@ -298,6 +318,7 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
     res = optimize.minimize(nll, x0, method='Nelder-Mead',
                             options={'xatol': 1e-4, 'fatol': 1e-4, 'maxiter': 2000})
     sp.ages = unpack(res.x)
+    sp.ages_se = _age_se(nll, res.x, free_mask, names)
     for k in free:
         if k in ('mean_mother', 'mean_father'):
             n = n_po
@@ -307,6 +328,41 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
             n = n_po
         sp.provenance['ages.' + k] = 'learned (%d)' % n
     return sp, n_po, n_fs
+
+
+def _age_se(nll, x, free_mask, names, h=1e-3):
+    """SEs of the free age values from a central-difference Hessian of `nll` at x (the
+    means directly, the SDs by the delta method from their logs); NaN where the Hessian is
+    not positive definite."""
+    idx = np.flatnonzero(free_mask)
+    k = idx.size
+    H = np.zeros((k, k))
+    f0 = nll(x)
+
+    def f(da, db, sa, sb):
+        y = x.copy()
+        y[da] += sa * h
+        if db is not None:
+            y[db] += sb * h
+        return nll(y)
+
+    for a in range(k):
+        ia = idx[a]
+        H[a, a] = (f(ia, None, 1, 0) - 2 * f0 + f(ia, None, -1, 0)) / h ** 2
+        for b in range(a):
+            ib = idx[b]
+            H[a, b] = H[b, a] = (f(ia, ib, 1, 1) - f(ia, ib, 1, -1) - f(ia, ib, -1, 1)
+                                 + f(ia, ib, -1, -1)) / (4 * h ** 2)
+    out = {}
+    try:
+        np.linalg.cholesky(H)
+        se = np.sqrt(np.diag(np.linalg.inv(H)))
+    except np.linalg.LinAlgError:
+        se = np.full(k, np.nan)
+    for a in range(k):
+        nm = names[idx[a]]
+        out[nm] = float(se[a] * math.exp(x[idx[a]])) if nm.startswith('sd_') else float(se[a])
+    return out
 
 
 def _update_nuisance(sp, pd, lib, codes, gamma, fixed, kind, max_rows=20000, seed=0):

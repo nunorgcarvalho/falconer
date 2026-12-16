@@ -8,7 +8,7 @@
     res = he.fit_cross(grms, Y, X)                   # several traits: genetic covariances (he_cross)
     res = he.fit_cross_streaming(bed, Y, X)          # the same from genotypes
     res = he.fit_pairs([R1, R2], y, X, pairs=focal)  # over a set of pairs, sparse or pair-table
-                                                     # regressors, with an intercept (he_pairs)
+                                                     # regressors, these equations (he_pairs)
 
 Model and estimator
 -------------------

@@ -228,6 +228,8 @@ class RDRResult(Result):
     table() estimates:
         v_direct, v_nondirect     the direct total (direct components + pc_direct), and
                                   the non-direct total (parental components + pc_var)
+        v_environment             with shared-environment components (sibling, household,
+                                  mate pair; `environment`): their sum, in neither total
         pc_var, pc_var_raw        the variance along the PCs: model-corrected (added to the
                                   non-direct total) and the raw sample variance of the fitted
                                   PC values (fixed effects only)
@@ -292,6 +294,9 @@ class RDRResult(Result):
     fit: Result = field(default=None, repr=False)
     pc_beta: np.ndarray = None          # (k,) fixed PC effects (fixed only)
     pc_beta_cov: np.ndarray = None
+    environment: list = field(default_factory=list)     # shared-environment components
+    v_environment: float = 0.0                          # their sum (0 without any)
+    v_environment_se: float = 0.0
     individuals: np.ndarray = field(default=None, repr=False)
 
     _dict_exclude = ('individuals', 'fit')
@@ -299,6 +304,8 @@ class RDRResult(Result):
     def _params(self):
         yield 'v_direct', None, (), self.v_direct, self.v_direct_se
         yield 'v_nondirect', None, (), self.v_nondirect, self.v_nondirect_se
+        if self.environment:
+            yield 'v_environment', None, (), self.v_environment, self.v_environment_se
         yield 'pc_var', None, (), self.pc_var, self.pc_var_se
         yield 'pc_var_raw', None, (), self.pc_var_raw, np.nan
         yield 'pc_direct', None, (), self.pc_direct, self.pc_direct_se
@@ -758,15 +765,23 @@ def within_family_share(direct_pcs, pcs):
 
 def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_within_family=None,
         method='reml', pc_effect='fixed',
-        grm_names=None, direct=(0,), nondirect=None, covariate_names=None, log=None, n_threads=1,
-        **fit_kw):
+        grm_names=None, direct=(0,), nondirect=None, environment=None, covariate_names=None, log=None,
+        n_threads=1, **fit_kw):
     """RDR (or any multi-component) fit with PCs whose variance is returned to the non-direct
     total.  Returns an RDRResult (see the module docstring).
 
     grms        a GRMSet (e.g. falconer.grm.rdr) or a list of (n, n) arrays: by default the
-                three RDR matrices R_oo, R_pp, R_op in that order; or an RDROperators
-                (falconer.rdr.operators: the same matrices as genotype operators), fitted by
-                randomized Haseman-Elston with method='he' (see `fit_streaming`)
+                three RDR matrices R_oo, R_pp, R_op in that order, then any extra components
+                (a sibling, household or mate-pair indicator, `falconer.he_pairs.sibling_matrix`,
+                `group_matrix`; name them with grm_names; by default they are shared-environment
+                components, reported on their own and in v_environment, not in v_nondirect);
+                or scipy.sparse matrices (or a
+                he_pairs.SparseGRMs), e.g. RDR-IBD's, fitted with method='he' by
+                `falconer.he.fit_pairs` (he.fit's moment equations on sparse matrices;
+                fit_kw: se ('sandwich' or 'jackknife'), groups, blocks, n_blocks, n_probes, seed;
+                see he_pairs); or an RDROperators (falconer.rdr.operators: the same matrices as
+                genotype operators), fitted by randomized Haseman-Elston with method='he' (see
+                `fit_streaming`)
     y           (n,) phenotype, NaN = missing
     pcs         (n, k) PC matrix (any fixed-effect PCs: the probands', their parents', ...), or
                 None (then pc_var = 0 and the result is the plain fit)
@@ -801,9 +816,14 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
     pc_effect   'fixed' (default): PCs as fixed effects, pc_var from their fitted effects;
                 'random': PCs as an extra variance component with kernel (n/k) H_c
     grm_names   names of the GRMs (default the GRMSet's, or 'o', 'p', 'op' for three)
-    direct, nondirect
-                positions of the GRMs that make up the direct component (default (0,)) and the
-                non-direct one (default every other GRM)
+    direct, nondirect, environment
+                positions of the GRMs that make up the direct component (default (0,)), the
+                non-direct (parental genetic) one, and shared environment.  Defaults: with up
+                to three GRMs every GRM but the direct ones is non-direct; with more, the
+                non-direct ones are positions 1 and 2 (R_pp, R_op) and every later GRM is shared
+                environment (v_environment, in neither total).  Genetic extras beyond the
+                three RDR matrices (e.g. maternal and paternal splits) need nondirect=; a
+                given nondirect (or environment) makes the rest of the GRMs the other kind
     fit_kw      passed on to greml.fit or he.fit (solver, init, se, diagonal, ...); with
                 RDROperators: n_probes, seed, se ('auto', the default: 'sandwich' for parental
                 sums and 'jackknife' over sites for parental genotypes; or either, or None),
@@ -890,11 +910,27 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
     used = np.flatnonzero(ok)
     if len(used) < n_all:
         say('%d of %d individuals have the phenotype, every covariate and every PC' % (len(used), n_all))
+    for key_ in ('groups', 'blocks'):                  # per-individual jackknife labels follow the rows used
+        v_ = fit_kw.get(key_)
+        if v_ is not None and not isinstance(v_, str) and np.ndim(v_) == 1 and len(v_) == n_all \
+                and len(used) < n_all:
+            fit_kw[key_] = np.asarray(v_)[used]
 
+    from .he_pairs import SparseGRMs, _issparse
+    sparse_in = isinstance(grms, SparseGRMs) or _issparse(grms) or \
+        (isinstance(grms, (list, tuple)) and any(_issparse(K_) for K_ in grms))
+    if sparse_in:
+        if method != 'he':
+            raise ValueError("sparse relationship matrices are fitted by method='he' (falconer.he.fit_pairs); "
+                             "pass dense arrays for REML")
+        if pc_effect != 'fixed':
+            raise ValueError("sparse relationship matrices need pc_effect='fixed'")
+        if not isinstance(grms, SparseGRMs):
+            grms = SparseGRMs(list(grms) if isinstance(grms, (list, tuple)) else [grms])
     Ks, gnames = _dense_grms(grms, n_threads) if (pc_effect == 'random' and C is not None) else (None, None)
     G = grms
     if Ks is None:
-        if not stream and not (hasattr(G, 'G') and hasattr(G, 'lincomb')):
+        if not stream and not sparse_in and not (hasattr(G, 'G') and hasattr(G, 'lincomb')):
             G = greml.GRMSet.from_arrays(G if not (isinstance(G, np.ndarray) and G.ndim == 2) else [G],
                                          n_threads=n_threads or 1)
         if len(used) < n_all:
@@ -913,9 +949,22 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
     if len(comps) != K:
         raise ValueError('grm_names must name each GRM')
     direct = [int(i) for i in direct]
-    nondirect = [i for i in range(K) if i not in direct] if nondirect is None else [int(i) for i in nondirect]
-    if set(direct) & set(nondirect) or not all(0 <= i < K for i in direct + nondirect):
-        raise ValueError('direct and nondirect must be distinct positions among the %d GRMs' % K)
+    rest = [i for i in range(K) if i not in direct]
+    if nondirect is not None:
+        nondirect = [int(i) for i in nondirect]
+        environment = ([i for i in rest if i not in nondirect] if environment is None
+                       else [int(i) for i in environment])
+    elif environment is not None:
+        environment = [int(i) for i in environment]
+        nondirect = [i for i in rest if i not in environment]
+    elif K <= 3:
+        nondirect, environment = rest, []
+    else:
+        nondirect = [i for i in rest if i < 3]
+        environment = [i for i in rest if i >= 3]
+    allpos = direct + nondirect + environment
+    if len(set(allpos)) < len(allpos) or not all(0 <= i < K for i in allpos):
+        raise ValueError('direct, nondirect and environment must be distinct positions among the %d GRMs' % K)
 
     n = len(used)
     yk = y[used]
@@ -941,6 +990,8 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
     split_corr = np.nan
     if stream:
         from .rdr_stream import _he_fit as fitter
+    elif sparse_in:
+        from .he_pairs import fit_pairs as fitter
     else:
         fitter = greml.fit if method == 'reml' else he.fit
     pc_beta = pc_beta_cov = None
@@ -1049,6 +1100,8 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
         v_nd = v_nd_par + pc
         v_nd_se = float(np.sqrt(max(v_nd_par_var + pc_se ** 2, 0.0)))
         total = float(var.sum()) + pc + pc_dir
+    v_env = float(var[environment].sum()) if environment else 0.0
+    v_env_se = float(np.sqrt(max(cov[np.ix_(environment, environment)].sum(), 0.0))) if environment else 0.0
     v_d = float(var[direct].sum()) + pc_dir
     v_d_se = float(np.sqrt(max(cov[np.ix_(direct, direct)].sum() + pc_dir_se ** 2, 0.0)))
     nan2 = (np.nan, np.nan)
@@ -1068,7 +1121,8 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
                     pc_seg_parental_se=parts.get('spar', nan2)[1],
                     pc_seg_cross=parts.get('scross', nan2)[0], pc_seg_cross_se=parts.get('scross', nan2)[1],
                     pc_split_corr=float(split_corr), n_direct_pcs=int(l_), var=var_out, var_se=se_out, total=total,
-                    fit=r, pc_beta=pc_beta, pc_beta_cov=pc_beta_cov, individuals=used, messages=msgs,
+                    fit=r, pc_beta=pc_beta, pc_beta_cov=pc_beta_cov, environment=[comps[i] for i in environment],
+                    v_environment=v_env, v_environment_se=v_env_se, individuals=used, messages=msgs,
                     diagnostics=dict(r.diagnostics))
     if Dp is not None:
         res.diagnostics['within_family_share'] = [float(x) for x in share]

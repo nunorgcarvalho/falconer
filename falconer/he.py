@@ -7,6 +7,8 @@
     res = he.fit_streaming(bed, y, X)                # randomized, from genotypes (he_stream)
     res = he.fit_cross(grms, Y, X)                   # several traits: genetic covariances (he_cross)
     res = he.fit_cross_streaming(bed, Y, X)          # the same from genotypes
+    res = he.fit_pairs([R1, R2], y, X, pairs=focal)  # over a set of pairs, sparse or pair-table
+                                                     # regressors, these equations (he_pairs)
 
 Model and estimator
 -------------------
@@ -81,8 +83,8 @@ from .greml import _as_grmset
 from .results import Result
 from .threads import blas_threads
 
-__all__ = ['HEResult', 'HEStreamResult', 'HECrossResult', 'fit', 'fit_streaming', 'fit_cross',
-           'fit_cross_streaming', 'merge_cross']
+__all__ = ['HEResult', 'HEStreamResult', 'HECrossResult', 'HEPairsResult', 'fit', 'fit_streaming',
+           'fit_cross', 'fit_cross_streaming', 'merge_cross', 'fit_pairs']
 
 _CHUNK_DOUBLES = 1 << 22      # default size of an n-wide temporary: 4M doubles (32 MB)
 
@@ -483,4 +485,7 @@ def __getattr__(name):
     if name in ('HECrossResult', 'fit_cross', 'fit_cross_streaming', 'merge_cross'):
         from . import he_cross
         return getattr(he_cross, name)
+    if name in ('HEPairsResult', 'fit_pairs'):
+        from . import he_pairs
+        return getattr(he_pairs, name)
     raise AttributeError("module %r has no attribute %r" % (__name__, name))

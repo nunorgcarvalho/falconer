@@ -1,0 +1,177 @@
+"""falconer.he.fit_pairs: Haseman-Elston over a set of pairs (falconer/he_pairs.py)."""
+import numpy as np
+import pytest
+import scipy.sparse as sp
+
+from falconer import he
+from falconer.he_pairs import SparseGRMs, group_matrix, sibling_matrix, table_regressors
+from falconer.relreg import assign_blocks
+
+
+def _rsym(rng, n, dens):
+    M = rng.normal(size=(n, n)) * (rng.random((n, n)) < dens)
+    M = np.triu(M, 1)
+    M = M + M.T
+    np.fill_diagonal(M, 1.0)
+    return M
+
+
+@pytest.fixture(scope='module')
+def small():
+    rng = np.random.default_rng(1)
+    n = 60
+    d = dict(n=n, fam=rng.integers(0, 15, n), Ks=[_rsym(rng, n, 0.2), _rsym(rng, n, 0.1)],
+             y=rng.normal(size=n), X=rng.normal(size=(n, 2)), focal=rng.random(n) < 0.3)
+    d['y'][3] = np.nan
+    return d
+
+
+def _brute(d, mode, excl, nb, explicit=None):
+    """The moment equations of he.fit (diagonal=False) with the test matrices restricted to the
+    enumerated set of pairs, densely, and their solution with each hash block's pairs removed
+    (residuals and projection kept)."""
+    y, X, Ks, f, fam = d['y'], d['X'], d['Ks'], d['focal'], d['fam']
+    used = np.flatnonzero(np.isfinite(y))
+    m = len(used)
+    Q, _ = np.linalg.qr(np.column_stack([np.ones(m), X[used]]))
+    P = np.eye(m) - Q @ Q.T
+    r = P @ y[used]
+    Kk = [K[np.ix_(used, used)] for K in Ks]
+    fu, fa = f[used], fam[used]
+    keep_set = None
+    if explicit is not None:
+        new = {o: k for k, o in enumerate(used)}
+        keep_set = {(min(new[a], new[b]), max(new[a], new[b])) for a, b in zip(*explicit) if a in new and b in new}
+    S = np.zeros((m, m), dtype=bool)
+    for i in range(m):
+        for j in range(i + 1, m):
+            if mode == 'focal' and not (fu[i] or fu[j]):
+                continue
+            if mode == 'listed' and all(K[i, j] == 0 for K in Kk):
+                continue
+            if keep_set is not None and (i, j) not in keep_set:
+                continue
+            if excl and fa[i] == fa[j]:
+                continue
+            S[i, j] = S[j, i] = True
+    A = [K * S for K in Kk] + [np.eye(m)]
+    Km = Kk + [np.eye(m)]
+    blk = assign_blocks(fa, n_blocks=nb, method='hash')
+
+    def solve(keep):
+        w = np.outer(keep, keep)                       # pairs with no member deleted
+        PAP = [P @ Aa @ P for Aa in A]
+        M = np.array([[np.sum(PAP[a] * Km[k] * w) for k in range(len(Km))] for a in range(len(A))])
+        q = np.array([r @ (Aa * w) @ r for Aa in A])
+        return np.linalg.solve(M, q)
+    est = solve(np.ones(m, dtype=bool))
+    loo = np.array([solve(blk != bb) for bb in range(nb)])
+    return est, loo, int(np.triu(S, 1).sum())
+
+
+@pytest.mark.parametrize('mode', ['all', 'focal', 'listed'])
+@pytest.mark.parametrize('excl', [False, True])
+def test_matches_brute_force(small, mode, excl):
+    pairs = {'all': None, 'focal': small['focal'], 'listed': 'listed'}[mode]
+    res = he.fit_pairs(small['Ks'], small['y'], small['X'], pairs=pairs,
+                       exclude_within=small['fam'] if excl else None, groups=small['fam'], n_blocks=7,
+                       se='jackknife')
+    b, loo, n_pairs = _brute(small, mode, excl, 7)
+    assert res.n_pairs == n_pairs
+    np.testing.assert_allclose(res.estimates[:3], b, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(res.loo[:, :3], loo, rtol=0, atol=1e-10)
+    assert res.block_method == 'hash'
+
+
+def test_explicit_pairs(small):
+    rng = np.random.default_rng(3)
+    n = small['n']
+    a = rng.integers(0, n, 300)
+    b = rng.integers(0, n, 300)
+    keep = a != b
+    a, b = a[keep], b[keep]
+    res = he.fit_pairs(small['Ks'], small['y'], small['X'], pairs=(a, b), groups=small['fam'], n_blocks=7,
+                       se='jackknife')
+    bb, loo, n_pairs = _brute(small, 'all', False, 7, explicit=(a, b))
+    assert res.n_pairs == n_pairs
+    np.testing.assert_allclose(res.estimates[:3], bb, atol=1e-10)
+    np.testing.assert_allclose(res.loo[:, :3], loo, atol=1e-10)
+
+
+def test_input_forms_agree(small):
+    Ks = small['Ks']
+    r_dense = he.fit_pairs(Ks, small['y'], small['X'], pairs=small['focal'], groups=small['fam'], n_blocks=7)
+    r_sparse = he.fit_pairs([sp.csr_matrix(K) for K in Ks], small['y'], small['X'], pairs=small['focal'],
+                            groups=small['fam'], n_blocks=7)
+    r_set = he.fit_pairs(SparseGRMs(Ks, ['a', 'b']), small['y'], small['X'], pairs=small['focal'],
+                         groups=small['fam'], n_blocks=7)
+    iu, xu = np.triu_indices(small['n'], 1)
+    tab = table_regressors(iu, xu, {'a': Ks[0][iu, xu], 'b': Ks[1][iu, xu]})
+    r_tab = he.fit_pairs(tab, small['y'], small['X'], pairs=small['focal'], groups=small['fam'], n_blocks=7,
+                         diag={'a': 1.0, 'b': 1.0})
+    for r in (r_sparse, r_set, r_tab):
+        np.testing.assert_allclose(r.estimates, r_dense.estimates, atol=1e-12)
+        np.testing.assert_allclose(r.var_se, r_dense.var_se, rtol=1e-9)
+    assert r_set.components == ['a', 'b'] and r_tab.components == ['a', 'b']
+    assert r_dense.get('var', 'grm1').estimate == r_dense.var[0]
+    assert np.isfinite(r_dense.var_e)
+
+
+def test_equals_he_fit():
+    """Dense matrices, all pairs: he.fit's equations exactly (estimates, jackknife values and the
+    exact sandwich); the probe sandwich agrees with the exact one."""
+    rng = np.random.default_rng(2)
+    n, m = 200, 400
+    Z = rng.binomial(2, 0.3, size=(n, m)).astype(float)
+    Z = (Z - Z.mean(0)) / Z.std(0)
+    K = Z @ Z.T / m
+    fam = np.arange(n) // 2
+    S = (fam[:, None] == fam[None, :]).astype(float)
+    V = 0.5 * K + 0.2 * S + 0.3 * np.eye(n)
+    y = np.linalg.cholesky(V) @ rng.normal(size=n) + 2.0
+    X = rng.normal(size=(n, 2))
+    r0 = he.fit_pairs([K, S], y, X, n_probes=0, groups=fam, n_blocks=20, blocks='contiguous')
+    r1 = he.fit_pairs([K, S], y, X, n_probes=400, groups=fam, n_blocks=20)
+    h = he.fit([K, S], y, X, n_probes=0)
+    hj = he.fit([K, S], y, X, se='jackknife', groups=fam, n_blocks=20)
+    np.testing.assert_allclose(r0.var, h.var, rtol=1e-6, atol=1e-7)          # he.fit: single precision
+    np.testing.assert_allclose(r0.var_se, h.var_se, rtol=1e-5)
+    np.testing.assert_allclose(r0.jackknife, hj.jackknife, rtol=1e-5, atol=1e-7)
+    np.testing.assert_allclose(r1.var_se, r0.var_se, rtol=0.1)
+    assert r0.se_probes == 0 and r1.se_probes == 400
+    assert r0.cov_jackknife.shape == (4, 4)
+
+
+def test_validation(small):
+    K = small['Ks'][0].copy()
+    K[0, 1] += 1.0
+    with pytest.raises(ValueError, match='not symmetric'):
+        he.fit_pairs([K], small['y'])
+    with pytest.raises(ValueError, match='listed twice'):
+        he.fit_pairs({'a': (np.array([0, 1]), np.array([1, 0]), np.array([1.0, 1.0]))}, small['y'])
+    with pytest.raises(ValueError, match='distinct'):
+        he.fit_pairs({'a': (np.array([0, 2]), np.array([0, 1]), np.array([1.0, 1.0]))}, small['y'])
+    with pytest.raises(ValueError, match='one jackknife block'):
+        he.fit_pairs(small['Ks'], small['y'], exclude_within=small['fam'], groups=np.arange(small['n']))
+    msgs = []
+    he.fit_pairs({'a': (np.array([0, 2]), np.array([1, 3]), np.array([1.0, 2.0]))},
+                 np.r_[np.ones(4), np.zeros(56)] + np.arange(60) * 0.01, n_blocks=5, se='jackknife', log=msgs.append)
+    assert any('no diagonal for a' in v for v in msgs)       # a pair table without diag=
+
+
+def test_group_matrices():
+    M = group_matrix(['a', 'b', 'a', None, 'b', 'c'])
+    D = M.toarray()
+    assert D[0, 2] == 1 and D[1, 4] == 1 and D[0, 1] == 0 and D[3].sum() == 1 and np.all(np.diag(D) == 1)
+    S = sibling_matrix([0, 0, 0, -1, 2], [1, 1, 5, 1, 3]).toarray()
+    assert S[0, 1] == 1 and S[0, 2] == 0 and S[3].sum() == 1
+
+
+def test_blocks_line_up_with_sibreg():
+    rng = np.random.default_rng(4)
+    n = 300
+    fam = rng.integers(0, 120, n).astype(str)
+    K = group_matrix(fam)
+    y = rng.normal(size=n)
+    res = he.fit_pairs([K], y, groups=fam, n_blocks=30, se='jackknife')
+    np.testing.assert_array_equal(res.block, assign_blocks(fam, n_blocks=30, method='hash'))

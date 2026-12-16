@@ -1,0 +1,520 @@
+"""RDR-IBD segment pass and assembly (falconer.rdr_ibd_grm; design notes/fam_impute/
+rdr_ibd_design.md sections 2.2, 2.3, 3, 4, 10, 11).
+
+Fast tests run on synthetic pair sums and hand-built units; the exactness test runs the whole
+path (trace every couple, pass the true segments) on a small popstatgensim cohort and compares
+every class with the truth from the founder labels (skipped without popstatgensim)."""
+import os
+import sys
+
+import numpy as np
+import scipy.sparse as sps
+import pytest
+
+sys.path.insert(0, os.path.dirname(__file__))
+
+from falconer import rdr_ibd_grm as G  # noqa: E402
+from falconer.rdr_ibd_grm import _make_units, _join, _NK  # noqa: E402
+
+
+# ---- the join ------------------------------------------------------------------------------------
+
+def _units(pieces, n, length=30.0):
+    """_Units from rows (hap code, unit, x0, x1, v0, v1), blocks of 5 cM."""
+    a = np.array(pieces, float)
+    return _make_units(a[:, 0], a[:, 1], a[:, 2], a[:, 3], a[:, 4], a[:, 5], 5.0, length, n=n)
+
+
+def _seg(u, a, b, s, e, part):
+    """Segments split at the blocks, as the pass does: arguments for `_join`."""
+    row, lo, hi, k = G._split(np.asarray(s, float), np.asarray(e, float), 5.0)
+    return (np.asarray(a)[row] * u.nb + k, np.asarray(b)[row] * u.nb + k, lo, hi,
+            np.asarray(part)[row])
+
+
+def _numeric(f, g, lo, hi, m=200001):
+    x = np.linspace(lo, hi, m)
+    return np.trapezoid(f(x) * g(x), x)
+
+
+def test_join_integrates_products_of_linear_pieces():
+    n = 3
+    # person 0: U (side 0) on hap code 2 (person 1's hap 0), ramp 0 -> 1 on [0, 10], then 1
+    # person 2: T (side 1) on hap code 4 (own hap 0), constant 1 on [0, 30]
+    u0 = 0 * _NK + 1 * 2 + 0
+    t2 = 2 * _NK + 0 * 2 + 1
+    U = _units([(2, u0, 0, 10, 0, 1), (2, u0, 10, 30, 1, 1), (4, t2, 0, 30, 1, 1)], n)
+    a, b = np.array([2]), np.array([4])
+    s, e = np.array([5.0]), np.array([25.0])
+    key, col, val = _join(U, *_seg(U, a, b, s, e, [0]), n)
+    f = lambda x: np.where(x < 10, x / 10, 1.0)  # noqa: E731
+    want = _numeric(f, lambda x: np.ones_like(x), 5, 25)
+    assert key.tolist() == [0 * n + 2] * key.size
+    assert set(col.tolist()) == {2 * 1 + 0}           # class UT (person 0's U, person 2's T)
+    assert abs(val.sum() - want) < 1e-9
+    # the segment listed from the other end: the same class of the pair (0, 2)
+    key, col, val = _join(U, *_seg(U, b, a, s, e, [1]), n)
+    assert set(col.tolist()) == {2 * 1 + 1} and abs(val.sum() - want) < 1e-9
+
+
+def test_join_coincidence_and_same_person():
+    n = 2
+    # one haplotype (code 0, person 0's hap 0) carries person 0's own T and person 1's U
+    t0 = 0 * _NK + 0 * 2 + 0
+    u1 = 1 * _NK + 1 * 2 + 1
+    U = _units([(0, t0, 0, 10, 1, 1), (0, u1, 0, 10, 1, 0)], n)
+    key, col, val = _join(U, *_seg(U, [0], [0], [0.0], [10.0], [0]), n, coincide=True)
+    # TU of the pair (0, 1): integral of 1 * (1 - x/10) on [0, 10] = 5, counted once
+    assert set(col.tolist()) == {2 * 2 + 0}
+    assert abs(val.sum() - 5.0) < 1e-12
+
+
+# ---- fills and calibration (design section 3) -------------------------------------------------
+
+def _toy(n=1200, seed=1, seg=5.0, L=3500.0, mu=4e-4, sd=0.8, hold=0.25):
+    """Pair sums of a cohort with pair-specific IBD rates (family effects) and coverage 0, 1/2,
+    3/4 or 1; IBD counts Poisson in segments of `seg` cM.  Returns the sums and the truth of
+    the full untransmitted classes."""
+    rng = np.random.default_rng(seed)
+    c = rng.choice([0.0, 0.5, 0.75, 1.0], size=n, p=[0.5, 0.25, 0.15, 0.1])
+    fam = rng.integers(0, n // 3, n)
+    ii, xx = np.triu_indices(n, 1)
+    fe = rng.normal(0, sd, n // 3)
+    rho = mu * np.exp(fe[fam[ii]] + fe[fam[xx]] - sd * sd)
+    tp = np.array([1 - hold, hold])
+    out = np.zeros((ii.size, 6, 2))
+    for part in (0, 1):
+        for k, ex in enumerate((np.ones(ii.size), c[ii], c[xx], c[ii] * c[xx])):
+            out[:, k, part] = rng.poisson(rho * 4 * tp[part] * ex * L / seg) * seg
+    truth = np.zeros((ii.size, 3))
+    for k, ex in ((1, c[ii]), (2, c[xx]), (3, c[ii] * c[xx])):
+        truth[:, k - 1] = out[:, k].sum(1) + rng.poisson(rho * 4 * (1 - ex) * L / seg) * seg
+    keep = out.reshape(ii.size, -1).sum(1) > 0
+    cov = np.zeros((n, 2, 2))
+    cov[:, :, 0] = (c * L * tp[0])[:, None]
+    cov[:, :, 1] = (c * L * tp[1])[:, None]
+    ps = G.PairSums(ids=np.arange(n).astype(str), keys=(ii * n + xx)[keep], sums=out[keep],
+                    window=np.zeros(keep.sum()), cov=cov, certain=np.stack([c * L] * 2, 1),
+                    mapped=np.full(n, L), L=L, L_part=L * tp, sibship=-1 - np.arange(n),
+                    family=fam)
+    return ps, ii, xx, out, truth / L, c, rho
+
+
+def test_calibrated_fill_toy():
+    ps, ii, xx, out, truth, c, rho = _toy()
+    cal = G.calibrate_fill(ps)
+    # mean rate and rate variance of the realized pair rates, within a few SE
+    assert abs(cal.mu - rho.mean()) < 4 * cal.mu_se
+    assert abs(cal.tau2 - rho.var()) < 4 * cal.tau2_se + 0.1 * rho.var()
+    assert 0 < cal.w_none < cal.w_one < cal.w_full < 1
+    D = out.sum(2)[:, :4] / ps.L
+    e = np.stack([c[ii], c[xx], c[ii] * c[xx]], 1)
+    slopes = {}
+    for rule in ('mean', 'ratio', 'calibrated'):
+        F = G.fill_classes(D, e, rule, cal)
+        part = (e[:, 0] > 0) & (e[:, 0] < 1)
+        slopes[rule] = np.polyfit(F[part, 1], truth[part, 0], 1)[0]
+    # design section 3: true entries more spread than mean-filled ones (slope > 1), ratio
+    # noisy (slope < 1), calibrated fill the conditional expectation (slope 1)
+    assert slopes['mean'] > 1.15
+    assert slopes['ratio'] < 0.9
+    assert abs(slopes['calibrated'] - 1) < 0.08
+
+
+def test_fill_rules_on_fully_covered_pairs_change_nothing():
+    D = np.array([[0.1, 0.02, 0.03, 0.01]])
+    e = np.ones((1, 3))
+    cal = G.FillCalibration(mu=1e-3, tau2=1e-6, sigma2=1e-6, slope=0.5, w_full=0, w_one=0,
+                            w_none=0)
+    for rule in ('mean', 'ratio', 'calibrated'):
+        assert np.allclose(G.fill_classes(D, e, rule, cal), D)
+
+
+def test_assemble_dense_equals_sparse_plus_low_rank():
+    ps, *_ = _toy(n=120, seed=3)
+    cal = G.calibrate_fill(ps, n_blocks=10)
+    foc = G.select_focal(ps, 'expected', 0.5)
+    for rule in ('mean', 'calibrated'):
+        dn = G.assemble(ps, fill=rule, calibration=cal, focal=foc, output='dense')
+        sp = G.assemble(ps, fill=rule, calibration=cal, focal=foc, output='sparse')
+        s = 1 - dn.k0
+        cen = {'R_oo': 2 * dn.k0 / s, 'R_op': 4 * dn.k0 / s, 'R_pp': 4 * dn.k0 / s}
+        listed = np.zeros((ps.n, ps.n), bool)
+        listed[ps.i, ps.x] = listed[ps.x, ps.i] = True
+        off = ~np.eye(ps.n, dtype=bool)
+        for name in ('R_oo', 'R_op', 'R_pp'):
+            Dm, Sm = getattr(dn, name), getattr(sp, name).toarray()
+            assert np.allclose(np.diag(Dm), 1.0)
+            assert np.allclose(Dm[listed], Sm[listed] - cen[name])
+            U, V = sp.low_rank[name]
+            low = U @ V.T
+            un = off & ~listed
+            if rule == 'mean':
+                assert np.allclose(Dm[un], low[un] - cen[name], atol=1e-12)
+            else:   # w at a common exposure: the order of mu w differences
+                assert np.abs(Dm[un] - (low[un] - cen[name])).max() < 4 * cal.mu / s
+
+
+def test_combine_and_save_round_trip(tmp_path):
+    ps, *_ = _toy(n=80, seed=5)
+    # split the pairs into two "chromosomes" and sum back
+    h = ps.keys.size // 2
+    parts = []
+    for sl in (slice(0, h), slice(h, None)):
+        parts.append(G.PairSums(ids=ps.ids, keys=ps.keys[sl], sums=ps.sums[sl] / 1.0,
+                                window=ps.window[sl], cov=ps.cov / 2, certain=ps.certain / 2,
+                                mapped=ps.mapped / 2, L=ps.L, L_part=ps.L_part / 2,
+                                sibship=ps.sibship, family=ps.family))
+    parts[1].save(tmp_path / 'b.npz')
+    back = G.combine([parts[0], G.PairSums.load(tmp_path / 'b.npz')])
+    assert np.array_equal(back.keys, ps.keys)
+    assert np.allclose(back.sums, ps.sums) and np.allclose(back.cov, ps.cov)
+    t0, t1 = back.table(), ps.table()
+    for k in t1:
+        assert np.allclose(t0[k], t1[k])
+
+
+def test_select_focal_rules():
+    people = dict(coverage=np.array([0.0, 0.3, 0.6, 1.0]),
+                  coverage_certain=np.array([0.0, 0.0, 0.5, 1.0]))
+    assert G.select_focal(people).tolist() == [False, False, True, True]
+    assert G.select_focal(people, 'expected', 0.5).tolist() == [False, False, True, True]
+    assert G.select_focal(people, 'any').tolist() == [False, True, True, True]
+    assert G.select_focal(people, 'everyone').all()
+
+
+# ---- the whole path on popstatgensim -------------------------------------------------------------
+
+def _psgs_cohort(seed, n_founders=150, gens=3):
+    import test_transmission_chain as tc
+    psg = tc._psgs()
+    if psg is None:
+        return None
+    try:
+        from popstatgensim.cohort.relatedness import ibd_segments_among
+    except Exception:
+        return None
+    from falconer.fam_impute import FamilyGraph
+    from falconer.fam_impute.transmission import SexMaps
+    from falconer.ped_impute.segments import SegmentIndex
+    gm = psg.GenomeMap.uniform(3000, n_chrom=2, morgans=0.8).with_sex_ratio(1.6)
+    names = ['0', '1']
+    pop = psg.Population(genome=gm, founders=psg.founders.Independent(n=n_founders),
+                         mating=psg.Mating(offspring=psg.Offspring.poisson()), seed=seed)
+    pop.run(gens)
+    ind = pop.individuals
+    mo, fa = np.asarray(ind.mother), np.asarray(ind.father)
+    gen = np.asarray(ind.generation)
+    Gm = gen.max()
+    rng = np.random.default_rng(seed)
+    geno = (((gen == Gm) & (rng.random(gen.size) < 0.8)) |
+            ((gen == Gm - 1) & (rng.random(gen.size) < 0.4)) |
+            ((gen == Gm - 2) & (rng.random(gen.size) < 0.3)))
+    gidx = np.flatnonzero(geno)
+    row = np.full(gen.size, -1)
+    row[gidx] = np.arange(gidx.size)
+    fam = FamilyGraph(mo, fa, row, sex=np.asarray(ind.sex))
+    ids = np.arange(gen.size).astype(str)
+    hs = ibd_segments_among(pop, gidx)
+    tab = dict(id1=hs.i.astype(str), id2=hs.j.astype(str), hap1=hs.hap_i.astype(int),
+               hap2=hs.hap_j.astype(int), chrom=np.array(names)[hs.chrom],
+               start_cm=hs.start_cm, end_cm=hs.end_cm)
+    maps = SexMaps.from_genome_map(gm, names=names)
+    return pop, fam, geno, ids, SegmentIndex(tab), maps, names
+
+
+def _labels_on_grid(pop, idx, chrom, grid_cm):
+    store = pop.genome
+    mp = store.map
+    mos = store.mosaics(np.asarray(idx, np.int64))
+    base = int(np.asarray(mp.chrom_ticks)[chrom])
+    ticks = base + np.floor(np.asarray(grid_cm) * mp.ticks_per_morgan / 100.0).astype(np.int64)
+    off, left, fnd = mos.offsets, np.asarray(mos.left, np.int64), np.asarray(mos.founder)
+    out = np.empty((len(idx) * 2, ticks.size), fnd.dtype)
+    for r in range(len(idx) * 2):
+        lo, hi = off[r], off[r + 1]
+        j = np.searchsorted(left[lo:hi], ticks, 'right') - 1
+        out[r] = fnd[lo + np.clip(j, 0, hi - lo - 1)]
+    return out.reshape(len(idx), 2, ticks.size)
+
+
+def _coverage_on_grid(cm, ps, chrom, grid, T):
+    """(n, 2, G) the maps' P(U covered), attached to the true parental side (the map's side is
+    matched through the founder label of its T role's carrier: the chain does not identify
+    mother and father)."""
+    pos = {p: q for q, p in enumerate(ps.ids.tolist())}
+    cov = np.zeros((ps.n, 2, grid.size))
+    for (c, ch), m in cm.carriers.items():
+        if ch != chrom:
+            continue
+        inside, k0, k1, t = m.locate(grid)
+        for r in range(m.n_roles):
+            p = pos.get(str(m.role_proband[r]))
+            if m.role_transmitted[r] or p is None:
+                continue
+            v = 1.0 - m.uncovered[:, r]
+            val = np.where(inside, (1 - t) * v[np.where(inside, k0, 0)] +
+                           t * v[np.where(inside, k1, 0)], 0.0)
+            s = int(m.role_parent[r])
+            rt = m.role(m.role_proband[r], s, True)
+            car, qq = m.carriers_of(rt, grid)
+            best = car[np.argmax(qq, axis=1)]
+            cp = np.array([pos[str(x)] for x in m.carrier_person[best]])
+            lab = T[cp, m.carrier_hap[best], np.arange(grid.size)]
+            # where i's two parental labels coincide (autozygous: inbreeding in a small
+            # population) the side is not identified, and either assignment gives the same
+            # truth: keep the map's
+            ts = np.where((lab == T[p, s]) | (T[p, 0] == T[p, 1]), s, 1 - s)
+            for ss in (0, 1):
+                cov[p, ss, ts == ss] = val[ts == ss]
+    return cov
+
+
+def _sides_resolved(cm, ps):
+    """(n,) bool: every T role of the person has one carrier with q >= 0.99 at every site
+    of its maps (True for people without a map)."""
+    pos = {p: q for q, p in enumerate(ps.ids.tolist())}
+    out = np.ones(ps.n, bool)
+    for m in cm.carriers.values():
+        for r in np.flatnonzero(m.role_transmitted).tolist():
+            p = pos.get(str(m.role_proband[r]))
+            if p is None:
+                continue
+            _, q = m.carriers_of(r)
+            if q.size and q.max(1).min() < 0.99:
+                out[p] = False
+    return out
+
+
+def _truth(pop, ps, cm, names, step, keys, full):
+    """Per pair (keys) the six classes (cM) from the founder labels; U weighted by the maps'
+    coverage, or (full) every U counted."""
+    anal = ps.ids.astype(np.int64)
+    ind = pop.individuals
+    par = np.stack([np.asarray(ind.mother)[anal], np.asarray(ind.father)[anal]], 1)
+    need = np.unique(np.r_[anal, par[par >= 0]])
+    where = {v: q for q, v in enumerate(need.tolist())}
+    n = ps.n
+    I, X = keys // n, keys % n
+    out = np.zeros((keys.size, 6))
+    for ci, name in enumerate(names):
+        grid = np.arange(step / 2, cm.length[name], step)
+        lab = _labels_on_grid(pop, need, ci, grid)
+        T = lab[[where[v] for v in anal.tolist()]]
+        U = np.zeros_like(T)
+        for s in (0, 1):
+            ok = par[:, s] >= 0
+            P = lab[[where[v] for v in par[ok, s].tolist()]]
+            U[ok, s] = np.where(P[:, 0] == T[ok, s], P[:, 1], P[:, 0])
+        cov = np.ones((n, 2, grid.size)) if full else _coverage_on_grid(cm, ps, name, grid, T)
+        for q, (i, x) in enumerate(zip(I.tolist(), X.tolist())):
+            tt = T[i][:, None] == T[x][None, :]
+            ci_, cx_ = cov[i][:, None], cov[x][None, :]
+            out[q] += step * np.array([
+                tt.sum(), ((U[i][:, None] == T[x][None, :]) * ci_).sum(),
+                ((T[i][:, None] == U[x][None, :]) * cx_).sum(),
+                ((U[i][:, None] == U[x][None, :]) * ci_ * cx_).sum(), (tt * ci_).sum(),
+                (tt * cx_).sum()])
+    return out
+
+
+@pytest.fixture(scope='module')
+def psgs_path():
+    """A popstatgensim cohort (150 founders, 3 generations, 232 genotyped) traced with the
+    chain's limits at a tenth of the defaults: about 8 minutes on one core (30 at the
+    defaults, a few inbred windows dominating)."""
+    from falconer.fam_impute.transmission import LabelModel
+    from falconer.fam_impute.transmission import ChainOptions
+    co = _psgs_cohort(7)
+    if co is None:
+        pytest.skip('popstatgensim (PSGS_SRC) not available')
+    pop, fam, geno, ids, segs, maps, names = co
+    labels = LabelModel.preset('phased', ids[geno], switch_per_cm=0.0)
+    opts = ChainOptions(max_live=4_000, max_steps=8_000_000, start_steps=800_000,
+                        lump_max_steps=8_000_000)
+    cm = G.trace_cohort(fam, segs, maps, labels, ids=ids, opts=opts)
+    ps = G.segment_pass(cm, segs)
+    return pop, fam, ids, segs, names, cm, ps
+
+
+def _implied(pop, ps, cm, names, step, keys):
+    """Per pair (keys) the six classes (cM) implied by the pass's own units (carrier posteriors)
+    with true IBD (founder labels) in place of segments: what the pass must return given exact
+    segments, computed without the join."""
+    anal = ps.ids.astype(np.int64)
+    n = ps.n
+    pidx = {p: q for q, p in enumerate(ps.ids.tolist())}
+    I, X = keys // n, keys % n
+    out = np.zeros((keys.size, 6))
+    for ci, name in enumerate(names):
+        grid = np.arange(step / 2, cm.length[name], step)
+        T = _labels_on_grid(pop, anal, ci, grid)
+        u = G._build_units(cm, name, pidx, n)
+        F = int(T.max()) + 1
+        acc = {}
+        for j in range(u.H.size):
+            p, k = divmod(int(u.unit[j]), _NK)
+            a, b = np.searchsorted(grid, u.x0[j]), np.searchsorted(grid, u.x1[j])
+            if b <= a:
+                continue
+            y = np.arange(a, b)
+            t = (grid[y] - u.x0[j]) / max(u.x1[j] - u.x0[j], 1e-12)
+            h = int(u.H[j])
+            acc.setdefault((p, k // 2), []).append(
+                (y * F + T[h // 2, h % 2, y], u.v0[j] + (u.v1[j] - u.v0[j]) * t))
+        W = {}
+        for key, lst in acc.items():
+            kk = np.concatenate([x for x, _ in lst])
+            uk, inv = np.unique(kk, return_inverse=True)
+            W[key] = (uk, np.bincount(inv.ravel(), weights=np.concatenate([v for _, v in lst])))
+
+        def dot(a, b):
+            if a not in W or b not in W:
+                return 0.0
+            _, ia, ib = np.intersect1d(W[a][0], W[b][0], return_indices=True)
+            return float((W[a][1][ia] * W[b][1][ib]).sum()) * step
+        for q, (i, x) in enumerate(zip(I.tolist(), X.tolist())):
+            out[q] += [dot((i, 0), (x, 0)), dot((i, 1), (x, 0)), dot((i, 0), (x, 1)),
+                       dot((i, 1), (x, 1)), dot((i, 2), (x, 0)), dot((i, 0), (x, 2))]
+    return out
+
+
+def test_pass_equals_truth(psgs_path):
+    """Design 6.1: true segments, transmissions hidden.
+
+    * Pairs in different windows: every class equals the value implied by the carrier maps
+      with true IBD (up to the 0.02 cM grid of the truth), so the pass is exact given the
+      maps; D_TT equals the truth itself (a person's own two haplotypes carry its two
+      transmitted alleles).  The untransmitted classes equal the truth where the chain's
+      carrier posterior is sharp; where it is diffuse (which relative carries an allele) they
+      are posterior means, unbiased on average (checked loosely here; validation measures it).
+    * Full siblings (one window): D_TT equals the truth over the whole genome; the
+      untransmitted classes are the window's posterior means, equal to the truth for nearly
+      every sibship (not where the parents are related and the window cannot tell their
+      haplotypes apart).
+    * The contrast terms (TcT, TTc) equal the truth for people whose map knows which of their
+      own haplotypes came from which parent; elsewhere they are posterior means (linear, so
+      the expected contrast given the data)."""
+    pop, fam, ids, segs, names, cm, ps = psgs_path
+    step = 0.02
+    cw = ps.window > 0
+    got = ps.sums.sum(2)
+    assert (~cw).sum() > 50 and cw.sum() > 20
+    imp = _implied(pop, ps, cm, names, step, ps.keys[~cw])
+    d = np.abs(got[~cw] - imp)
+    assert d.max() < 0.1, d.max(axis=0)
+    tru = _truth(pop, ps, cm, names, step, ps.keys[~cw], full=False)
+    dt = np.abs(got[~cw] - tru)
+    assert dt[:, 0].max() < 0.1, dt.max(axis=0)
+    # the contrast terms equal the truth where the map knows which of i's own haplotypes
+    # came from which parent; where it does not (q 1/2 on each), they are posterior means
+    res = _sides_resolved(cm, ps)
+    ok = res[ps.i[~cw]] & res[ps.x[~cw]]
+    assert ok.mean() > 0.5 and dt[ok][:, [4, 5]].max() < 0.1, dt[ok].max(axis=0)
+    e = (imp - tru)[:, 1:4].sum(1)
+    assert abs(e.mean()) < 0.2 * tru[:, 1:4].sum(1).mean()
+    sib = cw & (ps.sibship[ps.i] == ps.sibship[ps.x])
+    assert sib.sum() > 10
+    trw = _truth(pop, ps, cm, names, step, ps.keys[sib], full=True)
+    dw = got[sib, :4] - trw[:, :4]
+    assert np.abs(dw[:, 0]).max() < 0.1
+    # the untransmitted classes of siblings are the window's posterior means: exact for nearly
+    # every sibship, diffuse in a few windows where the parents are related (inbreeding)
+    assert (np.abs(dw).max(1) < 0.1).mean() > 0.9
+    assert np.abs(dw[:, 1:].mean(0)).max() < 0.05 * trw[:, 1:4].mean()
+
+
+def test_coverage_shares(psgs_path):
+    """Covered shares against design section 3: with a genotyped parent each, both
+    untransmitted haplotypes covered for certain; singletons none."""
+    pop, fam, ids, segs, names, cm, ps = psgs_path
+    pe = ps.people()
+    cp = fam.couples()
+    gen = np.asarray(fam.genotyped)
+    pos = {p: q for q, p in enumerate(ps.ids.tolist())}
+    both = [pos[str(ids[k])] for c in range(cp.mother.size) for k in cp.children_of(c).tolist()
+            if gen[k] and gen[cp.mother[c]] and gen[cp.father[c]] and str(ids[k]) in pos]
+    if both:
+        assert np.median(pe['coverage_certain'][both]) > 0.95
+    no_parents = [q for q, p in enumerate(ps.ids.tolist()) if p not in cm.couple_of]
+    assert np.all(pe['coverage'][no_parents] == 0)
+    # certain stretches have posterior at least 1 - certain_tol (0.01), so the certain share
+    # is at most the expected share over 0.99
+    assert np.all(pe['coverage_certain'] <= pe['coverage'] / 0.99 + 1e-9)
+
+
+def test_by_chrom_sums_to_whole(psgs_path):
+    pop, fam, ids, segs, names, cm, ps = psgs_path
+    parts = G.segment_pass(cm, segs, by_chrom=True)
+    back = G.combine(list(parts.values()))
+    assert np.array_equal(back.keys, ps.keys)
+    assert np.allclose(back.sums, ps.sums) and np.allclose(back.window, ps.window)
+
+
+def test_focal_pass_keeps_analysis_pairs_exactly(psgs_path, tmp_path):
+    pop, fam, ids, segs, names, cm, ps = psgs_path
+    people = G.people_table(cm)
+    pe = ps.people()
+    for k in ('coverage', 'coverage_certain', 'mapped'):
+        assert np.allclose(people[k], pe[k])
+    foc = G.select_focal(people)
+    assert 0 < foc.sum() < foc.size
+    pf = G.segment_pass(cm, segs, focal=foc)
+    want = foc[ps.i] | foc[ps.x]
+    assert np.array_equal(pf.keys, ps.keys[want])
+    assert np.allclose(pf.sums, ps.sums[want]) and np.allclose(pf.window, ps.window[want])
+    assert pf.diagnostics['rows'] <= ps.diagnostics['rows']
+    back = G.combine(list(G.segment_pass(cm, segs, focal=foc, by_chrom=True).values()))
+    assert np.array_equal(back.keys, pf.keys) and np.array_equal(back.focal, foc)
+    pf.save(tmp_path / 'f.npz')
+    assert np.array_equal(G.PairSums.load(tmp_path / 'f.npz').focal, foc)
+    # the calibration's pair universe and the assembled analysis pairs agree with the full pass
+    cal_f = G.calibrate_fill(pf, n_blocks=20)
+    nf = int((~foc).sum())
+    assert cal_f.n_pairs == ps.n * (ps.n - 1) // 2 - nf * (nf - 1) // 2
+    Rf = G.assemble(pf, fill='none', output='dense')
+    R = G.assemble(ps, fill='none', focal=foc, output='dense')
+    assert np.isclose(Rf.k0, R.k0)
+    an = foc[:, None] | foc[None, :]
+    assert np.allclose(Rf.R_pp[an], R.R_pp[an]) and np.allclose(Rf.R_op[an], R.R_op[an])
+    assert np.isnan(Rf.R_pp[np.ix_(~foc, ~foc)][~np.eye(nf, dtype=bool)]).all()
+
+
+def test_pair_table_feeds_the_fit_path(psgs_path):
+    """The pair table, person arrays and assembled sparse matrices go straight into
+    falconer.rdr_ibd (fit_classes, fit_contrast) and falconer.rdr.fit (sparse, HE)."""
+    from falconer import rdr, rdr_ibd
+    from falconer.he_pairs import table_regressors
+    pop, fam, ids, segs, names, cm, ps = psgs_path
+    tab, pe = ps.table(), ps.people()
+    assert np.all(tab['i'] < tab['x']) and np.unique(ps.keys).size == ps.keys.size
+    reg = table_regressors(tab['i'], tab['x'], {k: tab[k] for k in rdr_ibd.CLASS_COLUMNS})
+    assert set(reg) == set(rdr_ibd.CLASS_COLUMNS)
+    y = np.random.default_rng(0).normal(size=ps.n)
+    cov = pe['coverage_certain']
+    rc = rdr_ibd.fit_classes(tab, y, coverage=cov, sibship=ps.sibship)
+    assert np.isfinite(rc.get('var', 'o').estimate) and rc.n_pairs > 0
+    rk = rdr_ibd.fit_contrast(tab, y, coverage=cov, sibship=ps.sibship, family=ps.sibship,
+                              min_sib_pairs=10, n_blocks=20)
+    assert np.isfinite(rk.slope) and rk.diagnostics['n_table_rows'] == tab['i'].size
+    R = G.assemble(ps, fill='none', focal=G.select_focal(pe))
+    fit = rdr.fit([R.R_oo, R.R_pp, R.R_op], y, method='he', n_blocks=20)
+    assert np.isfinite(fit.v_direct) and np.isfinite(fit.v_nondirect)
+
+
+def test_indicators(psgs_path):
+    pop, fam, ids, segs, names, cm, ps = psgs_path
+    ind = G.indicators(fam, ps.ids, ids=ids)
+    S, M = ind['sibling'], ind['mate_pair']
+    assert (S != S.T).nnz == 0 and S.diagonal().sum() == 0
+    i, x = S.nonzero()
+    assert np.all(ps.sibship[i] == ps.sibship[x])
+    # mate pairs are exactly the couples with both parents analysis people (in a small
+    # random-mating population some mates are siblings, so sibship labels cannot tell)
+    cp = fam.couples()
+    pos = {p: q for q, p in enumerate(ps.ids.tolist())}
+    want = {tuple(sorted((pos[str(ids[m])], pos[str(ids[f])])))
+            for m, f in zip(cp.mother.tolist(), cp.father.tolist())
+            if str(ids[m]) in pos and str(ids[f]) in pos}
+    i, x = sps.triu(M).nonzero()
+    assert set(zip(i.tolist(), x.tolist())) == want and len(want) > 0

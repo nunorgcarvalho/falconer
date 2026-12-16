@@ -123,7 +123,7 @@ def _sum_by_key(keys, *values):
     return (u,) + tuple(np.bincount(inv, weights=v, minlength=u.size) for v in values)
 
 
-def average_moments(P0, hyps, row_person, *, iids=None, block=0, pedigrees=False):
+def average_moments(P0, hyps, row_person, *, iids=None, block=0, pedigrees=False, validate=True):
     r"""The five second-moment tables of design section 7.1 for one block, averaged over its
     pedigrees (module notes).
 
@@ -182,7 +182,7 @@ def average_moments(P0, hyps, row_person, *, iids=None, block=0, pedigrees=False
         if pedigrees:
             if iids is None:
                 raise ValueError('pedigrees needs iids')
-            tab = Q.pedigree_table(iids, block=block, pedigree=k)
+            tab = Q.pedigree_table(iids, block=block, pedigree=k, validate=validate)
             peds.append(tab)
             for name, sampled in zip(tab['iid'].tolist(), tab['sampled'].tolist()):
                 if not sampled:
@@ -217,7 +217,7 @@ def average_moments(P0, hyps, row_person, *, iids=None, block=0, pedigrees=False
 MIN_BLENDED_PHI = 1e-6
 
 
-def blend_kinship(ke, res, P3, eps, n):
+def blend_kinship(ke, res, P3, eps, n, *, validate=True):
     r"""The layer-1 blend of the table `kinship_expected` (module notes).
 
     ke    the pedigree-averaged table (row1 <= row2, `phi`)
@@ -257,7 +257,7 @@ def blend_kinship(ke, res, P3, eps, n):
         sel = diag | (ph3 != 0)
     out = {'row1': allk[sel] // n, 'row2': allk[sel] % n, 'phi': phi[sel],
            'phi_layer3': ph3[sel], 'phi_pairwise': ph1[sel]}
-    return S.validate_table('kinship_expected', out)
+    return S.validate_table('kinship_expected', out) if validate else out
 
 
 # ---- the whole cohort -------------------------------------------------------------------------
@@ -299,11 +299,12 @@ def _block_pedigree_rows(L2, rows, reps, tabs, iids):
             add['mother'].append(tab['mother'][i])
             add['sex'].append(tab['sex'][i])
         k = len(extra)
-        t = {c: np.concatenate([tab[c], np.full(k, tab[c][0])]) for c in ('block', 'pedigree')}
+        t = {c: np.concatenate([tab[c], np.full(k, tab[c][0], dtype=_I64)])
+             for c in ('block', 'pedigree')}
         for c in add:
             t[c] = np.concatenate([tab[c], _pad_names(add[c])])
         t['sampled'] = np.concatenate([tab['sampled'], np.ones(k, dtype=bool)])
-        out.append(S.validate_table('pedigrees', t))
+        out.append(t)
     return out
 
 
@@ -322,12 +323,13 @@ _SORT = {'couples': ('couple_id',), 'proband_couple': ('row',),
          'couple_couple': ('couple_id1', 'couple_id2'), 'kinship_expected': ('row1', 'row2')}
 
 
-def _sorted_tables(parts):
+def _sorted_tables(parts, *, validate=True):
     out = {}
     for name in _MOMENT_NAMES:
         t = _concat(parts[name], _COLS[name])
         o = np.lexsort(tuple(t[c] for c in reversed(_SORT[name])))
-        out[name] = S.validate_table(name, {c: v[o] for c, v in t.items()})
+        tab = {c: v[o] for c, v in t.items()}
+        out[name] = S.validate_table(name, tab) if validate else tab
     return out
 
 
@@ -536,7 +538,7 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
             row_person = np.array([loc[int(rep[r])] for r in rows], dtype=_I64)
             hyps = [(h[0], h[1]) for h in g.hyps]
             av = average_moments(g.P0, hyps, row_person, iids=iids[g.reps], block=b,
-                                 pedigrees=True)
+                                 pedigrees=True, validate=False)
             t = av['tables']
             t['couples']['couple_id'] = t['couples']['couple_id'] + offset
             t['proband_couple'] = {'row': rows[t['proband_couple']['row']],
@@ -595,24 +597,22 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
         for name in t:
             parts[name].append(t[name])
         offset += no_block.size
-    moments = _sorted_tables(parts)
+    moments = _sorted_tables(parts, validate=False)
     moments['kinship_expected'] = blend_kinship(moments['kinship_expected'], res, L3.post,
-                                                pairwise_weight, n)
-    pedigrees = (S.validate_table('pedigrees', _concat(ped_tabs, ped_tabs[0].keys()))
-                 if ped_tabs else None)
-    weights = (S.validate_table('pedigree_weights', {
+                                                pairwise_weight, n, validate=False)
+    pedigrees = (_concat(ped_tabs, ped_tabs[0].keys()) if ped_tabs else None)
+    weights = ({
         'block': np.array([r[0] for r in w_rows], dtype=_I64),
         'pedigree': np.array([r[1] for r in w_rows], dtype=_I64),
         'log_score': np.array([r[2] for r in w_rows], dtype=float),
-        'p': np.array([r[3] for r in w_rows], dtype=float)}) if w_rows else None)
-    blocks = S.validate_table('blocks', {
+        'p': np.array([r[3] for r in w_rows], dtype=float)} if w_rows else None)
+    blocks = {
         'block': np.array(blk_rows['block'], dtype=_I64),
         'residual': np.array(blk_rows['residual'], dtype=float),
-        'approximate': np.array(blk_rows['approximate'], dtype=bool)})
+        'approximate': np.array(blk_rows['approximate'], dtype=bool)}
     for b in unsearched:
         c_flags[cpos[b]] = c_flags[cpos[b]] + ';unsearched'
-    comp = S.validate_table('components', dict(comp, n_pedigrees=c_npd, entropy=c_ent,
-                                               flags=c_flags.astype(str)))
+    comp = dict(comp, n_pedigrees=c_npd, entropy=c_ent, flags=c_flags.astype(str))
     latent = {'block': np.array([r[0] for r in latent_rows], dtype=_I64),
               'iid': _pad_names([r[1] for r in latent_rows]),
               'p': np.array([r[2] for r in latent_rows], dtype=float)}

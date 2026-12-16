@@ -1101,7 +1101,7 @@ class Partition:
                 out.append('%s%s.%s' % (_schema.LATENT_PREFIX, iids[order[r]], slot_path(k)))
         return np.array(out, dtype=str)
 
-    def pedigree_table(self, iids=None, *, block=0, pedigree=0, latent='used'):
+    def pedigree_table(self, iids=None, *, block=0, pedigree=0, latent='used', validate=True):
         """This hypothesis as rows of the schema table 'pedigrees'.  latent='used' lists the
         sampled people, their parents, and every latent person at or below one with two or
         more children (where lines of descent branch: the people the hypothesis says something
@@ -1130,8 +1130,9 @@ class Partition:
             return np.where((p >= 0) & keep[np.maximum(p, 0)], names[np.maximum(p, 0)], '')
 
         sexnames = _schema.sex_int8_to_names(q.sex[idx])
-        t = {'block': np.full(idx.size, block), 'pedigree': np.full(idx.size, pedigree),
+        t = {'block': np.full(idx.size, block, dtype=np.int64),
+             'pedigree': np.full(idx.size, pedigree, dtype=np.int64),
              'iid': names[idx], 'father': parent_name(q.father[idx]),
              'mother': parent_name(q.mother[idx]), 'sex': sexnames,
              'sampled': q.row[idx] >= 0}
-        return _schema.validate_table('pedigrees', t)
+        return _schema.validate_table('pedigrees', t) if validate else t

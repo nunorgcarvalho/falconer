@@ -338,10 +338,29 @@ class PedImputeResult(Result):
         if self.pedigree_weights is not None:
             if self.pedigrees is None:
                 raise schema.SchemaError('pedigree_weights without pedigrees')
-            a = set(zip(self.pedigrees['block'].tolist(), self.pedigrees['pedigree'].tolist()))
-            b = set(zip(self.pedigree_weights['block'].tolist(),
-                        self.pedigree_weights['pedigree'].tolist()))
-            if a != b:
+            pb, pp = self.pedigrees['block'], self.pedigrees['pedigree']
+            wb, wp = self.pedigree_weights['block'], self.pedigree_weights['pedigree']
+            if pb.size:
+                po = np.lexsort((pp, pb))
+                psb, psp = pb[po], pp[po]
+                pm = np.empty(pb.size, dtype=np.bool_)
+                pm[0] = True
+                if pb.size > 1:
+                    pm[1:] = (psb[1:] != psb[:-1]) | (psp[1:] != psp[:-1])
+                ub_p, up_p = psb[pm], psp[pm]
+            else:
+                ub_p = up_p = np.zeros(0, dtype=np.int64)
+            if wb.size:
+                wo = np.lexsort((wp, wb))
+                wsb, wsp = wb[wo], wp[wo]
+                wm = np.empty(wb.size, dtype=np.bool_)
+                wm[0] = True
+                if wb.size > 1:
+                    wm[1:] = (wsb[1:] != wsb[:-1]) | (wsp[1:] != wsp[:-1])
+                ub_w, up_w = wsb[wm], wsp[wm]
+            else:
+                ub_w = up_w = np.zeros(0, dtype=np.int64)
+            if not (np.array_equal(ub_p, ub_w) and np.array_equal(up_p, up_w)):
                 raise schema.SchemaError('pedigrees and pedigree_weights list different pedigrees')
         # the pairs of each id pair account for all the mass
         p = self.pairs
@@ -393,9 +412,17 @@ class PedImputeResult(Result):
                 if b not in best or p > best[b][1]:
                     best[b] = (k, p)
         ped = self.pedigrees
-        keep = np.zeros(len(ped['iid']), dtype=bool)
-        for b, (k, _) in best.items():
-            keep |= (ped['block'] == b) & (ped['pedigree'] == k)
+        n = len(ped['iid'])
+        if not best or n == 0:
+            keep = np.zeros(n, dtype=bool)
+        else:
+            b_keys = np.array(sorted(best), dtype=np.int64)
+            k_vals = np.array([best[int(b)][0] for b in b_keys], dtype=np.int64)
+            pb = ped['block']
+            pos = np.searchsorted(b_keys, pb)
+            in_range = pos < b_keys.size
+            idx = np.minimum(pos, b_keys.size - 1)
+            keep = in_range & (b_keys[idx] == pb) & (ped['pedigree'] == k_vals[idx])
         out = {c: v[keep] for c, v in ped.items()}
         out['pedigree'] = np.zeros(int(keep.sum()), dtype=np.int64)
         return schema.validate_table('pedigrees', out)

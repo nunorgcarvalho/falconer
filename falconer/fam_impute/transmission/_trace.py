@@ -60,8 +60,28 @@ from ._states import StateSpace, LimitExceeded
 from ._track import build_track, check_mask_rule, people_with_segments, unconstrained_mask
 from ._chain import (ChainSpec, ChainOptions, run_chain, prepare_track, two_state_posterior,
                      ChainError)
+from . import _kernel
 
 __all__ = ['trace_couple', 'trace_window', 'trace_pedigree', 'CoupleTrace', 'ChromTrace']
+
+
+class _LazyKeys:
+    """Descriptor for `ChromTrace.keys`: materializes string-tuple keys lazily from
+    `_cfg_table` only when inspected, keeping the Stage B -> Stage C handoff integer-only."""
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        k = obj.__dict__.get('_keys')
+        if k is None:
+            tbl = obj.__dict__.get('_cfg_table')
+            if tbl is not None:
+                k = tbl.to_keys()
+                obj.__dict__['_keys'] = k
+        return k
+
+    def __set__(self, obj, val):
+        obj.__dict__['_keys'] = None if val is self else val
 
 
 @dataclass
@@ -115,7 +135,7 @@ class ChromTrace:
     interval_start: np.ndarray = None
     interval_end: np.ndarray = None
     configs: list = None
-    keys: list = None
+    keys: list = _LazyKeys()
     label_post: dict = None
     orientation: dict = None
     side_coded: list = field(default_factory=list)
@@ -472,18 +492,25 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
             b = cp.label_bit.get(v)
             if b is not None and b not in fixed:
                 lab.append((j, b, int(cp.label_orientation.get(b, -1))))
+        h_k = sp._kernel(lazy_ok=True) if not sp.has_links else None
+        c_words = getattr(res, '_c_words', None)
+        c_post = getattr(res, '_c_post', None)
+        c_off = getattr(res, '_c_off', None)
         if lab and bm is None:
             # all labels at once per site: P(bit b, xor its orientation bit, is 1)
             bb = np.array([b for _, b, _ in lab], np.int64)
             ob = np.array([o for _, _, o in lab], np.int64)
-            arrs = np.empty((len(lab), res.pos.size))
-            for k in range(res.pos.size):
-                P = res.live[k]
-                bits = np.unpackbits(P, axis=1, bitorder='little')
-                t = bits[:, bb]
-                if (ob >= 0).any():
-                    t = t ^ np.where(ob >= 0, bits[:, np.maximum(ob, 0)], 0).astype(t.dtype)
-                arrs[:, k] = np.asarray(res.post[k], float) @ t
+            if h_k is not None and c_words is not None:
+                arrs = _kernel.label_post(c_words, c_post, c_off, h_k.W, bb, ob)
+            else:
+                arrs = np.empty((len(lab), res.pos.size))
+                for k in range(res.pos.size):
+                    P = res.live[k]
+                    bits = np.unpackbits(P, axis=1, bitorder='little')
+                    t = bits[:, bb]
+                    if (ob >= 0).any():
+                        t = t ^ np.where(ob >= 0, bits[:, np.maximum(ob, 0)], 0).astype(t.dtype)
+                    arrs[:, k] = np.asarray(res.post[k], float) @ t
             for q, (j, _, _) in enumerate(lab):
                 lp[ids_obs[j]] = arrs[q]
             lab = []
@@ -519,44 +546,78 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         side_coded = {pid for pid, _ in own}
         ct.side_coded = sorted(side_coded)
         if configs:
-            keys, kidx = [], {}
-            kmemo = key_memo.setdefault(frozenset(side_coded), {})   # Partition -> key
-            per = []
-            dropped = 0.0
-            prev = None                                  # (live set, parts, index)
-            for k in range(res.pos.size):
-                P = res.live[k]
-                if prev is not None and (P is prev[0] or (P.shape == prev[0].shape
-                                                          and np.array_equal(P, prev[0]))):
-                    parts, pix = prev[1], prev[2]  # the same live set as the site before
-                else:
-                    parts, pix = sp.configurations(P, links=config_links)
-                    prev = (P, parts, pix)
-                w = np.bincount(pix, weights=np.asarray(res.post[k], float),
-                                minlength=len(parts))
-                keep = w >= min_weight
-                dropped = max(dropped, float(w[~keep].sum()))
-                ix = []
-                for p in np.flatnonzero(keep).tolist():
-                    key = kmemo.get(parts[p])
-                    if key is None:
-                        key = kmemo[parts[p]] = _config_key(parts[p], cp, ids_obs, tids,
-                                                            side_coded)
-                    q = kidx.get(key)
-                    if q is None:
-                        q = kidx[key] = len(keys)
-                        keys.append(key)
-                    ix.append(q)
-                ix = np.array(ix, np.int64)
-                ww = w[keep]
-                # equal keys (exchangeable relabelings) are merged
-                if ix.size != np.unique(ix).size:
-                    u, inv = np.unique(ix, return_inverse=True)
-                    ww = np.bincount(inv.ravel(), weights=ww)
-                    ix = u
-                per.append((ix, ww))
-            ct.configs, ct.keys = per, keys
-            ct.diagnostics['dropped_mass'] = dropped
+            if h_k is not None and not config_links:
+                from ._readout import ConfigTable
+                if c_words is None:
+                    K_ = res.pos.size
+                    lens_ = np.array([P.shape[0] for P in res.live], np.int64)
+                    c_off = np.zeros(K_ + 1, np.int64)
+                    if K_:
+                        c_off[1:] = np.cumsum(lens_)
+                    tot_ = int(c_off[-1])
+                    if tot_:
+                        c_words = _kernel.to_words(np.concatenate(res.live, axis=0), h_k.W)
+                        c_post = np.ascontiguousarray(
+                            np.concatenate([np.asarray(w, np.float64) for w in res.post]),
+                            dtype=np.float64,
+                        )
+                    else:
+                        c_words = np.zeros((0, h_k.W), np.uint64)
+                        c_post = np.zeros(0, np.float64)
+                lab_obs = cp.labeled[cp.observed]
+                obs_kind = np.array(
+                    [0 if not lab_obs[j] else (2 if ids_obs[j] in side_coded else 1)
+                     for j in range(len(ids_obs))],
+                    dtype=np.int8,
+                )
+                cfg_ncls, cfg_slots, sptr, scid, sw, dropped = _kernel.extract_configs(
+                    h_k, c_words, c_post, c_off, obs_kind, min_weight
+                )
+                ct._cfg_table = ConfigTable.from_c_slots(ids_obs, tids, obs_kind,
+                                                         cfg_ncls, cfg_slots)
+                ct._site_ptr, ct._site_cid, ct._site_w = sptr, scid, sw
+                ct.configs = [(scid[sptr[k]:sptr[k + 1]], sw[sptr[k]:sptr[k + 1]])
+                              for k in range(res.pos.size)]
+                ct.diagnostics['dropped_mass'] = dropped
+            else:
+                keys, kidx = [], {}
+                kmemo = key_memo.setdefault(frozenset(side_coded), {})   # Partition -> key
+                per = []
+                dropped = 0.0
+                prev = None                                  # (live set, parts, index)
+                for k in range(res.pos.size):
+                    P = res.live[k]
+                    if prev is not None and (P is prev[0] or (P.shape == prev[0].shape
+                                                              and np.array_equal(P, prev[0]))):
+                        parts, pix = prev[1], prev[2]  # the same live set as the site before
+                    else:
+                        parts, pix = sp.configurations(P, links=config_links)
+                        prev = (P, parts, pix)
+                    w = np.bincount(pix, weights=np.asarray(res.post[k], float),
+                                    minlength=len(parts))
+                    keep = w >= min_weight
+                    dropped = max(dropped, float(w[~keep].sum()))
+                    ix = []
+                    for p in np.flatnonzero(keep).tolist():
+                        key = kmemo.get(parts[p])
+                        if key is None:
+                            key = kmemo[parts[p]] = _config_key(parts[p], cp, ids_obs, tids,
+                                                                side_coded)
+                        q = kidx.get(key)
+                        if q is None:
+                            q = kidx[key] = len(keys)
+                            keys.append(key)
+                        ix.append(q)
+                    ix = np.array(ix, np.int64)
+                    ww = w[keep]
+                    # equal keys (exchangeable relabelings) are merged
+                    if ix.size != np.unique(ix).size:
+                        u, inv = np.unique(ix, return_inverse=True)
+                        ww = np.bincount(inv.ravel(), weights=ww)
+                        ix = u
+                    per.append((ix, ww))
+                ct.configs, ct.keys = per, keys
+                ct.diagnostics['dropped_mass'] = dropped
         ct.diagnostics['B'] = int(cp.B)
         ct.diagnostics['fixed'] = len(fixed)
         ct.diagnostics['links'] = len(cp.links)

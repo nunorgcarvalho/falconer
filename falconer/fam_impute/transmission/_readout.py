@@ -67,14 +67,156 @@ from dataclasses import dataclass, field
 import numpy as np
 import scipy.sparse as sps
 
-__all__ = ['Readout', 'parse_config', 'read_configs', 'read_chrom', 'chrom_weights', 'masked_snps',
-           'single_locus_weights', 'ERROR_RATE']
+__all__ = ['Readout', 'ConfigTable', 'parse_config', 'read_configs', 'read_chrom', 'chrom_weights',
+           'masked_snps', 'single_locus_weights', 'ERROR_RATE']
 
 ERROR_RATE = 1e-3                 # default per-call genotyping-error rate (D-0076 item 7)
 _LETTERS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY'
+_KIND_CODE = {'u': 0, 'l': 1, 's': 2}
 
 
 # ---- configurations ---------------------------------------------------------------------------
+
+@dataclass
+class ConfigTable:
+    """Compact integer representation of `n_cfg` configurations over `obs_ids` and `tgt_ids`.
+
+    obs_ids   list[str] of length n_obs
+    tgt_ids   list[str] of length n_tgt
+    n_cls     (n_cfg,) int32: number of founder-allele classes per configuration
+    obs_kind  (n_cfg, n_obs) int8: -1 absent, 0 'u' (unlabeled), 1 'l' (labeled), 2 's' (side-coded)
+    obs_a     (n_cfg, n_obs) int16: class of allele/hap/side 0 (-1 if absent)
+    obs_b     (n_cfg, n_obs) int16: class of allele/hap/side 1 (-1 if absent)
+    tgt_a     (n_cfg, n_tgt) int16: class of target allele 0 (-1 if absent)
+    tgt_b     (n_cfg, n_tgt) int16: class of target allele 1 (-1 if absent)
+    """
+    obs_ids: list
+    tgt_ids: list
+    n_cls: np.ndarray
+    obs_kind: np.ndarray
+    obs_a: np.ndarray
+    obs_b: np.ndarray
+    tgt_a: np.ndarray
+    tgt_b: np.ndarray
+
+    @property
+    def n_cfg(self):
+        return int(self.n_cls.size)
+
+    @classmethod
+    def from_c_slots(cls, obs_ids, tgt_ids, obs_kind_1d, cfg_ncls, cfg_slots):
+        """Construct directly from `tm_extract_configs` output without string-tuple keys."""
+        obs_ids = [str(x) for x in obs_ids]
+        tgt_ids = [str(x) for x in tgt_ids]
+        no, nt = len(obs_ids), len(tgt_ids)
+        nc = int(cfg_ncls.size)
+        ok1 = np.asarray(obs_kind_1d, dtype=np.int8)
+        obs_kind = np.broadcast_to(ok1[None, :], (nc, no)).copy() if no else np.zeros((nc, 0), np.int8)
+        if nc and no:
+            obs_a = np.ascontiguousarray(cfg_slots[:, :2 * no:2], dtype=np.int16)
+            obs_b = np.ascontiguousarray(cfg_slots[:, 1:2 * no:2], dtype=np.int16)
+        else:
+            obs_a = np.full((nc, no), -1, dtype=np.int16)
+            obs_b = np.full((nc, no), -1, dtype=np.int16)
+        if nc and nt:
+            tgt_a = np.ascontiguousarray(cfg_slots[:, 2 * no::2], dtype=np.int16)
+            tgt_b = np.ascontiguousarray(cfg_slots[:, 2 * no + 1::2], dtype=np.int16)
+        else:
+            tgt_a = np.full((nc, nt), -1, dtype=np.int16)
+            tgt_b = np.full((nc, nt), -1, dtype=np.int16)
+        return cls(obs_ids, tgt_ids, np.ascontiguousarray(cfg_ncls, dtype=np.int32),
+                   obs_kind, obs_a, obs_b, tgt_a, tgt_b)
+
+    @classmethod
+    def from_keys(cls, keys):
+        """Parse string-tuple configuration keys into a `ConfigTable`."""
+        structs = [parse_config(k) for k in keys]
+        obs_set, tgt_set = {}, {}
+        for cs in structs:
+            for pid in cs.obs:
+                if pid not in obs_set:
+                    obs_set[pid] = len(obs_set)
+            for pid in cs.targets:
+                if pid not in tgt_set:
+                    tgt_set[pid] = len(tgt_set)
+        obs_ids = sorted(obs_set)
+        tgt_ids = sorted(tgt_set)
+        opos = {p: i for i, p in enumerate(obs_ids)}
+        tpos = {p: i for i, p in enumerate(tgt_ids)}
+        nc, no, nt = len(structs), len(obs_ids), len(tgt_ids)
+        n_cls = np.empty(nc, dtype=np.int32)
+        obs_kind = np.full((nc, no), -1, dtype=np.int8)
+        obs_a = np.full((nc, no), -1, dtype=np.int16)
+        obs_b = np.full((nc, no), -1, dtype=np.int16)
+        tgt_a = np.full((nc, nt), -1, dtype=np.int16)
+        tgt_b = np.full((nc, nt), -1, dtype=np.int16)
+        for c, cs in enumerate(structs):
+            n_cls[c] = cs.n
+            for pid, (kd, a, b) in cs.obs.items():
+                j = opos[pid]
+                obs_kind[c, j] = _KIND_CODE[kd]
+                obs_a[c, j] = a
+                obs_b[c, j] = b
+            for pid, (a, b) in cs.targets.items():
+                t = tpos[pid]
+                tgt_a[c, t] = a
+                tgt_b[c, t] = b
+        return cls(obs_ids, tgt_ids, n_cls, obs_kind, obs_a, obs_b, tgt_a, tgt_b)
+
+    def to_keys(self):
+        """Materialize string-tuple configuration keys (`_trace._config_key` format) on demand."""
+        nc = self.n_cfg
+        obs_ids, tgt_ids = self.obs_ids, self.tgt_ids
+        no, nt = len(obs_ids), len(tgt_ids)
+        keys = []
+        for c in range(nc):
+            classes = [[] for _ in range(int(self.n_cls[c]))]
+            for j in range(no):
+                kd = int(self.obs_kind[c, j])
+                if kd < 0:
+                    continue
+                pid = obs_ids[j]
+                a, b = int(self.obs_a[c, j]), int(self.obs_b[c, j])
+                if kd == 0:
+                    classes[a].append(('obs', pid, -1))
+                    classes[b].append(('obs', pid, -1))
+                elif kd == 1:
+                    classes[a].append(('obs', pid, 0))
+                    classes[b].append(('obs', pid, 1))
+                else:
+                    classes[a].append(('obs', pid, 2))
+                    classes[b].append(('obs', pid, 3))
+            for t in range(nt):
+                a = int(self.tgt_a[c, t])
+                if a < 0:
+                    continue
+                b = int(self.tgt_b[c, t])
+                pid = tgt_ids[t]
+                classes[a].append(('target', pid, -1))
+                classes[b].append(('target', pid, -1))
+            keys.append(tuple(sorted(tuple(sorted(mem)) for mem in classes)))
+        return keys
+
+    def to_structs(self):
+        """Convert to a list of `ConfigStruct` objects (for the Python readout fallback)."""
+        nc = self.n_cfg
+        obs_ids, tgt_ids = self.obs_ids, self.tgt_ids
+        no, nt = len(obs_ids), len(tgt_ids)
+        kmap = ('u', 'l', 's')
+        out = []
+        for c in range(nc):
+            obs = {}
+            for j in range(no):
+                kd = int(self.obs_kind[c, j])
+                if kd >= 0:
+                    obs[obs_ids[j]] = (kmap[kd], int(self.obs_a[c, j]), int(self.obs_b[c, j]))
+            tg = {}
+            for t in range(nt):
+                a = int(self.tgt_a[c, t])
+                if a >= 0:
+                    tg[tgt_ids[t]] = (a, int(self.tgt_b[c, t]))
+            out.append(ConfigStruct(int(self.n_cls[c]), obs, tg))
+        return out
 
 @dataclass
 class ConfigStruct:

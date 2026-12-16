@@ -139,7 +139,15 @@ class StateSpace:
         if not _kernel.active() or (self.has_links and self.lazy and not lazy_ok):
             return None
         if self._kplan is None:
-            self._kplan = [_kernel.plan(self.cp), None] if _kernel.fits(self.cp) else False
+            if not _kernel.fits(self.cp):
+                self._kplan = False
+            else:
+                lib = _kernel._lib()
+                cached = getattr(self.cp, '_c_plan', None)
+                if cached is None or cached.lib is not lib:
+                    cached = _kernel.plan(self.cp)
+                    self.cp._c_plan = cached
+                self._kplan = [cached, None]
         return self._kplan[0] if self._kplan else None
 
     # -- packing ----------------------------------------------------------------------------

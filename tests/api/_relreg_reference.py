@@ -16,9 +16,17 @@ Each test module defines CASES = {case: (ours, ref)}: `ours()` returns falconer'
 {key: array} and `ref(pkg)` the package's outputs on the same inputs, with the same keys
 (pkg has attributes B, Z, C, R for sibibd_lib, zipmech_lib, chain_lib, sibrule_lib).
 
-Regenerate the golden file (only when the reference or the seeded inputs change):
+The round-2 package (modules relreg_lib and ukbext_lib, the extension to two traits, several
+kinds of relative pair, strata and moderators) is the reference of test_relreg_cross_api.py in
+the same way, with its own variable FALCONER_SIBREG_REF_ROUND2 and golden file
+data/relreg_round2_golden.npz; there pkg has attributes RR (relreg_lib) and U (ukbext_lib).
+Both packages ship a module named sibibd_lib; the two copies are identical, so whichever is
+imported first serves both.
+
+Regenerate a golden file (only when the reference or the seeded inputs change):
 
     FALCONER_SIBREG_REF=/path/to/ukb_replication_package python3 tests/api/_relreg_reference.py
+    FALCONER_SIBREG_REF_ROUND2=/path/to/ukb_extension_package python3 tests/api/_relreg_reference.py --round 2
 """
 import importlib
 import os
@@ -27,54 +35,78 @@ import types
 
 import numpy as np
 
-ENV = 'FALCONER_SIBREG_REF'
-CLUSTER_COPY = '/n/scratch/users/n/nur479/ukb_data/sibreg/reference/ukb_replication_package'
 HERE = os.path.dirname(os.path.abspath(__file__))
-GOLDEN = os.path.join(HERE, 'data', 'relreg_golden.npz')
 SEP = '__'
 RTOL, ATOL = 1e-10, 1e-13
 EQUIV = {}                      # case -> [max abs diff, max rel diff], filled as tests run
 
-_MODULES = (('B', 'sibibd_lib'), ('Z', 'zipmech_lib'), ('C', 'chain_lib'), ('R', 'sibrule_lib'))
+# one entry per reference package: environment variable, our copy on the cluster, modules
+# (attribute, module name), golden file, test modules whose CASES it covers
+ROUNDS = {
+    1: dict(env='FALCONER_SIBREG_REF',
+            copy='/n/scratch/users/n/nur479/ukb_data/sibreg/reference/ukb_replication_package',
+            modules=(('B', 'sibibd_lib'), ('Z', 'zipmech_lib'), ('C', 'chain_lib'), ('R', 'sibrule_lib')),
+            golden=os.path.join(HERE, 'data', 'relreg_golden.npz'),
+            tests=('test_relreg_api', 'test_sibreg_api'), what="the PI's replication package"),
+    2: dict(env='FALCONER_SIBREG_REF_ROUND2',
+            copy='/n/groups/price/nuno/h2est/data/input/sibreg_packages/round2/ukb_extension_package',
+            modules=(('RR', 'relreg_lib'), ('U', 'ukbext_lib')),
+            golden=os.path.join(HERE, 'data', 'relreg_round2_golden.npz'),
+            tests=('test_relreg_cross_api',), what="the PI's round-2 extension package"),
+}
+ENV, CLUSTER_COPY, GOLDEN = ROUNDS[1]['env'], ROUNDS[1]['copy'], ROUNDS[1]['golden']
 _PKG = {}
 _GOLD = {}
 
 
-def reference_path():
-    """The directory named by FALCONER_SIBREG_REF if it holds the package, else None."""
-    path = os.environ.get(ENV, '')
-    if path and all(os.path.isfile(os.path.join(path, mod + '.py')) for _, mod in _MODULES):
+def reference_path(round=1):
+    """The directory named by the round's variable if it holds the package, else None."""
+    cfg = ROUNDS[round]
+    path = os.environ.get(cfg['env'], '')
+    if path and all(os.path.isfile(os.path.join(path, mod + '.py')) for _, mod in cfg['modules']):
         return path
     return None
 
 
-def reference():
-    """The reference package's modules (attributes B, Z, C, R), or skip the calling test."""
-    if 'pkg' in _PKG:
-        return _PKG['pkg']
-    path = reference_path()
+def reference(round=1):
+    """The reference package's modules (round 1: attributes B, Z, C, R; round 2: RR, U), or
+    skip the calling test.  No bytecode is written into the package's directory."""
+    if round in _PKG:
+        return _PKG[round]
+    cfg = ROUNDS[round]
+    path = reference_path(round)
     if path is None:
         import pytest
-        why = 'unset' if not os.environ.get(ENV) else 'set to %r, which does not hold the package' % os.environ[ENV]
-        pytest.skip('reference package not available (%s is %s); set it to a copy of the PI\'s replication '
-                    'package, on this cluster %s, to run the live comparison' % (ENV, why, CLUSTER_COPY))
+        env = cfg['env']
+        why = 'unset' if not os.environ.get(env) else 'set to %r, which does not hold the package' % os.environ[env]
+        pytest.skip('reference package not available (%s is %s); set it to a copy of %s, on this cluster %s, '
+                    'to run the live comparison' % (env, why, cfg['what'], cfg['copy']))
     if path not in sys.path:
         sys.path.insert(0, path)
-    pkg = types.SimpleNamespace(**{short: importlib.import_module(mod) for short, mod in _MODULES})
-    _PKG['pkg'] = pkg
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        pkg = types.SimpleNamespace(**{short: importlib.import_module(mod) for short, mod in cfg['modules']})
+    finally:
+        sys.dont_write_bytecode = before
+    _PKG[round] = pkg
     return pkg
 
 
-def golden():
-    """The stored golden values as {case: {key: array}}."""
-    if not _GOLD:
-        if not os.path.isfile(GOLDEN):
-            raise AssertionError('missing %s: regenerate it with %s set (python3 %s)' % (GOLDEN, ENV, __file__))
-        with np.load(GOLDEN, allow_pickle=False) as z:
+def golden(round=1):
+    """The stored golden values of a round as {case: {key: array}}."""
+    if round not in _GOLD:
+        cfg = ROUNDS[round]
+        if not os.path.isfile(cfg['golden']):
+            raise AssertionError('missing %s: regenerate it with %s set (python3 %s%s)'
+                                 % (cfg['golden'], cfg['env'], __file__, '' if round == 1 else ' --round %d' % round))
+        gold = {}
+        with np.load(cfg['golden'], allow_pickle=False) as z:
             for full in z.files:
                 case, key = full.split(SEP, 1)
-                _GOLD.setdefault(case, {})[key] = z[full]
-    return _GOLD
+                gold.setdefault(case, {})[key] = z[full]
+        _GOLD[round] = gold
+    return _GOLD[round]
 
 
 def _is_exact(x):
@@ -101,11 +133,11 @@ def same(case, a, b, rtol=RTOL, atol=ATOL, record=True):
     assert np.allclose(a[fin], b[fin], rtol=rtol, atol=atol), (case, a, b, d.max() if d.size else 0)
 
 
-def same_outputs(case, ours, ref, record=True):
+def same_outputs(case, ours, ref, record=True, tol=(RTOL, ATOL)):
     """Compare two {key: array} outputs of one case key by key."""
     assert sorted(ours) == sorted(ref), (case, sorted(set(ours) ^ set(ref)))
     for key in sorted(ours):
-        same(case, ours[key], ref[key], record=record)
+        same(case, ours[key], ref[key], rtol=tol[0], atol=tol[1], record=record)
 
 
 def as_arrays(out):
@@ -120,21 +152,26 @@ def as_arrays(out):
     return res
 
 
-def make_tests(namespace, cases):
-    """Add test_golden__<case> and test_live__<case> to a test module's namespace."""
+def make_tests(namespace, cases, round=1, tolerances=None):
+    """Add test_golden__<case> and test_live__<case> to a test module's namespace.
+    tolerances: {case: (rtol, atol)} for cases computed in single precision."""
+    gold_file = ROUNDS[round]['golden']
+    tolerances = tolerances or {}
     for case, (ours, ref) in cases.items():
-        def golden_test(case=case, ours=ours):
-            stored = golden()
-            assert case in stored, 'no golden values for %s: regenerate %s' % (case, GOLDEN)
-            same_outputs(case, as_arrays(ours()), stored[case], record=False)
+        tol = tolerances.get(case, (RTOL, ATOL))
 
-        def live_test(case=case, ours=ours, ref=ref):
-            pkg = reference()
+        def golden_test(case=case, ours=ours, tol=tol):
+            stored = golden(round)
+            assert case in stored, 'no golden values for %s: regenerate %s' % (case, gold_file)
+            same_outputs(case, as_arrays(ours()), stored[case], record=False, tol=tol)
+
+        def live_test(case=case, ours=ours, ref=ref, tol=tol):
+            pkg = reference(round)
             fresh = as_arrays(ref(pkg))
-            same_outputs(case, as_arrays(ours()), fresh)
-            stored = golden()
-            assert case in stored, 'no golden values for %s: regenerate %s' % (case, GOLDEN)
-            same_outputs(case, stored[case], fresh, record=False)  # the stored file is current
+            same_outputs(case, as_arrays(ours()), fresh, tol=tol)
+            stored = golden(round)
+            assert case in stored, 'no golden values for %s: regenerate %s' % (case, gold_file)
+            same_outputs(case, stored[case], fresh, record=False, tol=tol)  # the stored file is current
 
         golden_test.__name__ = 'test_golden__' + case
         golden_test.__doc__ = 'falconer reproduces the stored reference outputs of %s.' % case
@@ -144,24 +181,25 @@ def make_tests(namespace, cases):
         namespace[live_test.__name__] = live_test
 
 
-def regenerate(path=None):
-    """Write data/relreg_golden.npz from the reference package's outputs on the tests' inputs."""
+def regenerate(path=None, round=1):
+    """Write the round's golden file from the reference package's outputs on the tests' inputs."""
+    cfg = ROUNDS[round]
     if path:
-        os.environ[ENV] = path
-    if reference_path() is None:
-        raise SystemExit('set %s to a copy of the reference package (on this cluster: %s)' % (ENV, CLUSTER_COPY))
+        os.environ[cfg['env']] = path
+    if reference_path(round) is None:
+        raise SystemExit('set %s to a copy of the reference package (on this cluster: %s)' % (cfg['env'], cfg['copy']))
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
-    pkg = reference()
+    pkg = reference(round)
     out = {}
-    for modname in ('test_relreg_api', 'test_sibreg_api'):
+    for modname in cfg['tests']:
         mod = importlib.import_module(modname)
         for case, (_, ref) in mod.CASES.items():
             assert case not in {k.split(SEP, 1)[0] for k in out}, 'duplicate case ' + case
             for key, x in as_arrays(ref(pkg)).items():
                 out[case + SEP + key] = x
-    np.savez_compressed(GOLDEN, **out)
-    print('wrote %s: %d arrays, %d cases' % (GOLDEN, len(out), len({k.split(SEP, 1)[0] for k in out})))
+    np.savez_compressed(cfg['golden'], **out)
+    print('wrote %s: %d arrays, %d cases' % (cfg['golden'], len(out), len({k.split(SEP, 1)[0] for k in out})))
 
 
 def equivalence_table():
@@ -196,4 +234,10 @@ def run_as_script(namespace):
 
 
 if __name__ == '__main__':
-    regenerate(sys.argv[1] if len(sys.argv) > 1 else None)
+    args = sys.argv[1:]
+    rnd = 1
+    if '--round' in args:
+        i = args.index('--round')
+        rnd = int(args[i + 1])
+        del args[i:i + 2]
+    regenerate(args[0] if args else None, rnd)

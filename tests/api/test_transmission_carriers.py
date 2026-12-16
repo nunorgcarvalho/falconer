@@ -537,6 +537,16 @@ def test_trace_couple_pairs_and_lookup():
     assert p1 == [MatePair('n2', 'n6', ('n7', 'n8')), MatePair('n3', None, ('n5',))]
     cm, wk = read_ibd(t1, p1)
     assert 0.0 < wk.kinship('n2', 'n3') < 0.5
+    own, _ = read_ibd(t1, p1, carrier_pairs=[0], kinship=False)
+    assert set(own.role_pair.tolist()) == {0} and own.n_roles == 8
+    x = np.linspace(0, 200, 21)
+    for r in range(own.n_roles):
+        r2 = cm.role(own.role_proband[r], int(own.role_parent[r]), bool(own.role_transmitted[r]))
+        c1, q1 = own.carriers_of(r, x)
+        c2, q2 = cm.carriers_of(r2, x)
+        d1 = {(own.carrier_person[h], own.carrier_hap[h]): v for h, v in zip(c1, q1.T)}
+        d2 = {(cm.carrier_person[h], cm.carrier_hap[h]): v for h, v in zip(c2, q2.T)}
+        assert set(d1) == set(d2) and all(np.allclose(d1[k], d2[k]) for k in d1)
     # the cousin's father-side alleles: transmitted carried by her, untransmitted by no one
     r = cm.role('n5', 'father', False)
     assert np.allclose(cm.uncovered[:, r], 1.0)

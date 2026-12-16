@@ -823,6 +823,27 @@ class CarrierMap(_Roles):
             length += float(p[-1] - p[0])
         return tot, length
 
+    def only_pairs(self, pairs):
+        """The map restricted to the roles of the pairs at indices `pairs` (their own numbering
+        is kept in `role_pair`)."""
+        keep = np.isin(self.role_pair, np.asarray(list(pairs), np.int64))
+        new = np.full(keep.size, -1, np.int64)
+        new[keep] = np.arange(int(keep.sum()))
+        cols = np.flatnonzero(keep[self.col_role])
+        used = np.unique(self.col_carrier[cols])
+        hmap = np.full(self.carrier_person.size, -1, np.int64)
+        hmap[used] = np.arange(used.size)
+        from dataclasses import replace
+        return replace(self, role_pair=self.role_pair[keep],
+                       role_proband=self.role_proband[keep],
+                       role_parent=self.role_parent[keep],
+                       role_transmitted=self.role_transmitted[keep],
+                       carrier_person=self.carrier_person[used],
+                       carrier_hap=self.carrier_hap[used],
+                       col_role=new[self.col_role[cols]], col_carrier=hmap[self.col_carrier[cols]],
+                       q=self.q[:, cols], uncovered=self.uncovered[:, keep],
+                       unresolved=self.unresolved[:, keep], _by=None)
+
     def compact(self, tol=1e-12):
         """The same map on fewer sites: an interior site of an interval is dropped when every
         value there (`q`, `uncovered`, `unresolved`) is within `tol` of the linear interpolation
@@ -952,7 +973,7 @@ class WindowKinship(_Roles):
 # ---- entry points -----------------------------------------------------------------------------
 
 def read_ibd(ct, pairs, *, segments=None, order=None, entities=None, carriers=True,
-             kinship=True, compact=True, kinship_sites=False, fast=True):
+             kinship=True, compact=True, kinship_sites=False, fast=True, carrier_pairs=None):
     """The RDR-IBD readout of a `ChromTrace` (module notes): (CarrierMap or None,
     WindowKinship or None).
 
@@ -968,11 +989,18 @@ def read_ibd(ct, pairs, *, segments=None, order=None, entities=None, carriers=Tr
               (`CarrierMap.compact`; the kinship always uses every site)
     kinship_sites  also keep the kinship per site (`WindowKinship.site`, (K, U, U))
     fast      the vectorized path where it applies (`_Reader`); False reads configuration by
-              configuration (the reference; the same results)"""
+              configuration (the reference; the same results)
+    carrier_pairs  indices into `pairs` of the pairs whose roles go into the carrier map
+              (default all).  A mate pair that is a target of its relatives' windows (design
+              2.4) is also traced in its own window; reading its carriers there only
+              (`carrier_pairs=[0]` with `couple_pairs`, whose first pair is the couple) keeps one
+              carrier map per pair, while the kinship still covers every pair"""
     rd = _Reader(ct, pairs, segments=segments, order=order, entities=entities, fast=fast)
     cm = None
     if carriers:
         cm = rd.carriers()
+        if carrier_pairs is not None:
+            cm = cm.only_pairs(carrier_pairs)
         if compact:
             cm = cm.compact()
     return cm, (rd.kinship(kinship_sites) if kinship else None)

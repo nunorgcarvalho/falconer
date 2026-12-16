@@ -92,8 +92,9 @@ as the mean of (K_k P_b z)' P_a (K_l P_b z), averaged over the two orders of the
 one trait (or traits sharing one sample) these are the probes and terms of
 `he.fit_streaming`.  At biobank scale the probe noise in this trace is about 1e-3 of its
 value at 10 probes, far below the sampling SE.  Cost: one pass of Z' over T + C + G B
-columns and two passes of Z over C + G B columns (the second for the jackknife), for B probes;
-see `fit_cross_streaming`.  The products with Z are formed for a batch of sample groups at a
+columns, one pass of Z over C + G B columns and a second pass of Z over the G B probe columns
+(the jackknife; the covariate terms are linear in each block's products and are collected in
+the first), for B probes; see `fit_cross_streaming`.  The products with Z are formed for a batch of sample groups at a
 time, as many as `max_memory_gb` allows, and reduced at once to G x G statistics, so memory
 beyond the genotypes and the stored projections Z' X scales with the batch.
 
@@ -826,10 +827,10 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
     n_threads  threads of the genotype kernel and of the dense algebra (None: all available)
 
     Cost, for n individuals, m SNPs, T traits, G sample groups, C covariate columns summed
-    over the groups (c per group) and B probes: Z' over T + C + G B columns once and Z over
-    C + G B columns twice (the second for the jackknife), about 0.2 ns per person x SNP x
-    column for the two together on one core of the packed-genotype kernel, plus n C^2 per
-    SNP block for U' diag(K) U (diagonal=False).  Memory: n m / 4 bytes of genotypes, 8 m (T +
+    over the groups (c per group) and B probes: Z' over T + C + G B columns, Z over C + G B
+    columns and Z again over the G B probe columns (the jackknife), about 0.1 ns per person x
+    SNP x column each way on one core of the packed-genotype kernel, plus n C^2 per SNP block
+    for U' diag(K) U (diagonal=False).  Memory: n m / 4 bytes of genotypes, 8 m (T +
     C + G B) bytes of projections (4 in single precision), about 8 n (2 C + 6 (C + G B))
     bytes of covariate bases and products (the products scale down with the batches)."""
     from .he_stream import _blocks_of, _cross_diags, _n_rows
@@ -995,47 +996,74 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
             small.append(st)
     timing['statistics'] = time.time() - t0
 
-    # passes 2 and 3, one batch of sample groups at a time: the products Z_b Z_b' [U_g | W_g]
-    # summed over blocks, then with each block removed, reduced at once to G x G statistics
+    # passes 2 and 3, one batch of sample groups at a time.  Pass 2 sums the products
+    # Z_b Z_b' [U_g | W_g] over blocks; the covariate terms are linear in each block's product,
+    # so their deleted versions come from per-block pieces collected on the way.  Pass 3 forms
+    # each block's product with the probes again for the quadratic probe trace.  Everything is
+    # reduced at once to G x G statistics.
     t0 = time.time()
+    md_tot = [m * dsum[k][:, None] for k in range(K)]
     for g0, g1 in batches:
         cu = slice(seg[g0].start, seg[g1 - 1].stop)                               # columns of U
         cw = slice(g0 * Bp, g1 * Bp)                                              # columns of W
         pu, pw = slice(T + cu.start, T + cu.stop), slice(T + C + cw.start, T + C + cw.stop)
         sb = [slice(s.start - cu.start, s.stop - cu.start) for s in seg[g0:g1]]
         nU, nW = cu.stop - cu.start, cw.stop - cw.start
-        SX = np.zeros((K, n, nU + nW))
-        for k in range(K):
-            for b in range(nb):
-                _mat_into(ops[k][b], proj[k][b][:, pu], SX[k][:, :nU])
-                _mat_into(ops[k][b], proj[k][b][:, pw], SX[k][:, nU:])
         Ub = U[:, cu]
-        Sd = np.empty_like(SX)
+        SXU, SXW = np.zeros((K, n, nU)), np.zeros((K, n, nW))
+        Tb = np.zeros((n, nU))
+        x_b = np.zeros((nb, K, G, g1 - g0))                                        # m' v_b
+        xd_b = np.zeros((nb, K, K, G, g1 - g0))                                    # (m d_k)' v_b,l - parts
+        for b in range(nb):
+            vb = []
+            for k in range(K):
+                Tb[:] = 0.0
+                _mat_into(ops[k][b], proj[k][b][:, pu], Tb)
+                SXU[k] += Tb
+                vb.append(_group_rowsum(Ub * Tb, sb))
+                _mat_into(ops[k][b], proj[k][b][:, pw], SXW[k])
+            with blas_threads(nt):
+                for k in range(K):
+                    x_b[b, k] = m.T @ vb[k]
+                    mdb = m * dblk[b, k][:, None]
+                    for l in range(K):
+                        xd_b[b, k, l] = (mdb - md_tot[k]).T @ vb[l]               # (m d_b)' v_b - (m d)' v_b
+        del Tb
+        vt = [_group_rowsum(Ub * SXU[k], sb) for k in range(K)]                    # unnormalized, full sample
+        del SXU
+        with blas_threads(nt):
+            x_t = [m.T @ vt[k] for k in range(K)]
+            xd_t = [[md_tot[k].T @ vt[l] for l in range(K)] for k in range(K)]
+            for j in range(nb + 1):
+                st = small[j]
+                c_j = st['c']
+                for k in range(K):
+                    xv = x_t[k] if j == 0 else x_t[k] - x_b[j - 1, k]
+                    st['xv'][k][:, g0:g1] = xv / c_j[k]
+                    for l in range(K):
+                        xd = xd_t[k][l]
+                        if j:
+                            xd = xd + xd_b[j - 1, k, l] - (m * dblk[j - 1, k][:, None]).T @ vt[l]
+                        st['xdvt'][k, l][:, g0:g1] = xd / (c_j[k] * c_j[l])
+        del vt
+        Sd = np.empty_like(SXW)
         for j in range(nb + 1):
             st = small[j]
             if j == 0:
-                Sd[:] = SX
+                Sd[:] = SXW
             else:
                 Sd[:] = 0.0
                 for k in range(K):
-                    _mat_into(ops[k][j - 1], proj[k][j - 1][:, pu], Sd[k][:, :nU])
-                    _mat_into(ops[k][j - 1], proj[k][j - 1][:, pw], Sd[k][:, nU:])
-                np.subtract(SX, Sd, out=Sd)
+                    _mat_into(ops[k][j - 1], proj[k][j - 1][:, pw], Sd[k])
+                np.subtract(SXW, Sd, out=Sd)
             for k in range(K):
                 Sd[k] /= st['c'][k]
-            v = [_group_rowsum(Ub * Sd[k][:, :nU], sb) for k in range(K)]          # (n, groups of the batch)
             with blas_threads(nt):
                 for k in range(K):
-                    st['xv'][k][:, g0:g1] = m.T @ v[k]
-                for k in range(K):
-                    md = m * st['d'][k][:, None]
-                    for l in range(K):
-                        st['xdvt'][k, l][:, g0:g1] = md.T @ v[l]
-                for k in range(K):
                     for l in range(k, K):
-                        hh = (Sd[k][:, nU:] * Sd[l][:, nU:]).reshape(n, g1 - g0, Bp).sum(axis=2) / Bp
+                        hh = (Sd[k] * Sd[l]).reshape(n, g1 - g0, Bp).sum(axis=2) / Bp
                         st['estT'][k, l][:, g0:g1] = m.T @ hh
-        del SX, Sd
+        del SXW, Sd
     timing['products'] = time.time() - t0
 
     # the equations of the full sample and of each deletion

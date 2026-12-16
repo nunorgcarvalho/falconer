@@ -402,10 +402,77 @@ def _assemble(st, diagonal):
     return M, q
 
 
-def _solve_pairs(M, q, group):
-    """theta (T, T, K + 1) from each pair's system M[g(a), g(b)] theta = q[a, b] (NaN where
-    a system is singular)."""
-    A = M[group[:, None], group[None, :]]                                          # (T, T, K + 1, K + 1)
+def _safe_div(num, den):
+    return np.divide(num, den, out=np.zeros_like(num, dtype=np.float64), where=den > 0)
+
+
+def _coalesced_ratios(okf, m, group):
+    """Per-trait-pair exact overlap and pair-count ratios against each pair's coalesced
+    sample groups."""
+    n_t = okf.sum(axis=0)                                                          # (T,)
+    n_ab = okf.T @ okf                                                             # (T, T)
+    n_g = m.sum(axis=0)                                                            # (G,)
+    n_gh = m.T @ m                                                                 # (G, G)
+    ga, gb = group[:, None], group[None, :]
+    ng_a, ng_b, ng_ab = n_g[ga], n_g[gb], n_gh[ga, gb]
+    na, nb = n_t[:, None], n_t[None, :]
+    r_ov = _safe_div(n_ab, ng_ab)
+    r_off = _safe_div(na * nb - n_ab, ng_a * ng_b - ng_ab)
+    r_ua = _safe_div(_safe_div(n_ab, na), _safe_div(ng_ab, ng_a))
+    r_ub = _safe_div(_safe_div(n_ab, nb), _safe_div(ng_ab, ng_b))
+    return dict(n_ab=n_ab, ga=ga, gb=gb, r_ov=r_ov, r_off=r_off, r_ua=r_ua, r_ub=r_ub,
+                r_uu=r_ua * r_ub)
+
+
+def _assemble_coalesced(st, diagonal, ratios, bd_pair, bdd_pair=None):
+    """Per-pair equations M (T, T, K + 1, K + 1), q (T, T, K + 1) from coalesced group
+    statistics `st`, exact pairwise observed counts/overlaps (`ratios`), and exact per-pair
+    diagonal sums `bd_pair` (and `bdd_pair` when diagonal=True)."""
+    K = st['bd'].shape[0]
+    T = st['RR'].shape[0]
+    ga, gb = ratios['ga'], ratios['gb']
+    r_ov, r_off = ratios['r_ov'], ratios['r_off']
+    r_ua, r_ub, r_uu = ratios['r_ua'], ratios['r_ub'], ratios['r_uu']
+    E = K
+    M = np.zeros((T, T, K + 1, K + 1))
+
+    xu = st['xu']
+    M[:, :, E, E] = (ratios['n_ab']
+                     - r_ub * xu[ga, gb] - r_ua * xu[gb, ga]
+                     + r_uu * st['L_UU_Dw'][ga, gb])
+    for k in range(K):
+        xdu = st['xdu'][k]
+        diag_ke = (bd_pair[k]
+                   - r_ub * xdu[ga, gb] - r_ua * xdu[gb, ga]
+                   + r_uu * st['L_UDU_Dw'][k][ga, gb])
+        dxv = st['xv'][k] - xdu
+        off_ke_g = -(dxv + dxv.T) + (st['L_UKU_Dw'][k] - st['L_UDU_Dw'][k])
+        off_ke = r_ov * off_ke_g[ga, gb]
+        M[:, :, E, k] = diag_ke + off_ke
+        M[:, :, k, E] = (diag_ke + off_ke) if diagonal else off_ke
+    for k in range(K):
+        for l in range(K):
+            xdvt = st['xdvt'][k, l]
+            diag_kl_g = st['bdd'][k, l] - (xdvt + xdvt.T) + st['L_UDU_KUt'][k, l]
+            off_kl_g = st['TKK'][k, l] - diag_kl_g
+            val = r_off * off_kl_g[ga, gb]
+            if diagonal:
+                val = (val + bdd_pair[k, l]
+                       - r_ub * xdvt[ga, gb] - r_ua * xdvt[gb, ga]
+                       + r_uu * st['L_UDU_KUt'][k, l][ga, gb])
+            M[:, :, k, l] = val
+    nd = 0.0 if diagonal else 1.0
+    q = np.zeros((T, T, K + 1))
+    for k in range(K):
+        q[:, :, k] = st['RKR'][k] - nd * st['RDR'][k]
+    q[:, :, E] = st['RR']
+    return M, q
+
+
+def _solve_pairs(M, q, group=None):
+    """theta (T, T, K + 1) from each pair's system M[g(a), g(b)] theta = q[a, b] (or M[a, b]
+    when group is None; NaN where a system is singular)."""
+    A = M if group is None else M[group[:, None], group[None, :]]                  # (T, T, K + 1, K + 1)
     T = q.shape[0]
     try:
         out = np.linalg.solve(A, q[..., None])[..., 0]
@@ -492,11 +559,30 @@ def _setup(Y, X, n_all, traits, add_intercept, covariate_names, sample, individu
     return dict(keep=keep, names=names, Y=Y[keep], ok=okk, X=Xk, cnames=cnames)
 
 
+def _build_bases(m, X):
+    """Orthonormal covariate bases U (n, C) and column counts [c_g] for group masks m (n, G)."""
+    from scipy.linalg import qr
+    n, G = m.shape
+    bases, cols = [], []
+    for g in range(G):
+        rows = np.flatnonzero(m[:, g] > 0)
+        Ug = np.zeros((n, 0))
+        if X.shape[1] and len(rows):
+            Qg, Rg = qr(X[rows], mode='economic')
+            dg = np.abs(np.diag(Rg))
+            keepc = dg > 1e-10 * (dg.max() if len(dg) else 1.0)
+            Ug = np.zeros((n, int(keepc.sum())))
+            Ug[rows] = Qg[:, keepc]
+        bases.append(Ug)
+        cols.append(Ug.shape[1])
+    U = np.hstack(bases) if bases else np.zeros((n, 0))
+    return U, cols
+
+
 def _groups(ok, X):
     """Sample groups (traits with the same sample), their indicator vectors, orthonormal
     covariate bases and each trait's group.  Returns (group (T,), m (n, G), U (n, C),
     U_cols [c_g])."""
-    from scipy.linalg import qr
     n, T = ok.shape
     keys, group = {}, np.zeros(T, dtype=np.int64)
     for t in range(T):
@@ -508,20 +594,85 @@ def _groups(ok, X):
     m = np.zeros((n, G))
     for t in range(T):
         m[:, group[t]] = ok[:, t]
-    bases, cols = [], []
-    for g in range(G):
-        rows = np.flatnonzero(m[:, g] > 0)
-        Ug = np.zeros((n, 0))
-        if X.shape[1]:
-            Qg, Rg = qr(X[rows], mode='economic')
-            dg = np.abs(np.diag(Rg))
-            keepc = dg > 1e-10 * (dg.max() if len(dg) else 1.0)
-            Ug = np.zeros((n, int(keepc.sum())))
-            Ug[rows] = Qg[:, keepc]
-        bases.append(Ug)
-        cols.append(Ug.shape[1])
-    U = np.hstack(bases) if bases else np.zeros((n, 0))
+    U, cols = _build_bases(m, X)
     return group, m, U, cols
+
+
+def _cluster_groups(ok, X, max_missing_diff):
+    """Cluster traits whose observed-sample masks differ from a shared group reference mask by
+    at most `max_missing_diff` (with every member mask a subset of its group reference mask).
+
+    Near-complete masks (missing <= max_missing_diff of the n analysis individuals) with at
+    least two distinct masks share the full-cohort reference mask 1_n so overlapping trait
+    subsets on the same `individuals=` receive identical group bases and probes (preserving
+    `merge_cross` agreement).  Sub-cohort / sex-specific masks are clustered greedily by their
+    union mask; any singleton cluster keeps its exact sample mask.
+
+    Returns (group (T,), m (n, G), U (n, C), cols [c_g], G_exact, coalesced)."""
+    n, T = ok.shape
+    keys, exact_group, uniq_masks, first_trait = {}, np.zeros(T, dtype=np.int64), [], []
+    for t in range(T):
+        kb = np.packbits(ok[:, t]).tobytes()
+        if kb not in keys:
+            keys[kb] = len(keys)
+            uniq_masks.append(ok[:, t])
+            first_trait.append(t)
+        exact_group[t] = keys[kb]
+    G0 = len(uniq_masks)
+    if max_missing_diff <= 0.0 or G0 <= 1:
+        m = np.zeros((n, G0))
+        for k, mk in enumerate(uniq_masks):
+            m[:, k] = mk
+        U, cols = _build_bases(m, X)
+        return exact_group, m, U, cols, G0, False
+
+    U_arr = np.asarray(uniq_masks, dtype=bool)
+    sizes = U_arr.sum(axis=1)
+    clusters = []
+    assigned = set()
+    near_full = [k for k in range(G0) if (n - int(sizes[k])) / float(n) <= max_missing_diff]
+    if len(near_full) >= 2:
+        clusters.append(dict(members=list(near_full), mask=np.ones(n, dtype=bool),
+                             min_size=int(sizes[near_full].min()), anchor=True))
+        assigned.update(near_full)
+    rem = sorted([k for k in range(G0) if k not in assigned], key=lambda k: (-int(sizes[k]), k))
+    for k in rem:
+        mk = U_arr[k]
+        sk = int(sizes[k])
+        best_idx = None
+        best_gap = None
+        best_cand = None
+        best_ms = None
+        for idx, cl in enumerate(clusters):
+            if cl['anchor']:
+                continue
+            cand = cl['mask'] | mk
+            nc = int(cand.sum())
+            ms = min(cl['min_size'], sk)
+            if nc > 0 and (nc - ms) / float(nc) <= max_missing_diff:
+                gap = nc - ms
+                if best_gap is None or gap < best_gap:
+                    best_idx, best_gap, best_cand, best_ms = idx, gap, cand, ms
+        if best_idx is not None:
+            cl = clusters[best_idx]
+            cl['members'].append(k)
+            cl['mask'] = best_cand
+            cl['min_size'] = best_ms
+        else:
+            clusters.append(dict(members=[k], mask=mk.copy(), min_size=sk, anchor=False))
+
+    clusters.sort(key=lambda cl: min(first_trait[k] for k in cl['members']))
+    G = len(clusters)
+    umap = np.zeros(G0, dtype=np.int64)
+    m = np.zeros((n, G))
+    for g, cl in enumerate(clusters):
+        for k in cl['members']:
+            umap[k] = g
+        m[:, g] = U_arr[cl['members'][0]] if len(cl['members']) == 1 else cl['mask']
+    group = umap[exact_group]
+    coalesced = G < G0
+    U, cols = _build_bases(m, X)
+    return group, m, U, cols, G0, coalesced
 
 
 def _residuals(Y, ok, group, U, seg):
@@ -532,6 +683,40 @@ def _residuals(Y, ok, group, U, seg):
         if Ug.shape[1]:
             R[:, t] -= Ug @ (Ug.T @ R[:, t])
         R[~ok[:, t], t] = 0.0
+    return R
+
+
+def _residuals_coalesced(Y, ok, m, group, U, seg):
+    """Exact per-trait residualization r_t = P_t y_t on each trait's own observed sample O_t,
+    zero-padded outside O_t.  Since O_t is a subset of its group reference mask O_g, the column
+    space of X[O_t] equals the column space of U_g[O_t], so projecting with (U_g[O_t]' U_g[O_t])^+
+    is exact to machine precision without per-trait QR."""
+    R = np.zeros_like(Y, dtype=np.float64)
+    g_sizes = np.rint(m.sum(axis=0)).astype(np.int64)
+    for t in range(Y.shape[1]):
+        g = int(group[t])
+        ot = ok[:, t]
+        Ug = U[:, seg[g]]
+        if Ug.shape[1] == 0:
+            R[ot, t] = Y[ot, t]
+        elif int(ot.sum()) == int(g_sizes[g]):
+            yt = np.where(ot, Y[:, t], 0.0)
+            yt -= Ug @ (Ug.T @ yt)
+            yt[~ot] = 0.0
+            R[:, t] = yt
+        else:
+            Ugt = Ug[ot]
+            yt_obs = Y[ot, t]
+            Gt = Ugt.T @ Ugt
+            evals, evecs = np.linalg.eigh(Gt)
+            tol = 1e-10 * (float(evals[-1]) if len(evals) and evals[-1] > 0 else 1.0)
+            keepc = evals > tol
+            if keepc.any():
+                V = evecs[:, keepc]
+                coeff = V @ ((V.T @ (Ugt.T @ yt_obs)) / evals[keepc])
+                R[ot, t] = yt_obs - Ugt @ coeff
+            else:
+                R[ot, t] = yt_obs
     return R
 
 
@@ -794,7 +979,8 @@ def _batches(widths, limit):
 
 def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagonal=False, sample=None,
                         individuals=None, n_probes=10, seed=0, n_blocks=100, add_intercept=True,
-                        covariate_names=None, max_memory_gb=100.0, store_dtype=None, log=None, n_threads=1):
+                        covariate_names=None, max_memory_gb=100.0, store_dtype=None,
+                        coalesce_missing=True, max_missing_diff=0.05, log=None, n_threads=1):
     """Randomized multi-trait Haseman-Elston regression from genotypes, without an n x n
     matrix: every trait's variance components and every pair's genetic and error
     covariances, genetic correlations and h2, with a jackknife over blocks of SNPs.  Returns
@@ -824,6 +1010,15 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
                single (store_dtype forces one), and the products with the genotypes are
                formed for as many sample groups at a time as fit (result.diagnostics); a
                budget too small even for one group at a time raises ValueError
+    coalesce_missing  True (default): automatically cluster traits whose observed masks differ
+               from a shared group reference mask by at most `max_missing_diff`, residualize
+               each trait on its own observed sample O_t, share probes across each cluster,
+               and rescale diagonal/off-diagonal moments by exact observed counts and pairwise
+               overlaps (n_t, n_s n_t, n_st).  Sub-cohort or sex-specific traits with larger
+               missingness automatically split into separate groups.  False (or
+               max_missing_diff=0.0): exact per-mask grouping
+    max_missing_diff  maximum fractional mask difference within a coalesced group (default
+               0.05; must be in [0, 1))
     n_threads  threads of the genotype kernel and of the dense algebra (None: all available)
 
     Cost, for n individuals, m SNPs, T traits, G sample groups, C covariate columns summed
@@ -860,16 +1055,19 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
     nb = int(n_blocks)
     if nb < 2:
         raise ValueError('n_blocks must be at least 2 for the jackknife')
+    eff_diff = float(max_missing_diff) if coalesce_missing else 0.0
+    if not np.isfinite(eff_diff) or eff_diff < 0.0 or eff_diff >= 1.0:
+        raise ValueError('max_missing_diff must be in [0, 1), got %r' % (max_missing_diff,))
     S = _setup(Y, X, n_all, traits, add_intercept, covariate_names, sample, individuals, say)
     keep, names = S['keep'], S['names']
     n = len(keep)
     Yk, ok, Xk = S['Y'], S['ok'], S['X']
     t0 = time.time()
-    group, m, U, cols = _groups(ok, Xk)
+    group, m, U, cols, G_exact, coalesced = _cluster_groups(ok, Xk, eff_diff)
     seg = _segments(cols)
     G = m.shape[1]
     E = _onehot(seg, G)
-    R = _residuals(Yk, ok, group, U, seg)
+    R = _residuals_coalesced(Yk, ok, m, group, U, seg) if coalesced else _residuals(Yk, ok, group, U, seg)
     T, C = R.shape[1], U.shape[1]
     ncol = T + C + G * Bp
     widths = [c + Bp for c in cols]
@@ -911,9 +1109,11 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
     sdt = plan['dtype']
     total = (plan['geno'] + plan['fixed'] + plan['proj'] + plan['per_col'] * max(
         sum(widths[a:b]) for a, b in batches)) / 2.0 ** 30
-    say("%d traits in %d sample groups, %d individuals, %d covariate columns, %d probes: Z' on %d columns, "
+    grp_msg = ('%d sample groups (coalesced from %d, max_missing_diff=%g)' % (G, G_exact, eff_diff)
+               if coalesced else '%d sample groups' % G)
+    say("%d traits in %s, %d individuals, %d covariate columns, %d probes: Z' on %d columns, "
         "Z on %d in %d batch(es); memory about %.3g GB (genotypes %.3g, projections %.3g in %s)"
-        % (T, G, n, C, Bp, ncol, C + G * Bp, len(batches), total, plan['geno'] / 2.0 ** 30,
+        % (T, grp_msg, n, C, Bp, ncol, C + G * Bp, len(batches), total, plan['geno'] / 2.0 ** 30,
            plan['proj'] / 2.0 ** 30, sdt.name))
     timing = dict(setup=time.time() - t0)
 
@@ -1092,23 +1292,55 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
     # the equations of the full sample and of each deletion
     t0 = time.time()
     sol = []
-    for j in range(nb + 1):
-        st = small[j]
-        st['xvt'] = st['xv']
-        TKK = np.zeros((K, K, G, G))
-        for k in range(K):
-            for l in range(k, K):
-                est = st['estT'][k, l] - st['lowT'][k, l]
-                TKK[k, l] = TKK[l, k] = 0.5 * (est + est.T)
-        st['TKK'] = TKK
-        Mj, qj = _assemble(st, bool(diagonal))
-        sol.append((Mj, qj, _solve_pairs(Mj, qj, group)))
+    if coalesced:
+        okf = ok.astype(np.float64)
+        ratios = _coalesced_ratios(okf, m, group)
+        with blas_threads(nt):
+            bd_tot = np.array([okf.T @ (dsum[k][:, None] * okf) for k in range(K)])
+            for j in range(nb + 1):
+                st = small[j]
+                st['xvt'] = st['xv']
+                TKK = np.zeros((K, K, G, G))
+                for k in range(K):
+                    for l in range(k, K):
+                        est = st['estT'][k, l] - st['lowT'][k, l]
+                        TKK[k, l] = TKK[l, k] = 0.5 * (est + est.T)
+                st['TKK'] = TKK
+                c_j = st['c']
+                if j == 0:
+                    bd_pair = bd_tot / c_j[:, None, None]
+                else:
+                    b = j - 1
+                    bd_pair = (bd_tot - np.array([okf.T @ (dblk[b, k][:, None] * okf) for k in range(K)])) / c_j[:, None, None]
+                bdd_pair = None
+                if diagonal:
+                    d_j = st['d']
+                    bdd_pair = np.zeros((K, K, T, T))
+                    for k in range(K):
+                        for l in range(k, K):
+                            bdd_pair[k, l] = bdd_pair[l, k] = okf.T @ ((d_j[k] * d_j[l])[:, None] * okf)
+                Mj, qj = _assemble_coalesced(st, bool(diagonal), ratios, bd_pair, bdd_pair)
+                sol.append((Mj, qj, _solve_pairs(Mj, qj, None)))
+    else:
+        for j in range(nb + 1):
+            st = small[j]
+            st['xvt'] = st['xv']
+            TKK = np.zeros((K, K, G, G))
+            for k in range(K):
+                for l in range(k, K):
+                    est = st['estT'][k, l] - st['lowT'][k, l]
+                    TKK[k, l] = TKK[l, k] = 0.5 * (est + est.T)
+            st['TKK'] = TKK
+            Mj, qj = _assemble(st, bool(diagonal))
+            sol.append((Mj, qj, _solve_pairs(Mj, qj, group)))
     M, q, theta = sol[0]
     loo = np.array([s[2] for s in sol[1:]])
     timing['equations'] = time.time() - t0
     res = _finish(theta, loo, names, comps, S['cnames'], ok, group, M, q, diagonal, 'sites', keep, msgs,
                   dict(n_probes=Bp, seed=seed, n_sites=[int(v) for v in cnt]))
-    res.diagnostics = dict(n_snps=sites, n_groups=int(G), n_covariate_columns=int(C), store_dtype=sdt.name,
+    res.diagnostics = dict(n_snps=sites, n_groups=int(G), n_exact_groups=int(G_exact),
+                           coalesced=bool(coalesced), max_missing_diff=float(eff_diff),
+                           n_covariate_columns=int(C), store_dtype=sdt.name,
                            n_batches=len(batches), memory_gb=float(total),
                            stored=bool(stored_batches == len(batches)),
                            kernel=bool(all(getattr(o, 'kernel', False) for ol in ops for o in ol)))
@@ -1162,7 +1394,10 @@ def merge_cross(results, rtol=1e-8):
     for r in results:
         idx = np.array([pos[t] for t in r.traits])
         n[idx] = r.n
-        Mr = r.M[r.group[:, None], r.group[None, :]]
+        if r.M.shape[0] == len(r.traits) and int(r.group.max()) + 1 < len(r.traits):
+            Mr = r.M
+        else:
+            Mr = r.M[r.group[:, None], r.group[None, :]]
         for a_, a in enumerate(idx):
             for b_, b in enumerate(idx):
                 if seen[a, b]:

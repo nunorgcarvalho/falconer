@@ -33,7 +33,9 @@ Sibling-specific pieces, ported from the PI's reference package (sibrule_lib, si
 import numpy as np
 
 from . import relreg
-from .relreg import (REGRESSIONS, ByStratumResult, RelRegResult, Statistics, assign_blocks,  # noqa: F401
+from .relreg import (REGRESSIONS, ByStratumResult, CrossResult, ModeratedResult, RelRegResult, Statistics,  # noqa: F401
+                     assign_blocks, block_composite, connected_families, expected_se, fixed_effect_meta,
+                     genetic_correlation, ratio_jackknife, regression_over_estimates, slope_within_and_between,
                      center, class_summary, cluster_fixed_effects, cluster_variance_of_sharing, flag_bias,
                      flag_gap, halves_by_class, halves_loo, halves_summary, held_fixed_regression,
                      jackknife_change, jackknife_cov, jackknife_se, jackknife_statistic, mean_over_traits,
@@ -43,7 +45,9 @@ from .relreg import (REGRESSIONS, ByStratumResult, RelRegResult, Statistics, ass
 __all__ = [
     'RELATIONSHIP', 'EXPECTED_SHARING', 'YENGO_GENOME_CM', 'YENGO_ONE_CM', 'YENGO_TWO_CM',
     'fit', 'by_stratum', 'state_shares', 'full_sibling_rule', 'rule_bounds', 'king_sharing_from_counts',
-    'RelRegResult', 'ByStratumResult', 'Statistics', 'REGRESSIONS',
+    'RelRegResult', 'CrossResult', 'ModeratedResult', 'ByStratumResult', 'Statistics', 'REGRESSIONS',
+    'genetic_correlation', 'ratio_jackknife', 'fixed_effect_meta', 'expected_se', 'connected_families',
+    'regression_over_estimates', 'block_composite', 'slope_within_and_between',
     'placebo', 'class_summary', 'halves_by_class', 'cluster_fixed_effects', 'cluster_variance_of_sharing',
     'sharing_gap', 'sharing_gap_given', 'sharing_slope', 'sharing_by_class', 'sharing_predictors',
     'split_correlation', 'flag_bias', 'held_fixed_regression', 'mean_over_traits', 'mean_with_jackknife',
@@ -70,12 +74,13 @@ def fit(pi, y1, y2, *, expected=EXPECTED_SHARING, **options):
     return relreg.fit(pi, y1, y2, relationship=RELATIONSHIP, expected=expected, **options)
 
 
-def by_stratum(pi, flag, y1, y2, family=None, *, expected=EXPECTED_SHARING, **options):
-    """`relreg.by_stratum` for full siblings (all pairs, flag = 1, flag = 0, and the
-    contrast); see there for the arguments."""
+def by_stratum(pi, stratum, y1, y2, family=None, *, expected=EXPECTED_SHARING, **options):
+    """`relreg.by_stratum` for full siblings (all pairs, each level of `stratum` (flag = 1 and
+    flag = 0 for a 0/1 flag), and every level minus the reference); see there for the
+    arguments."""
     if 'relationship' in options:
         raise ValueError('sibreg.by_stratum fixes the relationship to full siblings: use relreg.by_stratum')
-    return relreg.by_stratum(pi, flag, y1, y2, family, relationship=RELATIONSHIP, expected=expected, **options)
+    return relreg.by_stratum(pi, stratum, y1, y2, family, relationship=RELATIONSHIP, expected=expected, **options)
 
 
 def state_shares(cm_ibd0, cm_ibd1, cm_ibd2):

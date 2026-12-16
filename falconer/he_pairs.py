@@ -59,7 +59,7 @@ Standard errors
 Every pair that shares a person is correlated with the others, so least-squares errors over
 pairs are wrong.  Both methods account for it:
 
-* se='jackknife' (default): delete-one-block jackknife over blocks of **individuals**.  Deleting
+* se='jackknife': delete-one-block jackknife over blocks of **individuals**.  Deleting
   a block removes every pair with a member in it (from the stored sums and from the closed
   forms), with the full-sample residuals kept, as `falconer.he.fit` does.  Blocks are
   contiguous runs of individuals, whole groups (`groups=`, e.g. families), by default placed
@@ -67,13 +67,13 @@ pairs are wrong.  Both methods account for it:
   that the delete-one-block values line up with those of `falconer.sibreg` / `relreg` fits
   on the same labels and can be combined with them; or given directly (an integer array).
   The delete-one-block values of every estimate are kept (`loo`).
-* se='sandwich': the Gaussian sandwich.  Each normal-equation sum is a quadratic form
+* se='sandwich' (default): the Gaussian sandwich.  Each normal-equation sum is a quadratic form
   h_a = r'C_a r (C_a = half the symmetric matrix of the a-th regressor on the set; the
   intercept's is the indicator of the set), and for Gaussian r with covariance W = P V P,
   cov(h_a, h_b) = 2 tr(C_a W C_b W), with V the fitted model (the slopes on the stored
   pairs, var_y on the diagonal).  The traces come from n_probes Rademacher probes (default
   200, fixed seed), or exactly (n_probes=0, dense, small n only).  The jackknife values are
-  computed as well.
+  computed as well (`loo`, `cov_jackknife`), for combinations with other jackknifed fits.
 
 As for `falconer.he.fit`, the jackknife of a pair statistic tends to overstate the SE where
 pair-level noise dominates (weak relatedness); the sandwich assumes a Gaussian phenotype.
@@ -149,6 +149,14 @@ class HEPairsResult(Result):
     individuals: np.ndarray = field(default=None, repr=False)    # rows of the input used
 
     _dict_exclude = ('loo', 'jackknife', 'block', 'individuals')
+
+    @property
+    def var_e(self):
+        return float(self.var[-1])
+
+    @property
+    def var_e_se(self):
+        return float(self.var_se[-1])
 
     def _params(self):
         K = len(self.components)
@@ -452,7 +460,7 @@ def _blocks_of(n, groups, blocks, n_blocks, say):
 
 
 def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=None, grm_names=None,
-              diag=None, groups=None, blocks=None, n_blocks=100, se='jackknife', n_probes=200, seed=0,
+              diag=None, groups=None, blocks=None, n_blocks=100, se='sandwich', n_probes=200, seed=0,
               add_intercept=True, covariate_names=None, log=None, n_threads=None):
     """Haseman-Elston regression of residualized phenotype products on pair-level regressors,
     over a set of pairs.  Returns an HEPairsResult (see the module docstring).
@@ -477,7 +485,8 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=N
                 relreg fits on the same labels), 'contiguous' (default without groups), or an
                 integer block per individual
     n_blocks    jackknife blocks (hash: the modulus; contiguous: at most this many)
-    se          'jackknife' (default) or 'sandwich' (Gaussian; the jackknife values are kept too)
+    se          'sandwich' (default; Gaussian) or 'jackknife'; the delete-one-block values are
+                computed either way (result.loo, cov_jackknife)
     n_probes, seed
                 probes of the sandwich (0: exact, dense, n <= 6000)
     log         callable for the progress lines

@@ -51,7 +51,7 @@ Parameters (`transmission:degree=3,labels=unphased,error=0`; objects through
                 couple's pedigree component outside the window (`tier3_relatives`, at most
                 `tilt_max_relatives`, default 200, the closest kept), conditioned on the
                 window's genotyped people, multiplied into the readout of traced SNPs.  Default
-                `TILT_DEFAULT`: off for now, on once the rare-SNP fix lands (D-0168); the
+                `TILT_DEFAULT`: off (D-0177, an option; floored at MAF 0.05 when on); the
                 fallback readouts keep their own prior; pooled frequencies only
   tilt_kappa    its tempering (default `KAPPA_TILT` = 1, D-0165)
   require_relative  cover only probands with a genotyped relative (default False; `best` sets it,
@@ -95,8 +95,7 @@ from .snipar import Snipar, _bool, _ibd_kind
 
 _FALLBACK_MAX_STATES = 200000
 
-# the kinship tilt's default: off until the rare-SNP calibration fix lands, then on (D-0168,
-# task-20261215-020010); flipping it is this one line
+# the kinship tilt's default: off, available as an option (D-0177, which supersedes D-0168)
 TILT_DEFAULT = False
 _FALLBACK_MAX_STEPS = 5_000_000
 

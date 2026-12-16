@@ -17,8 +17,8 @@ parents in the pedigree, one latent at least, and a genotyped relative. Transmis
 relatives-based method of record: it handles any pedigree, snipar's and snipar_rel's
 configurations included, and beat snipar, snipar_rel and glaive in every class of the TM-5
 benchmark. It runs with its own defaults: the phased reading of the segments (D-0159), and the
-kinship tilt of the relatives outside its window **off** for now, on once the rare-SNP fix lands
-(D-0168; `best:tilt=true` turns it on), with tempering $\kappa = 1$ (D-0165). The member key is `transmission:require_relative=true`.
+kinship tilt of the relatives outside its window **off** by default
+(D-0177; `best:tilt=true` turns it on), with tempering $\kappa = 1$ (D-0165). The member key is `transmission:require_relative=true`.
 
 The rest of the list is **fallback only**:
 

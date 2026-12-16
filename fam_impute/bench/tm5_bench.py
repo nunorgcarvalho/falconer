@@ -91,7 +91,7 @@ METHODS = {
     'tm': ('transmission', ('segs',), dict(switch_per_cm=0.0, tilt=False)),
     'tm_tilt': ('transmission', ('segs',), dict(switch_per_cm=0.0, tilt=True)),
     'tm_unph': ('transmission', ('segs',), dict(labels='unphased', tilt=False)),
-    # the tilt is on by default since D-0168; the plain rows turn it off explicitly
+    # the plain rows set the tilt off explicitly (off is also the default, D-0177)
     # called segments (`calls` stage: the measured caller at 2 cM, phased with switch errors),
     # read with the method's defaults (D-0159: phased, switch rate 0.033 per cM) and the soft
     # model with the caller's start values

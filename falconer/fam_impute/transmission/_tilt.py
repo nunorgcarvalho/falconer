@@ -46,7 +46,7 @@ covariance with the relatives by about $\kappa$.  Measured (`fam_impute/bench/tm
 imputed to the true regression on tier-3 relatives is 1.00 to 1.03 at $\kappa=1$ and 0.87 to
 0.95 at 0.7 (0.51 to 0.79 without the tilt), with calibration within 1% for both; so 0.7 fails
 the check of 11.6 and 1 is the user's default (D-0165).  The tilt is off by default in the
-transmission method and in `best` for now, on once the rare-SNP fix lands (D-0168).
+transmission method and in `best` (D-0177); when on, its variance scale is floored at MAF 0.05.
 
 **Rare SNPs: the variance floor.** The message is linear in $x=(k-\mu)/\sigma$, and in genotype
 units its coefficients scale as $1/\sigma^2$. At a rare SNP a relative carrying the minor allele

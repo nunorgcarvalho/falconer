@@ -16,7 +16,7 @@ with both parents in the pedigree, at least one of them latent, and a genotyped 
 `transmission` (methods/transmission.py, explainer transmission.md): it is the relatives-based
 method of record, snipar's and snipar_rel's configurations included.  It runs with its own
 defaults: the phased reading of the segments (D-0159), and the kinship tilt of the relatives
-outside its window off for now, on once the rare-SNP fix lands (D-0168; `best:tilt=true` turns
+outside its window off by default (D-0177; `best:tilt=true` turns
 it on), with tempering kappa 1 (D-0165).  The cascade after it is fallback only:
 
 * **No pedigree or no segments.**  The run lacks IBD, gives snipar's IBD states in bp or

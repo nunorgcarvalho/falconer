@@ -32,7 +32,7 @@ FI-5 snipar):
     `snipar_pc` (FI-8: the same core on PC frequencies, the one-parent mate's through the fork's
     `mate_freqs`, backup on) and the `best` cascade (methods/best.py), the default of
     `impute`: `transmission` first whenever the run gives a pedigree and haplotype IBD segments
-    in cM (D-0167; its kinship tilt off for now, on once the rare-SNP fix lands, D-0168; kappa 1, D-0165; `best:tilt=`, `best:tilt_kappa=`
+    in cM (D-0167; its kinship tilt off by default, D-0177; kappa 1, D-0165; `best:tilt=`, `best:tilt_kappa=`
     pass through), then the fallback cascade snipar_rel, glaive, lin_*, uaf_*, af_* for the runs
     and probands it does not serve; in a cascade a block method's NaN SNPs are filled per SNP
     by the next covering method and the probands marked 'transmission+glaive').  `source`,

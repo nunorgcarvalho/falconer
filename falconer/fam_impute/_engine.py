@@ -634,7 +634,7 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
               them: a cascade, each proband taking the first method that covers it.
               `methods()` lists the registry.  Default 'best' (D-0167): observed parents, then
               `transmission` whenever the run gives a pedigree, haplotype IBD segments in cM
-              and cm= (tilt off until the rare-SNP fix lands, D-0168; kappa 1; 'best:tilt=true', 'best:tilt_kappa=...' pass
+              and cm= (tilt off by default, D-0177; kappa 1; 'best:tilt=true', 'best:tilt_kappa=...' pass
               through), then as fallback snipar_rel with the exact Mendelian prior, glaive and
               the frequency methods (methods/best.py); with PCs given (`pcs=`, mean='pc' or a
               MeanModel.pc) the fallback's PC form, every relatives-based member on the PC

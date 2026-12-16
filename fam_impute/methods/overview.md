@@ -105,7 +105,7 @@ membership) are in [pedimpute_input.md](pedimpute_input.md); dense biobank cohor
 [dense_cohorts.md](dense_cohorts.md); genetic values in [genetic_values.md](genetic_values.md).
 
 **When to use which.** The default is `best` (`impute(geno, fam)`): `transmission` whenever the
-run gives a pedigree and haplotype IBD segments in cM (D-0167; its tilt on once the rare-SNP fix lands, D-0168), and otherwise
+run gives a pedigree and haplotype IBD segments in cM (D-0167; its tilt off by default, D-0177), and otherwise
 `snipar_rel` with the exact Mendelian prior where it covers a proband, glaive and the frequency
 methods elsewhere ([best.md](best.md)). When the run has PCs (`pcs=` or a PC mean) `best` runs every
 relatives-based member on the PC mean (D-0115); `best:mean=pop` opts out.

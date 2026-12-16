@@ -74,6 +74,31 @@ def block_values(x, y, separators):
     return xty, xtx
 
 
+def _fill_design_chunk(X, rows, extra, N, Nbar, wn, add_intercept, a, b, buf):
+    '''Fill buf[:b-a, :p] with rows a:b of the weighted design matrix (single pass).'''
+    nb = b - a
+    pe = 0 if extra is None else extra.shape[1]
+    px = 0 if X is None else X.shape[1]
+    nl = pe + px
+    xb = buf[:nb]
+    if pe:
+        xb[:, :pe] = extra[a:b]
+    if px:
+        if rows is None:
+            xb[:, pe:nl] = X[a:b]
+        else:
+            r = rows[a:b]
+            if nb > 0 and r[-1] - r[0] == nb - 1:
+                xb[:, pe:nl] = X[r[0]:r[0] + nb]
+            else:
+                np.take(X, r, axis=0, out=xb[:, pe:nl])
+    scale = (N[a:b] / Nbar) * wn[a:b]
+    xb[:, :nl] *= scale[:, None]
+    if add_intercept:
+        xb[:, nl] = wn[a:b]
+    return xb
+
+
 def block_values_ref(X, rows, extra, N, Nbar, wn, y, add_intercept, separators):
     '''
     Per-block X'y and X'X for the weighted regression of one trait, read directly from
@@ -91,31 +116,54 @@ def block_values_ref(X, rows, extra, N, Nbar, wn, y, add_intercept, separators):
     p = pe + px + (1 if add_intercept else 0)
     xtx = np.zeros((n_blocks, p, p))
     xty = np.zeros((n_blocks, p))
-    whole = X is not None and rows is None
+    max_nb = int(np.max(np.diff(separators))) if n_blocks > 0 else 0
+    buf = np.empty((max_nb, p))
+    yw = y * wn
     for i in range(n_blocks):
         a, b = separators[i], separators[i + 1]
-        xb = np.empty((b - a, p))
-        if pe:
-            xb[:, :pe] = extra[a:b]
-        if px:
-            if whole:
-                xb[:, pe:pe + px] = X[a:b]
-            else:
-                r = rows[a:b]
-                if b > a and r[-1] - r[0] == b - a - 1:
-                    xb[:, pe:pe + px] = X[r[0]:r[0] + (b - a)]
-                else:
-                    np.take(X, r, axis=0, out=xb[:, pe:pe + px])
-        nl = pe + px
-        xl = xb[:, :nl]
-        np.multiply(N[a:b, None], xl, out=xl)
-        xl /= Nbar
-        if add_intercept:
-            xb[:, nl] = 1.0
-        xb *= wn[a:b, None]
-        xty[i] = np.dot(xb.T, y[a:b] * wn[a:b])
+        xb = _fill_design_chunk(X, rows, extra, N, Nbar, wn, add_intercept, a, b, buf)
+        xty[i] = np.dot(xb.T, yw[a:b])
         xtx[i] = np.dot(xb.T, xb)
     return xty, xtx
+
+
+def block_values_ref_batch(X, rows, N_list, Nbar_list, wn_list, y_list, add_intercept, separators):
+    '''
+    Per-block X'y and X'X for T traits sharing the same (X, rows, separators), reading
+    each jackknife block of X into cache once for all T traits.
+    Returns (xty_list, xtx_list), each a list of T arrays.
+    '''
+    n_blocks = len(separators) - 1
+    T = len(y_list)
+    px = X.shape[1]
+    p = px + (1 if add_intercept else 0)
+    xtx_all = [np.zeros((n_blocks, p, p)) for _ in range(T)]
+    xty_all = [np.zeros((n_blocks, p)) for _ in range(T)]
+    max_nb = int(np.max(np.diff(separators))) if n_blocks > 0 else 0
+    x_raw = np.empty((max_nb, px))
+    xb_buf = np.empty((max_nb, p))
+    yw_list = [y_list[t] * wn_list[t] for t in range(T)]
+    scale_list = [(N_list[t] / Nbar_list[t]) * wn_list[t] for t in range(T)]
+    for i in range(n_blocks):
+        a, b = separators[i], separators[i + 1]
+        nb = b - a
+        if rows is None:
+            xblk = X[a:b]
+        else:
+            r = rows[a:b]
+            if nb > 0 and r[-1] - r[0] == nb - 1:
+                xblk = X[r[0]:r[0] + nb]
+            else:
+                xblk = x_raw[:nb]
+                np.take(X, r, axis=0, out=xblk)
+        xb = xb_buf[:nb]
+        for t in range(T):
+            np.multiply(xblk, scale_list[t][a:b, None], out=xb[:, :px])
+            if add_intercept:
+                xb[:, px] = wn_list[t][a:b]
+            xty_all[t][i] = np.dot(xb.T, yw_list[t][a:b])
+            xtx_all[t][i] = np.dot(xb.T, xb)
+    return xty_all, xtx_all
 
 
 def ratio_jackknife(est, numer_delete_values, denom_delete_values):
@@ -170,9 +218,77 @@ def _wnorm(w):
     return w / float(np.sum(w))
 
 
+def _solve_normal_eq(G, rhs):
+    '''Solve symmetric PSD normal equations G @ c = rhs via diagonally equilibrated
+    Cholesky.  Returns (p, 1) solution, or None if G is singular or ill-conditioned
+    (in which case callers fall back to np.linalg.lstsq).'''
+    p = G.shape[0]
+    d = np.sqrt(np.maximum(np.diag(G), 0.0))
+    if not (np.all(d > 0.0) and np.all(np.isfinite(d))):
+        return None
+    inv_d = 1.0 / d
+    Gs = (G * inv_d[:, None]) * inv_d[None, :]
+    try:
+        L = np.linalg.cholesky(Gs)
+    except np.linalg.LinAlgError:
+        return None
+    if np.min(np.diag(L)) < 1e-6:
+        return None
+    from scipy.linalg import cho_solve
+    if p > 1:
+        from scipy.linalg import lapack
+        rcond, info = lapack.dtrcon(L, norm='1', uplo='L', diag='N')
+        if info != 0 or rcond < 1e-6:
+            return None
+    cs = cho_solve((L, True), rhs * inv_d, check_finite=False)
+    return (cs * inv_d)[:, None]
+
+
 def _wls(x, y, w):
+    '''Weighted least squares via chunked normal equations + equilibrated Cholesky
+    (falls back to np.linalg.lstsq if ill-conditioned).'''
     wn = _wnorm(w)
+    n, p = x.shape
+    chunk = 32768
+    G = np.zeros((p, p), dtype=np.float64)
+    rhs = np.zeros(p, dtype=np.float64)
+    for a in range(0, n, chunk):
+        b = min(n, a + chunk)
+        wa = wn[a:b]
+        xw = x[a:b] * wa[:, None]
+        G += np.dot(xw.T, xw)
+        rhs += np.dot(xw.T, y[a:b] * wa)
+    sol = _solve_normal_eq(G, rhs)
+    if sol is not None:
+        return (sol, np.empty(0), p, None)
     return np.linalg.lstsq(x * wn[:, None], (y * wn)[:, None], rcond=None)
+
+
+def _wls_ref(X, rows, extra, N, Nbar, y, add_intercept, w):
+    '''Weighted least squares directly from (X, rows, extra) without materialising
+    the full (n, p) design matrix; falls back to lstsq if ill-conditioned.'''
+    wn = _wnorm(w)
+    n = len(y)
+    pe = 0 if extra is None else extra.shape[1]
+    px = 0 if X is None else X.shape[1]
+    p = pe + px + (1 if add_intercept else 0)
+    chunk = min(n, 16384)
+    buf = np.empty((chunk, p))
+    G = np.zeros((p, p), dtype=np.float64)
+    rhs = np.zeros(p, dtype=np.float64)
+    yw = y * wn
+    for a in range(0, n, chunk):
+        b = min(n, a + chunk)
+        xb = _fill_design_chunk(X, rows, extra, N, Nbar, wn, add_intercept, a, b, buf)
+        G += np.dot(xb.T, xb)
+        rhs += np.dot(xb.T, yw[a:b])
+    sol = _solve_normal_eq(G, rhs)
+    if sol is not None:
+        return (sol, np.empty(0), p, None)
+    x = LD_Score_Regression._design(X, rows, extra, N, Nbar)
+    if add_intercept:
+        x = np.column_stack((x, np.ones(n)))
+    return np.linalg.lstsq(x * wn[:, None], yw[:, None], rcond=None)
 
 
 def hsq_weights(ld, w_ld, N, M, hsq, intercept=None):
@@ -285,11 +401,9 @@ class LD_Score_Regression(object):
                                         not self.constrain_intercept, sep)
             jknife = jknife_from_blocks(xty, xtx, sep)
         else:
-            x = self._design(X, rows, extra, N, Nbar)
-            if not self.constrain_intercept:
-                x = np.column_stack((x, np.ones(n_snp)))
-            jknife = self._irwls(
-                x, yp, lambda a: self._update_func(a, x_tot, w, N, M_tot, Nbar, intercept),
+            jknife = self._irwls_ref(
+                X, rows, extra, N, Nbar, yp, not self.constrain_intercept,
+                lambda a: self._update_func(a, x_tot, w, N, M_tot, Nbar, intercept),
                 n_blocks, initial_w)
 
         self._finish(jknife, M, M_tot, Nbar)
@@ -432,7 +546,29 @@ class LD_Score_Regression(object):
         wn = _wnorm(w)
         if separators is None:
             separators = get_separators(len(y), n_blocks)
-        xty, xtx = block_values(x * wn[:, None], y * wn, separators)
+        n_blk = len(separators) - 1
+        p = x.shape[1]
+        xtx = np.zeros((n_blk, p, p))
+        xty = np.zeros((n_blk, p))
+        yw = y * wn
+        for i in range(n_blk):
+            a, b = separators[i], separators[i + 1]
+            xb = x[a:b] * wn[a:b, None]
+            xty[i] = np.dot(xb.T, yw[a:b])
+            xtx[i] = np.dot(xb.T, xb)
+        return jknife_from_blocks(xty, xtx, separators)
+
+    def _irwls_ref(self, X, rows, extra, N, Nbar, y, add_intercept, update_func, n_blocks, w,
+                   separators=None):
+        '''Two rounds of reweighting + block jackknife directly from (X, rows, extra)
+        with zero full-(n, p) copies.'''
+        w = np.sqrt(w)
+        for _ in range(2):
+            w = np.sqrt(update_func(_wls_ref(X, rows, extra, N, Nbar, y, add_intercept, w)))
+        wn = _wnorm(w)
+        if separators is None:
+            separators = get_separators(len(y), n_blocks)
+        xty, xtx = block_values_ref(X, rows, extra, N, Nbar, wn, y, add_intercept, separators)
         return jknife_from_blocks(xty, xtx, separators)
 
     def _coef(self, jknife, Nbar):

@@ -54,7 +54,7 @@ import math
 from dataclasses import dataclass, replace
 
 import numpy as np
-from scipy import special, stats
+from scipy import linalg, special, stats
 
 from . import priors as P
 from . import types as T
@@ -62,6 +62,9 @@ from . import types as T
 __all__ = ['AgeParams', 'Ages', 'gap_components', 'joint_log_density']
 
 _SEXES = (0, 1, -1)       # female, male, unknown (schema coding)
+_INT_DELTA_MAX = 120
+_INT_DELTAS = np.arange(-_INT_DELTA_MAX, _INT_DELTA_MAX + 1, dtype=float)
+_INT_ZEROS = np.zeros(_INT_DELTAS.size, dtype=float)
 
 
 @dataclass(frozen=True)
@@ -174,6 +177,9 @@ def _merge(comps):
     return [(w, m, v) for (m, v), w in d.items()]
 
 
+_LOG_SQRT_2PI = 0.5 * math.log(2.0 * math.pi)
+
+
 class Ages:
     """The pair form of the birth-year model for one set of parameters and family model.
 
@@ -188,6 +194,15 @@ class Ages:
         self.params = AgeParams.default() if params is None else params
         self.family = P.FamilyModel.default() if family is None else family
         self._cache = {}
+        self._tbl_cache = {}
+
+    def _int_table(self, key, a, b):
+        tk = (key, a, b)
+        tbl = self._tbl_cache.get(tk)
+        if tbl is None:
+            tbl = self._logpdf_comps(self.components(key, a, b), _INT_DELTAS, _INT_ZEROS)
+            self._tbl_cache[tk] = tbl
+        return tbl
 
     # -- components ---------------------------------------------------------------------
 
@@ -238,16 +253,19 @@ class Ages:
         delta = np.asarray(delta, dtype=float)[:, None]
         var = v[None, :] + self.params.rounding_var + np.asarray(extra_var, float)[:, None]
         sd = np.sqrt(np.maximum(var, 1e-12))
-        lp = stats.norm.logpdf(delta, m[None, :], sd) + np.log(w)[None, :]
+        z = (delta - m[None, :]) / sd
+        lp = -0.5 * z * z - np.log(sd) - _LOG_SQRT_2PI + np.log(w)[None, :]
         for s in (1, -1):
             k = sgn == s
             if k.any():
+                mk = m[None, k]
+                sdk = sd[:, k]
                 if s == 1:
                     ok = delta >= a
-                    lz = stats.norm.logsf(a, m[None, k], sd[:, k])
+                    lz = special.log_ndtr((mk - a) / sdk)
                 else:
                     ok = delta <= -a
-                    lz = stats.norm.logcdf(-a, m[None, k], sd[:, k])
+                    lz = special.log_ndtr((-a - mk) / sdk)
                 sub = lp[:, k] - lz
                 lp[:, k] = np.where(ok, sub, -np.inf)
         return special.logsumexp(lp, axis=1)
@@ -273,7 +291,27 @@ class Ages:
             for b in _SEXES:
                 k = ok & (si_eff == a) & (sj_eff == b)
                 if k.any():
-                    out[k] = self._logpdf_comps(self.components(key, a, b), delta[k], ev[k])
+                    dk = delta[k]
+                    evk = ev[k]
+                    tk = (key, a, b)
+                    if tk in self._tbl_cache or dk.size > _INT_DELTAS.size:
+                        fast = ((evk == 0.0) & (dk >= -_INT_DELTA_MAX)
+                                & (dk <= _INT_DELTA_MAX) & (dk == np.floor(dk)))
+                        if fast.all():
+                            tbl = self._int_table(key, a, b)
+                            out[k] = tbl[dk.astype(np.int64) + _INT_DELTA_MAX]
+                        elif fast.any():
+                            tbl = self._int_table(key, a, b)
+                            res = np.empty(dk.size, dtype=float)
+                            res[fast] = tbl[dk[fast].astype(np.int64) + _INT_DELTA_MAX]
+                            slow = ~fast
+                            res[slow] = self._logpdf_comps(self.components(key, a, b),
+                                                           dk[slow], evk[slow])
+                            out[k] = res
+                        else:
+                            out[k] = self._logpdf_comps(self.components(key, a, b), dk, evk)
+                    else:
+                        out[k] = self._logpdf_comps(self.components(key, a, b), dk, evk)
         return out
 
     def log_density_pairs(self, code, b_i, b_j, sex_i, sex_j, extra_var, hist):
@@ -281,6 +319,8 @@ class Ages:
         distribution `hist` = (years, weights): one year missing, an average over $h$ for
         it; both, the double average $W_R$."""
         b_i, b_j = np.asarray(b_i, float), np.asarray(b_j, float)
+        sex_i, sex_j = np.asarray(sex_i), np.asarray(sex_j)
+        extra_var = np.asarray(extra_var, float)
         n = b_i.size
         out = np.full(n, np.nan)
         both = np.isfinite(b_i) & np.isfinite(b_j)
@@ -288,30 +328,61 @@ class Ages:
             out[both] = self.log_density(code, b_j[both] - b_i[both], sex_i[both], sex_j[both],
                                          extra_var[both])
         yrs, hw = hist
+        yrs = np.asarray(yrs, float)
         with np.errstate(divide='ignore'):
             lh = np.log(hw)                       # empty years: -inf, dropped by logsumexp
+        t = _member_or_type(code)
+        explicit = t is not None and t.explicit
+        use_si = explicit and t.u == 0 and t.v > 0
+        use_sj = explicit and t.v == 0 and t.u > 0
         for miss_j in (True, False):
             k = (np.isfinite(b_i) & ~np.isfinite(b_j)) if miss_j else \
                 (~np.isfinite(b_i) & np.isfinite(b_j))
             if not k.any():
                 continue
             known = b_i[k] if miss_j else b_j[k]
-            d = (yrs[None, :] - known[:, None]) if miss_j else (known[:, None] - yrs[None, :])
             nk = known.size
-            lg = self.log_density(code, d.ravel(), np.repeat(sex_i[k], yrs.size),
-                                  np.repeat(sex_j[k], yrs.size),
-                                  np.repeat(extra_var[k], yrs.size)).reshape(nk, yrs.size)
-            out[k] = special.logsumexp(lg + lh[None, :], axis=1)
+            sk_i = sex_i[k] if use_si else np.full(nk, -1, dtype=np.int8)
+            sk_j = sex_j[k] if use_sj else np.full(nk, -1, dtype=np.int8)
+            ev_k = extra_var[k]
+            order = np.lexsort((known, ev_k, sk_j, sk_i))
+            skn = known[order]
+            sev = ev_k[order]
+            ssi = sk_i[order]
+            ssj = sk_j[order]
+            starts = np.empty(nk, dtype=np.bool_)
+            starts[0] = True
+            if nk > 1:
+                starts[1:] = ((skn[1:] != skn[:-1]) | (sev[1:] != sev[:-1])
+                              | (ssi[1:] != ssi[:-1]) | (ssj[1:] != ssj[:-1]))
+            cuts = np.flatnonzero(starts)
+            u_kn = skn[cuts]
+            u_ev = sev[cuts]
+            u_si = ssi[cuts]
+            u_sj = ssj[cuts]
+            d = (yrs[None, :] - u_kn[:, None]) if miss_j else (u_kn[:, None] - yrs[None, :])
+            lg = self.log_density(code, d.ravel(), np.repeat(u_si, yrs.size),
+                                  np.repeat(u_sj, yrs.size),
+                                  np.repeat(u_ev, yrs.size)).reshape(u_kn.size, yrs.size)
+            u_res = special.logsumexp(lg + lh[None, :], axis=1)
+            gid = np.cumsum(starts) - 1
+            res_k = np.empty(nk, dtype=float)
+            res_k[order] = u_res[gid]
+            out[k] = res_k
         none = ~np.isfinite(b_i) & ~np.isfinite(b_j)
         if none.any():
             d = (yrs[None, :] - yrs[:, None]).ravel()
             ww = (lh[:, None] + lh[None, :]).ravel()
-            for a in _SEXES:
-                for b in _SEXES:
-                    kk = none & (sex_i == a) & (sex_j == b)
+            si_none = sex_i[none] if use_si else np.full(int(none.sum()), -1, dtype=np.int8)
+            sj_none = sex_j[none] if use_sj else np.full(int(none.sum()), -1, dtype=np.int8)
+            res_n = np.empty(si_none.size, dtype=float)
+            for a in (_SEXES if use_si else (-1,)):
+                for b in (_SEXES if use_sj else (-1,)):
+                    kk = (si_none == a) & (sj_none == b)
                     if kk.any():
                         lg = self.log_density(code, d, a, b, 0.0)
-                        out[kk] = special.logsumexp(lg + ww)
+                        res_n[kk] = special.logsumexp(lg + ww)
+            out[none] = res_n
         return out
 
     def log_density_window(self, code, b_i, b_j, sex_i, sex_j, extra_var, window):
@@ -461,13 +532,20 @@ def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=No
                 mean.append(ap.mean(int(sex[p]))); var.append(ap.sd_interval ** 2)
         frm.append(centers[key]); to.append(vx); fix.append(0.0); par.append(-1)
         mean.append(0.0); var.append(ap.sd_spacing ** 2)
+    fin_y = np.isfinite(years)
+    if fin_y.any():
+        y_shift = float(np.mean(years[fin_y]))
+    elif h_mean is not None:
+        y_shift = float(h_mean)
+    else:
+        y_shift = 0.0
     for q, x in enumerate(persons.tolist()):
         y = years[q]
-        if np.isfinite(y):                 # y - b_x - 0
-            frm.append(idx[x]); to.append(-1); fix.append(float(y)); par.append(-1)
+        if np.isfinite(y):                 # (y - y_shift) - (b_x - y_shift)
+            frm.append(idx[x]); to.append(-1); fix.append(float(y) - y_shift); par.append(-1)
             mean.append(0.0); var.append(float(obs_var[q]))
-        else:                              # b_x - h_mean
-            frm.append(-1); to.append(idx[x]); fix.append(-float(h_mean)); par.append(-1)
+        else:                              # (b_x - y_shift) - (h_mean - y_shift)
+            frm.append(-1); to.append(idx[x]); fix.append(-(float(h_mean) - y_shift)); par.append(-1)
             mean.append(0.0); var.append(float(h_var))
     nall = nv + len(centers)
     # prune variables touched by at most one factor
@@ -526,27 +604,46 @@ def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=No
         sel = gidx >= 0
         mu[sel] = 0.5 * (mf + mm)
         v[sel] = v[sel] + (0.5 * (mm - mf)) ** 2
-        MU = mu[None, :]
-        extra = k_g * math.log(2.0)
-    else:
-        bits = np.array(list(itertools.product((0, 1), repeat=k_g)),
-                        dtype=np.int64).reshape(2 ** k_g, k_g)
-        MU = np.repeat(mu[None, :], bits.shape[0], axis=0)
-        if k_g:
-            gpos = {g: q for q, g in enumerate(groups)}
-            for k in np.flatnonzero(gidx >= 0):
-                s = psex[k] ^ bits[:, gpos[int(gidx[k])]]
-                MU[:, k] = np.where(s == 1, mm, mf)
-        extra = 0.0
+        w = 1.0 / v
+        A = (D * w[:, None]).T @ D
+        Lc = np.linalg.cholesky(A)
+        logdet = 2.0 * np.log(np.diag(Lc)).sum()
+        c_base = c0 - mu
+        wc = c_base * w
+        z = linalg.solve_triangular(Lc, D.T @ wc, lower=True)
+        quad = float(c_base @ wc - z @ z)
+        const = -0.5 * np.log(2 * math.pi * v).sum() + 0.5 * p * math.log(2 * math.pi) - 0.5 * logdet
+        return float(const - 0.5 * quad + k_g * math.log(2.0)), k_g
     w = 1.0 / v
     A = (D * w[:, None]).T @ D
     Lc = np.linalg.cholesky(A)
     logdet = 2.0 * np.log(np.diag(Lc)).sum()
-    C = c0[None, :] - MU
-    WC = C * w[None, :]
-    B = WC @ D
-    Z = np.linalg.solve(Lc, B.T)
-    quad = (C * WC).sum(axis=1) - (Z * Z).sum(axis=0)
     const = -0.5 * np.log(2 * math.pi * v).sum() + 0.5 * p * math.log(2 * math.pi) - 0.5 * logdet
+    c_base = c0 - mu
+    if k_g == 0:
+        wc = c_base * w
+        z = linalg.solve_triangular(Lc, D.T @ wc, lower=True)
+        quad = float(c_base @ wc - z @ z)
+        return float(const - 0.5 * quad), 0
+    # C(bits) = c_base + U @ bits is affine in the k_g flip bits, so solving Lc for k_g + 1
+    # RHS columns yields exact quadratic form values for all 2**k_g mirror images.
+    gpos = {g: q for q, g in enumerate(groups)}
+    U = np.zeros((len(E), k_g), dtype=float)
+    dm = mm - mf
+    for k in np.flatnonzero(gidx >= 0).tolist():
+        U[k, gpos[int(gidx[k])]] = dm if psex[k] == 1 else -dm
+    R = np.empty((len(E), k_g + 1), dtype=float)
+    R[:, 0] = c_base
+    R[:, 1:] = U
+    WR = R * w[:, None]
+    B_basis = D.T @ WR
+    Z_basis = linalg.solve_triangular(Lc, B_basis, lower=True)
+    M_gram = R.T @ WR - Z_basis.T @ Z_basis
+    q0 = float(M_gram[0, 0])
+    g_vec = 2.0 * M_gram[1:, 0]
+    Q_mat = M_gram[1:, 1:]
+    bits = ((np.arange(1 << k_g, dtype=np.int64)[:, None]
+             >> np.arange(k_g - 1, -1, -1, dtype=np.int64)[None, :]) & 1).astype(float)
+    quad = q0 + bits @ g_vec + ((bits @ Q_mat) * bits).sum(axis=1)
     lr = const - 0.5 * quad
-    return float(special.logsumexp(lr) + extra), k_g
+    return float(special.logsumexp(lr)), k_g

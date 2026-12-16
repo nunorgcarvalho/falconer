@@ -442,6 +442,22 @@ def _forward(start, end, O, same, seg_error, rate_gap, rate_in, boundary, tol):
     that abut (gap at most `tol`) a change is a point the pieces show, weighted `rate_in`
     against `boundary` for no change (the rate of the other causes of a boundary).  Each piece
     reports the state with probability 1 - seg_error."""
+    lib = G._seg_lib()
+    if lib is not None:
+        st_a = np.ascontiguousarray(start, dtype=np.float64)
+        en_a = np.ascontiguousarray(end, dtype=np.float64)
+        O_a = np.ascontiguousarray(O, dtype=np.int8)
+        sm_a = np.ascontiguousarray(same, dtype=np.uint8)
+        R, M = int(O_a.shape[0]), int(O_a.shape[1])
+        out = np.empty(R, dtype=np.float64)
+        rc = lib.ped_hmm_forward(
+            R, M, G._build.ptr(st_a), G._build.ptr(en_a),
+            G._build.ptr(O_a), G._build.ptr(sm_a),
+            float(seg_error), float(rate_gap), float(rate_in),
+            float(boundary), float(tol), G._build.ptr(out),
+        )
+        if rc == 0:
+            return out
     e = float(seg_error)
     le, l1 = math.log(e), math.log1p(-e)
     lb = math.log(boundary)
@@ -627,8 +643,7 @@ class Structure:
         self.father = q.father[q.node_of_row]
         self.rel, self.side, self.mrca = {}, {}, {}
         if rel is None:
-            pairs_iter = ((a, b, ty.relationship(node[a], node[b]))
-                          for a in range(n) for b in range(a + 1, n))
+            pairs_iter = ((a, b, code) for (a, b), code in ty.all_pairs(q.node_of_row).items())
         else:
             pairs_iter = ((a, b, code) for (a, b), code in rel.items())
         for a, b, code in pairs_iter:
@@ -648,7 +663,7 @@ class Structure:
 
     def is_ancestor_or_self(self, x, y):
         """Is class y an ancestor of class x, or x itself?"""
-        return y in self._ty.routes(x)
+        return self._ty.is_ancestor_or_self(x, y)
 
     def nested(self, a, b, c):
         """Can the lines from a to b and from a to c meet (some MRCA of (a, b) is an ancestor

@@ -37,7 +37,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 import numpy as np  # noqa: E402
 
 from falconer.fam_impute.transmission import (read_ibd, read_carriers, CarrierIndex,  # noqa: E402
-                                              MatePair, ROLES)
+                                              MatePair)
 from falconer.fam_impute.transmission._maps import SexMaps, LabelModel  # noqa: E402
 from falconer.fam_impute.transmission._chain import ChainOptions  # noqa: E402
 from falconer.fam_impute.transmission._trace import trace_pedigree  # noqa: E402
@@ -451,6 +451,53 @@ def test_unlabeled_indices_from_segments():
             assert bare.unresolved.sum() > cm.unresolved.sum()
         if nk == 2:
             assert some > 0
+
+
+# ---- the vectorized path equals the per-configuration path -------------------------------------
+
+def _as_dict(cm):
+    t = cm.table()
+    return {(int(k), p + ':' + q + (':T' if tr else ':U'), str(c), int(h)): float(v)
+            for k, p, q, tr, c, h, v in zip(t['site'], t['proband'], t['parent'],
+                                            t['transmitted'], t['person'], t['hap'], t['q'])}
+
+
+def test_vectorized_equals_per_configuration():
+    """`read_ibd`'s vectorized path and its per-configuration reference give the same carrier
+    maps (columns, uncovered, unresolved) and kinships, on windows with side-coded people
+    (short chromosomes: no sharing), a genotyped parent, half siblings, aunts and cousins with
+    a second mate pair as targets, exact and lumped chains."""
+    cases = [(dict(nkids=3), lambda s: [('n0', 'n1', tuple(s.kids('n0', 'n1')))], ()),
+             (dict(nkids=2, father_geno=True),
+              lambda s: [('n0', 'n1', tuple(s.kids('n0', 'n1')))], ()),
+             (dict(nkids=2, halfsib=True),
+              lambda s: [('n0', 'n1', tuple(s.kids('n0', 'n1'))), ('n0', None, ('n5',))], ()),
+             (dict(nkids=2, mat='aunt'), lambda s: [('n2', 'n4', tuple(s.kids('n2', 'n4')))], ()),
+             (dict(nkids=2, mat='cousin'),
+              lambda s: [('n2', 'n6', tuple(s.kids('n2', 'n6'))), ('n3', None, ('n5',))], [3])]
+    side = 0
+    for kw, pairs_of, extra in cases:
+        for L, seed, lumped in ((150.0, 0, False), (8.0, 1, False), (8.0, 2, False),
+                                (150.0, 3, True)):
+            s = Sim(kw, seed=seed, L=L, extra_targets=extra, lumped=lumped)
+            side += len(s.ct.side_coded)
+            pairs = pairs_of(s)
+            a = read_ibd(s.ct, pairs, compact=False)
+            b = read_ibd(s.ct, pairs, compact=False, fast=False)
+            assert a[0].diagnostics['vectorized'] and not b[0].diagnostics['vectorized']
+            da, db = _as_dict(a[0]), _as_dict(b[0])
+            assert set(da) == set(db) and all(abs(da[k] - db[k]) < 1e-12 for k in da)
+            assert np.allclose(a[0].unresolved, b[0].unresolved, atol=1e-12)
+            assert np.allclose(a[1].ibd, b[1].ibd, atol=1e-9)
+            # the kinship per site integrates to the kinship
+            c = read_ibd(s.ct, pairs, carriers=False, kinship_sites=True)[1]
+            tot = np.zeros_like(c.ibd)
+            for q in np.unique(c.interval):
+                k = np.flatnonzero(c.interval == q)
+                d = np.diff(c.pos[k])
+                tot += np.tensordot(0.5 * d, c.site[k[:-1]] + c.site[k[1:]], axes=1)
+            assert np.allclose(tot, c.ibd, atol=1e-9)
+    assert side > 0, 'no side-coded person in the cases'
 
 
 # ---- the couple's trace, mate pairs as targets, the lookup --------------------------------------

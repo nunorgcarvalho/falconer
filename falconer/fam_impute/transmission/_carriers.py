@@ -69,12 +69,13 @@ covers, are left out of the integrals and of `length`.
 readout's `chrom_weights` without the soft-evidence mixing at breakpoints (`site_lookup`).  That
 mixing moves equal mass across a breakpoint in both directions, so the integrals are unchanged
 to first order.  Positions outside every interval (dropped spans, masked regions, past the
-chromosome's ends) have no map: zero carriers and zero uncovered (`CarrierMap.at`'s `inside`).
+chromosome's ends) have no map: zero carriers and zero uncovered (`CarrierMap.locate`'s `inside`).
 """
 import itertools
 from dataclasses import dataclass, field
 
 import numpy as np
+import scipy.sparse as sps
 
 from ._readout import parse_config, site_lookup
 
@@ -182,23 +183,21 @@ class _Key:
                 ent[e] = cs.obs[pid][1:]
         self.ent = ent
 
-    def pair_counts(self, n_roles):
-        """(U, U) the IBD allele-pair counts between units (members, then roles), averaged over
-        the parent orders."""
+    def incidence(self, n_roles):
+        """Per parent order: (weight, unit rows, class columns) of the unit-by-class incidence
+        (members, then roles; a member with both alleles in one class appears twice there; an
+        absent allele of a role is its own class, column n + role)."""
         E = self.ent.shape[0]
-        U = E + n_roles
-        N = np.zeros((U, U))
+        er = np.repeat(np.arange(E), 2)
+        ec = self.ent.ravel()
+        ok = ec >= 0
+        er, ec = er[ok], ec[ok]
+        out = []
         for w, rc in self.subs:
-            A = np.zeros((U, self.n + n_roles))
-            for e in range(E):
-                for c in self.ent[e]:
-                    if c >= 0:
-                        A[e, c] += 1.0
-            for r in range(n_roles):
-                c = rc[r]
-                A[E + r, c if c >= 0 else self.n + r] = 1.0     # an absent allele: its own class
-            N += w * (A @ A.T)
-        return N
+            rr = np.arange(n_roles)
+            cc = np.where(rc >= 0, rc, self.n + rr)
+            out.append((w, np.r_[er, E + rr], np.r_[ec, cc]))
+        return out
 
 
 def _resolve(key, cons):
@@ -241,9 +240,18 @@ def _resolve(key, cons):
 
 
 class _Reader:
-    """Shared parsing of a trace for `read_ibd`."""
+    """Shared parsing of a trace for `read_ibd`.
 
-    def __init__(self, ct, pairs, segments=None, order=None, entities=None):
+    Two paths with the same results.  The vectorized one (`fast`) encodes every configuration
+    as the class of each allele slot (two per member: a labeled person's caller indices, a
+    side-coded person's sides, an unlabeled person's or a target's two alleles in their order
+    in the key) and computes roles, carriers and kinships with array operations across
+    configurations; a configuration in which some proband fits both parent orders (a loop) is
+    read by the per-configuration path.  The per-configuration path (`_Key`) reads everything
+    when an unlabeled person with calls is in the window (her caller index depends on the
+    segments in each interval), or when `fast=False`."""
+
+    def __init__(self, ct, pairs, segments=None, order=None, entities=None, fast=True):
         if ct.status != 'ok' or ct.configs is None:
             raise ValueError('the trace of chromosome %s has no configurations (status %s)'
                              % (ct.chrom, ct.status))
@@ -255,13 +263,13 @@ class _Reader:
                 for k in range(4):
                     roles.append((pi, j, k // 2, k % 2 == 0))
         self.roles = roles
-        k0 = ct.keys[0] if ct.keys else ()
-        cs0 = parse_config(k0) if ct.keys else None
+        cs0 = parse_config(ct.keys[0]) if ct.keys else None
         obs = sorted(cs0.obs) if cs0 else []
         tgs = sorted(cs0.targets) if cs0 else []
-        self.entities = list(entities) if entities is not None else obs + tgs
-        self.keys = [_Key(k, self.pairs, roles, self.entities) for k in ct.keys]
+        self.kinds = {} if cs0 is None else {p: cs0.obs[p][0] for p in obs}
+        self.entities = [str(e) for e in entities] if entities is not None else obs + tgs
         uncalled = set(ct.uncalled or [])
+        self.uncalled = uncalled
         self.callers = [p for p in obs if p not in uncalled]
         if order is None:
             order = [j for p in self.pairs for j in p.probands]
@@ -274,7 +282,6 @@ class _Reader:
         for x in obs:
             rank.setdefault(x, len(rank))
         self.rank = rank
-        self.uncalled = uncalled
         self.side = set(ct.side_coded or [])
         self.segments = segments
         pos = np.asarray(ct.pos, float)
@@ -284,8 +291,135 @@ class _Reader:
         self.s0 = np.flatnonzero(first)
         self.s1 = np.r_[self.s0[1:], pos.size] - 1
         self.ival = np.cumsum(first) - 1                  # (K,) interval number of each site
-        self._cons = self._constraints() if (segments is not None and any(
-            k.unl for k in self.keys)) else None
+        unl_callers = any(self.kinds[p] == 'u' for p in self.callers)
+        self.fast = bool(fast) and not unl_callers and not any(
+            isinstance(k, (frozenset, set)) for k in ct.keys)
+        self._keyobj = {}
+        self.slow = np.ones(len(ct.keys), bool)
+        if self.fast:
+            self._encode(obs, tgs)
+        self._cons = self._constraints() if (segments is not None and unl_callers) else None
+        self.W = self._site_weights()
+
+    def key(self, i):
+        """The per-configuration parse of configuration i (`_Key`), made on first use."""
+        k = self._keyobj.get(i)
+        if k is None:
+            k = self._keyobj[i] = _Key(self.ct.keys[i], self.pairs, self.roles, self.entities)
+        return k
+
+    # ---- the vectorized encoding ------------------------------------------------------------
+    def _encode(self, obs, tgs):
+        keys = self.ct.keys
+        slots, base = [], {}
+        for pid in obs:
+            base[pid] = len(slots)
+            slots += [(pid, self.kinds[pid], 0), (pid, self.kinds[pid], 1)]
+        for pid in tgs:
+            base[pid] = len(slots)
+            slots += [(pid, 't', 0), (pid, 't', 1)]
+        S = len(slots)
+        nk = len(keys)
+        C = np.empty((nk, S), np.int64)
+        n = np.empty(nk, np.int64)
+        for i, key in enumerate(keys):
+            r = [-1] * S
+            for q, cls in enumerate(key):
+                for kind, pid, lab in cls:
+                    b = base[pid]
+                    if lab == 0 or lab == 1:
+                        s = b + lab
+                    elif lab == 2 or lab == 3:
+                        s = b + lab - 2
+                    else:
+                        s = b if r[b] < 0 else b + 1
+                    r[s] = q
+            if -1 in r:
+                raise ValueError('configuration %d does not name every allele of the window' % i)
+            C[i] = r
+            n[i] = len(key)
+        self.slots, self.base, self.C, self.n = slots, base, C, n
+        # roles: the classes of each proband's four parental alleles, where one order fits
+        R = len(self.roles)
+        RC = np.empty((nk, R), np.int64)
+        two = np.zeros(nk, bool)
+
+        def cls(pid):
+            return None if pid is None else (C[:, base[pid]], C[:, base[pid] + 1])
+
+        def has(P, x):
+            return np.ones(nk, bool) if P is None else (x == P[0]) | (x == P[1])
+
+        def other(P, x):
+            return np.full(nk, -1, np.int64) if P is None else np.where(P[0] == x, P[1], P[0])
+        r0 = 0
+        for p in self.pairs:
+            for who in (p.mother, p.father):
+                if who is not None and who not in base:
+                    raise ValueError('parent %s is not in the configurations: make her a '
+                                     'target (trace_couple(extra_targets=...)), or give None '
+                                     'for a parent summed out of the window' % who)
+            M, F = cls(p.mother), cls(p.father)
+            for j in p.probands:
+                if self.kinds.get(j) is None:
+                    raise ValueError('proband %s is not a genotyped member of the '
+                                     'configurations' % j)
+                a, b = cls(j)
+                q1 = (a, other(M, a), b, other(F, b))
+                q2 = (b, other(M, b), a, other(F, a))
+                ok1 = has(M, a) & has(F, b)
+                ok2 = (has(M, b) & has(F, a)) if self.kinds[j] != 's' else np.zeros(nk, bool)
+                same = np.all([x == y for x, y in zip(q1, q2)], axis=0)
+                if np.any(~ok1 & ~ok2):
+                    raise ValueError('proband %s fits neither parent order in a configuration'
+                                     % j)
+                two |= ok1 & ok2 & ~same
+                for t in range(4):
+                    RC[:, r0 + t] = np.where(ok1, q1[t], q2[t])
+                r0 += 4
+        self.RC = RC
+        self.slow = two                              # loops: read per configuration
+
+    def _carrier_slots(self):
+        """(nk, R) the slot of each role's designated carrier (-1: uncovered), for the
+        vectorized configurations."""
+        C, n, S = self.C, self.n, len(self.slots)
+        nk = C.shape[0]
+        BIG = np.iinfo(np.int64).max
+        G = np.full((nk, int(n.max()) if nk else 0), BIG, np.int64)
+        rows = np.arange(nk)
+        npeople = len(self.rank) + 1
+        for s, (pid, kind, j) in enumerate(self.slots):
+            if kind not in ('l', 's') or pid in self.uncalled:
+                continue
+            tier = 0 if kind == 'l' else 1
+            code = ((tier * npeople + self.rank.get(pid, npeople - 1)) * 2 + j) * S + s
+            c = C[:, s]
+            G[rows, c] = np.minimum(G[rows, c], code)
+        best = np.where(G < BIG, G % S, -1)
+        RC = self.RC
+        return np.where(RC >= 0, best[rows[:, None], np.maximum(RC, 0)], -1)
+
+    # ---- site weights -----------------------------------------------------------------------
+    def _site_weights(self):
+        """(K, n_keys) sparse: each site's configuration weights, normalized."""
+        ct = self.ct
+        K = self.pos.size
+        rows, cols, vals = [], [], []
+        for k in range(K):
+            ix, w = ct.configs[k]
+            w = np.asarray(w, float)
+            tot = w.sum()
+            if tot <= 0:
+                continue
+            rows.append(np.full(w.size, k))
+            cols.append(np.asarray(ix, np.int64))
+            vals.append(w / tot)
+        if not rows:
+            return sps.csr_matrix((K, len(ct.keys)))
+        return sps.csr_matrix((np.concatenate(vals), (np.concatenate(rows),
+                                                      np.concatenate(cols))),
+                              shape=(K, len(ct.keys)))
 
     # ---- segments inside the window, per interval (unlabeled people) ----------------------
     def _constraints(self):
@@ -296,12 +430,11 @@ class _Reader:
         if str(ct.chrom) not in chs:
             return [[] for _ in self.s0]
         code = chs.index(str(ct.chrom))
-        people = self.callers
         st = np.asarray(ct.interval_start, float)[self.s0]
         en = np.asarray(ct.interval_end, float)[self.s0]
         mid = 0.5 * (st + en)
         out = [[] for _ in self.s0]
-        for a, b in itertools.combinations(people, 2):
+        for a, b in itertools.combinations(self.callers, 2):
             ps = seg.pair(a, b)
             if not ps.n:
                 continue
@@ -313,29 +446,13 @@ class _Reader:
         return out
 
     # ---- carriers ---------------------------------------------------------------------------
-    def _side_resolved(self, q):
-        """Side-coded people whose label posterior is 0 or 1 at every site of interval q."""
-        lp = self.ct.label_post or {}
-        out = set()
-        for pid in self.side:
-            v = lp.get(pid)
-            if v is None:
-                continue
-            v = np.asarray(v, float)[self.s0[q]:self.s1[q] + 1]
-            if np.all((v == 0.0) | (v == 1.0)):
-                out.add(pid)
-        return out
-
-    def plan(self, i, q, memo):
-        """Carrier plan of configuration i in interval q: [(role, weight, person, mode, value)]
-        with mode 0 (caller index `value`), 1 (side-coded: side `value`, 0 maternal) or 2
-        (unresolved unlabeled: half on each index); person None: uncovered."""
-        res = memo.get((i, q))
-        if res is not None:
-            return res
-        key = self.keys[i]
-        fixed = _resolve(key, self._cons[q] if self._cons is not None else ())
-        sres = self._side_resolved(q) if self.side else set()
+    def _plan(self, i, fixed):
+        """Carrier plan of configuration i, per-configuration path: [(role, weight, person,
+        mode, value)] with mode 0 (caller index `value`), 1 (side-coded: side `value`, 0
+        maternal) or 2 (unresolved unlabeled: half on each index); person None: uncovered.
+        `fixed`: the unlabeled people whose caller index is fixed ({person: (class of index 0,
+        class of index 1)})."""
+        key = self.key(i)
         best = []                                  # per class: (person, mode, value) or None
         for c in range(key.n):
             cand = []
@@ -343,17 +460,13 @@ class _Reader:
                 if pid in self.uncalled:
                     continue
                 if lab in (0, 1):
-                    ent = (0, pid, 0, lab)
+                    ent = (0, 0, lab)
                 elif lab in (2, 3):
-                    ent = (0 if pid in sres else 1, pid, 1, lab - 2)
+                    ent = (1, 1, lab - 2)
                 else:
                     f = fixed.get(pid)
-                    if f is not None:
-                        h = 0 if f[0] == c else 1
-                        ent = (0, pid, 0, h)
-                    else:
-                        ent = (1, pid, 2, 0)
-                cand.append((ent[0], self.rank.get(pid, 1 << 30), pid, ent[2], ent[3]))
+                    ent = (0, 0, 0 if f[0] == c else 1) if f is not None else (1, 2, 0)
+                cand.append((ent[0], self.rank.get(pid, 1 << 30), pid, ent[1], ent[2]))
             best.append(min(cand)[2:] if cand else None)
         acc = {}
         for w, rc in key.subs:
@@ -361,62 +474,126 @@ class _Reader:
                 b = best[c] if c >= 0 else None
                 k = (r,) + (b if b is not None else (None, 0, 0))
                 acc[k] = acc.get(k, 0.0) + w
-        res = [(k[0], w, k[1], k[2], k[3]) for k, w in acc.items()]
-        memo[(i, q)] = res
-        return res
+        return [(k[0], w, k[1], k[2], k[3]) for k, w in acc.items()]
+
+    def _plans(self):
+        """(W (K, plans) sparse, entries): the sites' weights on carrier plans, and the plans'
+        entries as arrays (plan, role, register index, weight) with the register [(role,
+        person, mode, value)].  A plan is a configuration, or with unlabeled people with calls a
+        configuration in the context of an interval (which of them the segments fix)."""
+        ct = self.ct
+        reg, regs = {}, []
+
+        def rid(t):
+            x = reg.get(t)
+            if x is None:
+                x = reg[t] = len(regs)
+                regs.append(t)
+            return x
+        ep, er, ex, ew = [], [], [], []
+        unc_p, unc_r, unc_w = [], [], []
+        if self._cons is None:
+            W = self.W
+            nplans = len(ct.keys)
+            fast = np.flatnonzero(~self.slow) if self.fast else np.zeros(0, np.int64)
+            if fast.size:
+                car = self._carrier_slots()[fast]
+                kk, rr = np.nonzero(car >= 0)
+                ss = car[kk, rr]
+                S = len(self.slots)
+                u, inv = np.unique(rr * S + ss, return_inverse=True)
+                ids = np.array([rid((int(x // S), self.slots[x % S][0],
+                                     0 if self.slots[x % S][1] == 'l' else 1,
+                                     self.slots[x % S][2])) for x in u.tolist()], np.int64)
+                ep.append(fast[kk])
+                er.append(rr)
+                ex.append(ids[inv.ravel()] if u.size else np.zeros(0, np.int64))
+                ew.append(np.ones(kk.size))
+                ku, ru = np.nonzero(car < 0)
+                unc_p.append(fast[ku])
+                unc_r.append(ru)
+                unc_w.append(np.ones(ku.size))
+            slow = np.flatnonzero(self.slow) if self.fast else np.arange(len(ct.keys))
+            plans = [(int(i), self._plan(int(i), _resolve(self.key(int(i)), ())))
+                     for i in slow.tolist()]
+        else:
+            # unlabeled callers: plans per (configuration, interval context)
+            ctx_memo, pid_of, plans = {}, {}, []
+            rows, cols, vals = [], [], []
+            Wc = self.W.tocsr()
+            for k in range(self.pos.size):
+                q = int(self.ival[k])
+                lo, hi = Wc.indptr[k], Wc.indptr[k + 1]
+                for i, wi in zip(Wc.indices[lo:hi].tolist(), Wc.data[lo:hi].tolist()):
+                    fx = ctx_memo.get((i, q))
+                    if fx is None:
+                        fx = ctx_memo[(i, q)] = tuple(sorted(
+                            _resolve(self.key(i), self._cons[q]).items()))
+                    p = pid_of.get((i, fx))
+                    if p is None:
+                        p = pid_of[(i, fx)] = len(plans)
+                        plans.append((p, self._plan(i, dict(fx))))
+                    rows.append(k)
+                    cols.append(p)
+                    vals.append(wi)
+            nplans = len(plans)
+            W = sps.csr_matrix((vals, (rows, cols)), shape=(self.pos.size, nplans))
+        for p, plan in plans:
+            for r, om, pid, mode, val in plan:
+                if pid is None:
+                    unc_p.append([p])
+                    unc_r.append([r])
+                    unc_w.append([om])
+                else:
+                    ep.append([p])
+                    er.append([r])
+                    ex.append([rid((r, pid, mode, val))])
+                    ew.append([om])
+        cat = lambda L, dt: np.concatenate([np.asarray(x, dt) for x in L]) if L else \
+            np.zeros(0, dt)                                                 # noqa: E731
+        ent = (cat(ep, np.int64), cat(er, np.int64), cat(ex, np.int64), cat(ew, float))
+        unc = (cat(unc_p, np.int64), cat(unc_r, np.int64), cat(unc_w, float))
+        return W, nplans, ent, unc, regs
 
     def carriers(self):
         ct = self.ct
         K = self.pos.size
         R = len(self.roles)
-        unc = np.zeros((K, R))
+        W, npl, (ep, er, ex, ew), (up, ur, uw), regs = self._plans()
+        P = sps.csr_matrix((ew, (ep, ex)), shape=(npl, len(regs)))
+        V = np.asarray((W @ P).todense()) if regs else np.zeros((K, 0))
+        unc = np.asarray((W @ sps.csr_matrix((uw, (up, ur)), shape=(npl, R))).todense())
         unres = np.zeros((K, R))
-        col = {}                                   # (role, person, hap) -> column
-        vals = []
         lp = ct.label_post or {}
-        memo = {}
+        col, cols = {}, []
 
-        def add(r, pid, h, k, v):
+        def hap_col(r, pid, h):
             c = col.get((r, pid, h))
             if c is None:
-                c = col[(r, pid, h)] = len(vals)
-                vals.append(np.zeros(K))
-            vals[c][k] += v
-        for k in range(K):
-            ix, w = ct.configs[k]
-            w = np.asarray(w, float)
-            tot = w.sum()
-            if tot <= 0:
-                continue
-            w = w / tot
-            q = int(self.ival[k])
-            for i, wi in zip(np.asarray(ix).tolist(), w.tolist()):
-                for r, om, pid, mode, val in self.plan(i, q, memo):
-                    v = wi * om
-                    if pid is None:
-                        unc[k, r] += v
-                    elif mode == 0:
-                        add(r, pid, val, k, v)
-                    elif mode == 1:
-                        p1 = float(np.asarray(lp.get(pid, np.full(K, 0.5)))[k])
-                        p0 = p1 if val == 0 else 1.0 - p1     # P(index 0 holds this side)
-                        if p0 > 0:
-                            add(r, pid, 0, k, v * p0)
-                        if p0 < 1:
-                            add(r, pid, 1, k, v * (1.0 - p0))
-                        if 0.0 < p0 < 1.0:
-                            unres[k, r] += v
-                    else:
-                        add(r, pid, 0, k, 0.5 * v)
-                        add(r, pid, 1, k, 0.5 * v)
-                        unres[k, r] += v
+                c = col[(r, pid, h)] = len(cols)
+                cols.append(np.zeros(K))
+            return c
+        for g, (r, pid, mode, val) in enumerate(regs):
+            v = V[:, g]
+            if mode == 0:
+                cols[hap_col(r, pid, val)] += v
+            elif mode == 1:                         # side-coded: index 0 holds side val w.p. p0
+                p1 = np.asarray(lp.get(pid, np.full(K, 0.5)), float)
+                p0 = p1 if val == 0 else 1.0 - p1
+                cols[hap_col(r, pid, 0)] += v * p0
+                cols[hap_col(r, pid, 1)] += v * (1.0 - p0)
+                unres[:, r] += v * ((p0 > 0.0) & (p0 < 1.0))
+            else:
+                cols[hap_col(r, pid, 0)] += 0.5 * v
+                cols[hap_col(r, pid, 1)] += 0.5 * v
+                unres[:, r] += v
         cl = sorted(col, key=lambda t: (self.rank.get(t[1], 1 << 30), t[1], t[2], t[0]))
         car, cidx = [], {}
         for _, pid, h in cl:
             if (pid, h) not in cidx:
                 cidx[(pid, h)] = len(car)
                 car.append((pid, h))
-        Q = np.stack([vals[col[t]] for t in cl], axis=1) if cl else np.zeros((K, 0))
+        Q = np.stack([cols[col[t]] for t in cl], axis=1) if cl else np.zeros((K, 0))
         return CarrierMap(
             chrom=str(ct.chrom), pairs=list(self.pairs),
             role_pair=np.array([r[0] for r in self.roles], np.int64),
@@ -431,33 +608,76 @@ class _Reader:
             col_role=np.array([t[0] for t in cl], np.int64),
             col_carrier=np.array([cidx[(t[1], t[2])] for t in cl], np.int64),
             q=Q, uncovered=unc, unresolved=unres,
-            diagnostics=dict(configs=len(ct.keys), chain=ct.chain, degree=ct.degree,
+            diagnostics=dict(configs=len(ct.keys), plans=npl, chain=ct.chain, degree=ct.degree,
+                             vectorized=bool(self.fast),
+                             per_configuration=int(self.slow.sum()) if self.fast else
+                             len(ct.keys),
                              uncalled=sorted(self.uncalled), side_coded=sorted(self.side),
                              segments=self.segments is not None))
 
     # ---- kinship ----------------------------------------------------------------------------
-    def kinship(self):
+    def _incidence(self, weights):
+        """(U, U) sum over configurations i of weights[i] times the IBD allele-pair counts
+        between units (members, then roles), averaged over parent orders: B B^T with B the
+        stacked unit-by-class incidences scaled by sqrt(weight)."""
+        R = len(self.roles)
+        E = len(self.entities)
+        U = E + R
+        rows, cols, vals = [], [], []
+        off = 0
+        weights = np.asarray(weights, float)
+        if self.fast:
+            f = np.flatnonzero(~self.slow & (weights > 0))
+            if f.size:
+                es = np.array([[self.base[e], self.base[e] + 1] for e in self.entities],
+                              np.int64).reshape(-1) if E else np.zeros(0, np.int64)
+                width = self.n[f] + R
+                o = off + np.r_[0, np.cumsum(width)[:-1]]
+                ec = self.C[f][:, es] + o[:, None]                          # (F, 2E)
+                rc = self.RC[f]
+                rc = np.where(rc >= 0, rc, self.n[f][:, None] + np.arange(R)) + o[:, None]
+                sq = np.sqrt(weights[f])[:, None]
+                rows.append(np.broadcast_to(np.r_[np.repeat(np.arange(E), 2), E + np.arange(R)],
+                                            (f.size, 2 * E + R)).ravel())
+                cols.append(np.concatenate([ec, rc], axis=1).ravel())
+                vals.append(np.broadcast_to(sq, (f.size, 2 * E + R)).ravel())
+                off += int(width.sum())
+            slow = np.flatnonzero(self.slow & (weights > 0))
+        else:
+            slow = np.flatnonzero(weights > 0)
+        for i in slow.tolist():
+            key = self.key(i)
+            for om, rr, cc in key.incidence(R):
+                rows.append(rr)
+                cols.append(cc + off)
+                vals.append(np.full(rr.size, np.sqrt(weights[i] * om)))
+                off += key.n + R
+        if not rows:
+            return np.zeros((U, U))
+        B = sps.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+                           shape=(U, off))
+        return np.asarray((B @ B.T).todense())
+
+    def kinship(self, sites=False):
         ct = self.ct
         K = self.pos.size
         R = len(self.roles)
         E = len(self.entities)
         U = E + R
-        Nk = np.stack([k.pair_counts(R) for k in self.keys]) if self.keys else \
-            np.zeros((0, U, U))
-        S = np.zeros((K, U, U))
-        for k in range(K):
-            ix, w = ct.configs[k]
-            w = np.asarray(w, float)
-            tot = w.sum()
-            if tot > 0:
-                S[k] = np.tensordot(w / tot, Nk[np.asarray(ix, np.int64)], axes=1)
-        I = np.zeros((U, U))
+        coef = np.zeros(K)                          # trapezoid weight of each site
         length = 0.0
         for a, b in zip(self.s0.tolist(), self.s1.tolist()):
-            for k in range(a, b):
-                d = self.pos[k + 1] - self.pos[k]
-                I += 0.5 * d * (S[k] + S[k + 1])
+            d = np.diff(self.pos[a:b + 1])
+            coef[a:b] += 0.5 * d
+            coef[a + 1:b + 1] += 0.5 * d
             length += float(self.pos[b] - self.pos[a])
+        I = self._incidence(self.W.T @ coef)
+        S = None
+        if sites:
+            S = np.zeros((K, U, U))
+            Wd = self.W.tocsr()
+            for k in range(K):
+                S[k] = self._incidence(np.asarray(Wd[k].todense()).ravel())
         units = [('member', e, -1) for e in self.entities] + \
             [('role', r[1], i) for i, r in enumerate(self.roles)]
         return WindowKinship(
@@ -675,7 +895,8 @@ class WindowKinship(_Roles):
     role_*          the roles, as `CarrierMap`
     units           [(kind 'member' or 'role', id, role index or -1)]: members first, then roles
     pos, interval   (K,) the chain's sites
-    site            (K, U, U) per site, the posterior mean number of IBD allele pairs
+    site            (K, U, U) per site, the posterior mean number of IBD allele pairs (with
+                    `read_ibd(kinship_sites=True)`; None otherwise)
     ibd             (U, U) its integral over the intervals (cM)
     length          the intervals' total length (cM; masked and dropped spans excluded)"""
     chrom: str
@@ -731,7 +952,7 @@ class WindowKinship(_Roles):
 # ---- entry points -----------------------------------------------------------------------------
 
 def read_ibd(ct, pairs, *, segments=None, order=None, entities=None, carriers=True,
-             kinship=True, compact=True):
+             kinship=True, compact=True, kinship_sites=False, fast=True):
     """The RDR-IBD readout of a `ChromTrace` (module notes): (CarrierMap or None,
     WindowKinship or None).
 
@@ -744,14 +965,17 @@ def read_ibd(ct, pairs, *, segments=None, order=None, entities=None, carriers=Tr
     order     person ids, the carrier priority (default: probands, genotyped parents, others)
     entities  members to report in the kinship (default every member of the configurations)
     compact   drop the carrier map's interior sites that linear interpolation reproduces
-              (`CarrierMap.compact`; the kinship always uses every site)"""
-    rd = _Reader(ct, pairs, segments=segments, order=order, entities=entities)
+              (`CarrierMap.compact`; the kinship always uses every site)
+    kinship_sites  also keep the kinship per site (`WindowKinship.site`, (K, U, U))
+    fast      the vectorized path where it applies (`_Reader`); False reads configuration by
+              configuration (the reference; the same results)"""
+    rd = _Reader(ct, pairs, segments=segments, order=order, entities=entities, fast=fast)
     cm = None
     if carriers:
         cm = rd.carriers()
         if compact:
             cm = cm.compact()
-    return cm, (rd.kinship() if kinship else None)
+    return cm, (rd.kinship(kinship_sites) if kinship else None)
 
 
 def read_carriers(ct, pairs, **kw):

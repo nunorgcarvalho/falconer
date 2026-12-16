@@ -167,13 +167,16 @@ def test_rdr_fit_extra_components(sim):
     names = ['o', 'p', 'op', 'sib']
     out = {}
     for method in ('reml', 'he'):
-        r = rdr.fit(Ks, y, method=method, grm_names=names, nondirect=(1, 2))
-        assert r.components == names and r.nondirect == ['p', 'op']
+        r = rdr.fit(Ks, y, method=method, grm_names=names)
+        assert r.components == names and r.nondirect == ['p', 'op'] and r.environment == ['sib']
+        assert r.v_environment == pytest.approx(r.var[3]) and r.get('v_environment').se > 0
+        alt = rdr.fit(Ks, y, method=method, grm_names=names, nondirect=(1, 2, 3))
+        assert alt.environment == [] and alt.v_nondirect == pytest.approx(alt.var[1] + alt.var[2] + alt.var[3])
         assert len(r.var) == 5 and np.all(np.isfinite(r.var_se)) and np.all(r.var_se > 0)
         assert r.get('var', 'sib').se > 0
         assert r.v_nondirect == pytest.approx(r.var[1] + r.var[2])
         out[method] = r
-    rs = rdr.fit([sp.csr_matrix(K) for K in Ks], y, method='he', grm_names=names, nondirect=(1, 2))
+    rs = rdr.fit([sp.csr_matrix(K) for K in Ks], y, method='he', grm_names=names)
     assert isinstance(rs.fit, he.HEPairsResult)
     # the same equations (he.fit stores the matrices in single precision; nearly collinear here)
     assert np.all(np.abs(rs.var - out['he'].var) < 0.01 * out['he'].var_se)

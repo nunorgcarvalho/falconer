@@ -575,7 +575,9 @@ class CorrelationResult(Result):
 
     table() estimates:
         r                   genome-wide correlation of direct and population effects
-        r_bias_corrected    r minus the jackknife bias estimate
+        r_bias_corrected    r minus r_bias (the second-order bias from the jackknife covariance)
+    r_bias_jackknife: the plain jackknife bias (B - 1) (mean of the replicates - r), a diagnostic
+    only (see direct_population_correlation)
         var[o]              v_o (sibling regression)
         contrast            2 v_o + v_op (Mendelian contrast)
         var[p]              v_p (filled-matrix fit)
@@ -586,6 +588,7 @@ class CorrelationResult(Result):
     r_se: float
     r_bias: float
     r_bias_corrected: float
+    r_bias_jackknife: float
     v_o: float
     v_o_se: float
     contrast: float
@@ -655,8 +658,21 @@ def direct_population_correlation(contrast, filled, *, v_p='p'):
     labels and the same n_blocks: pass groups=family, blocks='hash' to the filled fit); this
     is checked on the people the fits share.  r is recomputed in every delete-one-block
     replicate (a replicate where it is undefined, a square root of a negative number, takes
-    the full-sample value and is counted in n_blocks_undefined); its SE is the jackknife SE,
-    and r_bias = (B - 1) (mean of the replicates - r) the jackknife bias estimate of the ratio.
+    the full-sample value and is counted in n_blocks_undefined); its SE is the jackknife SE.
+
+    r_bias is the second-order (delta-method) bias of the ratio, 1/2 tr(H S), H the Hessian of
+    r in (v_o, contrast, v_p) at the estimates and S their joint jackknife covariance (from
+    the shared delete-one values); r_bias_corrected = r - r_bias.  The plain jackknife bias
+    (B - 1) (mean of the replicates - r) is kept as r_bias_jackknife but is not used: it also
+    carries the inputs' own jackknife bias terms linearly, and those are not zero for these
+    moment estimators although the estimates are unbiased (the filled fit's v_p: about 0.07
+    on a true 0.2 at n of about 1500, with the projection held fixed in the deletions, as
+    he.fit does).  Calibration (case D of the development study: n about 3000, v = (0.6,
+    0.15, 0.2), true r 0.945, 200 phenotypes): observed bias of r +0.020 (se 0.0035); mean
+    r_bias 0.020, and r_bias_corrected unbiased (mean 0.9452, z 0.0); the plain jackknife
+    bias averaged 0.0075.  The jackknife covariance of the inputs is right for v_o and the
+    contrast (ratios 1.00, 1.04) and overstates v_p's variance (1.8), which matters little
+    here.  The jackknife SE of r is conservative there (SE/SD about 1.3).
     No sample-overlap correction is applied: the inputs are moment regressions with the noise
     in the response, so their point estimates are unbiased."""
     if not isinstance(contrast, ContrastResult):
@@ -693,10 +709,25 @@ def direct_population_correlation(contrast, filled, *, v_p='p'):
     def jse(a):
         return float(np.sqrt(f_ * np.sum((a - a.mean()) ** 2)))
     r_se = jse(lr) if np.isfinite(r) else np.nan
-    bias = float((B - 1) * (lr.mean() - r)) if np.isfinite(r) else np.nan
+    bias_jk = float((B - 1) * (lr.mean() - r)) if np.isfinite(r) else np.nan
+    # second-order bias 1/2 tr(H S) from the joint jackknife covariance of the three inputs
+    x0 = np.array([vo, c, vp], dtype=np.float64)
+    L = np.column_stack([loo_vo, loo_c, loo_vp])
+    Dl = L - L.mean(axis=0)
+    Sjk = f_ * Dl.T @ Dl
+    bias = np.nan
+    if np.isfinite(r):
+        h = 1e-4 * np.maximum(np.abs(x0), 1e-3)
+        H = np.zeros((3, 3))
+        for a in range(3):
+            for b_ in range(3):
+                ea, eb = np.eye(3)[a] * h[a], np.eye(3)[b_] * h[b_]
+                H[a, b_] = (corr(*(x0 + ea + eb)) - corr(*(x0 + ea - eb)) - corr(*(x0 - ea + eb))
+                            + corr(*(x0 - ea - eb))) / (4.0 * h[a] * h[b_])
+        bias = float(0.5 * np.sum(H * Sjk))
     pop, lpop = 2.0 * c - 2.0 * vo + vp, 2.0 * loo_c - 2.0 * loo_vo + loo_vp
     vop, lvop = c - 2.0 * vo, loo_c - 2.0 * loo_vo
     return CorrelationResult(
-        r=r, r_se=r_se, r_bias=bias, r_bias_corrected=r - bias, v_o=float(vo), v_o_se=jse(loo_vo),
+        r=r, r_se=r_se, r_bias=bias, r_bias_corrected=r - bias, r_bias_jackknife=bias_jk, v_o=float(vo), v_o_se=jse(loo_vo),
         contrast=float(c), contrast_se=jse(loo_c), v_p=vp, v_p_se=jse(loo_vp), v_op=float(vop), v_op_se=jse(lvop),
         var_pop=float(pop), var_pop_se=jse(lpop), n_blocks=int(B), n_blocks_undefined=int(bad.sum()), loo_r=lr)

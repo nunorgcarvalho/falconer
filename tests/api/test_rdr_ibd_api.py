@@ -148,7 +148,18 @@ def test_direct_population_correlation(sim):
     cr = rdr_ibd.direct_population_correlation(c, fr)
     vo, cc, vp = c.v_o, c.contrast, fr.var[1]
     assert cr.r == pytest.approx(cc / np.sqrt(2 * vo * (2 * cc - 2 * vo + vp)))
-    assert np.isfinite(cr.r_se) and np.isfinite(cr.r_bias)
+    assert np.isfinite(cr.r_se) and np.isfinite(cr.r_bias) and np.isfinite(cr.r_bias_jackknife)
+    assert cr.r_bias_corrected == pytest.approx(cr.r - cr.r_bias)
+    # r_bias = 1/2 tr(H S): H by wider differences, S the joint jackknife covariance
+    f = lambda x: x[1] / np.sqrt(2 * x[0] * (2 * x[1] - 2 * x[0] + x[2]))
+    x0 = np.array([vo, cc, vp])
+    L = np.column_stack([c.loo_v_o, 4 * c.loo_slope, fr.fit.loo[:, 1]])
+    S = (len(L) - 1) / len(L) * (L - L.mean(0)).T @ (L - L.mean(0))
+    h = 1e-3 * np.abs(x0)
+    H = np.array([[(f(x0 + h[a] * np.eye(3)[a] + h[b] * np.eye(3)[b]) - f(x0 + h[a] * np.eye(3)[a] - h[b] * np.eye(3)[b])
+                    - f(x0 - h[a] * np.eye(3)[a] + h[b] * np.eye(3)[b]) + f(x0 - h[a] * np.eye(3)[a] - h[b] * np.eye(3)[b]))
+                   / (4 * h[a] * h[b]) for b in range(3)] for a in range(3)])
+    assert cr.r_bias == pytest.approx(0.5 * np.sum(H * S), rel=1e-3)
     assert cr.v_op == pytest.approx(c.v_op)
     # the same with the filled fit given as the HEPairsResult and as a class fit
     assert rdr_ibd.direct_population_correlation(c, fr.fit).r == pytest.approx(cr.r)

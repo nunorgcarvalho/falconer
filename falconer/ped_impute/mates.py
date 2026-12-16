@@ -45,6 +45,29 @@ $P(\bar E \mid \kappa = 1) / P(\bar E \mid \kappa = 0) = 1 - r$ for the rule's r
 have been listed (no `mate_listable`, or outside the cohort): there the absence says nothing.
 `MateParams.recall` sets $r$; `absence=False` turns the term off.
 
+**Match-pattern absence term (option, `MateParams(absence_model='pattern')`).**  The binary
+term treats every unlisted pair alike, although two co-parents who were not listed mostly still
+share a home (UK Biobank: of 885 co-parent pairs that came on the same day, 290 were dropped by
+the uniqueness rule; 74 more shared the home but came on another day), while two people who
+are not co-parents mostly live apart.  The option replaces $\log(1 - r)$ by the likelihood
+ratio of the pair's **match pattern** $x_{ab}$ (`pair_pattern`, from the individuals columns
+`mate_home`, `mate_area`, `mate_center`, `mate_date`): 'same_day' (the same home, area,
+center and day, but not listed: an ambiguous match), 'same_home' (the same home, area and
+center, another day), 'same_cell' (the same home key only) or 'apart'.  The ratio is
+
+$$\mathrm{LR}(x) = \frac{P(x \mid \text{co-parents})}{P(x \mid \text{not co-parents, both
+  related to a common person})},$$
+
+whose denominator is the alternative a pedigree actually weighs: two people related to the same
+person by different routes, not two random people (families cluster geographically, so a
+random-pair denominator would overstate the evidence).  Defaults (`PATTERN_LOG_LR`), measured
+in UK Biobank (h2est `10_mate_patterns.py`, EUR): numerator the 995 listable pairs of genotyped
+parents of a genotyped offspring; denominator the 10,082 listable unrelated opposite-sex pairs
+both related (degree 1 to 3) to a common genotyped person and not co-parents; 0.5 added to every
+count.  A listed pair keeps $\log \Lambda$ (its pattern ratio, 'listed', is in
+`PATTERN_LOG_LR` for comparison and is used instead with `pattern_listed=True`).  A pair with
+an unknown key (either person) gets no term, as an unlistable one.
+
 Both terms depend on $H$ only through its co-parent pairs, which a merge never undoes
 (`slots.Partition` only adds identifications), so the listed term is the only one a search
 bound needs to credit.  They enter through `multiway.rescore_block` (`terms['mates']`) in
@@ -74,19 +97,22 @@ mode 'rescore' (the default) and as a re-scoring after the search in mode 'searc
   who is not listed (about 40% of real partnerships in UK Biobank) are absent;
 * `networks`: family networks, the components of layer 2 joined by mate edges, for reporting.
 
-Public names: MateParams, MateEvidence, mate_tables, coparent_pairs, INLAW_CLASSES.
+Public names: MateParams, MateEvidence, mate_tables, coparent_pairs, pair_pattern, PATTERNS,
+PATTERN_LOG_LR, INLAW_CLASSES.
 """
 import math
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 
 import numpy as np
 
 from . import schema as S
 from . import types as T
 
-__all__ = ['MateParams', 'MateEvidence', 'mate_tables', 'coparent_pairs', 'INLAW_CLASSES']
+__all__ = ['MateParams', 'MateEvidence', 'mate_tables', 'coparent_pairs', 'pair_pattern',
+           'PATTERNS', 'PATTERN_LOG_LR', 'INLAW_CLASSES']
 
 _PAR, _CHI, _FS = 'u1v0a1', 'u0v1a1', 'u1v1a2'
+_KEYS = ('mate_home', 'mate_area', 'mate_center', 'mate_date')
 _I64 = np.int64
 
 #: Named in-law classes by path (steps from id1: 'mate' or the type of the next person from the
@@ -103,6 +129,36 @@ INLAW_CLASSES = {
 }
 
 
+#: The match patterns of a pair under the listing rule (module notes), in order.
+PATTERNS = ('listed', 'same_day', 'same_home', 'same_cell', 'apart')
+
+#: log LR(pattern), co-parents against non-co-parent pairs both related to a common person; UK
+#: Biobank (EUR, h2est 10_mate_patterns.py, 2026-12-16; 0.5 added to every count; bootstrap
+#: 95% intervals over families in the comments).  Counts per pattern, co-parents of 995 /
+#: alternative of 10,082: listed 595 / under 20, same_day 290 / under 20, same_home 74 / under
+#: 20, same_cell under 20 / 72, apart 33 / 9,984.
+PATTERN_LOG_LR = {
+    'listed': 6.10,      # (5.67, 6.81); reported, used only with pattern_listed=True
+    'same_day': 6.48,    # (5.80, 7.67)
+    'same_home': 4.37,   # (3.85, 5.21)
+    'same_cell': -0.72,  # (-2.65, 0.06)
+    'apart': -3.38,      # (-3.77, -3.10)
+}
+
+
+def pair_pattern(home, area, center, date, a, b):
+    """The match pattern of two unlisted people `a`, `b` (indices into the four key arrays,
+    '' meaning unknown): 'same_day', 'same_home', 'same_cell' or 'apart'; None when the home or
+    the date of either is unknown."""
+    if not home[a] or not home[b] or not date[a] or not date[b]:
+        return None
+    if home[a] != home[b]:
+        return 'apart'
+    if area[a] == area[b] and center[a] == center[b] and area[a] and center[a]:
+        return 'same_day' if date[a] == date[b] else 'same_home'
+    return 'same_cell'
+
+
 @dataclass
 class MateParams:
     """Parameters of the mate terms (module notes), with their provenance.
@@ -114,6 +170,11 @@ class MateParams:
     recall   P(two co-parents who could have been listed are listed); UK Biobank 0.594
              against genotyped co-parent pairs (595 of 1,001), default 0.60
     absence  apply the absence term (default True)
+    absence_model  'binary' (default: log(1 - recall) for every unlisted co-parent pair of
+             listable people) or 'pattern' (the match-pattern likelihood ratio)
+    pattern_log_lr  {pattern: log LR} for 'pattern' (default PATTERN_LOG_LR)
+    pattern_listed  with 'pattern', give a listed pair its pattern ratio instead of
+             log Lambda (default False)
     min_p    smallest probability kept in the output tables (genetic co-parent edges, legs,
              paths)
     """
@@ -121,6 +182,9 @@ class MateParams:
     eps: float = 0.01
     recall: float = 0.60
     absence: bool = True
+    absence_model: str = 'binary'
+    pattern_log_lr: dict = field(default_factory=lambda: dict(PATTERN_LOG_LR))
+    pattern_listed: bool = False
     min_p: float = 0.01
     provenance: str = ('q, eps, recall measured in UK Biobank (mates table rule_gap13 against '
                        'genotyped parent-offspring pairs, 2026-12-16)')
@@ -133,6 +197,15 @@ class MateParams:
     def log_absence(self):
         """$\\log(1 - r)$, or 0 with `absence` off."""
         return math.log(1.0 - self.recall) if self.absence else 0.0
+
+    def __post_init__(self):
+        if self.absence_model not in ('binary', 'pattern'):
+            raise ValueError("absence_model must be 'binary' or 'pattern', not %r"
+                             % (self.absence_model,))
+        if self.absence_model == 'pattern':
+            miss = [p for p in PATTERNS if p not in self.pattern_log_lr]
+            if miss:
+                raise ValueError('pattern_log_lr lacks %s' % ', '.join(miss))
 
     def to_dict(self):
         d = asdict(self)
@@ -159,12 +232,14 @@ class MateEvidence:
     mates       table 'mates' (pairs outside the cohort are ignored here)
     listable    (n,) bool: `individuals.mate_listable` (None: nobody, no absence term)
     params      MateParams
+    keys        {'mate_home', 'mate_area', 'mate_center', 'mate_date': (n,) str} for the
+                match-pattern absence term (None: no key known, so no pattern term)
 
     `prepare(L2, res)` maps the pairs to representative rows (twins) and marks pairs that layer
     1 calls relatives ('related', left out of the term); `term(P, reps)` is the log likelihood
     ratio of a hypothesis's mate observations (module notes)."""
 
-    def __init__(self, iids, mates, listable=None, params=None):
+    def __init__(self, iids, mates, listable=None, params=None, keys=None):
         self.params = params or MateParams()
         iids = np.asarray(iids).astype(str)
         self.n = iids.size
@@ -183,6 +258,15 @@ class MateEvidence:
         if self.listable.size != self.n:
             raise ValueError('listable has %d entries, the cohort %d' % (self.listable.size,
                                                                          self.n))
+        kk = {}
+        for c in _KEYS:
+            v = None if keys is None else keys.get(c)
+            v = np.full(self.n, '', dtype=object) if v is None else np.asarray(v).astype(str)
+            if v.size != self.n:
+                raise ValueError('%s has %d entries, the cohort %d' % (c, v.size, self.n))
+            kk[c] = v.tolist()
+        self.keys = kk
+        self._pat = {}
         self.lam = {}
         self._rep = None
         self._build(np.arange(self.n))
@@ -193,12 +277,18 @@ class MateEvidence:
         if inp.mates is None:
             return None
         ind = inp.individuals
-        return cls(ind['iid'], inp.mates, ind.get('mate_listable'), params)
+        keys = {c: ind[c] for c in _KEYS if c in ind}
+        return cls(ind['iid'], inp.mates, ind.get('mate_listable'), params, keys or None)
 
     def _build(self, rep):
         self._rep = np.asarray(rep, dtype=_I64)
-        lam = self.params.log_lr(self.table['p_mate'])
+        prm = self.params
+        if prm.absence_model == 'pattern' and prm.pattern_listed:
+            lam = np.full(len(self.table['p_mate']), float(prm.pattern_log_lr['listed']))
+        else:
+            lam = prm.log_lr(self.table['p_mate'])
         self.lam = {}
+        self._pat = {}
         for k in np.flatnonzero(self.inside & self.listed).tolist():
             if self.status[k] != 'ok':
                 continue
@@ -233,7 +323,9 @@ class MateEvidence:
         listable ones) of the hypothesis `P` (a partition of the people `reps`, rows)."""
         reps = np.asarray(reps)
         lam, lab = self.lam, self.listable_rep
-        la = self.params.log_absence()
+        prm = self.params
+        pattern = prm.absence and prm.absence_model == 'pattern'
+        la = 0.0 if pattern else prm.log_absence()
         v, n_l, n_a = 0.0, 0, 0
         for a, b in coparent_pairs(P):
             x, y = int(reps[a]), int(reps[b])
@@ -241,10 +333,31 @@ class MateEvidence:
             if k in lam:
                 v += lam[k]
                 n_l += 1
-            elif la != 0.0 and lab[x] and lab[y]:
+            elif not (lab[x] and lab[y]):
+                continue
+            elif pattern:
+                t = self.pattern_term(*k)
+                if t is not None:
+                    v += t
+                    n_a += 1
+            elif la != 0.0:
                 v += la
                 n_a += 1
         return v, n_l, n_a
+
+    def pattern(self, x, y):
+        """The match pattern of two unlisted representative rows (`pair_pattern`)."""
+        kk = self.keys
+        return pair_pattern(kk['mate_home'], kk['mate_area'], kk['mate_center'],
+                            kk['mate_date'], x, y)
+
+    def pattern_term(self, x, y):
+        """log LR of the pattern of the unlisted pair of rows x < y (None: unknown)."""
+        k = (x, y)
+        if k not in self._pat:
+            p = self.pattern(x, y)
+            self._pat[k] = None if p is None else float(self.params.pattern_log_lr[p])
+        return self._pat[k]
 
 
 # ---- outputs --------------------------------------------------------------------------------
@@ -374,6 +487,22 @@ def _inlaws(edges, rel, blood, direct, min_p):
             'p_unrelated': np.array(cols[6], dtype=float), 'p': np.array(cols[7], dtype=float)}
 
 
+def _edges_by_pattern(me, mp, pos):
+    """{pattern: [n genetic co-parent edges, sum of p_coparent]} by match pattern ('unknown':
+    a key or `mate_listable` missing); aggregates only."""
+    out = {}
+    for a, c, src, p in zip(mp['id1'].tolist(), mp['id2'].tolist(), mp['source'].tolist(),
+                            mp['p_coparent'].tolist()):
+        if src != 'genetic':
+            continue
+        x, y = pos[a], pos[c]
+        pat = me.pattern(x, y) if me.listable[x] and me.listable[y] else None
+        s = out.setdefault(pat or 'unknown', [0, 0.0])
+        s[0] += 1
+        s[1] += float(p)
+    return out
+
+
 def mate_tables(result, L2, me, *, params=None):
     """The tables of the mates layer (module notes) for a `PedImputeResult` and the
     `skeleton.Layer2` it was built from, with `me` a `MateEvidence` (its `prepare` done).
@@ -496,5 +625,6 @@ def mate_tables(result, L2, me, *, params=None):
             'mean_p_both_listed': (float(np.mean(mof['p_both'][mof['source'] == 'listed']))
                                    if (mof['source'] == 'listed').any() else math.nan),
             'largest_network': int(size.max()) if size.size else 0,
+            'genetic_edges_by_pattern': _edges_by_pattern(me, mp, pos),
             'params': prm.to_dict()}
     return tabs, diag

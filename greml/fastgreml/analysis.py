@@ -28,12 +28,18 @@ def standardize(Y):
     return pheno_mean, pheno_sd, Yc / pheno_sd
 
 
-def choose_solver(solver, n, T):
-    '''exact (no probes) while an explicit inverse is cheap; beyond that Cholesky with
-    stochastic traces.  'pcg' (no factorization) is for problems whose factor does not fit
-    in memory or would take too long.'''
+def choose_solver(solver, n, T, matrix_free=False):
+    '''exact (no probes) while an explicit inverse is cheap (n T <= 12,000); Cholesky
+    with stochastic traces up to n T = 45,000; 'pcg' (no dense factor) above 45,000 or
+    whenever the GRM operator is matrix-free.'''
     if solver == 'auto':
-        return 'direct' if n * T <= 12000 else 'chol'
+        if matrix_free:
+            return 'pcg'
+        if n * T <= 12000:
+            return 'direct'
+        if n * T <= 45000:
+            return 'chol'
+        return 'pcg'
     return solver
 
 

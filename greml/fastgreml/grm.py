@@ -72,6 +72,18 @@ def _check_symmetric(A, k, tile=1024):
             raise ValueError('GRM %d is not symmetric (max |A - A\'| = %g)' % (k, d))
 
 
+def _norm_psd(psd, K):
+    '''Normalise a PSD tag: None (unknown), bool (all K), or sequence of K bool/None.'''
+    if psd is None:
+        return None
+    if isinstance(psd, (bool, np.bool_)):
+        return (bool(psd),) * K
+    vals = list(psd)
+    if len(vals) != K:
+        raise ValueError('psd must be a bool or have one entry per GRM (%d), got %d' % (K, len(vals)))
+    return tuple(None if v is None else bool(v) for v in vals)
+
+
 class GRMSet(object):
     '''K GRMs restricted to (and ordered as) the analysis individuals.
 
@@ -83,7 +95,7 @@ class GRMSet(object):
                 enrichments defined (falconer.greml).
     '''
 
-    def __init__(self, prefixes, ids, nthreads=0, log=print):
+    def __init__(self, prefixes, ids, nthreads=0, log=print, psd=None):
         self.lib = kernel.load()
         self.nt = nthreads or self.lib.fg_max_threads()
         self.names = list(prefixes)
@@ -120,10 +132,11 @@ class GRMSet(object):
             log('GRM [%s] has been obtained.' % pfx)
         self.K = len(self.G)
         self.wt = np.array(wt, dtype=np.float64)
+        self.psd = _norm_psd(psd, self.K)
         self._ptrs = kernel.ptr_array(self.G)
 
     @classmethod
-    def from_arrays(cls, grms, wt=None, names=None, n_threads=1, ids=None):
+    def from_arrays(cls, grms, wt=None, names=None, n_threads=1, ids=None, psd=None):
         '''A GRMSet from matrices in memory, no files.  grms: list of K symmetric (n, n)
         arrays, or of packed lower triangles (float32, column by column, length n(n+1)/2: the
         body of an MPH .grm.bin).  wt: (K,) normalisers, default 1; the GRM in the model is
@@ -175,6 +188,7 @@ class GRMSet(object):
         self.wt_given = wt is not None
         if len(self.wt) != self.K or not np.all(self.wt > 0):
             raise ValueError('wt must hold one positive normaliser per GRM')
+        self.psd = _norm_psd(psd, self.K)
         self._ptrs = kernel.ptr_array(self.G)
         return self
 
@@ -185,6 +199,7 @@ class GRMSet(object):
         new = GRMSet.__new__(GRMSet)
         new.lib, new.nt, new.names, new.K, new.wt = self.lib, self.nt, self.names, self.K, self.wt
         new.wt_given = getattr(self, 'wt_given', False)
+        new.psd = getattr(self, 'psd', None)
         new.ids = [self.ids[i] for i in idx]
         new.n = m = len(idx)
         new.G = []
@@ -226,10 +241,10 @@ class GRMSet(object):
     # ---- G_k V for many vectors, through sgemm on unpacked column tiles ----
     def gemm(self, k, V, tile=None):
         n = self.n
-        V = np.asarray(V, dtype=np.float32)
-        Y = np.zeros(V.shape, dtype=np.float32)
+        V = np.asfortranarray(V, dtype=np.float32)
+        Y = np.zeros(V.shape, dtype=np.float32, order='F')
         if tile is None:
-            tile = max(256, min(4096, (1 << 28) // max(n, 1)))    # ~1 GB tile buffer
+            tile = min(n, max(64, min(2048, (1 << 24) // max(n, 1))))    # <= 64 MB tile buffer
         T = np.empty((n, tile), dtype=np.float32, order='F')
         d = self.diag(k) * self.wt[k]
         for j0 in range(0, n, tile):
@@ -239,6 +254,49 @@ class GRMSet(object):
             Y[j0:] += Tv @ V[j0:j1]                                # columns j0..j1 times their rows
             Y[j0:j1] += Tv.T @ V[j0:] - d[j0:j1, None].astype(np.float32) * V[j0:j1]
         Y *= np.float32(1.0 / self.wt[k])
+        return Y
+
+    # ---- fused (D (sum_k coef_k G_k / wt_k) D + diag(dadd)) V directly from packed GRMs ----
+    def lincomb_matvec(self, coef, V, dadd=None, scale=None, diag=None, tile=None, buf=None):
+        '''(scale * (sum_k coef[k] G_k / wt_k) * scale + diag(dadd)) @ V -> (n, b) float32
+        Fortran-ordered, directly from packed GRMs with zero dense n x n allocation.'''
+        from . import linalg
+        n = self.n
+        V = np.asfortranarray(V, dtype=np.float32)
+        if V.ndim == 1:
+            V = np.asfortranarray(V[:, None])
+        b = V.shape[1]
+        c = np.ascontiguousarray(np.asarray(coef, dtype=np.float64) / self.wt)
+        d = None if dadd is None else np.ascontiguousarray(dadd, dtype=np.float64)
+        sc = None if scale is None else np.ascontiguousarray(scale, dtype=np.float64)
+        if b <= 4:
+            Y = np.empty((n, b), dtype=np.float32, order='F')
+            if self.lib.fg_lincomb_symv_f(self._ptrs, kernel.ptr(c), self.K, n, kernel.ptr(V), b,
+                                          kernel.ptr(d), kernel.ptr(sc), kernel.ptr(Y), self.nt) != 0:
+                raise MemoryError
+            return Y
+        if diag is None:
+            diag = np.zeros(n, dtype=np.float64)
+            for k in range(self.K):
+                if coef[k] != 0:
+                    diag += coef[k] * self.diag(k)
+            if sc is not None:
+                diag *= sc * sc
+            if d is not None:
+                diag += d
+        Y = np.asfortranarray(diag.astype(np.float32)[:, None] * V)
+        if tile is None:
+            tile = min(n, max(64, min(2048, (1 << 24) // max(n, 1))))    # <= 64 MB tile buffer
+        need = n * tile
+        if buf is None or buf.size < need:
+            buf = np.empty(need, dtype=np.float32)
+        for j0 in range(0, n, tile):
+            j1 = min(n, j0 + tile)
+            Tv = buf[:(n - j0) * (j1 - j0)].reshape((n - j0, j1 - j0), order='F')
+            self.lib.fg_unpack_lincomb_tile(self._ptrs, kernel.ptr(c), self.K, n, j0, j1,
+                                            kernel.ptr(sc), kernel.ptr(Tv), self.nt)
+            linalg.gemm(Tv, V[j0:j1], alpha=1.0, beta=1.0, C=Y[j0:], transa='N', transb='N')
+            linalg.gemm(Tv, V[j0:], alpha=1.0, beta=1.0, C=Y[j0:j1], transa='T', transb='N')
         return Y
 
     def columns(self, k, idx):

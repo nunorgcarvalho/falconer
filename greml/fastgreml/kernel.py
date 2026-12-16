@@ -54,6 +54,9 @@ def load():
     lib.fg_symv.argtypes = [p, i64, p, ci, dbl, p, ci]
     lib.fg_symv.restype = ci
     lib.fg_unpack_tile.argtypes = [p, i64, i64, i64, p, ci]
+    lib.fg_unpack_lincomb_tile.argtypes = [p, p, ci, i64, i64, i64, p, p, ci]
+    lib.fg_lincomb_symv_f.argtypes = [p, p, ci, i64, p, ci, p, p, p, ci]
+    lib.fg_lincomb_symv_f.restype = ci
     for f in (lib.fg_trdot_f, lib.fg_trdot_d):
         f.argtypes = [p, i64, p, i64, ci]
         f.restype = dbl

@@ -215,7 +215,7 @@ class _Typer:
         return y in self.routes(x)
 
     def ancestors(self, x):
-        return self.routes(x)
+        return set(self.routes(x))
 
     def all_pairs(self, nodes):
         nd = np.asarray(nodes, dtype=np.int64).tolist()

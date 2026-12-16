@@ -1162,3 +1162,9 @@ if __name__ == '__main__':
     for name, fn in tests:
         fn()
         print('ok', name)
+
+
+def test_knot_spacing_default_is_20_cm():
+    """D-0179: stage B's knot spacing defaults to 20 cM."""
+    from falconer.fam_impute.transmission import ChainOptions
+    assert ChainOptions().knot_cm == 20.0

@@ -173,7 +173,8 @@ class ChainOptions:
                 are dropped (0: exact)
     n_start     candidate root intervals (the most active segments)
     start_steps search steps per candidate root enumeration
-    knot_cm     largest distance between sites inside an interval
+    knot_cm     largest distance between sites inside an interval (default 20 cM, D-0179: the
+                readout interpolates linearly between sites; 5 cM gave the same theta)
     dense_max   live sets up to this size use a dense matrix exponential (with links or
                 without the kernel; module notes)
     closure_cap a closure larger than this many states stops the chain ('live')
@@ -208,7 +209,7 @@ class ChainOptions:
     prune: float = 1e-6
     n_start: int = 5
     start_steps: int = 8_000_000
-    knot_cm: float = 5.0
+    knot_cm: float = 20.0
     dense_max: int = 300
     closure_cap: int = 100000
     on_contradiction: str = 'restart'

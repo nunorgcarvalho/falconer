@@ -68,6 +68,7 @@ model's `min_cm` or `mask_min_piece_cm`; `mask_calls` on the call table first), 
 | `labels` | `phased` | stage B reads the segments phased (D-0159) or `unphased` |
 | `switch_per_cm` | 0.033 | label-switch rate of the phased reading (the J-3 census's; 0 for exact segments with perfect phase) |
 | `error` | 1e-3 | per-call genotyping-error rate of the readout (D-0076 item 7); 0 gives snipar's cells |
+| knot spacing (`opts`: `ChainOptions.knot_cm`) | 20 cM | largest distance between stage B's sites inside an interval; the readout interpolates linearly between sites. D-0179, from the knot sweep: against 5 cM, theta unchanged, tau2 ratio +0.0002 to +0.0011, stage B up to 1.7x faster |
 | `site_error` | 0 | per-site phase error of labeled people in the readout |
 | `min_weight` | 1e-9 | configurations below it are left out of the map (mass in the diagnostics) |
 | `per_allele` | false | `true`: the four parental alleles per proband; `var`: and their variances |

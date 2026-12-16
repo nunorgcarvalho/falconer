@@ -1175,7 +1175,7 @@ def main(argv=None):
     p.add_argument('--maf-sites', action='store_true',
                    help='impute only the scored SNPs (MAF >= 0.01): tau2 on the MSE\'s SNP set')
     p.add_argument('--knot-cm', type=float, default=None,
-                   help="transmission stage B's knot spacing (ChainOptions.knot_cm; default 5)")
+                   help="transmission stage B's knot spacing (ChainOptions.knot_cm; default 20, D-0179)")
     p.add_argument('--save-traces', action='store_true')
     p.add_argument('--load-traces', default=None)
     p = sub.add_parser('rdr')

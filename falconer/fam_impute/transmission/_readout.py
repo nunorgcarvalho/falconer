@@ -565,6 +565,54 @@ def read_configs(keys, W, ids, G, f, *, haps=None, site_error=0.0, side_post=Non
 
 # ---- weights from stage B, and from the single-locus prior ------------------------------------
 
+def site_lookup(pos, interval, interval_start, interval_end, x):
+    """The chain's sites around positions `x` (cM), as `chrom_weights` interpolates them:
+    (a, b) the intervals' start and end, (s0, s1) their first and last site, jj (m,) the
+    interval of each position (clipped), inside (m,) whether an interval holds it, and k0, k1,
+    t (m,): the position lies between sites k0 and k1 of its interval at fraction t (linear;
+    meaningful where `inside`).  The last interval holds its end; a position on a shared
+    breakpoint goes to the later interval."""
+    x = np.asarray(x, dtype=np.float64)
+    m = x.size
+    pos = np.asarray(pos, float)
+    itv = np.asarray(interval)
+    K = pos.size
+    first = np.r_[True, itv[1:] != itv[:-1]]
+    s0 = np.flatnonzero(first)
+    s1 = np.r_[s0[1:], K] - 1
+    a = np.asarray(interval_start, float)[s0]
+    b = np.asarray(interval_end, float)[s0]
+    j = np.searchsorted(a, x, side='right') - 1
+    jj = np.clip(j, 0, a.size - 1)
+    inside = (j >= 0) & (x <= b[jj])
+    k0 = np.empty(m, np.int64)
+    k1 = np.empty(m, np.int64)
+    t = np.zeros(m)
+    if K and (pos[1:] >= pos[:-1]).all():
+        # sites sorted along the chromosome (the usual case): one search over all sites,
+        # clipped to the SNP's interval, equals the search within the interval
+        sel = np.flatnonzero(inside)
+        q = jj[sel]
+        xs = x[sel]
+        u = np.clip(np.searchsorted(pos, xs, side='right') - 1, s0[q], s1[q])
+        v = np.minimum(u + 1, s1[q])
+        d = pos[v] - pos[u]
+        tt = np.where(d > 0, (xs - pos[u]) / np.where(d > 0, d, 1.0), 0.0)
+        k0[sel], k1[sel], t[sel] = u, v, np.clip(tt, 0.0, 1.0)
+        intervals = ()
+    else:
+        intervals = np.unique(jj[inside]).tolist()
+    for q in intervals:
+        sel = np.flatnonzero(inside & (jj == q))
+        ps = pos[s0[q]:s1[q] + 1]
+        u = np.clip(np.searchsorted(ps, x[sel], side='right') - 1, 0, ps.size - 1)
+        v = np.minimum(u + 1, ps.size - 1)
+        d = ps[v] - ps[u]
+        tt = np.where(d > 0, (x[sel] - ps[u]) / np.where(d > 0, d, 1.0), 0.0)
+        k0[sel], k1[sel], t[sel] = s0[q] + u, s0[q] + v, np.clip(tt, 0.0, 1.0)
+    return a, b, s0, s1, jj, inside, k0, k1, t
+
+
 def chrom_weights(ct, snp_cm, mix=None):
     """Per-SNP configuration weights from a `ChromTrace` (status 'ok'): (W (m, len(keys))
     sparse, side_post {id: (m,)}, interval (m,) index or -1 where no interval holds the SNP).
@@ -594,43 +642,9 @@ def chrom_weights(ct, snp_cm, mix=None):
     if ct.status != 'ok' or ct.configs is None:
         return sps.csr_matrix((m, nk)), {}, np.full(m, -1, np.int64)
     pos = np.asarray(ct.pos, float)
-    itv = np.asarray(ct.interval)
     K = pos.size
-    # interval table
-    first = np.r_[True, itv[1:] != itv[:-1]]
-    s0 = np.flatnonzero(first)
-    s1 = np.r_[s0[1:], K] - 1
-    a = np.asarray(ct.interval_start, float)[s0]
-    b = np.asarray(ct.interval_end, float)[s0]
-    j = np.searchsorted(a, x, side='right') - 1
-    jj = np.clip(j, 0, a.size - 1)
-    inside = (j >= 0) & (x <= b[jj])
-    # the last interval holds its end; a SNP on a shared breakpoint goes to the later one
-    k0 = np.empty(m, np.int64)
-    k1 = np.empty(m, np.int64)
-    t = np.zeros(m)
-    if K and (pos[1:] >= pos[:-1]).all():
-        # sites sorted along the chromosome (the usual case): one search over all sites,
-        # clipped to the SNP's interval, equals the search within the interval
-        sel = np.flatnonzero(inside)
-        q = jj[sel]
-        xs = x[sel]
-        u = np.clip(np.searchsorted(pos, xs, side='right') - 1, s0[q], s1[q])
-        v = np.minimum(u + 1, s1[q])
-        d = pos[v] - pos[u]
-        tt = np.where(d > 0, (xs - pos[u]) / np.where(d > 0, d, 1.0), 0.0)
-        k0[sel], k1[sel], t[sel] = u, v, np.clip(tt, 0.0, 1.0)
-        intervals = ()
-    else:
-        intervals = np.unique(jj[inside]).tolist()
-    for q in intervals:
-        sel = np.flatnonzero(inside & (jj == q))
-        ps = pos[s0[q]:s1[q] + 1]
-        u = np.clip(np.searchsorted(ps, x[sel], side='right') - 1, 0, ps.size - 1)
-        v = np.minimum(u + 1, ps.size - 1)
-        d = ps[v] - ps[u]
-        tt = np.where(d > 0, (x[sel] - ps[u]) / np.where(d > 0, d, 1.0), 0.0)
-        k0[sel], k1[sel], t[sel] = s0[q] + u, s0[q] + v, np.clip(tt, 0.0, 1.0)
+    a, b, s0, s1, jj, inside, k0, k1, t = site_lookup(pos, ct.interval, ct.interval_start,
+                                                      ct.interval_end, x)
     # mixing across breakpoints (soft evidence)
     soft = (ct.diagnostics or {}).get('soft') or {}
     reach = float(soft.get('model', {}).get('reach_cm', 0.0))

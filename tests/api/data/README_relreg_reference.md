@@ -39,11 +39,13 @@ pair, strata with any number of levels, moderated regression and a few utilities
 counterparts (`relreg.fit_cross`, `relreg.pool`, `relreg.fit_by_kind`,
 `relreg.fit_cross_by_kind`, `relreg.by_stratum`, `relreg.moderated` and the utilities listed in
 the `relreg` module docstring) are checked against it in `tests/api/test_relreg_cross_api.py`
-the same way:
+the same way, and its population-level covariance for several traits in unrelated samples
+(`population_cross_covariance`) against `he.fit_cross` in `tests/api/test_he_cross_api.py`:
 
 - **Golden values (always run).** `relreg_round2_golden.npz` (numbers only; keys
-  `<package function>__<output>`), to a relative tolerance of 1e-10, except for the covariate
-  projection of a matrix, which the package computes in single precision (1e-5).
+  `<package function>__<output>`), to a relative tolerance of 1e-10, except where the package
+  computes in single precision (the covariate projection of a matrix and the population
+  covariance: 1e-5).
 - **Live comparison (optional).** Set `FALCONER_SIBREG_REF_ROUND2` to a directory holding the
   round-2 package. On the O2 cluster our copy is at
 
@@ -51,7 +53,7 @@ the same way:
 
   so the live tests run with
 
-      FALCONER_SIBREG_REF_ROUND2=/n/groups/price/nuno/h2est/data/input/sibreg_packages/round2/ukb_extension_package pytest tests/api/test_relreg_cross_api.py
+      FALCONER_SIBREG_REF_ROUND2=/n/groups/price/nuno/h2est/data/input/sibreg_packages/round2/ukb_extension_package pytest tests/api/test_relreg_cross_api.py tests/api/test_he_cross_api.py
 
 Regenerate `relreg_round2_golden.npz` with
 

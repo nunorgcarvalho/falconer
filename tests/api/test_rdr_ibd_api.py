@@ -197,3 +197,35 @@ def test_rdr_fit_extra_components(sim):
     assert np.all(np.abs(rs.var - out['he'].var) < 0.01 * out['he'].var_se)
     with pytest.raises(ValueError, match="method='he'"):
         rdr.fit([sp.csr_matrix(K) for K in Ks], y, method='reml')
+
+
+def test_window_pairs_left_out():
+    """With a `window` column, pairs related inside a traced window leave both estimators' pair
+    sets; max_window=None keeps them; a giant family labelling falls back to sibships."""
+    rng = np.random.default_rng(5)
+    n = 300
+    ii, xx = np.triu_indices(n, 1)
+    keep = (rng.random(ii.size) < 0.05) | (ii // 2 == xx // 2)
+    i, x = ii[keep], xx[keep]
+    P = i.size
+    tab = {'i': i, 'x': x, 'D_TT': rng.random(P) * 0.1, 'D_UT': rng.random(P) * 0.05,
+           'D_TU': rng.random(P) * 0.05, 'D_UU': rng.random(P) * 0.02,
+           'C_i': rng.normal(0, 0.01, P), 'C_x': rng.normal(0, 0.01, P),
+           'window': np.where(rng.random(P) < 0.1, 1.0, 0.0)}
+    sib = np.arange(n) // 2
+    ss = sib[i] == sib[x]
+    tab['D_TT'][ss] = rng.normal(1.0, 0.1, int(ss.sum()))
+    y = rng.normal(size=n)
+    cov = np.ones(n)
+    a = rdr_ibd.fit_classes(tab, y, coverage=cov, sibship=sib)
+    b = rdr_ibd.fit_classes(tab, y, coverage=cov, sibship=sib, max_window=None)
+    nw = int(((tab['window'] > 0) & (sib[i] != sib[x])).sum())
+    assert b.n_pairs - a.n_pairs == nw > 0
+    giant = np.zeros(n, dtype=int)
+    c = rdr_ibd.fit_contrast(tab, y, coverage=cov, sibship=sib, family=giant, min_sib_pairs=5,
+                             n_blocks=20)
+    d = rdr_ibd.fit_contrast(tab, y, coverage=cov, sibship=sib, min_sib_pairs=5, n_blocks=20)
+    assert np.isclose(c.slope, d.slope) and c.n_blocks == d.n_blocks
+    e = rdr_ibd.fit_contrast(tab, y, coverage=cov, sibship=sib, min_sib_pairs=5, n_blocks=20,
+                             max_window=None)
+    assert e.n_pairs - d.n_pairs == nw

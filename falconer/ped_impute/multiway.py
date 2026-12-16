@@ -615,7 +615,7 @@ class Structure:
     anc     memoized ancestor sets of classes
     """
 
-    def __init__(self, P):
+    def __init__(self, P, rel=None):
         q = P.quotient()
         self.q = q
         ty = Se._Typer(q)
@@ -626,22 +626,25 @@ class Structure:
         self.mother = q.mother[q.node_of_row]
         self.father = q.father[q.node_of_row]
         self.rel, self.side, self.mrca = {}, {}, {}
-        for a in range(n):
-            for b in range(a + 1, n):
-                code = ty.relationship(node[a], node[b])
-                if code in (_UN, _CX):
-                    continue
-                self.rel[(a, b)] = code
-                u, v, aa = T.parse_code(code)
-                self.rel[(b, a)] = T.type_code(v, u, aa)
-                mrca, fa, fb = ty.lines(node[a], node[b])
-                self.mrca[(a, b)] = self.mrca[(b, a)] = mrca
-                for x, y, f0 in ((a, b, fa), (b, a, fb)):
-                    if f0 is not None:
-                        self.side[(x, y)] = int(q.mother[node[x]] if f0 == 'm'
-                                                else q.father[node[x]])
-                    else:
-                        self.side[(x, y)] = -1
+        if rel is None:
+            pairs_iter = ((a, b, ty.relationship(node[a], node[b]))
+                          for a in range(n) for b in range(a + 1, n))
+        else:
+            pairs_iter = ((a, b, code) for (a, b), code in rel.items())
+        for a, b, code in pairs_iter:
+            if code in (_UN, _CX):
+                continue
+            self.rel[(a, b)] = code
+            u, v, aa = T.parse_code(code)
+            self.rel[(b, a)] = T.type_code(v, u, aa)
+            mrca, fa, fb = ty.lines(node[a], node[b])
+            self.mrca[(a, b)] = self.mrca[(b, a)] = mrca
+            for x, y, f0 in ((a, b, fa), (b, a, fb)):
+                if f0 is not None:
+                    self.side[(x, y)] = int(q.mother[node[x]] if f0 == 'm'
+                                            else q.father[node[x]])
+                else:
+                    self.side[(x, y)] = -1
 
     def is_ancestor_or_self(self, x, y):
         """Is class y an ancestor of class x, or x itself?"""
@@ -737,6 +740,7 @@ class BlockEvidence:
         self._seq = {}          # (a, b, sided?) -> log P(b's phase observations at a)
         self._seqt = {}         # (a, b, code) -> hapseq term
         self._ovp = {}          # a -> pairs of relatives whose sharing with a overlaps
+        self._other_cov = {}    # a -> ({b: union of other candidates}, union of all candidates)
 
     # -- data ---------------------------------------------------------------------------------
 
@@ -757,6 +761,41 @@ class BlockEvidence:
         ok = s.length_cm >= self.p.min_side_cm
         return s.chrom[ok], s.start[ok], s.end[ok], s.hap_x[ok]
 
+    @staticmethod
+    def _union2(u, v):
+        if not u[0].size:
+            return v
+        if not v[0].size:
+            return u
+        return G.union(np.concatenate([u[0], v[0]]), np.concatenate([u[1], v[1]]),
+                       np.concatenate([u[2], v[2]]))
+
+    def _others_coverage(self, a, b):
+        """Union of long segments of all candidate relatives of `a` other than `b`,
+        computed in O(k) per focal person via prefix/suffix unions."""
+        entry = self._other_cov.get(a)
+        if entry is None:
+            cand_a = list((self._cand or {}).get(a, ()))
+            empty = (np.zeros(0, np.int64), np.zeros(0), np.zeros(0))
+            k = len(cand_a)
+            if k == 0:
+                entry = ({}, empty)
+            elif k == 1:
+                entry = ({cand_a[0]: empty}, self._cov_long(a, cand_a[0]))
+            else:
+                covs = [self._cov_long(a, x) for x in cand_a]
+                pref = [empty] * (k + 1)
+                for i in range(k):
+                    pref[i + 1] = self._union2(pref[i], covs[i])
+                suff = [empty] * (k + 1)
+                for i in range(k - 1, -1, -1):
+                    suff[i] = self._union2(covs[i], suff[i + 1])
+                by_b = {cand_a[i]: self._union2(pref[i], suff[i + 1]) for i in range(k)}
+                entry = (by_b, pref[k])
+            self._other_cov[a] = entry
+        by_b, all_cov = entry
+        return by_b.get(b, all_cov)
+
     def observations(self, a, b):
         """(chrom, start, end, haplotype of a) of the phase observations of relative b of
         focal person a, sorted by chromosome and start: the parts of their segments (at least
@@ -769,20 +808,19 @@ class BlockEvidence:
         o = self._obs.get(k)
         if o is None:
             c, st, en, h = self._segs_long(a, b)
-            others = [x for x in (self._cand or {}).get(a, []) if x != b]
-            if others and c.size:
-                oc = G.union(*[np.concatenate(v) for v in zip(*[
-                    (self._segs_long(a, x)[:3]) for x in others])])
-                pc, ps, pe, ph = [], [], [], []
-                for q in range(c.size):
-                    one = (c[q:q + 1], st[q:q + 1], en[q:q + 1])
-                    rest = _subtract(one, oc)
-                    for cc, s0, e0 in zip(*rest):
-                        if e0 - s0 >= MIN_PIECE_CM:
-                            pc.append(cc), ps.append(s0), pe.append(e0), ph.append(h[q])
-                c = np.array(pc, np.int64)
-                st, en = np.array(ps, float), np.array(pe, float)
-                h = np.array(ph, np.int64)
+            if c.size:
+                oc = self._others_coverage(a, b)
+                if oc[0].size:
+                    pc, ps, pe, ph = [], [], [], []
+                    for q in range(c.size):
+                        one = (c[q:q + 1], st[q:q + 1], en[q:q + 1])
+                        rest = _subtract(one, oc)
+                        for cc, s0, e0 in zip(*rest):
+                            if e0 - s0 >= MIN_PIECE_CM:
+                                pc.append(cc), ps.append(s0), pe.append(e0), ph.append(h[q])
+                    c = np.array(pc, np.int64)
+                    st, en = np.array(ps, float), np.array(pe, float)
+                    h = np.array(ph, np.int64)
             order = np.lexsort((st, c))
             o = (c[order], st[order], en[order], h[order])
             self._obs[k] = o
@@ -846,6 +884,7 @@ class BlockEvidence:
                       for a, v in cand.items()}
         self._obs, self._marg, self._joint = {}, {}, {}
         self._seq, self._seqt = {}, {}
+        self._other_cov = {}
 
     def candidates(self, a):
         """The candidate relatives of focal person a (after `prepare` or `prepare_search`)."""
@@ -901,37 +940,117 @@ class BlockEvidence:
         return v
 
     def _side_term(self, a, fixed, free):
-        rel = [b for b, _ in fixed] + list(free)
+        n_fixed = len(fixed)
         nf = len(free)
-        # groupings: fixed sides, every assignment of the free relatives
-        Gm = np.zeros((2 ** nf, len(rel)), dtype=np.int64)
-        for q, (b, g) in enumerate(fixed):
-            Gm[:, q] = g
-        if nf:
-            bits = (np.arange(2 ** nf)[:, None] >> np.arange(nf)[None, :]) & 1
-            Gm[:, len(fixed):] = bits
+        rel = [b for b, _ in fixed] + list(free)
         obs = [self.observations(a, b) for b in rel]
         c = np.concatenate([o[0] for o in obs])
+        if not c.size:
+            return 0.0
         st = np.concatenate([o[1] for o in obs])
         en = np.concatenate([o[2] for o in obs])
         h = np.concatenate([o[3] for o in obs])
         who = np.concatenate([np.full(o[0].size, q, np.int64) for q, o in enumerate(obs)])
         rho = float(self.p.switch_per_cm)
         bw = rho + self.p.mosaic_per_cm
-        tot = np.zeros(Gm.shape[0])
+        fixed_g = np.array([g for _, g in fixed], dtype=np.int64)
+
+        # Group chromosomes with >= 2 relatives present; union free variables that co-occur
+        # on any chromosome so maximization factors exactly across independent components.
+        uf = list(range(nf))
+
+        def fnd(x):
+            while uf[x] != x:
+                uf[x] = uf[uf[x]]
+                x = uf[x]
+            return x
+
         marg = 0.0
+        fixed_tot = 0.0
+        chrom_data = []
         for ch in np.unique(c).tolist():
             k = np.flatnonzero(c == ch)
             present = np.unique(who[k])
             if present.size < 2:
                 continue
             k = k[np.lexsort((en[k], st[k]))]
-            same = np.r_[True, who[k][1:] == who[k][:-1]]
-            O = h[k][None, :] ^ Gm[:, who[k]]           # the index the hidden state must take
-            tot += _forward(st[k], en[k], O, same, self.p.seg_error, rho, rho, bw,
-                            self.p.overlap_tol_cm)
+            wk = who[k]
+            same = np.r_[True, wk[1:] == wk[:-1]]
             marg += sum(self._marginal(a, rel[j])[ch] for j in present.tolist())
-        return float(tot.max() - marg)
+            loc_free = [int(j) - n_fixed for j in present.tolist() if j >= n_fixed]
+            if not loc_free:
+                O = (h[k] ^ fixed_g[wk])[None, :]
+                fixed_tot += float(_forward(st[k], en[k], O, same, self.p.seg_error, rho, rho,
+                                            bw, self.p.overlap_tol_cm)[0])
+                continue
+            r0 = fnd(loc_free[0])
+            for fv in loc_free[1:]:
+                rf = fnd(fv)
+                if rf != r0:
+                    uf[max(r0, rf)] = min(r0, rf)
+                    r0 = min(r0, rf)
+            has_fix = bool((present < n_fixed).any())
+            chrom_data.append((st[k], en[k], h[k], wk, same, loc_free, has_fix))
+
+        if not chrom_data:
+            return float(fixed_tot - marg)
+
+        comp_chroms = {}
+        comp_vars = {}
+        comp_has_fix = {}
+        for cd in chrom_data:
+            r = fnd(cd[5][0])
+            comp_chroms.setdefault(r, []).append(cd)
+            comp_has_fix[r] = comp_has_fix.get(r, False) or cd[6]
+        for fv in range(nf):
+            r = fnd(fv)
+            if r in comp_chroms:
+                comp_vars.setdefault(r, []).append(fv)
+
+        tot_max = fixed_tot
+        for r, cds in comp_chroms.items():
+            vars_r = comp_vars[r]
+            vpos = {fv: i for i, fv in enumerate(vars_r)}
+            kr = len(vars_r)
+            # Without fixed relatives on any chromosome of this component, _forward is exact
+            # under global flip O -> 1 - O, so pinning vars_r[0] = 0 halves the search space.
+            pin0 = not comp_has_fix[r]
+            n_bits = kr - 1 if pin0 else kr
+            n_states = 1 << n_bits
+            comp_tot = np.zeros(n_states, dtype=float)
+            for stk, enk, hk, wk, same, loc_free, _ in cds:
+                kf = len(loc_free)
+                loc_pos = {fv: i for i, fv in enumerate(loc_free)}
+                # Evaluate _forward only on the 2**kf assignments of loc_free on this chrom.
+                n_loc = 1 << kf
+                O = np.empty((n_loc, hk.size), dtype=np.int64)
+                lbits = (np.arange(n_loc, dtype=np.int64)[:, None]
+                         >> np.arange(kf, dtype=np.int64)[None, :]) & 1
+                is_fix = wk < n_fixed
+                if is_fix.any():
+                    O[:, is_fix] = (hk[is_fix] ^ fixed_g[wk[is_fix]])[None, :]
+                if not is_fix.all():
+                    fr_idx = np.flatnonzero(~is_fix)
+                    col_in_loc = np.array([loc_pos[int(j) - n_fixed] for j in wk[fr_idx].tolist()],
+                                          dtype=np.int64)
+                    O[:, fr_idx] = hk[fr_idx][None, :] ^ lbits[:, col_in_loc]
+                vals = _forward(stk, enk, O, same, self.p.seg_error, rho, rho, bw,
+                                self.p.overlap_tol_cm)
+                # Map each component state s in 0..n_states-1 to its local index in 0..n_loc-1
+                s_idx = np.zeros(n_states, dtype=np.int64)
+                states_arr = np.arange(n_states, dtype=np.int64)
+                for bit_out, fv in enumerate(loc_free):
+                    vp = vpos[fv]
+                    if pin0:
+                        if vp == 0:
+                            continue            # pinned to 0
+                        bit_in = vp - 1
+                    else:
+                        bit_in = vp
+                    s_idx |= ((states_arr >> bit_in) & 1) << bit_out
+                comp_tot += vals[s_idx]
+            tot_max += float(comp_tot.max())
+        return float(tot_max - marg)
 
     def overlap_term(self, st):
         """log eps for every (focal, relative, relative) triple whose relatives are on the same
@@ -1159,7 +1278,8 @@ class BlockEvidence:
 # ---- re-weighting the hypotheses of a block ------------------------------------------------------
 
 def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, temperature=1.0,
-                  eps_cand=Se.DEFAULT_EPS_CAND, weights=None, structures=None, prepare=True):
+                  eps_cand=Se.DEFAULT_EPS_CAND, weights=None, structures=None, prepare=True,
+                  model=None):
     """A `search.BlockResult` with every kept hypothesis of `br` (a search result, typically
     with a wide delta) re-scored by the multi-way terms of `ev` (a `BlockEvidence`; None adds
     nothing) and kept within `delta` of the new best.  `weights` {term: factor} scales the
@@ -1168,14 +1288,19 @@ def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, tempera
     must be those of the search.  `structures` {id(partition): Structure} reuses structures
     already read from the hypotheses' partitions.  `prepare` False keeps the candidate
     relatives `ev` already has (from `BlockEvidence.prepare_search`, as a search with the
-    terms used) instead of taking them from the hypotheses."""
+    terms used) instead of taking them from the hypotheses.  `model` reuses `search._Model`
+    from `search_block` when already built."""
     t0 = time.perf_counter()
-    if rows is None:
-        rows = Se._block_rows(L2, res).get(br.block, [])
-    M = Se._Model(L2, res, br.block, rows, temperature=temperature, eps_cand=eps_cand)
+    if model is not None:
+        M = model
+    else:
+        if rows is None:
+            rows = Se._block_rows(L2, res).get(br.block, [])
+        M = Se._Model(L2, res, br.block, rows, temperature=temperature, eps_cand=eps_cand)
     w = weights or {}
     states, terms = [], []
-    sts = [(structures or {}).get(id(h.partition)) or Structure(h.partition)
+    sts = [(structures or {}).get(id(h.partition))
+           or Structure(h.partition, rel=getattr(h, '_rel', None))
            for h in br.hypotheses]
     if ev is not None and prepare:
         ev.prepare(sts)
@@ -1229,11 +1354,17 @@ def layer3_block(L2, res, b, rows, mw, *, mode='rescore', delta=Se.DEFAULT_DELTA
         br.stats['multiway_seconds'] = br.stats['evidence_seconds']
         return br
     br = Se.search_block(L2, res, b, rows=rows, delta=search_delta, **search_kw)
-    ev = mw.block(L2, b) if mw is not None else None
+    M = getattr(br, '_model', None)
+    if mw is None:
+        ev = None
+    elif M is not None:
+        ev = BlockEvidence(mw, M.P0, mw.iids[M.reps])
+    else:
+        ev = mw.block(L2, b)
     return rescore_block(L2, res, br, ev, rows=rows, delta=delta,
                          temperature=search_kw.get('temperature', 1.0),
                          eps_cand=search_kw.get('eps_cand', Se.DEFAULT_EPS_CAND),
-                         weights=weights)
+                         weights=weights, model=M)
 
 
 def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,

@@ -871,6 +871,123 @@ class Partition:
             C[:, 2 * k + 2] = f[C[:, k]]
         return C.ravel()
 
+    def _image_people(self, flip, people):
+        """Slot labels of the sampled people `people` (1-D int array) under one flip mask."""
+        q, L = self.quotient(), self._L
+        m = np.where(flip, q.father, q.mother)
+        f = np.where(flip, q.mother, q.father)
+        C = np.empty((people.size, self.S), dtype=np.int64)
+        C[:, 0] = q.node_of_row[people]
+        for k in L.inner_k:
+            C[:, 2 * k + 1] = m[C[:, k]]
+            C[:, 2 * k + 2] = f[C[:, k]]
+        return C.ravel()
+
+    def _image_people_batch(self, flips, people):
+        """(I, len(people) * S) slot labels of `people` under flip masks `flips` (I, C)."""
+        q, L = self.quotient(), self._L
+        I = flips.shape[0]
+        m = np.where(flips, q.father[None, :], q.mother[None, :])
+        f = np.where(flips, q.mother[None, :], q.father[None, :])
+        C = np.empty((I, people.size, self.S), dtype=np.int64)
+        C[:, :, 0] = q.node_of_row[people][None, :]
+        rows = np.arange(I)[:, None]
+        for k in L.inner_k:
+            x = C[:, :, k]
+            C[:, :, 2 * k + 1] = m[rows, x]
+            C[:, :, 2 * k + 2] = f[rows, x]
+        return C.reshape(I, -1)
+
+    def _quotient_components(self):
+        """Root id per quotient class for undirected parent-child connected components."""
+        q = self.quotient()
+        nc = q.n_classes
+        uf = list(range(nc))
+
+        def fnd(x):
+            while uf[x] != x:
+                uf[x] = uf[uf[x]]
+                x = uf[x]
+            return x
+
+        mo_l, fa_l = q.mother.tolist(), q.father.tolist()
+        for c in range(nc):
+            m_ = mo_l[c]
+            if m_ >= 0:
+                ra, rb = fnd(c), fnd(m_)
+                if ra != rb:
+                    uf[max(ra, rb)] = min(ra, rb)
+                rc = fnd(fa_l[c])
+                ra = fnd(c)
+                if ra != rc:
+                    uf[max(ra, rc)] = min(ra, rc)
+        return [fnd(c) for c in range(nc)]
+
+    def _component_canonical_flip(self, masks=None, people_order=None,
+                                  exact_groups=MAX_EXACT_GROUPS):
+        """Exact mirror-group flip vector minimizing the RGS key over `people_order` (default
+        0..n-1), factored independently by quotient connected components.
+
+        Because every flip preserves the set of classes appearing in any single person's
+        slots and distinct quotient components have disjoint class sets, the global RGS
+        lexicographic minimum decomposes identically across connected components."""
+        q = self.quotient()
+        nc = q.n_classes
+        if masks is None:
+            masks = self.mirror_groups()
+        flip = np.zeros(nc, dtype=bool)
+        if not masks:
+            return flip
+        comp_of = self._quotient_components()
+        comp_masks = {}
+        for mk in masks:
+            nz = np.flatnonzero(mk)
+            if nz.size:
+                comp_masks.setdefault(comp_of[int(nz[0])], []).append(mk)
+        if not comp_masks:
+            return flip
+        p_ord = (range(self.n) if people_order is None
+                 else np.asarray(people_order, dtype=np.int64).tolist())
+        nor = q.node_of_row.tolist()
+        comp_people = {}
+        for p in p_ord:
+            r = comp_of[nor[p]]
+            if r in comp_masks:
+                comp_people.setdefault(r, []).append(p)
+        from . import keys as _keys
+        for r, cmasks in comp_masks.items():
+            plist = comp_people.get(r)
+            if not plist:
+                continue
+            p_arr = np.array(plist, dtype=np.int64)
+            k_r = len(cmasks)
+            if k_r == 1:
+                mk = cmasks[0]
+                k0 = _rgs_key(self._image_people(np.zeros(nc, dtype=bool), p_arr))
+                k1 = _rgs_key(self._image_people(mk, p_arr))
+                if k1 < k0:
+                    flip |= mk
+            elif k_r <= exact_groups:
+                bits = ((np.arange(1 << k_r, dtype=np.int64)[:, None]
+                         >> np.arange(k_r - 1, -1, -1, dtype=np.int64)[None, :]) & 1)
+                flips = (bits @ np.array(cmasks, dtype=np.int64)) % 2 == 1
+                lab = _keys.relabel_rows(self._image_people_batch(flips, p_arr)).astype('>i4')
+                best_i = min(range(lab.shape[0]), key=lambda i: lab[i].tobytes())
+                flip |= flips[best_i]
+            else:
+                cur_fl = np.zeros(nc, dtype=bool)
+                cur_k = _rgs_key(self._image_people(cur_fl, p_arr))
+                improved = True
+                while improved:
+                    improved = False
+                    for mk in cmasks:
+                        cand_fl = cur_fl ^ mk
+                        k = _rgs_key(self._image_people(cand_fl, p_arr))
+                        if k < cur_k:
+                            cur_k, cur_fl, improved = k, cand_fl, True
+                flip |= cur_fl
+        return flip
+
     def mirror_groups(self):
         """Flip masks (bool per class: swap its parents) of the unoriented groups whose swap
         changes the partition."""
@@ -902,42 +1019,49 @@ class Partition:
 
     def multiplicity(self):
         """Number of distinct mirror images of this hypothesis (1 when every group is oriented
-        or symmetric); beyond MAX_EXACT_GROUPS groups, 2**k with the flips taken as
-        independent."""
-        keys = self.mirror_keys()
-        return 2 ** len(self.mirror_groups()) if keys is None else len(keys)
+        or symmetric); factored by quotient connected components (exact per component up to
+        MAX_EXACT_GROUPS groups, 2**k_r for larger components)."""
+        masks = self.mirror_groups()
+        if not masks:
+            return 1
+        q = self.quotient()
+        comp_of = self._quotient_components()
+        comp_masks = {}
+        for mk in masks:
+            nz = np.flatnonzero(mk)
+            if nz.size:
+                comp_masks.setdefault(comp_of[int(nz[0])], []).append(mk)
+        nor = q.node_of_row.tolist()
+        comp_people = {}
+        for p in range(self.n):
+            r = comp_of[nor[p]]
+            if r in comp_masks:
+                comp_people.setdefault(r, []).append(p)
+        from . import keys as _keys
+        mult = 1
+        for r, cmasks in comp_masks.items():
+            k_r = len(cmasks)
+            if k_r == 1:
+                mult *= 2
+            elif k_r <= MAX_EXACT_GROUPS:
+                p_arr = np.array(comp_people[r], dtype=np.int64)
+                bits = ((np.arange(1 << k_r, dtype=np.int64)[:, None]
+                         >> np.arange(k_r - 1, -1, -1, dtype=np.int64)[None, :]) & 1)
+                flips = (bits @ np.array(cmasks, dtype=np.int64)) % 2 == 1
+                lab = _keys.relabel_rows(self._image_people_batch(flips, p_arr)).astype('>i4')
+                mult *= len({row.tobytes() for row in lab})
+            else:
+                mult *= 2 ** k_r
+        return mult
 
     def _canonical_flip(self):
-        masks = self.mirror_groups()
-        q = self.quotient()
-        flip = np.zeros(q.n_classes, dtype=bool)
-        if len(masks) <= MAX_EXACT_GROUPS:
-            best = None
-            for bits in itertools.product((False, True), repeat=len(masks)):
-                fl = np.zeros(q.n_classes, dtype=bool)
-                for b, mk in zip(bits, masks):
-                    if b:
-                        fl ^= mk
-                k = _rgs_key(self._image(fl))
-                if best is None or k < best:
-                    best, flip = k, fl
-            return flip
-        # greedy local minimum: flip any group that lowers the key, until none does
-        cur = _rgs_key(self._image(flip))
-        improved = True
-        while improved:
-            improved = False
-            for mk in masks:
-                k = _rgs_key(self._image(flip ^ mk))
-                if k < cur:
-                    cur, flip, improved = k, flip ^ mk, True
-        return flip
+        return self._component_canonical_flip()
 
     def canonical_key(self):
         """Key shared by all mirror images of this hypothesis: the smallest image key.  Exact
-        up to MAX_EXACT_GROUPS unoriented groups whose swap matters; beyond that a greedy
-        local minimum, which can fail to merge some mirror images (never merges different
-        pedigrees)."""
+        per quotient connected component up to MAX_EXACT_GROUPS unoriented groups whose swap
+        matters; beyond that a greedy local minimum on that component, which can fail to merge
+        some mirror images (never merges different pedigrees)."""
         return _rgs_key(self._image(self._canonical_flip()))
 
     def canonical(self):

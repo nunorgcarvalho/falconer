@@ -100,28 +100,6 @@ def pedigree_key(P, ids=None, people=None, *, exact_groups=Sl.MAX_EXACT_GROUPS):
         raise IndexError('person out of range')
     order = np.array(sorted(sel, key=lambda p: ids[p]), dtype=np.int64)
     masks = _masks(P, None if people is None else order)
-    nc = P.quotient().n_classes
-
-    def labels(flips):
-        lab = image_labels(P, flips).reshape(flips.shape[0], n, S)[:, order, :]
-        return relabel_rows(lab.reshape(flips.shape[0], -1)).astype('>i4')
-
-    if len(masks) <= exact_groups:
-        if masks:
-            bits = np.array(list(itertools.product((0, 1), repeat=len(masks))),
-                            dtype=np.int64)
-            flips = (bits @ np.array(masks, dtype=np.int64)) % 2 == 1
-        else:
-            flips = np.zeros((1, nc), dtype=bool)
-        best = min(r.tobytes() for r in labels(flips))
-    else:                                       # greedy local minimum
-        flip = np.zeros(nc, dtype=bool)
-        best = labels(flip[None, :])[0].tobytes()
-        improved = True
-        while improved:
-            improved = False
-            for mk in masks:
-                k = labels((flip ^ mk)[None, :])[0].tobytes()
-                if k < best:
-                    best, flip, improved = k, flip ^ mk, True
+    flip = P._component_canonical_flip(masks=masks, people_order=order, exact_groups=exact_groups)
+    best = Sl._rgs_key(P._image_people(flip, order))
     return (int(P.depth), tuple(ids[p] for p in order), best)

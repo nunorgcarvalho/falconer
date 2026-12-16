@@ -320,17 +320,13 @@ def _mirror_info(P):
 
 
 def _canonical_key(P, masks):
-    """`Partition.canonical_key` with the mirror groups already computed (all 2**k images at
-    once up to `slots.MAX_EXACT_GROUPS` groups, its greedy minimum beyond)."""
-    if len(masks) > Sl.MAX_EXACT_GROUPS:
-        return P.canonical_key()
+    """`Partition.canonical_key` with the mirror groups already computed, factored by
+    quotient connected components."""
     q = P.quotient()
     if not masks:
         return q.cls.astype('>i4').tobytes()
-    bits = np.array(list(itertools.product((0, 1), repeat=len(masks))), dtype=np.int64)
-    flips = (bits @ np.array(masks, dtype=np.int64)) % 2 == 1
-    lab = K.relabel_rows(K.image_labels(P, flips)).astype('>i4')
-    return min(r.tobytes() for r in lab)
+    flip = P._component_canonical_flip(masks=masks)
+    return Sl._rgs_key(P._image(flip))
 
 
 def _images(P, masks, people=None, max_groups=None):
@@ -511,6 +507,17 @@ class _Model:
         self.unc_index = {d['key']: t for t, d in enumerate(info)}
         self.cand_set = [set(d['cand']) for d in info]
         self._setup_implied()
+        U = len(self.unc)
+        self._un_max = [max(d['maxterm'], self.reach_best(d['key'], _UN, t))
+                        for t, d in enumerate(self.unc)]
+        self._un_mass = [d['massterm'] for d in self.unc]
+        suf_max = [0.0] * (U + 1)
+        suf_mass = [0.0] * (U + 1)
+        for t in range(U - 1, -1, -1):
+            suf_max[t] = suf_max[t + 1] + self._un_max[t]
+            suf_mass[t] = suf_mass[t + 1] + self._un_mass[t]
+        self._suf_max = suf_max
+        self._suf_mass = suf_mass
         # structural prior per code and row
         sp = res.params
         self._lr = {}
@@ -1181,16 +1188,22 @@ class _Search:
         log of the total each undecided pair can gain (and, with `implied_gain`, what a pair
         decided distant can gain outside its candidates)."""
         M = self.M
-        bmax = bm = 0.0
-        for t, d in enumerate(M.unc):
-            if t >= st.depth:
-                cur = M.mapped(st.rel.get(d['key'], _UN))
-                a, b = self._term(t, cur)
-                bmax += a
-                bm += b
-            elif M.implied_gain and st.decided[t][0] == 'd' and \
-                    M.mapped(st.rel.get(d['key'], _UN)) == _UN:
-                bm += d['dmass']
+        depth = st.depth
+        bmax = M._suf_max[depth]
+        bm = M._suf_mass[depth]
+        unc_index = M.unc_index
+        for k, raw in st.rel.items():
+            u = unc_index.get(k)
+            if u is not None and u >= depth:
+                cur = M.mapped(raw)
+                if cur != _UN:
+                    a, b = self._term(u, cur)
+                    bmax += a - M._un_max[u]
+                    bm += b - M._un_mass[u]
+        if M.implied_gain and depth:
+            for t in range(depth):
+                if st.decided[t][0] == 'd' and M.mapped(st.rel.get(M.unc[t]['key'], _UN)) == _UN:
+                    bm += M.unc[t]['dmass']
         bmax += self.implied(st)
         C = self.credit(st) if M.set_terms else 0.0
         st.bound = st.score + bmax + C
@@ -1206,10 +1219,10 @@ class _Search:
             return code not in self.M.cand_set[t]
         return code == c
 
-    def child(self, st, base, P2, t, code, prior, mirror=None):
+    def child(self, st, base, P2, t, code, prior, mirror=None, ty=None):
         """The state after applying a generator for uncertain pair t to `base` (st's
         partition or one of its mirror images), or None.  `mirror` = (canonical key, masks,
-        group) of P2 when known."""
+        group) of P2 when known; `ty` reuses a `_Typer(P2.quotient())` already built."""
         M = self.M
         q0, q = base.quotient(), P2.quotient()
         C0 = q0.n_classes
@@ -1217,13 +1230,14 @@ class _Search:
         newc = pair // C0
         cnt = np.bincount(newc, minlength=q.n_classes)
         merged = np.flatnonzero(cnt > 1)
-        ty = _Typer(q)
         node = q.node_of_row.tolist()
         key_t = M.unc[t]['key']
-        # the pair itself first: most variants that fail, fail here (the loop below would
-        # reject them too, after typing every affected pair)
-        if M.mapped(ty.relationship(node[key_t[0]], node[key_t[1]])) != code:
-            return None
+        if ty is None:
+            ty = _Typer(q)
+            # the pair itself first: most variants that fail, fail here (the loop below would
+            # reject them too, after typing every affected pair)
+            if M.mapped(ty.relationship(node[key_t[0]], node[key_t[1]])) != code:
+                return None
         aff = set()
         for x in merged.tolist():
             aff |= ty.descendants(x)
@@ -1386,7 +1400,8 @@ class _Search:
                 exact.add(ek)
                 q2 = P2.quotient()
                 nd = q2.node_of_row
-                if M.mapped(_Typer(q2).relationship(int(nd[a]), int(nd[b]))) != code:
+                ty = _Typer(q2)
+                if M.mapped(ty.relationship(int(nd[a]), int(nd[b]))) != code:
                     continue                    # `child` would reject it: skip the keys
                 mi = self.ccache.get(ek)
                 if mi is None:
@@ -1396,7 +1411,7 @@ class _Search:
                 if mi[0] in seen or mi[0] in later:
                     self.n_dup += 1
                     continue
-                c = self.child(st, base, P2, t, code, prior, mirror=mi)
+                c = self.child(st, base, P2, t, code, prior, mirror=mi, ty=ty)
                 if c is not None:
                     seen.add(c.key)
                     out.append(c)
@@ -1581,12 +1596,16 @@ def _assemble(M, completes, residual_lse, approximate, stats, delta):
             m = M.mapped(raw)
             if m != _UN:
                 types[k] = m
-        hyps.append(Hypothesis(partition=s.P, log_score=s.score, p=p, evidence=s.E,
-                               structure=s.G, ages=s.A, generators=s.n_gen, types=types,
-                               pair_terms=M.pair_terms(s.rel),
-                               extra=getattr(s, 'X', 0.0) + getattr(s, 'W', 0.0),
-                               ids=M.ids))
-    return _block_result(M, hyps, residual, approximate, stats)
+        h = Hypothesis(partition=s.P, log_score=s.score, p=p, evidence=s.E,
+                       structure=s.G, ages=s.A, generators=s.n_gen, types=types,
+                       pair_terms=M.pair_terms(s.rel),
+                       extra=getattr(s, 'X', 0.0) + getattr(s, 'W', 0.0),
+                       ids=M.ids)
+        h._rel = s.rel
+        hyps.append(h)
+    br = _block_result(M, hyps, residual, approximate, stats)
+    br._model = M
+    return br
 
 
 def _block_result(M, hyps, residual, approximate, stats, scorer='composite'):
@@ -1630,6 +1649,25 @@ def _block_rows(L2, res):
     for r, b in zip(ok.tolist(), b1[ok].tolist()):
         out.setdefault(b, []).append(r)
     return out
+
+
+def _greedy_seed(S_, root, U):
+    """One fast greedy DFS dive from `root` to depth `U`, picking the highest-bound child at
+    each depth, to initialize `best` with a genuine complete hypothesis score."""
+    cur = root
+    while cur.depth < U:
+        states, pend = S_.expand(cur)
+        best_c = states[0]
+        if pend:
+            pend.sort(key=lambda p: -p.bound)
+            for p in pend:
+                if p.bound <= best_c.bound:
+                    break
+                for c in S_.expand_code(cur, p.code):
+                    if c.bound > best_c.bound:
+                        best_c = c
+        cur = best_c
+    return cur
 
 
 def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEAM,
@@ -1678,12 +1716,13 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
              'deduplicated': 0, 'complete': 0, 'pruned_beam': 0}
     heap = [(-root.bound, 0, root)]
     counter = itertools.count(1)
+    completes = []
+    seed = _greedy_seed(S_, root, U) if (U > 0 and not math.isinf(stop)) else None
+    best = seed.score if seed is not None else -np.inf
     seen = [set() for _ in range(U + 1)]
     seen[0].add(root.key)
     S_.seen = seen
     expanded = [0] * (U + 1)
-    completes = []
-    best = -np.inf
     out_mass = []
     left = []                             # discarded partial states (for a fallback)
     approximate = False
@@ -1704,6 +1743,10 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
                     stats['deduplicated'] += 1
                     continue
                 seen[c.depth].add(c.key)
+                if c.bound < best - stop:
+                    out_mass.append(min(c.mass, c.bound))
+                    left.append(c)
+                    continue
                 heapq.heappush(heap, (-c.bound, next(counter), c))
             continue
         if st.depth == U:
@@ -1732,20 +1775,31 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
                 stats['deduplicated'] += 1
                 continue
             seen[c.depth].add(c.key)
+            if c.bound < best - stop:
+                out_mass.append(min(c.mass, c.bound))
+                left.append(c)
+                continue
             heapq.heappush(heap, (-c.bound, next(counter), c))
         for p in pend:
+            if p.bound < best - stop:
+                out_mass.append(min(p.mass, p.bound))
+                left.append(p)
+                continue
             heapq.heappush(heap, (-p.bound, next(counter), p))
     if stopped:
         out_mass.extend(min(s.mass, s.bound) for _, _, s in heap)
         left.extend(s for _, _, s in heap)
     if not completes:                     # complete the best state left with distant choices
-        st = max(left, key=lambda s: s.score) if left else root
-        if isinstance(st, _Pending):
-            st = st.parent
-        while st.depth < U:
-            st = S_.expand(st)[0][0]      # the implied or the distant child
-        completes.append(st)
-        approximate = True
+        if seed is not None:
+            completes.append(seed)
+        else:
+            st = max(left, key=lambda s: s.score) if left else root
+            if isinstance(st, _Pending):
+                st = st.parent
+            while st.depth < U:
+                st = S_.expand(st)[0][0]      # the implied or the distant child
+            completes.append(st)
+            approximate = True
     stats['complete'] = len(completes)
     stats['image_cut'] = S_.image_cut
     stats['deduplicated'] += S_.n_dup

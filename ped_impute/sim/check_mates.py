@@ -13,7 +13,14 @@ prepare   simulate a population (as `check_multiway.py`: age-matched mating, UK 
           data only).
 run       layer 3 (`multiway.infer_pedigrees`, the defaults, phase terms on) and the outputs
           under each variant: 'none' (no mates), 'link' (the listed-link term only, absence
-          off) and 'r0.6', 'r0.5', 'r0.4' (link and absence term at that recall).  Reports:
+          off) and 'r0.6', 'r0.5', 'r0.4' (link and absence term at that recall), and
+          'pattern' / 'pattern_sides' (link and the match-pattern absence term, with the UK
+          Biobank ratios of `mates.PATTERN_LOG_LR` or of the D_sides denominator).  The pattern
+          keys are simulated here (`simulate_keys`): everyone lives alone and visits on a day of
+          their own, except listed pairs (same home, area, center and day) and true current
+          mates who are not listed, who get a pattern drawn from the UK Biobank co-parent
+          shares among unlisted pairs (--pattern-counts, h2est 10_mate_patterns.py output).
+          Reports:
           * co-parent placement: for the pairs of people of one block that are co-parents in
             truth (parents of a cohort member or of an ancestor of one within the slot depth)
             or listed, the posterior of being co-parents, by group (listed / unlisted, true /
@@ -24,7 +31,10 @@ run       layer 3 (`multiway.infer_pedigrees`, the defaults, phase terms on) and
             listed pairs and true co-parent pairs) and coverage against all; calibration of p;
           * `mate_offspring`: mean p_both over listed pairs against the true rate;
           * kept-pedigree weights: blocks with several kept pedigrees, and how far each
-            variant moved the blocks' weights from 'none'.  --variants runs a subset.
+            variant moved the blocks' weights from 'none' (and the pattern variants from
+            'r0.6');
+          * placement by pattern (pattern variants): the co-parent posterior of true and false
+            co-parent pairs by their simulated match pattern.  --variants runs a subset.
           Writes `report.json`.
 
     python ped_impute/sim/check_mates.py prepare --out DIR [--n 30000] [--seed 1]
@@ -155,6 +165,50 @@ def stage_prepare(args):
 
 # ---- run -----------------------------------------------------------------------------------
 
+#: log LR per pattern with the D_sides denominator (h2est 10_mate_patterns.py, smoothed), a
+#: sensitivity variant of `mates.PATTERN_LOG_LR`
+PATTERN_LOG_LR_SIDES = {'listed': 4.32, 'same_day': 4.19, 'same_home': 2.50, 'same_cell': -1.91,
+                        'apart': -3.35}
+PATTERN_COUNTS = '/n/scratch/users/n/nur479/pedImpute_mates/patterns/pattern_lr.tsv'
+
+
+def simulate_keys(c, path, seed):
+    """Match-pattern keys of the cohort (module notes): {column: (n,) str} and the pattern
+    drawn for each true current-mate pair that is not listed."""
+    import csv
+    n = c['glob'].size
+    rng = np.random.default_rng(seed)
+    with open(path) as f:
+        rows = [r for r in csv.DictReader(f, delimiter='\t') if r['denominator'] == 'D_all']
+    pats = ['same_day', 'same_home', 'same_cell', 'apart']
+    w = np.array([float({r['pattern']: r['n_num'] for r in rows}[p]) for p in pats])
+    w = w / w.sum()
+    home = np.array(['h%d' % i for i in range(n)], dtype=object)
+    area = np.array(['a%d' % i for i in range(n)], dtype=object)
+    center = rng.integers(0, 22, n).astype(str).astype(object)
+    date = np.array(['d%d' % i for i in range(n)], dtype=object)
+
+    def join(a, b, pat):
+        if pat == 'apart':
+            return
+        home[b] = home[a]
+        if pat in ('same_day', 'same_home'):
+            area[b], center[b] = area[a], center[a]
+        if pat == 'same_day':
+            date[b] = date[a]
+    listed = {(min(a, b), max(a, b)) for a, b in c['listed_true'] + c['listed_false']}
+    drawn = {}
+    for a, b in c['true_mates']:
+        if (a, b) in listed:
+            continue
+        p = pats[int(rng.choice(len(pats), p=w))]
+        drawn[(a, b)] = p
+        join(a, b, p)
+    for a, b in sorted(listed):
+        join(a, b, 'same_day')
+    keys = {'mate_home': home, 'mate_area': area, 'mate_center': center, 'mate_date': date}
+    return {k: v.astype(str) for k, v in keys.items()}, drawn
+
 def true_coparents(c, rows):
     """{(row a, row b): 'sampled' | 'latent'} co-parent pairs of the cohort rows `rows` within the
     slot depth: parents of a row or of one of its ancestors up to DEPTH - 1 generations up."""
@@ -274,14 +328,27 @@ def stage_run(args):
     true_listed = {(min(a, b), max(a, b)) for a, b in c['listed_true']}
     variants = {'none': None, 'link': Mt.MateParams(absence=False),
                 'r0.6': Mt.MateParams(recall=0.6), 'r0.5': Mt.MateParams(recall=0.5),
-                'r0.4': Mt.MateParams(recall=0.4)}
+                'r0.4': Mt.MateParams(recall=0.4),
+                'pattern': Mt.MateParams(absence_model='pattern'),
+                'pattern_sides': Mt.MateParams(absence_model='pattern',
+                                               pattern_log_lr=dict(PATTERN_LOG_LR_SIDES))}
     if args.variants:
         variants = {k: variants[k] for k in args.variants.split(',')}
     out = {'info': c['info'], 'variants': {}}
+    keys, drawn = simulate_keys(c, args.pattern_counts, c['args']['seed'] + 11)
+    out['simulated_patterns_unlisted_true_mates'] = {
+        p: sum(v == p for v in drawn.values()) for p in ('same_day', 'same_home', 'same_cell',
+                                                        'apart')}
+    listable = np.asarray(inp.individuals['mate_listable'], dtype=bool)
     results = {}
     for name, prm in variants.items():
         t0 = time.time()
-        me = None if prm is None else Mt.MateEvidence.from_input(inp, prm)
+        if prm is None:
+            me = None
+        elif name.startswith('pattern'):
+            me = Mt.MateEvidence(ids, inp.mates, listable, prm, keys)
+        else:
+            me = Mt.MateEvidence.from_input(inp, prm)
         L3 = MW.infer_pedigrees(L2, res, mw, mates=me, dense_kw={'procs': args.procs})
         me_out = me if me is not None else Mt.MateEvidence.from_input(inp, Mt.MateParams())
         r = O.assemble(res, L2, L3, individuals=inp.individuals, mates=me_out)
@@ -313,6 +380,23 @@ def stage_run(args):
             q = min(max(p if truth else 1 - p, 1e-6), 1.0)
             s['sum_logscore'] += math.log(q)
             s['n_correct'] += int((p >= 0.5) == truth)
+        if name.startswith('pattern'):
+            bp = {}
+            for k in cand:
+                a, d = k
+                if blk[a] < 0 or blk[a] != blk[d]:
+                    continue
+                pat = 'listed' if k in listed else me.pattern(a, d)
+                ia, idd = ids[a], ids[d]
+                p = min(1.0, pc.get((min(ia, idd), max(ia, idd)), 0.0))
+                g = '%s_%s' % (pat, 'coparent_' + tco[k] if k in tco else 'not_coparent')
+                s = bp.setdefault(g, {'n': 0, 'sum_p': 0.0, 'n_correct': 0})
+                s['n'] += 1
+                s['sum_p'] += p
+                s['n_correct'] += int((p >= 0.5) == (k in tco))
+            for s in bp.values():
+                s['mean_p_coparent'] = s.pop('sum_p') / s['n']
+                s['accuracy'] = s.pop('n_correct') / s['n']
         for s in groups.values():
             s['mean_p_coparent'] = s.pop('sum_p') / s['n']
             s['mean_log_score'] = s.pop('sum_logscore') / s['n']
@@ -325,6 +409,10 @@ def stage_run(args):
                                  'mean_p_both_listed': float(mo['p_both'][sel].mean())
                                  if sel.any() else None}
         out['variants'][name]['weights'] = weight_change(r, results.get('none'))
+        if name.startswith('pattern'):
+            out['variants'][name]['placement_by_pattern'] = bp
+            if 'r0.6' in results:
+                out['variants'][name]['weights_vs_r0.6'] = weight_change(r, results['r0.6'])
         log('%s: %.0fs %s' % (name, time.time() - t0, json.dumps(groups)))
         log('%s weights: %s' % (name, json.dumps(out['variants'][name]['weights'])))
     # truth of mate_offspring: per (listed pair, offspring row) is it the child of both
@@ -386,7 +474,10 @@ def main(argv=None):
     p.add_argument('--out', required=True)
     p.add_argument('--procs', type=int, default=4)
     p.add_argument('--variants', default=None,
-                   help='comma-separated subset of none,link,r0.6,r0.5,r0.4 (default all)')
+                   help='comma-separated subset of none,link,r0.6,r0.5,r0.4,pattern,'
+                        'pattern_sides (default all)')
+    p.add_argument('--pattern-counts', default=PATTERN_COUNTS,
+                   help='h2est 10_mate_patterns.py pattern_lr.tsv (co-parent pattern counts)')
     p.add_argument('--save', action='store_true',
                    help='also pickle each variant\'s PedImputeResult (simulated data only)')
     a = ap.parse_args(argv)

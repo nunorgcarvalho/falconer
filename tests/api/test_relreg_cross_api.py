@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""falconer.relreg, second part: two or more traits (fit_cross), several kinds of relative pair
-(fit_by_kind, fit_cross_by_kind, pool), strata with several levels (by_stratum), moderated
-regression (moderated) and the utilities that go with them.
+"""falconer.relreg, second part: two or more traits (fit_cross), several relationship types
+(fit_by_reltype, fit_cross_by_reltype, pool), strata with several levels (by_stratum), moderated
+regression (gxe) and the utilities that go with them.
 
 Checks (simulated data only):
   * equivalence with the PI's round-2 extension package (not in this repository; see
     data/README_relreg_reference.md), one case per package function, on pairs with strata,
-    missing values and families shared across kinds.  Two layers (helpers in
+    missing values and families shared across relationship types.  Two layers (helpers in
     _relreg_reference.py): test_golden__<function> compares with the package's outputs stored in
     data/relreg_round2_golden.npz and always runs; test_live__<function> runs the package itself
     from $FALCONER_SIBREG_REF_ROUND2 and is skipped when that is unset.  Tolerance rtol 1e-10
@@ -15,7 +15,7 @@ Checks (simulated data only):
   * calibration over replicate simulations with segregating haplotypes: an unbiased genetic
     covariance with a jackknife SE close to the SD of the estimates (two traits in sibships),
     and the same for V_A pooled over siblings and first cousins of one extended family;
-  * consistency (fit_cross's diagonal is fit to the last bit, symmetric matrices, pooling one kind
+  * consistency (fit_cross's diagonal is fit to the last bit, symmetric matrices, pooling one reltype
     gives its fit), the result API, input errors.
 
     python3 tests/api/test_relreg_cross_api.py        (or: pytest tests/api)
@@ -65,8 +65,8 @@ def data():
     return _DATA['eq']
 
 
-def _degree(kind):
-    return np.array([k if k is None else str(k).partition(',')[0] for k in kind], dtype=object)
+def _degree(reltype):
+    return np.array([k if k is None else str(k).partition(',')[0] for k in reltype], dtype=object)
 
 
 def simulate_pairs(rng, pi, var_g, var_c=None, var_e=None):
@@ -97,12 +97,12 @@ def _sharing(rng, mean, sd, size, low=0.01, high=0.9):
     return np.clip(mean + sd * rng.standard_normal(size), low, high)
 
 
-def kinds_data():
+def reltypes_data():
     """Pairs of three degrees (full siblings, second and third degree), the latter two split
-    by age gap into kinds; family labels shared across kinds; two strata; two traits with a
+    by age gap into relationship types; family labels shared across them; two strata; two traits with a
     genetic covariance and a few missing values; an age moderator."""
-    if 'kinds' in _DATA:
-        return _DATA['kinds']
+    if 'reltypes' in _DATA:
+        return _DATA['reltypes']
     rng = np.random.default_rng(31)
     #            degree            pairs  E[pi]  sd(pi)  shared env. of trait y
     degrees = (('full siblings', 3000, 0.5, 0.037, 0.2),
@@ -116,18 +116,18 @@ def kinds_data():
     deg, pi, c = np.array(deg, dtype=object), np.concatenate(pi), np.concatenate(c)
     n = len(pi)
     far = np.abs(9 * rng.standard_normal(n)) >= 10
-    kind = np.array([d if d == 'full siblings' else d + (', far in age' if f else ', near in age')
-                     for d, f in zip(deg, far)], dtype=object)
+    reltype = np.array([d if d == 'full siblings' else d + (', far in age' if f else ', near in age')
+                        for d, f in zip(deg, far)], dtype=object)
     var_c = np.zeros((n, 2, 2))
     var_c[:, 0, 0] = c
     y1, y2 = simulate_pairs(rng, pi, [[0.5, 0.25], [0.25, 0.5]], var_c,
                             np.stack([np.diag([0.5, 0.5])] * n) - var_c)
     y1[rng.random(n) < 0.03, 0] = np.nan
     y2[rng.random(n) < 0.03, 1] = np.nan
-    _DATA['kinds'] = dict(pi=pi, y1=y1[:, 0], y2=y2[:, 0], z1=y1[:, 1], z2=y2[:, 1], fam=rng.integers(0, 6000, n),
-                          kind=kind, degree=_degree(kind), grp=np.where(rng.random(n) < 0.5, 'A', 'B').astype(object),
-                          mods={'age': rng.uniform(4.0, 7.0, n)})
-    return _DATA['kinds']
+    _DATA['reltypes'] = dict(pi=pi, y1=y1[:, 0], y2=y2[:, 0], z1=y1[:, 1], z2=y2[:, 1], fam=rng.integers(0, 6000, n),
+                             reltype=reltype, degree=_degree(reltype), grp=np.where(rng.random(n) < 0.5, 'A', 'B').astype(object),
+                             mods={'age': rng.uniform(4.0, 7.0, n)})
+    return _DATA['reltypes']
 
 
 def _cross():
@@ -320,25 +320,25 @@ def ref_connected_families(P):
     return {'case%d' % k: P.U.connected_families(a, b) for k, (a, b) in enumerate(_ids())}
 
 
-def _by_kind():
+def _by_reltype():
     if 'bk' not in _DATA:
-        k = kinds_data()
-        _DATA['bk'] = relreg.fit_by_kind(k['pi'], k['y1'], k['y2'], k['kind'], groups=k['degree'], reference='full siblings',
+        k = reltypes_data()
+        _DATA['bk'] = relreg.fit_by_reltype(k['pi'], k['y1'], k['y2'], k['reltype'], groups=k['degree'], reference='full siblings',
                                          family=k['fam'], strata=k['grp'])
     return _DATA['bk']
 
 
 def ours_pooled_regression():
-    res = _by_kind()
+    res = _by_reltype()
     s = res.set_index('all')
     e, se, lo = res.estimate['var_a'][s][0], res.se['var_a'][s][0], res.loo['var_a'][s][0]
-    return {'value': [e[3], se[3], res.n_kinds['var_a'][s][0, 3], res.n_pairs[s][0], e[1], se[1], e[0], se[0]],
+    return {'value': [e[3], se[3], res.n_reltypes['var_a'][s][0, 3], res.n_pairs[s][0], e[1], se[1], e[0], se[0]],
             'loo': lo[3], 'loo_sums': lo[1], 'loo_differences': lo[0]}
 
 
 def ref_pooled_regression(P):
-    k = kinds_data()
-    r = P.RR.pooled_regression(k['pi'], k['y1'], k['y2'], k['fam'], k['kind'], group=k['grp'])
+    k = reltypes_data()
+    r = P.RR.pooled_regression(k['pi'], k['y1'], k['y2'], k['fam'], k['reltype'], group=k['grp'])
     return {'value': [r['h2'], r['se'], r['n_kinds'], r['n_pairs'], r['h2_sums'], r['se_sums'], r['h2_differences'],
                       r['se_differences']], 'loo': r['loo'], 'loo_sums': r['loo_sums'], 'loo_differences': r['loo_differences']}
 
@@ -347,12 +347,12 @@ _DEGREES = ('full siblings', 'second degree', 'third degree')
 
 
 def ours_by_degree():
-    res = _by_kind()
+    res = _by_reltype()
     out = {}
     for name in _DEGREES + ('all',):
         s = res.set_index(name)
         out[name] = [res.estimate['var_a'][s][0, 3], res.se['var_a'][s][0, 3], res.estimate['var_a'][s][0, 0],
-                     res.estimate['var_a'][s][0, 1], res.n_pairs[s][0], res.n_kinds['var_a'][s][0, 3]]
+                     res.estimate['var_a'][s][0, 1], res.n_pairs[s][0], res.n_reltypes['var_a'][s][0, 3]]
         out[name + '_loo'] = res.loo['var_a'][s][0, 3]
     for name in _DEGREES[1:]:              # the package reports reference minus set
         s = res.set_index(name)
@@ -362,8 +362,8 @@ def ours_by_degree():
 
 
 def ref_by_degree(P):
-    k = kinds_data()
-    table, loo = P.U.by_degree(k['pi'], k['y1'], k['y2'], k['fam'], k['kind'], group=k['grp'])
+    k = reltypes_data()
+    table, loo = P.U.by_degree(k['pi'], k['y1'], k['y2'], k['fam'], k['reltype'], group=k['grp'])
     rows = table.set_index('row')
     out = {}
     for name in _DEGREES + ('all',):
@@ -379,24 +379,24 @@ def ref_by_degree(P):
 
 
 def ours_pooled_cross_regression():
-    k = kinds_data()
+    k = reltypes_data()
     Y1, Y2 = np.column_stack([k['y1'], k['z1']]), np.column_stack([k['y2'], k['z2']])
-    res = relreg.fit_cross_by_kind(k['pi'], Y1, Y2, k['kind'], family=k['fam'], strata=k['grp'])
+    res = relreg.fit_cross_by_reltype(k['pi'], Y1, Y2, k['reltype'], family=k['fam'], strata=k['grp'])
     plain = relreg.fit_cross(k['pi'], Y1, Y2, family=k['fam'])
     s = res.set_index('all')
-    return {'value': [res.estimate['cov_a'][s][0, 1, 3], res.se['cov_a'][s][0, 1, 3], res.n_kinds['cov_a'][s][0, 1, 3],
+    return {'value': [res.estimate['cov_a'][s][0, 1, 3], res.se['cov_a'][s][0, 1, 3], res.n_reltypes['cov_a'][s][0, 1, 3],
                       plain.r_p[0, 1]], 'loo': res.loo['cov_a'][s][0, 1, 3]}
 
 
 def ref_pooled_cross_regression(P):
-    k = kinds_data()
-    r = P.RR.pooled_cross_regression(k['pi'], k['y1'], k['y2'], k['z1'], k['z2'], k['fam'], k['kind'], group=k['grp'])
+    k = reltypes_data()
+    r = P.RR.pooled_cross_regression(k['pi'], k['y1'], k['y2'], k['z1'], k['z2'], k['fam'], k['reltype'], group=k['grp'])
     return {'value': [r['g'], r['se'], r['n_kinds'], r['r_within']], 'loo': r['loo']}
 
 
 def ours_moderated_regression():
     d = data()
-    m = relreg.moderated(d['pi'], d['y1'], d['y2'], d['mods'], family=d['fam'], strata=d['anc'], traits=d['names'],
+    m = relreg.gxe(d['pi'], d['y1'], d['y2'], d['mods'], family=d['fam'], strata=d['anc'], traits=d['names'],
                          min_pairs=200)
     out = {}
     for t in range(3):
@@ -427,11 +427,11 @@ def ref_moderated_regression(P):
 
 
 def ours_moderated_by_kind():
-    k = kinds_data()
+    k = reltypes_data()
     fits = {}
     for kd in ('full siblings', 'second degree', 'third degree'):
         m = k['degree'] == kd
-        fits[kd] = relreg.moderated(k['pi'][m], k['y1'][m], k['y2'][m], {'age': k['mods']['age'][m]}, family=k['fam'][m],
+        fits[kd] = relreg.gxe(k['pi'][m], k['y1'][m], k['y2'][m], {'age': k['mods']['age'][m]}, family=k['fam'][m],
                                     strata=k['grp'][m])
     res = relreg.pool(fits)
     out = {}
@@ -446,7 +446,7 @@ def ours_moderated_by_kind():
 
 
 def ref_moderated_by_kind(P):
-    k = kinds_data()
+    k = reltypes_data()
     table, comb = P.U.moderated_by_kind(k['pi'], k['y1'], k['y2'], k['fam'], k['degree'], k['mods'], group=k['grp'])
     out = {}
     for _, row in table.iterrows():
@@ -637,11 +637,11 @@ def test_pool_one_kind_is_its_fit():
     for s in range(2):
         assert np.array_equal(res.estimate['var_a'][s], f.var_a, equal_nan=True)
         assert np.allclose(res.se['var_a'][s], f.var_a_se, rtol=1e-12)
-    bk = relreg.fit_by_kind(d['pi'], d['y1'], d['y2'], np.full(len(d['pi']), 'siblings', dtype=object), family=d['fam'],
+    bk = relreg.fit_by_reltype(d['pi'], d['y1'], d['y2'], np.full(len(d['pi']), 'siblings', dtype=object), family=d['fam'],
                             strata=d['anc'], traits=d['names'])
     assert np.array_equal(bk.fits['siblings'].var_a, f.var_a, equal_nan=True)
     assert np.allclose(bk.difference['var_a'], 0.0) and np.allclose(bk.difference_se['var_a'], 0.0)
-    # kinds on blocks that do not line up are refused
+    # reltypes on blocks that do not line up are refused
     g = relreg.fit(d['pi'], d['y1'], d['y2'], family=d['fam'], n_blocks=50, traits=d['names'])
     for bad, what in (({'a': f, 'b': g}, 'blocks'), ({'a': f, 'b': _cross()}, 'one type')):
         try:
@@ -652,11 +652,11 @@ def test_pool_one_kind_is_its_fit():
             raise AssertionError('accepted: ' + what)
 
 
-def test_by_kind_api():
-    res = _by_kind()
-    k = kinds_data()
+def test_by_reltype_api():
+    res = _by_reltype()
+    k = reltypes_data()
     assert res.reference == 'full siblings' and res.sets[-1] == 'all'
-    assert set(res.set_kinds['third degree']) == {'third degree, near in age', 'third degree, far in age'}
+    assert set(res.set_reltypes['third degree']) == {'third degree, near in age', 'third degree, far in age'}
     w = res.weights['var_a'][res.set_index('all')][:, 0, 3]
     assert np.isclose(w.sum(), 1.0) and (w >= 0).all()
     names = [e.name for e in res.table()]
@@ -665,8 +665,8 @@ def test_by_kind_api():
     fr = res.frame('var_a')
     assert {'set', 'estimate', 'se', 'difference', 'z_difference'} <= set(fr.columns)
     json.dumps(res.to_dict())
-    # standardize scales once on all pairs: every kind's fit shares one scale
-    st = relreg.fit_by_kind(k['pi'], k['y1'], k['y2'], k['kind'], family=k['fam'], standardize=True)
+    # standardize scales once on all pairs: every reltype's fit shares one scale
+    st = relreg.fit_by_reltype(k['pi'], k['y1'], k['y2'], k['reltype'], family=k['fam'], standardize=True)
     scales = {float(f.scale[0]) for f in st.fits.values()}
     assert len(scales) == 1 and all(f.standardize for f in st.fits.values())
 
@@ -694,9 +694,9 @@ def test_by_stratum_levels():
         raise AssertionError('class_summary accepted three levels')
 
 
-def test_moderated_api():
+def test_gxe_api():
     d = data()
-    m = relreg.moderated(d['pi'], d['y1'], d['y2'], d['mods'], family=d['fam'], traits=d['names'], min_pairs=200)
+    m = relreg.gxe(d['pi'], d['y1'], d['y2'], d['mods'], family=d['fam'], traits=d['names'], min_pairs=200)
     assert np.allclose(m.var_a[:, 2], (m.var_a[:, 0] + m.var_a[:, 1]) / 2, rtol=1e-10)
     assert np.allclose(m.trend[..., 2], (m.trend[..., 0] + m.trend[..., 1]) / 2, rtol=1e-10, atol=1e-14)
     assert m.terms == ['age', 'gap', 'sharing', 'sharing x age', 'sharing x gap'] and m.coef.shape == (3, 3, 5)
@@ -704,11 +704,11 @@ def test_moderated_api():
     assert m.get('trend', 'age', 'bmi').estimate == m.trend[1, 0, 3]
     assert 'coef[sq_sum:sharing x gap](income)' in [e.name for e in m.table()]
     json.dumps(m.to_dict())
-    one = relreg.moderated(d['pi'], d['y1'][:, 0], d['y2'][:, 0], {'age': d['mods']['age']}, family=d['fam'])
+    one = relreg.gxe(d['pi'], d['y1'][:, 0], d['y2'][:, 0], {'age': d['mods']['age']}, family=d['fam'])
     assert one.get('var_a').estimate == one.var_a[0, 3]
     for bad, what in ((dict(moderators={}), 'non-empty'), (dict(moderators={'a': np.ones(5)}), 'one value per pair')):
         try:
-            relreg.moderated(d['pi'], d['y1'], d['y2'], bad['moderators'], family=d['fam'])
+            relreg.gxe(d['pi'], d['y1'], d['y2'], bad['moderators'], family=d['fam'])
         except ValueError as e:
             assert what in str(e), str(e)
         else:
@@ -818,7 +818,7 @@ def test_check_extension_planted_truth():
     g1, g2 = simulate_pairs(rng, pi, [[1.0]])
     env = sqrt(0.1) * rng.standard_normal(n)
     y = [np.sqrt(va) * g[:, 0] + env + np.sqrt(0.9 - va) * rng.standard_normal(n) for g in (g1, g2)]
-    m = relreg.moderated(pi, y[0], y[1], {'age (decades)': age, 'age gap (decades)': gap}, family=fam)
+    m = relreg.gxe(pi, y[0], y[1], {'age (decades)': age, 'age gap (decades)': gap}, family=fam)
     t, tse = m.trend[0, 0, 3], m.trend_se[0, 0, 3]
     assert abs(m.var_a[0, 3] - 0.5) < 4 * m.var_a_se[0, 3] and abs(t - 0.15) < 4 * tse and t > 2 * tse
     decade = np.select([age < 5, age < 6], ['40s', '50s'], '60s').astype(object)
@@ -857,12 +857,12 @@ def test_check_extension_planted_truth():
     fam = np.arange(n)
     gap = np.abs(9 * rng.standard_normal(n))
     band = np.select([gap < 10, gap < 20], ['under 10 years apart', '10 to 19 years apart'], '20 or more years apart')
-    kind = np.where(degree == 'full siblings', degree, degree + ', ' + band.astype(object))
+    reltype = np.where(degree == 'full siblings', degree, degree + ', ' + band.astype(object))
     g1, g2 = simulate_pairs(rng, pi, [[1.0]])
     env = rng.standard_normal(n)
     noise = rng.standard_normal((2, n))
     y = [sqrt(0.5) * g[:, 0] + np.sqrt(cvar) * env + np.sqrt(0.5 - cvar) * noise[i] for i, g in enumerate((g1, g2))]
-    res = relreg.fit_by_kind(pi, y[0], y[1], kind, groups=degree, reference='full siblings', family=fam)
+    res = relreg.fit_by_reltype(pi, y[0], y[1], reltype, groups=degree, reference='full siblings', family=fam)
     for name in list(plan) + ['all']:
         k_ = res.set_index(name)
         assert abs(res.estimate['var_a'][k_][0, 3] - 0.5) < 4 * res.se['var_a'][k_][0, 3], name
@@ -879,7 +879,7 @@ def test_check_extension_planted_truth():
     per_degree = {}
     for name in plan:
         sel = degree == name
-        per_degree[name] = relreg.moderated(pi[sel], ya[0][sel], ya[1][sel], {'age (decades)': age[sel]}, family=fam[sel])
+        per_degree[name] = relreg.gxe(pi[sel], ya[0][sel], ya[1][sel], {'age (decades)': age[sel]}, family=fam[sel])
     comb = relreg.pool(per_degree)
     k_ = comb.set_index('all')
     t, tse = comb.estimate['trend'][k_][0, 0, 3], comb.se['trend'][k_][0, 0, 3]
@@ -940,17 +940,17 @@ def test_calibration_two_traits():
     assert np.all(np.abs(ratio - 1) < 0.2), ratio
 
 
-def test_calibration_pooled_kinds():
+def test_calibration_pooled_reltypes():
     """Siblings and first cousins of 2,000 extended families (the cousin pairs share families
-    with the sibling pairs), fitted per kind and pooled: over 150 replicates V_A pooled over both
-    kinds is unbiased, its jackknife SE about the SD, and the sibling-minus-cousin difference
+    with the sibling pairs), fitted per reltype and pooled: over 150 replicates V_A pooled over both
+    reltypes is unbiased, its jackknife SE about the SD, and the sibling-minus-cousin difference
     has a calibrated SE too (it is not a sum of independent variances)."""
     rng = np.random.default_rng(303)
     R = 150
     pooled, pse, diff, dse = [], [], [], []
     for _ in range(R):
         d = base.cousins(rng, 2000, var_a=0.4)
-        res = relreg.fit_by_kind(d['pi'], d['y1'][:, 0], d['y2'][:, 0], d['rel'], family=d['family'],
+        res = relreg.fit_by_reltype(d['pi'], d['y1'][:, 0], d['y2'][:, 0], d['rel'], family=d['family'],
                                  reference='full_sibling')
         a, c = res.set_index('all'), res.set_index('first_cousin')
         pooled.append(res.estimate['var_a'][a][0, 3])

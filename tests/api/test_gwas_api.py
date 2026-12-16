@@ -195,23 +195,102 @@ def test_kernel_and_numpy_agree():
 
 
 def test_traits_share_the_pass():
-    """Each column of Y alone gives the same as all together; rows with a missing value in any
-    phenotype or covariate are dropped."""
+    """Each column of Y alone gives the same as all together: default per-trait missingness
+    keeps each trait's own sample in one pass, and sample='common' restricts to complete cases."""
     d = data()
     G, Y, C = d['G'], d['Y'].copy(), d['C'].copy()
     rows = np.flatnonzero(np.isfinite(Y[:, 0]))
     Y[rows[5], 1] = np.nan
     C[rows[6], 0] = np.nan
+
+    # Default: exact 1-pass per-trait missingness
     r = gwas.assoc(G, Y, C, traits=['a', 'b'])
-    assert r.n == len(rows) - 2 and 'have every phenotype and covariate observed' in r.messages[0]
+    assert r.n == len(rows) - 1
+    assert list(r.n_trait) == [len(rows) - 1, len(rows) - 2]
+    for t in range(2):
+        s = gwas.assoc(G, Y[:, [t]], C)
+        close(r.beta[:, t], s.beta[:, 0], 'per-trait %d beta' % t)
+        close(r.se[:, t], s.se[:, 0], 'per-trait %d se' % t)
+        close(r.p[:, t], s.p[:, 0], 'per-trait %d p' % t, rtol=1e-7, atol=1e-300)
+        close(r.freq_trait[:, t], s.freq, 'per-trait %d freq' % t)
+        close(r.n_obs_trait[:, t], s.n_obs, 'per-trait %d n_obs' % t)
+
+    # Legacy complete-case intersection via sample='common'
+    rc = gwas.assoc(G, Y, C, traits=['a', 'b'], sample='common')
+    assert rc.n == len(rows) - 2 and 'have every phenotype and covariate observed' in rc.messages[0]
     for t in range(2):
         Yt = Y[:, [t]].copy()
-        Yt[rows[5 if t == 0 else 6]] = np.nan
-        Yt[rows[6]] = np.nan
         Yt[rows[5]] = np.nan
+        Yt[rows[6]] = np.nan
         s = gwas.assoc(G, Yt, C)
-        close(r.beta[:, t], s.beta[:, 0], 'trait %d alone' % t)
-        close(r.se[:, t], s.se[:, 0], 'trait %d alone, se' % t)
+        close(rc.beta[:, t], s.beta[:, 0], 'common trait %d alone' % t)
+        close(rc.se[:, t], s.se[:, 0], 'common trait %d alone, se' % t)
+
+
+def test_per_trait_missingness_all_designs_and_backends():
+    """Exact 1-pass per-trait missingness matches separate single-trait fits for population,
+    sib_difference, and trio across both C kernel and NumPy fallback, including sparse (<25%)
+    and heavy (>40%) missingness and covariate rank drops."""
+    d = data()
+    G, C = d['G'], d['C'].copy()
+    bed = geno.Bed.from_dosage(G)
+    rows = np.flatnonzero(np.isfinite(d['Y'][:, 0]))
+    rng = np.random.default_rng(77)
+    n_all = G.shape[0]
+    Y = np.full((n_all, 4), np.nan)
+    Y[rows] = rng.standard_normal((len(rows), 4))
+    # Trait 0: complete on rows; Trait 1: 5% missing; Trait 2: same mask as 1; Trait 3: 45% missing
+    m1 = rng.random(len(rows)) < 0.05
+    m3 = rng.random(len(rows)) < 0.45
+    Y[rows[m1], 1] = np.nan
+    Y[rows[m1], 2] = np.nan
+    Y[rows[m3], 3] = np.nan
+    # Make a covariate constant on trait 3's observed subset (tests rank-drop handling)
+    C_extra = np.column_stack([C, np.where(np.isfinite(Y[:, 3]), 1.0, rng.standard_normal(n_all))])
+
+    designs = [
+        dict(design='population'),
+        dict(design='sib_difference', family=d['family']),
+        dict(design='trio', mother=d['mother'], father=d['father']),
+    ]
+    orig_lib = gwas._lib
+    for kw in designs:
+        r_bed = gwas.assoc(bed, Y, C_extra, n_threads=2, block_snps=11, **kw)
+        r_dense = gwas.assoc(G, Y, C_extra, block_snps=11, **kw)
+        gwas._lib = lambda: None
+        try:
+            r_nok = gwas.assoc(bed, Y, C_extra, block_snps=11, **kw)
+        finally:
+            gwas._lib = orig_lib
+        if orig_lib() is not None:
+            assert r_bed.diagnostics['kernel'] and not r_nok.diagnostics['kernel']
+        else:
+            assert not r_bed.diagnostics['kernel'] and not r_nok.diagnostics['kernel']
+        for t in range(4):
+            ref = gwas.assoc(bed, Y[:, [t]], C_extra, **kw)
+            for label, got in (('bed', r_bed), ('dense', r_dense), ('no_kernel', r_nok)):
+                close(got.beta[:, t], ref.beta[:, 0], '%s %s t=%d beta' % (kw['design'], label, t), rtol=1e-9, atol=1e-11)
+                close(got.se[:, t], ref.se[:, 0], '%s %s t=%d se' % (kw['design'], label, t), rtol=1e-9, atol=1e-11)
+                close(got.p[:, t], ref.p[:, 0], '%s %s t=%d p' % (kw['design'], label, t), rtol=1e-7, atol=1e-300)
+                assert got.n_trait[t] == ref.n and got.df_trait[t] == ref.df
+                if kw['design'] == 'trio':
+                    close(got.beta_parental[:, t], ref.beta_parental[:, 0], '%s %s t=%d bpar' % (kw['design'], label, t), rtol=1e-9, atol=1e-11)
+                    close(got.se_parental[:, t], ref.se_parental[:, 0], '%s %s t=%d separ' % (kw['design'], label, t), rtol=1e-9, atol=1e-11)
+                    close(got.cov[:, t], ref.cov[:, 0], '%s %s t=%d cov' % (kw['design'], label, t), rtol=1e-9, atol=1e-11)
+
+
+def test_student_t_pvalues_exact():
+    """Parallel C Student-t p-values match scipy.stats.t.sf across small/large df and extreme tails."""
+    lib = gwas._lib()
+    if lib is None:
+        return
+    t_vals = np.array([0.0, 1e-12, 0.1, 1.0, 1.7, 1.75, 2.0, 5.0, 10.0, 20.0, 35.0, -3.5, np.nan, np.inf, -np.inf])
+    dfs = [1.0, 2.0, 5.0, 30.0, 99.0, 100.0, 1000.0, 50000.0, 400000.0]
+    t_mat = np.tile(t_vals[:, None], (1, len(dfs)))
+    _, p_got = gwas._tp_values(t_mat, np.ones_like(t_mat), np.array(dfs), lib, 2)
+    for j, df in enumerate(dfs):
+        ref = 2.0 * stats.t.sf(np.abs(t_vals), df)
+        close(p_got[:, j], ref, 'tpval df=%g' % df, rtol=1e-10, atol=1e-300)
 
 
 def test_dense_dosages_and_threads():

@@ -69,12 +69,17 @@ def test_products_against_dense():
             for g in (bed, (bed.packed, n), G.astype(np.float64)):
                 Z = pca.Standardized(g, individuals=rows, n_threads=2)
                 assert Z.kernel == (not isinstance(g, np.ndarray))
+                assert Z.pt is None
                 assert Z.m_poly == mp and np.isclose(Z.trace, np.sum(Zr ** 2) / mp)
                 for l in (1, 7, 16, 21):
                     U, V = rng.standard_normal((Z.n, l)), rng.standard_normal((m, l))
                     assert np.allclose(Z.rmatvec(U), Zr.T @ U, atol=1e-10)
                     assert np.allclose(Z.matvec(V), Zr @ V, atol=1e-10)
+                    zzt, w_out = Z.z_zt_v(U, scale=1.0 / mp, return_zt_v=True)
+                    assert np.allclose(w_out, Zr.T @ U, atol=1e-10)
+                    assert np.allclose(zzt, (Zr @ (Zr.T @ U)) / mp, atol=1e-9)
                 assert np.allclose(Z.matvec(V[:, 0]), Zr @ V[:, 0], atol=1e-10)
+                assert np.allclose(Z.z_zt_v(U[:, 0]), Zr @ (Zr.T @ U[:, 0]), atol=1e-9)
                 assert np.allclose(np.tril(Z.gram('n')), np.tril(Zr @ Zr.T), atol=1e-9)
                 if Z.kernel:
                     assert np.allclose(np.tril(Z.gram('m')), np.tril(Zr.T @ Zr), atol=1e-9)
@@ -219,6 +224,34 @@ def test_views_and_errors():
         pass
     else:
         raise AssertionError('no error without polymorphic SNPs')
+
+
+def test_fsg_pca_gtu_fused_missing():
+    """Direct test of _pca.c fsg_pca_gtu fused missing-call accumulation (no 2x rescan)."""
+    lib = pca._lib()
+    if lib is None:
+        return
+    from falconer import build
+    rng = np.random.default_rng(19)
+    n, m = 95, 130
+    G = rng.binomial(2, rng.uniform(0.1, 0.9, m), (n, m)).astype(np.int8)
+    G[rng.random((n, m)) < 0.08] = -1
+    bed = geno.Bed.from_dosage(G)
+    bps = bed.packed.shape[1]
+    for l in (8, 16, 24):
+        U = np.zeros((4 * bps, l), dtype=np.float64)
+        Um = np.zeros((4 * bps, l), dtype=np.float64)
+        U[:n] = rng.standard_normal((n, l))
+        Um[:n] = rng.standard_normal((n, l))
+        nmiss = np.ascontiguousarray((G < 0).sum(axis=0), dtype=np.int64)
+        out_G = np.empty((m, l), dtype=np.float64)
+        out_M = np.empty((m, l), dtype=np.float64)
+        lib.fsg_pca_gtu(build.ptr(bed.packed), bps, m, build.ptr(U), build.ptr(Um), l,
+                        build.ptr(nmiss), build.ptr(out_G), build.ptr(out_M), 2)
+        D_ref = np.where(G >= 0, G.astype(np.float64), 0.0)
+        M_ref = (G < 0).astype(np.float64)
+        assert np.allclose(out_G, D_ref.T @ U[:n], atol=1e-10)
+        assert np.allclose(out_M, M_ref.T @ Um[:n], atol=1e-10)
 
 
 if __name__ == '__main__':

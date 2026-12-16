@@ -85,7 +85,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import build
+from . import bedops, build
 from .results import Result
 from .threads import available_cpus, blas_threads
 
@@ -181,23 +181,20 @@ class Standardized(object):
         if self.n == 0:
             raise ValueError('no individuals to analyse')
         self.lib = _lib() if self.packed is not None else None
-        self.kernel = self.lib is not None
+        self.kernel = (self.lib is not None) and bedops.available()
         self._dup = self.rows is not None and len(np.unique(self.rows)) < len(self.rows)
         self._block = int(block_snps) if block_snps else \
             int(min(8192, max(16, _BLOCK_BYTES // (8 * self.n))))
         self._stats()
         self.pt = None
         if self.kernel:
-            self._transpose()
+            self._build_tab()
 
     # ---- per-SNP statistics ----
     def _stats(self):
         m = self.m
         if self.packed is not None and self.kernel:
-            cnt = np.empty((m, 4), dtype=np.int64)
-            idx = self.rows
-            self.lib.fsg_pca_counts(build.ptr(self.packed), self.bps, m, self.n_all, build.ptr(idx),
-                                    0 if idx is None else len(idx), build.ptr(cnt), self.n_threads)
+            cnt = bedops.counts(self.packed, self.n_all, rows=self.rows, n_threads=self.n_threads)
             nobs = cnt[:, 0] + cnt[:, 2] + cnt[:, 3]
             s = (2 * cnt[:, 0] + cnt[:, 2]).astype(np.float64)
             ss = (4 * cnt[:, 0] + cnt[:, 2]).astype(np.float64)
@@ -236,29 +233,23 @@ class Standardized(object):
             g[~(g >= 0)] = np.nan
         return g if self.rows is None else g[self.rows]
 
-    def _transpose(self):
-        self.bpt = (self.m + 3) // 4
-        self.pt = np.empty((self.n, self.bpt), dtype=np.uint8)
-        self.lib.fsg_pca_transpose(build.ptr(self.packed), self.bps, self.m, build.ptr(self.rows), self.n,
-                                   build.ptr(self.pt), self.bpt, self.n_threads)
-        cnt = np.empty((self.n, 4), dtype=np.int64)
-        self.lib.fsg_pca_counts(build.ptr(self.pt), self.bpt, self.n, self.m, None, 0, build.ptr(cnt),
-                                self.n_threads)
-        self.n_miss_ind = np.ascontiguousarray(cnt[:, 1])
-        # value of each code at each SNP, for decoding: (x - 2p) inv, missing 0
-        tab = np.empty((self.m, 4))
-        for c, x in enumerate((2.0, np.nan, 1.0, 0.0)):
-            tab[:, c] = 0.0 if c == 1 else (x - self.mu) * self.inv
+    def _build_tab(self):
+        """Per-SNP 4-entry standardized code LUT: (x - 2p) * inv, missing (code 1) -> 0.
+        No individual-major transpose (`self.pt`) is allocated."""
+        tab = np.empty((self.m, 4), dtype=np.float64)
+        tab[:, 0] = (2.0 - self.mu) * self.inv
+        tab[:, 1] = 0.0
+        tab[:, 2] = (1.0 - self.mu) * self.inv
+        tab[:, 3] = -self.mu * self.inv
         self.tab = np.ascontiguousarray(tab)
 
     # ---- decoded blocks ----
     def block(self, lo, hi, n_threads=None):
         """(n, hi-lo) standardized columns lo..hi-1 (rows: the individuals used)."""
         if self.kernel:
-            X = np.empty((self.n, hi - lo))
-            self.lib.fsg_pca_decode(build.ptr(self.pt), self.bpt, 0, self.n, lo, hi - lo, build.ptr(self.tab),
-                                    build.ptr(X), self.n_threads if n_threads is None else n_threads)
-            return X
+            nt = self.n_threads if n_threads is None else int(n_threads)
+            return bedops.decode(self.packed, self.n_all, rows=self.rows, col0=lo, p=hi - lo,
+                                 lut=self.tab[lo:hi], order='ind', n_threads=nt)
         g = self._raw(lo, hi)
         g -= self.mu[lo:hi]
         g *= self.inv[lo:hi]
@@ -267,66 +258,64 @@ class Standardized(object):
 
     def _rows_block(self, lo, hi):
         """(hi-lo, m) standardized rows lo..hi-1 of the individuals used (kernel only)."""
-        X = np.empty((hi - lo, self.m))
-        self.lib.fsg_pca_decode(build.ptr(self.pt), self.bpt, lo, hi - lo, 0, self.m, build.ptr(self.tab),
-                                build.ptr(X), 1)
-        return X
+        rows_blk = np.arange(lo, hi, dtype=np.int64) if self.rows is None else self.rows[lo:hi]
+        return bedops.decode(self.packed, self.n_all, rows=rows_blk, col0=0, p=self.m,
+                             lut=self.tab, order='ind', n_threads=1)
 
     # ---- products ----
-    def _gtu(self, packed, bps, nrows, U, Um, nmiss):
-        l = U.shape[1]
-        G = np.empty((nrows, l))
-        M = np.empty((nrows, l)) if Um is not None else None
-        self.lib.fsg_pca_gtu(build.ptr(packed), bps, nrows, build.ptr(U), build.ptr(Um), l,
-                             build.ptr(nmiss), build.ptr(G), build.ptr(M), self.n_threads)
-        return G, M
-
     def rmatvec(self, U):
         """Z'U: (m,) or (m, l) for U (n,) or (n, l)."""
         U = np.asarray(U, dtype=np.float64)
         vec = U.ndim == 1
-        U = U.reshape(self.n, -1)
-        l = U.shape[1]
+        U2 = U[:, None] if vec else U.reshape(self.n, -1)
         if not self.kernel:
-            out = np.empty((self.m, l))
+            out = np.empty((self.m, U2.shape[1]))
             for lo in range(0, self.m, self._block):
                 hi = min(self.m, lo + self._block)
-                out[lo:hi] = self.block(lo, hi).T @ U
+                out[lo:hi] = self.block(lo, hi).T @ U2
             return out[:, 0] if vec else out
-        lp = _pad8(l)
-        Uf = np.zeros((4 * self.bps, lp))
-        if self.rows is None:
-            Uf[:self.n, :l] = U
-        elif self._dup:
-            np.add.at(Uf, (self.rows, slice(0, l)), U)
-        else:
-            Uf[self.rows, :l] = U
-        G, M = self._gtu(self.packed, self.bps, self.m, Uf, Uf, self.n_miss)
-        T = Uf.sum(axis=0)
-        out = self.inv[:, None] * (G - self.mu[:, None] * (T[None, :] - M))
-        out = np.ascontiguousarray(out[:, :l])
+        out = bedops.zt_v(self.packed, self.n_all, U2, rows=self.rows, lut=self.tab,
+                          n_threads=self.n_threads)
         return out[:, 0] if vec else out
 
     def matvec(self, V):
         """Z V: (n,) or (n, l) for V (m,) or (m, l)."""
         V = np.asarray(V, dtype=np.float64)
         vec = V.ndim == 1
-        V = V.reshape(self.m, -1)
-        l = V.shape[1]
+        V2 = V[:, None] if vec else V.reshape(self.m, -1)
         if not self.kernel:
-            out = np.zeros((self.n, l))
+            out = np.zeros((self.n, V2.shape[1]))
             for lo in range(0, self.m, self._block):
                 hi = min(self.m, lo + self._block)
-                out += self.block(lo, hi) @ V[lo:hi]
+                out += self.block(lo, hi) @ V2[lo:hi]
             return out[:, 0] if vec else out
-        lp = _pad8(l)
-        W = np.zeros((4 * self.bpt, lp))
-        W[:self.m, :l] = self.inv[:, None] * V
-        Wm = np.zeros_like(W)
-        Wm[:self.m] = self.mu[:, None] * W[:self.m]
-        G, M = self._gtu(self.pt, self.bpt, self.n, W, Wm, self.n_miss_ind)
-        out = G - Wm.sum(axis=0)[None, :] + M
-        out = np.ascontiguousarray(out[:, :l])
+        out = bedops.z_u(self.packed, self.n_all, V2, rows=self.rows, lut=self.tab,
+                         n_threads=self.n_threads)
+        return out[:, 0] if vec else out
+
+    def z_zt_v(self, U, scale=1.0, return_zt_v=False):
+        """Fused single-pass scale * Z (Z' U) directly from SNP-major genotypes (zero transpose)."""
+        U = np.asarray(U, dtype=np.float64)
+        vec = U.ndim == 1
+        U2 = U[:, None] if vec else U.reshape(self.n, -1)
+        if self.kernel:
+            res = bedops.z_zt_v(self.packed, self.n_all, U2, rows=self.rows, lut=self.tab,
+                                scale=scale, return_zt_v=return_zt_v, n_threads=self.n_threads)
+            if return_zt_v:
+                out, W = res
+                return (out[:, 0], W[:, 0]) if vec else (out, W)
+            return res[:, 0] if vec else res
+        out = np.zeros((self.n, U2.shape[1]), dtype=np.float64)
+        W_all = np.empty((self.m, U2.shape[1]), dtype=np.float64) if return_zt_v else None
+        for lo in range(0, self.m, self._block):
+            hi = min(self.m, lo + self._block)
+            X = self.block(lo, hi)
+            W = X.T @ U2
+            if return_zt_v:
+                W_all[lo:hi] = W
+            out += (scale * X) @ W
+        if return_zt_v:
+            return (out[:, 0], W_all[:, 0]) if vec else (out, W_all)
         return out[:, 0] if vec else out
 
     def gram(self, side='n'):
@@ -517,7 +506,7 @@ def _randomized(Z, k, side, block, tol, max_iter, rng, say):
     passes, it, conv = 1, 0, False
     res = np.full(k, np.inf)
     while True:
-        W = fwd(back(Qs[-1]))
+        W = Z.z_zt_v(Qs[-1]) if side == 'n' else fwd(back(Qs[-1]))
         passes += 2
         it += 1
         KQs.append(W)

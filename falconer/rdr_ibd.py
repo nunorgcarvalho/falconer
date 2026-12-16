@@ -1,0 +1,687 @@
+r"""RDR-IBD fits on haplotype-class pair tables: the two estimators of design D-0190.
+
+    from falconer import rdr_ibd
+    res = rdr_ibd.fit_classes(table, y, coverage=cov, sibship=sib,
+                              calibration=L)                      # -> ClassFitResult
+    res.get('var', 'o'), res.get('var', 'op'), res.get('var', 'p'), res.get('theta', 'TT')
+    res = rdr_ibd.fit_contrast(table, y, coverage=cov, sibship=sib, family=fam)
+    res.get('var', 'op'), res.get('contrast')                       # -> ContrastResult
+    vp = rdr.fit(sparse_R, y, method='he', groups=fam, blocks='hash')   # filled matrices, same blocks
+    rr = rdr_ibd.direct_population_correlation(res, vp)              # -> CorrelationResult
+    rdr_ibd.theta_from_v(0.4, 0.1, 0.2), rdr_ibd.v_from_theta(theta)
+
+Names (D-0181): RDR-IBD is relatedness disequilibrium regression on relationship matrices built
+from IBD segments; RDR-IBS (`falconer.grm.rdr`) on genotype cross products.  The filled
+matrices R_oo, R_pp, R_op of RDR-IBD are fitted by `falconer.rdr.fit` (dense: REML or HE;
+scipy.sparse: HE through `falconer.he.fit_pairs`).  This module holds the two estimators that
+work on the haplotype classes directly.
+
+Scale and constants
+-------------------
+For a genotyped person i, T_i are the two haplotypes i carries (transmitted to i by its
+parents) and U_i the two parental haplotypes i did not receive (untransmitted).  For a pair
+(i, x) and sets of haplotypes A, B, D_AB is the sum over the haplotype pairs (h in A, h' in
+B) of the share of the (unmasked) genome on which h and h' are IBD; so D_{T_i T_x} = 4 K_ix
+and 2 K = D_TT / 2 is RDR's R_oo.  In Young et al.'s model, in falconer.grm.rdr's scale
+(each matrix with unit diagonal; v_op = 2 Cov(g_o, g_par)),
+
+    Cov(y_i, y_x) = theta_TT D_TT + theta_x (D_UT + D_TU) + theta_UU D_UU,
+    theta_TT = (2 v_o + 2 v_op + v_p) / 4,  theta_x = (v_op + v_p) / 4,  theta_UU = v_p / 4,
+
+and back, v_o = 2 theta_TT - 4 theta_x + 2 theta_UU, v_op = 4 (theta_x - theta_UU),
+v_p = 4 theta_UU (`theta_from_v`, `v_from_theta`).  With per-allele direct and parental
+effects beta, gamma and c = M p (1 - p): v_o = 2 c beta^2, v_op = 4 c beta gamma,
+v_p = 4 c gamma^2, so theta_TT = c (beta + gamma)^2, theta_x = c gamma (beta + gamma),
+theta_UU = c gamma^2.  Young's centered matrices are the classes centered by 4 K0 and scaled
+by 1 / (1 - K0); the intercept of the pair regression absorbs the centering, and `k0=`
+applies the scale (estimates times 1 - K0).
+
+The pair table
+--------------
+A mapping (dict or pandas DataFrame) with one row per unordered pair (i != x, no pair twice);
+pairs it does not list have every value 0:
+
+    i, x      row indices into y
+    D_TT      IBD of i's two haplotypes with x's two, whole (unmasked) genome
+    D_UT      IBD of U_i with T_x, on the stretches where U_i is covered (each of i's two
+              parental sides on its own covered stretches); 0 where nothing is covered
+    D_TU      IBD of T_i with U_x, on x's covered stretches
+    D_UU      IBD of U_i with U_x, on the stretches covered for both
+    C_i       the Mendelian contrast from i's side: summed over i's two parental sides, on the
+              stretches where that side's untransmitted haplotype is covered,
+              IBD(T_i^side, T_x) - IBD(U_i^side, T_x)  (T_x: both of x's haplotypes)
+    C_x       the same from x's side, with T_i
+
+all as shares of the unmasked genome length (cM / L), summed over haplotype pairs.  Person-level
+inputs come separately: `coverage` (n,), the covered share of each person's two untransmitted
+haplotypes (mean over the two parental sides; 1 for a person with both parents genotyped, 0
+for a singleton), and `sibship` (n,), the full-sibling group (the same two parents).
+
+Estimator 1: free coefficients on the observed classes (`fit_classes`)
+-------------------------------------------------------------------
+`falconer.he.fit_pairs` regresses y_i y_x on the class columns (default D_TT, D_UT, D_TU,
+D_UU) with free coefficients b and an intercept, plus any extra components (by default a
+full-sibling indicator, which carries shared sibling environment), over the pairs with at
+least one focal member (coverage >= min_coverage, D-0190 (2); default 0.5).  The unobserved
+parts of the classes are not regressors: they enter through a supplied **calibration**, the
+linear prediction of the true class sums S = (D_TT, D_UT + D_TU, D_UU) from the observed
+columns, E[S_k | observed] = a_k + sum_c L[c, k] column_c, so that b = L theta (the a_k go
+into the intercept).  theta is the generalized least-squares solution
+theta = (L' S_b^-1 L)^-1 L' S_b^-1 b, S_b the covariance of b (combine='gls'), or ordinary
+least squares (combine='ols'); with three columns it is L^-1 b either way.  The weights are
+held fixed in the jackknife.  The default L (no calibration given) is the identity map of
+fully observed classes (D_TT -> theta_TT, D_UT and D_TU -> theta_x, D_UU -> theta_UU), right
+when every pair in the set is fully covered.  With partial coverage L must come from the
+calibration of design section 3 (slopes of held-out covered IBD on the observed classes).
+One L for all pairs assumes the prediction is the same linear function for every pair; where
+coverage varies a lot between pairs, split the columns by coverage band (one column per band,
+one row of L each).  `calibration_loo` (B, C, 3) gives the calibration's delete-one-block
+values on the same blocks, and its uncertainty is then propagated (jackknife).  The
+overidentification statistic (b - L theta)' S_b^-1 (b - L theta) ~ chi2(C - 3) tests the map.
+
+var_e = var_y - (v_o + v_op + v_p) - sum_e v_e mean(diag_e) - intercept (unit diagonal of
+the three RDR components; extra components use their own diagonal).
+
+Estimator 2: the Mendelian contrast (`fit_contrast`)
+----------------------------------------------------
+On i's covered stretches, which parental haplotype i received is a coin toss independent of x
+and of anything families share, so the contrast C_i is uncorrelated with the sums and with
+stratification.  The slope of y_i y_x on C_i / 2, over pairs in different families, is
+theta_TT - theta_x = (2 v_o + v_op) / 4 (design section 10), up to two second-order terms
+that vanish for unrelated families: segments of i's parental haplotype with both of x's
+haplotypes at one position (x's parent autozygous, or assortative mating), and relatives
+whose parents share both haplotypes (IBD2, e.g. cousins): there the slope is
+theta_TT - 2 theta_x + theta_UU.  So pairs within a family (`family=`, default the
+sibship; pass extended-family labels to drop cousins too) are left out.
+
+**One side per pair.**  When both members are covered, the two contrasts C_i and C_x share
+the term in which both transmissions matter, and their average (or a joint fit) does not have
+slope theta_TT - theta_x (one segment per position: 4/3 of it for the average).  Each pair
+therefore uses one side: the member with the larger `coverage` (ties: i).  Coverage depends
+on the siblings' transmissions, not on the member's own, so the choice does not bias the
+slope.
+
+v_o comes from sibling regression (`falconer.sibreg.fit` on the full-sibling pairs of the
+table with pi = D_TT / 2, its `sib_regression` estimate, default 'combined'), then
+v_op = 4 slope - 2 v_o.  Both fits use hash blocks of the `family` labels
+(`relreg.assign_blocks`), so their delete-one-block values line up; the standard error of
+v_op is the jackknife over the joint values (se='jackknife'), or with se='sandwich' the
+slope's sandwich variance plus the jackknife variance of v_o and their jackknife
+covariance.  v_p is not identified here (design: from the filled-matrix fit given these).
+
+Shared jackknife blocks and derived quantities
+----------------------------------------------
+Every fit here (and `falconer.he.fit_pairs`, `falconer.sibreg.fit`, and `falconer.rdr.fit` with
+sparse matrices through fit_pairs) can use one set of family jackknife blocks: hash blocks of
+the same family labels (`relreg.assign_blocks`, groups=family, blocks='hash', the same
+n_blocks).  Their delete-one-block values then line up, and a derived quantity is recomputed
+in each replicate, as `falconer.relreg.pool` does for pooled estimates.
+`direct_population_correlation` does this for the correlation of direct and population effects
+(design section 10.1).
+
+Caveats
+-------
+* Linkage across a coverage boundary: a segment of x with i's parent that runs from a covered
+  into an uncovered stretch has the same transmission on both sides, so the uncovered part of
+  D_TT moves with C_i.  The slope is then (theta_TT - theta_x) (1 + kappa), kappa the
+  regression of the uncovered transmitted deviation on the covered one (positive, of the
+  order of the share of segments that cross a boundary).  Not corrected; measure it in the
+  popstatgensim validation (step 4).  The simulations in tests/api treat loci as unlinked.
+* The jackknife of a pair statistic tends to overstate the SE where pair-level noise
+  dominates; the Gaussian sandwich does not (see falconer.he_pairs).
+"""
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .results import Result
+
+__all__ = ['ClassFitResult', 'ContrastResult', 'CorrelationResult', 'fit_classes', 'fit_contrast',
+           'direct_population_correlation', 'theta_from_v', 'v_from_theta',
+           'THETA_TO_V', 'V_TO_THETA', 'CLASS_COLUMNS', 'CONTRAST_COLUMNS', 'IDENTITY_CALIBRATION']
+
+THETA_NAMES = ('TT', 'x', 'UU')
+V_NAMES = ('o', 'op', 'p')
+# v = THETA_TO_V @ theta and theta = V_TO_THETA @ v, v = (v_o, v_op, v_p), theta = (TT, x, UU)
+THETA_TO_V = np.array([[2.0, -4.0, 2.0], [0.0, 4.0, -4.0], [0.0, 0.0, 4.0]])
+V_TO_THETA = np.array([[0.5, 0.5, 0.25], [0.0, 0.25, 0.25], [0.0, 0.0, 0.25]])
+CLASS_COLUMNS = ('D_TT', 'D_UT', 'D_TU', 'D_UU')
+CONTRAST_COLUMNS = ('C_i', 'C_x')
+# the calibration of fully observed classes: rows D_TT, D_UT, D_TU, D_UU; columns theta TT, x, UU
+IDENTITY_CALIBRATION = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+_SELF_VALUE = {'D_TT': 2.0, 'D_UT': 0.0, 'D_TU': 0.0, 'D_UU': 2.0}
+
+
+def theta_from_v(v_o, v_op, v_p):
+    """(theta_TT, theta_x, theta_UU) of the variance components (v_o, v_op, v_p)."""
+    return V_TO_THETA @ np.array([v_o, v_op, v_p], dtype=np.float64)
+
+
+def v_from_theta(theta):
+    """(v_o, v_op, v_p) of the class coefficients (theta_TT, theta_x, theta_UU)."""
+    return THETA_TO_V @ np.asarray(theta, dtype=np.float64)
+
+
+def _col(table, name, required=True):
+    try:
+        v = table[name]
+    except (KeyError, IndexError):
+        if required:
+            raise ValueError('the pair table has no column %r' % name)
+        return None
+    return np.asarray(v)
+
+
+def _person(v, n, what, dtype=None):
+    if v is None:
+        return None
+    a = np.asarray(v) if dtype is None else np.asarray(v, dtype=dtype)
+    if a.shape != (n,):
+        raise ValueError('%s must have one entry per individual (%d), got shape %s' % (what, n, a.shape))
+    return a
+
+
+def _residuals(y, X, add_intercept):
+    """r = y residualized on [1, X] over the individuals with y and X observed (NaN elsewhere),
+    as he_pairs.fit_pairs does."""
+    from scipy.linalg import qr
+    n = len(y)
+    Xm = np.zeros((n, 0)) if X is None else np.asarray(X, dtype=np.float64).reshape(n, -1)
+    if add_intercept:
+        Xm = np.column_stack([np.ones(n), Xm])
+    ok = np.isfinite(y) & np.all(np.isfinite(Xm), axis=1)
+    r = np.full(n, np.nan)
+    if Xm.shape[1]:
+        Q, R, piv = qr(Xm[ok], mode='economic', pivoting=True)
+        d = np.abs(np.diag(R))
+        rank = int(np.sum(d > 1e-5 * d[0])) if len(d) else 0
+        Q = Q[:, :rank]
+        r[ok] = y[ok] - Q @ (Q.T @ y[ok])
+    else:
+        r[ok] = y[ok]
+    return r
+
+
+def _focal(coverage, focal, min_coverage, n):
+    if focal is not None:
+        f = _person(focal, n, 'focal').astype(bool)
+        return f
+    if coverage is None:
+        return None
+    return _person(coverage, n, 'coverage', np.float64) >= float(min_coverage)
+
+
+@dataclass
+class ClassFitResult(Result):
+    """The result of `fit_classes`.
+
+    table() estimates:
+        coef[<column>]          free coefficient of each class column
+        theta[TT|x|UU]          class coefficients mapped through the calibration
+        var[o|op|p]             v_o, v_op, v_p (x (1 - k0))
+        var[<extra>]            each extra component (sibling, household, ...)
+        var_e                   error variance (see the module docstring)
+        intercept               the pair regression's intercept
+    """
+    columns: list
+    extra: list
+    n: int
+    n_pairs: int
+    coef: np.ndarray
+    coef_se: np.ndarray
+    theta: np.ndarray
+    theta_se: np.ndarray
+    theta_cov: np.ndarray
+    v: np.ndarray
+    v_se: np.ndarray
+    v_cov: np.ndarray
+    extra_var: np.ndarray
+    extra_se: np.ndarray
+    var_e: float
+    var_e_se: float
+    intercept: float
+    intercept_se: float
+    calibration: np.ndarray
+    combine: str
+    se_method: str
+    k0: float = 0.0
+    overid_stat: float = np.nan
+    overid_df: int = 0
+    overid_p: float = np.nan
+    loo_theta: np.ndarray = field(default=None, repr=False)
+    loo_v: np.ndarray = field(default=None, repr=False)
+    fit: Result = field(default=None, repr=False)
+
+    _dict_exclude = ('loo_theta', 'loo_v', 'fit')
+
+    def _params(self):
+        for c, nm in enumerate(self.columns):
+            yield 'coef', nm, (), self.coef[c], self.coef_se[c]
+        for k, nm in enumerate(THETA_NAMES):
+            yield 'theta', nm, (), self.theta[k], self.theta_se[k]
+        for k, nm in enumerate(V_NAMES):
+            yield 'var', nm, (), self.v[k], self.v_se[k]
+        for e, nm in enumerate(self.extra):
+            yield 'var', nm, (), self.extra_var[e], self.extra_se[e]
+        yield 'var_e', None, (), self.var_e, self.var_e_se
+        yield 'intercept', None, (), self.intercept, self.intercept_se
+
+
+def _class_regressors(table, columns, n):
+    i = _col(table, 'i').astype(np.int64)
+    x = _col(table, 'x').astype(np.int64)
+    if np.any(i == x):
+        raise ValueError('the pair table lists a pair of a person with herself')
+    if len(i) and (min(i.min(), x.min()) < 0 or max(i.max(), x.max()) >= n):
+        raise ValueError('pair table indices must lie in [0, %d)' % n)
+    return i, x, {c: (i, x, np.asarray(_col(table, c), dtype=np.float64)) for c in columns}
+
+
+def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None, sibship=None,
+                columns=CLASS_COLUMNS, calibration=None, calibration_loo=None, extra=None, diag=None,
+                k0=0.0, combine='gls', exclude_within=None, family=None, blocks=None, n_blocks=100, se='sandwich', n_probes=200,
+                seed=0, add_intercept=True, covariate_names=None, log=None):
+    """Estimator 1 of design D-0190: free coefficients on the observed haplotype classes, mapped
+    to (theta_TT, theta_x, theta_UU) and (v_o, v_op, v_p) through a calibration.  Returns a
+    ClassFitResult (see the module docstring).
+
+    table         the pair table (module docstring); the `columns` are the regressors
+    y, X          phenotype (n,) and covariates (n, c) (an intercept is added)
+    coverage      (n,) covered share of each person's untransmitted haplotypes; the set of pairs
+                  is those with a member at coverage >= min_coverage (D-0190 default 0.5);
+                  focal= (n,) bool gives the set directly; neither: all pairs
+    sibship       (n,) full-sibling group labels: adds the sibling indicator as the extra
+                  component 'sib' (unless `extra` names one) and is the default jackknife unit
+    columns       the class columns regressed on, with free coefficients
+    calibration   (len(columns), 3) L with b = L theta; default IDENTITY_CALIBRATION (only
+                  for the four default columns, fully covered pairs)
+    calibration_loo   (B, len(columns), 3) delete-one-block values of L (same blocks), or None
+    extra         {name: (n, n) matrix} extra components (sibling, household, mate pair)
+    diag          self-values of the class columns, for var_e (default D_TT 2, D_UT 0,
+                  D_TU 0, D_UU 2)
+    k0            mean kinship of the analysis pairs: estimates of theta and v times (1 - k0)
+    combine       'gls' (default) or 'ols'
+    exclude_within  (n,) labels: pairs within a label are left out (e.g. the sibships, whose
+                  classes relate to the unobserved parts differently from unrelated pairs, so
+                  one calibration does not fit both); then no sibling component is added
+    family        (n,) jackknife units (default exclude_within's labels, else sibship); hash
+                  blocks (relreg.assign_blocks)
+    se            'sandwich' (default) or 'jackknife' (forced with calibration_loo)
+    """
+    from .he_pairs import fit_pairs, group_matrix
+    t0 = time.time()
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    n = len(y)
+    columns = [str(c) for c in columns]
+    C = len(columns)
+    if calibration is None:
+        if columns != list(CLASS_COLUMNS):
+            raise ValueError('calibration is needed unless the columns are the four classes %s' % (CLASS_COLUMNS,))
+        L = IDENTITY_CALIBRATION.copy()
+    else:
+        L = np.asarray(calibration, dtype=np.float64)
+    if L.shape != (C, 3):
+        raise ValueError('calibration must be (%d, 3) (one row per column), got %s' % (C, L.shape))
+    if np.linalg.matrix_rank(L) < 3:
+        raise ValueError('the calibration does not identify the three class coefficients (rank < 3)')
+    if combine not in ('gls', 'ols'):
+        raise ValueError("combine must be 'gls' or 'ols', got %r" % (combine,))
+    Lloo = None
+    if calibration_loo is not None:
+        Lloo = np.asarray(calibration_loo, dtype=np.float64)
+        if Lloo.ndim != 3 or Lloo.shape[1:] != (C, 3):
+            raise ValueError('calibration_loo must be (B, %d, 3)' % C)
+        se = 'jackknife'
+    sib = _person(sibship, n, 'sibship')
+    fam = _person(family, n, 'family')
+    exw = _person(exclude_within, n, 'exclude_within')
+    if fam is None:
+        fam = exw if exw is not None else sib
+    f = _focal(coverage, focal, min_coverage, n)
+    _, _, regs = _class_regressors(table, columns, n)
+    extra = dict(extra or {})
+    if sib is not None and 'sib' not in extra and exw is None:
+        extra['sib'] = group_matrix(sib)
+    enames = list(extra)
+    if set(enames) & set(columns):
+        raise ValueError('extra component names must differ from the class columns')
+    regs.update(extra)
+    dmap = dict(_SELF_VALUE)
+    if diag is not None:
+        dmap.update({str(k): v for k, v in dict(diag).items()})
+    dg = {c: dmap.get(c) for c in columns}
+    res = fit_pairs(regs, y, X, pairs=f, exclude_within=exw, diag=dg, groups=fam, blocks=blocks, n_blocks=n_blocks, se=se,
+                    n_probes=n_probes, seed=seed, add_intercept=add_intercept, covariate_names=covariate_names,
+                    log=log)
+    E = len(enames)
+    est, cov = res.estimates, res.estimates_cov          # [b0, cols (C), extras (E), var_y, var_e]
+    ib = np.arange(1, 1 + C)
+    Sb = cov[np.ix_(ib, ib)]
+    if combine == 'gls':
+        Wt = np.linalg.pinv(Sb)
+    else:
+        Wt = np.eye(C)
+    H = np.linalg.solve(L.T @ Wt @ L, L.T @ Wt)          # theta = H b, (3, C)
+    scale = 1.0 - float(k0)
+    b = est[ib]
+    theta = scale * (H @ b)
+    over = np.nan
+    df = C - 3
+    pval = np.nan
+    if df > 0:
+        resid = b - L @ (H @ b)
+        over = float(resid @ np.linalg.pinv(Sb) @ resid)
+        from scipy.stats import chi2
+        pval = float(chi2.sf(over, df))
+    # the linear map of the fit's estimates to [theta, v, extras, var_e, intercept]
+    nest = len(est)
+    J = np.zeros((3 + 3 + E + 2, nest))
+    J[0:3, ib] = scale * H
+    J[3:6] = THETA_TO_V @ J[0:3]
+    for e in range(E):
+        J[6 + e, 1 + C + e] = 1.0
+    dbar = np.array(res.diagnostics['mean_diag'][C:], dtype=np.float64)
+    J[6 + E] = -J[3:6].sum(axis=0)                      # - (v_o + v_op + v_p)
+    J[6 + E, 1 + C:1 + C + E] -= dbar
+    J[6 + E, 1 + C + E] += 1.0                           # + var_y
+    J[6 + E, 0] -= 1.0                                   # - intercept
+    J[7 + E, 0] = 1.0
+    out = J @ est
+    loo = res.loo @ J.T                                 # (B, ...) with H fixed
+    if Lloo is not None:
+        if Lloo.shape[0] != res.n_blocks:
+            raise ValueError('calibration_loo has %d blocks, the fit %d' % (Lloo.shape[0], res.n_blocks))
+        for bk in range(res.n_blocks):
+            Hb = np.linalg.solve(Lloo[bk].T @ Wt @ Lloo[bk], Lloo[bk].T @ Wt)
+            th = scale * (Hb @ res.loo[bk, ib])
+            loo[bk, 0:3] = th
+            loo[bk, 3:6] = THETA_TO_V @ th
+            ext = res.loo[bk, 1 + C:1 + C + E]
+            loo[bk, 6 + E] = res.loo[bk, 1 + C + E] - loo[bk, 3:6].sum() - dbar @ ext - res.loo[bk, 0]
+    B = res.n_blocks
+    with np.errstate(invalid='ignore'):
+        Dl = loo - loo.mean(axis=0)
+        cov_jk = (B - 1) / B * Dl.T @ Dl
+    cov_out = cov_jk if se == 'jackknife' else J @ cov @ J.T
+    sd = np.sqrt(np.maximum(np.diag(cov_out), 0.0))
+    csd = np.sqrt(np.maximum(np.diag(cov), 0.0))[ib]
+    r = ClassFitResult(
+        columns=columns, extra=enames, n=res.n, n_pairs=res.n_pairs, coef=b, coef_se=csd,
+        theta=out[0:3], theta_se=sd[0:3], theta_cov=cov_out[0:3, 0:3], v=out[3:6], v_se=sd[3:6],
+        v_cov=cov_out[3:6, 3:6], extra_var=out[6:6 + E], extra_se=sd[6:6 + E], var_e=float(out[6 + E]),
+        var_e_se=float(sd[6 + E]), intercept=float(out[7 + E]), intercept_se=float(sd[7 + E]), calibration=L,
+        combine=combine, se_method=se, k0=float(k0), overid_stat=over, overid_df=int(max(df, 0)), overid_p=pval,
+        loo_theta=loo[:, 0:3], loo_v=loo[:, 3:6], fit=res, messages=list(res.messages),
+        diagnostics=dict(res.diagnostics, n_blocks=int(B)))
+    r.timing = dict(total=time.time() - t0)
+    return r
+
+
+@dataclass
+class ContrastResult(Result):
+    """The result of `fit_contrast`.
+
+    table() estimates:
+        slope                   slope of y_i y_x on C / 2: theta_TT - theta_x
+        contrast                2 v_o + v_op = 4 slope
+        var[o]                  v_o from sibling regression
+        var[op]                 v_op = 4 slope - 2 v_o
+        intercept               the pair regression's intercept
+    """
+    n: int
+    n_pairs: int
+    n_sib_pairs: int
+    slope: float
+    slope_se: float
+    contrast: float
+    contrast_se: float
+    v_o: float
+    v_o_se: float
+    v_op: float
+    v_op_se: float
+    corr_slope_vo: float
+    intercept: float
+    intercept_se: float
+    sib_regression: str
+    se_method: str
+    k0: float = 0.0
+    n_blocks: int = 0
+    loo_slope: np.ndarray = field(default=None, repr=False)
+    loo_v_o: np.ndarray = field(default=None, repr=False)
+    loo_v_op: np.ndarray = field(default=None, repr=False)
+    fit: Result = field(default=None, repr=False)
+    sib: Result = field(default=None, repr=False)
+
+    _dict_exclude = ('loo_slope', 'loo_v_o', 'loo_v_op', 'fit', 'sib')
+
+    def _params(self):
+        yield 'slope', None, (), self.slope, self.slope_se
+        yield 'contrast', None, (), self.contrast, self.contrast_se
+        yield 'var', 'o', (), self.v_o, self.v_o_se
+        yield 'var', 'op', (), self.v_op, self.v_op_se
+        yield 'intercept', None, (), self.intercept, self.intercept_se
+
+
+def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, min_coverage=0.5, focal=None, k0=0.0,
+                 sib_regression='combined', n_blocks=100, se='jackknife', n_probes=200, seed=0,
+                 add_intercept=True, covariate_names=None, min_sib_pairs=200, log=None):
+    """Estimator 2 of design D-0190: the Mendelian contrast, slope of y_i y_x on C / 2 over pairs
+    in different families (theta_TT - theta_x = (2 v_o + v_op) / 4), with sibling regression
+    for v_o, so v_op = 4 slope - 2 v_o.  Returns a ContrastResult (see the module docstring).
+
+    table         the pair table (module docstring): i, x, D_TT, C_i, C_x
+    y, X          phenotype (n,) and covariates (n, c) (an intercept is added)
+    coverage      (n,) covered share of each person's untransmitted haplotypes: picks the side
+                  of each pair (the larger; ties i) and, with min_coverage, the set of pairs
+                  (pairs with a member at coverage >= min_coverage; or focal= directly)
+    sibship       (n,) full-sibling groups: the sibling pairs of the table (pi = D_TT / 2) give
+                  v_o by sibling regression
+    family        (n,) family labels (default sibship): pairs within a family are left out of
+                  the contrast, and the families are the jackknife units of both fits (hash
+                  blocks, n_blocks), so their delete-one-block values line up
+    k0            mean kinship of the analysis pairs (the slope times 1 - k0)
+    sib_regression  which sibling-regression estimate is v_o: 'combined' (default),
+                  'cross_product', 'sq_diff' or 'sq_sum'
+    se            'jackknife' (default: the joint jackknife of both fits) or 'sandwich' (the
+                  slope's Gaussian sandwich; v_o and the covariance from the jackknife)
+    """
+    from . import sibreg
+    from .he_pairs import _labels_codes, fit_pairs
+    from .relreg import REGRESSIONS
+    t0 = time.time()
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    n = len(y)
+    cov_ = _person(coverage, n, 'coverage', np.float64)
+    sib = _person(sibship, n, 'sibship')
+    fam = sib if family is None else _person(family, n, 'family')
+    if sib_regression not in REGRESSIONS:
+        raise ValueError('sib_regression must be one of %s' % (REGRESSIONS,))
+    f = _focal(cov_, focal, min_coverage, n)
+    i = _col(table, 'i').astype(np.int64)
+    x = _col(table, 'x').astype(np.int64)
+    ci = np.asarray(_col(table, 'C_i'), dtype=np.float64)
+    cx = np.asarray(_col(table, 'C_x'), dtype=np.float64)
+    dtt = np.asarray(_col(table, 'D_TT'), dtype=np.float64)
+    side_i = cov_[i] >= cov_[x]
+    c = np.where(side_i, ci, cx) / 2.0
+    c = np.where(np.isfinite(c), c, 0.0)
+    res = fit_pairs({'contrast': (i, x, c)}, y, X, pairs=f, exclude_within=fam, groups=fam, blocks='hash',
+                    n_blocks=n_blocks, se=se, n_probes=n_probes, seed=seed, add_intercept=add_intercept,
+                    covariate_names=covariate_names, log=log)
+    B = res.n_blocks
+    scale = 1.0 - float(k0)
+    slope = scale * float(res.estimates[1])
+    loo_s = scale * res.loo[:, 1]
+    # sibling regression on the residuals, the same blocks
+    r = _residuals(y, X, add_intercept)
+    scode, _ = _labels_codes(sib, n, 'sibship')
+    same = scode[i] == scode[x]
+    si, sx = i[same], x[same]
+    pi = dtt[same] / 2.0
+    sres = sibreg.fit(pi, r[si], r[sx], family=np.asarray(fam, dtype=object)[si], blocks='hash',
+                      n_blocks=B, min_pairs=min_sib_pairs, log=log)
+    k = list(REGRESSIONS).index(sib_regression)
+    v_o = float(sres.var_a[0, k])
+    loo_vo = np.asarray(sres.loo_var_a[0, k], dtype=np.float64)
+    v_op = 4.0 * slope - 2.0 * v_o
+    loo_vop = 4.0 * loo_s - 2.0 * loo_vo
+    f_ = (B - 1) / B
+
+    def jvar(a, b_=None):
+        b_ = a if b_ is None else b_
+        return float(f_ * np.sum((a - a.mean()) * (b_ - b_.mean())))
+    var_vo = jvar(loo_vo)
+    cov_s_vo = jvar(loo_s, loo_vo)
+    if se == 'jackknife':
+        var_s = jvar(loo_s)
+        var_vop = jvar(loo_vop)
+    else:
+        var_s = scale ** 2 * float(res.estimates_cov[1, 1])
+        var_vop = 16.0 * var_s + 4.0 * var_vo - 16.0 * cov_s_vo
+    s_se = float(np.sqrt(max(var_s, 0.0)))
+    with np.errstate(invalid='ignore', divide='ignore'):
+        corr = cov_s_vo / np.sqrt(jvar(loo_s) * var_vo)
+    out = ContrastResult(
+        n=res.n, n_pairs=res.n_pairs, n_sib_pairs=int(sres.n_pairs[0]), slope=slope, slope_se=s_se,
+        contrast=4.0 * slope, contrast_se=4.0 * s_se, v_o=v_o, v_o_se=float(np.sqrt(max(var_vo, 0.0))),
+        v_op=float(v_op), v_op_se=float(np.sqrt(max(var_vop, 0.0))), corr_slope_vo=float(corr),
+        intercept=float(res.intercept), intercept_se=float(res.intercept_se), sib_regression=sib_regression,
+        se_method=se, k0=float(k0), n_blocks=int(B), loo_slope=loo_s, loo_v_o=loo_vo, loo_v_op=loo_vop,
+        fit=res, sib=sres, messages=list(res.messages) + list(sres.messages),
+        diagnostics=dict(res.diagnostics, n_sides_i=int(side_i.sum()), n_table_rows=int(len(i))))
+    out.timing = dict(total=time.time() - t0)
+    return out
+
+
+@dataclass
+class CorrelationResult(Result):
+    """The result of `direct_population_correlation`.
+
+    table() estimates:
+        r                   genome-wide correlation of direct and population effects
+        r_bias_corrected    r minus the jackknife bias estimate
+        var[o]              v_o (sibling regression)
+        contrast            2 v_o + v_op (Mendelian contrast)
+        var[p]              v_p (filled-matrix fit)
+        var[op]             v_op = contrast - 2 v_o
+        var_pop             2 v_o + 2 v_op + v_p, the population-effect variance (scale of v_o)
+    """
+    r: float
+    r_se: float
+    r_bias: float
+    r_bias_corrected: float
+    v_o: float
+    v_o_se: float
+    contrast: float
+    contrast_se: float
+    v_p: float
+    v_p_se: float
+    v_op: float
+    v_op_se: float
+    var_pop: float
+    var_pop_se: float
+    n_blocks: int
+    n_blocks_undefined: int
+    loo_r: np.ndarray = field(default=None, repr=False)
+
+    _dict_exclude = ('loo_r',)
+
+    def _params(self):
+        yield 'r', None, (), self.r, self.r_se
+        yield 'r_bias_corrected', None, (), self.r_bias_corrected, self.r_se
+        yield 'var', 'o', (), self.v_o, self.v_o_se
+        yield 'contrast', None, (), self.contrast, self.contrast_se
+        yield 'var', 'p', (), self.v_p, self.v_p_se
+        yield 'var', 'op', (), self.v_op, self.v_op_se
+        yield 'var_pop', None, (), self.var_pop, self.var_pop_se
+
+
+def _block_map(fit, individuals=None):
+    """{individual row: block} of an HEPairsResult (rows mapped through `individuals`)."""
+    rows = np.asarray(fit.individuals)
+    if individuals is not None:
+        rows = np.asarray(individuals)[rows]
+    return rows, np.asarray(fit.block)
+
+
+def _filled_vp(filled, v_p):
+    """(estimate, loo (B,), HEPairsResult or None, row map) of v_p from a filled-matrix fit."""
+    from .he_pairs import HEPairsResult
+    if isinstance(filled, ClassFitResult):
+        return float(filled.v[2]), np.asarray(filled.loo_v[:, 2]), filled.fit, None
+    rows = None
+    fit = filled
+    if not isinstance(filled, HEPairsResult):               # an RDRResult around fit_pairs
+        fit = getattr(filled, 'fit', None)
+        rows = getattr(filled, 'individuals', None)
+        if not isinstance(fit, HEPairsResult):
+            raise ValueError('the filled-matrix fit must come from falconer.he.fit_pairs (rdr.fit with '
+                             'sparse matrices and method="he", or he.fit_pairs), fit_classes, or carry '
+                             'delete-one-block values on the same blocks')
+    if v_p not in fit.components:
+        raise ValueError('the filled fit has no component %r (components %s)' % (v_p, fit.components))
+    k = fit.components.index(v_p)
+    return float(fit.estimates[1 + k]), np.asarray(fit.loo[:, 1 + k]), fit, rows
+
+
+def direct_population_correlation(contrast, filled, *, v_p='p'):
+    """Genome-wide correlation of direct and population effects (design section 10.1),
+
+        r = (2 v_o + v_op) / sqrt(2 v_o (2 v_o + 2 v_op + v_p)),
+
+    with v_o from sibling regression and 2 v_o + v_op from the Mendelian contrast (both in a
+    ContrastResult of `fit_contrast`) and v_p from the filled-matrix fit (an HEPairsResult, an
+    RDRResult of rdr.fit with sparse matrices and method='he', or a ClassFitResult; `v_p` names
+    its component).  In the class coefficients, r = (theta_TT - theta_x) /
+    sqrt((theta_TT - 2 theta_x + theta_UU) theta_TT), the correlation of beta and beta + gamma.
+
+    All three inputs must be on the same jackknife blocks (hash blocks of one set of family
+    labels and the same n_blocks: pass groups=family, blocks='hash' to the filled fit); this
+    is checked on the people the fits share.  r is recomputed in every delete-one-block
+    replicate (a replicate where it is undefined, a square root of a negative number, takes
+    the full-sample value and is counted in n_blocks_undefined); its SE is the jackknife SE,
+    and r_bias = (B - 1) (mean of the replicates - r) the jackknife bias estimate of the ratio.
+    No sample-overlap correction is applied: the inputs are moment regressions with the noise
+    in the response, so their point estimates are unbiased."""
+    if not isinstance(contrast, ContrastResult):
+        raise ValueError('contrast must be a ContrastResult (rdr_ibd.fit_contrast)')
+    vp, loo_vp, fit, rows = _filled_vp(filled, v_p)
+    B = contrast.n_blocks
+    if len(loo_vp) != B:
+        raise ValueError('the fits use different numbers of jackknife blocks (%d and %d)' % (B, len(loo_vp)))
+    if fit is not None:
+        if fit.block_method != 'hash' or contrast.fit.block_method != 'hash':
+            raise ValueError("both fits must use hash blocks of the family labels (blocks='hash')")
+        ra, ba = _block_map(contrast.fit)
+        rb, bb = _block_map(fit, rows)
+        common, ia, ib = np.intersect1d(ra, rb, return_indices=True)
+        if len(common) == 0:
+            raise ValueError('the fits share no individuals')
+        if np.any(ba[ia] != bb[ib]):
+            raise ValueError('the fits place some people in different jackknife blocks: use the same family '
+                             'labels (groups=) and n_blocks')
+    vo, c = contrast.v_o, contrast.contrast
+    loo_vo, loo_c = np.asarray(contrast.loo_v_o), 4.0 * np.asarray(contrast.loo_slope)
+
+    def corr(vo_, c_, vp_):
+        pop = 2.0 * c_ - 2.0 * vo_ + vp_                   # 2 v_o + 2 v_op + v_p
+        with np.errstate(invalid='ignore', divide='ignore'):
+            return c_ / np.sqrt(2.0 * vo_ * pop)
+    r = float(corr(vo, c, vp))
+    lr = np.asarray(corr(loo_vo, loo_c, loo_vp), dtype=np.float64)
+    bad = ~np.isfinite(lr)
+    if np.isfinite(r):
+        lr = np.where(bad, r, lr)
+    f_ = (B - 1) / B
+
+    def jse(a):
+        return float(np.sqrt(f_ * np.sum((a - a.mean()) ** 2)))
+    r_se = jse(lr) if np.isfinite(r) else np.nan
+    bias = float((B - 1) * (lr.mean() - r)) if np.isfinite(r) else np.nan
+    pop, lpop = 2.0 * c - 2.0 * vo + vp, 2.0 * loo_c - 2.0 * loo_vo + loo_vp
+    vop, lvop = c - 2.0 * vo, loo_c - 2.0 * loo_vo
+    return CorrelationResult(
+        r=r, r_se=r_se, r_bias=bias, r_bias_corrected=r - bias, v_o=float(vo), v_o_se=jse(loo_vo),
+        contrast=float(c), contrast_se=jse(loo_c), v_p=vp, v_p_se=jse(loo_vp), v_op=float(vop), v_op_se=jse(lvop),
+        var_pop=float(pop), var_pop_se=jse(lpop), n_blocks=int(B), n_blocks_undefined=int(bad.sum()), loo_r=lr)

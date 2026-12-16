@@ -492,6 +492,33 @@ class Transmission(Method):
             st.node_dosage = np.full((len(st.target_nodes), m), np.nan, dtype=np.float32)
             st.node_var = np.full((len(st.target_nodes), m), np.nan, dtype=np.float32)
         st.node_order = list(st.target_nodes)
+        st.node_order_idx = {pid: q for q, pid in enumerate(st.node_order)}
+        st.couple_targets = [
+            list(st.latent_parents[t]) + [n for n, (_, tt) in st.target_nodes.items() if tt == t]
+            for t in range(T)
+        ]
+        st.probands_of_t = [[] for _ in range(T)]
+        if st.alleles is not None:
+            for i, tt in enumerate(st.proband_t.tolist()):
+                st.probands_of_t[tt].append(i)
+        # Pre-parse Stage C configuration tables and row maps once per (couple, chrom)
+        from ..transmission._readout import PreparedReadout
+        hap_rows_of_id = ({pid: int(st.rows[r]) for pid, r in st.row_of_id.items()}
+                          if st.phased is not None else None)
+        st.prepared = {}
+        for t in range(T):
+            mid, fid = st.mother_id[t], st.father_id[t]
+            kids_use = st.kids[t] if st.alleles is not None else ()
+            tg = st.couple_targets[t]
+            for ch, ct in st.traces[t].chroms.items():
+                if ct is not None and ct.status == 'ok':
+                    st.prepared[(t, str(ch))] = PreparedReadout.build(
+                        ct, couple=(mid, fid), probands=kids_use, targets=tg,
+                        row_of_id=st.row_of_id, hap_rows_of_id=hap_rows_of_id,
+                    )
+            for tl in st.tilts[t].values():
+                if tl is not None and not tl.empty:
+                    tl._cond_rows = np.array([st.row_of_id[o] for o in tl.cond], dtype=np.int64)
         st.fallback_cache = {}
         st.counts = {'cells': 0, 'cells_chain': 0, 'cells_fallback_window': 0,
                      'cells_fallback_nuclear': 0, 'cells_nan': 0, 'cells_impossible': 0,
@@ -636,71 +663,76 @@ class Transmission(Method):
     # ---- one block -----------------------------------------------------------------------
 
     def impute_block(self, plan, block):
-        from ..transmission import chrom_weights, read_configs
+        from ..transmission._readout import (read_chrom_prepared, _to_int8_geno, _to_int8_haps)
         st = plan.state
         T = st.n_targets
         core = block.core
         b = block.pos.stop - block.pos.start
         cols = np.asarray(block.cols)
-        g = np.asarray(block.g)[:, core].astype(np.float64)            # (r, b)
+        g_raw = np.asarray(block.g)[:, core]                          # (r, b), zero-copy view
         f = np.asarray(block.mu, dtype=np.float64) / 2.0
         inv = np.asarray(block.invalid, dtype=bool) | ~np.isfinite(f)
         f = np.where(inv, 0.5, f)
         st.freq[block.pos] = np.where(inv, np.nan, f)
         chrom = block.chrom if block.chrom is not None else st.default_chrom
+        chrom_s = str(chrom)
         if st.cm is None:
             raise ValueError('transmission needs cm= (the SNPs\' cM) for the readout')
         x = st.cm[cols]
-        haps = None
-        if st.phased is not None:
-            hr = st.rows[st.hap_rows]
-            haps = np.asarray(st.phased[hr[:, None], cols[None, :]], dtype=np.float64)
-            haps = np.where((haps >= 0) & (haps <= 1), haps, np.nan)
+        c_slice = None
+        if st.phased is not None and b > 0:
+            c0 = int(cols[0])
+            if int(cols[-1]) - c0 + 1 == b and (b == 1 or bool((np.diff(cols) == 1).all())):
+                c_slice = slice(c0, c0 + b)
         S = np.full((T, b), np.nan)
         V = np.full((T, b), np.nan)
         Mo = np.full((T, b), np.nan)
         Fa = np.full((T, b), np.nan)
         cnt = st.counts
+        site_err = float(st.options['site_error'])
 
-        def G_of(pid):
-            return g[st.row_of_id[pid]]
         for t in range(T):
-            ct = st.traces[t].chroms.get(str(chrom))
+            prep = st.prepared.get((t, chrom_s))
             mid, fid = st.mother_id[t], st.father_id[t]
-            kids = st.kids[t]
-            tg = list(st.latent_parents[t]) + [n for n, (_, tt) in st.target_nodes.items()
-                                               if tt == t]
-            kw = dict(error=st.error, couple=(mid, fid), probands=kids, targets=tg,
-                      site_error=float(st.options['site_error']))
+            kids_use = st.kids[t] if st.alleles is not None else ()
+            tg = st.couple_targets[t]
             res = {}
             need = np.ones(b, bool)
-            if ct is not None and ct.status == 'ok':
-                W, side_post, _ = chrom_weights(ct, x)
-                ids_o = sorted({pid for key in ct.keys for cls in key
-                                for kind, pid, _ in cls if kind == 'obs'} |
-                               {p for p in (mid, fid) if p in st.row_of_id})
-                Gw = np.stack([G_of(o) for o in ids_o]) if ids_o else np.zeros((0, b))
-                H = None
-                if haps is not None:
-                    H = (np.stack([haps[st.hap_local[st.row_of_id[o]]] for o in ids_o])
-                         if ids_o else None)
-                kwc = dict(kw)
-                kwc['targets'] = [p for p in tg if p in self._targets_in(ct.keys)]
-                tl = st.tilts[t].get(int(ct.degree))
+            if prep is not None:
+                obs_r = prep.obs_plan_rows
+                G_obs = _to_int8_geno(g_raw[obs_r]) if obs_r.size else np.zeros((0, b), np.int8)
+                H_obs = None
+                if st.phased is not None and obs_r.size:
+                    hr = prep.obs_hap_rows
+                    h_sub = (st.phased[hr, c_slice] if c_slice is not None
+                             else st.phased[hr[:, None], cols[None, :]])
+                    H_obs = _to_int8_haps(h_sub)
+                couple_calls = {pid: g_raw[r] for pid, r in zip(prep.couple, prep.couple_plan_rows)
+                                if r >= 0}
+                ptilt = None
+                tl = st.tilts[t].get(int(prep.ct.degree))
                 if tl is not None and not tl.empty:
-                    gc = (np.stack([G_of(o) for o in tl.cond]) if len(tl.cond)
-                          else np.zeros((0, b)))
-                    kwc['parent_tilt'] = tl.log_factor(gc, f)
-                rd = read_configs(ct.keys or [], W, ids_o, Gw, f, haps=H,
-                                  side_post=side_post or None, **kwc)
+                    gc = (g_raw[tl._cond_rows].astype(np.float64) if tl._cond_rows.size
+                          else np.zeros((0, b), np.float64))
+                    ptilt = tl.log_factor(gc, f)
+                rd = read_chrom_prepared(
+                    prep, x, G_obs, f, haps_obs=H_obs, site_error=site_err,
+                    error=st.error, parent_tilt=ptilt, couple_calls=couple_calls,
+                    geno_int8=True, haps_int8=True,
+                )
                 okc = rd.status == 0
                 res['chain'] = (rd, okc)
                 need = rd.status == 1
                 cnt['cells_impossible'] += int((rd.status == 2).sum())
             if need.any():
                 sel = np.flatnonzero(need)
-                rd2, how = self._fallback_read(st, t, str(chrom), x[sel], lambda o: G_of(o)[sel],
-                                               f[sel], kw)
+                kw = dict(error=st.error, couple=(mid, fid), probands=kids_use, targets=tg,
+                          site_error=site_err)
+                rd2, how = self._fallback_read(
+                    st, t, chrom_s, x[sel],
+                    lambda o: g_raw[st.row_of_id[o], sel].astype(np.float64),
+                    f[sel], kw,
+                )
                 if rd2 is not None:
                     res['fb'] = (rd2, sel, how)
             # assemble
@@ -747,7 +779,7 @@ class Transmission(Method):
             S[t], V[t], Mo[t], Fa[t] = out['S'], out['V'], out['M'], out['F']
             # per-allele and other latent people
             if st.alleles is not None:
-                for i in np.flatnonzero(st.proband_t == t).tolist():
+                for i in st.probands_of_t[t]:
                     a = al.get(st.proband_id[i])
                     if a is None:
                         continue
@@ -756,7 +788,7 @@ class Transmission(Method):
                         st.alleles[k][i, block.pos] = vv
             if st.node_dosage is not None:
                 for pid, (e, v) in nd.items():
-                    q = st.node_order.index(pid)
+                    q = st.node_order_idx[pid]
                     st.node_dosage[q, block.pos] = np.where(inv, np.nan, e)
                     st.node_var[q, block.pos] = np.where(inv, np.nan, v)
         if plan.pcov_sums is not None:

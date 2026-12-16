@@ -328,7 +328,7 @@ def stage_run(args):
         log('%s: %.0fs %s' % (name, time.time() - t0, json.dumps(groups)))
         log('%s weights: %s' % (name, json.dumps(out['variants'][name]['weights'])))
     # truth of mate_offspring: per (listed pair, offspring row) is it the child of both
-    r = results['r0.6']
+    r = results.get('r0.6', next(iter(results.values())))
     mo = r.mate_offspring
     g = c['glob']
     pos = {x: q for q, x in enumerate(ids.tolist())}

@@ -959,11 +959,8 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
         UU = U.T @ U
         u = _group_rowsum(U * U, seg)
         RR = R.T @ R
-        tot = [[None, None, None] for _ in range(K)]
-        for k in range(K):
-            for b in range(nb):
-                gr = grams(proj[k][b])
-                tot[k] = gr if b == 0 else [x + y for x, y in zip(tot[k], gr)]
+        gblk = [[grams(proj[k][b]) for k in range(K)] for b in range(nb)]
+        tot = [[sum(gblk[b][k][i] for b in range(nb)) for i in range(3)] for k in range(K)]
         UDUt = np.array([_syrk_rows(U, dsum[k], chunk) for k in range(K)]).reshape(K, C, C)
         RDRt = np.array([R.T @ (dsum[k][:, None] * R) for k in range(K)])
         small = []
@@ -975,7 +972,7 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
             else:
                 b = j - 1
                 c_j, d_raw = cnt - cnt_b[b], dsum - dblk[b]
-                gb = [grams(proj[k][b]) for k in range(K)]
+                gb = gblk[b]
                 RKR = [tot[k][0] - gb[k][0] for k in range(K)]
                 UKU = [tot[k][1] - gb[k][1] for k in range(K)]
                 UKW = [tot[k][2] - gb[k][2] for k in range(K)]
@@ -994,15 +991,19 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
                       RDR=RDR / c_j[:, None, None], lowT=lowT, d=d_j, c=c_j,
                       xv=np.zeros((K, G, G)), xdvt=np.zeros((K, K, G, G)), estT=np.zeros((K, K, G, G)))
             small.append(st)
+        del gblk
     timing['statistics'] = time.time() - t0
 
     # passes 2 and 3, one batch of sample groups at a time.  Pass 2 sums the products
     # Z_b Z_b' [U_g | W_g] over blocks; the covariate terms are linear in each block's product,
-    # so their deleted versions come from per-block pieces collected on the way.  Pass 3 forms
-    # each block's product with the probes again for the quadratic probe trace.  Everything is
-    # reduced at once to G x G statistics.
+    # so their deleted versions come from per-block pieces collected on the way.  When the
+    # per-block probe products fit inside the remaining max_memory_gb budget, they are cached
+    # during Pass 2 so Pass 3 skips recomputing Z_b (Z_b' W_g); otherwise Pass 3 recomputes
+    # each block's product with the probes.  Everything is reduced at once to G x G statistics.
     t0 = time.time()
+    budget = float(max_memory_gb) * 2.0 ** 30
     md_tot = [m * dsum[k][:, None] for k in range(K)]
+    stored_batches = 0
     for g0, g1 in batches:
         cu = slice(seg[g0].start, seg[g1 - 1].stop)                               # columns of U
         cw = slice(g0 * Bp, g1 * Bp)                                              # columns of W
@@ -1012,6 +1013,20 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
         Ub = U[:, cu]
         SXU, SXW = np.zeros((K, n, nU)), np.zeros((K, n, nW))
         Tb = np.zeros((n, nU))
+        avail = budget - (plan['geno'] + plan['fixed'] + plan['proj'] + plan['per_col'] * (nU + nW))
+        n_cache = float(nb) * K * n * nW
+        if n_cache * sdt.itemsize <= avail:
+            cache_dt = sdt
+        elif store_dtype is None and n_cache * 4.0 <= avail:
+            cache_dt = np.dtype(np.float32)
+        else:
+            cache_dt = None
+        if cache_dt is not None:
+            SXW_b = np.empty((nb, K, n, nW), dtype=cache_dt)
+            Tw = np.empty((n, nW))
+            stored_batches += 1
+        else:
+            SXW_b = Tw = None
         x_b = np.zeros((nb, K, G, g1 - g0))                                        # m' v_b
         xd_b = np.zeros((nb, K, K, G, g1 - g0))                                    # (m d_k)' v_b,l - parts
         for b in range(nb):
@@ -1021,14 +1036,20 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
                 _mat_into(ops[k][b], proj[k][b][:, pu], Tb)
                 SXU[k] += Tb
                 vb.append(_group_rowsum(Ub * Tb, sb))
-                _mat_into(ops[k][b], proj[k][b][:, pw], SXW[k])
+                if SXW_b is not None:
+                    Tw[:] = 0.0
+                    _mat_into(ops[k][b], proj[k][b][:, pw], Tw)
+                    SXW[k] += Tw
+                    SXW_b[b, k] = Tw
+                else:
+                    _mat_into(ops[k][b], proj[k][b][:, pw], SXW[k])
             with blas_threads(nt):
                 for k in range(K):
                     x_b[b, k] = m.T @ vb[k]
                     mdb = m * dblk[b, k][:, None]
                     for l in range(K):
                         xd_b[b, k, l] = (mdb - md_tot[k]).T @ vb[l]               # (m d_b)' v_b - (m d)' v_b
-        del Tb
+        del Tb, Tw
         vt = [_group_rowsum(Ub * SXU[k], sb) for k in range(K)]                    # unnormalized, full sample
         del SXU
         with blas_threads(nt):
@@ -1051,6 +1072,8 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
             st = small[j]
             if j == 0:
                 Sd[:] = SXW
+            elif SXW_b is not None:
+                np.subtract(SXW, SXW_b[j - 1], out=Sd)
             else:
                 Sd[:] = 0.0
                 for k in range(K):
@@ -1063,7 +1086,7 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
                     for l in range(k, K):
                         hh = (Sd[k] * Sd[l]).reshape(n, g1 - g0, Bp).sum(axis=2) / Bp
                         st['estT'][k, l][:, g0:g1] = m.T @ hh
-        del SXW, Sd
+        del SXW, Sd, SXW_b
     timing['products'] = time.time() - t0
 
     # the equations of the full sample and of each deletion
@@ -1087,6 +1110,7 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
                   dict(n_probes=Bp, seed=seed, n_sites=[int(v) for v in cnt]))
     res.diagnostics = dict(n_snps=sites, n_groups=int(G), n_covariate_columns=int(C), store_dtype=sdt.name,
                            n_batches=len(batches), memory_gb=float(total),
+                           stored=bool(stored_batches == len(batches)),
                            kernel=bool(all(getattr(o, 'kernel', False) for ol in ops for o in ol)))
     say('randomized multi-trait Haseman-Elston regression (%s), %d probes (seed %s), jackknife over %d '
         'blocks of SNPs' % ('with the squares' if diagonal else 'distinct pairs', Bp, seed, nb))

@@ -103,6 +103,9 @@ METHODS = {
 CALL_MIN_CM = 2.0
 CALL_END_SD = 0.05
 CALL_SWITCH_PER_CM = 0.033
+# MAF bins (at the bench's frequency) of the per-bin scores: realized error and matched reported
+# variance per proband, bin k covering MAF in [MAF_BINS[k], MAF_BINS[k+1])
+MAF_BINS = (0.0, 0.01, 0.05, 0.5 + 1e-9)
 ALLELES = ('mother_transmitted', 'mother_untransmitted', 'father_transmitted',
            'father_untransmitted')
 
@@ -137,9 +140,13 @@ class PcovTap:
     (by target id) the sum of V / (4 sigma^2) over valid SNPs with MAF >= `min_maf` (at `freq`)
     and their count, NaN cells counted as the prior 1/2 as the engine does."""
 
-    def __init__(self, freq, min_maf=0.01):
+    def __init__(self, freq, min_maf=0.01, sites=None):
         self.p_ref = np.asarray(freq, np.float64)
         self.min_maf = float(min_maf)
+        # the run's columns (impute's `sites`) as global SNP indices: blocks index the run's
+        # columns, `freq_run` and `valid` are kept per run column
+        self.sites = (np.arange(self.p_ref.size) if sites is None
+                      else np.asarray(sites, np.int64))
         self.freq_run = None
         self.valid = None
         self.sums = {}
@@ -164,7 +171,7 @@ class PcovTap:
 
     def _add(self, mth, plan, block, S, V):
         st = plan.state
-        m = self.p_ref.size
+        m = self.sites.size
         if self.freq_run is None:
             self.freq_run = np.full(m, np.nan)
             self.valid = np.zeros(m, bool)
@@ -176,21 +183,32 @@ class PcovTap:
         valid = ~np.asarray(block.invalid, dtype=bool) & (s2 > 0)
         self.freq_run[pos] = p
         self.valid[pos] = valid
-        pr = self.p_ref[pos]
-        keep = valid & (np.minimum(pr, 1 - pr) >= self.min_maf)
+        pr = self.p_ref[self.sites[pos]]
+        mr = np.minimum(pr, 1 - pr)
+        keep = valid & (mr >= self.min_maf)
         fin = np.isfinite(S)
         with np.errstate(invalid='ignore', divide='ignore'):
             v = V / (4.0 * s2[None, :])
         v = np.where(fin & np.isfinite(v), v, 0.5)
-        v = np.where(keep[None, :], v, 0.0)
         tids = np.asarray(plan.target_ids).astype(str)
         ft = np.asarray(st.fam_t)
-        vs = np.zeros(len(tids))
-        np.add.at(vs, ft, v.sum(1))
+        nb = len(MAF_BINS) - 1
         key = (mth.label, id(plan))
-        ent = self.sums.setdefault(key, dict(ids=tids, v=np.zeros(len(tids)), n=0))
+        ent = self.sums.setdefault(key, dict(ids=tids, v=np.zeros(len(tids)), n=0,
+                                             vb=np.zeros((nb, len(tids))),
+                                             nb=np.zeros(nb, np.int64)))
+        vs = np.zeros(len(tids))
+        np.add.at(vs, ft, np.where(keep[None, :], v, 0.0).sum(1))
         ent['v'] += vs
         ent['n'] += int(keep.sum())
+        # per MAF bin (at `p_ref`), over the valid SNPs
+        for b in range(nb):
+            kb = valid & (mr >= MAF_BINS[b]) & (mr < MAF_BINS[b + 1])
+            if kb.any():
+                vb = np.zeros(len(tids))
+                np.add.at(vb, ft, np.where(kb[None, :], v, 0.0).sum(1))
+                ent['vb'][b] += vb
+                ent['nb'][b] += int(kb.sum())
 
     def tau2(self, res, sel):
         """(len(sel),) the matched tau2 at MAF >= min_maf of the result rows `sel` (NaN for
@@ -203,6 +221,21 @@ class PcovTap:
         tids = np.asarray(res.target_ids).astype(str)
         tgt = np.asarray(res.target)[sel]
         return np.array([look.get(tids[t], np.nan) if t >= 0 else np.nan for t in tgt])
+
+    def tau2_bins(self, res, sel):
+        """(n_bins, len(sel)) the matched tau2 per MAF bin (`MAF_BINS`, at `p_ref`; NaN where a
+        bin has no valid SNP or the target has no block variances)."""
+        nb = len(MAF_BINS) - 1
+        look = {}
+        for ent in self.sums.values():
+            with np.errstate(invalid='ignore', divide='ignore'):
+                vb = ent['vb'] / np.where(ent['nb'] > 0, ent['nb'], np.nan)[:, None]
+            for i, t in enumerate(ent['ids'].tolist()):
+                look[t] = vb[:, i]
+        tids = np.asarray(res.target_ids).astype(str)
+        tgt = np.asarray(res.target)[sel]
+        none = np.full(nb, np.nan)
+        return np.array([look.get(tids[t], none) if t >= 0 else none for t in tgt]).T
 
 
 # ---- prepare -----------------------------------------------------------------------------------
@@ -495,26 +528,51 @@ def per_proband(res, prep, rows_sel, tap=None):
         acc['sut'][i], acc['see'][i] = (U0 * T0).sum(1), ((U0 - T0) ** 2).sum(1)
     # matched to the reported variances (`PcovTap`): the run's frequency and validity, over
     # every valid SNP ('all', the engine's tau2) and over those with MAF >= 0.01 ('m01')
+    # (`tap` keeps the run's columns, `sites`; `cols` index them, `gc` the global SNPs)
     if tap is not None and tap.valid is not None:
         pr = tap.freq_run
         ok = tap.valid & np.isfinite(pr)
-        m01 = ok & (maf >= 0.01)
+        maf_r = maf[sites]
+        m01 = ok & (maf_r >= 0.01)
         for name, cols in (('all', np.flatnonzero(ok)), ('m01', np.flatnonzero(m01))):
+            gc = sites[cols]
             sg = np.sqrt(2 * pr[cols] * (1 - pr[cols]))
             mu_, s2_ = 4 * pr[cols], 2 * sg
             n_, e_ = np.zeros(k), np.zeros(k)
             for a in range(0, k, 1024):
                 i = slice(a, a + 1024)
                 U = (np.asarray(ps[sel[i]], dtype=np.float64)[:, cols] - mu_) / s2_
-                T = (S[rows_sel[i]][:, cols].astype(np.float64) - mu_) / s2_
+                T = (S[rows_sel[i]][:, gc].astype(np.float64) - mu_) / s2_
                 fin = np.isfinite(U) & np.isfinite(T)
                 n_[i] = fin.sum(1)
                 e_[i] = np.where(fin, (U - T) ** 2, 0.0).sum(1)
             acc['n_' + name], acc['see_' + name] = n_, e_
+        # per MAF bin (at the bench's frequency) over the valid SNPs: the realized error on the
+        # bench's scale (theta; `see_b<k>`) and on the run's frequency (matched to the reported
+        # variances; `see_rb<k>`)
+        for b in range(len(MAF_BINS) - 1):
+            cols = np.flatnonzero(ok & (maf_r >= MAF_BINS[b]) & (maf_r < MAF_BINS[b + 1]))
+            gc = sites[cols]
+            n_, e_, er_ = np.zeros(k), np.zeros(k), np.zeros(k)
+            if cols.size:
+                pb, prb = p[gc], pr[cols]
+                mu_b, s2_b = 4 * pb, 2 * np.sqrt(2 * pb * (1 - pb))
+                mu_r, s2_r = 4 * prb, 2 * np.sqrt(2 * prb * (1 - prb))
+                for a in range(0, k, 1024):
+                    i = slice(a, a + 1024)
+                    P_ = np.asarray(ps[sel[i]], dtype=np.float64)[:, cols]
+                    T_ = S[rows_sel[i]][:, gc].astype(np.float64)
+                    fin = np.isfinite(P_) & np.isfinite(T_)
+                    n_[i] = fin.sum(1)
+                    e_[i] = np.where(fin, ((P_ - T_) / s2_b) ** 2, 0.0).sum(1)
+                    er_[i] = np.where(fin, ((P_ - T_) / s2_r) ** 2, 0.0).sum(1)
+            acc['n_b%d' % b], acc['see_b%d' % b], acc['see_rb%d' % b] = n_, e_, er_
     tgt = np.asarray(res.target)[sel]
     out = dict(rows=rows_sel, acc=acc,
                tau2=np.asarray(res.tau2, np.float64)[tgt],
                tau2_m01=(tap.tau2(res, sel) if tap is not None else np.full(k, np.nan)),
+               tau2_bins=(tap.tau2_bins(res, sel) if tap is not None and tap.valid is not None
+                          else np.full((len(MAF_BINS) - 1, k), np.nan)),
                theta=np.asarray(res.theta, np.float64)[tgt],
                theta_perp=np.asarray(res.theta_perp, np.float64)[tgt],
                pdiag=(np.asarray(res.pcov.diagonal(), np.float64)[tgt]
@@ -606,6 +664,12 @@ def stage_run(a):
     if label == 'truth':
         return
     m, needs = make_method(label, prep, extra)
+    if a.knot_cm is not None:
+        # stage B's knot spacing (`ChainOptions.knot_cm`), keeping any other chain options
+        import dataclasses
+        from falconer.fam_impute.transmission import ChainOptions
+        o = m.options.get('opts') or ChainOptions()
+        m.options['opts'] = dataclasses.replace(o, knot_cm=float(a.knot_cm))
     rows = _shard_rows(prep, k, K, latent)
     if label.startswith('tm'):
         pp = fam.parents_of(rows)
@@ -639,7 +703,7 @@ def stage_run(a):
     restore = _trace_cache(a, sfx) if label.startswith('tm') else None
     t0 = time.time()
     c0 = time.process_time()
-    tap = PcovTap(prep['freq'])
+    tap = PcovTap(prep['freq'], sites=kw.get('sites'))
     tap.install()
     try:
         res = impute((prep['packed'], n), fam, method, **kw)
@@ -663,7 +727,8 @@ def stage_run(a):
         diag['neff'] = 'error: %r' % (e,)
     out = dict(method=label, shard=(k, K), n_probands=int(rows.size), wall=wall, cpu=cpu,
                peak_rss_gb=peak_rss_gb(), timing=dict(res.timing or {}), own=own,
-               source=src, per=pp_, diag=diag, options=extra)
+               source=src, per=pp_, diag=diag, options=extra, knot_cm=a.knot_cm,
+               maf_sites=bool(a.maf_sites))
     # the imputed sums (RDR reads them)
     np.save(os.path.join(a.work, 'parsum_%s%s.npy' % (tag, sfx)),
             np.asarray(res.par_sum, dtype=np.float32))
@@ -1109,6 +1174,8 @@ def main(argv=None):
     p.add_argument('--tag', default=None, help='output label (default: the method)')
     p.add_argument('--maf-sites', action='store_true',
                    help='impute only the scored SNPs (MAF >= 0.01): tau2 on the MSE\'s SNP set')
+    p.add_argument('--knot-cm', type=float, default=None,
+                   help="transmission stage B's knot spacing (ChainOptions.knot_cm; default 5)")
     p.add_argument('--save-traces', action='store_true')
     p.add_argument('--load-traces', default=None)
     p = sub.add_parser('rdr')

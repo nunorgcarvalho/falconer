@@ -41,6 +41,23 @@ def _pair(rows):
     return G.SegmentIndex(tab).pair('a', 'b')
 
 
+def test_integer_segment_labels_match_string_order_and_phase():
+    # Numeric and lexical order differ. Include reversed, self and short pairs.
+    a = np.array([2, 10, 11, 4])
+    b = np.array([10, 2, 11, 7])
+    tab = dict(chrom=np.array([1, 2, 1, 2]), start_cm=np.zeros(4),
+               end_cm=np.array([5., 4., 8., 1.]), hap1=np.zeros(4, int), hap2=np.ones(4, int))
+    for threshold in (None, 2., 9.):
+        got = G.SegmentIndex(dict(tab, id1=a, id2=b), min_cm=threshold)
+        ref = G.SegmentIndex(dict(tab, id1=a.astype(str), id2=b.astype(str)), min_cm=threshold)
+        np.testing.assert_array_equal(got.ids, ref.ids)
+        assert got.n == ref.n and got.phased == ref.phased
+        for x, y in [('2', '10'), ('10', '2'), ('4', '7'), ('11', '11')]:
+            p, q = got.pair(x, y), ref.pair(x, y)
+            for field in ('chrom', 'start', 'end', 'hap_x', 'hap_y'):
+                np.testing.assert_array_equal(getattr(p, field), getattr(q, field))
+
+
 # ---- the score -----------------------------------------------------------------------------
 
 def test_scores_of_sided_and_mosaic_pairs():

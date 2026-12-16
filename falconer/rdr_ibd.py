@@ -90,10 +90,10 @@ uncertainty is then propagated (jackknife).  The overidentification statistic
 (b - L theta)' S_b^-1 (b - L theta) ~ chi2(C - 3) tests the map.
 
 Calibration (tests/api/_rdr_ibd_sim.py, unlinked loci, one deme, coverage about 0.5 from
-siblings, n about 1500, v = (0.4, 0.1, 0.15), 180 phenotypes over 9 structures): with the
+siblings, n about 1500, v = (0.4, 0.1, 0.15), 200 phenotypes over 10 structures): with the
 identity calibration on the observed classes, sibships left out, v_o, v_op, v_p unbiased
-(|z| <= 1.1) with sandwich SE/SD 1.10, 1.10, 1.01; keeping the sibships (with the sibling
-component) also unbiased here, SD about 8% smaller for v_p; GLS and OLS agree (|z| <= 0.8,
+(|z| <= 1.0) with sandwich SE/SD 1.12, 1.11, 0.99; keeping the sibships (with the sibling
+component) also unbiased here, SD about 9% smaller for v_p; GLS and OLS agree (|z| <= 0.7,
 same SE/SD), hence OLS by default.
 
 var_e = var_e(fit) + sum_c b_c mean(diag_c) - (v_o + v_op + v_p): the modeled self-variance

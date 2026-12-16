@@ -81,11 +81,12 @@ from dataclasses import dataclass
 import numpy as np
 
 from ._tools import import_tool
+from .grm import DGRMOperator, DominanceOperator
 from .he import HEResult, _sd, _shares
 from .pca import Standardized
 from .threads import available_cpus, blas_threads
 
-__all__ = ['HEStreamResult', 'fit_streaming']
+__all__ = ['HEStreamResult', 'fit_streaming', 'fit_dominance', 'fit_additive_dominance', 'fit_dgrm']
 
 _DECODE_DOUBLES = 1 << 23          # decoded doubles per diagonal step: 64 MB
 
@@ -263,23 +264,10 @@ def _apply(ops, comps, X, cnt):
     return out / cnt[:, None, None]
 
 
-def _sandwich_streaming(ops, comps, Q, W, KW, d, cnt, theta, M, diagonal, max_memory_gb,
-                        se_probes=None):
-    """The Gaussian sandwich of `he.fit` (se='sandwich'), cov(theta) = M^-1 cov(q) M^-T with
-    cov(q_a, q_b) = 2 tr(A_a V' A_b V'), V' = P V P at the fitted V, estimated from the fit's
-    own probes w = P z (Hutchinson): tr(A_a V' A_b V') ~ mean_w (V' A_a w)'(A_b V' w).  As
-    w = P w and V' P = V', E[w' A_a V' A_b V' w] = tr(A_a V' A_b V') exactly.
-
-    W (n, B) the projected probes and KW (K, n, B) their products K_k W from the fit, d (K, n)
-    the diagonals (None with diagonal=True; A_a = K_a - D_a otherwise).  The sandwich uses
-    the first se_probes of them (default all): one more pass over the genotypes, on
-    (K + 1) se_probes columns ([V' w, P A_a w]), in batches of probes that keep its output
-    within max_memory_gb / 2.
-
-    Also returns the Monte Carlo covariance of theta from the random traces: theta =
-    M^-1 q with M's probe terms a mean over probes, so cov_mc = M^-1 C M^-T with C (K + 1,
-    K + 1) the covariance over probes of the per-probe terms M^(j)[:K, :K] theta[:K], / B."""
-    K = len(comps)
+def _sandwich_from_apply(apply_fn, K, Q, W, KW, d, theta, M, diagonal, max_memory_gb,
+                         se_probes=None):
+    """Randomized Gaussian sandwich + Monte Carlo variance of theta given an operator
+    `apply_fn(X) -> (K, n, L)` applying each component K_k to X."""
     n, B_all = W.shape
     B = B_all if se_probes is None else int(min(max(1, se_probes), B_all))
 
@@ -302,7 +290,7 @@ def _sandwich_streaming(ops, comps, Q, W, KW, d, cnt, theta, M, diagonal, max_me
         b = j.stop - j.start
         Hb = H[:, j]
         PA = [proj(AW[a][:, j]) for a in range(K)]        # P A_a w
-        RX = _apply(ops, comps, np.hstack([Hb] + PA), cnt)
+        RX = apply_fn(np.hstack([Hb] + PA))
         T = []
         for a in range(K):                                # V' A_a w = P V P A_a w
             V = theta[K] * PA[a]
@@ -328,6 +316,26 @@ def _sandwich_streaming(ops, comps, Q, W, KW, d, cnt, theta, M, diagonal, max_me
                                 - np.einsum('ij,ij->j', QKW[a], QKW[k]))
     C = np.cov(U) / B if B > 1 else np.zeros((K + 1, K + 1))
     return cov, Minv @ C @ Minv.T
+
+
+def _sandwich_streaming(ops, comps, Q, W, KW, d, cnt, theta, M, diagonal, max_memory_gb,
+                        se_probes=None):
+    """The Gaussian sandwich of `he.fit` (se='sandwich'), cov(theta) = M^-1 cov(q) M^-T with
+    cov(q_a, q_b) = 2 tr(A_a V' A_b V'), V' = P V P at the fitted V, estimated from the fit's
+    own probes w = P z (Hutchinson): tr(A_a V' A_b V') ~ mean_w (V' A_a w)'(A_b V' w).  As
+    w = P w and V' P = V', E[w' A_a V' A_b V' w] = tr(A_a V' A_b V') exactly.
+
+    W (n, B) the projected probes and KW (K, n, B) their products K_k W from the fit, d (K, n)
+    the diagonals (None with diagonal=True; A_a = K_a - D_a otherwise).  The sandwich uses
+    the first se_probes of them (default all): one more pass over the genotypes, on
+    (K + 1) se_probes columns ([V' w, P A_a w]), in batches of probes that keep its output
+    within max_memory_gb / 2.
+
+    Also returns the Monte Carlo covariance of theta from the random traces: theta =
+    M^-1 q with M's probe terms a mean over probes, so cov_mc = M^-1 C M^-T with C (K + 1,
+    K + 1) the covariance over probes of the per-probe terms M^(j)[:K, :K] theta[:K], / B."""
+    return _sandwich_from_apply(lambda X: _apply(ops, comps, X, cnt), len(comps), Q, W, KW, d,
+                                theta, M, diagonal, max_memory_gb, se_probes=se_probes)
 
 
 def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jackknife=True,
@@ -405,9 +413,9 @@ def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jac
 # --------------------------------------------------------------------------
 # public entry point
 # --------------------------------------------------------------------------
-def _blocks_of(geno, keep, n_blocks, n_threads):
-    """Per-block pca.Standardized operators over contiguous site blocks of one genotype
-    input (Bed, (packed, n) tuple or dense (n, m) dosages), rows `keep`."""
+def _blocks_of(geno, keep, n_blocks, n_threads, op_cls=Standardized):
+    """Per-block operators (`pca.Standardized` or `grm.DominanceOperator`) over contiguous site
+    blocks of one genotype input (Bed, (packed, n) tuple or dense (n, m) dosages), rows `keep`."""
     if isinstance(geno, tuple):
         packed, n_all = geno
         packed = np.asarray(packed)
@@ -425,7 +433,7 @@ def _blocks_of(geno, keep, n_blocks, n_threads):
     if m < n_blocks:
         raise ValueError('n_blocks (%d) exceeds the number of sites (%d)' % (n_blocks, m))
     edges = np.linspace(0, m, n_blocks + 1).round().astype(np.int64)
-    ops = [Standardized(sub(edges[b], edges[b + 1]), individuals=keep, n_threads=n_threads)
+    ops = [op_cls(sub(edges[b], edges[b + 1]), individuals=keep, n_threads=n_threads)
            for b in range(n_blocks)]
     return ops, int(n_all), int(m)
 
@@ -612,6 +620,274 @@ def _fit_ops(ops, terms, comps, yk, Xk, cnames, individuals, *, diagonal, n_prob
         % ('with the squares' if diagonal else 'distinct pairs', n, int(n_probes), seed,
            'jackknife over %d blocks of sites' % n_blocks if jackknife else
            ('sandwich from %d of the probes' % n_se if sandwich else 'none')))
+    for e in res.table():
+        say('  %-24s %12.6g  (se %.4g)' % (e.name, e.estimate, e.se))
+    res.timing = dict(timing, total=time.time() - t_start)
+    return res
+
+
+def _prep_y_X(n_all, y, X, add_intercept, covariate_names, say):
+    """Validate y and X, prepend intercept if requested, and return (keep, y, X, cnames)."""
+    y = np.asarray(y, dtype=np.float64)
+    if y.ndim == 2 and y.shape[1] == 1:
+        y = y[:, 0]
+    if y.ndim != 1 or y.shape[0] != n_all:
+        raise ValueError('y must be (n,) with one value per individual (%d), got shape %s'
+                         % (n_all, y.shape))
+    if X is None:
+        X = np.zeros((n_all, 0))
+        cnames = []
+    else:
+        X = np.asarray(X, dtype=np.float64)
+        X = X[:, None] if X.ndim == 1 else X
+        if X.shape[0] != n_all:
+            raise ValueError('X must have one row per individual (%d), got %s' % (n_all, X.shape))
+        cnames = list(covariate_names) if covariate_names is not None else \
+            ['x%d' % (j + 1) for j in range(X.shape[1])]
+        if len(cnames) != X.shape[1]:
+            raise ValueError('covariate_names must name each column of X')
+    if add_intercept:
+        X = np.column_stack([np.ones(n_all), X])
+        cnames = ['intercept'] + cnames
+    if X.shape[1] == 0:
+        raise ValueError('no fixed effects: add_intercept=False needs covariates in X')
+    keep = np.flatnonzero(np.isfinite(y) & np.all(np.isfinite(X), axis=1))
+    if len(keep) < n_all:
+        say('%d of %d individuals have the phenotype and every covariate observed' % (len(keep), n_all))
+    if len(keep) < 10:
+        raise ValueError('there are <10 individuals in analysis.')
+    return keep, y, X, cnames
+
+
+def fit_dominance(geno, y, X=None, *, with_additive=True, grm_names=None, diagonal=False,
+                  n_probes=50, seed=0, se='jackknife', n_blocks=100, add_intercept=True,
+                  covariate_names=None, max_memory_gb=1.0, log=None, n_threads=1, se_probes=20):
+    """Streaming randomized dominance (or joint additive + dominance) Haseman-Elston
+    regression directly from genotypes via `grm.DominanceOperator` backed by `falconer.bedops`,
+    without forming any n x n GRM.
+
+    At each polymorphic SNP j with counted-allele frequency p_j, the dominance operator uses
+    the orthogonal lookup table [-p_j/(1-p_j), 1, -(1-p_j)/p_j] for dosages (0, 1, 2) and 0
+    for missing calls, matching `falconer.grm.dominance`.  When `with_additive=True` (default),
+    fits K_A = Z_A Z_A'/M and K_D = Z_D Z_D'/M jointly (estimating h2_A, h2_D, and var_e in
+    O(n m B) time and O(n B) working RAM); when `with_additive=False`, fits K_D alone.
+
+    Returns an HEStreamResult with component names ['add', 'dom'] (or ['dom']) by default."""
+    t_start = time.time()
+    msgs = []
+
+    def say(*a):
+        line = ' '.join(str(x) for x in a)
+        msgs.append(line)
+        if log is not None:
+            log(line)
+
+    if se not in ('jackknife', 'sandwich', None, 'none'):
+        raise ValueError("se must be 'jackknife', 'sandwich' or None, got %r" % (se,))
+    jackknife = se == 'jackknife'
+    nt = int(n_threads) if n_threads else available_cpus()
+    K = 2 if with_additive else 1
+    default_names = ['add', 'dom'] if with_additive else ['dom']
+    comps = list(default_names) if grm_names is None else [str(v) for v in grm_names]
+    if len(comps) != K:
+        raise ValueError('grm_names must name each of the %d component(s)' % K)
+    if len(set(comps)) != K:
+        raise ValueError('the component names must be distinct: %s' % comps)
+    n_all = _n_rows(geno)
+    keep, y, X, cnames = _prep_y_X(n_all, y, X, add_intercept, covariate_names, say)
+    n_blocks = int(n_blocks)
+    if n_blocks < (2 if jackknife else 1):
+        raise ValueError('n_blocks must be at least 2 for the jackknife')
+
+    t0 = time.time()
+    ops, n_sites_all = [], []
+    if with_additive:
+        oa, _, m_a = _blocks_of(geno, keep, n_blocks, nt, op_cls=Standardized)
+        ops.append(oa)
+        n_sites_all.append(m_a)
+    od, _, m_d = _blocks_of(geno, keep, n_blocks, nt, op_cls=DominanceOperator)
+    ops.append(od)
+    n_sites_all.append(m_d)
+    timing = dict(setup=time.time() - t0)
+    return _fit_ops(ops, [dict(terms=[(k, k, 1.0)]) for k in range(K)], comps, y[keep], X[keep],
+                    cnames, keep, diagonal=diagonal, n_probes=n_probes, seed=seed,
+                    jackknife=jackknife, n_blocks=n_blocks, max_memory_gb=max_memory_gb,
+                    say=say, msgs=msgs, timing=timing, t_start=t_start,
+                    diagnostics=dict(n_snps=n_sites_all, model='additive_dominance' if with_additive else 'dominance'),
+                    sandwich=se == 'sandwich', se_probes=se_probes)
+
+
+def fit_additive_dominance(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=50,
+                           seed=0, se='jackknife', n_blocks=100, add_intercept=True,
+                           covariate_names=None, max_memory_gb=1.0, log=None, n_threads=1,
+                           se_probes=20):
+    """Joint streaming randomized additive + dominance Haseman-Elston regression (equivalent to
+    `fit_dominance(..., with_additive=True)`)."""
+    return fit_dominance(geno, y, X, with_additive=True, grm_names=grm_names, diagonal=diagonal,
+                         n_probes=n_probes, seed=seed, se=se, n_blocks=n_blocks,
+                         add_intercept=add_intercept, covariate_names=covariate_names,
+                         max_memory_gb=max_memory_gb, log=log, n_threads=n_threads,
+                         se_probes=se_probes)
+
+
+def fit_dgrm(geno, y, X=None, *, method='between_chroms', chrom=None, with_grm=True,
+             grm_names=None, diagonal=False, n_probes=50, diag_probes=None, seed=0,
+             se='sandwich', add_intercept=True, covariate_names=None, max_memory_gb=1.0,
+             log=None, n_threads=1, se_probes=20):
+    """Streaming randomized DGREML (disequilibrium Haseman-Elston regression, Zhang et al.
+    2025) directly from genotypes via `grm.DGRMOperator` backed by `falconer.bedops`.
+
+    Matches `he.fit(grm.dgrm(geno, method=method, chrom=chrom, with_grm=with_grm), y, X)` in
+    O(n m B) time and O(n B) working RAM (< 2 GB at n = 100k vs 240 GB dense `grm.dgrm`).
+
+    method       'between_chroms' (default) or 'genome_wide'
+    chrom        (m,) chromosome labels (default: Bed .bim CHR; required for 'between_chroms')
+    with_grm     True (default): fit [grm, dgrm] jointly; False: fit [dgrm] alone
+    n_probes     Rademacher probes for tr(P K_a P K_b) (default 50)
+    diag_probes  independent Rademacher probes for diag(D) and tr(D) normalization
+                 (default max(n_probes, 100))
+    se           'sandwich' (default; randomized Gaussian sandwich + MC variance) or None
+    se_probes    probes used for the sandwich traces (default 20, capped at n_probes)
+
+    Returns an HEStreamResult."""
+    from scipy.linalg import qr
+    t_start = time.time()
+    msgs = []
+
+    def say(*a):
+        line = ' '.join(str(x) for x in a)
+        msgs.append(line)
+        if log is not None:
+            log(line)
+
+    if se not in ('sandwich', None, 'none'):
+        raise ValueError("fit_dgrm: se must be 'sandwich' or None, got %r" % (se,))
+    sandwich = se == 'sandwich'
+    B = int(n_probes)
+    if B < 1:
+        raise ValueError('n_probes must be positive')
+    Bd = max(B, 100) if diag_probes is None else int(diag_probes)
+    if Bd < 1:
+        raise ValueError('diag_probes must be positive')
+    nt = int(n_threads) if n_threads else available_cpus()
+    K = 2 if with_grm else 1
+    default_names = ['grm', 'dgrm'] if with_grm else ['dgrm']
+    comps = list(default_names) if grm_names is None else [str(v) for v in grm_names]
+    if len(comps) != K:
+        raise ValueError('grm_names must name each of the %d component(s)' % K)
+    if len(set(comps)) != K:
+        raise ValueError('the component names must be distinct: %s' % comps)
+
+    n_all = _n_rows(geno)
+    keep, y, X, cnames = _prep_y_X(n_all, y, X, add_intercept, covariate_names, say)
+    t0 = time.time()
+    op = DGRMOperator(geno, method=method, chrom=chrom, individuals=keep, n_threads=nt)
+    inout = import_tool('fastgreml', 'inout')
+    yk = y[keep]
+    Xk, cnames = inout.independent_columns(X[keep], cnames, say)
+    Q, _ = qr(Xk, mode='economic')
+    n, c = len(yk), Q.shape[1]
+    timing = dict(setup=time.time() - t0)
+
+    # Independent RNG streams for (1) diag/trace normalization and (2) moment probes
+    ss = np.random.SeedSequence(seed)
+    s_diag, s_mom = ss.spawn(2)
+    with blas_threads(1):
+        t0 = time.time()
+        d_D, scale = op.estimate_diag_and_trace(n_probes=Bd, seed=s_diag)
+        d_K = op.exact_diag_S() / float(op.m_poly) if with_grm else None
+        timing['diag'] = time.time() - t0
+
+        t0 = time.time()
+        rng = np.random.default_rng(s_mom)
+        Zp = rng.integers(0, 2, size=(n, B)).astype(np.float64) * 2.0 - 1.0
+        W = Zp - Q @ (Q.T @ Zp)
+        r = yk - Q @ (Q.T @ yk)
+        R = np.ascontiguousarray(np.column_stack([W, Q, r]))
+
+        def apply_all(V):
+            if with_grm:
+                DV, KV = op.matvec(V, return_K=True)
+                return np.stack([KV, DV], axis=0)
+            return op.matvec(V, return_K=False)[None, :, :]
+
+        KR_all = apply_all(R)                              # (K, n, B + c + 1)
+        timing['passes'] = time.time() - t0
+
+        KW = KR_all[:, :, :B]
+        KQ = KR_all[:, :, B:B + c]
+        Kr = KR_all[:, :, B + c]
+        QKW = [Q.T @ KW[k] for k in range(K)]
+        QKQ = [Q.T @ KQ[k] for k in range(K)]
+
+        M = np.zeros((K + 1, K + 1))
+        q = np.zeros(K + 1)
+        for a in range(K):
+            for k in range(a, K):
+                t = (np.vdot(KW[a], KW[k]) - np.vdot(QKW[a], QKW[k])) / float(B)
+                M[a, k] = M[k, a] = t
+        tr_raw = ([float(d_K.sum()), op.between_share * float(n)] if with_grm
+                  else [op.between_share * float(n)])
+        trPK = np.array([tr_raw[k] - float(np.trace(QKQ[k])) for k in range(K)])
+        M[:K, K] = trPK
+        M[K, :K] = trPK
+        M[K, K] = float(n - c)
+        for k in range(K):
+            q[k] = float(r @ Kr[k])
+        q[K] = float(r @ r)
+
+        d_arr = None
+        if not diagonal:
+            d_arr = np.stack([d_K, d_D], axis=0) if with_grm else d_D[None, :]
+            pdiag = [d_arr[k] - 2.0 * np.sum(Q * KQ[k], axis=1) + np.sum((Q @ QKQ[k]) * Q, axis=1)
+                     for k in range(K)] + [1.0 - np.sum(Q * Q, axis=1)]
+            rr2 = r * r
+            for a in range(K):
+                M[a] -= [float(d_arr[a] @ p) for p in pdiag]
+                q[a] -= float(d_arr[a] @ rr2)
+            # Remove quadratic plug-in bias E[hat_d_D^2] - d_D^2 = Var(hat_d_D) from M[d_idx, d_idx]
+            d_idx = K - 1
+            M[d_idx, d_idx] += float(np.sum(op.diag_X_var)) * (scale ** 2)
+        theta = np.linalg.solve(M, q)
+
+        cov_sw = cov_mc = None
+        if sandwich:
+            t0 = time.time()
+            cov_sw, cov_mc = _sandwich_from_apply(apply_all, K, Q, W, KW, d_arr, theta, M,
+                                                  bool(diagonal), max_memory_gb, se_probes=se_probes)
+            timing['sandwich'] = time.time() - t0
+
+    shares = _shares(theta)
+    n_se = int(B) if se_probes is None else int(min(max(1, se_probes), B))
+    if sandwich:
+        cov = cov_sw + cov_mc
+        tot = theta.sum()
+        J = np.zeros((K + 2, K + 1))
+        J[:K + 1] = (np.eye(K + 1) - shares[:K + 1, None]) / tot
+        J[K + 1] = (np.r_[np.ones(K), 0.0] - shares[K + 1]) / tot
+        scov = J @ cov @ J.T
+    else:
+        cov = np.full((K + 1, K + 1), np.nan)
+        scov = np.full((K + 2, K + 2), np.nan)
+    shares_se = _sd(scov)
+    diag = dict(condition=float(np.linalg.cond(M)), n_covariates=int(c), kernel=bool(op.kernel),
+                method=method, between_share=float(op.between_share), trace_scale=float(scale),
+                diag_probes=int(Bd), n_snps=[int(op.m)] * K)
+    if sandwich:
+        with np.errstate(invalid='ignore', divide='ignore'):
+            diag['se_mc_share'] = [float(v) for v in np.diag(cov_mc) / np.diag(cov)]
+    res = HEStreamResult(
+        components=list(comps), covariates=list(cnames), n=int(n), var=theta, var_se=_sd(cov),
+        cov=cov, pve=shares[:K + 1], pve_se=shares_se[:K + 1], pve_cov=scov[:K + 1, :K + 1],
+        h2=float(shares[K + 1]), h2_se=float(shares_se[K + 1]),
+        se_method='sandwich' if sandwich else 'none',
+        diagonal=bool(diagonal), M=M, q=q, se_probes=n_se if sandwich else 0,
+        se_seed=seed if sandwich else None,
+        n_blocks=0, jackknife=None, individuals=keep,
+        messages=msgs, diagnostics=diag, n_probes=int(B), seed=seed, n_sites=[int(op.m_poly)] * K)
+    say('streaming randomized DGREML (%s, %s), n = %d, %d probes (seed %s), standard errors: %s'
+        % (method, 'with the squares' if diagonal else 'distinct pairs', n, B, seed,
+           'sandwich from %d of the probes' % n_se if sandwich else 'none'))
     for e in res.table():
         say('  %-24s %12.6g  (se %.4g)' % (e.name, e.estimate, e.se))
     res.timing = dict(timing, total=time.time() - t_start)

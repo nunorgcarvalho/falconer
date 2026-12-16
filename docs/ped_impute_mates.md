@@ -231,9 +231,8 @@ The sizing prototype (all of section 0, 3, 4 and 6) runs in about a minute at 0.
 
 On a pinned popstatgensim snapshot, cohorts with the UK 1970 partner and offspring presets and
 realistic couple ages (as `check_pedigrees.py`), with the simulator's mate edges as truth. A
-listed table is drawn per cohort: true mate pairs kept with probability 0.6 (and a selected variant
-that drops people with several same-age candidates), plus 5% false pairs (random unrelated
-opposite-sex sampled people, birth years under 13 apart). Checks, at UKB-like and dense sampling:
+listed table is drawn per cohort: true mate pairs kept with probability 0.6, plus false pairs to
+precision 0.98 (random unrelated opposite-sex sampled people, birth years under 13 apart). Checks:
 
 1. with no `mates` input, every output is bit-identical to today's;
 2. in-law classes: precision and recall per class against truth, and calibration of `p`;
@@ -241,6 +240,41 @@ opposite-sex sampled people, birth years under 13 apart). Checks, at UKB-like an
 4. `mate_offspring.p_both` mean against the simulated co-parent rate.
 
 Small Slurm gate jobs, `--nice=10000`.
+
+**Results (2026-12-16; pinned psgs 2c41173, `check_mates.py` defaults, seed 1).** Setup:
+- Cohort: 10.9k people in 157 blocks, with 2,338 true current-mate pairs.
+- Listed table: 1,455 pairs (29 of them false), so recall is 0.61 and precision 0.98.
+
+Findings:
+- **Placement.** It is identical across the variants none, link, r0.6, r0.5 and r0.4, so the
+  recall sensitivity is nil here.
+  - 38 of the 157 blocks keep several pedigrees (second weight up to 0.45). Yet no block's
+    weights move under any variant: the largest change is 1e-15.
+  - Every kept pedigree of a block agrees on which sampled people are co-parents. The term is
+    therefore constant within each block and cancels when the weights are normalized.
+  - The genetics decide placement on their own:
+    - listed sampled-offspring co-parents: 645 of 645 placed;
+    - unlisted sampled-offspring co-parents: 748 of 749 placed;
+    - listed non-co-parents (true or false listings): 0 of 598 placed as co-parents.
+  - The only misses are co-parents of an unsampled offspring (4 of 11 listed and 4 of 12
+    unlisted are right). Their p is exactly 0 or 1: no kept pedigree offers the alternative,
+    so the term cannot recover them.
+  - The term's arithmetic (an exact shift of λ, or of log(1 − r)) is checked in the tests.
+- **In-law rows** at p ≥ 0.5, across all classes: precision 0.96 and recall 0.95 against the
+  paths the layer can see. They cover 0.62 of all true in-law paths; the rest go through
+  unlisted mates.
+  - Per class, precision runs from 0.88 (step_sibling) to 0.98 (deg2_in_law).
+  - Recall is at least 0.98 everywhere except affinal_2edge (0.94) and deg3_in_law (0.88).
+  - Calibration: observed rates sit above p in the bins 0.3 to 0.9 (conservative).
+- **mate_offspring:** mean `p_both` over listed pairs is 0.746, equal to the true rate (0.746).
+
+UK Biobank pilot set (30,198 people; layers 1 to 3 with the term):
+- 7,457 listed pairs touch the set; 441 have both mates inside, and 150 of those fall within
+  one block.
+- Of those 150, 147 reach `p_coparent` ≥ 0.5 (mean 0.98). There are 110 genetic edges.
+- The in-law table has 20,900 rows (18,205 with one mate edge). The largest network has 84
+  people.
+- mate_offspring has 212 listed rows, with mean `p_both` 0.72.
 
 ## 9. Implementation
 

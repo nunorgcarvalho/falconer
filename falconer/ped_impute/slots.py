@@ -333,6 +333,13 @@ class _Henderson:
         K.eliminate_zeros()
         return K
 
+    def dense_matrix(self, nodes):
+        """Dense (k, k) kinship matrix among nodes."""
+        if self.dense:
+            Tq = self.rows(nodes)
+            return 0.5 * ((Tq * self.D) @ Tq.T)
+        return self.matrix(nodes).toarray()
+
 
 def kinship_pairs(mother, father, a, b):
     """Pedigree kinship $\\phi(a_k, b_k)$ of each pair, exact (module notes).
@@ -577,6 +584,7 @@ class Partition:
         self._pin = [False] * L.N
         self._q = None
         self._H = None
+        self._canon = None
 
     # -- basics ------------------------------------------------------------------------------
 
@@ -603,6 +611,7 @@ class Partition:
         p.__dict__.update(self.__dict__)
         for a in ('_parent', '_size', '_csex', '_row', '_up', '_pin'):
             setattr(p, a, list(getattr(self, a)))
+        p._canon = None
         return p
 
     def find(self, s):
@@ -668,6 +677,7 @@ class Partition:
             self._merge(a, b, queue)
         self._q = None
         self._H = None
+        self._canon = None
         self._check()
 
     def identify_all(self, pairs):
@@ -696,6 +706,7 @@ class Partition:
         evidence says which parent it is).  Returns self."""
         self._pin[self.find(int(s))] = True
         self._q = None
+        self._canon = None
         return self
 
     # -- the quotient and the constraints ---------------------------------------------------
@@ -931,9 +942,17 @@ class Partition:
 
     def canonical(self):
         """The mirror image whose key is `canonical_key()`, as a new partition."""
+        if self._canon is not None:
+            return self._canon
         q = self.quotient()
-        labels = self._image(self._canonical_flip())
-        return self._from_classes(labels, q.pinned)
+        flip = self._canonical_flip()
+        if not flip.any():
+            self._canon = self
+            return self
+        c = self._from_classes(self._image(flip), q.pinned)
+        c._canon = c
+        self._canon = c
+        return c
 
     # -- construction from labels or a known pedigree -------------------------------------------
 
@@ -992,6 +1011,7 @@ class Partition:
         p._pin = pin.tolist()
         p._q = None
         p._H = None
+        p._canon = None
         p._check()
         return p
 

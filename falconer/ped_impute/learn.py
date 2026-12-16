@@ -443,10 +443,14 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
     q_un = codes.index(T.UNRELATED) if T.UNRELATED in codes else None
     q_ds = codes.index(T.DISTANT) if has_ds else None
     L, Lm = _loglik(pd, codes, lib, sp, ages, age_weighted_classes)
+    lpi = _log_listed(pd, codes, lib, sp)
+    lpi_nu = dict(sp.nuisance)
     history = []
     prev = -np.inf
     for it in range(int(n_iter) + 1):
-        lpi = _log_listed(pd, codes, lib, sp)
+        if sp.nuisance != lpi_nu:
+            lpi = _log_listed(pd, codes, lib, sp)
+            lpi_nu = dict(sp.nuisance)
         lpu = _log_prior(sp, codes, S0)
         joint = L + lpu
         ll = float((_lse(joint) - _lse(lpu + lpi[None, :])).sum())

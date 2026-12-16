@@ -42,7 +42,7 @@ child's year given the parent's does not depend on the cohort's distribution of 
 Known participation (`Participation`).  A flat window is not enough when eligibility is on age
 at a visit and participation varies with that age (UK Biobank: aged 40-69 on the visit date,
 participation about 3% at 40-44 and 9% at 60 and over).  Given $b_i$, the sampled relative $j$
-with visit year $v_j$ has $b_j$ with density proportional to $g_R(b_j - b_i)\, w(v_j - b_j)$,
+with visit year $v_j$ has $b_j$ with density proportional to $g_R(b_j - b_i)\\, w(v_j - b_j)$,
 $w$ the relative participation by age at the visit, zero outside the eligible ages:
 `log_window_mass` then integrates $g_R$ against $w$, band by band (`log_density_window` omits
 the factor $w(v_j - b_j)$ itself, free of the age parameters).  The visit date enters per

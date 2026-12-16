@@ -10,8 +10,8 @@ tracks their realized genome sharing.
     relreg.placebo(pi, area_1, area_2)                              # companion analyses (below)
     res = relreg.fit_cross(pi, Y1, Y2, family=fam, traits=names)     # -> CrossResult (two or more traits)
     res.get('cov_a', traits=('bmi', 'waist')), res.get('rg', traits=('bmi', 'waist'))
-    res = relreg.fit_by_kind(pi, y1, y2, kind, groups=degree, reference='full siblings', family=fam)
-    res = relreg.moderated(pi, y1, y2, {'mean age': age / 10}, family=fam)      # V_A along age
+    res = relreg.fit_by_reltype(pi, y1, y2, reltype, groups=degree, reference='full siblings', family=fam)
+    res = relreg.gxe(pi, y1, y2, {'mean age': age / 10}, family=fam)      # V_A along age
     res = relreg.by_stratum(pi, age_band, y1, y2, fam, reference='youngest')    # K levels
 
 `falconer.sibreg` is the full-sibling front end (sibling regression): the same estimator with
@@ -138,10 +138,10 @@ and of the round-2 package (modules relreg_lib, ukbext_lib; tests compare agains
 FALCONER_SIBREG_REF_ROUND2 points at a copy, and against tests/api/data/relreg_round2_golden.npz):
 
     cross_regression, cross_trait_table        fit_cross
-    pooled_regression, by_degree               fit_by_kind (differences: set minus reference,
+    pooled_regression, by_degree               fit_by_reltype (differences: set minus reference,
                                                the negative of by_degree's)
-    pooled_cross_regression                    fit_cross_by_kind
-    moderated_regression; moderated_by_kind    moderated; pool of moderated fits
+    pooled_cross_regression                    fit_cross_by_reltype
+    moderated_regression; moderated_by_kind    gxe; pool of gxe fits
     regression_by_stratum                      by_stratum (several levels)
     genetic_correlation, ratio_jackknife, fixed_effect_meta, expected_se, connected_families,
     block_composite, slope_within_and_between  the same names
@@ -181,22 +181,25 @@ time, `fit_cross` for pairs of traits (covariances, genetic correlations rg = C_
 for each regression, within-person and cross-member covariances, the covariance shared at zero
 sharing), all with leave-one-block-out values over the same blocks.
 
-Several kinds of relative pair
-------------------------------
-`fit_by_kind` and `fit_cross_by_kind` fit each kind of pair apart (its own intercepts, so
-sharing is centered on each kind's own mean), then `pool` combines the kinds by inverse
-variance, element by element, for groups of kinds (e.g. degrees) and for all kinds, and takes
-every set minus a reference set.  Pooled leave-one-block-out values are the same combination of
-the kinds' values, so SEs and differences keep the covariance between kinds of one family.
-`pool` takes any set of `fit`, `fit_cross` or `moderated` results on the same blocks.
+Several relationship types
+--------------------------
+Relative pairs can be split into relationship types (reltypes: for example degree combined with
+a band of age gap).  `fit_by_reltype` and `fit_cross_by_reltype` fit each reltype apart (its own
+intercepts, so sharing is centered on each reltype's own mean), then `pool` combines the
+reltypes by inverse variance, element by element, for groups of reltypes (e.g. degrees) and for
+all reltypes, and takes every set minus a reference set.  Pooled leave-one-block-out values are
+the same combination of the reltypes' values, so SEs and differences keep the covariance between
+reltypes of one family.  `pool` takes any set of `fit`, `fit_cross` or `gxe` results on
+the same blocks.
 
-Strata and moderators
----------------------
+Strata and gene-environment interaction
+---------------------------------------
 `by_stratum` fits each level of a pair label (a 0/1 flag, an age band, a mover class) and every
-level minus a reference.  `moderated` lets V_A change linearly along properties of the pair
-(mean age, age gap): for each response the slope on sharing gets an interaction with each
-centered moderator; V_A at the moderators' means and its trends are combined across the two
-halves as in `fit`.
+level minus a reference.  `gxe` estimates gene-environment interaction: V_A changes linearly
+along measured properties of the pair (moderators such as mean age or age gap).  For each
+response the slope on sharing gets an interaction with each centered moderator, while the
+moderators' own terms absorb purely environmental shifts in resemblance; V_A at the
+moderators' means and its trends are combined across the two halves as in `fit`.
 
 Extending to other relationship classes
 ---------------------------------------
@@ -218,8 +221,8 @@ import numpy as np
 from .results import Result
 
 __all__ = [
-    'RelRegResult', 'CrossResult', 'ModeratedResult', 'PooledResult', 'ByStratumResult', 'Statistics', 'REGRESSIONS',
-    'fit', 'fit_cross', 'moderated', 'fit_by_kind', 'fit_cross_by_kind', 'pool',
+    'RelRegResult', 'CrossResult', 'GxEResult', 'PooledResult', 'ByStratumResult', 'Statistics', 'REGRESSIONS',
+    'fit', 'fit_cross', 'gxe', 'fit_by_reltype', 'fit_cross_by_reltype', 'pool',
     'by_stratum', 'class_summary', 'halves_by_class', 'placebo',
     'cluster_fixed_effects', 'cluster_variance_of_sharing',
     'sharing_gap', 'sharing_gap_given', 'sharing_slope', 'sharing_by_class', 'sharing_predictors',
@@ -490,7 +493,7 @@ class RelRegResult(Result):
                     yield 'offset', lab, (), self.class_offset[c], self.class_offset_se[c]
 
     def _pool_parts(self):
-        """{param: (estimate, se, loo, namer)} of the quantities `pool` combines across kinds."""
+        """{param: (estimate, se, loo, namer)} of the quantities `pool` combines across reltypes."""
         R = self.regressions
 
         def namer(prm):
@@ -1590,15 +1593,15 @@ def fit_cross(pi, y1, y2, *, family=None, strata=None, relationship=None, expect
 
 
 # ---------------------------------------------------------------------------------------------
-# moderated regression: V_A along properties of the pair
+# gxe: V_A along measured properties of the pair (gene-environment interaction)
 # ---------------------------------------------------------------------------------------------
 
 _RESPONSES = ('sq_diff', 'sq_sum', 'cross_product')
 
 
 @dataclass
-class ModeratedResult(Result):
-    """The result of `moderated`.  T traits, K moderators, R = 4 regressions (sq_diff, sq_sum,
+class GxEResult(Result):
+    """The result of `gxe`.  T traits, K moderators, R = 4 regressions (sq_diff, sq_sum,
     cross_product, combined), P = 2K + 1 terms, B blocks.
 
     table() estimates (trait suffix unless one unnamed trait was fitted):
@@ -1681,10 +1684,17 @@ def _block_gram(X, z, blk, B):
     return XtX, Xtz
 
 
-def moderated(pi, y1, y2, moderators, *, family=None, strata=None, relationship=None, cluster=None,
-              blocks='hash', n_blocks=None, standardize=False, min_pairs=500, traits=None, log=None):
-    """Relative regression in which V_A may vary with measured properties of each pair (for
-    example the pair's mean age and its age gap).  Returns a ModeratedResult.
+def gxe(pi, y1, y2, moderators, *, family=None, strata=None, relationship=None, cluster=None,
+        blocks='hash', n_blocks=None, standardize=False, min_pairs=500, traits=None, log=None):
+    """Gene-environment interaction in relative regression: V_A may change along measured
+    properties of each pair, the moderators (for example mean age and age gap of the two).
+    Returns a GxEResult.
+
+    The estimate is a gene-environment interaction, not an environmental effect: what it
+    measures is how the slope of resemblance on sharing, and so V_A, changes with a pair-level
+    variable.  A moderator that only moves the pairs' resemblance or the trait's variance up or
+    down, whatever their sharing, is an environmental shift; it is taken up by the moderator's
+    own terms (below) and leaves the trend at zero.
 
     Let m_1 ... m_K be the moderators, each centered at its mean over the pairs used, and pi the
     sharing centered within stratum.  Each of fit's three responses z (squared difference,
@@ -1783,13 +1793,13 @@ def moderated(pi, y1, y2, moderators, *, family=None, strata=None, relationship=
             se = _jk_last(L)
             var_a[t], loo_va[t], var_a_se[t] = est[:, 0], L[:, 0], se[:, 0]
             trend[t], loo_tr[t], trend_se[t] = est[:, 1:].T, L[:, 1:].transpose(1, 0, 2), se[:, 1:].T
-    res = ModeratedResult(
+    res = GxEResult(
         traits=names, regressions=REGRESSIONS, moderators=mods, terms=terms, strata=P_.s_labels, n_blocks=int(B),
         block_method=P_.method, standardize=bool(standardize), scale=P_.scale, n_pairs=n_pairs, moderator_mean=mmean,
         var_a=var_a, var_a_se=var_a_se, trend=trend, trend_se=trend_se, weight=weight, coef=coef, coef_se=coef_se,
         loo_var_a=loo_va, loo_trend=loo_tr, loo_coef=loo_coef, block=block, pairs_used=used,
         _unnamed=P_.unnamed, messages=msgs, diagnostics=dict(n_input_pairs=int(n), n_strata=int(S), min_pairs=P_.min_pairs))
-    say('moderated relative regression: %d traits, moderators %s; jackknife over %d blocks (%s)'
+    say('gene-environment interaction: %d traits, moderators %s; jackknife over %d blocks (%s)'
         % (T, ', '.join(mods), B, P_.method))
     for e in res.table():
         if e.param in ('var_a', 'trend') and (e.label is None or ':' not in e.label):
@@ -1799,43 +1809,43 @@ def moderated(pi, y1, y2, moderators, *, family=None, strata=None, relationship=
 
 
 # ---------------------------------------------------------------------------------------------
-# several kinds of relative pair: per-kind fits pooled by inverse variance
+# several relationship types (reltypes): per-reltype fits pooled by inverse variance
 # ---------------------------------------------------------------------------------------------
 
 @dataclass
 class PooledResult(Result):
-    """The result of `pool`, `fit_by_kind` and `fit_cross_by_kind`.
+    """The result of `pool`, `fit_by_reltype` and `fit_cross_by_reltype`.
 
-    Sets: each kind of pair (its own fit), each group of kinds (with groups=), and 'all' (every
-    kind), in that order.  For every pooled quantity (`params`: var_a and h2 from `fit`; cov_a,
-    cov_a_std and rg from `fit_cross`; var_a and trend from `moderated`), each set's estimate is
-    the inverse-variance combination of its kinds' estimates, element by element (each with its
-    own SE; a kind without a finite estimate and positive SE is left out of that element), and
-    its leave-one-block-out values the same combination of the kinds' values, so that its SE (and
-    any difference between sets) keeps the covariance between kinds that share families.
+    Sets: each reltype (its own fit), each group of reltypes (with groups=), and 'all' (every
+    reltype), in that order.  For every pooled quantity (`params`: var_a and h2 from `fit`; cov_a,
+    cov_a_std and rg from `fit_cross`; var_a and trend from `gxe`), each set's estimate is
+    the inverse-variance combination of its reltypes' estimates, element by element (each with its
+    own SE; a reltype without a finite estimate and positive SE is left out of that element), and
+    its leave-one-block-out values the same combination of the reltypes' values, so that its SE
+    (and any difference between sets) keeps the covariance between reltypes that share families.
     `difference` is every set MINUS the reference set (labels "<set> minus <reference>").
 
     Arrays are dicts keyed by param, each (n_sets, *element shape) (loo: (..., B)); the element
-    shape is the per-kind result's ((T, R) for fit's var_a, (T, T, R) for fit_cross's cov_a, ...).
-    `frame(param)` lays one quantity out as a table; table() names its rows
+    shape is the per-reltype result's ((T, R) for fit's var_a, (T, T, R) for fit_cross's cov_a,
+    ...).  `frame(param)` lays one quantity out as a table; table() names its rows
     <param>[<set>(:<regression>)](traits) and difference_<param>[<set> minus <reference>...].
     """
-    kinds: list
+    reltypes: list
     sets: list
-    set_kinds: dict
+    set_reltypes: dict
     reference: str
     params: list
     traits: list
     n_blocks: int
     estimate: dict
     se: dict                            # jackknife SE
-    se_meta: dict                       # sqrt(1 / sum of weights): kinds taken as independent
-    n_kinds: dict                       # kinds used per element
-    weights: dict                       # (n_sets, n_kinds, *E) normalized weights (0: not used)
+    se_meta: dict                       # sqrt(1 / sum of weights): reltypes taken as independent
+    n_reltypes: dict                    # reltypes used per element
+    weights: dict                       # (n_sets, n_reltypes, *E) normalized weights (0: not used)
     difference: dict                    # set minus reference
     difference_se: dict
-    n_pairs: np.ndarray                 # (n_sets, ...) pairs in the kinds used (as the fits count them)
-    fits: dict = field(default=None, repr=False)            # {kind: result}
+    n_pairs: np.ndarray                 # (n_sets, ...) pairs in the reltypes used (as the fits count them)
+    fits: dict = field(default=None, repr=False)            # {reltype: result}
     loo: dict = field(default=None, repr=False)
     loo_difference: dict = field(default=None, repr=False)
     _namers: dict = field(default=None, repr=False)
@@ -1848,7 +1858,7 @@ class PooledResult(Result):
         return self.sets.index(name)
 
     def _rows(self):
-        """(param, label, traits, set, estimate, se, se_meta, n_kinds, difference, difference_se)."""
+        """(param, label, traits, set, estimate, se, se_meta, n_reltypes, difference, difference_se)."""
         for k, sname in enumerate(self.sets):
             for prm in self.params:
                 namer = self._namers[prm]
@@ -1859,7 +1869,7 @@ class PooledResult(Result):
                         continue
                     p, lab, tt = nm
                     yield (p, lab, tt, sname, est[idx], self.se[prm][k][idx], self.se_meta[prm][k][idx],
-                           self.n_kinds[prm][k][idx],
+                           self.n_reltypes[prm][k][idx],
                            self.difference[prm][k][idx] if self.reference is not None else _NAN,
                            self.difference_se[prm][k][idx] if self.reference is not None else _NAN)
 
@@ -1874,11 +1884,11 @@ class PooledResult(Result):
 
     def frame(self, param=None):
         """A DataFrame of the pooled estimates (one row per set and element): param, label,
-        traits, set, estimate, se, se_meta, n_kinds, difference (set minus reference),
+        traits, set, estimate, se, se_meta, n_reltypes, difference (set minus reference),
         difference_se, z_difference.  param: keep only rows of that name (e.g. 'var_a', 'rg')."""
         import pandas as pd
         rows = [r for r in self._rows() if param is None or r[0] == param]
-        df = pd.DataFrame(rows, columns=['param', 'label', 'traits', 'set', 'estimate', 'se', 'se_meta', 'n_kinds',
+        df = pd.DataFrame(rows, columns=['param', 'label', 'traits', 'set', 'estimate', 'se', 'se_meta', 'n_reltypes',
                                          'difference', 'difference_se'])
         df['traits'] = [','.join(t) for t in df['traits']]
         with np.errstate(invalid='ignore', divide='ignore'):
@@ -1908,78 +1918,77 @@ def _pool_stack(parts):
 
 
 def pool(fits, *, groups=None, reference=None, all_label='all'):
-    """Combine fits of several kinds of relative pair by inverse variance.
+    """Combine fits of several relationship types (reltypes) by inverse variance.
 
-    fits: {kind: result} with results of one type (`fit`, `fit_cross` or `moderated`), fitted
+    fits: {reltype: result} with results of one type (`fit`, `fit_cross` or `gxe`), fitted
     on the same jackknife blocks (blocks='hash' on the same family labels, or one integer block
-    array cut by kind) and with the same traits.  groups: {kind: group} (e.g. the degree of
-    each kind of pair); each group is pooled over its kinds, and `all_label` over every kind.
-    reference: the set the differences are taken against (a kind or a group; default the first
-    group, or the first kind without groups); every difference is set MINUS reference.  Returns
+    array cut by reltype) and with the same traits.  groups: {reltype: group} (e.g. the degree of
+    each reltype); each group is pooled over its reltypes, and `all_label` over every reltype.
+    reference: the set the differences are taken against (a reltype or a group; default the first
+    group, or the first reltype without groups); every difference is set MINUS reference.  Returns
     a PooledResult (see there).  Reference: relreg_lib.pooled_regression and
-    pooled_cross_regression (pooling), ukbext_lib.by_degree (groups and differences, which
-    there are reference minus set) and moderated_by_kind (moderated fits) of the PI's round-2
-    package."""
-    kinds = list(fits)
-    if not kinds:
+    pooled_cross_regression (pooling), ukbext_lib.by_degree (groups and differences, which there
+    are reference minus set) and moderated_by_kind (moderated fits) of the PI's round-2 package."""
+    reltypes = list(fits)
+    if not reltypes:
         raise ValueError('pool needs at least one fit')
-    first = fits[kinds[0]]
-    kind_type = type(first)
+    first = fits[reltypes[0]]
+    fit_type = type(first)
     if not hasattr(first, '_pool_parts'):
-        raise TypeError('cannot pool %s results' % kind_type.__name__)
+        raise TypeError('cannot pool %s results' % fit_type.__name__)
     msgs = []
-    for k in kinds:
+    for k in reltypes:
         f = fits[k]
-        if type(f) is not kind_type:
+        if type(f) is not fit_type:
             raise TypeError('all fits must be of one type: %r is %s, %r is %s'
-                            % (kinds[0], kind_type.__name__, k, type(f).__name__))
+                            % (reltypes[0], fit_type.__name__, k, type(f).__name__))
         if f.n_blocks != first.n_blocks:
             raise ValueError('fits are on different numbers of blocks (%d for %r, %d for %r)'
-                             % (first.n_blocks, kinds[0], f.n_blocks, k))
+                             % (first.n_blocks, reltypes[0], f.n_blocks, k))
         if list(f.traits) != list(first.traits):
-            raise ValueError('fits have different traits: %s for %r, %s for %r' % (first.traits, kinds[0], f.traits, k))
+            raise ValueError('fits have different traits: %s for %r, %s for %r' % (first.traits, reltypes[0], f.traits, k))
         if getattr(f, 'block_method', 'hash') == 'contiguous':
-            msgs.append('%r was fitted on contiguous blocks, which line up across kinds only if they were cut '
+            msgs.append('%r was fitted on contiguous blocks, which line up across reltypes only if they were cut '
                         'from one list: prefer blocks="hash"' % (k,))
-    set_kinds = {str(k): [k] for k in kinds}
+    set_reltypes = {str(k): [k] for k in reltypes}
     group_names = []
     if groups is not None:
-        missing = [k for k in kinds if k not in groups]
+        missing = [k for k in reltypes if k not in groups]
         if missing:
-            raise ValueError('groups has no group for kinds %s' % missing)
-        for k in kinds:
+            raise ValueError('groups has no group for reltypes %s' % missing)
+        for k in reltypes:
             gname = str(groups[k])
             if gname not in group_names:
                 group_names.append(gname)
         for gname in group_names:
-            members = [k for k in kinds if str(groups[k]) == gname]
-            if gname in set_kinds and members != [k for k in kinds if str(k) == gname]:
-                raise ValueError('group %r has the name of a kind but other members too' % gname)
-            set_kinds[gname] = members
-    if all_label in set_kinds and set_kinds[all_label] != kinds:
-        raise ValueError('a kind or group is named %r: pass another all_label' % all_label)
-    set_kinds[all_label] = kinds
-    sets = list(set_kinds)
+            members = [k for k in reltypes if str(groups[k]) == gname]
+            if gname in set_reltypes and members != [k for k in reltypes if str(k) == gname]:
+                raise ValueError('group %r has the name of a reltype but other members too' % gname)
+            set_reltypes[gname] = members
+    if all_label in set_reltypes and set_reltypes[all_label] != reltypes:
+        raise ValueError('a reltype or group is named %r: pass another all_label' % all_label)
+    set_reltypes[all_label] = reltypes
+    sets = list(set_reltypes)
     if reference is None:
-        reference = group_names[0] if group_names else str(kinds[0])
+        reference = group_names[0] if group_names else str(reltypes[0])
     reference = str(reference)
-    if reference not in set_kinds:
-        raise ValueError('reference %r is not a kind or a group; sets: %s' % (reference, sets))
-    parts = {k: fits[k]._pool_parts() for k in kinds}
-    params = list(parts[kinds[0]])
-    pos = {k: i for i, k in enumerate(kinds)}
+    if reference not in set_reltypes:
+        raise ValueError('reference %r is not a reltype or a group; sets: %s' % (reference, sets))
+    parts = {k: fits[k]._pool_parts() for k in reltypes}
+    params = list(parts[reltypes[0]])
+    pos = {k: i for i, k in enumerate(reltypes)}
     est, se, mse, loo, nk, wts, namers = {}, {}, {}, {}, {}, {}, {}
     for prm in params:
-        namers[prm] = parts[kinds[0]][prm][3]
-        E = np.stack([parts[k][prm][0] for k in kinds])
-        S_ = np.stack([parts[k][prm][1] for k in kinds])
-        L = np.stack([parts[k][prm][2] for k in kinds])
-        out = [_pool_stack((E[[pos[k] for k in set_kinds[s]]], S_[[pos[k] for k in set_kinds[s]]],
-                            L[[pos[k] for k in set_kinds[s]]])) for s in sets]
+        namers[prm] = parts[reltypes[0]][prm][3]
+        E = np.stack([parts[k][prm][0] for k in reltypes])
+        S_ = np.stack([parts[k][prm][1] for k in reltypes])
+        L = np.stack([parts[k][prm][2] for k in reltypes])
+        out = [_pool_stack((E[[pos[k] for k in set_reltypes[s]]], S_[[pos[k] for k in set_reltypes[s]]],
+                            L[[pos[k] for k in set_reltypes[s]]])) for s in sets]
         est[prm], se[prm], mse[prm], loo[prm], nk[prm] = (np.stack([o[q] for o in out]) for q in range(5))
         w_all = np.zeros((len(sets),) + E.shape)
         for i, s in enumerate(sets):
-            w_all[i, [pos[k] for k in set_kinds[s]]] = out[i][5]
+            w_all[i, [pos[k] for k in set_reltypes[s]]] = out[i][5]
         wts[prm] = w_all
     diff, dse, dloo = {}, {}, {}
     r = sets.index(reference)
@@ -1991,26 +2000,26 @@ def pool(fits, *, groups=None, reference=None, all_label='all'):
             diff[prm] = est[prm] - est[prm][r][None]
             dse[prm] = np.sqrt((B - 1) / B * ((dl - dl.mean(axis=-1, keepdims=True)) ** 2).sum(axis=-1))
         dloo[prm] = dl
-    counts = np.stack([fits[k]._pool_count()[0] for k in kinds])
-    finite = np.stack([fits[k]._pool_count()[1] for k in kinds])
-    n_pairs = np.stack([np.where(finite[[pos[k] for k in set_kinds[s]]], counts[[pos[k] for k in set_kinds[s]]], 0).sum(0)
+    counts = np.stack([fits[k]._pool_count()[0] for k in reltypes])
+    finite = np.stack([fits[k]._pool_count()[1] for k in reltypes])
+    n_pairs = np.stack([np.where(finite[[pos[k] for k in set_reltypes[s]]], counts[[pos[k] for k in set_reltypes[s]]], 0).sum(0)
                         for s in sets])
-    return PooledResult(kinds=[str(k) for k in kinds], sets=sets, set_kinds={s: [str(k) for k in v] for s, v in set_kinds.items()},
+    return PooledResult(reltypes=[str(k) for k in reltypes], sets=sets, set_reltypes={s: [str(k) for k in v] for s, v in set_reltypes.items()},
                         reference=reference, params=params, traits=list(first.traits), n_blocks=int(first.n_blocks),
-                        estimate=est, se=se, se_meta=mse, n_kinds=nk, weights=wts, difference=diff, difference_se=dse,
+                        estimate=est, se=se, se_meta=mse, n_reltypes=nk, weights=wts, difference=diff, difference_se=dse,
                         n_pairs=n_pairs, fits=dict(fits), loo=loo, loo_difference=dloo, _namers=namers, messages=msgs)
 
 
-def _by_kind(fitter, pi, y1, y2, kind, groups, reference, family, strata, cluster, blocks, n_blocks, standardize,
-             traits, options):
-    """Fit each kind of pair with `fitter` on one set of blocks (assigned on the whole list) and
-    pool; standardize=True scales each trait once on all pairs (centered within kind and
-    stratum), so that every kind is in the same units."""
+def _by_reltype(fitter, pi, y1, y2, reltype, groups, reference, family, strata, cluster, blocks, n_blocks, standardize,
+                traits, options):
+    """Fit each reltype with `fitter` on one set of blocks (assigned on the whole list) and
+    pool; standardize=True scales each trait once on all pairs (centered within reltype and
+    stratum), so that every reltype is in the same units."""
     pi = np.asarray(pi, dtype=float)
     n = len(pi)
     Y1, Y2, one_d = _as_traits(y1, y2, n)
-    kind = _labels_arg(kind, n, 'kind')
-    code, uniq = _factorize(kind)
+    reltype = _labels_arg(reltype, n, 'reltype')
+    code, uniq = _factorize(reltype)
     family = _labels_arg(family, n, 'family')
     cluster = _labels_arg(cluster, n, 'cluster')
     strata = _labels_arg(strata, n, 'strata')
@@ -2020,7 +2029,7 @@ def _by_kind(fitter, pi, y1, y2, kind, groups, reference, family, strata, cluste
     block, B, _ = _resolve_blocks(blocks, n_blocks, units, n)
     scale = np.ones(Y1.shape[1])
     if standardize:
-        valid, g, S, _, _, _ = _groups(pi, strata, np.where(code >= 0, kind, None))
+        valid, g, S, _, _, _ = _groups(pi, strata, np.where(code >= 0, reltype, None))
         Y1, Y2, scale = _standardize(Y1, Y2, valid, g, S)
     if isinstance(groups, dict) or groups is None:
         gmap = groups
@@ -2030,7 +2039,7 @@ def _by_kind(fitter, pi, y1, y2, kind, groups, reference, family, strata, cluste
         for c, k in enumerate(uniq):
             vals = set(str(v) for v in garr[code == c])
             if len(vals) != 1:
-                raise ValueError('groups must be constant within a kind; kind %r has %s' % (k, sorted(vals)))
+                raise ValueError('groups must be constant within a reltype; reltype %r has %s' % (k, sorted(vals)))
             gmap[k] = vals.pop()
     fits, msgs = {}, []
     for c, k in enumerate(uniq):
@@ -2048,7 +2057,7 @@ def _by_kind(fitter, pi, y1, y2, kind, groups, reference, family, strata, cluste
         fits[k] = f
         msgs += ['[%s] %s' % (k, line) for line in f.messages]
     if not fits:
-        raise ValueError('no kind of pair could be fitted: %s' % '; '.join(msgs))
+        raise ValueError('no reltype could be fitted: %s' % '; '.join(msgs))
     if gmap is not None:
         gmap = {k: gmap[k] for k in fits}
     res = pool(fits, groups=gmap, reference=reference)
@@ -2056,40 +2065,40 @@ def _by_kind(fitter, pi, y1, y2, kind, groups, reference, family, strata, cluste
     return res
 
 
-def fit_by_kind(pi, y1, y2, kind, *, groups=None, reference=None, family=None, strata=None, cluster=None,
-                blocks='hash', n_blocks=None, standardize=False, traits=None, **options):
-    """V_A estimated from several kinds of relative pair at once.  Each kind gets its own `fit`
-    (with its own intercepts, so each kind's sharing is centered on that kind's mean); the
-    per-kind estimates are then pooled by inverse variance into each group of kinds and into
-    all kinds, and every set is compared with a reference set.  Returns a PooledResult whose
-    fits are RelRegResults and whose pooled params are var_a and h2.
+def fit_by_reltype(pi, y1, y2, reltype, *, groups=None, reference=None, family=None, strata=None, cluster=None,
+                   blocks='hash', n_blocks=None, standardize=False, traits=None, **options):
+    """V_A estimated from several relationship types (reltypes) at once.  Each reltype gets its own
+    `fit` (with its own intercepts, so each reltype's sharing is centered on that reltype's mean);
+    the per-reltype estimates are then pooled by inverse variance into each group of reltypes and
+    into all reltypes, and every set is compared with a reference set.  Returns a PooledResult
+    whose fits are RelRegResults and whose pooled params are var_a and h2.
 
-    Why per kind rather than one regression with a kind-specific intercept: such a regression
+    Why per reltype rather than one regression with a reltype-specific intercept: such a regression
     gives every pair the same weight, although a pair of distant relatives (lower resemblance,
     narrower spread of sharing) carries much less information about V_A than a sibling pair.
-    Pooling the per-kind estimates by their own precision avoids that.
+    Pooling the per-reltype estimates by their own precision avoids that.
 
-    kind: (n_pairs,) the kind of each pair (e.g. degree combined with a band of age gap); pairs
-    with no kind are dropped.  groups: (n_pairs,) labels, constant within a kind (e.g. the
-    degree), or a {kind: group} dict.  reference: a kind or a group (default: the first group,
-    or the first kind without groups); differences are each set MINUS the reference.  Jackknife
-    blocks are assigned once over all pairs, so pairs of different kinds from one family are
-    always removed together and the SEs of pooled estimates and differences include the
-    covariance between kinds.  Remaining options (relationship, min_pairs, log, ...) are passed
-    to `fit`.  Reference: relreg_lib.pooled_regression and ukbext_lib.by_degree of the PI's
-    round-2 package (by_degree reports the reference minus each degree, the negative of ours)."""
-    return _by_kind(fit, pi, y1, y2, kind, groups, reference, family, strata, cluster, blocks, n_blocks, standardize,
-                    traits, options)
+    reltype: (n_pairs,) the reltype of each pair (e.g. degree combined with a band of age gap);
+    pairs with no reltype are dropped.  groups: (n_pairs,) labels, constant within a reltype (e.g.
+    the degree), or a {reltype: group} dict.  reference: a reltype or a group (default: the first
+    group, or the first reltype without groups); differences are each set MINUS the reference.
+    Jackknife blocks are assigned once over all pairs, so pairs of different reltypes from one
+    family are always removed together and the SEs of pooled estimates and differences include the
+    covariance between reltypes.  Remaining options (relationship, min_pairs, log, ...) are passed
+    to `fit`.  Reference: relreg_lib.pooled_regression and ukbext_lib.by_degree of the PI's round-2
+    package (by_degree reports the reference minus each degree, the negative of ours)."""
+    return _by_reltype(fit, pi, y1, y2, reltype, groups, reference, family, strata, cluster, blocks, n_blocks,
+                       standardize, traits, options)
 
 
-def fit_cross_by_kind(pi, y1, y2, kind, *, groups=None, reference=None, family=None, strata=None, cluster=None,
-                      blocks='hash', n_blocks=None, standardize=False, traits=None, **options):
-    """`fit_cross` within each kind of relative pair, pooled by inverse variance as in
-    `fit_by_kind` (pooled params cov_a, cov_a_std and rg, each element by its own SE).  Returns a
-    PooledResult whose fits are CrossResults.  Reference: relreg_lib.pooled_cross_regression of
+def fit_cross_by_reltype(pi, y1, y2, reltype, *, groups=None, reference=None, family=None, strata=None,
+                         cluster=None, blocks='hash', n_blocks=None, standardize=False, traits=None, **options):
+    """`fit_cross` within each relationship type (reltype), pooled by inverse variance as in
+    `fit_by_reltype` (pooled params cov_a, cov_a_std and rg, each element by its own SE).  Returns
+    a PooledResult whose fits are CrossResults.  Reference: relreg_lib.pooled_cross_regression of
     the PI's round-2 package."""
-    return _by_kind(fit_cross, pi, y1, y2, kind, groups, reference, family, strata, cluster, blocks, n_blocks,
-                    standardize, traits, options)
+    return _by_reltype(fit_cross, pi, y1, y2, reltype, groups, reference, family, strata, cluster, blocks, n_blocks,
+                       standardize, traits, options)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2102,9 +2111,9 @@ def connected_families(id_1, id_2):
     Two pairs belong to the same cluster when they have a person in common, or are joined
     through a sequence of pairs that do.  With siblings only, a cluster is a sibship; once
     cousins, aunts and half-siblings are added, one person can appear in many pairs of
-    different kinds, and the pairs stop being independent units.  Passing these cluster labels
+    different reltypes, and the pairs stop being independent units.  Passing these cluster labels
     as `family` keeps every cluster inside one jackknife block.  Compute them once on the full
-    list of pairs (all kinds together) and reuse them in every analysis, so that blocks agree.
+    list of pairs (all reltypes together) and reuse them in every analysis, so that blocks agree.
 
     id_1, id_2: (n_pairs,) the two people of each pair (any hashable labels, none missing).
     Returns int64 (n_pairs,): each cluster is labeled by the smallest first-appearance index

@@ -17,7 +17,7 @@ Each test module defines CASES = {case: (ours, ref)}: `ours()` returns falconer'
 (pkg has attributes B, Z, C, R for sibibd_lib, zipmech_lib, chain_lib, sibrule_lib).
 
 The round-2 package (modules relreg_lib and ukbext_lib, the extension to two traits, several
-kinds of relative pair, strata and moderators) is the reference of test_relreg_cross_api.py in
+relationship types, strata and moderators) is the reference of test_relreg_cross_api.py in
 the same way, with its own variable FALCONER_SIBREG_REF_ROUND2 and golden file
 data/relreg_round2_golden.npz; there pkg has attributes RR (relreg_lib) and U (ukbext_lib).
 Both packages ship a module named sibibd_lib; the two copies are identical, so whichever is

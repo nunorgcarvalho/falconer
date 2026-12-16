@@ -62,8 +62,9 @@ for the mate pairs of its window:
     father allele, transmitted or untransmitted to her) the posterior that each genotyped
     haplotype (person, caller index) is its designated carrier, and the uncovered posterior;
     the within-window IBD between members and roles, integrated over the chain's intervals;
-  * `couple_pairs` (the mate pairs of a couple's trace, other couples whose parents are targets
-    included, design 2.4), `CarrierIndex` (lookup by person, index, chromosome, position).
+  * `pair_targets` (the latent parents of the other mate pairs of a couple's window, to pass as
+    `trace_couple(extra_targets=...)`, design 2.4), `couple_pairs` (the mate pairs of a couple's
+    trace for `read_ibd`), `CarrierIndex` (lookup by person, index, chromosome, position).
 
 TM-4b, the kinship tilt (`_tilt`, design 4.3 and 11.6, D-0082): genotyped relatives the chain
 does not trace enter stage C through a single-locus Gaussian message on the couple's genotypes:
@@ -92,6 +93,6 @@ from ._soft import SoftModel  # noqa: F401,E402
 from ._readout import (Readout, read_configs, read_chrom, chrom_weights,  # noqa: F401,E402
                        single_locus_weights, parse_config, ERROR_RATE, masked_snps)
 from ._carriers import (read_ibd, read_carriers, window_kinship, couple_pairs,  # noqa: F401,E402
-                        CarrierMap, WindowKinship, CarrierIndex, MatePair, ROLES)
+                        pair_targets, CarrierMap, WindowKinship, CarrierIndex, MatePair, ROLES)
 from ._tilt import (TiltInput, KinshipTilt, kinship_tilt, kinship_from_degrees,  # noqa: F401,E402
                     tier3_relatives, KAPPA_TILT, TILT_MAF_FLOOR)

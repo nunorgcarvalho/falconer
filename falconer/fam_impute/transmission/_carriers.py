@@ -21,7 +21,8 @@ weight, independently between probands.  So a role is a class of each configurat
 siblings' roles name the same physical alleles in different ways (the mother's allele
 transmitted to one and not to the other is one role of each).  A pair whose two parents are
 targets of one window together with another pair's parents gives the kinship between those
-parents too (design 2.4; `trace_couple(extra_targets=...)`, `couple_pairs`).
+parents too (design 2.4: `trace_couple(extra_targets=pair_targets(...))`, then
+`couple_pairs`).
 
 **The carrier map** (`CarrierMap`, design 2.2).  In each class one genotyped haplotype with IBD
 calls is the **designated carrier**, by a fixed rule: haplotypes whose caller index is known
@@ -78,7 +79,7 @@ import numpy as np
 from ._readout import parse_config, site_lookup
 
 __all__ = ['ROLES', 'MatePair', 'CarrierMap', 'WindowKinship', 'CarrierIndex', 'read_ibd',
-           'read_carriers', 'window_kinship', 'couple_pairs']
+           'read_carriers', 'window_kinship', 'couple_pairs', 'pair_targets']
 
 ROLES = ('mother_transmitted', 'mother_untransmitted', 'father_transmitted',
          'father_untransmitted')
@@ -602,6 +603,39 @@ class CarrierMap(_Roles):
             length += float(p[-1] - p[0])
         return tot, length
 
+    def compact(self, tol=1e-12):
+        """The same map on fewer sites: an interior site of an interval is dropped when every
+        value there (`q`, `uncovered`, `unresolved`) is within `tol` of the linear interpolation
+        between the kept sites around it, so `interp` gives the same values up to `tol` (an
+        interval's first and last sites are kept).  With exact segments most knots go."""
+        V = np.concatenate([self.q, self.uncovered, self.unresolved], axis=1)
+        p = self.pos
+        first = np.r_[True, self.interval[1:] != self.interval[:-1]]
+        s0 = np.flatnonzero(first)
+        s1 = np.r_[s0[1:], p.size] - 1
+        keep = np.zeros(p.size, bool)
+        for a, b in zip(s0.tolist(), s1.tolist()):
+            keep[a] = keep[b] = True
+            last = a
+            for k in range(a + 1, b):
+                nxt = k + 1
+                mid = np.arange(last + 1, nxt)
+                d = p[nxt] - p[last]
+                t = (p[mid] - p[last]) / d if d > 0 else np.zeros(mid.size)
+                lin = (1.0 - t)[:, None] * V[last] + t[:, None] * V[nxt]
+                if np.abs(lin - V[mid]).max() > tol:
+                    keep[k] = True
+                    last = k
+        if keep.all():
+            return self
+        from dataclasses import replace
+        return replace(self, pos=self.pos[keep], interval=self.interval[keep],
+                       interval_start=self.interval_start[keep],
+                       interval_end=self.interval_end[keep], q=self.q[keep],
+                       uncovered=self.uncovered[keep], unresolved=self.unresolved[keep],
+                       diagnostics=dict(self.diagnostics, sites_dropped=int((~keep).sum())),
+                       _by=None)
+
     def covered_share(self, role):
         """The posterior mean share of the mapped length on which the role is covered."""
         tot, length = self._integral(self.covered(role))
@@ -697,7 +731,7 @@ class WindowKinship(_Roles):
 # ---- entry points -----------------------------------------------------------------------------
 
 def read_ibd(ct, pairs, *, segments=None, order=None, entities=None, carriers=True,
-             kinship=True):
+             kinship=True, compact=True):
     """The RDR-IBD readout of a `ChromTrace` (module notes): (CarrierMap or None,
     WindowKinship or None).
 
@@ -708,9 +742,16 @@ def read_ibd(ct, pairs, *, segments=None, order=None, entities=None, carriers=Tr
     segments  `SegmentIndex` of the window's calls, with haplotype indices: resolves the
               caller index of unlabeled carriers (module notes); None leaves them split
     order     person ids, the carrier priority (default: probands, genotyped parents, others)
-    entities  members to report in the kinship (default every member of the configurations)"""
+    entities  members to report in the kinship (default every member of the configurations)
+    compact   drop the carrier map's interior sites that linear interpolation reproduces
+              (`CarrierMap.compact`; the kinship always uses every site)"""
     rd = _Reader(ct, pairs, segments=segments, order=order, entities=entities)
-    return (rd.carriers() if carriers else None), (rd.kinship() if kinship else None)
+    cm = None
+    if carriers:
+        cm = rd.carriers()
+        if compact:
+            cm = cm.compact()
+    return cm, (rd.kinship() if kinship else None)
 
 
 def read_carriers(ct, pairs, **kw):
@@ -772,6 +813,36 @@ def couple_pairs(fam, couple, ct, ids=None, *, extra=True, window=None):
             if p is not None:
                 out.append(p)
     return [p for p in out if p is not None]
+
+
+def pair_targets(fam, couple, degree=3, window=None):
+    """Graph nodes to pass as `trace_couple(extra_targets=...)` so that every mate pair of the
+    couple's window is reported (design 2.4): the latent parents, in the window, of the other
+    couples with a genotyped child in the window.  `window`: the couple's `couple_window` at
+    `degree` (default recomputed)."""
+    from ._window import couple_window
+    if window is None:
+        window = couple_window(fam, couple, degree)
+    if window is None:
+        return np.zeros(0, np.int64)
+    nodes = np.asarray(window['nodes'])
+    gen = np.asarray(window['genotyped'], bool)
+    inwin = set(nodes.tolist())
+    latent = set(nodes[~gen].tolist())
+    cp = fam.couples()
+    fgen = np.asarray(fam.genotyped, bool)
+    out = set()
+    for c in range(cp.mother.size):
+        if c == int(couple):
+            continue
+        kids = cp.children_of(c)
+        if not any(int(k) in inwin and fgen[k] for k in kids.tolist()):
+            continue
+        for v in (int(cp.mother[c]), int(cp.father[c])):
+            if v in latent:
+                out.add(v)
+    out -= {int(cp.mother[int(couple)]), int(cp.father[int(couple)])}
+    return np.array(sorted(out), np.int64)
 
 
 class CarrierIndex:

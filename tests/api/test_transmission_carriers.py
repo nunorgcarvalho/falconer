@@ -482,8 +482,10 @@ def test_trace_couple_pairs_and_lookup():
     t0 = trace_couple(fam, c, sim.segments, maps, ids=ids, opts=opts).chroms['1']
     p0 = couple_pairs(fam, c, t0, ids)
     assert p0 == [MatePair('n2', 'n6', ('n7', 'n8'))]
+    from falconer.fam_impute.transmission import pair_targets
+    assert pair_targets(fam, c).tolist() == [3]
     t1 = trace_couple(fam, c, sim.segments, maps, ids=ids, opts=opts,
-                      extra_targets=[3]).chroms['1']
+                      extra_targets=pair_targets(fam, c)).chroms['1']
     p1 = couple_pairs(fam, c, t1, ids)
     assert p1 == [MatePair('n2', 'n6', ('n7', 'n8')), MatePair('n3', None, ('n5',))]
     cm, wk = read_ibd(t1, p1)

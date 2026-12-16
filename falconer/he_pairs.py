@@ -4,24 +4,26 @@ r"""Haseman-Elston regression over a set of pairs, with pair-level regressors.
     res = he.fit_pairs([R_oo, R_pp, R_op], y, X)                   # sparse (or dense) matrices
     res = he.fit_pairs({'D_TT': (i, x, d_tt), 'D_UT': (i, x, d_ut)}, y, pairs=focal,
                        groups=family)                               # a pair table, D-0190 pairs
-    res.get('var', 'D_TT'), res.get('intercept'), res.get('var_e'), res.loo
+    res.get('var', 'D_TT'), res.get('var_e'), res.loo
 
 Model and estimator
 -------------------
-For a set of pairs of distinct people and K pair-level regressors x_k,ij (the entries of K
-symmetric relationship matrices, or columns of a pair table),
+The phenotype covariance is modeled as V = sum_k b_k K_k + var_e I, where K_k is the k-th
+regressor as a symmetric relationship matrix (every pair it stores, with its diagonal), and
+r = P y is the phenotype residualized on the covariates (an intercept is added unless
+add_intercept=False; P projects them out).  The fit solves the moment equations of
+`falconer.he.fit` (diagonal=False):
 
-    E[r_i r_j]  =  b_0 + sum_k b_k x_k,ij        for every pair {i, j} in the set,
+    r' A_a r  =  sum_k b_k tr(P A_a P K_k) + var_e tr(P A_a P),     a = 1..K, and A = I,
 
-where r = P y is the phenotype residualized on the covariates (an intercept is added unless
-add_intercept=False).  The b_k are estimated by least squares over the pairs of the set, one
-equation per unordered pair, with the intercept b_0.  This is the classic cross-product
-Haseman-Elston regression with an intercept.  The intercept makes the slopes invariant to
-adding a constant to a regressor over the set, so the regressors need not be centered (the
-mean kinship K0 of RDR-IBD drops out; its scale factor 1 / (1 - K0) does not).  It also
-absorbs the small common shift of E[r_i r_j] that residualization causes (of order var(y) /
-n), which `falconer.he.fit` instead handles exactly through the projection; the two agree
-to that order.
+where the test matrix A_a is the k-th regressor restricted to the **set of pairs** (zero
+diagonal).  With all pairs and dense matrices this is `falconer.he.fit` exactly (same
+estimates, jackknife values and sandwich); the set only restricts which pair products
+r_i r_j inform the slopes, not the covariance model, so excluding pairs (for example those
+within a family) changes the equations' weights, not what they estimate.  The projection is
+kept exactly (no intercept on the pairs): it handles the shift of E[r_i r_j] that
+residualization causes, which matters with uncentered regressors (IBD shares, relationship
+indicators) once the stored pairs are many per person.
 
 **Regressors.**  A matrix (dense, or any scipy.sparse format) lists the value of every pair;
 entries it does not store are zero.  A pair table is a triple (i, x, values) of row indices
@@ -38,9 +40,9 @@ error.
 * 'listed': only the pairs some regressor stores (a pair table's rows);
 * (i, x): an explicit list of pairs.
 
-For None and a focal mask the pairs with all regressors zero are never listed: their count
-and the sum of their products r_i r_j have closed forms in per-person sums, so the cost is
-O(n + stored pairs) whatever the size of the set.
+Pairs the regressors do not store carry zero in every test matrix, so only the stored
+pairs of the set enter the sums; the cost is O(n + stored pairs) whatever the size of the
+set (n_pairs reports its size).
 
 `exclude_within=labels` removes from the set the pairs whose two members share a label (for
 example the pairs within one extended family).  The labels must nest within the jackknife
@@ -48,11 +50,11 @@ units (each label in one block); by default the units are those labels.
 
 Variance terms
 --------------
-`var_y` is the residual variance r'r / (n - c), c the covariate columns.  With the diagonal
-d_k of every regressor known (a matrix's own diagonal; for a pair table, `diag=`), the error
-variance is var_e = var_y - sum_k b_k mean(d_k) - b_0 (NaN otherwise).  `var` holds the K
-slopes followed by var_e, the layout of `falconer.he.HEResult`, so `falconer.rdr.fit` can
-use this fit for sparse matrices.
+`var` holds the K slopes followed by var_e, the layout of `falconer.he.HEResult`, so
+`falconer.rdr.fit` can use this fit for sparse matrices.  The error equation needs the
+diagonal d_k of every regressor (a matrix's own diagonal; for a pair table, `diag=`; without
+one it is taken as 0, so var_e then also holds sum_k b_k d_k).  `var_y` is the residual
+variance r'r / (n - c), c the covariate columns.
 
 Standard errors
 ---------------
@@ -60,26 +62,25 @@ Every pair that shares a person is correlated with the others, so least-squares 
 pairs are wrong.  Both methods account for it:
 
 * se='jackknife': delete-one-block jackknife over blocks of **individuals**.  Deleting
-  a block removes every pair with a member in it (from the stored sums and from the closed
-  forms), with the full-sample residuals kept, as `falconer.he.fit` does.  Blocks are
+  a block removes from both sides of the equations every pair with a member in it, with the
+  full-sample residuals and projection kept, as `falconer.he.fit` does.  Blocks are
   contiguous runs of individuals, whole groups (`groups=`, e.g. families), by default placed
   in blocks by `falconer.relreg.assign_blocks` ('hash': crc32 of the label mod n_blocks), so
   that the delete-one-block values line up with those of `falconer.sibreg` / `relreg` fits
   on the same labels and can be combined with them; or given directly (an integer array).
   The delete-one-block values of every estimate are kept (`loo`).
-* se='sandwich' (default): the Gaussian sandwich.  Each normal-equation sum is a quadratic form
-  h_a = r'C_a r (C_a = half the symmetric matrix of the a-th regressor on the set; the
-  intercept's is the indicator of the set), and for Gaussian r with covariance W = P V P,
-  cov(h_a, h_b) = 2 tr(C_a W C_b W), with V the fitted model (the slopes on the stored
-  pairs, var_y on the diagonal).  The traces come from n_probes Rademacher probes (default
-  200, fixed seed), or exactly (n_probes=0, dense, small n only).  The jackknife values are
-  computed as well (`loo`, `cov_jackknife`), for combinations with other jackknifed fits.
+* se='sandwich' (default): the Gaussian sandwich of `falconer.he.fit`: q_a = r'C_a r with
+  C = [A_1..A_K, I], cov(q_a, q_b) = 2 tr(C_a W C_b W), W = P V P at the fitted V, and
+  cov(estimates) = M^-1 cov(q) M^-T.  The traces come from n_probes Rademacher probes
+  (default 200, fixed seed), or exactly (n_probes=0, dense, small n only).  The jackknife
+  values are computed as well (`loo`, `cov_jackknife`), for combinations with other
+  jackknifed fits.
 
 As for `falconer.he.fit`, the jackknife of a pair statistic tends to overstate the SE where
 pair-level noise dominates (weak relatedness); the sandwich assumes a Gaussian phenotype.
 
-Scale: everything is O(n + stored pairs) except the sandwich probes, which cost
-O(n_probes (K + 2)^2 stored pairs).  The stored pairs are held in memory (indices and K
+Scale: O((K + 1)^2 (stored pairs + n c^2)) for the equations and their deletions (c the
+covariate columns); the sandwich probes cost O(n_probes (K + 1)^2 (stored pairs + n c)).  The stored pairs are held in memory (indices and K
 values per pair).
 """
 import time
@@ -112,15 +113,13 @@ class HEPairsResult(Result):
     """The result of `fit_pairs`.
 
     table() estimates:
-        var[<component>]    the slope of the residual products on each regressor
-        var_e               var_y - sum_k var[k] mean(diag_k) - intercept (NaN without the
-                            diagonals)
+        var[<component>]    the coefficient of each regressor in the covariance model
+        var_e               the error variance
         var_y               residual variance of the phenotype
-        intercept           the products' expectation at zero regressors
-    `var` / `var_se` / `cov` hold the K slopes and var_e (the layout of he.HEResult);
-    `estimates` / `estimates_cov` hold [intercept, slopes, var_y, var_e]; `loo` their
-    delete-one-block values (B, K + 3); `jackknife` the (B, K + 1) delete-one-block values
-    of `var` (as he.HEResult)."""
+    `var` / `var_se` / `cov` hold the K coefficients and var_e (the layout of he.HEResult);
+    `estimates` / `estimates_cov` hold [var (K + 1), var_y]; `loo` their delete-one-block
+    values (B, K + 2); `jackknife` the (B, K + 1) delete-one-block values of `var` (as
+    he.HEResult); M, q the moment equations."""
     components: list
     covariates: list
     n: int
@@ -130,8 +129,6 @@ class HEPairsResult(Result):
     var: np.ndarray
     var_se: np.ndarray
     cov: np.ndarray
-    intercept: float
-    intercept_se: float
     var_y: float
     var_y_se: float
     se_method: str
@@ -145,10 +142,12 @@ class HEPairsResult(Result):
     jackknife: np.ndarray = field(default=None, repr=False)
     se_probes: int = 0
     se_seed: int = None
+    M: np.ndarray = field(default=None, repr=False)
+    q: np.ndarray = field(default=None, repr=False)
     block: np.ndarray = field(default=None, repr=False)          # (n,) block of each individual used
     individuals: np.ndarray = field(default=None, repr=False)    # rows of the input used
 
-    _dict_exclude = ('loo', 'jackknife', 'block', 'individuals')
+    _dict_exclude = ('loo', 'jackknife', 'block', 'individuals', 'M', 'q')
 
     @property
     def var_e(self):
@@ -164,7 +163,6 @@ class HEPairsResult(Result):
             yield 'var', nm, (), self.var[i], self.var_se[i]
         yield 'var_e', None, (), self.var[K], self.var_se[K]
         yield 'var_y', None, (), self.var_y, self.var_y_se
-        yield 'intercept', None, (), self.intercept, self.intercept_se
 
 
 class SparseGRMs(object):
@@ -378,55 +376,6 @@ def _labels_codes(labels, n, what):
     top = int(code.max()) + 1 if n else 0
     code[miss] = top + np.arange(int(miss.sum()))          # a missing label: a group of its own
     return code, miss
-
-
-# ---------------------------------------------------------------------------------------------
-# closed forms for the pairs no regressor stores
-# ---------------------------------------------------------------------------------------------
-
-def _pairsum_parts(r, g, w=None):
-    """(count, sum of r_i r_j) over the pairs i < j of the individuals with weight w (default
-    all) that have at least one member with g = False (g: not focal)."""
-    w = np.ones(len(r), dtype=bool) if w is None else w
-    rr = r[w]
-    gg = g[w]
-    n_, ng = float(len(rr)), float(gg.sum())
-    S, Q = rr.sum(), (rr * rr).sum()
-    Sg, Qg = rr[gg].sum(), (rr[gg] ** 2).sum()
-    cnt = n_ * (n_ - 1) / 2 - ng * (ng - 1) / 2
-    sp_ = 0.5 * (S * S - Q) - 0.5 * (Sg * Sg - Qg)
-    return cnt, sp_
-
-
-def _group_parts(r, g, code, n_codes):
-    """Per group: (count, sum of products) of its within-group pairs in the set."""
-    cnt_n = np.bincount(code, minlength=n_codes).astype(float)
-    cnt_g = np.bincount(code, weights=g.astype(float), minlength=n_codes)
-    S = np.bincount(code, weights=r, minlength=n_codes)
-    Q = np.bincount(code, weights=r * r, minlength=n_codes)
-    Sg = np.bincount(code, weights=r * g, minlength=n_codes)
-    Qg = np.bincount(code, weights=r * r * g, minlength=n_codes)
-    cnt = cnt_n * (cnt_n - 1) / 2 - cnt_g * (cnt_g - 1) / 2
-    s = 0.5 * (S * S - Q) - 0.5 * (Sg * Sg - Qg)
-    return cnt, s
-
-
-def _block_complement(r, g, block, B):
-    """For each block b: (count, sum of products) of the set's pairs with no member in b."""
-    n_all = float(len(r))
-    nb = np.bincount(block, minlength=B).astype(float)
-    gb = np.bincount(block, weights=g.astype(float), minlength=B)
-    S, Q = r.sum(), (r * r).sum()
-    Sg, Qg = (r * g).sum(), (r * r * g).sum()
-    Sb = np.bincount(block, weights=r, minlength=B)
-    Qb = np.bincount(block, weights=r * r, minlength=B)
-    Sgb = np.bincount(block, weights=r * g, minlength=B)
-    Qgb = np.bincount(block, weights=r * r * g, minlength=B)
-    ng = float(g.sum())
-    n1, ng1 = n_all - nb, ng - gb
-    cnt = n1 * (n1 - 1) / 2 - ng1 * (ng1 - 1) / 2
-    s = 0.5 * ((S - Sb) ** 2 - (Q - Qb)) - 0.5 * ((Sg - Sgb) ** 2 - (Qg - Qgb))
-    return cnt, s
 
 
 # ---------------------------------------------------------------------------------------------
@@ -649,11 +598,13 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=N
         Qm = np.zeros((n, 0))
         r = y[used].copy()
     c_cols = Xk.shape[1]
-    p = r[ti] * r[tj]                            # products of the stored pairs in the set
 
     # blocks
     gsub = None if groups is None else np.asarray(groups)[used]
-    block, B, bmethod = _blocks_of(n, gsub, blocks, n_blocks, say)
+    bsub = blocks
+    if blocks is not None and not isinstance(blocks, str) and np.shape(blocks) == (n_all,):
+        bsub = np.asarray(blocks)[used]
+    block, B, bmethod = _blocks_of(n, gsub, bsub, n_blocks, say)
     if lab_code is not None:
         lc = lab_code[used]
         nl = int(lc.max()) + 1
@@ -663,81 +614,43 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=N
             raise ValueError('exclude_within: every label must lie in one jackknife block '
                              '(use the labels, or coarser units, as groups)')
 
-    # normal equations: [1, x] over the set; per-block deletions
-    m1 = K + 1
-    G = np.zeros((m1, m1))
-    h = np.zeros(m1)
+    # model matrices (every stored pair, with the diagonal) and test matrices (the set's pairs)
+    dvec = [np.zeros(n) if dg[nm] is None else np.asarray(dg[nm], dtype=np.float64)[used] for nm in comps]
+    nodiag = [nm for nm in comps if dg[nm] is None]
+    if nodiag:
+        say('no diagonal for %s: taken as 0 (var_e then holds their self terms; pass diag=)' % ', '.join(nodiag))
+    same_m = block[prm] == block[pcm]
+    same_t = block[ti] == block[tj]
+    Kmod = [_sym(n, prm, pcm, Vmodel[:, k]) + sp.diags(dvec[k]) for k in range(K)]
+    Kw = [_sym(n, prm[same_m], pcm[same_m], Vmodel[same_m, k]) + sp.diags(dvec[k]) for k in range(K)]
+    At = [_sym(n, ti, tj, Vt[:, k]) for k in range(K)]
+    Aw = [_sym(n, ti[same_t], tj[same_t], Vt[same_t, k]) for k in range(K)]
     if mode in ('all', 'focal'):
-        cnt, sp_ = _pairsum_parts(r, gfoc)
-        cnt_b, sp_b = _block_complement(r, gfoc, block, B)       # pairs with no member in b
-        if lab_code is not None:
-            gc, gs = _group_parts(r, gfoc, lc, nl)
-            cnt -= gc.sum()
-            sp_ -= gs.sum()
-            cb = np.bincount(lb, weights=gc, minlength=B)
-            sb = np.bincount(lb, weights=gs, minlength=B)
-            cnt_b = cnt_b - (gc.sum() - cb)
-            sp_b = sp_b - (gs.sum() - sb)
-        G[0, 0], h[0] = cnt, sp_
-        D_cnt, D_sp = cnt - cnt_b, sp_ - sp_b
-        n_pairs = int(round(cnt))
+        n_pairs = _set_count(gfoc, lab_code[used] if lab_code is not None else None)
     else:
-        G[0, 0], h[0] = float(len(Vt)), float(p.sum())
         n_pairs = len(Vt)
-    G[0, 1:] = G[1:, 0] = Vt.sum(axis=0)
-    G[1:, 1:] = Vt.T @ Vt
-    h[1:] = Vt.T @ p
-    if n_pairs < m1 + 1:
-        raise ValueError('only %d pairs in the set for %d coefficients' % (n_pairs, m1))
-
-    # per-pair contributions to the deletions: x, x x', x p (and 1, p for listed pairs)
-    bi, bj = block[ti], block[tj]
-    two = bi != bj
-    DG = np.zeros((B, m1, m1))
-    Dh = np.zeros((B, m1))
-
-    def acc(w):
-        return np.bincount(bi, weights=w, minlength=B) + np.bincount(bj[two], weights=w[two], minlength=B)
-    for k in range(K):
-        s_ = acc(Vt[:, k])
-        DG[:, 0, 1 + k] = DG[:, 1 + k, 0] = s_
-        Dh[:, 1 + k] = acc(Vt[:, k] * p)
-        for l in range(k, K):
-            s2 = acc(Vt[:, k] * Vt[:, l])
-            DG[:, 1 + k, 1 + l] = DG[:, 1 + l, 1 + k] = s2
-    if mode in ('all', 'focal'):
-        DG[:, 0, 0] = D_cnt
-        Dh[:, 0] = D_sp
-    else:
-        DG[:, 0, 0] = acc(np.ones(len(Vt)))
-        Dh[:, 0] = acc(p)
-
+    if not np.any(Vt != 0):
+        raise ValueError('no pair of the set has a nonzero regressor')
+    M, q, DM, Dq = _moments(At, Aw, Kmod, Kw, Qm, r, block, B)
     try:
-        beta = np.linalg.solve(G, h)
+        theta = np.linalg.solve(M, q)
     except np.linalg.LinAlgError:
         raise ValueError('the regressors are collinear over the set of pairs')
     Qr = float(r @ r)
     dof = n - c_cols
     var_y = Qr / dof
-    dbar = np.array([np.nan if dg[nm] is None else float(np.mean(dg[nm][used])) for nm in comps])
-    var_e = var_y - float(dbar @ beta[1:]) - beta[0] if np.all(np.isfinite(dbar)) else np.nan
-    if not np.all(np.isfinite(dbar)):
-        say('var_e not computed: no diagonal for %s (pass diag=)'
-            % ', '.join(nm for nm, d in zip(comps, dbar) if not np.isfinite(d)))
-    est = np.r_[beta, var_y, var_e]
+    est = np.r_[theta, var_y]
 
     # jackknife
     Qb = np.bincount(block, weights=r * r, minlength=B)
     nb = np.bincount(block, minlength=B)
-    loo = np.empty((B, K + 3))
+    loo = np.empty((B, K + 2))
     for b in range(B):
         try:
-            bb = np.linalg.solve(G - DG[b], h - Dh[b])
+            tb = np.linalg.solve(M - DM[b], q - Dq[b])
         except np.linalg.LinAlgError:
-            bb = np.full(m1, np.nan)
-        vy = (Qr - Qb[b]) / max(dof - nb[b], 1)
-        ve = vy - float(dbar @ bb[1:]) - bb[0] if np.all(np.isfinite(dbar)) else np.nan
-        loo[b] = np.r_[bb, vy, ve]
+            tb = np.full(K + 1, np.nan)
+        loo[b] = np.r_[tb, (Qr - Qb[b]) / max(dof - nb[b], 1)]
     with np.errstate(invalid='ignore'):
         Dl = loo - loo.mean(axis=0)
         cov_jk = (B - 1) / B * Dl.T @ Dl
@@ -746,22 +659,21 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=N
     cov_sw = None
     probes, sseed = 0, None
     if se == 'sandwich':
-        cov_sw = _sandwich(n, Qm, Vmodel, prm, pcm, Vt, ti, tj, beta, var_y, dbar, mode, gfoc,
-                           lab_code[used] if lab_code is not None else None, G, dof, int(n_probes), int(seed))
+        cov_sw = _sandwich(n, Qm, Kmod, At, theta, M, dof, int(n_probes), int(seed))
         probes = int(n_probes)
         sseed = int(seed) if probes else None
     cov_all = cov_sw if se == 'sandwich' else cov_jk
     sd = np.sqrt(np.maximum(np.diag(cov_all), 0.0))
-    sel = list(range(1, K + 1)) + [K + 2]
+    sel = list(range(K + 1))
     res = HEPairsResult(
         components=comps, covariates=list(cnames), n=int(n), n_pairs=int(n_pairs), n_stored=int(len(Vt)),
         pair_set=mode, var=est[sel], var_se=sd[sel], cov=cov_all[np.ix_(sel, sel)],
-        intercept=float(beta[0]), intercept_se=float(sd[0]), var_y=float(var_y), var_y_se=float(sd[K + 1]),
+        var_y=float(var_y), var_y_se=float(sd[K + 1]),
         se_method=se, estimates=est, estimates_cov=cov_all, cov_jackknife=cov_jk, cov_sandwich=cov_sw,
         n_blocks=int(B), block_method=bmethod, loo=loo, jackknife=loo[:, sel], se_probes=probes, se_seed=sseed,
-        block=block, individuals=used, messages=msgs,
-        diagnostics=dict(condition=float(np.linalg.cond(G)), n_covariates=int(c_cols),
-                         n_stored_any=int(n_stored_all), mean_diag=[float(v) for v in dbar]))
+        M=M, q=q, block=block, individuals=used, messages=msgs,
+        diagnostics=dict(condition=float(np.linalg.cond(M)), n_covariates=int(c_cols),
+                         n_stored_any=int(n_stored_all), mean_diag=[float(np.mean(d)) for d in dvec]))
     say('Haseman-Elston over pairs (%s): n = %d, %d pairs (%d with a stored regressor), standard errors: %s'
         % (mode, n, n_pairs, len(Vt), 'jackknife over %d blocks (%s)' % (B, bmethod) if se == 'jackknife'
            else ('exact sandwich' if not probes else 'sandwich from %d probes (seed %d)' % (probes, sseed))))
@@ -771,62 +683,105 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=N
     return res
 
 
+def _set_count(g, lab):
+    """Number of pairs i < j with a focal member (g: not focal), less those within a label."""
+    n_, ng = float(len(g)), float(g.sum())
+    cnt = n_ * (n_ - 1) / 2 - ng * (ng - 1) / 2
+    if lab is not None:
+        nl = int(lab.max()) + 1
+        a = np.bincount(lab, minlength=nl).astype(float)
+        b = np.bincount(lab, weights=g.astype(float), minlength=nl)
+        cnt -= float(np.sum(a * (a - 1) / 2 - b * (b - 1) / 2))
+    return int(round(cnt))
+
+
+def _rowdot(X, Y):
+    return np.einsum('ij,ij->i', X, Y) if X.shape[1] else np.zeros(X.shape[0])
+
+
+def _moments(At, Aw, Kmod, Kw, U, r, block, B):
+    """The moment equations M theta = q of falconer.he.fit (diagonal=False), with test matrices
+    At (the set's pairs, zero diagonal) and model matrices Kmod (every pair, with the diagonal),
+    and per jackknife block the contributions DM[b], Dq[b] of every pair with a member in block b
+    (the projection P = I - U U' kept): for the a-th test and k-th model matrix the terms
+    t_ij = (P A_a P)_ij K_k,ij, with (P A P)_ij = A_ij - u_i'w_j - w_i'u_j + u_i'S u_j
+    (w = A U, S = U'A U), summed as 2 (row sums) - (row sums within the block) over the block's
+    members, as he.fit's jackknife does."""
+    K = len(At)
+    n = len(r)
+    nA = K + 1
+
+    def per_block(rho, rho_w):
+        return np.bincount(block, weights=2.0 * rho - rho_w, minlength=B)
+
+    M = np.zeros((nA, nA))
+    q = np.zeros(nA)
+    DM = np.zeros((B, nA, nA))
+    Dq = np.zeros((B, nA))
+    KU = [Kk @ U for Kk in Kmod]
+    KwU = [Kk @ U for Kk in Kw]
+    for a in range(K):
+        A, Aw_ = At[a], Aw[a]
+        W = np.asarray(A @ U)
+        S = U.T @ W
+        US = U @ S
+        Ar, Awr = np.asarray(A @ r), np.asarray(Aw_ @ r)
+        q[a] = float(r @ Ar)
+        Dq[:, a] = per_block(r * Ar, r * Awr)
+        for k in range(K):
+            E = np.asarray(A.multiply(Kmod[k]).sum(axis=1)).reshape(-1)
+            Ew = np.asarray(A.multiply(Kw[k]).sum(axis=1)).reshape(-1)
+            KW, KwW = np.asarray(Kmod[k] @ W), np.asarray(Kw[k] @ W)
+            rho = E - _rowdot(U, KW) - _rowdot(W, KU[k]) + _rowdot(US, KU[k])
+            rho_w = Ew - _rowdot(U, KwW) - _rowdot(W, KwU[k]) + _rowdot(US, KwU[k])
+            M[a, k] = float(rho.sum())
+            DM[:, a, k] = per_block(rho, rho_w)
+        d = -2.0 * _rowdot(U, W) + _rowdot(US, U)            # (P A P)_ii, A with zero diagonal
+        M[a, K] = float(d.sum())
+        DM[:, a, K] = np.bincount(block, weights=d, minlength=B)
+    for k in range(K):                                       # the total-variance equation (A = I)
+        dk = Kmod[k].diagonal()
+        rho = dk - _rowdot(U, KU[k])
+        rho_w = dk - _rowdot(U, KwU[k])
+        M[K, k] = float(rho.sum())
+        DM[:, K, k] = per_block(rho, rho_w)
+    pd = 1.0 - _rowdot(U, U)
+    M[K, K] = float(pd.sum())
+    DM[:, K, K] = np.bincount(block, weights=pd, minlength=B)
+    q[K] = float(r @ r)
+    Dq[:, K] = np.bincount(block, weights=r * r, minlength=B)
+    return M, q, DM, Dq
+
+
 def _sym(n, r, c, v):
     sp = _sparse()
     return sp.coo_matrix((np.r_[v, v], (np.r_[r, c], np.r_[c, r])), shape=(n, n)).tocsr()
 
 
-def _sandwich(n, Qm, Vmodel, prm, pcm, Vt, ti, tj, beta, var_y, dbar, mode, gfoc, lab, G, dof, n_probes, seed):
-    """Covariance of [intercept, slopes, var_y, var_e] under a Gaussian phenotype: the normal
-    equation sums and r'r are quadratic forms r'C r, cov = 2 tr(C_a W C_b W), W = P V P."""
-    K = Vt.shape[1]
-    A_model = [_sym(n, prm, pcm, Vmodel[:, k]) for k in range(K)]
-    A_test = [_sym(n, ti, tj, Vt[:, k]) for k in range(K)]
-    if mode == 'listed' or mode == 'explicit':
-        F = _sym(n, ti, tj, np.ones(len(ti)))
-
-        def Fz(Z):
-            return F @ Z
-    else:
-        g = gfoc.astype(float)
-
-        def Fz(Z):
-            out = np.ones((n, 1)) * Z.sum(axis=0, keepdims=True) - g[:, None] * (g @ Z)[None, :] \
-                - Z + g[:, None] * Z
-            if lab is not None:
-                nl = int(lab.max()) + 1
-                s = np.stack([np.bincount(lab, weights=Z[:, j], minlength=nl) for j in range(Z.shape[1])], axis=1)
-                sg = np.stack([np.bincount(lab, weights=g * Z[:, j], minlength=nl) for j in range(Z.shape[1])], axis=1)
-                within = s[lab] - g[:, None] * sg[lab] - Z + g[:, None] * Z
-                out = out - within
-            return out
-    diag_v = var_y - beta[0]
+def _sandwich(n, Qm, Kmod, At, theta, M, dof, n_probes, seed):
+    """Covariance of [theta (K + 1), var_y] under a Gaussian phenotype: q_a = r'C_a r with
+    C = [test matrices, I], cov(q_a, q_b) = 2 tr(C_a W C_b W), W = P V P at the fitted
+    V = sum_k theta_k K_k + theta_e I, as falconer.he.fit."""
+    K = len(At)
 
     def proj(Z):
         return Z - Qm @ (Qm.T @ Z) if Qm.shape[1] else Z
 
-    def Vz(Z):
-        out = diag_v * Z
-        for k in range(K):
-            out = out + beta[1 + k] * (A_model[k] @ Z)
-        return out
-
     def Wz(Z):
-        return proj(Vz(proj(Z)))
+        Z = proj(Z)
+        out = theta[K] * Z
+        for k in range(K):
+            out = out + theta[k] * np.asarray(Kmod[k] @ Z)
+        return proj(out)
 
-    def Cz(a, Z):                         # C_a Z: halves of the set matrices, then I
-        if a == 0:
-            return 0.5 * Fz(Z)
-        if a <= K:
-            return 0.5 * (A_test[a - 1] @ Z)
-        return Z
-    A = K + 2
+    def Cz(a, Z):
+        return np.asarray(At[a] @ Z) if a < K else Z
+    A = K + 1
     if n_probes == 0:
         if n > _EXACT_SANDWICH_MAX_N:
             raise ValueError('the exact sandwich (n_probes=0) is for n <= %d' % _EXACT_SANDWICH_MAX_N)
-        I_ = np.eye(n)
-        W = Wz(I_)
-        CW = [np.asarray(Cz(a, W)) for a in range(A)]
+        W = Wz(np.eye(n))
+        CW = [Cz(a, W) for a in range(A)]
         Cq = np.zeros((A, A))
         for a in range(A):
             for b in range(a, A):
@@ -839,19 +794,14 @@ def _sandwich(n, Qm, Vmodel, prm, pcm, Vt, ti, tj, beta, var_y, dbar, mode, gfoc
             bsz = min(step, n_probes - lo)
             Z = np.where(rng.random((bsz, n)) < 0.5, -1.0, 1.0).T
             WZ = Wz(Z)
-            U = [np.asarray(Cz(a, Z)) for a in range(A)]
-            Y = [Wz(np.asarray(Cz(b, WZ))) for b in range(A)]
+            Ua = [Cz(a, Z) for a in range(A)]
+            Y = [Wz(Cz(b, WZ)) for b in range(A)]
             for a in range(A):
                 for b in range(A):
-                    S[a, b] += float(np.sum(U[a] * Y[b]))
+                    S[a, b] += float(np.sum(Ua[a] * Y[b]))
         Cq = (S + S.T) / n_probes
-    # estimates from the quadratic forms g = [h_0 .. h_K, r'r]
-    Ginv = np.linalg.inv(G)
-    J = np.zeros((K + 3, A))
-    J[:K + 1, :K + 1] = Ginv
-    J[K + 1, K + 1] = 1.0 / dof
-    if np.all(np.isfinite(dbar)):
-        J[K + 2] = J[K + 1] - dbar @ J[1:K + 1] - J[0]
-    else:
-        J[K + 2] = np.nan
+    Minv = np.linalg.inv(M)
+    J = np.zeros((K + 2, A))
+    J[:K + 1] = Minv
+    J[K + 1, K] = 1.0 / dof
     return J @ Cq @ J.T

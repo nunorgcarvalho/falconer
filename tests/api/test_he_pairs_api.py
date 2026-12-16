@@ -27,20 +27,22 @@ def small():
 
 
 def _brute(d, mode, excl, nb, explicit=None):
-    """OLS of r_i r_j on [1, K_ij] over the enumerated pairs, and the refit with each hash block's
-    pairs removed (residuals kept)."""
+    """The moment equations of he.fit (diagonal=False) with the test matrices restricted to the
+    enumerated set of pairs, densely, and their solution with each hash block's pairs removed
+    (residuals and projection kept)."""
     y, X, Ks, f, fam = d['y'], d['X'], d['Ks'], d['focal'], d['fam']
     used = np.flatnonzero(np.isfinite(y))
     m = len(used)
     Q, _ = np.linalg.qr(np.column_stack([np.ones(m), X[used]]))
-    r = y[used] - Q @ (Q.T @ y[used])
+    P = np.eye(m) - Q @ Q.T
+    r = P @ y[used]
     Kk = [K[np.ix_(used, used)] for K in Ks]
     fu, fa = f[used], fam[used]
     keep_set = None
     if explicit is not None:
         new = {o: k for k, o in enumerate(used)}
         keep_set = {(min(new[a], new[b]), max(new[a], new[b])) for a, b in zip(*explicit) if a in new and b in new}
-    P = []
+    S = np.zeros((m, m), dtype=bool)
     for i in range(m):
         for j in range(i + 1, m):
             if mode == 'focal' and not (fu[i] or fu[j]):
@@ -51,17 +53,20 @@ def _brute(d, mode, excl, nb, explicit=None):
                 continue
             if excl and fa[i] == fa[j]:
                 continue
-            P.append((i, j))
-    P = np.array(P)
-    Xd = np.column_stack([np.ones(len(P))] + [K[P[:, 0], P[:, 1]] for K in Kk])
-    pp = r[P[:, 0]] * r[P[:, 1]]
-    b = np.linalg.lstsq(Xd, pp, rcond=None)[0]
+            S[i, j] = S[j, i] = True
+    A = [K * S for K in Kk] + [np.eye(m)]
+    Km = Kk + [np.eye(m)]
     blk = assign_blocks(fa, n_blocks=nb, method='hash')
-    loo = []
-    for bb in range(nb):
-        keep = (blk[P[:, 0]] != bb) & (blk[P[:, 1]] != bb)
-        loo.append(np.linalg.lstsq(Xd[keep], pp[keep], rcond=None)[0])
-    return b, np.array(loo), len(P)
+
+    def solve(keep):
+        w = np.outer(keep, keep)                       # pairs with no member deleted
+        PAP = [P @ Aa @ P for Aa in A]
+        M = np.array([[np.sum(PAP[a] * Km[k] * w) for k in range(len(Km))] for a in range(len(A))])
+        q = np.array([r @ (Aa * w) @ r for Aa in A])
+        return np.linalg.solve(M, q)
+    est = solve(np.ones(m, dtype=bool))
+    loo = np.array([solve(blk != bb) for bb in range(nb)])
+    return est, loo, int(np.triu(S, 1).sum())
 
 
 @pytest.mark.parametrize('mode', ['all', 'focal', 'listed'])
@@ -73,8 +78,8 @@ def test_matches_brute_force(small, mode, excl):
                        se='jackknife')
     b, loo, n_pairs = _brute(small, mode, excl, 7)
     assert res.n_pairs == n_pairs
-    np.testing.assert_allclose(res.estimates[:3], b, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(res.loo[:, :3], loo, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(res.estimates[:3], b, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(res.loo[:, :3], loo, rtol=0, atol=1e-10)
     assert res.block_method == 'hash'
 
 
@@ -89,8 +94,8 @@ def test_explicit_pairs(small):
                        se='jackknife')
     bb, loo, n_pairs = _brute(small, 'all', False, 7, explicit=(a, b))
     assert res.n_pairs == n_pairs
-    np.testing.assert_allclose(res.estimates[:3], bb, atol=1e-12)
-    np.testing.assert_allclose(res.loo[:, :3], loo, atol=1e-12)
+    np.testing.assert_allclose(res.estimates[:3], bb, atol=1e-10)
+    np.testing.assert_allclose(res.loo[:, :3], loo, atol=1e-10)
 
 
 def test_input_forms_agree(small):
@@ -112,9 +117,9 @@ def test_input_forms_agree(small):
     assert np.isfinite(r_dense.var_e)
 
 
-def test_close_to_he_fit_and_sandwich_calibrated_form():
-    """Dense GRM: the slopes equal he.fit's (exact equations) to O(1/n); the exact and probe
-    sandwiches agree with each other and with he.fit's."""
+def test_equals_he_fit():
+    """Dense matrices, all pairs: he.fit's equations exactly (estimates, jackknife values and the
+    exact sandwich); the probe sandwich agrees with the exact one."""
     rng = np.random.default_rng(2)
     n, m = 200, 400
     Z = rng.binomial(2, 0.3, size=(n, m)).astype(float)
@@ -123,16 +128,18 @@ def test_close_to_he_fit_and_sandwich_calibrated_form():
     fam = np.arange(n) // 2
     S = (fam[:, None] == fam[None, :]).astype(float)
     V = 0.5 * K + 0.2 * S + 0.3 * np.eye(n)
-    y = np.linalg.cholesky(V) @ rng.normal(size=n)
-    r0 = he.fit_pairs([K, S], y, n_probes=0, groups=fam, n_blocks=20)
-    r1 = he.fit_pairs([K, S], y, n_probes=400, groups=fam, n_blocks=20)
-    h = he.fit([K, S], y, n_probes=0)
-    np.testing.assert_allclose(r0.var[:2], h.var[:2], rtol=1e-4, atol=1e-5)
-    assert abs(r0.var[2] - h.var[2]) < 0.02
-    np.testing.assert_allclose(r0.var_se[:2], h.var_se[:2], rtol=0.03)
+    y = np.linalg.cholesky(V) @ rng.normal(size=n) + 2.0
+    X = rng.normal(size=(n, 2))
+    r0 = he.fit_pairs([K, S], y, X, n_probes=0, groups=fam, n_blocks=20, blocks='contiguous')
+    r1 = he.fit_pairs([K, S], y, X, n_probes=400, groups=fam, n_blocks=20)
+    h = he.fit([K, S], y, X, n_probes=0)
+    hj = he.fit([K, S], y, X, se='jackknife', groups=fam, n_blocks=20)
+    np.testing.assert_allclose(r0.var, h.var, rtol=1e-6, atol=1e-7)          # he.fit: single precision
+    np.testing.assert_allclose(r0.var_se, h.var_se, rtol=1e-5)
+    np.testing.assert_allclose(r0.jackknife, hj.jackknife, rtol=1e-5, atol=1e-7)
     np.testing.assert_allclose(r1.var_se, r0.var_se, rtol=0.1)
     assert r0.se_probes == 0 and r1.se_probes == 400
-    assert r0.cov_jackknife.shape == (5, 5)
+    assert r0.cov_jackknife.shape == (4, 4)
 
 
 def test_validation(small):
@@ -146,9 +153,10 @@ def test_validation(small):
         he.fit_pairs({'a': (np.array([0, 2]), np.array([0, 1]), np.array([1.0, 1.0]))}, small['y'])
     with pytest.raises(ValueError, match='one jackknife block'):
         he.fit_pairs(small['Ks'], small['y'], exclude_within=small['fam'], groups=np.arange(small['n']))
-    r = he.fit_pairs({'a': (np.array([0, 2]), np.array([1, 3]), np.array([1.0, 2.0]))}, np.r_[np.ones(4), np.zeros(56)]
-                     + np.arange(60) * 0.01, n_blocks=5, se='jackknife')
-    assert np.isnan(r.var_e)                     # no diagonal for a pair table
+    msgs = []
+    he.fit_pairs({'a': (np.array([0, 2]), np.array([1, 3]), np.array([1.0, 2.0]))},
+                 np.r_[np.ones(4), np.zeros(56)] + np.arange(60) * 0.01, n_blocks=5, se='jackknife', log=msgs.append)
+    assert any('no diagonal for a' in v for v in msgs)       # a pair table without diag=
 
 
 def test_group_matrices():

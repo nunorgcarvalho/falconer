@@ -62,7 +62,7 @@ import numpy as np
 from ._tools import import_tool
 from .results import Result
 
-__all__ = ['ld_from_blocks', 'standardized_marginal', 'per_allele', 'fit', 'PrscsResult']
+__all__ = ['ld_from_blocks', 'ld_from_ref', 'standardized_marginal', 'per_allele', 'fit', 'PrscsResult']
 
 
 def _tool(sub):
@@ -87,26 +87,30 @@ def _positive(name, x):
     return v
 
 
-def ld_from_blocks(blocks, psd=True, svd_fallback=True, n_threads=1):
+def ld_from_blocks(blocks, psd=True, svd_fallback=True, n_threads=1, psd_method='eigh'):
     """LD blocks held in memory -> the sampler's LD object (fastprscs.mcmc.LD).
 
     blocks: a list of (m_b, m_b) correlation matrices (or one 2-D array for a single block),
         in the order and allele orientation of the marginal effects (see the module
         docstring).  They are copied; the caller's arrays are not modified.  Empty blocks
         are allowed and skipped.
-    psd: apply PRS-CS's projection (R + V'SV)/2 to every block, as the command does to the
-        blocks it reads (it removes negative eigenvalues).  False uses the blocks as given.
-    svd_fallback: where LAPACK's gesdd SVD of a block does not converge, redo it with gesvd
-        (with a RuntimeWarning); False raises LinAlgError there, as PRS-CS stops.
-    n_threads: threads for the SVDs (the result does not depend on it).
+    psd: apply PSD projection (Q_+ Lambda_+ Q_+', identical to (R + V'SV)/2 for symmetric R)
+        to every block.  False uses the blocks as given.
+    svd_fallback: when psd_method='svd' and LAPACK's gesdd does not converge, redo it with
+        gesvd (with a RuntimeWarning); False raises LinAlgError there.
+    n_threads: threads for the eigendecompositions / SVDs (the result does not depend on it).
+    psd_method: 'eigh' (default; LAPACK dsyevd, retains exact positive factor B for Woodbury
+        on rank-deficient blocks) or 'svd' (legacy PRS-CS dgesdd projection).
 
     The object holds the blocks in memory shared with the kernel, can be reused for any
     number of traits, phi values and replicates on the same SNPs, and should be closed when
     done (`ld.close()`, or use it in a `with` block).  Attributes: `p` (number of SNPs),
-    `blocks`, `sizes` (block sizes including empty ones), `svd_fallback_blocks` (positions
-    in `blocks` of the blocks whose SVD fell back to gesvd)."""
+    `blocks`, `sizes` (block sizes including empty ones), `ranks` (positive rank per block),
+    `n_woodbury` (blocks using exact Woodbury), `svd_fallback_blocks`."""
     mcmc = _tool('mcmc')
     n_threads = _int('n_threads', n_threads, 1)
+    if psd_method not in ('eigh', 'svd'):
+        raise ValueError("psd_method must be 'eigh' or 'svd', got %r" % (psd_method,))
     if isinstance(blocks, np.ndarray) and blocks.ndim == 2:
         blocks = [blocks]
     if isinstance(blocks, (str, bytes)) or not hasattr(blocks, '__iter__'):
@@ -130,16 +134,41 @@ def ld_from_blocks(blocks, psd=True, svd_fallback=True, n_threads=1):
         pos.append(k)
     if not out:
         raise ValueError('no LD block with any SNP')
-    fell = []
+    fell, factors, ranks = [], None, None
     if psd:
-        fell = [pos[k] for k in mcmc.project_blocks(out, n_threads, bool(svd_fallback))]
+        fell_idx, factors, ranks = mcmc.project_blocks(
+            out, n_threads, bool(svd_fallback), method=psd_method, return_factors=True)
+        fell = [pos[k] for k in fell_idx]
     if fell:
         warnings.warn('the SVD of LD block(s) %s did not converge with LAPACK gesdd (PRS-CS stops '
                       'there); gesvd was used instead' % ','.join(str(k) for k in sorted(fell)),
                       RuntimeWarning, stacklevel=2)
-    ld = mcmc.LD(out, sizes)
+    ld = mcmc.LD(out, sizes, factors=factors, ranks=ranks, want_f32=True)
     ld.svd_fallback_blocks = sorted(fell)
     return ld
+
+
+def ld_from_ref(ref_dir, chroms, sst_dicts, *, n_threads=1, svd_fallback=True, psd_method='eigh'):
+    """Load HDF5 LD blocks ONCE per chromosome for one or many traits from a PRS-CS reference
+    panel (`ref_dir`), returning a dict `{chrom: [LD, ...]}` aligned to `sst_dicts` (a list of
+    `parse.parse_sumstats` dicts per chromosome, or `{chrom: [sst_dict, ...]}`).
+
+    Traits sharing the same `(SNP, FLP)` share one in-memory `LD` object (zero duplicate HDF5
+    reads or eigendecompositions); traits with differing SNP subsets still read each HDF5
+    dataset from disk only once."""
+    parse, mcmc = _tool('parse'), _tool('mcmc')
+    n_threads = _int('n_threads', n_threads, 1)
+    chrom_list = [int(c) for c in chroms]
+    ref = parse.Reference(ref_dir, chrom_list)
+    reader = mcmc.LDReader(ref)
+    out = {}
+    for c in chrom_list:
+        sds = sst_dicts[c] if isinstance(sst_dicts, dict) else sst_dicts
+        if isinstance(sds, dict):
+            sds = [sds]
+        out[c] = reader.load_many(c, sds, n_threads=n_threads, svd_fallback=bool(svd_fallback),
+                                  psd_method=psd_method)
+    return out
 
 
 def standardized_marginal(beta=None, se=None, p=None, n=None):
@@ -278,7 +307,7 @@ def _as_ld_list(ld, mcmc):
 
 def fit(ld, beta_mrg, n, *, a=1.0, b=0.5, phi=None, n_iter=1000, n_burnin=500, thin=5, seed=None,
         keep_samples=False, count_kept=False, linalg='fast', n_threads=1, maf=None, stream='auto',
-        traits=None, ld_names=None):
+        traits=None, ld_names=None, rao_blackwell='auto', legacy_rng=None):
     """Run PRS-CS on aligned arrays; returns a PrscsResult.
 
     ld: an LD object from `ld_from_blocks` (reusable), a list of them (one chain per object:
@@ -409,7 +438,8 @@ def fit(ld, beta_mrg, n, *, a=1.0, b=0.5, phi=None, n_iter=1000, n_burnin=500, t
                     label = 'ld%d trait%d phi=%s' % (gi + 1, t + 1, 'auto' if ph is None else '%g' % ph)
                     chains.append(mcmc.Chain(g, B[offs[gi]:offs[gi + 1], t], ns[t], a, b, ph, n_iter,
                                              n_burnin, thin, seed, bool(keep_samples), bool(count_kept),
-                                             label=label, linalg=linalg))
+                                             label=label, linalg=linalg,
+                                             rao_blackwell=rao_blackwell, legacy_rng=legacy_rng))
         res = mcmc.run(chains, n_threads, verbose=0, stream=stream)
         for ch in chains:
             ch.check()
@@ -479,6 +509,8 @@ def fit(ld, beta_mrg, n, *, a=1.0, b=0.5, phi=None, n_iter=1000, n_burnin=500, t
         diagnostics={'stream': res['stream'], 'linalg': linalg, 'rng_exact': bool(st.get('rng_exact')),
                      'quad_exact': bool(st.get('quad_exact')), 'n_chains': len(chains),
                      'n_kept': n_kept, 'n_div': n_kept if count_kept else n_pst, 'n_threads': n_threads,
+                     'rao_blackwell': bool(chains[0].rao_blackwell),
+                     'n_woodbury_blocks': sum(getattr(g, 'n_woodbury', 0) for g in groups),
                      'gig_draws': per_chain(draws, int), 'gig_trials': per_chain(trials, int),
                      'svd_fallback_blocks': [list(getattr(g, 'svd_fallback_blocks', [])) for g in groups]
                      if has_g else list(getattr(groups[0], 'svd_fallback_blocks', []))},

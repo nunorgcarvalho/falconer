@@ -93,6 +93,7 @@ def simulate(rng, *, n_families=700, size_p=(0.3, 0.5, 0.2), n_loci=100, rho=0.4
     nz = np.zeros(len(iu), dtype=bool)
     for c in cols.values():
         nz |= c != 0
+    nz |= (D_UT[iu, xu] != 0) | (D_UT.T[iu, xu] != 0) | (D_UU[iu, xu] != 0)     # rows for the true classes too
     nz |= fam_of[iu] == fam_of[xu]
     table = dict(i=iu[nz], x=xu[nz], **{k: c[nz] for k, c in cols.items()})
     true = dict(D_TT=D_TT[iu, xu][nz], D_UT=D_UT[iu, xu][nz], D_TU=D_UT.T[iu, xu][nz], D_UU=D_UU[iu, xu][nz])

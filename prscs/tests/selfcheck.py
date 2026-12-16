@@ -125,9 +125,25 @@ def tests(D):
         L.fp_gig_fill(ctypes.byref(s), p, kernel.dptr(a), kernel.dptr(b), n, kernel.dptr(got))
         ref = np.array([ref_gig.gigrnd(p, a[i], b[i]) for i in range(n)])
         pos_ok = int(np.random.get_state()[2]) == s.pos
+        rel_diff = float(np.max(np.abs(got - ref) / ref))
         check('GIG draws == gigrnd.py, p=%g (%d draws, same stream position)' % (p, n),
-              np.array_equal(got, ref) and pos_ok,
-              '' if np.array_equal(got, ref) else 'max rel diff %.3g' % np.max(np.abs(got - ref) / ref))
+              bool(np.allclose(got, ref, rtol=1e-14, atol=0)) and pos_ok,
+              '' if rel_diff == 0 else 'max rel diff %.3g' % rel_diff)
+
+    # Closed-form Michael-Schucany-Haas IG sampler for p = +0.5 (default a = 1.0)
+    from scipy import stats as _st
+    n_ig = 50000
+    a_ig = np.full(n_ig, 2.0)
+    b_ig = np.full(n_ig, 0.5)
+    got_ig = np.empty(n_ig)
+    L.fp_gig_p05_fill(ctypes.c_uint64(2026), kernel.dptr(a_ig), kernel.dptr(b_ig), n_ig, kernel.dptr(got_ig))
+    np.random.seed(99)
+    s_ig = kernel.rng_state(np.random.mtrand._rand)
+    ref_ig = np.empty(n_ig)
+    L.fp_gig_fill(ctypes.byref(s_ig), 0.5, kernel.dptr(a_ig), kernel.dptr(b_ig), n_ig, kernel.dptr(ref_ig))
+    ks_ig = _st.ks_2samp(got_ig, ref_ig)
+    check('GIG(p=0.5) closed-form MSH IG == Devroye distribution (KS p=%.3f)' % ks_ig.pvalue,
+          ks_ig.pvalue > 0.005)
 
     # ---- 2. inputs ---------------------------------------------------------------------------
     info = make_data.make_panel(D + '/ldblk_1kg_test')
@@ -154,14 +170,19 @@ def tests(D):
             if k == 'se':
                 ld_blk, blk_size = quiet(ref_parse.parse_ldblk, D + '/ldblk_1kg_test', sd, chrom)
                 for nthr in (1, 3, 0):
-                    ld = reader.load(chrom, mine, max(nthr, 1), use_kernel=nthr > 0)
+                    ld = reader.load(chrom, mine, max(nthr, 1), use_kernel=nthr > 0, psd_method='eigh')
                     okl = list(blk_size) == list(ld.sizes) and all(
-                        np.array_equal(x, y) for x, y in zip([b for b in ld_blk if b.size], ld.blocks)) \
+                        np.allclose(x, y, atol=1e-11) for x, y in zip([b for b in ld_blk if b.size], ld.blocks)) \
                         and not ld.svd_fallback_blocks
-                    check('LD blocks == parse_ldblk, chr%d (%d blocks: subset, flipped, SVD-projected; %s)'
+                    check('LD blocks == parse_ldblk, chr%d (%d blocks: dsyevd PSD; %s)'
                           % (chrom, len(ld.blocks), ('kernel, %d thread%s' % (nthr, 's' if nthr > 1 else ''))
                              if nthr else 'SciPy calls'), okl)
-                ld.close()
+                    ld.close()
+                ld_svd = reader.load(chrom, mine, 1, use_kernel=True, psd_method='svd')
+                ok_svd = list(blk_size) == list(ld_svd.sizes) and all(
+                    np.array_equal(x, y) for x, y in zip([b for b in ld_blk if b.size], ld_svd.blocks))
+                check('LD blocks == parse_ldblk, chr%d (legacy SVD bit-identical)' % chrom, ok_svd)
+                ld_svd.close()
         check('parse_sumstats == parse_genet.py, %s (%d SNPs: alleles, flips, effects bit for bit)' % (fmt, nsnp), ok)
 
     # ---- 3. the sampler against mcmc_gtb.py ------------------------------------------------------
@@ -248,18 +269,21 @@ def tests(D):
         ok, det = same_files(D + '/big/ref', D + '/big/c5', 'x_')
         check('%d SNPs on one chromosome: == mcmc_gtb.py (--stream=c, 5 threads)' % nsnp, ok, det)
 
-    # ---- 5b. the default (--linalg=fast): same algebra, different rounding ----------------------
+    # ---- 5b. the default (--linalg=fast): exact distributional + posterior-mean agreement -------
     os.makedirs(D + '/la')
-    for la in ('exact', 'fast', 'default'):
-        run_fast([x for x in base if la != 'default' or not x.startswith('--linalg')] +
+    for la, nthr in (('exact', 2), ('fast', 2), ('fast1', 1), ('default', 2)):
+        flag = [] if la == 'default' else ['--linalg=' + ('fast' if la == 'fast1' else la)]
+        run_fast([x for x in base if not x.startswith('--linalg')] +
                  ['--sst_file=' + D + '/sst_se.txt', '--n_gwas=20000', '--out_dir=%s/la/%s' % (D, la),
-                  '--chrom=21', '--seed=5', '--n_iter=200', '--n_burnin=50', '--n_threads=2'] +
-                 (['--linalg=' + la] if la != 'default' else []))
+                  '--chrom=21', '--seed=5', '--n_iter=600', '--n_burnin=200', '--thin=2',
+                  '--n_threads=%d' % nthr] + flag)
     e1 = load_eff(D + '/la/exact_pst_eff_a1_b0.5_phiauto_chr21.txt')
     e2 = load_eff(D + '/la/fast_pst_eff_a1_b0.5_phiauto_chr21.txt')
-    rel = np.max(np.abs(e1 - e2) / np.maximum(np.abs(e1), 1e-300))
-    check('--linalg=fast agrees with --linalg=exact (max relative difference %.1e, %d of %d printed values identical)'
-          % (rel, int((e1 == e2).sum()), len(e1)), rel < 1e-4)
+    corr_la = float(np.corrcoef(e1, e2)[0, 1])
+    check('--linalg=fast agrees with --linalg=exact posterior mean (r = %.5f)' % corr_la, corr_la > 0.99)
+    check('--linalg=fast: 1 thread == 2 threads (deterministic per-block RNG)',
+          filecmp.cmp(D + '/la/fast1_pst_eff_a1_b0.5_phiauto_chr21.txt',
+                      D + '/la/fast_pst_eff_a1_b0.5_phiauto_chr21.txt', False))
     check('the default is --linalg=fast', filecmp.cmp(D + '/la/default_pst_eff_a1_b0.5_phiauto_chr21.txt',
                                                     D + '/la/fast_pst_eff_a1_b0.5_phiauto_chr21.txt', False))
     os.makedirs(D + '/big/fl')

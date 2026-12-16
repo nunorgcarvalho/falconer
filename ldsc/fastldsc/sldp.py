@@ -567,16 +567,25 @@ def sldp(args):
                 rv = RV[s:e]
                 rv_any = bool(rv.any())
                 z = None
+                ut_rvt_cache = {}
+                den_const_cache = {}
                 for tr in traits:
                     ty = tr['typed'][s:e]
-                    if ty.sum() == 0 or not have_svd or not rv_any:
+                    n_ty = int(ty.sum())
+                    if n_ty == 0 or not have_svd or not rv_any:
                         tr['blocks'].loc[name, 'M_H'] = 0
                         continue
-                    tr['blocks'].loc[name, ['M_H', 'snpind_begin', 'snpind_end']] = [ty.sum(), s, e]
+                    tr['blocks'].loc[name, ['M_H', 'snpind_begin', 'snpind_end']] = [n_ty, s, e]
                     rvt = rv[ty]
                     N = tr['N'][s:e][ty].mean()
+                    tr['num'][name] = rvt.T @ tr['W'][s:e][ty] / 1e6
+                    ty_key = ty.tobytes()
                     if args.weights == 'Winv_ahat_I':
-                        Winv_RV_t = rvt
+                        den = den_const_cache.get(ty_key)
+                        if den is None:
+                            den = (rvt.T @ rvt) / 1e6
+                            den_const_cache[ty_key] = den
+                        tr['den'][name] = den
                     else:
                         if z is None:
                             z = np.load(f)
@@ -584,11 +593,22 @@ def sldp(args):
                         U, svs = z
                         if len(U) != e - s:
                             raise ValueError('regression wgts dimension must match regression snps')
-                        Ut = U[ty]
-                        d_ = svs ** 2 if args.weights == 'Winv_ahat_hlN' else tr['sigma2g'] * svs ** 2 + svs / N
-                        Winv_RV_t = (Ut / d_) @ (Ut.T @ rvt)
-                    tr['num'][name] = rvt.T @ tr['W'][s:e][ty] / 1e6
-                    tr['den'][name] = rvt.T @ Winv_RV_t / 1e6
+                        # Hoist Ut.T @ rvt across traits sharing the typed SNP mask in this block,
+                        # and form rvt.T @ (Ut / d_) @ (Ut.T @ rvt) as (A.T / d_) @ A directly.
+                        A = ut_rvt_cache.get(ty_key)
+                        if A is None:
+                            A = U[ty].T @ rvt
+                            ut_rvt_cache[ty_key] = A
+                        if args.weights == 'Winv_ahat_hlN':
+                            den = den_const_cache.get(ty_key)
+                            if den is None:
+                                d_ = svs ** 2
+                                den = ((A.T / d_) @ A) / 1e6
+                                den_const_cache[ty_key] = den
+                            tr['den'][name] = den
+                        else:
+                            d_ = tr['sigma2g'] * svs ** 2 + svs / N
+                            tr['den'][name] = ((A.T / d_) @ A) / 1e6
 
     all_results = []
     for tr in traits:
@@ -599,28 +619,27 @@ def sldp(args):
         print('jackknifing')
         chunk_nums, chunk_denoms, chunkinfo = collapse_to_chunks(blocks, numerators, denominators, args.jk_blocks)
         tot_num, tot_denom = sum(chunk_nums), sum(chunk_denoms)
-        results = pd.DataFrame()
+        result_rows = []
         with TIMER('estimates, p-values, jackknife'):
             for i, name in enumerate(marginal_names):
                 print(i, name)
                 sqnorm = marginal_infos.loc[name[:-2], 'sqnorm']
                 supp = marginal_infos.loc[name[:-2], 'supp']
                 mu = get_est(tot_num, tot_denom, i, nb)
-                results = pd.concat([results, pd.DataFrame([{'pheno': pheno_name, 'annot': name}])],
-                                    ignore_index=True)
+                row = {'pheno': pheno_name, 'annot': name}
                 q, r, mux, muy = residualize(chunk_nums, chunk_denoms, nb, i)
                 if args.bothp or not args.fastp:
                     p_emp, z_emp = signflip(q, args.T, mode=args.stat)
-                    results.loc[i, 'z'] = z_emp
-                    results.loc[i, 'p'] = p_emp
+                    row['z'] = z_emp
+                    row['p'] = p_emp
                 if args.bothp or args.fastp:
                     z_fast = np.sum(q) / np.linalg.norm(q)
-                    results.loc[i, 'z_fast'] = z_fast
-                    results.loc[i, 'p_fast'] = st.chi2.sf(z_fast ** 2, 1)
+                    row['z_fast'] = z_fast
+                    row['p_fast'] = st.chi2.sf(z_fast ** 2, 1)
                 if args.fastp and not args.bothp:
-                    results.loc[i, 'p'] = results.loc[i, 'p_fast']
-                    results.loc[i, 'z'] = results.loc[i, 'z_fast']
-                if results.loc[i].p < args.verbose_thresh:
+                    row['p'] = row['p_fast']
+                    row['z'] = row['z_fast']
+                if row['p'] < args.verbose_thresh:
                     fname = args.outfile_stem + '.' + pheno_name + '.' + name
                     print('writing verbose results to', fname)
                     ci = chunkinfo.copy()
@@ -630,14 +649,18 @@ def sldp(args):
                     pd.DataFrame({'annot': background_names, 'mux': mux, 'muy': muy}).to_csv(
                         fname + '.coeffs', sep='\t', index=False)
                 se = jackknife_se(mu, chunk_nums, chunk_denoms, tot_num, tot_denom, i, nb)
-                results.loc[i, 'mu'] = mu
-                results.loc[i, 'se(mu)'] = se
                 M = marginal_infos.loc[name[:-2], 'M']
-                results.loc[i, 'h2g'] = h2g
-                results.loc[i, 'rf'] = mu * np.sqrt(sqnorm / h2g)
-                results.loc[i, 'h2v/h2g'] = results.loc[i].rf ** 2 - results.loc[i, 'se(mu)'] ** 2 * sqnorm / (M * sigma2g)
-                results.loc[i, 'h2v'] = results.loc[i, 'h2v/h2g'] * h2g
-                results.loc[i, 'supp(v)/M'] = supp / M
+                rf = mu * np.sqrt(sqnorm / h2g)
+                h2v_over_h2g = rf ** 2 - se ** 2 * sqnorm / (M * sigma2g)
+                row['mu'] = mu
+                row['se(mu)'] = se
+                row['h2g'] = h2g
+                row['rf'] = rf
+                row['h2v/h2g'] = h2v_over_h2g
+                row['h2v'] = h2v_over_h2g * h2g
+                row['supp(v)/M'] = supp / M
+                result_rows.append(row)
+        results = pd.DataFrame(result_rows)
         all_results.append(results)
     results = pd.concat(all_results, ignore_index=True) if len(all_results) > 1 else all_results[0]
     print(results)

@@ -245,7 +245,9 @@ def missing_sum(packed, n_all, V, rows=None, cols=None, col0=0, p=None, n_miss=N
     cols, col0, p = _norm_cols(cols, col0, p, packed.shape[0])
     V = np.ascontiguousarray(V, dtype=np.float64)
     vec = V.ndim == 1
-    V2 = V.reshape(n, -1)
+    V2 = V[:, None] if vec else V
+    if V2.ndim != 2 or V2.shape[0] != n:
+        raise ValueError('V must have %d rows, got shape %s' % (n, V.shape))
     L = V2.shape[1]
     out = np.zeros((p, L), dtype=np.float64)
     if p == 0 or n == 0 or L == 0:
@@ -277,7 +279,9 @@ def zt_v(packed, n_all, V, rows=None, cols=None, col0=0, p=None, lut=None,
     cols, col0, p = _norm_cols(cols, col0, p, packed.shape[0])
     V = np.ascontiguousarray(V, dtype=np.float64)
     vec = V.ndim == 1
-    V2 = V.reshape(n, -1)
+    V2 = V[:, None] if vec else V
+    if V2.ndim != 2 or V2.shape[0] != n:
+        raise ValueError('V must have %d rows, got shape %s' % (n, V.shape))
     L = V2.shape[1]
     out = np.zeros((p, L), dtype=np.float64)
     if p == 0 or n == 0 or L == 0:
@@ -317,7 +321,9 @@ def z_u(packed, n_all, U, rows=None, cols=None, col0=0, p=None, lut=None,
     cols, col0, p = _norm_cols(cols, col0, p, packed.shape[0])
     U = np.ascontiguousarray(U, dtype=np.float64)
     vec = U.ndim == 1
-    U2 = U.reshape(p, -1)
+    U2 = U[:, None] if vec else U
+    if U2.ndim != 2 or U2.shape[0] != p:
+        raise ValueError('U must have %d rows, got shape %s' % (p, U.shape))
     L = U2.shape[1]
     if out is None:
         out2 = np.zeros((n, L), dtype=np.float64)
@@ -373,7 +379,9 @@ def z_zt_v(packed, n_all, V, rows=None, cols=None, col0=0, p=None, lut=None,
     cols, col0, p = _norm_cols(cols, col0, p, packed.shape[0])
     V = np.ascontiguousarray(V, dtype=np.float64)
     vec = V.ndim == 1
-    V2 = V.reshape(n, -1)
+    V2 = V[:, None] if vec else V
+    if V2.ndim != 2 or V2.shape[0] != n:
+        raise ValueError('V must have %d rows, got shape %s' % (n, V.shape))
     L = V2.shape[1]
     if out is None:
         out2 = np.zeros((n, L), dtype=np.float64)

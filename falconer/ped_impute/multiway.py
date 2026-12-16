@@ -1159,7 +1159,8 @@ class BlockEvidence:
 # ---- re-weighting the hypotheses of a block ------------------------------------------------------
 
 def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, temperature=1.0,
-                  eps_cand=Se.DEFAULT_EPS_CAND, weights=None, structures=None, prepare=True):
+                  eps_cand=Se.DEFAULT_EPS_CAND, weights=None, structures=None, prepare=True,
+                  mates=None):
     """A `search.BlockResult` with every kept hypothesis of `br` (a search result, typically
     with a wide delta) re-scored by the multi-way terms of `ev` (a `BlockEvidence`; None adds
     nothing) and kept within `delta` of the new best.  `weights` {term: factor} scales the
@@ -1168,7 +1169,9 @@ def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, tempera
     must be those of the search.  `structures` {id(partition): Structure} reuses structures
     already read from the hypotheses' partitions.  `prepare` False keeps the candidate
     relatives `ev` already has (from `BlockEvidence.prepare_search`, as a search with the
-    terms used) instead of taking them from the hypotheses."""
+    terms used) instead of taking them from the hypotheses.  `mates` (a prepared
+    `mates.MateEvidence`, or None) adds the term 'mates': the log likelihood ratio of the
+    mate observations, listed and missing (`mates` module notes)."""
     t0 = time.perf_counter()
     if rows is None:
         rows = Se._block_rows(L2, res).get(br.block, [])
@@ -1181,6 +1184,8 @@ def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, tempera
         ev.prepare(sts)
     for h, st in zip(br.hypotheses, sts):
         tv = ev.terms(h.partition, st)[0] if ev is not None else {}
+        if mates is not None:
+            tv = dict(tv, mates=mates.term(h.partition, M.reps)[0])
         x = sum(w.get(k, 1.0) * v for k, v in tv.items())
         rel = {k: c for k, c in st.rel.items() if k[0] < k[1]}
         s = SimpleNamespace(P=h.partition, rel=rel, E=h.evidence, G=h.structure, A=h.ages,
@@ -1218,28 +1223,40 @@ def side_probabilities(br, a, b, c, structures=None):
 
 
 def layer3_block(L2, res, b, rows, mw, *, mode='rescore', delta=Se.DEFAULT_DELTA,
-                 search_delta=DEFAULT_SEARCH_DELTA, weights=None, **search_kw):
+                 search_delta=DEFAULT_SEARCH_DELTA, weights=None, mates=None, **search_kw):
     """One block's layer 3 with the multi-way terms of `mw` (None: pairwise only), in `mode`
     'rescore' or 'search' (`infer_pedigrees`).  `L2` may be anything `search.search_block`
     reads (a `skeleton.Layer2`, or the windows of `dense`).  Returns a `search.BlockResult`
-    with stats 'multiway_seconds'."""
+    with stats 'multiway_seconds'.  `mates` (a prepared `mates.MateEvidence`) adds the mate
+    terms: in mode 'rescore' with the other terms; in mode 'search' as a re-scoring of the
+    search's pedigrees kept at `search_delta`, trimmed to `delta`."""
     if mode == 'search' and mw is not None:
-        br = Se.search_block(L2, res, b, rows=rows, delta=delta, evidence=mw.block(L2, b),
+        br = Se.search_block(L2, res, b, rows=rows,
+                             delta=delta if mates is None else search_delta,
+                             evidence=mw.block(L2, b),
                              weights=weights, search_delta=search_delta, **search_kw)
         br.stats['multiway_seconds'] = br.stats['evidence_seconds']
-        return br
+        if mates is None:
+            return br
+        sec = br.stats['multiway_seconds']
+        out = rescore_block(L2, res, br, None, rows=rows, delta=delta,
+                            temperature=search_kw.get('temperature', 1.0),
+                            eps_cand=search_kw.get('eps_cand', Se.DEFAULT_EPS_CAND),
+                            weights=weights, mates=mates)
+        out.stats['multiway_seconds'] += sec
+        return out
     br = Se.search_block(L2, res, b, rows=rows, delta=search_delta, **search_kw)
     ev = mw.block(L2, b) if mw is not None else None
     return rescore_block(L2, res, br, ev, rows=rows, delta=delta,
                          temperature=search_kw.get('temperature', 1.0),
                          eps_cand=search_kw.get('eps_cand', Se.DEFAULT_EPS_CAND),
-                         weights=weights)
+                         weights=weights, mates=mates)
 
 
 def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
                     search_delta=DEFAULT_SEARCH_DELTA, weights=None, max_people=None,
                     verbose=False, switch_per_cm='auto', min_po_pairs=MIN_PO_PAIRS,
-                    mode='rescore', driver='dense', dense_kw=None, **search_kw):
+                    mode='rescore', driver='dense', dense_kw=None, mates=None, **search_kw):
     """Layer 3 with the multi-way terms over the blocks: pedImpute's default layer 3.  `mw`
     is a `Multiway` (None: pairwise only).  Other keyword arguments go to `search_block`.
     Returns a `search.Layer3` (a `dense.DenseLayer3` with the dense driver) whose params
@@ -1273,6 +1290,9 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
                     than `min_po_pairs` of them, turns the single-relative phase terms off with a
                     warning (`resolve_switch_rate`).  The outcome is in `params['switch_rate']`.
 
+    mates           a `mates.MateEvidence` (None: no mate terms); prepared here on `L2` and
+                    `res`.  Its parameters are recorded in `params['mates']`.
+
     The pair marginals to report are the blended ones (`search.Layer3.blended_post`,
     `outputs.assemble`)."""
     if mode not in ('search', 'rescore'):
@@ -1285,7 +1305,10 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
     sw_info = None
     if mw is not None:
         mw, sw_info = resolve_switch_rate(mw, res, switch_per_cm, min_pairs=min_po_pairs)
+    if mates is not None:
+        mates.prepare(L2, res)
     params = {'delta': delta, 'search_delta': search_delta, 'max_people': max_people,
+              'mates': None if mates is None else mates.params.to_dict(),
               'mode': mode, 'driver': driver,
               'multiway': None if mw is None else dict(vars(mw.params), phased=mw.phased),
               'switch_rate': sw_info,
@@ -1299,7 +1322,7 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
         L3 = Dn.infer_pedigrees_dense(
             L2, res, blocks=blocks, verbose=verbose,
             multiway={'mw': mw, 'mode': mode, 'delta': delta, 'search_delta': search_delta,
-                      'weights': weights}, **kw, **skw)
+                      'weights': weights, 'mates': mates}, **kw, **skw)
         L3.params = dict(params, dense=dict(L3.params))
         return L3
     rows_by = Se._block_rows(L2, res)
@@ -1312,7 +1335,8 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
         if max_people is not None and L2.blocks[b].reps.size > max_people:
             continue
         br = layer3_block(L2, res, b, rows_by.get(b, []), mw, mode=mode, delta=delta,
-                          search_delta=search_delta, weights=weights, **search_kw)
+                          search_delta=search_delta, weights=weights, mates=mates,
+                          **search_kw)
         out[b] = br
         for r, p in br.pair_post.items():
             post[r] = p

@@ -137,7 +137,7 @@ def union(chrom, start, end):
         return _empty()
     lib = _seg_lib()
     if lib is not None:
-        if not lib.ped_interval_is_sorted(n, _build.ptr(chrom), _build.ptr(start)):
+        if not lib.ped_interval_is_sorted(n, chrom.ctypes.data, start.ctypes.data):
             o = np.lexsort((start, chrom))
             chrom = np.ascontiguousarray(chrom[o])
             start = np.ascontiguousarray(start[o])
@@ -146,8 +146,8 @@ def union(chrom, start, end):
         os_ = np.empty(n, dtype=np.float64)
         oe = np.empty(n, dtype=np.float64)
         m = int(lib.ped_interval_union_sorted(
-            n, _build.ptr(chrom), _build.ptr(start), _build.ptr(end),
-            _build.ptr(oc), _build.ptr(os_), _build.ptr(oe),
+            n, chrom.ctypes.data, start.ctypes.data, end.ctypes.data,
+            oc.ctypes.data, os_.ctypes.data, oe.ctypes.data,
         ))
         return (oc[:m], os_[:m], oe[:m])
     o = np.lexsort((start, chrom))
@@ -191,9 +191,9 @@ def intersect(a, b):
         os_ = np.empty(cap, dtype=np.float64)
         oe = np.empty(cap, dtype=np.float64)
         m = int(lib.ped_interval_intersect(
-            na, _build.ptr(ca), _build.ptr(sa), _build.ptr(ea),
-            nb, _build.ptr(cb), _build.ptr(sb), _build.ptr(eb),
-            _build.ptr(oc), _build.ptr(os_), _build.ptr(oe),
+            na, ca.ctypes.data, sa.ctypes.data, ea.ctypes.data,
+            nb, cb.ctypes.data, sb.ctypes.data, eb.ctypes.data,
+            oc.ctypes.data, os_.ctypes.data, oe.ctypes.data,
         ))
         return _empty() if m == 0 else (oc[:m], os_[:m], oe[:m])
     i = j = 0
@@ -241,9 +241,9 @@ def subtract(a, b):
         os_ = np.empty(cap, dtype=np.float64)
         oe = np.empty(cap, dtype=np.float64)
         m = int(lib.ped_interval_subtract(
-            na, _build.ptr(ca), _build.ptr(sa), _build.ptr(ea),
-            nb, _build.ptr(cb), _build.ptr(sb), _build.ptr(eb),
-            _build.ptr(oc), _build.ptr(os_), _build.ptr(oe),
+            na, ca.ctypes.data, sa.ctypes.data, ea.ctypes.data,
+            nb, cb.ctypes.data, sb.ctypes.data, eb.ctypes.data,
+            oc.ctypes.data, os_.ctypes.data, oe.ctypes.data,
         ))
         return _empty() if m == 0 else (oc[:m], os_[:m], oe[:m])
     out_c, out_s, out_e = [], [], []
@@ -382,9 +382,9 @@ class SegmentIndex:
         self._row_ptr = np.ascontiguousarray(row_ptr, dtype=np.int32)
         self._pair_col = np.ascontiguousarray(pb, dtype=np.int32)
         self._starts = np.ascontiguousarray(starts, dtype=np.int64)
-        self._rp_ptr = _build.ptr(self._row_ptr)
-        self._pc_ptr = _build.ptr(self._pair_col)
-        self._st_ptr = _build.ptr(self._starts)
+        self._rp_ptr = self._row_ptr.ctypes.data
+        self._pc_ptr = self._pair_col.ctypes.data
+        self._st_ptr = self._starts.ctypes.data
         self._lo_c = ctypes.c_int64(0)
         self._hi_c = ctypes.c_int64(0)
         self._pos = {x: q for q, x in enumerate(self.ids.tolist())}
@@ -486,13 +486,13 @@ def summarize_pairs(table, genome_cm, *, merge_gap_cm=1.0, min_cm=None, profile=
         s64 = np.ascontiguousarray(idx._s, dtype=np.float64)
         e64 = np.ascontiguousarray(idx._e, dtype=np.float64)
         lib.ped_summarize_pairs(
-            n_pairs, _build.ptr(idx._starts),
-            _build.ptr(ch32), _build.ptr(s64), _build.ptr(e64),
-            _build.ptr(idx._h1), _build.ptr(idx._h2),
-            _build.ptr(idx._t) if idx._t is not None else None,
+            n_pairs, idx._starts.ctypes.data,
+            ch32.ctypes.data, s64.ctypes.data, e64.ctypes.data,
+            idx._h1.ctypes.data, idx._h2.ctypes.data,
+            idx._t.ctypes.data if idx._t is not None else None,
             1 if idx.phased else 0, g_cm, float(merge_gap_cm),
             1 if genome_scale != 1.0 else 0,
-            _build.ptr(ibd1), _build.ptr(ibd2), _build.ptr(nseg),
+            ibd1.ctypes.data, ibd2.ctypes.data, nseg.ctypes.data,
         )
         return {
             'id1': idx.ids[a_idx].astype(str),
@@ -564,9 +564,9 @@ def _ibd2(ps):
         os_ = np.empty(n, dtype=np.float64)
         oe = np.empty(n, dtype=np.float64)
         m = int(lib.ped_phased_ibd2(
-            n, _build.ptr(c), _build.ptr(s), _build.ptr(e),
-            _build.ptr(h1), _build.ptr(h2),
-            _build.ptr(oc), _build.ptr(os_), _build.ptr(oe),
+            n, c.ctypes.data, s.ctypes.data, e.ctypes.data,
+            h1.ctypes.data, h2.ctypes.data,
+            oc.ctypes.data, os_.ctypes.data, oe.ctypes.data,
         ))
         return _empty() if m == 0 else (oc[:m], os_[:m], oe[:m])
     out_c, out_s, out_e = [], [], []

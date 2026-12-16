@@ -363,13 +363,7 @@ def _canonical_key(P, masks):
 def _mirror_and_canon(P):
     """(canonical_key, masks, group) of P in one pass."""
     if Sl._slots_lib() is not None:
-        q = P.quotient()
-        cg, pg, ng = P._mirror_info_c()
-        if ng == 0:
-            return q.cls.astype('>i4').tobytes(), [], pg.astype(np.int64)
-        ckey = P._canonical_flip_and_key_c(cg, ng, want_key=True)[1]
-        cand = [cg == g for g in range(ng)]
-        return ckey, cand, pg.astype(np.int64)
+        return P._mirror_and_canon_c()
     masks, group = _mirror_info(P)
     return _canonical_key(P, masks), masks, group
 
@@ -1257,20 +1251,6 @@ class _Search:
         group) of P2 when known; `ty` reuses a `_Typer(P2.quotient())` already built."""
         M = self.M
         q0, q = base.quotient(), P2.quotient()
-        lib = Sl._slots_lib()
-        if lib is not None:
-            mbuf = np.empty(q.n_classes, dtype=np.int32)
-            nm = lib.ped_merged_classes(
-                int(q.cls.size), q.n_classes,
-                Sl._build.ptr(q.cls), Sl._build.ptr(q0.cls), Sl._build.ptr(mbuf),
-            )
-            merged_list = mbuf[:nm].tolist()
-        else:
-            C0 = q0.n_classes
-            pair = np.unique(q.cls.astype(np.int64) * C0 + q0.cls)
-            newc = pair // C0
-            cnt = np.bincount(newc, minlength=q.n_classes)
-            merged_list = np.flatnonzero(cnt > 1).tolist()
         node = q.node_of_row.tolist()
         key_t = M.unc[t]['key']
         if ty is None:
@@ -1279,29 +1259,16 @@ class _Search:
             # reject them too, after typing every affected pair)
             if M.mapped(ty.relationship(node[key_t[0]], node[key_t[1]])) != code:
                 return None
-        aff = set()
-        for x in merged_list:
-            aff |= ty.descendants(x)
-        row_of = {nd: a for a, nd in enumerate(node)}
-        aff_people = sorted(row_of[x] for x in aff if x in row_of)
         rel = dict(st.rel)
         E = st.E
         X = st.X
         chg = []                                 # pairs whose type changed
         done = set()
-        for a in aff_people:
-            near = set()
-            for x in ty.ancestors(node[a]):
-                near |= ty.descendants(x)
-            for x in near:
-                b = row_of.get(x)
-                if b is None or b == a:
-                    continue
-                k = (min(a, b), max(a, b))
-                if k in done:
-                    continue
+        if Sl._slots_lib() is not None and isinstance(ty, Sl._BitmaskTyper):
+            aff_people, pair_rels = ty.child_affected_rels(q0.cls, q.node_of_row)
+            for a, b, raw in pair_rels:
+                k = (a, b)
                 done.add(k)
-                raw = ty.relationship(node[k[0]], node[k[1]])
                 m_new = M.mapped(raw)
                 if m_new == _CX and k not in M.root_cx:
                     return None
@@ -1320,6 +1287,48 @@ class _Search:
                         return None
                     if u == t and m_new != code:
                         return None
+        else:
+            C0 = q0.n_classes
+            pair = np.unique(q.cls.astype(np.int64) * C0 + q0.cls)
+            newc = pair // C0
+            cnt = np.bincount(newc, minlength=q.n_classes)
+            merged_list = np.flatnonzero(cnt > 1).tolist()
+            aff = set()
+            for x in merged_list:
+                aff |= ty.descendants(x)
+            row_of = {nd: a for a, nd in enumerate(node)}
+            aff_people = sorted(row_of[x] for x in aff if x in row_of)
+            for a in aff_people:
+                near = set()
+                for x in ty.ancestors(node[a]):
+                    near |= ty.descendants(x)
+                for x in near:
+                    b = row_of.get(x)
+                    if b is None or b == a:
+                        continue
+                    k = (min(a, b), max(a, b))
+                    if k in done:
+                        continue
+                    done.add(k)
+                    raw = ty.relationship(node[k[0]], node[k[1]])
+                    m_new = M.mapped(raw)
+                    if m_new == _CX and k not in M.root_cx:
+                        return None
+                    old = rel.get(k)
+                    if old is not None:
+                        E -= M.delta(k, M.mapped(old))
+                    rel[k] = raw
+                    E += M.delta(k, m_new)
+                    if old != raw:
+                        chg.append(k)
+                        if M.ev is not None:
+                            X += M.extra(k, raw) - (M.extra(k, old) if old is not None else 0.0)
+                    u = M.unc_index.get(k)
+                    if u is not None:
+                        if u < t and not self._ok(u, st.decided[u], m_new):
+                            return None
+                        if u == t and m_new != code:
+                            return None
         if key_t not in done:
             return None
         if mirror is None:

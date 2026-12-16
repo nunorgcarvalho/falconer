@@ -1509,3 +1509,106 @@ int32_t ped_merged_classes(
     return m;
 }
 
+/*
+ * Fused child-step helper for search.py:
+ * 1. Find classes c in 0..nc-1 that merged >= 2 classes of q0_cls.
+ * 2. Compute aff_mask = OR_{c in merged} desc[topo_pos[c]], and extract sorted aff_people[0..*out_naff-1].
+ * 3. For every pair 0 <= a < b < np where (a in aff || b in aff) and (anc[node[a]] & anc[node[b]]) != 0,
+ *    compute ped_typer_rel(node[a], node[b]) and append to out_a, out_b, out_kind, out_u, out_v, out_aa.
+ * Returns number of affected pairs (*out_npairs), or -2 on OOM.
+ */
+int32_t ped_child_affected_rels(
+    int32_t N, int32_t C, int32_t W,
+    const int32_t *q_cls, const int32_t *q0_cls,
+    const int32_t *mother, const int32_t *father,
+    const int32_t *topo, const int32_t *topo_pos,
+    const uint64_t *anc, const uint64_t *desc,
+    const int32_t *nodes, int32_t np,
+    int32_t *out_aff_people, int32_t *out_naff,
+    int32_t *out_pa, int32_t *out_pb,
+    int8_t *out_kind, int32_t *out_u, int32_t *out_v, int32_t *out_aa
+) {
+    *out_naff = 0;
+    if (C <= 0 || np <= 0) return 0;
+
+    int32_t stack_first[512];
+    uint8_t stack_multi[512];
+    uint64_t stack_aff[16];
+    uint8_t stack_is_aff[128];
+    int32_t *first = (C <= 512) ? stack_first : (int32_t *)malloc((size_t)C * sizeof(int32_t));
+    uint8_t *multi = (C <= 512) ? stack_multi : (uint8_t *)malloc((size_t)C);
+    uint64_t *aff_m = (W <= 16) ? stack_aff : (uint64_t *)malloc((size_t)W * sizeof(uint64_t));
+    uint8_t *is_aff = (np <= 128) ? stack_is_aff : (uint8_t *)malloc((size_t)np);
+    if (!first || !multi || !aff_m || !is_aff) {
+        if (C > 512) { free(first); free(multi); }
+        if (W > 16) free(aff_m);
+        if (np > 128) free(is_aff);
+        return -2;
+    }
+
+    for (int32_t c = 0; c < C; c++) { first[c] = -1; multi[c] = 0; }
+    for (int32_t s = 0; s < N; s++) {
+        int32_t c = q_cls[s], c0 = q0_cls[s];
+        if (first[c] < 0) first[c] = c0;
+        else if (first[c] != c0) multi[c] = 1;
+    }
+
+    memset(aff_m, 0, (size_t)W * sizeof(uint64_t));
+    for (int32_t c = 0; c < C; c++) {
+        if (!multi[c]) continue;
+        const uint64_t *dc = desc + (size_t)topo_pos[c] * W;
+        for (int32_t w = 0; w < W; w++) aff_m[w] |= dc[w];
+    }
+
+    int32_t naff = 0;
+    for (int32_t a = 0; a < np; a++) {
+        int32_t ta = topo_pos[nodes[a]];
+        if (aff_m[ta >> 6] & ((uint64_t)1 << (ta & 63))) {
+            is_aff[a] = 1;
+            out_aff_people[naff++] = a;
+        } else {
+            is_aff[a] = 0;
+        }
+    }
+    *out_naff = naff;
+
+    int32_t npairs = 0;
+    if (naff > 0) {
+        for (int32_t a = 0; a < np; a++) {
+            int32_t na = nodes[a];
+            const uint64_t *aa_m = anc + (size_t)topo_pos[na] * W;
+            int aff_a = is_aff[a];
+            for (int32_t b = a + 1; b < np; b++) {
+                if (!aff_a && !is_aff[b]) continue;
+                int32_t nb = nodes[b];
+                const uint64_t *ab_m = anc + (size_t)topo_pos[nb] * W;
+                int has_c = 0;
+                if (W == 1) {
+                    has_c = (aa_m[0] & ab_m[0]) != 0;
+                } else {
+                    for (int32_t w = 0; w < W; w++) {
+                        if (aa_m[w] & ab_m[w]) { has_c = 1; break; }
+                    }
+                }
+                if (!has_c) continue;
+                int32_t u = 0, v = 0, aa = 0;
+                int rc = ped_typer_rel(C, W, mother, father, topo, topo_pos, anc, desc,
+                                       na, nb, &u, &v, &aa, NULL, 0, NULL);
+                out_pa[npairs] = a;
+                out_pb[npairs] = b;
+                out_kind[npairs] = (int8_t)rc;
+                out_u[npairs] = u;
+                out_v[npairs] = v;
+                out_aa[npairs] = aa;
+                npairs++;
+            }
+        }
+    }
+
+    if (C > 512) { free(first); free(multi); }
+    if (W > 16) free(aff_m);
+    if (np > 128) free(is_aff);
+    return npairs;
+}
+
+

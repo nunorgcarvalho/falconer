@@ -451,10 +451,10 @@ def _forward(start, end, O, same, seg_error, rate_gap, rate_in, boundary, tol):
         R, M = int(O_a.shape[0]), int(O_a.shape[1])
         out = np.empty(R, dtype=np.float64)
         rc = lib.ped_hmm_forward(
-            R, M, G._build.ptr(st_a), G._build.ptr(en_a),
-            G._build.ptr(O_a), G._build.ptr(sm_a),
+            R, M, st_a.ctypes.data, en_a.ctypes.data,
+            O_a.ctypes.data, sm_a.ctypes.data,
             float(seg_error), float(rate_gap), float(rate_in),
-            float(boundary), float(tol), G._build.ptr(out),
+            float(boundary), float(tol), out.ctypes.data,
         )
         if rc == 0:
             return out

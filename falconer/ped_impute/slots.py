@@ -195,6 +195,20 @@ def _bind_slots_lib(lib):
     lib.ped_merged_classes.argtypes = [c_i32, c_i32, c_vp, c_vp, c_vp]
     lib.ped_merged_classes.restype = c_i32
 
+    lib.ped_child_affected_rels.argtypes = [
+        c_i32, c_i32, c_i32,
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_i32,
+        c_vp, ctypes.POINTER(c_i32),
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+    ]
+    lib.ped_child_affected_rels.restype = c_i32
+
+
+def _addr(a):
+    """Raw integer data pointer for a contiguous NumPy array (None stays None)."""
+    return None if a is None else a.ctypes.data
+
 
 def _slots_lib():
     global _SLOTS_LIB, _SLOTS_TRIED
@@ -209,30 +223,61 @@ def _slots_lib():
 
 
 def _scratch(N, n):
-    """Thread-local reusable output buffers for ped_identify_and_quotient."""
+    """Thread-local reusable output buffers for ped_identify_and_quotient and mirror/canon."""
     buf = getattr(_TLS, 'slots_buf', None)
     if buf is None or buf['cap_N'] < N or buf['cap_n'] < n:
         cN = max(N, 256)
         cn = max(n, 32)
+        mp = max(cn * (cn - 1) // 2, 64)
+        parent = np.empty(cN, dtype=np.int32)
+        size = np.empty(cN, dtype=np.int32)
+        csex = np.empty(cN, dtype=np.int8)
+        row = np.empty(cN, dtype=np.int32)
+        up = np.empty(cN, dtype=np.int32)
+        pin = np.empty(cN, dtype=np.uint8)
+        cls = np.empty(cN, dtype=np.int32)
+        mother = np.empty(cN, dtype=np.int32)
+        father = np.empty(cN, dtype=np.int32)
+        qsex = np.empty(cN, dtype=np.int8)
+        qrow = np.empty(cN, dtype=np.int32)
+        qpin = np.empty(cN, dtype=np.uint8)
+        level = np.empty(cN, dtype=np.int32)
+        nor = np.empty(cn, dtype=np.int32)
+        info = np.empty(2, dtype=np.int32)
+        pairs = np.empty(64, dtype=np.int32)
+        cg = np.empty(cN, dtype=np.int32)
+        pg = np.empty(cN, dtype=np.int32)
+        flip = np.empty(cN, dtype=np.uint8)
+        rgs = np.empty(cN, dtype=np.uint32)
+        aff_p = np.empty(cn, dtype=np.int32)
+        pa = np.empty(mp, dtype=np.int32)
+        pb = np.empty(mp, dtype=np.int32)
+        pkind = np.empty(mp, dtype=np.int8)
+        pu = np.empty(mp, dtype=np.int32)
+        pv = np.empty(mp, dtype=np.int32)
+        paa = np.empty(mp, dtype=np.int32)
         buf = {
-            'cap_N': cN, 'cap_n': cn,
-            'parent': np.empty(cN, dtype=np.int32),
-            'size': np.empty(cN, dtype=np.int32),
-            'csex': np.empty(cN, dtype=np.int8),
-            'row': np.empty(cN, dtype=np.int32),
-            'up': np.empty(cN, dtype=np.int32),
-            'pin': np.empty(cN, dtype=np.uint8),
-            'cls': np.empty(cN, dtype=np.int32),
-            'mother': np.empty(cN, dtype=np.int32),
-            'father': np.empty(cN, dtype=np.int32),
-            'qsex': np.empty(cN, dtype=np.int8),
-            'qrow': np.empty(cN, dtype=np.int32),
-            'qpin': np.empty(cN, dtype=np.uint8),
-            'level': np.empty(cN, dtype=np.int32),
-            'nor': np.empty(cn, dtype=np.int32),
-            'info': np.empty(2, dtype=np.int32),
-            'pairs': np.empty(64, dtype=np.int32),
-            'out_nc': ctypes.c_int32(0),
+            'cap_N': cN, 'cap_n': cn, 'cap_mp': mp,
+            'parent': parent, 'size': size, 'csex': csex, 'row': row, 'up': up, 'pin': pin,
+            'cls': cls, 'mother': mother, 'father': father, 'qsex': qsex, 'qrow': qrow,
+            'qpin': qpin, 'level': level, 'nor': nor, 'info': info, 'pairs': pairs,
+            'cg': cg, 'pg': pg, 'flip': flip, 'rgs': rgs,
+            'aff_p': aff_p, 'pa': pa, 'pb': pb, 'pkind': pkind, 'pu': pu, 'pv': pv, 'paa': paa,
+            'parent_p': parent.ctypes.data, 'size_p': size.ctypes.data,
+            'csex_p': csex.ctypes.data, 'row_p': row.ctypes.data,
+            'up_p': up.ctypes.data, 'pin_p': pin.ctypes.data,
+            'cls_p': cls.ctypes.data, 'mother_p': mother.ctypes.data,
+            'father_p': father.ctypes.data, 'qsex_p': qsex.ctypes.data,
+            'qrow_p': qrow.ctypes.data, 'qpin_p': qpin.ctypes.data,
+            'level_p': level.ctypes.data, 'nor_p': nor.ctypes.data,
+            'info_p': info.ctypes.data, 'pairs_p': pairs.ctypes.data,
+            'cg_p': cg.ctypes.data, 'pg_p': pg.ctypes.data,
+            'flip_p': flip.ctypes.data, 'rgs_p': rgs.ctypes.data,
+            'aff_p_p': aff_p.ctypes.data, 'pa_p': pa.ctypes.data, 'pb_p': pb.ctypes.data,
+            'pkind_p': pkind.ctypes.data, 'pu_p': pu.ctypes.data, 'pv_p': pv.ctypes.data,
+            'paa_p': paa.ctypes.data,
+            'out_nc': ctypes.c_int32(0), 'out_ng': ctypes.c_int32(0),
+            'out_naff': ctypes.c_int32(0),
         }
         _TLS.slots_buf = buf
     return buf
@@ -253,25 +298,25 @@ class _BitmaskTyper:
         self.topo_pos = np.empty(self.C, dtype=np.int32)
         self.anc = np.empty((self.C, self.W), dtype=np.uint64)
         self.desc = np.empty((self.C, self.W), dtype=np.uint64)
+        self._m_ptr = self.m.ctypes.data
+        self._f_ptr = self.f.ctypes.data
+        self._topo_ptr = self.topo.ctypes.data
+        self._tpos_ptr = self.topo_pos.ctypes.data
+        self._anc_ptr = self.anc.ctypes.data
+        self._desc_ptr = self.desc.ctypes.data
         rc = lib.ped_typer_init(
-            self.C, self.W, _build.ptr(self.m), _build.ptr(self.f),
-            _build.ptr(self.topo), _build.ptr(self.topo_pos),
-            _build.ptr(self.anc), _build.ptr(self.desc),
+            self.C, self.W, self._m_ptr, self._f_ptr,
+            self._topo_ptr, self._tpos_ptr,
+            self._anc_ptr, self._desc_ptr,
         )
         if rc != 0:
             raise ValueError('the pedigree has a cycle')
-        self._m_ptr = _build.ptr(self.m)
-        self._f_ptr = _build.ptr(self.f)
-        self._topo_ptr = _build.ptr(self.topo)
-        self._tpos_ptr = _build.ptr(self.topo_pos)
-        self._anc_ptr = _build.ptr(self.anc)
-        self._desc_ptr = _build.ptr(self.desc)
         self._ou = ctypes.c_int32(0)
         self._ov = ctypes.c_int32(0)
         self._oa = ctypes.c_int32(0)
         self._olen = ctypes.c_int32(0)
-        self._obuf = ctypes.create_string_buffer(max(self.C + 1, 64))
-        self._mrca_buf = np.empty(max(self.C, 1), dtype=np.int32)
+        self._obuf = None
+        self._mrca_buf = None
         self._onm = ctypes.c_int32(0)
         self._ofa = ctypes.c_int8(0)
         self._ofb = ctypes.c_int8(0)
@@ -294,6 +339,8 @@ class _BitmaskTyper:
         return _type_code_fast(self._ou.value, self._ov.value, self._oa.value)
 
     def relationship_with_orient(self, i, j):
+        if self._obuf is None:
+            self._obuf = ctypes.create_string_buffer(max(self.C + 1, 64))
         rc = self._lib.ped_typer_rel(
             self.C, self.W, self._m_ptr, self._f_ptr,
             self._topo_ptr, self._tpos_ptr, self._anc_ptr, self._desc_ptr,
@@ -315,19 +362,18 @@ class _BitmaskTyper:
         m = np_ * (np_ - 1) // 2
         if m == 0:
             return {}
-        kind = np.empty(m, dtype=np.int8)
-        u = np.empty(m, dtype=np.int32)
-        v = np.empty(m, dtype=np.int32)
-        a_arr = np.empty(m, dtype=np.int32)
+        buf = _scratch(self.C, np_)
         self._lib.ped_typer_all_pairs(
             self.C, self.W, self._m_ptr, self._f_ptr,
             self._topo_ptr, self._tpos_ptr, self._anc_ptr, self._desc_ptr,
-            _build.ptr(nd), np_,
-            _build.ptr(kind), _build.ptr(u), _build.ptr(v), _build.ptr(a_arr),
+            nd.ctypes.data, np_,
+            buf['pkind_p'], buf['pu_p'], buf['pv_p'], buf['paa_p'],
         )
         rel = {}
-        k_l = kind.tolist()
-        u_l, v_l, a_l = u.tolist(), v.tolist(), a_arr.tolist()
+        k_l = buf['pkind'][:m].tolist()
+        u_l = buf['pu'][:m].tolist()
+        v_l = buf['pv'][:m].tolist()
+        a_l = buf['paa'][:m].tolist()
         idx = 0
         for a in range(np_):
             for b in range(a + 1, np_):
@@ -339,12 +385,52 @@ class _BitmaskTyper:
                 idx += 1
         return rel
 
+    def child_affected_rels(self, q0_cls, nodes):
+        """(aff_people_list, [(a, b, raw_code), ...]) for all affected related pairs in child()."""
+        q_cls = self.q.cls
+        nd = np.ascontiguousarray(nodes, dtype=np.int32)
+        np_ = int(nd.size)
+        buf = _scratch(int(q_cls.size), np_)
+        npairs = int(self._lib.ped_child_affected_rels(
+            int(q_cls.size), self.C, self.W,
+            q_cls.ctypes.data, q0_cls.ctypes.data,
+            self._m_ptr, self._f_ptr,
+            self._topo_ptr, self._tpos_ptr, self._anc_ptr, self._desc_ptr,
+            nd.ctypes.data, np_,
+            buf['aff_p_p'], ctypes.byref(buf['out_naff']),
+            buf['pa_p'], buf['pb_p'], buf['pkind_p'],
+            buf['pu_p'], buf['pv_p'], buf['paa_p'],
+        ))
+        naff = int(buf['out_naff'].value)
+        aff_people = buf['aff_p'][:naff].tolist()
+        if npairs <= 0:
+            return aff_people, []
+        pa_l = buf['pa'][:npairs].tolist()
+        pb_l = buf['pb'][:npairs].tolist()
+        k_l = buf['pkind'][:npairs].tolist()
+        u_l = buf['pu'][:npairs].tolist()
+        v_l = buf['pv'][:npairs].tolist()
+        a_l = buf['paa'][:npairs].tolist()
+        out = []
+        for idx in range(npairs):
+            kv = k_l[idx]
+            if kv > 0:
+                code = _type_code_fast(u_l[idx], v_l[idx], a_l[idx])
+            elif kv < 0:
+                code = _types.COMPLEX
+            else:
+                code = _types.UNRELATED
+            out.append((pa_l[idx], pb_l[idx], code))
+        return aff_people, out
+
     def lines(self, i, j):
+        if self._mrca_buf is None:
+            self._mrca_buf = np.empty(max(self.C, 1), dtype=np.int32)
         self._lib.ped_typer_lines(
             self.C, self.W, self._m_ptr, self._f_ptr,
             self._topo_ptr, self._tpos_ptr, self._anc_ptr, self._desc_ptr,
             int(i), int(j),
-            _build.ptr(self._mrca_buf), ctypes.byref(self._onm),
+            self._mrca_buf.ctypes.data, ctypes.byref(self._onm),
             ctypes.byref(self._ofa), ctypes.byref(self._ofb),
         )
         nm = self._onm.value
@@ -967,28 +1053,31 @@ class Partition:
         if isinstance(pairs, np.ndarray) and pairs.ndim == 2 and pairs.shape[1] == 2:
             m = int(pairs.shape[0])
             p_arr = np.ascontiguousarray(pairs.ravel(), dtype=np.int32)
+            p_ptr = p_arr.ctypes.data if m else None
         else:
             plist = pairs if isinstance(pairs, (list, tuple)) else list(pairs)
             m = len(plist)
             if m * 2 > buf['pairs'].size:
                 buf['pairs'] = np.empty(max(m * 2, buf['pairs'].size * 2), dtype=np.int32)
+                buf['pairs_p'] = buf['pairs'].ctypes.data
             p_arr = buf['pairs']
             for idx, (s, t) in enumerate(plist):
                 p_arr[2 * idx] = int(s)
                 p_arr[2 * idx + 1] = int(t)
+            p_ptr = buf['pairs_p'] if m else None
         rc = lib.ped_identify_and_quotient(
             self.n, self.S,
-            _build.ptr(self._parent), _build.ptr(self._size), _build.ptr(self._csex),
-            _build.ptr(self._row), _build.ptr(self._up), _build.ptr(self._pin),
-            _build.ptr(self.birth_year) if self._has_ages else None,
+            self._parent.ctypes.data, self._size.ctypes.data, self._csex.ctypes.data,
+            self._row.ctypes.data, self._up.ctypes.data, self._pin.ctypes.data,
+            self.birth_year.ctypes.data if self._has_ages else None,
             1 if self._has_ages else 0, self.min_gap,
-            _build.ptr(p_arr) if m else None, m,
-            _build.ptr(buf['parent']), _build.ptr(buf['size']), _build.ptr(buf['csex']),
-            _build.ptr(buf['row']), _build.ptr(buf['up']), _build.ptr(buf['pin']),
-            _build.ptr(buf['cls']), _build.ptr(buf['mother']), _build.ptr(buf['father']),
-            _build.ptr(buf['qsex']), _build.ptr(buf['qrow']), _build.ptr(buf['qpin']),
-            _build.ptr(buf['level']), _build.ptr(buf['nor']),
-            ctypes.byref(buf['out_nc']), _build.ptr(buf['info']),
+            p_ptr, m,
+            buf['parent_p'], buf['size_p'], buf['csex_p'],
+            buf['row_p'], buf['up_p'], buf['pin_p'],
+            buf['cls_p'], buf['mother_p'], buf['father_p'],
+            buf['qsex_p'], buf['qrow_p'], buf['qpin_p'],
+            buf['level_p'], buf['nor_p'],
+            ctypes.byref(buf['out_nc']), buf['info_p'],
         )
         if rc == 0:
             nc = int(buf['out_nc'].value)
@@ -1146,13 +1235,13 @@ class Partition:
             buf = _scratch(N, self.n)
             rc = lib.ped_build_quotient_and_check(
                 self.n, self.S,
-                _build.ptr(self._parent), _build.ptr(self._csex),
-                _build.ptr(self._row), _build.ptr(self._pin),
-                _build.ptr(self.birth_year) if (check_ages and self._has_ages) else None,
+                self._parent.ctypes.data, self._csex.ctypes.data,
+                self._row.ctypes.data, self._pin.ctypes.data,
+                self.birth_year.ctypes.data if (check_ages and self._has_ages) else None,
                 1 if (check_ages and self._has_ages) else 0, self.min_gap,
-                _build.ptr(buf['cls']), _build.ptr(buf['mother']), _build.ptr(buf['father']),
-                _build.ptr(buf['qsex']), _build.ptr(buf['qrow']), _build.ptr(buf['qpin']),
-                _build.ptr(buf['level']), _build.ptr(buf['nor']),
+                buf['cls_p'], buf['mother_p'], buf['father_p'],
+                buf['qsex_p'], buf['qrow_p'], buf['qpin_p'],
+                buf['level_p'], buf['nor_p'],
                 ctypes.byref(buf['out_nc']),
             )
             if rc == 3:
@@ -1656,18 +1745,19 @@ class Partition:
             p_ord = np.ascontiguousarray(people_order, dtype=np.int32)
             p_len = int(p_ord.size)
         cg = np.ascontiguousarray(child_grp, dtype=np.int32)
-        out_flip = np.empty(nc, dtype=np.uint8)
-        out_rgs = np.empty(p_len * self.S, dtype=np.uint32) if want_key else None
+        m_rgs = p_len * self.S
+        buf = _scratch(max(nc, m_rgs), self.n)
         rc = lib.ped_canonical_flip(
             self.n, self.S, nc,
-            _build.ptr(q.mother), _build.ptr(q.father), _build.ptr(q.node_of_row),
-            _build.ptr(p_ord) if p_ord is not None else None, p_len,
-            _build.ptr(cg), int(ng),
-            _build.ptr(out_flip), _build.ptr(out_rgs) if out_rgs is not None else None,
+            q.mother.ctypes.data, q.father.ctypes.data, q.node_of_row.ctypes.data,
+            p_ord.ctypes.data if p_ord is not None else None, p_len,
+            cg.ctypes.data, int(ng),
+            buf['flip_p'], buf['rgs_p'] if want_key else None,
         )
         if rc != 0:
             raise MemoryError('ped_canonical_flip failed')
-        return out_flip.astype(bool), (out_rgs.tobytes() if out_rgs is not None else None)
+        return (buf['flip'][:nc].astype(bool),
+                buf['rgs'][:m_rgs].tobytes() if want_key else None)
 
     def _component_canonical_flip(self, masks=None, people_order=None,
                                   exact_groups=MAX_EXACT_GROUPS):
@@ -1732,20 +1822,52 @@ class Partition:
         lib = _slots_lib()
         q = self.quotient()
         nc = q.n_classes
-        cg = np.empty(nc, dtype=np.int32)
-        pg = np.empty(nc, dtype=np.int32)
-        ng = ctypes.c_int32(0)
-        qpin = np.ascontiguousarray(q.pinned, dtype=np.uint8)
+        buf = _scratch(nc, self.n)
+        qpin = q.pinned.view(np.uint8)
         rc = lib.ped_mirror_groups(
             self.n, self.S, nc,
-            _build.ptr(q.cls), _build.ptr(q.mother), _build.ptr(q.father),
-            _build.ptr(q.row), _build.ptr(qpin), _build.ptr(self.sex),
-            _build.ptr(q.node_of_row),
-            _build.ptr(cg), _build.ptr(pg), ctypes.byref(ng),
+            q.cls.ctypes.data, q.mother.ctypes.data, q.father.ctypes.data,
+            q.row.ctypes.data, qpin.ctypes.data, self.sex.ctypes.data,
+            q.node_of_row.ctypes.data,
+            buf['cg_p'], buf['pg_p'], ctypes.byref(buf['out_ng']),
         )
         if rc != 0:
             raise MemoryError('ped_mirror_groups failed')
-        return cg, pg, int(ng.value)
+        return buf['cg'][:nc].copy(), buf['pg'][:nc].copy(), int(buf['out_ng'].value)
+
+    def _mirror_and_canon_c(self):
+        """(canonical_key_bytes, masks_list, parent_group_int64) in minimal C calls/allocs."""
+        lib = _slots_lib()
+        q = self.quotient()
+        nc = q.n_classes
+        N = self._L.N
+        buf = _scratch(max(nc, N), self.n)
+        qpin = q.pinned.view(np.uint8)
+        rc = lib.ped_mirror_groups(
+            self.n, self.S, nc,
+            q.cls.ctypes.data, q.mother.ctypes.data, q.father.ctypes.data,
+            q.row.ctypes.data, qpin.ctypes.data, self.sex.ctypes.data,
+            q.node_of_row.ctypes.data,
+            buf['cg_p'], buf['pg_p'], ctypes.byref(buf['out_ng']),
+        )
+        if rc != 0:
+            raise MemoryError('ped_mirror_groups failed')
+        ng = int(buf['out_ng'].value)
+        pg = buf['pg'][:nc].astype(np.int64)
+        if ng == 0:
+            return q.cls.astype('>i4').tobytes(), [], pg
+        rc2 = lib.ped_canonical_flip(
+            self.n, self.S, nc,
+            q.mother.ctypes.data, q.father.ctypes.data, q.node_of_row.ctypes.data,
+            None, self.n,
+            buf['cg_p'], ng,
+            buf['flip_p'], buf['rgs_p'],
+        )
+        if rc2 != 0:
+            raise MemoryError('ped_canonical_flip failed')
+        cg = buf['cg'][:nc]
+        cand = [cg == g for g in range(ng)]
+        return buf['rgs'][:N].tobytes(), cand, pg
 
     def mirror_groups(self):
         """Flip masks (bool per class: swap its parents) of the unoriented groups whose swap

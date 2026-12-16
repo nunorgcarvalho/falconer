@@ -221,9 +221,12 @@ class Layer2:
         loc = {int(r): q for q, r in enumerate(reps.tolist())}
         P = Sl.Partition(reps.size, self._sex[reps], self._year[reps], depth=depth,
                          min_gap=min_gap)
-        for k in blk.links:
-            ids = self.fixed['idents'][k]
-            P.identify_all([(P.slot(loc[a], pa), P.slot(loc[b2], pb)) for a, pa, b2, pb in ids])
+        if blk.links:
+            idents = self.fixed['idents']
+            all_pairs = [(P.slot(loc[a], pa), P.slot(loc[b2], pb))
+                         for k in blk.links for a, pa, b2, pb in idents[k]]
+            if all_pairs:
+                P.identify_all(all_pairs)
         return P, reps
 
 
@@ -407,18 +410,34 @@ def build(res, individuals, *, eps_fix=1e-4, tau=0.01, conflict_p=0.01, max_degr
 
     r1, r2 = rep[pd.row1], rep[pd.row2]                 # representative rows of each pair
 
-    # layer-1 lookup of a pair of representatives
+    # 2. candidate links, by decreasing posterior, grouped in connected sets of candidates
+    cand = []                                           # (p, kind, pair, child/a, parent/b)
+    for r in np.flatnonzero(p_par > thr):
+        cand.append((float(p_par[r]), 'PAR', int(r), int(r1[r]), int(r2[r])))
+    for r in np.flatnonzero(p_chi > thr):
+        cand.append((float(p_chi[r]), 'PAR', int(r), int(r2[r]), int(r1[r])))
+    for r in np.flatnonzero(p_fs > thr):
+        cand.append((float(p_fs[r]), 'FS', int(r), int(r1[r]), int(r2[r])))
+    cand = [c for c in cand if c[3] != c[4]]
+    cand.sort(key=lambda c: (-c[0], c[2], c[1]))
+
+    # layer-1 lookup of a pair of representatives (only pairs touching candidate-link people)
     by_pair = {}
-    for r in range(m):
-        a, b = int(r1[r]), int(r2[r])
-        if a != b:
-            by_pair.setdefault((min(a, b), max(a, b)), []).append(r)
+    if cand:
+        in_cand = np.zeros(n, dtype=bool)
+        for c in cand:
+            in_cand[c[3]] = True
+            in_cand[c[4]] = True
+        touch = np.flatnonzero(in_cand[r1] & in_cand[r2] & (r1 != r2))
+        for r in touch.tolist():
+            a, b = int(r1[r]), int(r2[r])
+            by_pair.setdefault((a, b) if a < b else (b, a), []).append(r)
     absent = {}
 
     def p_of(a, b, code):
         """Max posterior of `code` (b is a's ...) over the rows of the pair (a, b); (p, row)
         or (exp(absent_logp), -1) when unlisted."""
-        rows = by_pair.get((min(a, b), max(a, b)))
+        rows = by_pair.get((a, b) if a < b else (b, a))
         if not rows:
             if code not in absent:
                 absent[code] = float(np.exp(res.absent_logp(code)))
@@ -431,16 +450,6 @@ def build(res, individuals, *, eps_fix=1e-4, tau=0.01, conflict_p=0.01, max_degr
                 best, arg = float(v), r
         return best, arg
 
-    # 2. candidate links, by decreasing posterior, grouped in connected sets of candidates
-    cand = []                                           # (p, kind, pair, child/a, parent/b)
-    for r in np.flatnonzero(p_par > thr):
-        cand.append((float(p_par[r]), 'PAR', int(r), int(r1[r]), int(r2[r])))
-    for r in np.flatnonzero(p_chi > thr):
-        cand.append((float(p_chi[r]), 'PAR', int(r), int(r2[r]), int(r1[r])))
-    for r in np.flatnonzero(p_fs > thr):
-        cand.append((float(p_fs[r]), 'FS', int(r), int(r1[r]), int(r2[r])))
-    cand = [c for c in cand if c[3] != c[4]]
-    cand.sort(key=lambda c: (-c[0], c[2], c[1]))
     cdsu = _DSU(n)
     for c in cand:
         cdsu.union(c[3], c[4])
@@ -545,33 +554,39 @@ def build(res, individuals, *, eps_fix=1e-4, tau=0.01, conflict_p=0.01, max_degr
     close = [k for k, c in enumerate(res.codes) if T.degree(c) is not None
              and 0 <= T.degree(c) <= max_degree]
     pclose = post[:, close].max(axis=1) if close else np.zeros(m)
-    settled = np.zeros(m, dtype=bool)
-    p_sk_log = np.zeros(n)
+    same_rep = r1 == r2
+    settled = same_rep.copy()
     first_deg = np.zeros(m)                             # layer-1 mass on first-degree types
     for c in (PAR, CHI, FS, TW):
         first_deg += column(c)
-    for r in range(m):
-        a, b = int(r1[r]), int(r2[r])
-        if a == b:
-            settled[r] = True
-            continue
-        hit = None
-        for code in (PAR, FS):
-            if (a, b, code) in implied_p:
-                hit = (code, implied_p[(a, b, code)], True)
-            elif (b, a, code) in implied_p:
-                hit = (code, implied_p[(b, a, code)], False)
-            if hit:
-                break
-        if hit is None:                                 # not in the skeleton
-            f = float(np.clip(1.0 - first_deg[r], 1e-12, 1.0))
-        else:
-            pv = post[r, col[hit[0] if hit[2] else T.reverse(hit[0])]]
-            f = float(np.clip(pv, 1e-12, 1.0))
-            settled[r] = pv > thr
-        if f < 1.0:
-            p_sk_log[pd.row1[r]] += np.log(f)
-            p_sk_log[pd.row2[r]] += np.log(f)
+    f_arr = np.clip(1.0 - first_deg, 1e-12, 1.0)
+    f_arr[same_rep] = 1.0
+    if implied_p:
+        imp_pairs = {(a, b) if a < b else (b, a) for a, b, _ in implied_p}
+        for pair_key in imp_pairs:
+            rows_p = by_pair.get(pair_key)
+            if not rows_p:
+                continue
+            for r in rows_p:
+                a, b = int(r1[r]), int(r2[r])
+                hit = None
+                for code in (PAR, FS):
+                    if (a, b, code) in implied_p:
+                        hit = (code, True)
+                    elif (b, a, code) in implied_p:
+                        hit = (code, False)
+                    if hit:
+                        break
+                c_hit = hit[0] if hit[1] else T.reverse(hit[0])
+                pv = float(post[r, col[c_hit]])
+                f_arr[r] = min(max(pv, 1e-12), 1.0)
+                settled[r] = pv > thr
+    p_sk_log = np.zeros(n)
+    nz = f_arr < 1.0
+    if nz.any():
+        lf = np.log(f_arr[nz])
+        p_sk_log = (np.bincount(pd.row1[nz], weights=lf, minlength=n)
+                    + np.bincount(pd.row2[nz], weights=lf, minlength=n))
     for (a, b, code) in unlisted:
         f = float(np.clip(implied_p[(a, b, code)], 1e-12, 1.0))
         p_sk_log[a] += np.log(f)

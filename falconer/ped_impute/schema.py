@@ -12,7 +12,8 @@ must be in the spec's list).  Columns not in the spec are an error with `extra='
 left alone with `extra='keep'` (the default) and are dropped with `extra='drop'`.
 
 Input tables (section 6.1)         individuals, pair_summary, segments, side_evidence,
-                                   known_links, universe
+                                   known_links, universe, mates
+Mates and in-laws (`mates`)        mate_pairs, mate_offspring, inlaws, networks
 Output tables (section 6.3)        pairs, skeleton, pedigrees, pedigree_weights, blocks,
                                    components
 Hand-over tables (section 7.1)     couples, proband_couple, couple_relative, couple_couple,
@@ -195,6 +196,9 @@ SPECS = {s.name: s for s in [
         _c('birth_year', 'float'), _c('birth_year_sd', 'float'),
         _c('genotyped', 'bool', note='false for placeholders supplied by the user'),
         _c('F_hbd', 'float'), _c('population', 'str'), _c('pofo_prob', 'float'),
+        _c('mate_listable', 'bool', note='could have been listed in the mates table (UK '
+           'Biobank: home coordinates and an assessment visit); the absence term of `mates` '
+           'applies only to pairs of such people; absent: nobody'),
     ), key=('iid',), unique=True, note='one row per sampled person'),
     TableSpec('universe', (_c('iid', 'str', True),), key=('iid',), unique=True,
               note='everyone the pair table was computed over'),
@@ -224,6 +228,14 @@ SPECS = {s.name: s for s in [
         _c('p_maternal', 'float', True, note='P(relative connects through target\'s mother)'),
         _c('method', 'str'),
     )),
+    TableSpec('mates', (
+        _c('id1', 'str', True), _c('id2', 'str', True),
+        _c('p_mate', 'float', True, note='probability that the two are mates (the listing is '
+           'correct); UK Biobank 0.95'),
+        _c('source', 'str', note="'listed' (default)"),
+    ), key=('id1', 'id2'), unique=True,
+        note='mate pairs, canonical id1 < id2; ids may be outside individuals (used by the '
+             'in-law layer only)'),
     TableSpec('known_links', (
         _c('child', 'str', True), _c('parent', 'str', True),
         _c('role', 'enum', True, _ROLE), _c('p', 'float', note='weight, default 0.99'),
@@ -280,6 +292,37 @@ SPECS = {s.name: s for s in [
         _c('phi_mm', 'float', True), _c('phi_mf', 'float', True),
         _c('phi_fm', 'float', True), _c('phi_ff', 'float', True),
     ), key=('couple_id1', 'couple_id2'), unique=True),
+    # mates and in-laws layer (`mates`)
+    TableSpec('mate_pairs', (
+        _c('id1', 'str', True), _c('id2', 'str', True), _c('source', 'str', True),
+        _c('p_edge', 'float', True), _c('component1', 'int', True),
+        _c('component2', 'int', True), _c('block', 'int', True),
+        _c('p_coparent', 'float', True, note='posterior that the two are the parents of one '
+           'person (sampled or latent) of their block; NaN when not in one block'),
+        _c('status', 'str', True),
+    ), key=('id1', 'id2', 'source'), unique=True),
+    TableSpec('mate_offspring', (
+        _c('id1', 'str', True), _c('id2', 'str', True), _c('source', 'str', True),
+        _c('offspring', 'str', True),
+        _c('p_both', 'float', True, note="posterior that the offspring is the pair's own"),
+        _c('p_one', 'float', True, note='posterior that it is the offspring of one of them '
+           'only'),
+        _c('method', 'str', True),
+    ), key=('id1', 'id2', 'source', 'offspring'), unique=True),
+    TableSpec('inlaws', (
+        _c('id1', 'str', True), _c('id2', 'str', True), _c('class', 'str', True),
+        _c('path', 'str', True, note="steps from id1 to id2, '|'-joined: 'mate' or a type code"),
+        _c('via', 'str', True, note="the people along the path, ','-joined"),
+        _c('n_mate_edges', 'int', True), _c('max_leg_degree', 'int', True),
+        _c('source', 'str', True), _c('p_edges', 'float', True), _c('p_legs', 'float', True),
+        _c('p_unrelated', 'float', True), _c('p', 'float', True),
+    ), key=('id1', 'id2', 'path', 'via'), unique=True,
+        note='one row per path; id1 is where the path starts'),
+    TableSpec('networks', (
+        _c('iid', 'str', True), _c('network', 'int', True), _c('n_people', 'int', True),
+        _c('n_mate_edges', 'int', True),
+    ), key=('iid',), unique=True,
+        note='family networks: components of the related pairs plus mate edges (reporting)'),
     TableSpec('kinship_expected', (
         _c('row1', 'int', True), _c('row2', 'int', True), _c('phi', 'float', True),
     ), key=('row1', 'row2'), unique=True),
@@ -379,6 +422,13 @@ def _check_content(name, t, strict_ids):
         p = t['p_maternal']
         if np.isnan(p).any() or (p < 0).any() or (p > 1).any():
             raise SchemaError('side_evidence.p_maternal: must be in [0, 1], no NaN')
+    if name == 'mates':
+        check_ids(np.concatenate([t['id1'], t['id2']]), name, strict_ids)
+        if (t['id1'] >= t['id2']).any():
+            raise SchemaError('mates: pairs must be canonical (id1 < id2 as strings)')
+        p = t['p_mate']
+        if np.isnan(p).any() or (p <= 0).any() or (p > 1).any():
+            raise SchemaError('mates.p_mate: must be in (0, 1], no NaN')
     if name == 'known_links':
         check_ids(np.concatenate([t['child'], t['parent']]), name, strict_ids)
         if (t['child'] == t['parent']).any():
@@ -616,6 +666,7 @@ class PedInput:
                   `profile` is empty or absent
     universe      table 'universe', or None (None: the individuals)
     segments, side_evidence, known_links   tables, or None
+    mates         table 'mates' (mate pairs; ids may be outside individuals), or None
     params        dict of universal defaults and user-set sample-level values (YAML on disk)
     """
     individuals: dict
@@ -625,10 +676,11 @@ class PedInput:
     segments: object = None
     side_evidence: object = None
     known_links: object = None
+    mates: object = None
     params: dict = field(default_factory=dict)
 
     _TABLES = ('individuals', 'pair_summary', 'universe', 'segments', 'side_evidence',
-               'known_links')
+               'known_links', 'mates')
 
     def validate(self, strict_ids=False):
         """Validate every table, then the references between them; returns a normalized

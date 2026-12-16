@@ -250,7 +250,7 @@ def _run(job):
         from . import multiway as MW
         br = MW.layer3_block(L2x, res, b, rows, mws['mw'], mode=mws['mode'],
                              delta=mws['delta'], search_delta=mws['search_delta'],
-                             weights=mws['weights'], **skw)
+                             weights=mws['weights'], mates=mws.get('mates'), **skw)
     if kind == 'window':
         return key, {'pair_post': br.pair_post, 'seconds': br.stats['seconds'],
                      'approximate': bool(br.approximate), 'residual': float(br.residual),

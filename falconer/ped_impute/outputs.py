@@ -453,7 +453,7 @@ def _joint_pedigrees(weights, cap):
 
 
 def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pairwise_weight=None,
-             density=True, max_joint_pedigrees=MAX_JOINT_PEDIGREES):
+             density=True, max_joint_pedigrees=MAX_JOINT_PEDIGREES, mates=None):
     r"""The `PedImputeResult` of layers 1 to 3 (module notes).
 
     res          pairs.PairResult
@@ -472,6 +472,9 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
                  `dense.DenseLayer3` when it has one, else computed from layers 1 and 2)
     max_joint_pedigrees  most pedigrees listed for a block searched as several pieces (the
                  product of the pieces' sets; module notes)
+    mates        a `mates.MateEvidence` (the one layer 3 used, or a new one; prepared here):
+                 adds the tables `mate_pairs`, `mate_offspring`, `inlaws` and `networks`
+                 (`mates.mate_tables`) and `diagnostics['mates']`
 
     Takes a plain `search.Layer3` (keyed by block) or the dense driver's `dense.DenseLayer3`
     (keyed by piece; the default layer 3 of `multiway.infer_pedigrees`).  Needs the kept
@@ -636,12 +639,21 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
     diag.update({'n_unsearched_blocks': len(unsearched), 'n_couples': int(offset),
                  'n_split_blocks': n_split, 'n_windowed_blocks': n_windowed,
                  'n_joint_truncated_blocks': n_truncated, 'joint_listed_mass_min': listed_min})
-    return PedImputeResult(pairs=L3.pairs_table(min_p, pairwise_weight=pairwise_weight),
-                           skeleton=L2.skeleton_table(),
-                           pedigrees=pedigrees, pedigree_weights=weights, blocks=blocks,
-                           components=comp, iids=iids, sex=sex, params=p,
-                           moments=moments, latent=latent,
-                           diagnostics=diag).validate()
+    out = PedImputeResult(pairs=L3.pairs_table(min_p, pairwise_weight=pairwise_weight),
+                          skeleton=L2.skeleton_table(),
+                          pedigrees=pedigrees, pedigree_weights=weights, blocks=blocks,
+                          components=comp, iids=iids, sex=sex, params=p,
+                          moments=moments, latent=latent,
+                          diagnostics=diag).validate()
+    if mates is not None:
+        from . import mates as Mt
+        mates.prepare(L2, res)
+        tabs, mdiag = Mt.mate_tables(out, L2, mates)
+        for k, v in tabs.items():
+            setattr(out, k, v)
+        out.diagnostics['mates'] = mdiag
+        out.params.setdefault('mates', mates.params.to_dict())
+    return out
 
 
 def latent_table(result):

@@ -25,7 +25,7 @@ __all__ = ['PedImputeResult', 'FamilyStructure', 'moment_tables']
 _MOMENT_TABLES = ('couples', 'proband_couple', 'couple_relative', 'couple_couple',
                   'kinship_expected')
 _OUTPUT_TABLES = ('pairs', 'skeleton', 'pedigrees', 'pedigree_weights', 'blocks',
-                  'components')
+                  'components', 'mate_pairs', 'mate_offspring', 'inlaws', 'networks')
 
 
 @dataclass
@@ -292,6 +292,8 @@ class PedImputeResult(Result):
                       averaged over the pedigree posterior, or None
     latent            {'block', 'iid', 'p'} arrays: the probability that each latent person
                       exists (is listed by the kept pedigrees), or None
+    mate_pairs, mate_offspring, inlaws, networks   the mates and in-laws layer (`mates`
+                      module notes), or None without a mates table
     `outputs.assemble` builds the record from the three layers.
 
     `messages`, `timing` and `diagnostics` are those of `falconer.results.Result`.
@@ -307,9 +309,14 @@ class PedImputeResult(Result):
     params: dict = field(default_factory=dict)
     moments: dict = None
     latent: dict = None
+    mate_pairs: dict = None
+    mate_offspring: dict = None
+    inlaws: dict = None
+    networks: dict = None
 
     _dict_exclude = ('pairs', 'skeleton', 'pedigrees', 'pedigree_weights', 'blocks',
-                     'components', 'iids', 'sex', 'moments', 'latent')
+                     'components', 'iids', 'sex', 'moments', 'latent', 'mate_pairs',
+                     'mate_offspring', 'inlaws', 'networks')
 
     def validate(self):
         """Validate every table present (normalizing it in place) and the links between them;

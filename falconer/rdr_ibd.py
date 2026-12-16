@@ -67,24 +67,34 @@ Estimator 1: free coefficients on the observed classes (`fit_classes`)
 -------------------------------------------------------------------
 `falconer.he.fit_pairs` fits the class columns (default D_TT, D_UT, D_TU, D_UU) with free
 coefficients b (Haseman-Elston moment equations, as `falconer.he.fit`), plus any extra
-components (by default a
-full-sibling indicator, which carries shared sibling environment), over the pairs with at
-least one focal member (coverage >= min_coverage, D-0190 (2); default 0.5).  The unobserved
-parts of the classes are not regressors: they enter through a supplied **calibration**, the
-linear prediction of the true class sums S = (D_TT, D_UT + D_TU, D_UU) from the observed
-columns, E[S_k | observed] = a_k + sum_c L[c, k] column_c, so that b = L theta (the a_k, a
-covariance common to all pairs, are absorbed by the projection on the intercept).  theta is
-the generalized least-squares solution theta = (L' S_b^-1 L)^-1 L' S_b^-1 b, S_b the covariance of b (combine='gls'), or ordinary
-least squares (combine='ols'); with three columns it is L^-1 b either way.  The weights are
-held fixed in the jackknife.  The default L (no calibration given) is the identity map of
-fully observed classes (D_TT -> theta_TT, D_UT and D_TU -> theta_x, D_UU -> theta_UU), right
-when every pair in the set is fully covered.  With partial coverage L must come from the
-calibration of design section 3 (slopes of held-out covered IBD on the observed classes).
-One L for all pairs assumes the prediction is the same linear function for every pair; where
-coverage varies a lot between pairs, split the columns by coverage band (one column per band,
-one row of L each).  `calibration_loo` (B, C, 3) gives the calibration's delete-one-block
-values on the same blocks, and its uncertainty is then propagated (jackknife).  The
-overidentification statistic (b - L theta)' S_b^-1 (b - L theta) ~ chi2(C - 3) tests the map.
+components, over the pairs with at least one focal member (coverage >= min_coverage, D-0190
+(2); default 0.5).  By default the pairs within a sibship are left out: their classes relate
+to the unobserved parts differently from unrelated pairs, so one calibration does not fit
+both, and sibling regression uses them for v_o (exclude_within=False keeps them, with a
+full-sibling indicator for shared sibling environment).  The unobserved parts of the classes
+are not regressors: they enter through a supplied **calibration**, the linear prediction of
+the true class sums S = (D_TT, D_UT + D_TU, D_UU) from the observed columns,
+E[S_k | observed] = a_k + sum_c L[c, k] column_c, so that b = L theta (the a_k, a covariance
+common to all pairs, are absorbed by the projection on the intercept).  theta is the
+least-squares solution theta = (L'L)^-1 L' b (combine='ols', the default) or the generalized
+one (L' S_b^-1 L)^-1 L' S_b^-1 b, S_b the covariance of b (combine='gls'); with three columns
+it is L^-1 b either way.  The weights are held fixed in the jackknife.  The default L (no
+calibration given) is the identity map of fully observed classes (D_TT -> theta_TT, D_UT and
+D_TU -> theta_x, D_UU -> theta_UU), right when every pair in the set is fully covered.  With
+partial coverage L must come from the calibration of design section 3 (slopes of held-out
+covered IBD on the observed classes).  One L for all pairs assumes the prediction is the
+same linear function for every pair; where coverage varies a lot between pairs, split the
+columns by coverage band (one column per band, one row of L each).  `calibration_loo`
+(B, C, 3) gives the calibration's delete-one-block values on the same blocks, and its
+uncertainty is then propagated (jackknife).  The overidentification statistic
+(b - L theta)' S_b^-1 (b - L theta) ~ chi2(C - 3) tests the map.
+
+Calibration (tests/api/_rdr_ibd_sim.py, unlinked loci, one deme, coverage about 0.5 from
+siblings, n about 1500, v = (0.4, 0.1, 0.15), 180 phenotypes over 9 structures): with the
+identity calibration on the observed classes, sibships left out, v_o, v_op, v_p unbiased
+(|z| <= 1.1) with sandwich SE/SD 1.10, 1.10, 1.01; keeping the sibships (with the sibling
+component) also unbiased here, SD about 8% smaller for v_p; GLS and OLS agree (|z| <= 0.8,
+same SE/SD), hence OLS by default.
 
 var_e = var_e(fit) + sum_c b_c mean(diag_c) - (v_o + v_op + v_p): the modeled self-variance
 not taken by v_o, v_op, v_p and the extras (diag_c the self-values of the class columns,
@@ -287,7 +297,7 @@ def _class_regressors(table, columns, n):
 
 def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None, sibship=None,
                 columns=CLASS_COLUMNS, calibration=None, calibration_loo=None, extra=None, diag=None,
-                k0=0.0, combine='gls', exclude_within=None, family=None, blocks=None, n_blocks=100, se='sandwich', n_probes=200,
+                k0=0.0, combine='ols', exclude_within=None, family=None, blocks=None, n_blocks=100, se='sandwich', n_probes=200,
                 seed=0, add_intercept=True, covariate_names=None, log=None):
     """Estimator 1 of design D-0190: free coefficients on the observed haplotype classes, mapped
     to (theta_TT, theta_x, theta_UU) and (v_o, v_op, v_p) through a calibration.  Returns a
@@ -298,8 +308,8 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     coverage      (n,) covered share of each person's untransmitted haplotypes; the set of pairs
                   is those with a member at coverage >= min_coverage (D-0190 default 0.5);
                   focal= (n,) bool gives the set directly; neither: all pairs
-    sibship       (n,) full-sibling group labels: adds the sibling indicator as the extra
-                  component 'sib' (unless `extra` names one) and is the default jackknife unit
+    sibship       (n,) full-sibling group labels: by default the pairs within a sibship are left
+                  out (see exclude_within) and the sibships are the jackknife units
     columns       the class columns regressed on, with free coefficients
     calibration   (len(columns), 3) L with b = L theta; default IDENTITY_CALIBRATION (only
                   for the four default columns, fully covered pairs)
@@ -307,10 +317,12 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     extra         {name: (n, n) matrix} extra components (sibling, household, mate pair)
     diag          self-values of the class columns (default D_TT 2, D_UT 0, D_TU 0, D_UU 2)
     k0            mean kinship of the analysis pairs: estimates of theta and v times (1 - k0)
-    combine       'gls' (default) or 'ols'
-    exclude_within  (n,) labels: pairs within a label are left out (e.g. the sibships, whose
-                  classes relate to the unobserved parts differently from unrelated pairs, so
-                  one calibration does not fit both); then no sibling component is added
+    combine       'ols' (default) or 'gls'
+    exclude_within  (n,) labels: pairs within a label are left out.  Default (None): the
+                  sibships, whose classes relate to the unobserved parts differently from
+                  unrelated pairs, so one calibration does not fit both (sibling regression uses
+                  them for v_o).  False: keep every pair and add the sibling indicator as the
+                  extra component 'sib' (unless `extra` names one)
     family        (n,) jackknife units (default exclude_within's labels, else sibship); hash
                   blocks (relreg.assign_blocks)
     se            'sandwich' (default) or 'jackknife' (forced with calibration_loo)
@@ -341,7 +353,11 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
         se = 'jackknife'
     sib = _person(sibship, n, 'sibship')
     fam = _person(family, n, 'family')
-    exw = _person(exclude_within, n, 'exclude_within')
+    keep_sibs = exclude_within is False
+    if exclude_within is None or keep_sibs:
+        exw = None if keep_sibs else sib
+    else:
+        exw = _person(exclude_within, n, 'exclude_within')
     if fam is None:
         fam = exw if exw is not None else sib
     f = _focal(coverage, focal, min_coverage, n)

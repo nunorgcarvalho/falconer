@@ -52,10 +52,14 @@ def test_classes_are_young_matrices(sim):
 def test_fit_classes_true_classes(sim):
     tt = dict(sim['table'])
     tt.update(sim['true'])
-    res = rdr_ibd.fit_classes(tt, sim['y'], sibship=sim['sibship'], n_blocks=40, n_probes=50)
+    res = rdr_ibd.fit_classes(tt, sim['y'], sibship=sim['sibship'], n_blocks=40, n_probes=50,
+                              exclude_within=False)                  # keep the siblings
     z = (res.v - sim['v']) / res.v_se
     assert np.all(np.abs(z) < 4), (res.v, res.v_se)
     assert res.get('var', 'sib').se > 0 and np.isfinite(res.var_e)
+    rd = rdr_ibd.fit_classes(tt, sim['y'], sibship=sim['sibship'], n_blocks=40, n_probes=50)
+    assert rd.extra == [] and rd.n_pairs < res.n_pairs and rd.combine == 'ols'   # default: sibships out
+    assert np.all(np.abs((rd.v - sim['v']) / rd.v_se) < 4), (rd.v, rd.v_se)
     assert res.overid_df == 1 and np.isfinite(res.overid_stat)
     np.testing.assert_allclose(res.v, rdr_ibd.v_from_theta(res.theta))
     # jackknife standard errors; with OLS weights the estimates do not depend on the SE method

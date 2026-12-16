@@ -764,9 +764,16 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
     total.  Returns an RDRResult (see the module docstring).
 
     grms        a GRMSet (e.g. falconer.grm.rdr) or a list of (n, n) arrays: by default the
-                three RDR matrices R_oo, R_pp, R_op in that order; or an RDROperators
-                (falconer.rdr.operators: the same matrices as genotype operators), fitted by
-                randomized Haseman-Elston with method='he' (see `fit_streaming`)
+                three RDR matrices R_oo, R_pp, R_op in that order, then any extra components
+                (a sibling or household indicator, `falconer.he_pairs.sibling_matrix`,
+                `group_matrix`; name them with grm_names and keep them out of the non-direct
+                total with nondirect=(1, 2)); or scipy.sparse matrices (or a
+                he_pairs.SparseGRMs), e.g. RDR-IBD's, fitted with method='he' by
+                `falconer.he.fit_pairs` (cross-product HE over all pairs with an intercept;
+                fit_kw: se ('sandwich' or 'jackknife'), groups, blocks, n_blocks, n_probes, seed;
+                see he_pairs); or an RDROperators (falconer.rdr.operators: the same matrices as
+                genotype operators), fitted by randomized Haseman-Elston with method='he' (see
+                `fit_streaming`)
     y           (n,) phenotype, NaN = missing
     pcs         (n, k) PC matrix (any fixed-effect PCs: the probands', their parents', ...), or
                 None (then pc_var = 0 and the result is the plain fit)
@@ -890,11 +897,27 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
     used = np.flatnonzero(ok)
     if len(used) < n_all:
         say('%d of %d individuals have the phenotype, every covariate and every PC' % (len(used), n_all))
+    for key_ in ('groups', 'blocks'):                  # per-individual jackknife labels follow the rows used
+        v_ = fit_kw.get(key_)
+        if v_ is not None and not isinstance(v_, str) and np.ndim(v_) == 1 and len(v_) == n_all \
+                and len(used) < n_all:
+            fit_kw[key_] = np.asarray(v_)[used]
 
+    from .he_pairs import SparseGRMs, _issparse
+    sparse_in = isinstance(grms, SparseGRMs) or _issparse(grms) or \
+        (isinstance(grms, (list, tuple)) and any(_issparse(K_) for K_ in grms))
+    if sparse_in:
+        if method != 'he':
+            raise ValueError("sparse relationship matrices are fitted by method='he' (falconer.he.fit_pairs); "
+                             "pass dense arrays for REML")
+        if pc_effect != 'fixed':
+            raise ValueError("sparse relationship matrices need pc_effect='fixed'")
+        if not isinstance(grms, SparseGRMs):
+            grms = SparseGRMs(list(grms) if isinstance(grms, (list, tuple)) else [grms])
     Ks, gnames = _dense_grms(grms, n_threads) if (pc_effect == 'random' and C is not None) else (None, None)
     G = grms
     if Ks is None:
-        if not stream and not (hasattr(G, 'G') and hasattr(G, 'lincomb')):
+        if not stream and not sparse_in and not (hasattr(G, 'G') and hasattr(G, 'lincomb')):
             G = greml.GRMSet.from_arrays(G if not (isinstance(G, np.ndarray) and G.ndim == 2) else [G],
                                          n_threads=n_threads or 1)
         if len(used) < n_all:
@@ -941,6 +964,8 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
     split_corr = np.nan
     if stream:
         from .rdr_stream import _he_fit as fitter
+    elif sparse_in:
+        from .he_pairs import fit_pairs as fitter
     else:
         fitter = greml.fit if method == 'reml' else he.fit
     pc_beta = pc_beta_cov = None

@@ -918,7 +918,18 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
             fit_kw[key_] = np.asarray(v_)[used]
     if fit_kw.get('low_rank') is not None and len(used) < n_all:   # per-individual factors too
         lr_ = fit_kw['low_rank']
-        sub = (lambda v: None if v is None else tuple(np.asarray(f_)[used] for f_ in v))
+        newrow = np.full(n_all, -1, dtype=np.int64)
+        newrow[used] = np.arange(len(used))
+
+        def sub(v):
+            if v is None:
+                return None
+            out_ = tuple(np.asarray(f_)[used] for f_ in v[:2])
+            if len(v) == 3:                            # listed pairs: renumbered, dropped rows out
+                a_, b_ = (newrow[np.asarray(t_, dtype=np.int64)] for t_ in v[2])
+                k_ = (a_ >= 0) & (b_ >= 0)
+                out_ = out_ + ((a_[k_], b_[k_]),)
+            return out_
         fit_kw['low_rank'] = ({k_: sub(v) for k_, v in lr_.items()} if isinstance(lr_, dict)
                               else [sub(v) for v in lr_])
 

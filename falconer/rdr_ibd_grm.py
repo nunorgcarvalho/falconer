@@ -1374,14 +1374,16 @@ class AssembledR:
     """`assemble`'s result.
 
     R_oo, R_op, R_pp    (n, n) dense (centered, unit diagonal) or scipy.sparse CSR (the pairs
-                        with any IBD, uncentered: the value minus nothing; see low_rank)
+                        with any IBD, uncentered: the value minus nothing; unit diagonal; see
+                        low_rank)
     k0                  the mean kinship of the analysis pairs
     fill                the rule;  focal: the (n,) mask that defined the analysis pairs
     low_rank            sparse output only: {name: (U, V)}, U[i] @ V[x] the value of a pair
                         i != x without IBD, uncentered (module notes); with the calibrated
                         rule, w is taken at the exposure of a pair with mean coverages;
                         valid for analysis pairs only when the pass had a focal set
-    filled              (P, 4) the filled classes of the listed pairs"""
+    filled              (P, 4) the filled classes of the listed pairs
+    pairs               sparse output: (i, x) of the listed pairs"""
     R_oo: object
     R_op: object
     R_pp: object
@@ -1390,15 +1392,20 @@ class AssembledR:
     focal: np.ndarray
     low_rank: dict = None
     filled: np.ndarray = None
+    pairs: tuple = None
 
     def rdr_inputs(self):
         """([R_oo, R_pp, R_op], low_rank list in that order): the arguments of
         `falconer.rdr.fit(mats, y, method='he', low_rank=lr, pairs=focal)` (sparse output; the
         low-rank parts are the values of the pairs without IBD, which `he_pairs.fit_pairs`
-        solves exactly)."""
+        solves exactly).  Each low-rank entry is (U, V, (i, x)) with the listed pairs, so that a
+        listed pair whose value is 0 (a window pair without IBD) stays 0 rather than taking
+        the low-rank value."""
         order = ('R_oo', 'R_pp', 'R_op')
         mats = [getattr(self, k) for k in order]
-        lr = [None if self.low_rank is None else self.low_rank.get(k) for k in order]
+        if self.low_rank is None:
+            return mats, [None] * 3
+        lr = [tuple(self.low_rank[k]) + ((self.pairs[0], self.pairs[1]),) for k in order]
         return mats, lr
 
 
@@ -1455,7 +1462,7 @@ def assemble(ps, *, fill='calibrated', calibration=None, focal=None, output='spa
     mats = []
     for v in vals:
         M = sps.coo_matrix((np.r_[v, v], (np.r_[i, x], np.r_[x, i])), shape=(n, n)).tocsr()
-        mats.append(M)
+        mats.append((M + sps.identity(n, format='csr')).tocsr())
     # pairs without IBD: filled zero-IBD value, low rank in (1, c) at a fixed w
     if fill == 'none':
         m0 = 0.0
@@ -1472,7 +1479,7 @@ def assemble(ps, *, fill='calibrated', calibration=None, focal=None, output='spa
     low = {'R_oo': (np.zeros((n, 1)), np.zeros((n, 1))),
            'R_op': (U, np.stack([2 - c, one], 1)),
            'R_pp': (U, np.stack([3 - c, 1 + c], 1))}
-    return AssembledR(*mats, k0=k0, fill=fill, focal=foc, low_rank=low, filled=Fl)
+    return AssembledR(*mats, k0=k0, fill=fill, focal=foc, low_rank=low, filled=Fl, pairs=(i, x))
 
 
 # ---- indicators and selection -----------------------------------------------------------------

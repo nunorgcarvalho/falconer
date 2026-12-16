@@ -453,8 +453,10 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
                 related inside a traced window, by RDR-IBD's pair-level window share)
     low_rank    {name: (U, V)} or a list per component (None for none): the value of every
                 pair i != x that the component does not store is U[i] @ V[x] (both (n, r);
-                symmetrized), e.g. `falconer.rdr_ibd_grm.AssembledR.low_rank`; solved exactly
-                without materializing those pairs (module notes).  Pair sets None or focal
+                symmetrized); solved exactly without materializing those pairs (module notes).
+                A third entry (i, x) lists pairs the component stores even where its value is
+                0 (a sparse matrix drops explicit zeros), as
+                `falconer.rdr_ibd_grm.AssembledR.rdr_inputs` gives.  Pair sets None or focal
     names       names of the components (grm_names is an alias, as in he.fit)
     diag        a pair table's self-value, for var_e: a number, (n,), a list per component or
                 {name: value}; a matrix uses its own diagonal
@@ -561,7 +563,7 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
         raise ValueError('there are <10 individuals in analysis.')
     newidx = np.full(n_all, -1, dtype=np.int64)
     newidx[used] = np.arange(n)
-    lr = _low_rank_arg(low_rank, comps, n_all)
+    lr, lr_listed = _low_rank_arg(low_rank, comps, n_all)
     has_lr = any(v is not None for v in lr.values())
     if has_lr and mode not in ('all', 'focal'):
         raise ValueError("low_rank needs pairs=None or a focal mask (the unlisted pairs are in the set)")
@@ -587,6 +589,13 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
         cols_l.append(b[keep])
         vals_l.append(v_[keep])
         comp_l.append(np.full(int(keep.sum()), k, dtype=np.int64))
+        if has_lr and lr[nm] is not None and lr_listed[nm] is not None:   # stored zeros
+            la, lb = newidx[lr_listed[nm][0]], newidx[lr_listed[nm][1]]
+            keep = (la >= 0) & (lb >= 0) & (la != lb)
+            rows_l.append(la[keep])
+            cols_l.append(lb[keep])
+            vals_l.append(np.zeros(int(keep.sum())))
+            comp_l.append(np.full(int(keep.sum()), k, dtype=np.int64))
     darg = _diag_arg(diag, comps, n_all)
     for nm in comps:
         if dg[nm] is None:
@@ -756,11 +765,13 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
 
 
 def _low_rank_arg(low_rank, comps, n):
-    """{name: (P, Q) or None}: P Q' the symmetrized low-rank part U V' (P = [U, V],
-    Q = [V, U] / 2); None for an absent or all-zero part."""
+    """({name: (P, Q) or None}, {name: (i, x) or None}): P Q' the symmetrized low-rank part
+    U V' (P = [U, V], Q = [V, U] / 2), None for an absent or all-zero part; and the pairs the
+    component lists even where its value is 0."""
     out = {nm: None for nm in comps}
+    listed = {nm: None for nm in comps}
     if low_rank is None:
-        return out
+        return out, listed
     if isinstance(low_rank, dict):
         items = list(low_rank.items())
     else:
@@ -773,7 +784,16 @@ def _low_rank_arg(low_rank, comps, n):
             raise ValueError('low_rank names an unknown regressor %r' % nm)
         if v is None:
             continue
-        U, W = (np.asarray(a, dtype=np.float64) for a in v)
+        if len(v) == 3:
+            li, lx = (np.asarray(a).astype(np.int64).reshape(-1) for a in v[2])
+            if li.shape != lx.shape or (li.size and (min(li.min(), lx.min()) < 0
+                                                     or max(li.max(), lx.max()) >= n)):
+                raise ValueError('low_rank[%s]: the listed pairs must be row indices in [0, %d)'
+                                 % (nm, n))
+            listed[nm] = (li, lx)
+        elif len(v) != 2:
+            raise ValueError('low_rank[%s] must be (U, V) or (U, V, (i, x))' % nm)
+        U, W = (np.asarray(a, dtype=np.float64) for a in v[:2])
         U = U[:, None] if U.ndim == 1 else U
         W = W[:, None] if W.ndim == 1 else W
         if U.shape != W.shape or U.shape[0] != n:
@@ -783,7 +803,7 @@ def _low_rank_arg(low_rank, comps, n):
         if not (np.any(U != 0) and np.any(W != 0)):
             continue
         out[nm] = (np.hstack([U, W]), 0.5 * np.hstack([W, U]))
-    return out
+    return out, listed
 
 
 class _SLR(object):

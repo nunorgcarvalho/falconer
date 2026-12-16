@@ -144,7 +144,7 @@ def test_assemble_dense_equals_sparse_plus_low_rank():
         off = ~np.eye(ps.n, dtype=bool)
         for name in ('R_oo', 'R_op', 'R_pp'):
             Dm, Sm = getattr(dn, name), getattr(sp, name).toarray()
-            assert np.allclose(np.diag(Dm), 1.0)
+            assert np.allclose(np.diag(Dm), 1.0) and np.allclose(np.diag(Sm), 1.0)
             assert np.allclose(Dm[listed], Sm[listed] - cen[name])
             U, V = sp.low_rank[name]
             low = U @ V.T
@@ -500,6 +500,94 @@ def test_pair_table_feeds_the_fit_path(psgs_path):
     R = G.assemble(ps, fill='none', focal=G.select_focal(pe))
     fit = rdr.fit([R.R_oo, R.R_pp, R.R_op], y, method='he', n_blocks=20)
     assert np.isfinite(fit.v_direct) and np.isfinite(fit.v_nondirect)
+
+
+def _phenotype(pop, names, length, seed=0, gamma=0.5, h=0.5):
+    """y = g + gamma (g_mother + g_father) + e, g a sum of random effects of the founder
+    haplotype labels on a 1 cM grid (an IBD-based genetic value; founders' parents count 0)."""
+    rng = np.random.default_rng(seed)
+    ind = pop.individuals
+    N = len(np.asarray(ind.mother))
+    g = np.zeros(N)
+    for ci, name in enumerate(names):
+        grid = np.arange(0.5, length[name], 1.0)
+        lab = _labels_on_grid(pop, np.arange(N), ci, grid)
+        eff = rng.normal(size=(int(lab.max()) + 1, grid.size))
+        g += eff[lab, np.arange(grid.size)].sum(axis=(1, 2))
+    g /= g.std()
+    mo, fa = np.asarray(ind.mother), np.asarray(ind.father)
+    par = np.where(mo >= 0, g[np.maximum(mo, 0)], 0.0) + np.where(fa >= 0, g[np.maximum(fa, 0)], 0.0)
+    gen = g + gamma * par
+    return gen / gen.std() * np.sqrt(h) + rng.normal(0, np.sqrt(1 - h), N)
+
+
+def test_end_to_end(psgs_path):
+    """The whole chain on a popstatgensim cohort, as validation runs it:
+
+        cm  = G.trace_cohort(fam, segs, maps, labels, ids=ids, opts=opts)   # (the fixture)
+        ps  = G.segment_pass(cm, segs)
+        pe  = ps.people();  tab = ps.table()
+        foc = G.select_focal(pe)                                 # certain coverage >= 1/2
+        cal = G.calibrate_fill(ps)
+        R   = G.assemble(ps, fill='calibrated', calibration=cal, focal=foc, output='sparse')
+        mats, lr = R.rdr_inputs()                                # [R_oo, R_pp, R_op], low-rank
+        cls = rdr_ibd.fit_classes(tab, y, focal=foc, sibship=ps.sibship, k0=R.k0,
+                                  n_blocks=B)                    # window pairs left out
+        con = rdr_ibd.fit_contrast(tab, y, coverage=pe['coverage_certain'], focal=foc,
+                                   sibship=ps.sibship, k0=R.k0, n_blocks=B)
+        fil = rdr.fit(mats, y, method='he', grm_names=['o', 'p', 'op'], low_rank=lr,
+                      pairs=foc, groups=ps.sibship, blocks='hash', n_blocks=B)
+        r   = rdr_ibd.direct_population_correlation(con, fil)
+
+    The cohort is too small for the estimates to mean anything (232 genotyped); this checks
+    the plumbing and the exactness of the low-rank part, not bias (validation's job)."""
+    from falconer import rdr, rdr_ibd
+    pop, fam, ids, segs, names, cm, ps = psgs_path
+    B = 20
+    pe, tab = ps.people(), ps.table()
+    foc = G.select_focal(pe)
+    cal = G.calibrate_fill(ps, n_blocks=B)
+    assert np.isfinite(cal.mu) and cal.holdout_share > 0
+    R = G.assemble(ps, fill='calibrated', calibration=cal, focal=foc, output='sparse')
+    mats, lr = R.rdr_inputs()
+    assert lr[0] is not None and lr[2] is not None
+    yall = _phenotype(pop, names, cm.length)
+    y = yall[ps.ids.astype(np.int64)]
+    cls = rdr_ibd.fit_classes(tab, y, focal=foc, sibship=ps.sibship, k0=R.k0, n_blocks=B)
+    assert np.all(np.isfinite(cls.v)) and np.all(np.isfinite(cls.v_se))
+    con = rdr_ibd.fit_contrast(tab, y, coverage=pe['coverage_certain'], focal=foc,
+                               sibship=ps.sibship, k0=R.k0, n_blocks=B, min_sib_pairs=20)
+    assert np.isfinite(con.slope) and np.isfinite(con.v_o)
+    nwin = int(((tab['window'] > 0) & (foc[tab['i']] | foc[tab['x']])
+                & (ps.sibship[tab['i']] != ps.sibship[tab['x']])).sum())
+    con_all = rdr_ibd.fit_contrast(tab, y, coverage=pe['coverage_certain'], focal=foc,
+                                   sibship=ps.sibship, k0=R.k0, n_blocks=B, min_sib_pairs=20,
+                                   max_window=None)
+    assert con_all.n_pairs - con.n_pairs == nwin > 0
+    fil = rdr.fit(mats, y, method='he', grm_names=['o', 'p', 'op'], low_rank=lr, pairs=foc,
+                  groups=ps.sibship, blocks='hash', n_blocks=B)
+    assert np.isfinite(fil.v_direct) and np.isfinite(fil.v_nondirect)
+    # the low-rank part solved exactly: with the mean fill (one value per coverage pair, no
+    # per-pair w) the dense filled matrices, uncentered, give the same fit
+    from falconer.he_pairs import fit_pairs
+    Rm = G.assemble(ps, fill='mean', focal=foc, output='sparse')
+    Dm = G.assemble(ps, fill='mean', focal=foc, output='dense')
+    s0 = 1 - Dm.k0
+    off = ~np.eye(ps.n, dtype=bool)
+    dense = []
+    for M, c0 in zip((Dm.R_oo, Dm.R_pp, Dm.R_op), (2 * Dm.k0, 4 * Dm.k0, 4 * Dm.k0)):
+        M = M.copy()
+        M[off] += c0 / s0
+        dense.append(M)
+    mats_m, lr_m = Rm.rdr_inputs()
+    kw = dict(pairs=foc, groups=ps.sibship, blocks='hash', n_blocks=B, n_probes=0)
+    fd = fit_pairs(dense, y, **kw)
+    fs = fit_pairs(mats_m, y, low_rank=lr_m, **kw)
+    assert np.allclose(fd.estimates, fs.estimates, rtol=1e-8, atol=1e-12)
+    assert np.allclose(fd.loo, fs.loo, rtol=1e-8, atol=1e-12)
+    assert np.allclose(fd.cov_sandwich, fs.cov_sandwich, rtol=1e-6, atol=1e-14)
+    r = rdr_ibd.direct_population_correlation(con, fil)
+    assert r.n_blocks == B and (np.isfinite(r.r) or r.v_o <= 0 or r.var_pop <= 0)
 
 
 def test_indicators(psgs_path):

@@ -87,6 +87,23 @@ model within blocks, test, test within blocks; two entries per pair, 12 bytes ea
 the elementwise products formed one at a time.  Measured peak, inputs included: about 200
 bytes per stored pair per component (K = 3, 0.5 to 2 million pairs, n = 20000), so about
 80 GB for 10^8 pairs and K = 4.  Larger sets need chunking over pairs (not implemented).
+
+Low-rank parts of the unlisted pairs
+------------------------------------
+A filled RDR-IBD matrix gives a pair without IBD a value that depends on the two members'
+coverages, U_i . V_x (`falconer.rdr_ibd_grm.AssembledR.low_rank`), not 0.  `low_rank=`
+supplies it per component: the component is then the stored values on its stored pairs and
+U_i . V_x (symmetrized: P Q' with P = [U, V], Q = [V, U] / 2) on every other pair i != x.  The
+fit writes each model matrix as a sparse part (stored value minus the low-rank value on the
+stored pairs, diagonal corrected) plus P Q', and each test matrix likewise; for a focal set
+the low-rank test part is P Q' - (g P)(g Q)' (g: not focal), and the excluded pairs that have
+a focal member (within an exclude_within label, or in exclude_pairs) are cancelled in the
+sparse part.  The moment equations, their per-block deletions and the sandwich probes then
+use sparse products and row-wise Kronecker products of the factors (`_moments_lr`), so they
+are the dense fit's equations exactly (to rounding), without forming the unlisted pairs.  The
+cost adds O(n (r_A + 3 c) r_K) per pair of components (r the ranks, c the covariates); with
+exclude_within the pairs within labels are listed (at most 5e7), so pass large families' pairs
+through exclude_pairs instead.  A zero or absent part runs the plain path unchanged.
 """
 import time
 from dataclasses import dataclass, field
@@ -413,7 +430,8 @@ def _blocks_of(n, groups, blocks, n_blocks, say):
     raise ValueError("blocks must be 'hash', 'contiguous' or an integer array, got %r" % (blocks,))
 
 
-def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=None, grm_names=None,
+def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude_pairs=None,
+              low_rank=None, names=None, grm_names=None,
               diag=None, groups=None, blocks=None, n_blocks=100, se='sandwich', n_probes=200, seed=0,
               add_intercept=True, covariate_names=None, log=None, n_threads=None):
     """Haseman-Elston regression of residualized phenotype products on pair-level regressors,
@@ -430,6 +448,13 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=N
                 list of pairs)
     exclude_within
                 (n,) labels: pairs whose members share a label are left out of the set
+    exclude_pairs
+                (i, x) row indices: these pairs are left out of the set (for example the pairs
+                related inside a traced window, by RDR-IBD's pair-level window share)
+    low_rank    {name: (U, V)} or a list per component (None for none): the value of every
+                pair i != x that the component does not store is U[i] @ V[x] (both (n, r);
+                symmetrized), e.g. `falconer.rdr_ibd_grm.AssembledR.low_rank`; solved exactly
+                without materializing those pairs (module notes).  Pair sets None or focal
     names       names of the components (grm_names is an alias, as in he.fit)
     diag        a pair table's self-value, for var_e: a number, (n,), a list per component or
                 {name: value}; a matrix uses its own diagonal
@@ -536,6 +561,19 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=N
         raise ValueError('there are <10 individuals in analysis.')
     newidx = np.full(n_all, -1, dtype=np.int64)
     newidx[used] = np.arange(n)
+    lr = _low_rank_arg(low_rank, comps, n_all)
+    has_lr = any(v is not None for v in lr.values())
+    if has_lr and mode not in ('all', 'focal'):
+        raise ValueError("low_rank needs pairs=None or a focal mask (the unlisted pairs are in the set)")
+    lr = {nm: (None if v is None else (v[0][used], v[1][used])) for nm, v in lr.items()}
+    ex_keys = None
+    if exclude_pairs is not None:
+        ei_, ex_ = (np.asarray(v).astype(np.int64).reshape(-1) for v in exclude_pairs)
+        if ei_.shape != ex_.shape:
+            raise ValueError('exclude_pairs=(i, x) needs two arrays of the same length')
+        a, b = newidx[ei_], newidx[ex_]
+        keep = (a >= 0) & (b >= 0) & (a != b)
+        ex_keys = np.unique(np.minimum(a, b)[keep] * n + np.maximum(a, b)[keep])
 
     # stored pairs of every component, merged
     rows_l, cols_l, vals_l, comp_l = [], [], [], []
@@ -561,9 +599,19 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=N
     keys = a_ * n + b_
     ukeys, inv = np.unique(keys, return_inverse=True)
     V = np.zeros((len(ukeys), K))
-    np.add.at(V, (inv, np.concatenate(comp_l)), np.concatenate(vals_l))
+    inv = inv.reshape(-1)
+    comp_all = np.concatenate(comp_l)
+    np.add.at(V, (inv, comp_all), np.concatenate(vals_l))
     pr, pc = ukeys // n, ukeys % n
     n_stored_all = len(ukeys)
+    if has_lr:
+        # the sparse part holds (stored value - low-rank value) on the pairs a component stores,
+        # so that sparse part + low-rank part is the component on every pair (module notes)
+        stored = np.zeros((len(ukeys), K), dtype=bool)
+        stored[inv, comp_all] = True
+        for k, nm in enumerate(comps):
+            if lr[nm] is not None:
+                V[:, k] -= np.where(stored[:, k], _rowdot(lr[nm][0][pr], lr[nm][1][pc]), 0.0)
 
     # restrict to the set
     if mode == 'focal':
@@ -588,6 +636,8 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=N
     if lab_code is not None:
         lc = lab_code[used]
         in_set &= lc[pr] != lc[pc]
+    if ex_keys is not None and len(ex_keys):
+        in_set &= ~np.isin(ukeys, ex_keys)
     Vt, ti, tj = V[in_set], pr[in_set], pc[in_set]
     gfoc = None if mode != 'focal' else ~focal[used]
     if mode == 'all':
@@ -626,17 +676,33 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=N
         say('no diagonal for %s: taken as 0 (var_e then holds their self terms; pass diag=)' % ', '.join(nodiag))
     same_m = block[prm] == block[pcm]
     same_t = block[ti] == block[tj]
+    if has_lr:
+        dvec = [d - (0.0 if lr[nm] is None else _rowdot(lr[nm][0], lr[nm][1]))
+                for d, nm in zip(dvec, comps)]
     Kmod = [_sym(n, prm, pcm, Vmodel[:, k]) + sp.diags(dvec[k]) for k in range(K)]
     Kw = [_sym(n, prm[same_m], pcm[same_m], Vmodel[same_m, k]) + sp.diags(dvec[k]) for k in range(K)]
-    At = [_sym(n, ti, tj, Vt[:, k]) for k in range(K)]
-    Aw = [_sym(n, ti[same_t], tj[same_t], Vt[same_t, k]) for k in range(K)]
+    if not has_lr:
+        At = [_sym(n, ti, tj, Vt[:, k]) for k in range(K)]
+        Aw = [_sym(n, ti[same_t], tj[same_t], Vt[same_t, k]) for k in range(K)]
     if mode in ('all', 'focal'):
         n_pairs = _set_count(gfoc, lab_code[used] if lab_code is not None else None)
+        if ex_keys is not None and len(ex_keys):
+            ea, eb = ex_keys // n, ex_keys % n
+            cnt = ~(gfoc[ea] & gfoc[eb])
+            if lab_code is not None:
+                cnt &= lab_code[used][ea] != lab_code[used][eb]
+            n_pairs -= int(cnt.sum())
     else:
         n_pairs = len(Vt)
-    if not np.any(Vt != 0):
+    if not has_lr and not np.any(Vt != 0):
         raise ValueError('no pair of the set has a nonzero regressor')
-    M, q, DM, Dq = _moments(At, Aw, Kmod, Kw, Qm, r, block, B)
+    if has_lr:
+        Kmod, At = _low_rank_operators(n, comps, lr, Kmod, Kw, Vt, ti, tj, same_t, gfoc,
+                                       lab_code[used] if lab_code is not None else None, ex_keys,
+                                       block)
+        M, q, DM, Dq = _moments_lr(At, Kmod, Qm, r, block, B)
+    else:
+        M, q, DM, Dq = _moments(At, Aw, Kmod, Kw, Qm, r, block, B)
     try:
         theta = np.linalg.solve(M, q)
     except np.linalg.LinAlgError:
@@ -678,7 +744,8 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=N
         n_blocks=int(B), block_method=bmethod, loo=loo, jackknife=loo[:, sel], se_probes=probes, se_seed=sseed,
         M=M, q=q, block=block, individuals=used, messages=msgs,
         diagnostics=dict(condition=float(np.linalg.cond(M)), n_covariates=int(c_cols),
-                         n_stored_any=int(n_stored_all), mean_diag=[float(np.mean(d)) for d in dvec]))
+                         n_stored_any=int(n_stored_all), mean_diag=[float(np.mean(d)) for d in dvec],
+                         low_rank=[nm for nm in comps if lr[nm] is not None]))
     say('Haseman-Elston over pairs (%s): n = %d, %d pairs (%d with a stored regressor), standard errors: %s'
         % (mode, n, n_pairs, len(Vt), 'jackknife over %d blocks (%s)' % (B, bmethod) if se == 'jackknife'
            else ('exact sandwich' if not probes else 'sandwich from %d probes (seed %d)' % (probes, sseed))))
@@ -686,6 +753,193 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, names=N
         say('  %-24s %12.6g  (se %.4g)' % (e.name, e.estimate, e.se))
     res.timing = dict(total=time.time() - t_start)
     return res
+
+
+def _low_rank_arg(low_rank, comps, n):
+    """{name: (P, Q) or None}: P Q' the symmetrized low-rank part U V' (P = [U, V],
+    Q = [V, U] / 2); None for an absent or all-zero part."""
+    out = {nm: None for nm in comps}
+    if low_rank is None:
+        return out
+    if isinstance(low_rank, dict):
+        items = list(low_rank.items())
+    else:
+        if len(low_rank) != len(comps):
+            raise ValueError('low_rank as a list needs one entry per regressor (%d)' % len(comps))
+        items = list(zip(comps, low_rank))
+    for nm, v in items:
+        nm = str(nm)
+        if nm not in out:
+            raise ValueError('low_rank names an unknown regressor %r' % nm)
+        if v is None:
+            continue
+        U, W = (np.asarray(a, dtype=np.float64) for a in v)
+        U = U[:, None] if U.ndim == 1 else U
+        W = W[:, None] if W.ndim == 1 else W
+        if U.shape != W.shape or U.shape[0] != n:
+            raise ValueError('low_rank[%s]: U and V must both be (%d, r)' % (nm, n))
+        if not (np.all(np.isfinite(U)) and np.all(np.isfinite(W))):
+            raise ValueError('low_rank[%s] must be finite' % nm)
+        if not (np.any(U != 0) and np.any(W != 0)):
+            continue
+        out[nm] = (np.hstack([U, W]), 0.5 * np.hstack([W, U]))
+    return out
+
+
+class _SLR(object):
+    """A symmetric (n, n) matrix as sparse + X Y' (low rank), with its within-block sparse part:
+    the products `fit_pairs` needs without forming the dense matrix."""
+
+    def __init__(self, sp_, spw, X, Y):
+        self.sp, self.spw, self.X, self.Y = sp_, spw, X, Y
+
+    def __matmul__(self, Z):
+        Z = np.asarray(Z, dtype=np.float64)
+        out = np.asarray(self.sp @ Z)
+        if self.X.shape[1]:
+            out = out + self.X @ (self.Y.T @ Z)
+        return out
+
+    def within(self, Z, block, B):
+        """The matrix restricted to pairs in one jackknife block (diagonal included) times Z."""
+        Z = np.asarray(Z, dtype=np.float64)
+        out = np.asarray(self.spw @ Z, dtype=np.float64).copy()
+        Z2 = Z[:, None] if Z.ndim == 1 else Z
+        o2 = out[:, None] if out.ndim == 1 else out
+        for m in range(Z2.shape[1]):
+            for s_ in range(self.X.shape[1]):
+                G = np.bincount(block, weights=self.Y[:, s_] * Z2[:, m], minlength=B)
+                o2[:, m] += self.X[:, s_] * G[block]
+        return out
+
+    def diagonal(self):
+        return np.asarray(self.sp.diagonal()).reshape(-1) + _rowdot(self.X, self.Y)
+
+
+def _low_rank_operators(n, comps, lr, Kmod, Kw, Vt, ti, tj, same_t, gfoc, lab, ex_keys, block):
+    """Model and test matrices as `_SLR` (module notes).  Model k: the sparse part (stored
+    minus low-rank values, diagonal corrected) + P_k Q_k'.  Test a: the set's pairs of the same
+    matrix with zero diagonal; for a focal set, P Q' - (g P)(g Q)' (g: not focal) covers the
+    pairs with a focal member, and the excluded pairs among them (within a label,
+    exclude_pairs) are cancelled in the sparse part."""
+    sp = _sparse()
+    K = len(comps)
+    g = gfoc.astype(np.float64)
+    # excluded pairs with a focal member, where a low-rank value would otherwise enter
+    ek = [np.zeros(0, dtype=np.int64)]
+    if lab is not None:
+        order = np.argsort(lab, kind='stable')
+        ls = lab[order]
+        starts = np.flatnonzero(np.r_[True, ls[1:] != ls[:-1]])
+        ends = np.r_[starts[1:], len(ls)]
+        size = ends - starts
+        tot = float(np.sum(size * (size - 1) / 2.0))
+        if tot > 5e7:
+            raise ValueError('exclude_within with low_rank: %.3g pairs within labels is too many to '
+                             'cancel (use exclude_pairs or smaller labels)' % tot)
+        for a_, b_ in zip(starts[size > 1], ends[size > 1]):
+            m = np.sort(order[a_:b_])
+            r_, c_ = np.triu_indices(len(m), 1)
+            ek.append(m[r_] * n + m[c_])
+    if ex_keys is not None:
+        ek.append(ex_keys)
+    ek = np.unique(np.concatenate(ek))
+    ei, ej = ek // n, ek % n
+    keep = ~(gfoc[ei] & gfoc[ej])
+    ei, ej = ei[keep], ej[keep]
+    same_e = block[ei] == block[ej]
+    Km, At = [], []
+    for k, nm in enumerate(comps):
+        if lr[nm] is None:
+            P = Q = np.zeros((n, 0))
+            Xa = Ya = P
+            le = np.zeros(len(ei))
+            dcor = np.zeros(n)
+        else:
+            P, Q = lr[nm]
+            Xa, Ya = np.hstack([P, g[:, None] * P]), np.hstack([Q, -g[:, None] * Q])
+            le = _rowdot(P[ei], Q[ej])
+            dcor = (1.0 - g) * _rowdot(P, Q)
+        Km.append(_SLR(Kmod[k], Kw[k], P, Q))
+        r_, c_ = np.r_[ti, ei], np.r_[tj, ej]
+        v_ = np.r_[Vt[:, k], -le]
+        sw = np.r_[same_t, same_e]
+        A = _sym(n, r_, c_, v_) - sp.diags(dcor)
+        Aw_ = _sym(n, r_[sw], c_[sw], v_[sw]) - sp.diags(dcor)
+        At.append(_SLR(A.tocsr(), Aw_.tocsr(), Xa, Ya))
+    return Km, At
+
+
+def _rowkron(A, B):
+    return (A[:, :, None] * B[:, None, :]).reshape(A.shape[0], -1)
+
+
+def _moments_lr(At, Kmod, U, r, block, B):
+    """`_moments` for sparse + low-rank matrices (`_SLR`): the same equations and per-block
+    deletions.  With PAP = A_sp + X Y' (X = [X_A, -U, -W, U S], Y = [Y_A, W, U, U]) the row
+    sums of (PAP) o K are sums of: A_sp o K_sp (sparse); rowdot(X_K, A_sp Y_K) and
+    rowdot(X, K_sp Y) (sparse times low rank); and (X (x) X_K)(Y (x) Y_K)' summed over j (row-wise
+    Kronecker products); within a block the same with the within-block sparse parts and
+    per-block sums of the right factors."""
+    K = len(At)
+    n = len(r)
+    nA = K + 1
+
+    def per_block(rho, rho_w):
+        return np.bincount(block, weights=2.0 * rho - rho_w, minlength=B)
+
+    def bsum(Z):
+        G = np.zeros((B, Z.shape[1]))
+        for s_ in range(Z.shape[1]):
+            G[:, s_] = np.bincount(block, weights=Z[:, s_], minlength=B)
+        return G
+
+    M = np.zeros((nA, nA))
+    q = np.zeros(nA)
+    DM = np.zeros((B, nA, nA))
+    Dq = np.zeros((B, nA))
+    KU = [Kk @ U for Kk in Kmod]
+    KwU = [Kk.within(U, block, B) for Kk in Kmod]
+    for a in range(K):
+        A = At[a]
+        W = A @ U
+        S = U.T @ W
+        X = np.hstack([A.X, -U, -W, U @ S])
+        Y = np.hstack([A.Y, W, U, U])
+        Ar, Awr = A @ r, A.within(r, block, B)
+        q[a] = float(r @ Ar)
+        Dq[:, a] = per_block(r * Ar, r * Awr)
+        for k in range(K):
+            Kk = Kmod[k]
+            rho = np.asarray(A.sp.multiply(Kk.sp).sum(axis=1)).reshape(-1)
+            rho_w = np.asarray(A.sp.multiply(Kk.spw).sum(axis=1)).reshape(-1)
+            if Kk.X.shape[1]:
+                rho += _rowdot(Kk.X, np.asarray(A.sp @ Kk.Y))
+                rho_w += _rowdot(Kk.X, np.asarray(A.spw @ Kk.Y))
+            if X.shape[1]:
+                rho += _rowdot(X, np.asarray(Kk.sp @ Y))
+                rho_w += _rowdot(X, np.asarray(Kk.spw @ Y))
+            if X.shape[1] and Kk.X.shape[1]:
+                Z1, Z2 = _rowkron(X, Kk.X), _rowkron(Y, Kk.Y)
+                rho += Z1 @ Z2.sum(axis=0)
+                rho_w += _rowdot(Z1, bsum(Z2)[block])
+            M[a, k] = float(rho.sum())
+            DM[:, a, k] = per_block(rho, rho_w)
+        d = np.asarray(A.sp.diagonal()).reshape(-1) + _rowdot(X, Y)    # (P A P)_ii
+        M[a, K] = float(d.sum())
+        DM[:, a, K] = np.bincount(block, weights=d, minlength=B)
+    for k in range(K):                                       # the total-variance equation (A = I)
+        dk = Kmod[k].diagonal()
+        rho = dk - _rowdot(U, KU[k])
+        rho_w = dk - _rowdot(U, KwU[k])
+        M[K, k] = float(rho.sum())
+        DM[:, K, k] = per_block(rho, rho_w)
+    pd = 1.0 - _rowdot(U, U)
+    M[K, K] = float(pd.sum())
+    DM[:, K, K] = np.bincount(block, weights=pd, minlength=B)
+    q[K] = float(r @ r)
+    Dq[:, K] = np.bincount(block, weights=r * r, minlength=B)
+    return M, q, DM, Dq
 
 
 def _set_count(g, lab):

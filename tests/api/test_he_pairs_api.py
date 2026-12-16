@@ -175,3 +175,55 @@ def test_blocks_line_up_with_sibreg():
     y = rng.normal(size=n)
     res = he.fit_pairs([K], y, groups=fam, n_blocks=30, se='jackknife')
     np.testing.assert_array_equal(res.block, assign_blocks(fam, n_blocks=30, method='hash'))
+
+
+def _low_rank_case(seed=3, n=80):
+    """Sparse components, low-rank values on every unstored pair, and the dense full matrices."""
+    rng = np.random.default_rng(seed)
+    mask = np.triu(rng.random((n, n)) < 0.15, 1)
+    sparse, lrs, full = [], [], []
+    for k in range(3):
+        v = np.where(mask, rng.normal(0.1, 0.05, (n, n)), 0.0)
+        S = v + v.T
+        np.fill_diagonal(S, 1.0)
+        U, V = (rng.normal(0, 0.05, (n, 2)), rng.normal(0, 0.05, (n, 2))) if k else \
+            (np.zeros((n, 1)), np.zeros((n, 1)))
+        F = np.where(mask | mask.T, S, 0.5 * (U @ V.T + V @ U.T))
+        np.fill_diagonal(F, 1.0)
+        sparse.append(sp.csr_matrix(S))
+        lrs.append((U, V))
+        full.append(F)
+    return dict(n=n, sparse=sparse, lrs=lrs, full=full, y=rng.normal(size=n),
+                X=rng.normal(size=(n, 2)), fam=rng.integers(0, 25, n), focal=rng.random(n) < 0.4)
+
+
+@pytest.mark.parametrize('kw', ['all', 'focal', 'within', 'focal_within', 'focal_pairs'])
+def test_low_rank_equals_dense(kw):
+    """Sparse components plus low-rank parts give the dense fit of the full matrices: estimates,
+    every delete-one-block value and the exact sandwich."""
+    d = _low_rank_case()
+    opts = {'all': {}, 'focal': dict(pairs=d['focal']), 'within': dict(exclude_within=d['fam']),
+            'focal_within': dict(pairs=d['focal'], exclude_within=d['fam']),
+            'focal_pairs': dict(pairs=d['focal'], groups=d['fam'],
+                                exclude_pairs=(np.array([0, 3, 5, 7]), np.array([1, 9, 6, 70])))}[kw]
+    a = he.fit_pairs(d['full'], d['y'], d['X'], se='sandwich', n_probes=0, **opts)
+    b = he.fit_pairs(d['sparse'], d['y'], d['X'], se='sandwich', n_probes=0, low_rank=d['lrs'],
+                     **opts)
+    assert a.n_pairs == b.n_pairs
+    assert np.allclose(a.estimates, b.estimates, rtol=1e-10, atol=1e-12)
+    assert np.allclose(a.loo, b.loo, rtol=1e-10, atol=1e-12)
+    assert np.allclose(a.cov_sandwich, b.cov_sandwich, rtol=1e-9, atol=1e-14)
+    # probes: the same estimator, the sandwich from probes through the low-rank operators
+    c = he.fit_pairs(d['sparse'], d['y'], d['X'], n_probes=50, low_rank=d['lrs'], **opts)
+    assert np.allclose(c.estimates, b.estimates) and np.all(np.isfinite(c.var_se))
+
+
+def test_zero_low_rank_changes_nothing():
+    d = _low_rank_case()
+    z = [(np.zeros((d['n'], 1)), np.zeros((d['n'], 1)))] * 3
+    a = he.fit_pairs(d['sparse'], d['y'], d['X'], pairs=d['focal'])
+    b = he.fit_pairs(d['sparse'], d['y'], d['X'], pairs=d['focal'], low_rank=z)
+    assert np.array_equal(a.estimates, b.estimates) and np.array_equal(a.loo, b.loo)
+    assert np.array_equal(a.cov_sandwich, b.cov_sandwich)
+    with pytest.raises(ValueError):
+        he.fit_pairs(d['sparse'], d['y'], d['X'], pairs='listed', low_rank=d['lrs'])

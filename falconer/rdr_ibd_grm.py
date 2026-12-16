@@ -1391,6 +1391,16 @@ class AssembledR:
     low_rank: dict = None
     filled: np.ndarray = None
 
+    def rdr_inputs(self):
+        """([R_oo, R_pp, R_op], low_rank list in that order): the arguments of
+        `falconer.rdr.fit(mats, y, method='he', low_rank=lr, pairs=focal)` (sparse output; the
+        low-rank parts are the values of the pairs without IBD, which `he_pairs.fit_pairs`
+        solves exactly)."""
+        order = ('R_oo', 'R_pp', 'R_op')
+        mats = [getattr(self, k) for k in order]
+        lr = [None if self.low_rank is None else self.low_rank.get(k) for k in order]
+        return mats, lr
+
 
 def assemble(ps, *, fill='calibrated', calibration=None, focal=None, output='sparse', k0=None):
     """R_oo, R_op, R_pp from the pass (module notes): an `AssembledR`.

@@ -175,6 +175,7 @@ def test_rdr_fit_extra_components(sim):
         out[method] = r
     rs = rdr.fit([sp.csr_matrix(K) for K in Ks], y, method='he', grm_names=names, nondirect=(1, 2))
     assert isinstance(rs.fit, he.HEPairsResult)
-    assert np.all(np.abs(rs.var[:4] - out['he'].var[:4]) < 0.05 * (1 + np.abs(out['he'].var[:4])))
+    # the same equations (he.fit stores the matrices in single precision; nearly collinear here)
+    assert np.all(np.abs(rs.var - out['he'].var) < 0.01 * out['he'].var_se)
     with pytest.raises(ValueError, match="method='he'"):
         rdr.fit([sp.csr_matrix(K) for K in Ks], y, method='reml')

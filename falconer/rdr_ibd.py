@@ -33,7 +33,8 @@ v_p = 4 theta_UU (`theta_from_v`, `v_from_theta`).  With per-allele direct and p
 effects beta, gamma and c = M p (1 - p): v_o = 2 c beta^2, v_op = 4 c beta gamma,
 v_p = 4 c gamma^2, so theta_TT = c (beta + gamma)^2, theta_x = c gamma (beta + gamma),
 theta_UU = c gamma^2.  Young's centered matrices are the classes centered by 4 K0 and scaled
-by 1 / (1 - K0); the intercept of the pair regression absorbs the centering, and `k0=`
+by 1 / (1 - K0); the fits keep the projection on the covariates (with their intercept)
+exactly, which absorbs a covariance shift common to all pairs and so the centering, and `k0=`
 applies the scale (estimates times 1 - K0).
 
 The pair table
@@ -59,15 +60,16 @@ for a singleton), and `sibship` (n,), the full-sibling group (the same two paren
 
 Estimator 1: free coefficients on the observed classes (`fit_classes`)
 -------------------------------------------------------------------
-`falconer.he.fit_pairs` regresses y_i y_x on the class columns (default D_TT, D_UT, D_TU,
-D_UU) with free coefficients b and an intercept, plus any extra components (by default a
+`falconer.he.fit_pairs` fits the class columns (default D_TT, D_UT, D_TU, D_UU) with free
+coefficients b (Haseman-Elston moment equations, as `falconer.he.fit`), plus any extra
+components (by default a
 full-sibling indicator, which carries shared sibling environment), over the pairs with at
 least one focal member (coverage >= min_coverage, D-0190 (2); default 0.5).  The unobserved
 parts of the classes are not regressors: they enter through a supplied **calibration**, the
 linear prediction of the true class sums S = (D_TT, D_UT + D_TU, D_UU) from the observed
-columns, E[S_k | observed] = a_k + sum_c L[c, k] column_c, so that b = L theta (the a_k go
-into the intercept).  theta is the generalized least-squares solution
-theta = (L' S_b^-1 L)^-1 L' S_b^-1 b, S_b the covariance of b (combine='gls'), or ordinary
+columns, E[S_k | observed] = a_k + sum_c L[c, k] column_c, so that b = L theta (the a_k, a
+covariance common to all pairs, are absorbed by the projection on the intercept).  theta is
+the generalized least-squares solution theta = (L' S_b^-1 L)^-1 L' S_b^-1 b, S_b the covariance of b (combine='gls'), or ordinary
 least squares (combine='ols'); with three columns it is L^-1 b either way.  The weights are
 held fixed in the jackknife.  The default L (no calibration given) is the identity map of
 fully observed classes (D_TT -> theta_TT, D_UT and D_TU -> theta_x, D_UU -> theta_UU), right
@@ -79,8 +81,10 @@ one row of L each).  `calibration_loo` (B, C, 3) gives the calibration's delete-
 values on the same blocks, and its uncertainty is then propagated (jackknife).  The
 overidentification statistic (b - L theta)' S_b^-1 (b - L theta) ~ chi2(C - 3) tests the map.
 
-var_e = var_y - (v_o + v_op + v_p) - sum_e v_e mean(diag_e) - intercept (unit diagonal of
-the three RDR components; extra components use their own diagonal).
+var_e = var_e(fit) + sum_c b_c mean(diag_c) - (v_o + v_op + v_p): the modeled self-variance
+not taken by v_o, v_op, v_p and the extras (diag_c the self-values of the class columns,
+`diag=`, default D_TT 2, D_UT 0, D_TU 0, D_UU 2; with the identity calibration it is the fit's
+own error variance).
 
 Estimator 2: the Mendelian contrast (`fit_contrast`)
 ----------------------------------------------------
@@ -128,7 +132,9 @@ Caveats
   order of the share of segments that cross a boundary).  Not corrected; measure it in the
   popstatgensim validation (step 4).  The simulations in tests/api treat loci as unlinked.
 * The jackknife of a pair statistic tends to overstate the SE where pair-level noise
-  dominates; the Gaussian sandwich does not (see falconer.he_pairs).
+  dominates; the Gaussian sandwich does not (see falconer.he_pairs) when the covariance model
+  is right.  The contrast fit models only the contrast, so its sandwich is not calibrated
+  (it understates the SE); fit_contrast uses the jackknife by default.
 """
 import time
 from dataclasses import dataclass, field
@@ -222,7 +228,6 @@ class ClassFitResult(Result):
         var[o|op|p]             v_o, v_op, v_p (x (1 - k0))
         var[<extra>]            each extra component (sibling, household, ...)
         var_e                   error variance (see the module docstring)
-        intercept               the pair regression's intercept
     """
     columns: list
     extra: list
@@ -240,8 +245,6 @@ class ClassFitResult(Result):
     extra_se: np.ndarray
     var_e: float
     var_e_se: float
-    intercept: float
-    intercept_se: float
     calibration: np.ndarray
     combine: str
     se_method: str
@@ -265,7 +268,6 @@ class ClassFitResult(Result):
         for e, nm in enumerate(self.extra):
             yield 'var', nm, (), self.extra_var[e], self.extra_se[e]
         yield 'var_e', None, (), self.var_e, self.var_e_se
-        yield 'intercept', None, (), self.intercept, self.intercept_se
 
 
 def _class_regressors(table, columns, n):
@@ -298,8 +300,7 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
                   for the four default columns, fully covered pairs)
     calibration_loo   (B, len(columns), 3) delete-one-block values of L (same blocks), or None
     extra         {name: (n, n) matrix} extra components (sibling, household, mate pair)
-    diag          self-values of the class columns, for var_e (default D_TT 2, D_UT 0,
-                  D_TU 0, D_UU 2)
+    diag          self-values of the class columns (default D_TT 2, D_UT 0, D_TU 0, D_UU 2)
     k0            mean kinship of the analysis pairs: estimates of theta and v times (1 - k0)
     combine       'gls' (default) or 'ols'
     exclude_within  (n,) labels: pairs within a label are left out (e.g. the sibships, whose
@@ -355,8 +356,8 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
                     n_probes=n_probes, seed=seed, add_intercept=add_intercept, covariate_names=covariate_names,
                     log=log)
     E = len(enames)
-    est, cov = res.estimates, res.estimates_cov          # [b0, cols (C), extras (E), var_y, var_e]
-    ib = np.arange(1, 1 + C)
+    est, cov = res.estimates, res.estimates_cov          # [cols (C), extras (E), var_e, var_y]
+    ib = np.arange(C)
     Sb = cov[np.ix_(ib, ib)]
     if combine == 'gls':
         Wt = np.linalg.pinv(Sb)
@@ -374,19 +375,17 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
         over = float(resid @ np.linalg.pinv(Sb) @ resid)
         from scipy.stats import chi2
         pval = float(chi2.sf(over, df))
-    # the linear map of the fit's estimates to [theta, v, extras, var_e, intercept]
+    # the linear map of the fit's estimates to [theta, v, extras, var_e]
     nest = len(est)
-    J = np.zeros((3 + 3 + E + 2, nest))
+    J = np.zeros((3 + 3 + E + 1, nest))
     J[0:3, ib] = scale * H
     J[3:6] = THETA_TO_V @ J[0:3]
     for e in range(E):
-        J[6 + e, 1 + C + e] = 1.0
-    dbar = np.array(res.diagnostics['mean_diag'][C:], dtype=np.float64)
+        J[6 + e, C + e] = 1.0
+    dcol = np.array(res.diagnostics['mean_diag'][:C], dtype=np.float64)
     J[6 + E] = -J[3:6].sum(axis=0)                      # - (v_o + v_op + v_p)
-    J[6 + E, 1 + C:1 + C + E] -= dbar
-    J[6 + E, 1 + C + E] += 1.0                           # + var_y
-    J[6 + E, 0] -= 1.0                                   # - intercept
-    J[7 + E, 0] = 1.0
+    J[6 + E, ib] += dcol                                 # + the class columns' self-variance
+    J[6 + E, C + E] += 1.0                               # + the fit's var_e
     out = J @ est
     loo = res.loo @ J.T                                 # (B, ...) with H fixed
     if Lloo is not None:
@@ -397,8 +396,7 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
             th = scale * (Hb @ res.loo[bk, ib])
             loo[bk, 0:3] = th
             loo[bk, 3:6] = THETA_TO_V @ th
-            ext = res.loo[bk, 1 + C:1 + C + E]
-            loo[bk, 6 + E] = res.loo[bk, 1 + C + E] - loo[bk, 3:6].sum() - dbar @ ext - res.loo[bk, 0]
+            loo[bk, 6 + E] = res.loo[bk, C + E] + dcol @ res.loo[bk, ib] - loo[bk, 3:6].sum()
     B = res.n_blocks
     with np.errstate(invalid='ignore'):
         Dl = loo - loo.mean(axis=0)
@@ -410,7 +408,7 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
         columns=columns, extra=enames, n=res.n, n_pairs=res.n_pairs, coef=b, coef_se=csd,
         theta=out[0:3], theta_se=sd[0:3], theta_cov=cov_out[0:3, 0:3], v=out[3:6], v_se=sd[3:6],
         v_cov=cov_out[3:6, 3:6], extra_var=out[6:6 + E], extra_se=sd[6:6 + E], var_e=float(out[6 + E]),
-        var_e_se=float(sd[6 + E]), intercept=float(out[7 + E]), intercept_se=float(sd[7 + E]), calibration=L,
+        var_e_se=float(sd[6 + E]), calibration=L,
         combine=combine, se_method=se, k0=float(k0), overid_stat=over, overid_df=int(max(df, 0)), overid_p=pval,
         loo_theta=loo[:, 0:3], loo_v=loo[:, 3:6], fit=res, messages=list(res.messages),
         diagnostics=dict(res.diagnostics, n_blocks=int(B)))
@@ -427,7 +425,6 @@ class ContrastResult(Result):
         contrast                2 v_o + v_op = 4 slope
         var[o]                  v_o from sibling regression
         var[op]                 v_op = 4 slope - 2 v_o
-        intercept               the pair regression's intercept
     """
     n: int
     n_pairs: int
@@ -441,8 +438,6 @@ class ContrastResult(Result):
     v_op: float
     v_op_se: float
     corr_slope_vo: float
-    intercept: float
-    intercept_se: float
     sib_regression: str
     se_method: str
     k0: float = 0.0
@@ -460,7 +455,6 @@ class ContrastResult(Result):
         yield 'contrast', None, (), self.contrast, self.contrast_se
         yield 'var', 'o', (), self.v_o, self.v_o_se
         yield 'var', 'op', (), self.v_op, self.v_op_se
-        yield 'intercept', None, (), self.intercept, self.intercept_se
 
 
 def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, min_coverage=0.5, focal=None, k0=0.0,
@@ -511,8 +505,8 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, min_covera
                     covariate_names=covariate_names, log=log)
     B = res.n_blocks
     scale = 1.0 - float(k0)
-    slope = scale * float(res.estimates[1])
-    loo_s = scale * res.loo[:, 1]
+    slope = scale * float(res.estimates[0])
+    loo_s = scale * res.loo[:, 0]
     # sibling regression on the residuals, the same blocks
     r = _residuals(y, X, add_intercept)
     scode, _ = _labels_codes(sib, n, 'sibship')
@@ -537,7 +531,7 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, min_covera
         var_s = jvar(loo_s)
         var_vop = jvar(loo_vop)
     else:
-        var_s = scale ** 2 * float(res.estimates_cov[1, 1])
+        var_s = scale ** 2 * float(res.estimates_cov[0, 0])
         var_vop = 16.0 * var_s + 4.0 * var_vo - 16.0 * cov_s_vo
     s_se = float(np.sqrt(max(var_s, 0.0)))
     with np.errstate(invalid='ignore', divide='ignore'):
@@ -546,7 +540,7 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, min_covera
         n=res.n, n_pairs=res.n_pairs, n_sib_pairs=int(sres.n_pairs[0]), slope=slope, slope_se=s_se,
         contrast=4.0 * slope, contrast_se=4.0 * s_se, v_o=v_o, v_o_se=float(np.sqrt(max(var_vo, 0.0))),
         v_op=float(v_op), v_op_se=float(np.sqrt(max(var_vop, 0.0))), corr_slope_vo=float(corr),
-        intercept=float(res.intercept), intercept_se=float(res.intercept_se), sib_regression=sib_regression,
+        sib_regression=sib_regression,
         se_method=se, k0=float(k0), n_blocks=int(B), loo_slope=loo_s, loo_v_o=loo_vo, loo_v_op=loo_vop,
         fit=res, sib=sres, messages=list(res.messages) + list(sres.messages),
         diagnostics=dict(res.diagnostics, n_sides_i=int(side_i.sum()), n_table_rows=int(len(i))))
@@ -622,7 +616,7 @@ def _filled_vp(filled, v_p):
     if v_p not in fit.components:
         raise ValueError('the filled fit has no component %r (components %s)' % (v_p, fit.components))
     k = fit.components.index(v_p)
-    return float(fit.estimates[1 + k]), np.asarray(fit.loo[:, 1 + k]), fit, rows
+    return float(fit.estimates[k]), np.asarray(fit.loo[:, k]), fit, rows
 
 
 def direct_population_correlation(contrast, filled, *, v_p='p'):

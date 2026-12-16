@@ -769,7 +769,7 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
                 `group_matrix`; name them with grm_names and keep them out of the non-direct
                 total with nondirect=(1, 2)); or scipy.sparse matrices (or a
                 he_pairs.SparseGRMs), e.g. RDR-IBD's, fitted with method='he' by
-                `falconer.he.fit_pairs` (cross-product HE over all pairs with an intercept;
+                `falconer.he.fit_pairs` (he.fit's moment equations on sparse matrices;
                 fit_kw: se ('sandwich' or 'jackknife'), groups, blocks, n_blocks, n_probes, seed;
                 see he_pairs); or an RDROperators (falconer.rdr.operators: the same matrices as
                 genotype operators), fitted by randomized Haseman-Elston with method='he' (see

@@ -778,8 +778,9 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
                 or scipy.sparse matrices (or a
                 he_pairs.SparseGRMs), e.g. RDR-IBD's, fitted with method='he' by
                 `falconer.he.fit_pairs` (he.fit's moment equations on sparse matrices;
-                fit_kw: se ('sandwich' or 'jackknife'), groups, blocks, n_blocks, n_probes, seed;
-                see he_pairs); or an RDROperators (falconer.rdr.operators: the same matrices as
+                fit_kw: se ('sandwich' or 'jackknife'), groups, blocks, n_blocks, n_probes, seed,
+                pairs, exclude_pairs, low_rank (the value of unstored pairs, e.g.
+                `rdr_ibd_grm.AssembledR.rdr_inputs()`); see he_pairs); or an RDROperators (falconer.rdr.operators: the same matrices as
                 genotype operators), fitted by randomized Haseman-Elston with method='he' (see
                 `fit_streaming`)
     y           (n,) phenotype, NaN = missing
@@ -915,6 +916,22 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
         if v_ is not None and not isinstance(v_, str) and np.ndim(v_) == 1 and len(v_) == n_all \
                 and len(used) < n_all:
             fit_kw[key_] = np.asarray(v_)[used]
+    if fit_kw.get('low_rank') is not None and len(used) < n_all:   # per-individual factors too
+        lr_ = fit_kw['low_rank']
+        newrow = np.full(n_all, -1, dtype=np.int64)
+        newrow[used] = np.arange(len(used))
+
+        def sub(v):
+            if v is None:
+                return None
+            out_ = tuple(np.asarray(f_)[used] for f_ in v[:2])
+            if len(v) == 3:                            # listed pairs: renumbered, dropped rows out
+                a_, b_ = (newrow[np.asarray(t_, dtype=np.int64)] for t_ in v[2])
+                k_ = (a_ >= 0) & (b_ >= 0)
+                out_ = out_ + ((a_[k_], b_[k_]),)
+            return out_
+        fit_kw['low_rank'] = ({k_: sub(v) for k_, v in lr_.items()} if isinstance(lr_, dict)
+                              else [sub(v) for v in lr_])
 
     from .he_pairs import SparseGRMs, _issparse
     sparse_in = isinstance(grms, SparseGRMs) or _issparse(grms) or \

@@ -111,7 +111,12 @@ that vanish for unrelated families: segments of i's parental haplotype with both
 haplotypes at one position (x's parent autozygous, or assortative mating), and relatives
 whose parents share both haplotypes (IBD2, e.g. cousins): there the slope is
 theta_TT - 2 theta_x + theta_UU.  So pairs within a family (`family=`, default the
-sibship; pass extended-family labels to drop cousins too) are left out.
+sibship; pass extended-family labels to drop cousins too) are left out.  With an RDR-IBD
+table (`falconer.rdr_ibd_grm.PairSums.table`), the pairs related inside a traced window
+(column `window` above `max_window`, default 0) are left out too, in both estimators: that
+drops cousins and the like without family labels, which in a closed population merge into one
+component.  A family labelling whose largest component holds more than 5% of the people is
+replaced by the sibships as jackknife units.
 
 **One side per pair.**  When both members are covered, the two contrasts C_i and C_x share
 the term in which both transmissions matter, and their average (or a joint fit) does not have
@@ -224,6 +229,32 @@ def _residuals(y, X, add_intercept):
     return r
 
 
+def _window_pairs(table, max_window):
+    """(i, x) of the table's pairs with a window share above max_window, or None (no `window`
+    column, or max_window None)."""
+    if max_window is None:
+        return None
+    w = _col(table, 'window', required=False)
+    if w is None:
+        return None
+    d = np.asarray(w, dtype=np.float64) > float(max_window)
+    return _col(table, 'i').astype(np.int64)[d], _col(table, 'x').astype(np.int64)[d]
+
+
+def _jackknife_units(family, sib, log=None):
+    """The family labels as jackknife units, or the sibships when one family holds more than
+    5% of the people (a giant component, as in a closed simulated population)."""
+    if family is None or sib is None:
+        return family
+    _, cnt = np.unique(np.asarray(family).astype(str), return_counts=True)
+    if cnt.size and cnt.max() > 0.05 * len(family):
+        if log is not None:
+            log('family labels: the largest holds %d of %d people; sibships are the jackknife units'
+                % (int(cnt.max()), len(family)))
+        return sib
+    return family
+
+
 def _focal(coverage, focal, min_coverage, n):
     if focal is not None:
         f = _person(focal, n, 'focal').astype(bool)
@@ -297,8 +328,8 @@ def _class_regressors(table, columns, n):
 
 def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None, sibship=None,
                 columns=CLASS_COLUMNS, calibration=None, calibration_loo=None, extra=None, diag=None,
-                k0=0.0, combine='ols', exclude_within=None, family=None, blocks=None, n_blocks=100, se='sandwich', n_probes=200,
-                seed=0, add_intercept=True, covariate_names=None, log=None):
+                k0=0.0, combine='ols', exclude_within=None, family=None, max_window=0.0, blocks=None, n_blocks=100,
+                se='sandwich', n_probes=200, seed=0, add_intercept=True, covariate_names=None, log=None):
     """Estimator 1 of design D-0190: free coefficients on the observed haplotype classes, mapped
     to (theta_TT, theta_x, theta_UU) and (v_o, v_op, v_p) through a calibration.  Returns a
     ClassFitResult (see the module docstring).
@@ -324,7 +355,13 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
                   them for v_o).  False: keep every pair and add the sibling indicator as the
                   extra component 'sib' (unless `extra` names one)
     family        (n,) jackknife units (default exclude_within's labels, else sibship); hash
-                  blocks (relreg.assign_blocks)
+                  blocks (relreg.assign_blocks).  A family component holding more than 5% of
+                  the people (a closed simulated population) gives few blocks: the sibships
+                  are used instead (as `rdr_ibd_grm.calibrate_fill`)
+    max_window    with a `window` column in the table (RDR-IBD's pair-level share of the genome
+                  read from a traced window's kinship, `rdr_ibd_grm.PairSums.table`): pairs
+                  with a window share above this are left out (default 0: every pair related
+                  inside a traced window, cousins included); None: keep them
     se            'sandwich' (default) or 'jackknife' (forced with calibration_loo)
     """
     from .he_pairs import fit_pairs, group_matrix
@@ -352,7 +389,7 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
             raise ValueError('calibration_loo must be (B, %d, 3)' % C)
         se = 'jackknife'
     sib = _person(sibship, n, 'sibship')
-    fam = _person(family, n, 'family')
+    fam = _jackknife_units(_person(family, n, 'family'), sib, log)
     keep_sibs = exclude_within is False
     if exclude_within is None or keep_sibs:
         exw = None if keep_sibs else sib
@@ -360,6 +397,7 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
         exw = _person(exclude_within, n, 'exclude_within')
     if fam is None:
         fam = exw if exw is not None else sib
+    exp = _window_pairs(table, max_window)
     f = _focal(coverage, focal, min_coverage, n)
     _, _, regs = _class_regressors(table, columns, n)
     extra = dict(extra or {})
@@ -373,7 +411,8 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     if diag is not None:
         dmap.update({str(k): v for k, v in dict(diag).items()})
     dg = {c: dmap.get(c) for c in columns}
-    res = fit_pairs(regs, y, X, pairs=f, exclude_within=exw, diag=dg, groups=fam, blocks=blocks, n_blocks=n_blocks, se=se,
+    res = fit_pairs(regs, y, X, pairs=f, exclude_within=exw, exclude_pairs=exp, diag=dg, groups=fam, blocks=blocks,
+                    n_blocks=n_blocks, se=se,
                     n_probes=n_probes, seed=seed, add_intercept=add_intercept, covariate_names=covariate_names,
                     log=log)
     E = len(enames)
@@ -478,7 +517,8 @@ class ContrastResult(Result):
         yield 'var', 'op', (), self.v_op, self.v_op_se
 
 
-def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, min_coverage=0.5, focal=None, k0=0.0,
+def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, max_window=0.0, min_coverage=0.5, focal=None,
+                 k0=0.0,
                  sib_regression='combined', n_blocks=100, se='jackknife', n_probes=200, seed=0,
                  add_intercept=True, covariate_names=None, min_sib_pairs=200, log=None):
     """Estimator 2 of design D-0190: the Mendelian contrast, slope of y_i y_x on C / 2 over pairs
@@ -494,7 +534,13 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, min_covera
                   v_o by sibling regression
     family        (n,) family labels (default sibship): pairs within a family are left out of
                   the contrast, and the families are the jackknife units of both fits (hash
-                  blocks, n_blocks), so their delete-one-block values line up
+                  blocks, n_blocks), so their delete-one-block values line up.  A family
+                  component holding more than 5% of the people gives few blocks: the sibships
+                  are used instead (as `rdr_ibd_grm.calibrate_fill`)
+    max_window    with a `window` column in the table (RDR-IBD's pair-level window share):
+                  pairs with a window share above this are left out of the contrast (default
+                  0: every pair related inside a traced window, cousins included, which is how
+                  RDR-IBD drops within-family pairs); None: keep them
     k0            mean kinship of the analysis pairs (the slope times 1 - k0)
     sib_regression  which sibling-regression estimate is v_o: 'combined' (default),
                   'cross_product', 'sq_diff' or 'sq_sum'
@@ -509,7 +555,9 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, min_covera
     n = len(y)
     cov_ = _person(coverage, n, 'coverage', np.float64)
     sib = _person(sibship, n, 'sibship')
-    fam = sib if family is None else _person(family, n, 'family')
+    fam = _jackknife_units(_person(family, n, 'family'), sib, log)
+    fam = sib if fam is None else fam
+    exp = _window_pairs(table, max_window)
     if sib_regression not in REGRESSIONS:
         raise ValueError('sib_regression must be one of %s' % (REGRESSIONS,))
     f = _focal(cov_, focal, min_coverage, n)
@@ -521,7 +569,8 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, min_covera
     side_i = cov_[i] >= cov_[x]
     c = np.where(side_i, ci, cx) / 2.0
     c = np.where(np.isfinite(c), c, 0.0)
-    res = fit_pairs({'contrast': (i, x, c)}, y, X, pairs=f, exclude_within=fam, groups=fam, blocks='hash',
+    res = fit_pairs({'contrast': (i, x, c)}, y, X, pairs=f, exclude_within=fam, exclude_pairs=exp, groups=fam,
+                    blocks='hash',
                     n_blocks=n_blocks, se=se, n_probes=n_probes, seed=seed, add_intercept=add_intercept,
                     covariate_names=covariate_names, log=log)
     B = res.n_blocks

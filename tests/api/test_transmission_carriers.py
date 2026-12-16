@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""falconer.fam_impute.transmission: the RDR-IBD readout of stage B, the carrier map and the
+within-window kinship (`_carriers`; design notes/fam_impute/rdr_ibd_design.md 2.1 to 2.4, 3).
+
+Simulated families of the prototype (`test_transmission_compile.proto`): a path of compiled
+states (true transmissions), its exact segments, stage B without pruning, then `read_ibd`.
+Checks:
+  * pointwise against the truth at the midpoint of every interval, wherever the data identify
+    the quantity: the designated carriers of each proband's transmitted alleles, and of her
+    untransmitted ones in sibships of two and three without a parent, with a genotyped father,
+    and with a half sibling (summed over the two parents when the couple's orientation is not
+    identified; per parent with the parent of origin known or a genotyped parent);
+  * the integrated within-window IBD of every identified group of units (genotyped members,
+    each proband's transmitted and untransmitted pairs, the latent parents together) equals
+    the truth's integral over the chain's intervals;
+  * where the data do not identify the truth (an aunt's or a cousin's share of the proband's
+    untransmitted alleles; the kinship between the latent parents of two mate pairs, design
+    2.4), the posterior is calibrated: its mean over replicates equals the truth's mean;
+  * the covered shares of the untransmitted alleles match the table of design section 3;
+  * the lumped chain (TM-2b) gives the same readout as the exact chain on identified
+    quantities; unlabeled people's caller indices are resolved from the window's segments where
+    they are determined and split otherwise; the lookup by (person, haplotype index,
+    chromosome, position) of `CarrierIndex`; the long table.
+Simulated data only.
+
+    python3 tests/api/test_transmission_carriers.py        (or: pytest tests/api)
+"""
+import importlib.util
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+import numpy as np  # noqa: E402
+
+from falconer.fam_impute.transmission import (read_ibd, read_carriers, CarrierIndex,  # noqa: E402
+                                              MatePair, ROLES)
+from falconer.fam_impute.transmission._maps import SexMaps, LabelModel  # noqa: E402
+from falconer.fam_impute.transmission._chain import ChainOptions  # noqa: E402
+from falconer.fam_impute.transmission._trace import trace_pedigree  # noqa: E402
+from falconer.ped_impute.segments import SegmentIndex  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location('tm2_tests_c',
+                                               os.path.join(HERE, 'test_transmission_chain.py'))
+tc = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(tc)
+
+TOL = 1e-8
+
+
+# ---- simulated families and their truth ---------------------------------------------------------
+
+class Sim:
+    """A prototype family through stage B, with its true transmissions."""
+
+    def __init__(self, kw, level='phased', L=150.0, seed=0, extra_targets=(), lumped=False,
+                 ratio=1.0):
+        phased = level != 'unphased'
+        P, tg = tc.proto(lab=phased, **kw)
+        self.P = P
+        n = len(P.mo)
+        cp = tc.compiled(P, list(tg) + list(extra_targets), phased)
+        fixed = {b: 1 for b in cp.label_bit.values()} if level == 'origin' else None
+        spec = tc.make_spec(cp, L=L, ratio=ratio, fixed=fixed)
+        sp = spec.sp
+        rng = np.random.default_rng(seed)
+        pts = tc.simulate_path(spec, L, rng)
+        gid = ['n%d' % v for v in range(n)]
+        self.gid = gid
+        self.ids = [gid[int(cp.nodes[v])] for v in cp.observed.tolist()]
+        seg = tc.segments_from_path(sp, self.ids, pts, L, phased=True)
+        self.segments = SegmentIndex(seg)
+        maps = SexMaps.uniform({'1': L}, ratio)
+        labels = LabelModel.preset(level, self.ids, switch_per_cm=0.0)
+        self.ct = trace_pedigree(cp, gid, self.segments, maps, labels,
+                                 opts=ChainOptions(prune=0.0),
+                                 lumped='always' if lumped else False)['1']
+        assert self.ct.status == 'ok', self.ct.reason
+        self.L = L
+        self.xs = np.array([p for p, _ in pts])
+        Pk = sp.pack_ints([s for _, s in pts])
+        self.F = sp.founder_ids(Pk)                    # (pieces, compiled, 2): maternal, paternal
+        self.H = sp.observed_ids(Pk)                   # (pieces, observed, 2): caller index order
+        self.comp = {gid[int(cp.nodes[v])]: v for v in range(cp.nodes.size)}
+        self.obs = {pid: j for j, pid in enumerate(self.ids)}
+
+    def kids(self, mother, father):
+        P = self.P
+        return [self.gid[v] for v in range(len(P.mo))
+                if P.gen[v] and self.gid[P.mo[v]] == mother and
+                (father is None or self.gid[P.fa[v]] == father)]
+
+    def piece(self, x):
+        return int(np.searchsorted(self.xs, x, side='right') - 1)
+
+    def parent_of(self, pid, par):
+        v = int(pid[1:])
+        return self.gid[(self.P.mo if par == 0 else self.P.fa)[v]]
+
+    def role_founder(self, i, proband, par, transmitted):
+        """The founder allele of a role at piece i (no inbreeding in these families)."""
+        f = int(self.F[i, self.comp[proband], par])
+        if transmitted:
+            return f
+        a, b = self.F[i, self.comp[self.parent_of(proband, par)]].tolist()
+        return b if a == f else a
+
+    def carrier(self, i, f, rank):
+        """The designated carrier of founder allele f at piece i: (person, index) or None."""
+        hold = [(rank[pid], h, pid) for pid, j in self.obs.items() for h in (0, 1)
+                if self.H[i, j, h] == f]
+        if not hold:
+            return None
+        _, h, pid = min(hold)
+        return (pid, h)
+
+    def member_founders(self, i, pid):
+        return self.F[i, self.comp[pid]].tolist()
+
+
+def _rank(order):
+    return {p: k for k, p in enumerate(order)}
+
+
+def _post_vector(cm, roles, x):
+    """{(person, index) or 'unc': posterior mass} summed over roles at position x."""
+    out = {}
+    for r in roles:
+        c, q = cm.carriers_of(r, [x])
+        for h, v in zip(c.tolist(), q[0].tolist()):
+            k = (str(cm.carrier_person[h]), int(cm.carrier_hap[h]))
+            out[k] = out.get(k, 0.0) + v
+        out['unc'] = out.get('unc', 0.0) + float(cm.interp(cm.uncovered[:, r], [x])[0])
+    return {k: v for k, v in out.items() if abs(v) > 1e-12}
+
+
+def _true_vector(sim, cm, roles, x, rank):
+    i = sim.piece(x)
+    out = {}
+    for r in roles:
+        f = sim.role_founder(i, cm.role_proband[r], int(cm.role_parent[r]),
+                             bool(cm.role_transmitted[r]))
+        k = sim.carrier(i, f, rank)
+        k = 'unc' if k is None else k
+        out[k] = out.get(k, 0.0) + 1.0
+    return out
+
+
+def _same(a, b, tol=1e-6):
+    keys = set(a) | set(b)
+    return all(abs(a.get(k, 0.0) - b.get(k, 0.0)) <= tol for k in keys)
+
+
+def _midpoints(ct):
+    st = np.unique(np.asarray(ct.interval_start))
+    en = np.unique(np.asarray(ct.interval_end))
+    return 0.5 * (st + en)
+
+
+def _role_sets(cm, per_parent):
+    """Sets of roles whose carriers the data identify: per proband the transmitted and the
+    untransmitted pair, or each role alone (per_parent)."""
+    out = []
+    for p in range(len(cm.pairs)):
+        for j in cm.pairs[p].probands:
+            rr = cm.roles_of(j, p)
+            if per_parent:
+                out += [[r] for r in rr]
+            else:
+                out += [[rr[0], rr[2]], [rr[1], rr[3]]]
+    return out
+
+
+def check_carriers(sim, cm, rank, sets):
+    for x in _midpoints(sim.ct):
+        for rs in sets:
+            pv = _post_vector(cm, rs, x)
+            tv = _true_vector(sim, cm, rs, x, rank)
+            assert _same(pv, tv), (x, [cm.role_name(r) for r in rs], pv, tv)
+
+
+def _true_ibd(sim, wk):
+    """The truth's integral of the IBD allele-pair counts between units, over the intervals."""
+    U = len(wk.units)
+    out = np.zeros((U, U))
+    st = np.asarray(sim.ct.interval_start)
+    en = np.asarray(sim.ct.interval_end)
+    ivs = sorted(set(zip(st.tolist(), en.tolist())))
+    edges = np.r_[sim.xs, sim.L]
+    for a, b in ivs:
+        for i in range(sim.xs.size):
+            lo, hi = max(a, edges[i]), min(b, edges[i + 1])
+            if hi <= lo:
+                continue
+            al = []
+            for kind, pid, r in wk.units:
+                if kind == 'member':
+                    al.append(sim.member_founders(i, pid))
+                else:
+                    al.append([sim.role_founder(i, pid, int(wk.role_parent[r]),
+                                                bool(wk.role_transmitted[r]))])
+            for u in range(U):
+                for v in range(U):
+                    out[u, v] += (hi - lo) * sum(x == y for x in al[u] for y in al[v])
+    return out
+
+
+def _groups(wk, latent, per_parent):
+    """Rows of a 0/1 matrix over units: groups whose IBD the data identify."""
+    U = len(wk.units)
+    rows = []
+
+    def row(units):
+        g = np.zeros(U)
+        g[list(units)] = 1.0
+        rows.append(g)
+    for e, (kind, pid, _) in enumerate(wk.units):
+        if kind == 'member' and pid not in latent:
+            row([e])
+    if per_parent:
+        for e, (kind, pid, _) in enumerate(wk.units):
+            if kind == 'member' and pid in latent:
+                row([e])
+    elif latent:
+        row([wk.member(p) for p in latent])
+    for p in range(len(wk.pairs)):
+        for j in wk.pairs[p].probands:
+            rr = [wk.role_unit(r) for r in wk.roles_of(j, p)]
+            if per_parent:
+                for u in rr:
+                    row([u])
+            else:
+                row([rr[0], rr[2]])
+                row([rr[1], rr[3]])
+    return np.array(rows)
+
+
+def check_kinship(sim, wk, latent, per_parent):
+    G = _groups(wk, latent, per_parent)
+    post = G @ wk.ibd @ G.T
+    true = G @ _true_ibd(sim, wk) @ G.T
+    assert np.allclose(post, true, atol=1e-6 * sim.L), np.abs(post - true).max()
+    # self-kinship of every member is (1 + F) / 2 = 1/2 here
+    for e in wk.entities:
+        assert abs(wk.kinship(e, e) - 0.5) < 1e-9
+
+
+# ---- identified cases: pointwise and integrated exactness ---------------------------------------
+
+def _case(kw, pairs_of, per_parent, level='phased', seeds=(0, 1, 2), L=150.0, **sk):
+    for seed in seeds:
+        sim = Sim(kw, level=level, L=L, seed=seed, **sk)
+        pairs = pairs_of(sim)
+        order = [j for p in pairs for j in p[2]] + sorted(sim.ids)
+        cm, wk = read_ibd(sim.ct, pairs, order=order, segments=sim.segments)
+        rank = _rank(list(dict.fromkeys(order)))
+        check_carriers(sim, cm, rank, _role_sets(cm, per_parent))
+        check_kinship(sim, wk, [e for e in wk.entities if e not in sim.obs], per_parent)
+        # per site and role: carriers plus uncovered sum to 1
+        for r in range(cm.n_roles):
+            tot = cm.q[:, cm.col_role == r].sum(1) + cm.uncovered[:, r]
+            assert np.allclose(tot, 1.0)
+        assert not cm.unresolved.any()
+
+
+def test_sibships_without_parent():
+    """Two and three siblings, both parents latent: the couple's orientation is not
+    identified, so parent sums are compared."""
+    for nk in (2, 3):
+        _case(dict(nkids=nk), lambda s: [('n0', 'n1', tuple(s.kids('n0', 'n1')))],
+              False)
+
+
+def test_sibships_parent_of_origin_known():
+    """With the parent of origin known (labels fixed), each parent's roles are identified."""
+    for nk in (2, 3):
+        _case(dict(nkids=nk), lambda s: [('n0', 'n1', tuple(s.kids('n0', 'n1')))],
+              True, level='origin')
+
+
+def test_sibships_with_genotyped_father():
+    """A genotyped father: every role is identified, and his own alleles carry his
+    untransmitted ones."""
+    for nk in (1, 2, 3):
+        _case(dict(nkids=nk, father_geno=True),
+              lambda s: [('n0', 'n1', tuple(s.kids('n0', 'n1')))], True)
+
+
+def test_half_siblings():
+    """Full siblings and a half sibling through the mother; the half sibling's father is a
+    latent founder with one child (None).  The mother is identified by the half sibling's
+    sharing only where it shares, so parent sums are compared, plus the half sibling's pair
+    per role."""
+    for nk in (1, 2):
+        def pairs(s):
+            hs = [k for k in s.kids('n0', None) if k not in s.kids('n0', 'n1')]
+            return [('n0', 'n1', tuple(s.kids('n0', 'n1'))), ('n0', None, tuple(hs))]
+        _case(dict(nkids=nk, halfsib=True), pairs, False)
+
+
+# ---- the lumped chain ---------------------------------------------------------------------------
+
+def test_lumped_chain_same_readout():
+    """The chain over copy configurations (TM-2b): the identified quantities equal the truth
+    as with the exact chain (sibships, a genotyped father, an aunt's sharing with the
+    probands' transmitted alleles).  What the data leave open (an aunt's share of the
+    untransmitted alleles) differs between the chains replicate by replicate; both are
+    calibrated (`test_calibration_aunt_and_cousin`)."""
+    def nuclear(s):
+        mo = 'n%d' % s.P.mo[int(s.ids[-1][1:])]
+        fa = 'n%d' % s.P.fa[int(s.ids[-1][1:])]
+        return [(mo, fa, tuple(s.kids(mo, fa)))]
+    _case(dict(nkids=3), nuclear, False, lumped=True, seeds=(0, 1))
+    _case(dict(nkids=2, father_geno=True), nuclear, True, lumped=True, seeds=(0, 1))
+    for seed in (0, 1):
+        ex = Sim(dict(nkids=2, mat='aunt'), seed=seed)
+        lu = Sim(dict(nkids=2, mat='aunt'), seed=seed, lumped=True)
+        assert lu.ct.chain == 'lumped' and np.allclose(ex.ct.pos, lu.ct.pos)
+        pairs = nuclear(ex)
+        a, b = read_ibd(ex.ct, pairs)[1], read_ibd(lu.ct, pairs)[1]
+        units = [a.member(p) for p in ex.ids] + \
+            [a.role_unit(r) for j in pairs[0][2] for r in np.array(a.roles_of(j))[[0, 2]]]
+        G = np.zeros((len(units), len(a.units)))
+        G[np.arange(len(units)), units] = 1.0
+        for wk in (a, b):
+            assert np.allclose(G @ wk.ibd @ G.T, G @ _true_ibd(ex, wk) @ G.T, atol=1e-6 * ex.L)
+
+
+# ---- what the data do not identify: calibration -------------------------------------------------
+
+def _interval_mean(sim, fn):
+    """The truth's mean of fn(piece) over the chain's intervals."""
+    st = np.asarray(sim.ct.interval_start)
+    en = np.asarray(sim.ct.interval_end)
+    edges = np.r_[sim.xs, sim.L]
+    tot = val = 0.0
+    for a, b in sorted(set(zip(st.tolist(), en.tolist()))):
+        for i in range(sim.xs.size):
+            lo, hi = max(a, edges[i]), min(b, edges[i + 1])
+            if hi > lo:
+                tot += hi - lo
+                val += (hi - lo) * fn(i)
+    return val / tot
+
+
+def _window_case(kind, seed, L, lumped=False):
+    """(sim, pairs, the other relative): an aunt (the mother's genotyped sister) or a cousin
+    (the genotyped child of the mother's latent sister, made a target with her mate pair)."""
+    if kind == 'aunt':
+        s = Sim(dict(nkids=1, mat='aunt'), seed=seed, L=L, lumped=lumped)
+        return s, [('n2', 'n4', tuple(s.kids('n2', 'n4')))], 'n3'
+    s = Sim(dict(nkids=1, mat='cousin'), seed=seed, L=L, lumped=lumped, extra_targets=[3])
+    return s, [('n2', 'n6', tuple(s.kids('n2', 'n6'))), ('n3', None, ('n5',))], 'n5'
+
+
+def _calibration(kind, lumped, R=12, L=600.0):
+    rows = []
+    for seed in range(R):
+        s, pairs, other = _window_case(kind, seed, L, lumped)
+        cm, wk = read_ibd(s.ct, pairs)
+        tr = _true_ibd(s, wk)
+        j = pairs[0][2][0]
+        rr = [wk.role_unit(r) for r in wk.roles_of(j, 0)]
+        eo, em = wk.member(other), wk.member('n2')
+        q = [([eo], [em]), ([rr[1]], [eo]), ([rr[1], rr[3]], [eo]), ([rr[0]], [eo])]
+        if kind == 'cousin':
+            q.append(([em], [wk.member('n3')]))               # two mate pairs' parents (2.4)
+        row = [(wk.ibd[np.ix_(A, B)].sum() - tr[np.ix_(A, B)].sum()) / wk.length for A, B in q]
+        # covered share of the mother's untransmitted allele: posterior and truth
+        r_mu = cm.roles_of(j, 0)[1]
+        rank = _rank([j] + sorted(s.ids))
+        true_cov = _interval_mean(s, lambda i: s.carrier(i, s.role_founder(i, j, 0, False),
+                                                         rank) is not None)
+        row.append(cm.covered_share(r_mu) - true_cov)
+        rows.append(row)
+    d = np.array(rows)
+    return d.mean(0), d.std(0, ddof=1) / np.sqrt(R)
+
+
+def test_calibration_aunt_and_cousin():
+    """An aunt and a cousin on the mother's side: whether they carry the mother's
+    untransmitted allele is not identified (design 3), nor the kinship between the mother and
+    her latent sister (two mate pairs as targets, design 2.4).  The posterior mean over
+    replicates equals the truth's, for the exact and the lumped chain."""
+    for kind in ('aunt', 'cousin'):
+        for lumped in (False, True):
+            mean, se = _calibration(kind, lumped)
+            assert np.all(np.abs(mean) <= 4.0 * se + 0.02), (kind, lumped, mean, se)
+
+
+# ---- covered shares: design section 3 -----------------------------------------------------------
+
+def _shares(kw, pairs_of, roles, R=8, L=600.0, **sk):
+    out = []
+    for seed in range(R):
+        s = Sim(kw, seed=seed, L=L, **sk)
+        cm = read_carriers(s.ct, pairs_of(s))
+        out.append([cm.covered_share(cm.role(*r)) for r in roles])
+    a = np.array(out)
+    return a.mean(0), a.std(0, ddof=1) / np.sqrt(R)
+
+
+def test_covered_shares_table():
+    """Covered share of the proband's untransmitted alleles (design section 3): s full siblings
+    1 - 2^-s of each parent's, a genotyped parent all of hers, a half sibling through the
+    mother 1/2 of the mother's, the mother's sister 1/2, a first cousin through her 1/4, and
+    nothing on a side without relatives."""
+    nuc = lambda s: [('n0', 'n1', tuple(s.kids('n0', 'n1')))]  # noqa: E731
+    cases = [
+        (dict(nkids=2), nuc, [('n2', 'mother', False), ('n2', 'father', False)], [0.5, 0.5]),
+        (dict(nkids=3), nuc, [('n2', 'mother', False), ('n2', 'father', False)], [0.75, 0.75]),
+        (dict(nkids=1, father_geno=True), nuc,
+         [('n2', 'mother', False), ('n2', 'father', False)], [0.0, 1.0]),
+        (dict(nkids=1, halfsib=True),
+         lambda s: [('n0', 'n1', ('n2',)), ('n0', None, ('n4',))],
+         [('n2', 'mother', False), ('n2', 'father', False)], [0.5, 0.0]),
+        (dict(nkids=1, mat='aunt'), lambda s: [('n2', 'n4', ('n5',))],
+         [('n5', 'mother', False), ('n5', 'father', False)], [0.5, 0.0]),
+        (dict(nkids=1, mat='cousin'), lambda s: [('n2', 'n6', ('n7',))],
+         [('n7', 'mother', False), ('n7', 'father', False)], [0.25, 0.0]),
+    ]
+    for kw, pairs_of, roles, want in cases:
+        mean, se = _shares(kw, pairs_of, roles)
+        assert np.all(np.abs(mean - want) <= np.maximum(4.0 * se, 0.03)), (kw, mean, se, want)
+
+
+# ---- unlabeled people: caller indices from the window's segments --------------------------------
+
+def test_unlabeled_indices_from_segments():
+    """Stage B unphased (nobody labeled), segments with haplotype indices: the carriers' caller
+    indices are read off the segments where they are determined (parent sums equal the truth
+    with the indices), and split 1/2 and 1/2 where not (two siblings IBD0 or IBD2), which the
+    sums over the parents do not see.  Without segments every carrier with two distinct classes
+    is split."""
+    for nk in (2, 3):
+        nuc = lambda s: [('n0', 'n1', tuple(s.kids('n0', 'n1')))]  # noqa: E731
+        some = 0.0
+        for seed in (0, 1, 2):
+            sim = Sim(dict(nkids=nk), level='unphased', seed=seed)
+            pairs = nuc(sim)
+            order = list(pairs[0][2]) + sorted(sim.ids)
+            cm, wk = read_ibd(sim.ct, pairs, order=order, segments=sim.segments)
+            check_carriers(sim, cm, _rank(list(dict.fromkeys(order))), _role_sets(cm, False))
+            check_kinship(sim, wk, ['n0', 'n1'], False)
+            some += cm.unresolved.sum()
+            assert cm.unresolved.sum() < cm.q.sum()             # most of it is resolved
+            bare = read_carriers(sim.ct, pairs, order=order)
+            assert bare.unresolved.sum() > cm.unresolved.sum()
+        if nk == 2:
+            assert some > 0
+
+
+# ---- the couple's trace, mate pairs as targets, the lookup --------------------------------------
+
+def _graph(P):
+    from falconer.fam_impute import FamilyGraph
+    a = P.args()
+    n = len(P.mo)
+    row = np.full(n, -1)
+    gen = a['genotyped']
+    row[np.flatnonzero(gen)] = np.arange(int(gen.sum()))
+    return FamilyGraph(a['mother'], a['father'], row, sex=a['sex']), \
+        np.array(['n%d' % i for i in range(n)])
+
+
+def test_trace_couple_pairs_and_lookup():
+    """Through `trace_couple`: `couple_pairs` gives the couple and, once the mother's latent
+    sister is a target (extra_targets), her mate pair with the cousin (her mate is summed out
+    of the window: None); without it that pair is left out.  `CarrierIndex.lookup` returns
+    what `carried_by` does; the long table holds every nonzero entry; a member without calls
+    is never a carrier."""
+    from falconer.fam_impute.transmission import trace_couple, couple_pairs
+    sim = Sim(dict(nkids=2, mat='cousin'), seed=3, L=200.0)
+    fam, ids = _graph(sim.P)
+    cps = fam.couples()
+    c = int(np.flatnonzero((cps.mother == 2) & (cps.father == 6))[0])
+    maps = SexMaps.uniform({'1': 200.0}, 1.0)
+    opts = ChainOptions(prune=0.0)
+    t0 = trace_couple(fam, c, sim.segments, maps, ids=ids, opts=opts).chroms['1']
+    p0 = couple_pairs(fam, c, t0, ids)
+    assert p0 == [MatePair('n2', 'n6', ('n7', 'n8'))]
+    t1 = trace_couple(fam, c, sim.segments, maps, ids=ids, opts=opts,
+                      extra_targets=[3]).chroms['1']
+    p1 = couple_pairs(fam, c, t1, ids)
+    assert p1 == [MatePair('n2', 'n6', ('n7', 'n8')), MatePair('n3', None, ('n5',))]
+    cm, wk = read_ibd(t1, p1)
+    assert 0.0 < wk.kinship('n2', 'n3') < 0.5
+    # the cousin's father-side alleles: transmitted carried by her, untransmitted by no one
+    r = cm.role('n5', 'father', False)
+    assert np.allclose(cm.uncovered[:, r], 1.0)
+    r = cm.role('n5', 'father', True)
+    c_, q = cm.carriers_of(r)
+    assert set(cm.carrier_person[c_]) == {'n5'} and np.allclose(q.sum(1), 1.0)
+    # the lookup
+    idx = CarrierIndex({'cousins': cm})
+    x = np.linspace(0.0, 200.0, 41)
+    for pid, h in zip(cm.carrier_person.tolist(), cm.carrier_hap.tolist()):
+        (name, roles, q), = idx.lookup(pid, h, '1', x)
+        r2, q2 = cm.carried_by(pid, h, x)
+        assert name == 'cousins' and np.array_equal(roles, r2) and np.allclose(q, q2)
+    assert idx.lookup('n5', 0, '2', x) == [] and idx.lookup('nobody', 0, '1', x) == []
+    tab = cm.table()
+    assert tab['q'].size == int((cm.q > 0).sum() + (cm.uncovered > 0).sum())
+    for r in range(cm.n_roles):
+        tot = np.bincount(tab['site'][tab['proband'] + ':' + tab['parent'] +
+                                      np.where(tab['transmitted'], 'T', 'U') ==
+                                      cm.role_proband[r] + ':' +
+                                      ('mother' if cm.role_parent[r] == 0 else 'father') +
+                                      ('T' if cm.role_transmitted[r] else 'U')],
+                          weights=None, minlength=cm.pos.size)
+        assert tot.min() >= 1
+    # a member without calls is never a carrier
+    s2 = Sim(dict(nkids=2, mat='aunt'), seed=4, L=200.0)
+    fam2, ids2 = _graph(s2.P)
+    cps2 = fam2.couples()
+    c2 = int(np.flatnonzero((cps2.mother == 2) & (cps2.father == 4))[0])
+    called = [x for x in s2.ids if x != 'n3']
+    t2 = trace_couple(fam2, c2, s2.segments, maps, ids=ids2, opts=opts, called=called).chroms['1']
+    cm2 = read_carriers(t2, couple_pairs(fam2, c2, t2, ids2))
+    assert 'n3' not in set(cm2.carrier_person.tolist())
+
+
+if __name__ == '__main__':
+    import inspect
+    for name, fn in sorted(globals().items()):
+        if name.startswith('test_') and inspect.isfunction(fn):
+            fn()
+            print('ok', name)

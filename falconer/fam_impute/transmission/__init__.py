@@ -56,6 +56,15 @@ J-3, soft evidence for called segments (`_soft`, design `J3_soft_evidence_design
     background runs, gaps, missed segments); `ChainOptions(soft=SoftModel(...))` runs the chain on
     edited observations, restarting only where the data contradict the pedigree beyond it.
 
+RDR-IBD (`_carriers`, design `rdr_ibd_design.md` 2.1 to 2.4): the readout of a `ChromTrace`
+for the mate pairs of its window:
+  * `read_ibd(ct, pairs)` -> (`CarrierMap`, `WindowKinship`): per role (a proband's mother or
+    father allele, transmitted or untransmitted to her) the posterior that each genotyped
+    haplotype (person, caller index) is its designated carrier, and the uncovered posterior;
+    the within-window IBD between members and roles, integrated over the chain's intervals;
+  * `couple_pairs` (the mate pairs of a couple's trace, other couples whose parents are targets
+    included, design 2.4), `CarrierIndex` (lookup by person, index, chromosome, position).
+
 TM-4b, the kinship tilt (`_tilt`, design 4.3 and 11.6, D-0082): genotyped relatives the chain
 does not trace enter stage C through a single-locus Gaussian message on the couple's genotypes:
   * `TiltInput` (per couple: tier-3 relatives and their expected kinships, from a pedigree's
@@ -82,5 +91,7 @@ from ._trace import (ChromTrace, CoupleTrace, trace_pedigree, trace_window,  # n
 from ._soft import SoftModel  # noqa: F401,E402
 from ._readout import (Readout, read_configs, read_chrom, chrom_weights,  # noqa: F401,E402
                        single_locus_weights, parse_config, ERROR_RATE, masked_snps)
+from ._carriers import (read_ibd, read_carriers, window_kinship, couple_pairs,  # noqa: F401,E402
+                        CarrierMap, WindowKinship, CarrierIndex, MatePair, ROLES)
 from ._tilt import (TiltInput, KinshipTilt, kinship_tilt, kinship_from_degrees,  # noqa: F401,E402
                     tier3_relatives, KAPPA_TILT, TILT_MAF_FLOOR)

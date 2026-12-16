@@ -22,7 +22,9 @@ run       layer 3 (`multiway.infer_pedigrees`, the defaults, phase terms on) and
             per class: precision against every true in-law path (all true mate pairs of the
             cohort, true relationships), recall against the paths the layer can see (true
             listed pairs and true co-parent pairs) and coverage against all; calibration of p;
-          * `mate_offspring`: mean p_both over listed pairs against the true rate.
+          * `mate_offspring`: mean p_both over listed pairs against the true rate;
+          * kept-pedigree weights: blocks with several kept pedigrees, and how far each
+            variant moved the blocks' weights from 'none'.  --variants runs a subset.
           Writes `report.json`.
 
     python ped_impute/sim/check_mates.py prepare --out DIR [--n 30000] [--seed 1]
@@ -229,6 +231,34 @@ def inlaw_report(c, r, truth_all, truth_method):
     return {'by_class': rep, 'calibration': cal}
 
 
+def _block_weights(r):
+    w = r.pedigree_weights
+    out = {}
+    for b, p in zip(w['block'].tolist(), w['p'].tolist()):
+        out.setdefault(int(b), []).append(float(p))
+    return {b: sorted(v, reverse=True) for b, v in out.items()}
+
+
+def weight_change(r, ref):
+    """How much the kept-pedigree weights of a result differ from the reference ('none'):
+    blocks with more than one kept pedigree, blocks whose sorted weight vector moved by more
+    than 1e-9, and the largest such move (aggregates only)."""
+    w = _block_weights(r)
+    out = {'n_blocks': len(w), 'n_blocks_multi': sum(len(v) > 1 for v in w.values()),
+           'max_second_weight': max([v[1] for v in w.values() if len(v) > 1], default=0.0)}
+    if ref is not None:
+        w0 = _block_weights(ref)
+        moves = []
+        for b in set(w) | set(w0):
+            a, c = w.get(b, []), w0.get(b, [])
+            n = max(len(a), len(c))
+            a, c = a + [0.0] * (n - len(a)), c + [0.0] * (n - len(c))
+            moves.append(max(abs(x - y) for x, y in zip(a, c)) if n else 0.0)
+        out['n_blocks_moved'] = sum(m > 1e-9 for m in moves)
+        out['max_move'] = max(moves, default=0.0)
+    return out
+
+
 def stage_run(args):
     with open(os.path.join(args.out, 'cache.pkl'), 'rb') as f:
         c = pickle.load(f)
@@ -245,6 +275,8 @@ def stage_run(args):
     variants = {'none': None, 'link': Mt.MateParams(absence=False),
                 'r0.6': Mt.MateParams(recall=0.6), 'r0.5': Mt.MateParams(recall=0.5),
                 'r0.4': Mt.MateParams(recall=0.4)}
+    if args.variants:
+        variants = {k: variants[k] for k in args.variants.split(',')}
     out = {'info': c['info'], 'variants': {}}
     results = {}
     for name, prm in variants.items():
@@ -289,7 +321,9 @@ def stage_run(args):
                                                 if k != 'params'},
                                  'mean_p_both_listed': float(mo['p_both'][sel].mean())
                                  if sel.any() else None}
+        out['variants'][name]['weights'] = weight_change(r, results.get('none'))
         log('%s: %.0fs %s' % (name, time.time() - t0, json.dumps(groups)))
+        log('%s weights: %s' % (name, json.dumps(out['variants'][name]['weights'])))
     # truth of mate_offspring: per (listed pair, offspring row) is it the child of both
     r = results['r0.6']
     mo = r.mate_offspring
@@ -318,10 +352,11 @@ def stage_run(args):
     truth_all, _ = _keys(t_all, 0.5)
     truth_vis, _ = _keys(t_vis, 0.5)
     out['inlaws'] = {name: inlaw_report(c, results[name], truth_all, truth_vis)
-                     for name in ('link', 'r0.6', 'r0.4')}
+                     for name in ('link', 'r0.6', 'r0.4') if name in results}
     with open(os.path.join(args.out, 'report.json'), 'w') as f:
         json.dump(out, f, indent=1, default=float)
-    log('wrote report: %s' % json.dumps(out['inlaws']['r0.6']['by_class']['ALL']))
+    log('wrote report: %s' % json.dumps({k: v['by_class']['ALL'] for k, v in
+                                         out['inlaws'].items()}))
 
 
 def main(argv=None):
@@ -347,6 +382,8 @@ def main(argv=None):
     p = sub.add_parser('run')
     p.add_argument('--out', required=True)
     p.add_argument('--procs', type=int, default=4)
+    p.add_argument('--variants', default=None,
+                   help='comma-separated subset of none,link,r0.6,r0.5,r0.4 (default all)')
     a = ap.parse_args(argv)
     {'prepare': stage_prepare, 'run': stage_run}[a.stage](a)
 

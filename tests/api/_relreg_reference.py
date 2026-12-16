@@ -52,7 +52,7 @@ ROUNDS = {
             copy='/n/groups/price/nuno/h2est/data/input/sibreg_packages/round2/ukb_extension_package',
             modules=(('RR', 'relreg_lib'), ('U', 'ukbext_lib')),
             golden=os.path.join(HERE, 'data', 'relreg_round2_golden.npz'),
-            tests=('test_relreg_cross_api',), what="the PI's round-2 extension package"),
+            tests=('test_relreg_cross_api', 'test_he_cross_api'), what="the PI's round-2 extension package"),
 }
 ENV, CLUSTER_COPY, GOLDEN = ROUNDS[1]['env'], ROUNDS[1]['copy'], ROUNDS[1]['golden']
 _PKG = {}

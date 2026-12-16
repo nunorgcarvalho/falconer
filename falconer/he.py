@@ -5,6 +5,8 @@
     res.get('h2', 'grm1'), res.get('var_e'), res.get('h2')
     res = he.fit(grms, y, X, se='jackknife', groups=family)
     res = he.fit_streaming(bed, y, X)                # randomized, from genotypes (he_stream)
+    res = he.fit_cross(grms, Y, X)                   # several traits: genetic covariances (he_cross)
+    res = he.fit_cross_streaming(bed, Y, X)          # the same from genotypes
 
 Model and estimator
 -------------------
@@ -79,7 +81,8 @@ from .greml import _as_grmset
 from .results import Result
 from .threads import blas_threads
 
-__all__ = ['HEResult', 'HEStreamResult', 'fit', 'fit_streaming']
+__all__ = ['HEResult', 'HEStreamResult', 'HECrossResult', 'fit', 'fit_streaming', 'fit_cross',
+           'fit_cross_streaming', 'merge_cross']
 
 _CHUNK_DOUBLES = 1 << 22      # default size of an n-wide temporary: 4M doubles (32 MB)
 
@@ -471,10 +474,13 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
 
 
 # randomized HE straight from genotypes (no n x n matrix); defined in he_stream, which
-# imports HEResult from here. Resolved lazily (PEP 562) so that importing he_stream first
-# does not hit a circular import.
+# imports HEResult from here; and several traits at once, defined in he_cross. Resolved
+# lazily (PEP 562) so that importing he_stream first does not hit a circular import.
 def __getattr__(name):
     if name in ('HEStreamResult', 'fit_streaming'):
         from . import he_stream
         return getattr(he_stream, name)
+    if name in ('HECrossResult', 'fit_cross', 'fit_cross_streaming', 'merge_cross'):
+        from . import he_cross
+        return getattr(he_cross, name)
     raise AttributeError("module %r has no attribute %r" % (__name__, name))

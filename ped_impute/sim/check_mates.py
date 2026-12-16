@@ -286,6 +286,9 @@ def stage_run(args):
         me_out = me if me is not None else Mt.MateEvidence.from_input(inp, Mt.MateParams())
         r = O.assemble(res, L2, L3, individuals=inp.individuals, mates=me_out)
         results[name] = r
+        if args.save:
+            with open(os.path.join(args.out, 'result_%s.pkl' % name), 'wb') as f:
+                pickle.dump(r, f)
         cop, _ = Mt._pedigree_coparents(r)
         pc = {}
         for (b, a, d), p in cop.items():
@@ -384,6 +387,8 @@ def main(argv=None):
     p.add_argument('--procs', type=int, default=4)
     p.add_argument('--variants', default=None,
                    help='comma-separated subset of none,link,r0.6,r0.5,r0.4 (default all)')
+    p.add_argument('--save', action='store_true',
+                   help='also pickle each variant\'s PedImputeResult (simulated data only)')
     a = ap.parse_args(argv)
     {'prepare': stage_prepare, 'run': stage_run}[a.stage](a)
 

@@ -80,8 +80,13 @@ As for `falconer.he.fit`, the jackknife of a pair statistic tends to overstate t
 pair-level noise dominates (weak relatedness); the sandwich assumes a Gaussian phenotype.
 
 Scale: O((K + 1)^2 (stored pairs + n c^2)) for the equations and their deletions (c the
-covariate columns); the sandwich probes cost O(n_probes (K + 1)^2 (stored pairs + n c)).  The stored pairs are held in memory (indices and K
-values per pair).
+covariate columns); the sandwich probes cost O(n_probes (K + 1)^2 (stored pairs + n c)).
+Memory: everything is held in memory.  Per component, the stored pairs are merged into one
+key array with a column of values, then held four times as symmetric CSR matrices (model,
+model within blocks, test, test within blocks; two entries per pair, 12 bytes each), plus
+the elementwise products formed one at a time.  Measured peak, inputs included: about 200
+bytes per stored pair per component (K = 3, 0.5 to 2 million pairs, n = 20000), so about
+80 GB for 10^8 pairs and K = 4.  Larger sets need chunking over pairs (not implemented).
 """
 import time
 from dataclasses import dataclass, field

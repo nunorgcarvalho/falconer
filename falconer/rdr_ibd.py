@@ -56,7 +56,12 @@ pairs it does not list have every value 0:
 all as shares of the unmasked genome length (cM / L), summed over haplotype pairs.  Person-level
 inputs come separately: `coverage` (n,), the covered share of each person's two untransmitted
 haplotypes (mean over the two parental sides; 1 for a person with both parents genotyped, 0
-for a singleton), and `sibship` (n,), the full-sibling group (the same two parents).
+for a singleton), and `sibship` (n,), the full-sibling group (the same two parents).  The
+coverage is the caller's choice of definition; by default it should be the **certain**
+coverage (stretches where the untransmitted haplotype is known, e.g. from siblings or a
+genotyped parent).  A diffuse posterior coverage (an aunt or a cousin: about 1/2 everywhere)
+can be passed instead.  Here it only picks the side of each pair in fit_contrast and the set
+of pairs (coverage >= min_coverage); it does not enter the regressors.
 
 Estimator 1: free coefficients on the observed classes (`fit_classes`)
 -------------------------------------------------------------------

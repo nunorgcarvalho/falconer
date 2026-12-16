@@ -174,11 +174,10 @@ def _segment_index(ibd, fam, rows_ids):
                          'state table in bp is not enough')
     tab = {k: col(k) for k in ('chrom', 'start_cm', 'end_cm', 'hap1', 'hap2') if k in cols}
     if 'row1' in cols:
-        tab['id1'] = col('row1').astype(np.int64).astype(str)
-        tab['id2'] = col('row2').astype(np.int64).astype(str)
+        tab['id1'] = np.asarray(col('row1'), dtype=np.int64)
+        tab['id2'] = np.asarray(col('row2'), dtype=np.int64)
     else:
         tab['id1'], tab['id2'] = col('id1'), col('id2')
-    tab['chrom'] = np.asarray(tab['chrom']).astype(str)
     return SegmentIndex(tab)
 
 
@@ -336,10 +335,23 @@ class Transmission(Method):
         rec = {k: [] for k in ('target', 'couple', 'chrom', 'degree', 'status', 'chain', 'limit',
                                'first_reason', 'log_z', 'discarded', 'dropped_mass',
                                'n_skipped', 'n_sites', 'seconds')}
+        degree = int(opt['degree'])
+        degrees = {degree, 1}
+        if opt['fallback_degree'] is not None:
+            degrees.add(int(opt['fallback_degree']))
+        labels = 'unphased'
+        if T and st.label_mode == 'phased':
+            # every genotyped person of the graph labeled at rate sw (D-0159); only those of
+            # the window are used.  Without haplotype indices this raises (D-0159)
+            if getattr(st.segs, 'n', 0) and not st.segs.phased:
+                raise ValueError('the default reading of segments is phased (D-0159), but '
+                                 'some segments have no haplotype indices; use '
+                                 'transmission:labels=unphased')
+            labels = LabelModel.preset('phased', ids[gen], switch_per_cm=sw)
         for t, c in enumerate(ucouple.tolist()):
             M, F = int(cpl.mother[c]), int(cpl.father[c])
-            labels = 'unphased'
-            kw = dict(ids=ids, degree=int(opt['degree']),
+            w = {d: couple_window(fam, c, d) for d in degrees}
+            kw = dict(ids=ids, degree=degree, windows=w,
                       fallback_degree=opt['fallback_degree'],
                       fallback_scope=opt['fallback_scope'], lumped=bool(opt['lumped']),
                       called=opt['called'], min_weight=float(opt['min_weight']),
@@ -352,24 +364,10 @@ class Transmission(Method):
                 kw['mask_min_piece_cm'] = opt['mask_min_piece_cm']
             if c in uo_couples:
                 kw['unoriented'] = [(M, F)]
-            if st.label_mode == 'phased':
-                # every genotyped person of the graph labeled at rate sw (D-0159); only those of
-                # the window are used.  Without haplotype indices this raises (D-0159)
-                if getattr(st.segs, 'n', 0) and not st.segs.phased:
-                    raise ValueError('the default reading of segments is phased (D-0159), but '
-                                     'some segments have no haplotype indices; use '
-                                     'transmission:labels=unphased')
-                labels = LabelModel.preset('phased', [ids[v] for v in np.flatnonzero(gen)],
-                                           switch_per_cm=sw)
             ct = trace_couple(fam, c, st.segs, maps, labels, **kw)
             if ct is None:
                 raise RuntimeError('transmission: couple %d has no window' % c)
             traces.append(ct)
-            w = {}
-            for d in {int(opt['degree'])} | ({int(opt['fallback_degree'])}
-                                             if opt['fallback_degree'] is not None else set()) \
-                    | {1}:
-                w[d] = couple_window(fam, c, d)
             wins.append(w)
             for ch, r in ct.chroms.items():
                 rec['target'].append(t)

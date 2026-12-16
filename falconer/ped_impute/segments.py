@@ -181,8 +181,11 @@ class SegmentIndex:
             if c not in table or np.isnan(np.asarray(table[c], float)).any():
                 raise ValueError('segment-level evidence needs start_cm and end_cm for every '
                                  'segment (give the adapter a genetic map)')
-        id1 = np.asarray(table['id1']).astype(str)
-        id2 = np.asarray(table['id2']).astype(str)
+        id1, id2 = np.asarray(table['id1']), np.asarray(table['id2'])
+        # Keep homogeneous integer row IDs compact until only distinct labels remain.
+        integer_ids = id1.dtype == id2.dtype and id1.dtype.kind in 'iu'
+        if not integer_ids:
+            id1, id2 = id1.astype(str, copy=False), id2.astype(str, copy=False)
         s = np.asarray(table['start_cm'], float)
         e = np.asarray(table['end_cm'], float)
         n = id1.size
@@ -192,17 +195,24 @@ class SegmentIndex:
         keep = np.ones(n, bool) if min_cm is None else (e - s) >= float(min_cm)
         keep &= id1 != id2
         id1, id2, s, e, h1, h2, ty = (x[keep] for x in (id1, id2, s, e, h1, h2, ty))
-        self.chroms, ch = np.unique(np.asarray(table['chrom']).astype(str)[keep],
+        self.chroms, ch = np.unique(np.asarray(table['chrom']).astype(str, copy=False)[keep],
                                     return_inverse=True)
         ch = ch.ravel().astype(np.int64)
         self.ids, inv = np.unique(np.r_[id1, id2], return_inverse=True)
+        if integer_ids:
+            labels = self.ids.astype(str)
+            order = np.argsort(labels)
+            self.ids = labels[order]
+            rank = np.empty_like(order)
+            rank[order] = np.arange(order.size)
+            inv = rank[inv]
         a, b = inv[:id1.size], inv[id1.size:]
         sw = a > b
         a, b = np.where(sw, b, a), np.where(sw, a, b)
         h1, h2 = np.where(sw, h2, h1), np.where(sw, h1, h2)
         key = a * np.int64(self.ids.size) + b
         o = np.lexsort((s, ch, key))
-        self._key, self._a, self._b = key[o], a[o], b[o]
+        self._key = key[o]
         self._c, self._s, self._e, self._h1, self._h2 = ch[o], s[o], e[o], h1[o], h2[o]
         self._t = ty[o]
         self._pos = {x: q for q, x in enumerate(self.ids.tolist())}
@@ -269,17 +279,7 @@ def summarize_pairs(table, genome_cm, *, merge_gap_cm=1.0, min_cm=None, profile=
         c, s, e = idx._c[lo:hi], idx._s[lo:hi], idx._e[lo:hi]
         cov = union(c, s, e)
         if idx.phased:
-            h1, h2 = idx._h1[lo:hi], idx._h2[lo:hi]
-            two = []
-            for p in range(c.size):
-                for q in range(p + 1, c.size):
-                    if c[q] != c[p] or s[q] >= e[p]:
-                        break
-                    if h1[p] != h1[q] and h2[p] != h2[q]:
-                        a2, b2 = max(s[p], s[q]), min(e[p], e[q])
-                        if b2 > a2:
-                            two.append((c[p], a2, b2))
-            iv2 = union(*map(np.array, zip(*two))) if two else _empty()
+            iv2 = _ibd2(PairSegments(c, s, e, idx._h1[lo:hi], idx._h2[lo:hi]))
         else:
             m2 = idx._t[lo:hi] == 2
             iv2 = union(c[m2], s[m2], e[m2])

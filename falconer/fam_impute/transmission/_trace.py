@@ -610,7 +610,7 @@ def _with_targets(win, extra):
 def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3,
                  fallback_degree=2, fallback_scope='chromosome', chroms=None,
                  mask_outside=True, unconstrained=None, links=None, lumped=True, called=None,
-                 extra_targets=None, **kw):
+                 extra_targets=None, windows=None, **kw):
     """Stage B on a couple (module notes): a `CoupleTrace`, or None when the couple has no
     window (no genotyped child, or no latent member).
 
@@ -622,6 +622,7 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
               read without haplotype indices), or a `LabelModel`; phased reading of segments
               without haplotype indices raises a ValueError naming labels='unphased'
     ids       (N,) person id of each graph node (default: `fam.labels`, else the node index)
+    windows   optional degree-to-base-window mapping for this couple, shared with the readout
     fallback_scope  'chromosome' (default, D-0086) or 'couple'
     fallback_degree None: no fallback; chromosomes over a limit come back 'over_limit'
     mask_outside    leave unconstrained the genotyped pairs whose kinship in `fam` differs from
@@ -657,7 +658,11 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
         lb = getattr(fam, 'labels', None)
         ids = np.asarray(lb).astype(str) if lb is not None else np.arange(fam.n_nodes).astype(str)
     chs = maps.chroms if chroms is None else [str(c) for c in chroms]
-    w = _with_targets(couple_window(fam, couple, degree), extra_targets)
+    def window(d):
+        base = couple_window(fam, couple, d) if windows is None else windows[d]
+        return _with_targets(base, extra_targets)
+
+    w = window(degree)
     if w is None:
         return None
     tids = [str(ids[int(w['nodes'][t])]) for t in np.asarray(w['targets']).tolist()]
@@ -695,7 +700,7 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
         out[c] = first[c]
     redo = over if fallback_scope == 'chromosome' else (chs if over else [])
     if redo and fallback_degree is not None:
-        w2 = _with_targets(couple_window(fam, couple, fallback_degree), extra_targets)
+        w2 = window(fallback_degree)
         second = run(w2, redo) if w2 else {}
         for c in redo:
             why = first[c].limit if first[c].status == 'over_limit' else 'scope'

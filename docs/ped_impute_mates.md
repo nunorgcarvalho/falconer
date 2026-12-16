@@ -1,7 +1,9 @@
-# pedImpute: mates and in-laws layer (design checkpoint)
+# pedImpute: mates and in-laws layer (design, as implemented)
 
 Written 2026-12-16 for the pedImpute mates/in-laws task (falconer `ped_impute`, h2est
-`scripts/05_intermediates/pedImpute`). Design only; nothing in `falconer.ped_impute` is changed yet.
+`scripts/05_intermediates/pedImpute`); updated after the user's decisions of the same day
+(section 10) and implemented in `falconer.ped_impute.mates` (module notes there are the reference;
+this note keeps the reasoning and the UK Biobank sizing).
 Every number below is an aggregate (counts from 1 to 19 are written "<20", as in the mates table's
 QC). Sizing script: h2est `scripts/05_intermediates/pedImpute/08_mates_sizing.py` (about 1 min,
 0.7 GB); output on scratch, `h2est_scratch/pedImpute_mates/sizing.json`.
@@ -9,7 +11,7 @@ QC). Sizing script: h2est `scripts/05_intermediates/pedImpute/08_mates_sizing.py
 Words: a **mate pair** is two people listed in the mates table (UK Biobank: same home cell,
 Townsend index, center and day, opposite sex, not related in UKB's KING file, birth years under 13
 apart, unique match); **co-parents** are the two parents of one person (sampled or latent) in a
-pedigree hypothesis; an **in-law** pair is two people joined by a path with exactly one mate edge
+pedigree hypothesis; an **in-law** pair is two people joined by a path with one or two mate edges
 and no blood relationship through the third degree.
 
 ## 0. Summary
@@ -57,7 +59,10 @@ in v1).
 
 **Layer 3 (pedigrees): one term per mate pair inside a block.** For a hypothesis $H$ let
 $\kappa_{ab}(H) = 1$ when $a$ and $b$ are the mother and father of some class of $H$ (sampled or
-latent), else 0. The term added to $\log P(H \mid \text{data})$ is
+latent), else 0. The listed link is an observation, and the term added to
+$\log P(H \mid \text{data})$ is its log likelihood ratio between the trees in which the two are
+co-parents and the coincidence alternative (they are mates and, by another route, relatives of the
+same family), mixed with a chance listing that no tree explains:
 
 $$\lambda_{ab}\,\kappa_{ab}(H), \qquad
   \lambda_{ab} = \log\Big(1 - p_{ab} + p_{ab}\,\frac{q}{(1 - q)\,\varepsilon}\Big),$$
@@ -76,9 +81,9 @@ parameters are measured in UK Biobank on genotyped offspring of a parent with a 
 | listed mate is the offspring's other parent | 617, so $q = 0.632$ |
 | listed mate is not the parent but a deg-2 KING relative | <20 of 359, so $\varepsilon \approx 0.008$ (default 0.01) |
 
-With $p = 0.95$, $\lambda = \log(0.05 + 0.95 \times 172) \approx 5.1$ nats. The term is
-non-negative, never touches hypotheses without co-parenthood, and is bounded by the edge's
-reliability. $q$ and $\varepsilon$ are fixed parameters with provenance ('learned, UKB, n = 976'),
+With $p = 0.95$, $\lambda = \log(0.05 + 0.95 \times 172) \approx 5.1$ nats, the log likelihood
+ratio of the observed link; it is never applied to hypotheses without co-parenthood, and it is
+bounded by the edge's reliability. $q$ and $\varepsilon$ are fixed parameters with provenance ('learned, UKB, n = 976'),
 reported in `params`, never refitted inside a run.
 
 Where it bites: a mate pair $X, Y$ both second-degree to a sampled $C$ is either the grandparent
@@ -149,37 +154,49 @@ there; within one component it is a product of marginals (an approximation, stat
 
 ## 4. Mates the rule misses (recall about 0.6)
 
-- **Absence is not evidence.** An unlisted pair gets no term: no penalty on hypotheses that make
-  two unlisted people co-parents, no "absent mate" factor. The coverage is selected (same-day
-  attendance, the uniqueness rule drops 29% of co-parent pairs), so a constant absence factor
-  $\log(1 - 0.6)$ would be wrong in a way we cannot correct; leaving it out is conservative.
+- **A calibrated absence term (user, 2026-12-16).** Two sampled people who are co-parents under
+  $H$, both *listable* (in UK Biobank: home coordinates and a baseline assessment visit, from the
+  master table, `individuals.mate_listable`), and not listed, are an observation too: its
+  likelihood ratio is $P(\bar E \mid \kappa = 1)/P(\bar E \mid \kappa = 0) = 1 - r$, with $r$ the
+  rule's recall (default 0.60, `MateParams.recall`), so $H$ gets $\log 0.4 \approx -0.92$ per such
+  pair. It never applies to a latent parent, to a non-participant, or to anyone not listable.
+  The coverage is selected (same-day attendance, the uniqueness rule), so the constant is a first
+  version: a match-pattern likelihood ratio replaces it in a follow-up task. Sensitivity at
+  $r$ = 0.4, 0.5 and 0.6 is part of the validation (`ped_impute/sim/check_mates.py`).
 - **Latent co-parents need nothing new.** An offspring's other parent is already a latent slot
   when no sampled person is placed there; the mate term only adds a reason to place a listed mate
   there. No prior on "number of mates" is introduced.
-- **Genetic co-parents as extra edges for the in-law layer.** Two sampled people who are the
+- **Genetic co-parents as extra edges for the in-law layer (on).** Two sampled people who are the
   parents of one class in the kept pedigrees are co-parents whether or not they are listed. They
-  can feed the in-law layer as edges with `source = 'genetic'` and weight equal to their posterior.
+  feed the in-law layer as edges with `source = 'genetic'` and weight equal to their posterior.
   In UK Biobank: 1,001 genetic co-parent pairs, 595 listed; the 406 others add 431 in-law pairs
   (+0.8%). Cheap, small; labeled so analyses can keep or drop them.
 - **Outputs state coverage.** The in-law table documents that it lists in-laws through *listed*
-  mates (and optionally genetic co-parents) only; a missing row means "unknown", never "not
+  mates and genetic co-parents only; a missing row means "unknown", never "not
   in-laws". Downstream analyses must not use the complement as a control set.
 
-## 5. Outputs
+## 5. Outputs (as implemented; `PedImputeResult` fields)
 
-- `mates`: id1, id2, p_mate, source, component1, component2, block (or -1), p_coparent (posterior
-  that the pair are co-parents of some class in its block; NaN when the mates are in different
-  blocks, where the data say nothing).
-- `mate_offspring`: id of the mate pair's members, offspring id, p_both (posterior that the
-  offspring is the pair's own, from the blended parent-offspring marginals), source.
-- `inlaws`: id1, id2, class (named as in section 3, directional where it applies), via1, via2 (the
-  mate pair), leg1, leg2 (blood types, degree class for deg 2/3 with the type breakdown kept as
-  columns), p, p_edge, source.
-- `networks`: family networks, the components of the closure's genetic links plus mate edges
-  (reporting groups only; section 6).
+- `mate_pairs`: id1, id2, source ('listed', or 'genetic' for unlisted co-parents of the kept
+  pedigrees with probability at least 0.01), p_edge, component1, component2, block, p_coparent
+  (posterior over the block's kept pedigrees; 0 for one component but different blocks; NaN
+  otherwise), status ('ok', 'outside' when a mate is not in the cohort, 'related' when layer 1
+  calls the two relatives, left out of the term).
+- `mate_offspring`: the pair, its source, the offspring, p_both (the pair's own), p_one (one of
+  them only), method ('pedigrees' when all three are in one block, else 'marginals').
+- `inlaws`: one row per path: id1 (where the path starts), id2, class, path (steps: 'mate' or a
+  type code), via (the people along it), n_mate_edges (1 or 2), max_leg_degree, source, p_edges,
+  p_legs, p_unrelated, p. Paths (user decision (c)): one mate edge with a blood leg of degree 1-3
+  on one side; one mate edge with first-degree legs on both sides; two mate edges joined by one
+  person or by a blood leg of degree 1-3. Named classes: parent_in_law, child_in_law,
+  sibling_in_law, step_parent, step_child, step_sibling, co_parent_in_law,
+  sibling_of_sibling_in_law, co_partner, co_sibling_in_law; else deg2_in_law, deg3_in_law,
+  affinal_1edge, affinal_2edge. Filter on class, path or n_mate_edges.
+- `networks`: iid, network, n_people, n_mate_edges: layer-2 components joined by mate edges,
+  mates outside the cohort included (reporting only).
 
-All four are cheap joins of the mates table with the pair table, computed by `outputs.assemble`
-when `mates=` is given, and they accept mates outside the pedImpute individuals.
+They are built by `outputs.assemble(..., mates=MateEvidence)` from the result's pedigrees and pair
+marginals; `diagnostics['mates']` holds the counts and `params['mates']` the parameters.
 
 ## 6. The closure (D-0180) with mate links
 
@@ -225,16 +242,16 @@ opposite-sex sampled people, birth years under 13 apart). Checks, at UKB-like an
 
 Small Slurm gate jobs, `--nice=10000`.
 
-## 9. Implementation plan (after the user's answers)
+## 9. Implementation
 
-falconer: (F1) `mates` input table and validation; (F2) layer-2 annotation and the related-mates
-conflict; (F3) the layer-3 term in rescore and search modes and the dense windows, with tests
-(enumeration against search with the term, bit-identity without mates); (F4) the `mates`,
-`mate_offspring`, `inlaws` and `networks` outputs; (F5) `ped_impute/sim/check_mates.py` and a gate
-run. h2est: the mates input builder for the pilot and real-run scripts (step 4 gains `--mates`),
-and the sizing script (done). About one to one and a half days of agent work.
+falconer: `ped_impute/mates.py`; input table `mates` and column `individuals.mate_listable`
+(`schema`); the term through `multiway.rescore_block` / `layer3_block` / `infer_pedigrees(mates=)`
+and the dense driver; `outputs.assemble(mates=)`; tests `tests/api/test_ped_impute_mates.py`;
+validation `ped_impute/sim/check_mates.py`. h2est: `pi_common.mates_for` (mate pairs, both EUR,
+rule_gap13, with at least one member in the set; listable from ukb_master's home_east,
+home_north and assess_date) and `04_pilot_pedimpute.py --mates`.
 
-## 10. Decisions for the user
+## 10. Decisions (asked at the checkpoint; the user's answers, 2026-12-16)
 
 1. **Role of mates in inference.** (a) the layer-3 co-parent term plus the reporting layer;
    (b) reporting layer only, inference untouched. *Recommend (a)*: same cost, correct for
@@ -251,6 +268,9 @@ and the sizing script (done). About one to one and a half days of agent work.
    two-sided first-degree combinations; (b) first-degree legs only (about 13,400 pairs instead of
    52,000); (c) also two-mate-edge paths. *Recommend (a)*.
 
-Defaults I will take unless told otherwise: the closure for inference and IBD calls stays D-0180;
+**Answers:** 1 (a); 2 (a); 3 changed to a calibrated absence term (section 4); 4 (a); 5 changed
+to (c), every path labeled. The defaults below stand.
+
+Defaults: the closure for inference and IBD calls stays D-0180;
 networks are reporting groups only; mate edges of flagged people are kept; in-law probabilities are
 products of marginals; outputs live in `PedImputeResult`.

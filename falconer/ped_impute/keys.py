@@ -100,6 +100,13 @@ def pedigree_key(P, ids=None, people=None, *, exact_groups=Sl.MAX_EXACT_GROUPS):
         raise IndexError('person out of range')
     order = np.array(sorted(sel, key=lambda p: ids[p]), dtype=np.int64)
     masks = _masks(P, None if people is None else order)
-    flip = P._component_canonical_flip(masks=masks, people_order=order, exact_groups=exact_groups)
-    best = Sl._rgs_key(P._image_people(flip, order))
+    if Sl._slots_lib() is not None:
+        q = P.quotient()
+        cg = np.full(q.n_classes, -1, dtype=np.int32)
+        for g, mk in enumerate(masks):
+            cg[mk] = g
+        best = P._canonical_flip_and_key_c(cg, len(masks), people_order=order, want_key=True)[1]
+    else:
+        flip = P._component_canonical_flip(masks=masks, people_order=order, exact_groups=exact_groups)
+        best = Sl._rgs_key(P._image_people(flip, order))
     return (int(P.depth), tuple(ids[p] for p in order), best)

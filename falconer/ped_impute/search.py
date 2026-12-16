@@ -195,8 +195,13 @@ _UN, _CX = T.UNRELATED, T.COMPLEX
 # ---- pair types on a quotient, with memoized routes ----------------------------------------
 
 class _Typer:
-    """`slots.relationship` on one quotient, with the routes of every node memoized (the
-    same logic, so the same types; tested against `Partition.pair_types`)."""
+    """`slots.relationship` on one quotient, with C bitmask acceleration (or memoized routes
+    when FSG_NO_KERNEL=1; tested against `Partition.pair_types`)."""
+
+    def __new__(cls, q):
+        if Sl._slots_lib() is not None:
+            return Sl._BitmaskTyper(q)
+        return super().__new__(cls)
 
     def __init__(self, q):
         self.q = q
@@ -205,6 +210,23 @@ class _Typer:
         self._R = {}
         self._kids = None
         self._desc = {}
+
+    def is_ancestor_or_self(self, x, y):
+        return y in self.routes(x)
+
+    def ancestors(self, x):
+        return self.routes(x)
+
+    def all_pairs(self, nodes):
+        nd = np.asarray(nodes, dtype=np.int64).tolist()
+        n = len(nd)
+        rel = {}
+        for a in range(n):
+            for b in range(a + 1, n):
+                c = self.relationship(nd[a], nd[b])
+                if c != _UN:
+                    rel[(a, b)] = c
+        return rel
 
     def routes(self, x):
         """{ancestor: [route, ...]} of node x, x itself with route ''; routes read outward."""
@@ -300,6 +322,10 @@ class _Typer:
 def _mirror_info(P):
     """(flip masks of the unoriented groups whose swap changes P, group index per class);
     the masks are those of `Partition.mirror_groups`."""
+    if Sl._slots_lib() is not None:
+        cg, pg, ng = P._mirror_info_c()
+        cand = [cg == g for g in range(ng)] if ng else []
+        return cand, pg.astype(np.int64)
     q = P.quotient()
     masks = {}
     for c in P.couples():
@@ -325,8 +351,27 @@ def _canonical_key(P, masks):
     q = P.quotient()
     if not masks:
         return q.cls.astype('>i4').tobytes()
+    if Sl._slots_lib() is not None:
+        cg = np.full(q.n_classes, -1, dtype=np.int32)
+        for g, mk in enumerate(masks):
+            cg[mk] = g
+        return P._canonical_flip_and_key_c(cg, len(masks), want_key=True)[1]
     flip = P._component_canonical_flip(masks=masks)
     return Sl._rgs_key(P._image(flip))
+
+
+def _mirror_and_canon(P):
+    """(canonical_key, masks, group) of P in one pass."""
+    if Sl._slots_lib() is not None:
+        q = P.quotient()
+        cg, pg, ng = P._mirror_info_c()
+        if ng == 0:
+            return q.cls.astype('>i4').tobytes(), [], pg.astype(np.int64)
+        ckey = P._canonical_flip_and_key_c(cg, ng, want_key=True)[1]
+        cand = [cg == g for g in range(ng)]
+        return ckey, cand, pg.astype(np.int64)
+    masks, group = _mirror_info(P)
+    return _canonical_key(P, masks), masks, group
 
 
 def _images(P, masks, people=None, max_groups=None):
@@ -553,15 +598,7 @@ class _Model:
         """{(a, b): raw code} of every related pair of the block's skeleton (cached)."""
         if self._skel_rel is None:
             q = self.P0.quotient()
-            ty = _Typer(q)
-            node = q.node_of_row.tolist()
-            rel = {}
-            for a in range(self.n):
-                for b in range(a + 1, self.n):
-                    c = ty.relationship(node[a], node[b])
-                    if c != _UN:
-                        rel[(a, b)] = c
-            self._skel_rel = rel
+            self._skel_rel = _Typer(q).all_pairs(q.node_of_row)
         return self._skel_rel
 
     def pair_terms(self, rel):
@@ -949,18 +986,13 @@ class _Search:
         q = P.quotient()
         ty = _Typer(q)
         node = q.node_of_row.tolist()
-        rel = {}
-        for a in range(M.n):
-            for b in range(a + 1, M.n):
-                c = ty.relationship(node[a], node[b])
-                if c != _UN:
-                    rel[(a, b)] = c
+        rel = ty.all_pairs(q.node_of_row)
         E = sum(M.delta(k, M.mapped(c)) for k, c in rel.items())
-        masks, group = _mirror_info(P)
+        ckey, masks, group = _mirror_and_canon(P)
         ages = {comp: M.age_component(q, comp, group)
                 for comp in _components(rel, range(M.n))}
         st = _State(P=P, depth=depth, rel=rel, E=E, G=G, ages=ages, n_groups=len(masks),
-                    decided=decided, key=_canonical_key(P, masks), masks=masks, n_gen=n_gen)
+                    decided=decided, key=ckey, masks=masks, n_gen=n_gen)
         if M.ev is not None:
             st.X = sum(M.extra(k, c) for k, c in rel.items())
         if M.set_terms:
@@ -1043,7 +1075,7 @@ class _Search:
                     def nested(b, c):
                         for x in lines_to(b):
                             for y in lines_to(c):
-                                if y in ty.routes(x) or x in ty.routes(y):
+                                if ty.is_ancestor_or_self(x, y) or ty.is_ancestor_or_self(y, x):
                                     return True
                         return False
                     v, pen = ev.overlap_focal(a, sided, nested)
@@ -1225,11 +1257,20 @@ class _Search:
         group) of P2 when known; `ty` reuses a `_Typer(P2.quotient())` already built."""
         M = self.M
         q0, q = base.quotient(), P2.quotient()
-        C0 = q0.n_classes
-        pair = np.unique(q.cls * C0 + q0.cls)
-        newc = pair // C0
-        cnt = np.bincount(newc, minlength=q.n_classes)
-        merged = np.flatnonzero(cnt > 1)
+        lib = Sl._slots_lib()
+        if lib is not None:
+            mbuf = np.empty(q.n_classes, dtype=np.int32)
+            nm = lib.ped_merged_classes(
+                int(q.cls.size), q.n_classes,
+                Sl._build.ptr(q.cls), Sl._build.ptr(q0.cls), Sl._build.ptr(mbuf),
+            )
+            merged_list = mbuf[:nm].tolist()
+        else:
+            C0 = q0.n_classes
+            pair = np.unique(q.cls.astype(np.int64) * C0 + q0.cls)
+            newc = pair // C0
+            cnt = np.bincount(newc, minlength=q.n_classes)
+            merged_list = np.flatnonzero(cnt > 1).tolist()
         node = q.node_of_row.tolist()
         key_t = M.unc[t]['key']
         if ty is None:
@@ -1239,7 +1280,7 @@ class _Search:
             if M.mapped(ty.relationship(node[key_t[0]], node[key_t[1]])) != code:
                 return None
         aff = set()
-        for x in merged.tolist():
+        for x in merged_list:
             aff |= ty.descendants(x)
         row_of = {nd: a for a, nd in enumerate(node)}
         aff_people = sorted(row_of[x] for x in aff if x in row_of)
@@ -1250,7 +1291,7 @@ class _Search:
         done = set()
         for a in aff_people:
             near = set()
-            for x in ty.routes(node[a]):
+            for x in ty.ancestors(node[a]):
                 near |= ty.descendants(x)
             for x in near:
                 b = row_of.get(x)
@@ -1282,8 +1323,7 @@ class _Search:
         if key_t not in done:
             return None
         if mirror is None:
-            masks, group = _mirror_info(P2)
-            ckey = _canonical_key(P2, masks)
+            ckey, masks, group = _mirror_and_canon(P2)
         else:
             ckey, masks, group = mirror
         new_comps = _components(rel, aff_people)
@@ -1405,8 +1445,7 @@ class _Search:
                     continue                    # `child` would reject it: skip the keys
                 mi = self.ccache.get(ek)
                 if mi is None:
-                    masks, group = _mirror_info(P2)
-                    mi = (_canonical_key(P2, masks), masks, group)
+                    mi = _mirror_and_canon(P2)
                     self.ccache[ek] = mi
                 if mi[0] in seen or mi[0] in later:
                     self.n_dup += 1

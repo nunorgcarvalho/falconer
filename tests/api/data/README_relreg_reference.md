@@ -30,3 +30,33 @@ itself change) with
     FALCONER_SIBREG_REF=/path/to/ukb_replication_package python3 tests/api/_relreg_reference.py
 
 The array keys are `<package function>__<output>`; the file loads with `allow_pickle=False`.
+
+## Round 2: two traits, kinds of pair, strata and moderators
+
+The PI's second, also unpublished, package (modules `relreg_lib` and `ukbext_lib`) extends the
+first to the genetic covariance and correlation of two traits, pooling over kinds of relative
+pair, strata with any number of levels, moderated regression and a few utilities. falconer's
+counterparts (`relreg.fit_cross`, `relreg.pool`, `relreg.fit_by_kind`,
+`relreg.fit_cross_by_kind`, `relreg.by_stratum`, `relreg.moderated` and the utilities listed in
+the `relreg` module docstring) are checked against it in `tests/api/test_relreg_cross_api.py`
+the same way:
+
+- **Golden values (always run).** `relreg_round2_golden.npz` (numbers only; keys
+  `<package function>__<output>`), to a relative tolerance of 1e-10, except for the covariate
+  projection of a matrix, which the package computes in single precision (1e-5).
+- **Live comparison (optional).** Set `FALCONER_SIBREG_REF_ROUND2` to a directory holding the
+  round-2 package. On the O2 cluster our copy is at
+
+      /n/groups/price/nuno/h2est/data/input/sibreg_packages/round2/ukb_extension_package
+
+  so the live tests run with
+
+      FALCONER_SIBREG_REF_ROUND2=/n/groups/price/nuno/h2est/data/input/sibreg_packages/round2/ukb_extension_package pytest tests/api/test_relreg_cross_api.py
+
+Regenerate `relreg_round2_golden.npz` with
+
+    FALCONER_SIBREG_REF_ROUND2=/path/to/ukb_extension_package python3 tests/api/_relreg_reference.py --round 2
+
+Where falconer's convention differs from the package's (for example, differences between kinds
+are reported as "set minus reference"), the test converts before comparing; the module
+docstring of `falconer/relreg.py` lists the differences.

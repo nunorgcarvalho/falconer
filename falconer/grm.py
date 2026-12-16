@@ -76,7 +76,7 @@ import numpy as np
 from . import build as _build
 from .threads import available_cpus, blas_threads
 
-__all__ = ['allele_freq', 'build', 'dgrm', 'rdr', 'write', 'MISSING', 'DGRM_METHODS']
+__all__ = ['allele_freq', 'build', 'dgrm', 'rdr', 'write', 'project_covariates', 'MISSING', 'DGRM_METHODS']
 
 MISSING = ('mean', 'pairwise')
 
@@ -1392,3 +1392,44 @@ def dgrm(geno, *, method='between_chroms', chrom=None, rows=None, freq=None, wit
     out.timing = timing
     say('done in %.1f s (decode %.1f s, products %.1f s)' % (timing['total'], t_dec, t_mul))
     return out
+
+
+def project_covariates(K, covariates, *, chunk=2000):
+    """Residualize a dense relationship matrix on covariates: K is replaced by P K P, where P
+    projects onto the complement of the span of an intercept and the covariates.
+
+    Use this when the phenotypes entering a regression on the entries of K (Haseman-Elston and
+    its relatives) were themselves adjusted for those covariates.  The adjustment removes from
+    the phenotype products whatever the covariates explain, but not from K; when the covariates
+    capture much of the variation in K's off-diagonal entries (ancestry PCs in a sample with
+    population structure), the unadjusted K inflates the regression's denominator alone and
+    biases every estimate toward zero.  `falconer.he.fit` handles covariates exactly through its
+    own moment equations and does not need this.
+
+    K: (n, n) ndarray, overwritten with the result and returned.  The update is
+    P K P = K - Q (Q'K) - (K Q) Q' + Q (Q'K Q) Q' with Q an orthonormal basis of the covariate
+    span (from an SVD; constant or collinear columns add nothing), applied `chunk` rows at a
+    time so no second n x n array is allocated.  Q is stored in K's floating type (float32 for a
+    float32 K).  covariates: (n, c), no missing values.  Reference: relreg_lib.
+    project_out_of_matrix of the PI's round-2 package (which always works in float32)."""
+    K = np.asarray(K)
+    if K.ndim != 2 or K.shape[0] != K.shape[1]:
+        raise ValueError('K must be a square matrix, got shape %s' % (K.shape,))
+    n = K.shape[0]
+    cov = np.asarray(covariates, dtype=float).reshape(n, -1)
+    if not np.isfinite(cov).all():
+        raise ValueError('covariates must have no missing values')
+    span = np.hstack([np.ones((n, 1)), cov])
+    U, sv, _ = np.linalg.svd(span, full_matrices=False)
+    rank = int((sv > sv[0] * max(span.shape) * np.finfo(float).eps).sum())
+    dtype = np.float32 if K.dtype == np.float32 else np.float64
+    Q = np.ascontiguousarray(U[:, :rank], dtype=dtype)
+    left = Q.T @ K                     # (r, n)
+    right = K @ Q                      # (n, r)
+    core = left @ Q                    # (r, r)
+    step = int(chunk)
+    for lo in range(0, n, step):
+        hi = min(n, lo + step)
+        Qr = Q[lo:hi]
+        K[lo:hi] -= Qr @ left + right[lo:hi] @ Q.T - (Qr @ core) @ Q.T
+    return K

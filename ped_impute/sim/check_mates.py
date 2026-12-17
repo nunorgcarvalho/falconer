@@ -23,8 +23,9 @@ run       layer 3 (`multiway.infer_pedigrees`, the defaults, phase terms on) and
           Reports:
           * co-parent placement: for the pairs of people of one block that are co-parents in
             truth (parents of a cohort member or of an ancestor of one within the slot depth)
-            or listed, the posterior of being co-parents, by group (listed / unlisted, true /
-            not, common child sampled or latent);
+            or listed, the posterior of being co-parents (`mates.coparent_posteriors`: the
+            kept pedigrees, and the windows' marginals where a block was windowed), by group
+            (listed / unlisted, true / not, common child sampled or latent);
           * in-law classes (variant r0.6 and link): rows with p >= 0.5 against the truth,
             per class: precision against every true in-law path (all true mate pairs of the
             cohort, true relationships), recall against the paths the layer can see (true
@@ -32,7 +33,8 @@ run       layer 3 (`multiway.infer_pedigrees`, the defaults, phase terms on) and
           * `mate_offspring`: mean p_both over listed pairs against the true rate;
           * kept-pedigree weights: blocks with several kept pedigrees, and how far each
             variant moved the blocks' weights from 'none' (and the pattern variants from
-            'r0.6');
+            'r0.6'); the same for the windows' co-parent table (`window_coparents`) and for
+            the co-parent posteriors of the true co-parents of a latent offspring;
           * placement by pattern (pattern variants): the co-parent posterior of true and false
             co-parent pairs by their simulated match pattern.  --variants runs a subset.
           Writes `report.json`.
@@ -313,6 +315,38 @@ def weight_change(r, ref):
     return out
 
 
+def _window_p(r):
+    w = getattr(r, 'window_coparents', None)
+    if w is None:
+        return {}
+    return {(a, c): p for a, c, p in zip(w['id1'].tolist(), w['id2'].tolist(), w['p'].tolist())}
+
+
+def window_change(r, ref):
+    """The window co-parent table (`window_coparents`) of a result and, against a reference,
+    how many of its rows moved by more than 1e-9 and the largest move (aggregates only)."""
+    w = _window_p(r)
+    out = {'n_rows': len(w), 'n_rows_p_over_0.5': sum(p > 0.5 for p in w.values())}
+    if ref is not None:
+        w0 = _window_p(ref)
+        moves = [abs(w.get(k, 0.0) - w0.get(k, 0.0)) for k in set(w) | set(w0)]
+        out['n_rows_moved'] = sum(m > 1e-9 for m in moves)
+        out['max_move'] = max(moves, default=0.0)
+    return out
+
+
+def latent_change(p, p0):
+    """For the true co-parents of a latent offspring (one block): their number, mean co-parent
+    posterior and, against a reference variant, how many moved by more than 1e-9 and the
+    largest move (aggregates only)."""
+    out = {'n': len(p), 'mean_p': float(np.mean(list(p.values()))) if p else None}
+    if p0 is not None:
+        moves = [abs(p[k] - p0.get(k, 0.0)) for k in p]
+        out['n_moved'] = sum(m > 1e-9 for m in moves)
+        out['max_move'] = max(moves, default=0.0)
+    return out
+
+
 def stage_run(args):
     with open(os.path.join(args.out, 'cache.pkl'), 'rb') as f:
         c = pickle.load(f)
@@ -340,7 +374,7 @@ def stage_run(args):
         p: sum(v == p for v in drawn.values()) for p in ('same_day', 'same_home', 'same_cell',
                                                         'apart')}
     listable = np.asarray(inp.individuals['mate_listable'], dtype=bool)
-    results = {}
+    results, lat_p = {}, {}
     for name, prm in variants.items():
         t0 = time.time()
         if prm is None:
@@ -356,7 +390,7 @@ def stage_run(args):
         if args.save:
             with open(os.path.join(args.out, 'result_%s.pkl' % name), 'wb') as f:
                 pickle.dump(r, f)
-        cop, _ = Mt._pedigree_coparents(r)
+        cop, _ = Mt.coparent_posteriors(r)
         pc = {}
         for (b, a, d), p in cop.items():
             pc[(a, d)] = pc.get((a, d), 0.0) + p
@@ -364,6 +398,7 @@ def stage_run(args):
         cand = set(tco) | listed | {(min(pos[a], pos[d]), max(pos[a], pos[d]))
                                     for (a, d), p in pc.items() if p >= 0.01}
         groups = {}
+        lat_p[name] = {}
         for k in cand:
             a, d = k
             if blk[a] < 0 or blk[a] != blk[d]:
@@ -380,6 +415,8 @@ def stage_run(args):
             q = min(max(p if truth else 1 - p, 1e-6), 1.0)
             s['sum_logscore'] += math.log(q)
             s['n_correct'] += int((p >= 0.5) == truth)
+            if truth and tco[k] == 'latent':
+                lat_p[name][k] = p
         if name.startswith('pattern'):
             bp = {}
             for k in cand:
@@ -409,10 +446,19 @@ def stage_run(args):
                                  'mean_p_both_listed': float(mo['p_both'][sel].mean())
                                  if sel.any() else None}
         out['variants'][name]['weights'] = weight_change(r, results.get('none'))
+        out['variants'][name]['window_coparents'] = window_change(r, results.get('none'))
+        out['variants'][name]['latent_coparents'] = latent_change(lat_p[name],
+                                                                  lat_p.get('none'))
+        for ref in ('r0.6', 'pattern'):
+            if ref != name and ref in results and (name.startswith('pattern') or
+                                                    ref == 'pattern'):
+                out['variants'][name]['weights_vs_' + ref] = weight_change(r, results[ref])
+                out['variants'][name]['window_coparents_vs_' + ref] = window_change(
+                    r, results[ref])
+                out['variants'][name]['latent_coparents_vs_' + ref] = latent_change(
+                    lat_p[name], lat_p[ref])
         if name.startswith('pattern'):
             out['variants'][name]['placement_by_pattern'] = bp
-            if 'r0.6' in results:
-                out['variants'][name]['weights_vs_r0.6'] = weight_change(r, results['r0.6'])
         log('%s: %.0fs %s' % (name, time.time() - t0, json.dumps(groups)))
         log('%s weights: %s' % (name, json.dumps(out['variants'][name]['weights'])))
     # truth of mate_offspring: per (listed pair, offspring row) is it the child of both

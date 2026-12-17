@@ -25,7 +25,8 @@ __all__ = ['PedImputeResult', 'FamilyStructure', 'moment_tables']
 _MOMENT_TABLES = ('couples', 'proband_couple', 'couple_relative', 'couple_couple',
                   'kinship_expected')
 _OUTPUT_TABLES = ('pairs', 'skeleton', 'pedigrees', 'pedigree_weights', 'blocks',
-                  'components', 'mate_pairs', 'mate_offspring', 'inlaws', 'networks')
+                  'components', 'window_coparents', 'mate_pairs', 'mate_offspring', 'inlaws',
+                  'networks')
 
 
 @dataclass
@@ -292,6 +293,9 @@ class PedImputeResult(Result):
                       averaged over the pedigree posterior, or None
     latent            {'block', 'iid', 'p'} arrays: the probability that each latent person
                       exists (is listed by the kept pedigrees), or None
+    window_coparents  table 'window_coparents': co-parent marginals of the dense driver's
+                      windows for pairs no exactly searched piece holds (`dense` module notes),
+                      or None
     mate_pairs, mate_offspring, inlaws, networks   the mates and in-laws layer (`mates`
                       module notes), or None without a mates table
     `outputs.assemble` builds the record from the three layers.
@@ -313,10 +317,11 @@ class PedImputeResult(Result):
     mate_offspring: dict = None
     inlaws: dict = None
     networks: dict = None
+    window_coparents: dict = None
 
     _dict_exclude = ('pairs', 'skeleton', 'pedigrees', 'pedigree_weights', 'blocks',
                      'components', 'iids', 'sex', 'moments', 'latent', 'mate_pairs',
-                     'mate_offspring', 'inlaws', 'networks')
+                     'mate_offspring', 'inlaws', 'networks', 'window_coparents')
 
     def validate(self):
         """Validate every table present (normalizing it in place) and the links between them;

@@ -77,7 +77,13 @@ blend); `pedigrees` and `pedigree_weights` list the product's most probable
 with the listed share of the product in `diagnostics['joint_listed_mass_min']`.  A block's
 residual is $1 - \prod_g (1 - r_g)$ over its groups.  The rest of a block with windowed pairs
 keeps its skeleton pedigree, with residual 1 and `approximate` (flag 'windowed'; its pair
-marginals in `pairs` are the windows'); a block searched as pieces is flagged 'split'.
+marginals in `pairs` are the windows'); a block searched as pieces is flagged 'split'.  The
+windows' pedigrees are not listed, but their co-parent marginals are: `window_coparents` holds,
+for every pair of people of one block that no exactly searched piece holds and that some window
+makes co-parents, the combined window marginal (`dense` module notes; co-parents through a
+latent offspring would otherwise read 0 in the skeleton pedigree), with the part through a
+latent offspring and the spread across the windows that hold both;
+`diagnostics['window_coparents']` sums it up.
 
 Public names: assemble, average_moments, joint_matrix, check_joint_psd, latent_table,
 read_ped, write_ped, MAX_JOINT_PEDIGREES.
@@ -424,6 +430,39 @@ def _block_groups(L2, L3):
     return dict(out)
 
 
+def _window_coparents(L2, L3, groups_of, iids):
+    """The table 'window_coparents' (module notes): the dense driver's combined window co-parent
+    marginals (`dense.DenseLayer3.coparents`) for the pairs of one block of `L2` that no exactly
+    searched group (a block or a piece) holds; None when layer 3 has no windows."""
+    cop = getattr(L3, 'coparents', None)
+    if not cop:
+        return None
+    gid = np.full(L2.n, -1, dtype=_I64)
+    k = 0
+    for gs in groups_of.values():
+        for g in gs:
+            if g.kind in ('block', 'piece'):
+                gid[np.asarray(g.reps, dtype=_I64)] = k
+                k += 1
+    blk = np.asarray(L2.block_of)
+    rows = []
+    for (a, b), v in cop.items():
+        if blk[a] < 0 or blk[a] != blk[b] or (gid[a] >= 0 and gid[a] == gid[b]):
+            continue
+        x, y = str(iids[a]), str(iids[b])
+        if x > y:
+            x, y = y, x
+        rows.append((x, y, int(blk[a]), v['p'], v['p_latent'], v['n_windows'], v['p_min'],
+                     v['p_max']))
+    rows.sort()
+    cols = list(zip(*rows)) if rows else [[]] * 8
+    return S.validate_table('window_coparents', {
+        'id1': np.array(cols[0], dtype=str), 'id2': np.array(cols[1], dtype=str),
+        'block': np.array(cols[2], dtype=_I64), 'p': np.array(cols[3], dtype=float),
+        'p_latent': np.array(cols[4], dtype=float), 'n_windows': np.array(cols[5], dtype=_I64),
+        'p_min': np.array(cols[6], dtype=float), 'p_max': np.array(cols[7], dtype=float)})
+
+
 def _joint_pedigrees(weights, cap):
     """The most probable members of the product of the groups' pedigree sets: a list of
     (index per group, product weight), most probable first, at most `cap` of them.  `weights`
@@ -636,6 +675,11 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
             from .density import density as _density
             dens = _density(res, layer2=L2).headline()
         diag['density'] = dens
+    wcop = _window_coparents(L2, L3, groups_of, iids)
+    if wcop is not None:
+        diag['window_coparents'] = dict(getattr(L3, 'coparent_summary', {}) or {},
+                                        n_rows=int(wcop['p'].size),
+                                        n_rows_p_over_0_5=int((wcop['p'] > 0.5).sum()))
     diag.update({'n_unsearched_blocks': len(unsearched), 'n_couples': int(offset),
                  'n_split_blocks': n_split, 'n_windowed_blocks': n_windowed,
                  'n_joint_truncated_blocks': n_truncated, 'joint_listed_mass_min': listed_min})
@@ -643,7 +687,7 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
                           skeleton=L2.skeleton_table(),
                           pedigrees=pedigrees, pedigree_weights=weights, blocks=blocks,
                           components=comp, iids=iids, sex=sex, params=p,
-                          moments=moments, latent=latent,
+                          moments=moments, latent=latent, window_coparents=wcop,
                           diagnostics=diag).validate()
     if mates is not None:
         from . import mates as Mt

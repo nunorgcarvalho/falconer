@@ -74,14 +74,23 @@ bound needs to credit.  They enter through `multiway.rescore_block` (`terms['mat
 mode 'rescore' (the default) and as a re-scoring after the search in mode 'search'
 (`multiway.layer3_block`); the dense driver's windows carry them when they hold both people.
 
+**Co-parents in the outputs** (`coparent_posteriors`).  The posterior that two people of one
+block are co-parents is the weight of the kept pedigrees that make them so (`pedigrees`,
+`pedigree_weights`).  Where the dense driver windowed part of a block, those tables hold its
+skeleton only, which has first-degree links, so co-parents through a latent offspring would read
+0; for the pairs no exactly searched piece holds, the posterior is the larger of the tables'
+value (1 for a skeleton link, which is certain) and the windows' marginal (`window_coparents`,
+`dense` module notes).  Where a piece was searched exactly, its pedigrees are used as they are.
+
 **Outputs** (`mate_tables`, called by `outputs.assemble(mates=...)`):
 
 * `mate_pairs`: every listed pair (status 'ok', 'related' when layer 1 calls the two
   relatives through degree 3 with probability above one half, which v1 cannot model and
   leaves out of the term, or 'outside' when a mate is not in the cohort) and every *genetic*
   co-parent pair the kept pedigrees give probability of at least `min_p` that is not listed
-  (source 'genetic', `p_edge` its posterior); `p_coparent` is the posterior over the block's
-  kept pedigrees, 0 for two people of one component in different blocks (no pedigree can make
+  (source 'genetic', `p_edge` its posterior); `p_coparent` is the co-parent posterior
+  (`coparent_posteriors`: the block's kept pedigrees, and the windows' marginals where the block
+  was windowed), 0 for two people of one component in different blocks (no pedigree can make
   them co-parents), NaN otherwise (the data are silent);
 * `mate_offspring`: per mate pair and sampled offspring of either, the posterior that it is the
   pair's own (`p_both`) or of one of them only (`p_one`), from the block's pedigrees when all
@@ -97,8 +106,8 @@ mode 'rescore' (the default) and as a re-scoring after the search in mode 'searc
   who is not listed (about 40% of real partnerships in UK Biobank) are absent;
 * `networks`: family networks, the components of layer 2 joined by mate edges, for reporting.
 
-Public names: MateParams, MateEvidence, mate_tables, coparent_pairs, pair_pattern, PATTERNS,
-PATTERN_LOG_LR, INLAW_CLASSES.
+Public names: MateParams, MateEvidence, mate_tables, coparent_pairs, coparent_posteriors,
+pair_pattern, PATTERNS, PATTERN_LOG_LR, INLAW_CLASSES.
 """
 import math
 from dataclasses import dataclass, asdict, field
@@ -108,8 +117,8 @@ import numpy as np
 from . import schema as S
 from . import types as T
 
-__all__ = ['MateParams', 'MateEvidence', 'mate_tables', 'coparent_pairs', 'pair_pattern',
-           'PATTERNS', 'PATTERN_LOG_LR', 'INLAW_CLASSES']
+__all__ = ['MateParams', 'MateEvidence', 'mate_tables', 'coparent_pairs', 'coparent_posteriors',
+           'pair_pattern', 'PATTERNS', 'PATTERN_LOG_LR', 'INLAW_CLASSES']
 
 _PAR, _CHI, _FS = 'u1v0a1', 'u0v1a1', 'u1v1a2'
 _KEYS = ('mate_home', 'mate_area', 'mate_center', 'mate_date')
@@ -391,6 +400,25 @@ def _pedigree_coparents(result):
     return cop, kid
 
 
+def coparent_posteriors(result):
+    """({(block, a, b): p}, {(block, a, b): source}) the posterior that two sampled people of one
+    block are co-parents (ids, a < b; module notes, 'Co-parents in the outputs'): from the kept
+    pedigrees (`pedigrees`, `pedigree_weights`), and for the pairs no exactly searched piece
+    holds, the larger of that and the dense driver's window marginal (`window_coparents`).
+    Sources: 'pedigrees' or 'windows'."""
+    cop, _ = _pedigree_coparents(result)
+    src = {k: 'pedigrees' for k in cop}
+    w = getattr(result, 'window_coparents', None)
+    if w is not None:
+        for a, c, b, p in zip(w['id1'].tolist(), w['id2'].tolist(), w['block'].tolist(),
+                              w['p'].tolist()):
+            k = (int(b), a, c)
+            if p > cop.get(k, 0.0):
+                cop[k] = float(p)
+                src[k] = 'windows'
+    return cop, src
+
+
 def _legs(pairs, min_p):
     """({x: [(y, code from x, p)]}, {(x, y): P(blood relatives through degree 3)}) from the
     reported pair marginals (orientations summed)."""
@@ -512,7 +540,8 @@ def mate_tables(result, L2, me, *, params=None):
     iids = np.asarray(result.iids).astype(str)
     pos = {x: k for k, x in enumerate(iids.tolist())}
     comp, blk = np.asarray(L2.component), np.asarray(L2.block_of)
-    cop, kid = _pedigree_coparents(result)
+    _, kid = _pedigree_coparents(result)
+    cop, cop_src = coparent_posteriors(result)
     cop_any = {}
     for (b, a, c), p in cop.items():
         cop_any[(a, c)] = cop_any.get((a, c), 0.0) + p
@@ -626,5 +655,10 @@ def mate_tables(result, L2, me, *, params=None):
                                    if (mof['source'] == 'listed').any() else math.nan),
             'largest_network': int(size.max()) if size.size else 0,
             'genetic_edges_by_pattern': _edges_by_pattern(me, mp, pos),
+            'n_coparent_from_windows': int(sum(v == 'windows' for v in cop_src.values())),
+            'n_listed_coparent_from_windows': int(sum(
+                cop_src.get((int(b), a, c)) == 'windows' for a, c, s_, b in
+                zip(mp['id1'].tolist(), mp['id2'].tolist(), mp['source'].tolist(),
+                    mp['block'].tolist()) if s_ == 'listed' and b >= 0)),
             'params': prm.to_dict()}
     return tabs, diag

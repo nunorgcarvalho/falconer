@@ -53,6 +53,21 @@ searched block), `block` (an exact search of a block or a piece within budget), 
 are searched exactly as `search.infer_pedigrees` would; in a sparse cohort, where every block
 is within budget, the two give the same result.
 
+**Co-parents from the windows.**  A window's kept pedigrees are not kept (the block's pedigree
+tables give the windowed part of a block its skeleton, which has first-degree links only), so two
+people who are co-parents only through a latent offspring, for example a grandparent couple
+whose child is unsampled, would read probability 0 there.  Each window therefore also returns,
+for every pair of its people that some kept pedigree makes co-parents, the probability that
+they are (the weight of those pedigrees, normalized over the kept ones), and the part of it in
+which their shared offspring is latent.  The driver combines these per pair over the windows
+that hold both people: it takes the window whose seed set (the target pairs that made it) is
+closest to the pair, ranking by the decimation round (later first), the pair being a target
+itself, the number of the two who are seeds, the number of target pairs that touch either, and
+the smaller residual; the spread of the marginals across the windows that hold both is kept
+(`DenseLayer3.coparents`, aggregates in `coparent_summary`).  `outputs.assemble` reports them
+for the pairs no exactly searched piece holds (table `window_coparents`), and `mates` reads
+them alongside the pedigree tables, which stay authoritative where they are exact.
+
 Public names: DenseLayer3, infer_pedigrees_dense, METHODS, DEFAULT_MAX_PEOPLE,
 DEFAULT_MAX_UNCERTAIN, DEFAULT_WINDOW_PEOPLE.
 """
@@ -104,6 +119,12 @@ class DenseLayer3(Se.Layer3):
     rounds      per round: counts and seconds
     density     the cohort's density headline (`density.DensityResult.headline`: R3, the
                 headline measure, its regime, and the rest), or None
+    coparents   {(a, b): {'p', 'p_latent', 'n_windows', 'p_min', 'p_max'}}: for every pair of
+                people (rows of layer 2, a < b) that some window's kept pedigrees make
+                co-parents, the window marginals combined (module notes, 'Co-parents from the
+                windows'); `outputs.assemble` reports them in `window_coparents`
+    coparent_summary  aggregates of `coparents`: pairs, pairs held by several windows and the
+                spread of their marginals across those windows
     """
     method: np.ndarray = None
     pieces: list = field(default_factory=list, repr=False)
@@ -112,6 +133,8 @@ class DenseLayer3(Se.Layer3):
     windows: list = field(default_factory=list, repr=False)
     rounds: list = field(default_factory=list)
     density: dict = None
+    coparents: dict = field(default_factory=dict, repr=False)
+    coparent_summary: dict = field(default_factory=dict)
 
     def blocks_table(self):
         """The schema table 'blocks' over the exactly searched blocks and pieces (keyed by
@@ -146,6 +169,7 @@ class DenseLayer3(Se.Layer3):
                     'window_seconds_total': float(sec.sum()),
                     'window_people_max': int(max((x['people'] for x in w), default=0)),
                     'windows_approximate': int(sum(x['approximate'] for x in w)),
+                    'window_coparents': self.coparent_summary,
                     'rounds': self.rounds})
         return out
 
@@ -1182,11 +1206,90 @@ def _run(job):
         return key, {'pair_post': br.pair_post, 'seconds': br.stats['seconds'],
                      'approximate': bool(br.approximate), 'residual': float(br.residual),
                      'people': int(br.stats['n_people']),
-                     'uncertain': int(br.stats['n_uncertain'])}
+                     'uncertain': int(br.stats['n_uncertain']),
+                     'reps': np.asarray(br.reps, dtype=np.int64),
+                     'coparents': _coparent_marginals(br)}
     for h in br.hypotheses:
         if kw.get('_drop_partitions'):
             h.partition = None
     return key, br
+
+
+def _coparent_marginals(br):
+    """{(a, b): (p, p_latent)} over the kept pedigrees of a block result, for every pair of its
+    people (rows of layer 2, a < b) that some kept pedigree makes co-parents: p the weight of the
+    pedigrees in which a and b are the mother and the father of one class (sampled or latent),
+    p_latent of those in which they are the parents of a latent class.  Weights normalized over
+    the kept pedigrees (the residual is not described)."""
+    reps = np.asarray(br.reps, dtype=np.int64)
+    tot = sum(h.p for h in br.hypotheses)
+    acc = {}
+    if tot <= 0:
+        return acc
+    for h in br.hypotheses:
+        if h.partition is None:
+            raise ValueError('a window result has no partitions')
+        q = h.partition.quotient()
+        m, f, row = q.mother, q.father, q.row
+        k = np.flatnonzero((m >= 0) & (f >= 0))
+        a, b = row[m[k]], row[f[k]]
+        ok = (a >= 0) & (b >= 0)
+        anyp, latp = set(), set()
+        for x, y, lat in zip(a[ok].tolist(), b[ok].tolist(), (row[k[ok]] < 0).tolist()):
+            x, y = int(reps[x]), int(reps[y])
+            key = (min(x, y), max(x, y))
+            anyp.add(key)
+            if lat:
+                latp.add(key)
+        w = h.p / tot
+        for key in anyp:
+            v = acc.get(key, (0.0, 0.0))
+            acc[key] = (v[0] + w, v[1] + (w if key in latp else 0.0))
+    return acc
+
+
+def _combine_coparents(wins):
+    """Combine the windows' co-parent marginals per pair of people (module notes, 'Co-parents
+    from the windows').  `wins` is a list of dicts {'reps', 'coparents', 'seeds' (set of rows),
+    'seed_pairs' (set of (a, b)), 'round', 'residual'}.  Returns ({(a, b): {'p', 'p_latent',
+    'n_windows', 'p_min', 'p_max'}}, summary dict)."""
+    pairs = set()
+    for w in wins:
+        pairs.update(w['coparents'])
+    if not pairs:
+        return {}, {'n_pairs': 0, 'n_pairs_multi': 0}
+    people = {x for pr in pairs for x in pr}
+    win_of = {}
+    for i, w in enumerate(wins):
+        for x in w['reps'].tolist():
+            if x in people:
+                win_of.setdefault(int(x), []).append(i)
+    out = {}
+    spreads = []
+    for a, b in sorted(pairs):
+        hold = sorted(set(win_of.get(a, ())) & set(win_of.get(b, ())))
+        best, ps = None, []
+        for i in hold:
+            w = wins[i]
+            v = w['coparents'].get((a, b), (0.0, 0.0))
+            ps.append(v[0])
+            touch = sum(1 for s in w['seed_pairs'] if a in s or b in s)
+            rank = (w['round'], (a, b) in w['seed_pairs'], (a in w['seeds']) + (b in w['seeds']),
+                    touch, -w['residual'], -i)
+            if best is None or rank > best[0]:
+                best = (rank, v)
+        out[(a, b)] = {'p': float(best[1][0]), 'p_latent': float(best[1][1]),
+                       'n_windows': len(hold), 'p_min': float(min(ps)), 'p_max': float(max(ps))}
+        if len(hold) > 1:
+            spreads.append(max(ps) - min(ps))
+    sp = np.array(spreads)
+    summ = {'n_pairs': len(out), 'n_pairs_multi': int(sp.size),
+            'spread_mean': float(sp.mean()) if sp.size else 0.0,
+            'spread_max': float(sp.max()) if sp.size else 0.0,
+            'n_spread_over_0.5': int((sp > 0.5).sum()),
+            'n_pairs_p_over_0.5': int(sum(v['p'] > 0.5 for v in out.values())),
+            'n_pairs_latent_over_0.5': int(sum(v['p_latent'] > 0.5 for v in out.values()))}
+    return out, summ
 
 
 def _run_all(jobs, procs):
@@ -1281,6 +1384,7 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
     post = res.post.copy()
     method = np.zeros(m, dtype=np.int8)
     blocks_out, pieces, windows, round_stats = {}, [], [], []
+    win_cop = []                           # per window: its co-parent marginals and seeds
     piece_block, piece_round = [], []
     kw_block = dict(search_kw, time_limit=block_time_limit, depth=depth, min_gap=min_gap)
     kw_win = dict(search_kw, time_limit=window_time_limit, depth=depth, min_gap=min_gap)
@@ -1406,6 +1510,12 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                 windows.append({k: out[k] for k in ('people', 'uncertain', 'seconds',
                                                      'approximate', 'residual')}
                                | {'targets': len(trs), 'round': rnd})
+                rp, pd_ = np.asarray(cur_L2.rep), cur_res.data
+                sp = {(int(min(x, y)), int(max(x, y))) for x, y in
+                      zip(rp[pd_.row1[trs]].tolist(), rp[pd_.row2[trs]].tolist())}
+                win_cop.append({'reps': out['reps'], 'coparents': out['coparents'],
+                                'seed_pairs': sp, 'seeds': {x for pr in sp for x in pr},
+                                'round': rnd, 'residual': out['residual']})
             else:
                 bid = len(pieces)
                 L2x, bx = src[key]
@@ -1436,6 +1546,7 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                           max_degree=p['max_degree'], max_block=p['max_block'],
                           depth=p['depth'], min_gap=p['min_gap'])
     searched = method != _L1
+    coparents, cop_summary = _combine_coparents(win_cop)
     return DenseLayer3(blocks=blocks_out, post=post, searched=searched,
                        params={'max_people': max_people, 'max_uncertain': max_uncertain,
                                'window_people': window_people,
@@ -1450,4 +1561,5 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                        _res=res, _L2=L2, method=method, pieces=pieces,
                        piece_block=np.array(piece_block, dtype=np.int64),
                        piece_round=np.array(piece_round, dtype=np.int64), windows=windows,
-                       rounds=round_stats, density=dens)
+                       rounds=round_stats, density=dens, coparents=coparents,
+                       coparent_summary=cop_summary)

@@ -15,7 +15,7 @@ Input tables (section 6.1)         individuals, pair_summary, segments, side_evi
                                    known_links, universe, mates
 Mates and in-laws (`mates`)        mate_pairs, mate_offspring, inlaws, networks
 Output tables (section 6.3)        pairs, skeleton, pedigrees, pedigree_weights, blocks,
-                                   components
+                                   components, window_coparents
 Hand-over tables (section 7.1)     couples, proband_couple, couple_relative, couple_couple,
                                    kinship_expected
 
@@ -295,6 +295,16 @@ SPECS = {s.name: s for s in [
         _c('block', 'int', True), _c('n_sampled', 'int', True), _c('n_latent', 'int', True),
         _c('n_pedigrees', 'int', True), _c('entropy', 'float', True), _c('flags', 'str'),
     ), key=('block',), unique=True),
+    TableSpec('window_coparents', (
+        _c('id1', 'str', True), _c('id2', 'str', True), _c('block', 'int', True),
+        _c('p', 'float', True, note='probability that the two are the parents of one person '
+           '(sampled or latent), from the window closest to the pair'),
+        _c('p_latent', 'float', True, note='the part of p in which the offspring is latent'),
+        _c('n_windows', 'int', True, note='windows holding both people'),
+        _c('p_min', 'float', True), _c('p_max', 'float', True),
+    ), key=('id1', 'id2'), unique=True,
+        note='co-parent marginals of the dense driver\'s windows, for pairs of one block that no '
+             'exactly searched piece holds (dense module notes)'),
     # hand-over (section 7.1)
     TableSpec('couples', (
         _c('couple_id', 'int', True), _c('oriented', 'bool', True),

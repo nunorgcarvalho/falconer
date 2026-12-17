@@ -14,7 +14,9 @@ Checks:
   * without a mates table every output is unchanged (bit-identical);
   * outputs: mate_pairs, mate_offspring, inlaws (named classes, two-edge paths, mates outside
     the cohort) and networks validate and have the expected rows and probabilities;
-  * a pair layer 1 calls relatives is marked 'related' and left out of the term.
+  * a pair layer 1 calls relatives is marked 'related' and left out of the term;
+  * a windowed block's co-parents through a latent child reach `window_coparents`,
+    `mates.coparent_posteriors` and `mate_pairs` with the window's marginal.
 Simulated data only.
 
     python3 tests/api/test_ped_impute_mates.py        (or: pytest tests/api)
@@ -201,6 +203,53 @@ def test_no_mates_is_unchanged():
         assert np.array_equal(a.pairs[k], b.pairs[k])
     assert np.array_equal(a.pedigree_weights['p'], b.pedigree_weights['p'])
     assert a.inlaws is None and a.mate_pairs is None
+
+
+def test_windowed_latent_coparents_reach_the_outputs():
+    """A block over budget is windowed: its pedigree tables hold only the skeleton, so the
+    grandparent couple (co-parents through a latent child) reads 0 there; the window's
+    co-parent marginal reaches `window_coparents` and `mate_pairs.p_coparent`, and equals the
+    exact search's when the window holds the whole block."""
+    inp, res, L2, L3x, me = _gp(listed=True)
+    p_exact = _p_co(L2, L3x)
+    ids = inp.individuals['iid']
+    dkw = {'max_people': 2, 'window_people': 3, 'cousin_fallback': False, 'block_cut': False}
+    L3w = MW.infer_pedigrees(L2, res, None, mates=me, delta=MW.DEFAULT_SEARCH_DELTA,
+                             dense_kw=dkw)
+    assert L3w.windows and not L3w.blocks
+    assert L3w.coparent_summary['n_pairs'] >= 1
+    v = L3w.coparents[(1, 2)]
+    assert abs(v['p'] - p_exact) < 1e-9 and abs(v['p_latent'] - p_exact) < 1e-9
+    assert v['n_windows'] >= 1 and v['p_min'] <= v['p'] <= v['p_max']
+    r = O.assemble(res, L2, L3w, individuals=inp.individuals, mates=me)
+    r.validate()
+    cop, _ = Mt._pedigree_coparents(r)
+    b = int(L2.block_of[1])
+    a_, c_ = sorted((ids[1], ids[2]))
+    assert cop.get((b, a_, c_), 0.0) == 0.0               # the skeleton has no such couple
+    w = r.window_coparents
+    k = (w['id1'] == a_) & (w['id2'] == c_)
+    assert k.sum() == 1 and abs(w['p'][k][0] - p_exact) < 1e-9
+    post, src = Mt.coparent_posteriors(r)
+    assert abs(post[(b, a_, c_)] - p_exact) < 1e-9 and src[(b, a_, c_)] == 'windows'
+    mp = r.mate_pairs
+    k = (mp['id1'] == a_) & (mp['id2'] == c_) & (mp['source'] == 'listed')
+    assert abs(mp['p_coparent'][k][0] - p_exact) < 1e-9
+    assert r.diagnostics['mates']['n_listed_coparent_from_windows'] == 1
+    # searched exactly, the pedigree tables are used as they are and no window table is made
+    rx = O.assemble(res, L2, L3x, individuals=inp.individuals, mates=me)
+    assert rx.window_coparents is None
+    post, src = Mt.coparent_posteriors(rx)
+    assert abs(post[(b, a_, c_)] - p_exact) < 1e-9 and src[(b, a_, c_)] == 'pedigrees'
+    # with the block-cut decomposition (the default) the block is cut at the grandchild, not
+    # windowed: the glued full-block pedigrees carry the couple, read from the pedigree tables
+    L3c = MW.infer_pedigrees(L2, res, None, mates=me, delta=MW.DEFAULT_SEARCH_DELTA,
+                             dense_kw={'max_people': 2, 'cousin_fallback': False})
+    assert not L3c.windows
+    rc = O.assemble(res, L2, L3c, individuals=inp.individuals, mates=me)
+    assert rc.window_coparents is None
+    post, src = Mt.coparent_posteriors(rc)
+    assert post[(b, a_, c_)] > 0.5 and src[(b, a_, c_)] == 'pedigrees'
 
 
 # ---- outputs ----------------------------------------------------------------------------------

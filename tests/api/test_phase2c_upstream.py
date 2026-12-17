@@ -241,8 +241,10 @@ def test_rhe_mc_matches_exact_he_and_jackknife_unbiased():
     # solver='rhe' routing via greml.fit and fit_bed, plus liability scale & n_blocks=0
     r_via_fit = greml.fit(bg3_f32, Y50[:, 0], X, solver='rhe', n_probes=25, n_blocks=60, seed=0, n_threads=1)
     assert r_via_fit.solver == 'rhe'
-    assert np.allclose(r_via_fit.h2, res50[0].h2, rtol=1e-12)
-    assert np.allclose(r_via_fit.h2_se, res50[0].h2_se, rtol=1e-12)
+    # float32 operator: the single-trait and 50-trait batches block their GEMMs differently, so
+    # they agree to float32 rounding (observed ~1e-7 relative), not to float64 precision
+    assert np.allclose(r_via_fit.h2, res50[0].h2, rtol=1e-5)
+    assert np.allclose(r_via_fit.h2_se, res50[0].h2_se, rtol=1e-5)
 
     r_noblk = greml.fit_rhe_mc(bg3_f32, Y50[:, 0], X, n_probes=25, n_blocks=0, seed=0, n_threads=1)
     assert np.allclose(r_noblk.h2, res50[0].h2, rtol=1e-5)

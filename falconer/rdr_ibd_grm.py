@@ -314,6 +314,7 @@ def trace_cohort(fam, segments, maps, labels=None, *, ids=None, degree=3, extra=
     progress        callable(done, total) or None
     other keywords go to `trace_couple`"""
     from .fam_impute.transmission import trace_couple, read_ibd, couple_pairs, pair_targets
+    from .fam_impute.transmission._carriers import node_index
     t0 = time.time()
     if ids is None:
         lb = getattr(fam, 'labels', None)
@@ -333,6 +334,8 @@ def trace_cohort(fam, segments, maps, labels=None, *, ids=None, degree=3, extra=
     couple_of, carriers, kinships, status, uncon = {}, {}, {}, {}, {}
     aset = set(anal.tolist())
     kw = dict(trace_kw)
+    given = kw.pop('windows', None)
+    nodes = node_index(ids)
     if masked_regions is not None:
         kw['masked_regions'] = masked_regions
     if called is not None:
@@ -354,16 +357,20 @@ def trace_cohort(fam, segments, maps, labels=None, *, ids=None, degree=3, extra=
                 st[ch] = 'direct' if cm is not None else 'no_segments'
             status[c] = st
         else:
-            et = pair_targets(fam, c, degree) if extra else None
+            # the couple's base windows by degree, computed once and shared by the trace and
+            # the readout (couple_window is deterministic)
+            wins = _Windows(fam, c) if given is None else given
+            et = pair_targets(fam, c, degree, window=wins[degree]) if extra else None
             ct = trace_couple(fam, c, segments, maps, labels, ids=ids, degree=degree,
-                              extra_targets=et, **kw)
+                              extra_targets=et, windows=wins, **kw)
             st = {}
             if ct is not None:
                 for ch, r in ct.chroms.items():
                     st[str(ch)] = r.status
                     if r.status != 'ok':
                         continue
-                    pr = couple_pairs(fam, c, r, ids, extra=extra)
+                    w = wins[r.degree if r.degree > 0 else 3]
+                    pr = couple_pairs(fam, c, r, ids, extra=extra, window=w, nodes=nodes)
                     cmap, wk = read_ibd(r, pr, carrier_pairs=[0])
                     carriers[(c, str(ch))] = cmap
                     kinships[(c, str(ch))] = wk
@@ -377,6 +384,19 @@ def trace_cohort(fam, segments, maps, labels=None, *, ids=None, degree=3, extra=
     return CohortMaps(ids=anal, chroms=chroms, length=length, mask=mask, couple_of=couple_of,
                       carriers=carriers, kinships=kinships, status=status,
                       unconstrained=uncon, seconds=time.time() - t0)
+
+
+class _Windows(dict):
+    """{degree: `couple_window(fam, couple, degree)`}, each computed on first use."""
+
+    def __init__(self, fam, couple):
+        super().__init__()
+        self.fam, self.couple = fam, int(couple)
+
+    def __missing__(self, d):
+        from .fam_impute.transmission._window import couple_window
+        w = self[d] = couple_window(self.fam, self.couple, int(d))
+        return w
 
 
 def _stretches(ps, code):

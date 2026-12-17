@@ -35,6 +35,7 @@ if ROOT not in sys.path:
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 import numpy as np  # noqa: E402
+import pytest  # noqa: E402
 
 from falconer.fam_impute.transmission import (read_ibd, read_carriers, CarrierIndex,  # noqa: E402
                                               MatePair)
@@ -622,6 +623,95 @@ def test_trace_couple_pairs_and_lookup():
     t2 = trace_couple(fam2, c2, s2.segments, maps, ids=ids2, opts=opts, called=called).chroms['1']
     cm2 = read_carriers(t2, couple_pairs(fam2, c2, t2, ids2))
     assert 'n3' not in set(cm2.carrier_person.tolist())
+
+
+def _couple_pairs_scan(fam, couple, ct, ids, window):
+    """`couple_pairs` as it was: every couple of the graph visited."""
+    from falconer.fam_impute.transmission._readout import parse_config
+    cs = parse_config(ct.keys[0])
+    members = set(cs.obs) | set(cs.targets)
+    cp = fam.couples()
+    gen = np.asarray(fam.genotyped, bool)
+    wnodes = set(np.asarray(window['nodes']).tolist()) if window is not None else set()
+
+    def pair(c, strict):
+        kids = cp.children_of(c)
+        pr = tuple(str(ids[v]) for v in kids[gen[kids]].tolist() if str(ids[v]) in cs.obs)
+        if not pr:
+            return None
+        par = []
+        for v in (int(cp.mother[c]), int(cp.father[c])):
+            pid = str(ids[v])
+            if pid in members:
+                par.append(pid)
+            elif v in wnodes:
+                if strict:
+                    raise ValueError('strict')
+                return None
+            else:
+                par.append(None)
+        if par[0] is None and par[1] is None:
+            return None
+        return MatePair(par[0], par[1], pr)
+    out = [pair(int(couple), True)]
+    out += [pair(c, False) for c in range(cp.mother.size) if c != int(couple)]
+    return [p for p in out if p is not None]
+
+
+def _pair_targets_scan(fam, couple, window):
+    """`pair_targets` as it was: every couple of the graph visited."""
+    if window is None:
+        return np.zeros(0, np.int64)
+    nodes = np.asarray(window['nodes'])
+    gen = np.asarray(window['genotyped'], bool)
+    inwin, latent = set(nodes.tolist()), set(nodes[~gen].tolist())
+    cp = fam.couples()
+    fgen = np.asarray(fam.genotyped, bool)
+    out = set()
+    for c in range(cp.mother.size):
+        kids = cp.children_of(c).tolist()
+        if c != int(couple) and any(int(k) in inwin and fgen[k] for k in kids):
+            out |= {v for v in (int(cp.mother[c]), int(cp.father[c])) if v in latent}
+    out -= {int(cp.mother[int(couple)]), int(cp.father[int(couple)])}
+    return np.array(sorted(out), np.int64)
+
+
+def test_couple_pairs_and_targets_equal_the_full_scan():
+    """`couple_pairs` and `pair_targets` visit only the couples of the window's (members')
+    genotyped children; the result equals the scan over every couple of the graph, for every
+    couple as the focal one and every degree."""
+    from falconer.fam_impute.transmission import trace_couple, couple_pairs, pair_targets
+    from falconer.fam_impute.transmission._window import couple_window
+    for kw, seed in ((dict(nkids=2, mat='cousin'), 3), (dict(nkids=2, mat='aunt'), 4),
+                     (dict(nkids=1, halfsib=True), 5)):
+        sim = Sim(kw, seed=seed, L=100.0)
+        fam, ids = _graph(sim.P)
+        cps = fam.couples()
+        maps = SexMaps.uniform({'1': 100.0}, 1.0)
+        n_checked = 0
+        for c in range(cps.mother.size):
+            for d in (1, 2, 3):
+                w = couple_window(fam, c, d)
+                want = _pair_targets_scan(fam, c, w)
+                assert np.array_equal(pair_targets(fam, c, d, window=w), want)
+                assert np.array_equal(pair_targets(fam, c, d), want)
+            if couple_window(fam, c, 3) is None:
+                continue
+            ct = trace_couple(fam, c, sim.segments, maps, ids=ids, opts=ChainOptions(prune=0.0),
+                              extra_targets=pair_targets(fam, c)).chroms['1']
+            if ct.status != 'ok':
+                continue
+            for c2 in range(cps.mother.size):            # every couple as the focal one
+                w = couple_window(fam, c2, 3)
+                try:
+                    want = _couple_pairs_scan(fam, c2, ct, ids, w)
+                except ValueError:
+                    with pytest.raises(ValueError):
+                        couple_pairs(fam, c2, ct, ids, window=w)
+                    continue
+                assert couple_pairs(fam, c2, ct, ids, window=w) == want
+                n_checked += 1
+        assert n_checked > 0
 
 
 if __name__ == '__main__':

@@ -324,9 +324,11 @@ def test_compact_segment_index_and_summarize_pairs_c_vs_python():
     idx = Seg.SegmentIndex(tab_ph, cov_cache=5)
     assert idx._c.dtype == np.int8
     assert idx._h1.dtype == np.int8 and idx._h2.dtype == np.int8
-    assert idx._t is None
+    assert idx._t.dtype == np.int8 and idx._t.size == idx.n   # kept phased (fam_impute reads it)
     assert idx._s.dtype == np.float64 and idx._e.dtype == np.float64
-    assert not hasattr(idx, '_key')
+    assert '_key_cache' not in idx.__dict__                    # the pair key is built lazily
+    k = idx._key
+    assert k.size == idx.n and (np.diff(k) >= 0).all()
 
     # Verify bounded LRU _cov cache
     for i in range(12):

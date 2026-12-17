@@ -8,6 +8,9 @@ Checks:
     sides): the listed link multiplies the odds of the co-parent pedigrees by exactly Lambda,
     a missing link of two listable people by 1 - recall, and nothing for unlistable people;
     in mode 'search' and with the dense driver as well;
+  * the match-pattern option: patterns from the key columns, and a missing link moves the odds
+    by exactly LR(pattern), nothing for an unknown key, and the pattern ratio of a listed pair
+    with pattern_listed;
   * without a mates table every output is unchanged (bit-identical);
   * outputs: mate_pairs, mate_offspring, inlaws (named classes, two-edge paths, mates outside
     the cohort) and networks validate and have the expected rows and probabilities;
@@ -41,7 +44,7 @@ def _mates_table(pairs, p=0.95):
     return {'id1': a, 'id2': b, 'p_mate': np.full(a.size, p)}
 
 
-def _gp(listed=True, listable=False, params=None, **kw):
+def _gp(listed=True, listable=False, params=None, keys=None, **kw):
     inp = TP.make_input(*GP_CASE, n_extra=30)
     ids = inp.individuals['iid']
     res = TP.Pa.infer_pairs(inp, learn=False)
@@ -50,7 +53,7 @@ def _gp(listed=True, listable=False, params=None, **kw):
     if listed is not None:
         mt = _mates_table([(ids[1], ids[2])] if listed else [(ids[3], ids[4])])
         lab = np.full(ids.size, bool(listable))
-        me = Mt.MateEvidence(ids, mt, lab, params)
+        me = Mt.MateEvidence(ids, mt, lab, params, keys)
     kw.setdefault('delta', MW.DEFAULT_SEARCH_DELTA)       # exact odds: nothing trimmed
     L3 = MW.infer_pedigrees(L2, res, None, mates=me, **kw)
     return inp, res, L2, L3, me
@@ -113,6 +116,70 @@ def test_absence_term_only_for_listable_people():
         _, _, L2c, Lc, _ = _gp(listed=False, listable=True, params=Mt.MateParams(recall=r))
         pc = _p_co(L2c, Lc)
         assert abs(math.log(_odds(pc)) - math.log(_odds(p0)) - math.log(1 - r)) < 1e-4
+
+
+def _keys(n, home1, home2, date1, date2, area=('a', 'a'), center=('c', 'c')):
+    k = {c: np.array(['u%d' % i for i in range(n)], dtype=object)
+         for c in ('mate_home', 'mate_area', 'mate_center', 'mate_date')}
+    for c, (v1, v2) in (('mate_home', (home1, home2)), ('mate_date', (date1, date2)),
+                        ('mate_area', area), ('mate_center', center)):
+        k[c][1], k[c][2] = v1, v2
+    return k
+
+
+def test_pair_pattern():
+    k = _keys(3, 'h', 'h', 'd', 'd')
+    f = lambda k: Mt.pair_pattern(k['mate_home'], k['mate_area'], k['mate_center'],  # noqa: E731
+                                  k['mate_date'], 1, 2)
+    assert f(k) == 'same_day'
+    assert f(_keys(3, 'h', 'h', 'd', 'e')) == 'same_home'
+    assert f(_keys(3, 'h', 'h', 'd', 'd', area=('a', 'b'))) == 'same_cell'
+    assert f(_keys(3, 'h', 'h', 'd', 'e', center=('c', 'x'))) == 'same_cell'
+    assert f(_keys(3, 'h', 'g', 'd', 'd')) == 'apart'
+    assert f(_keys(3, '', 'g', 'd', 'd')) is None
+    assert f(_keys(3, 'h', 'h', 'd', '')) is None
+    try:
+        Mt.MateParams(absence_model='other')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('bad absence_model accepted')
+    try:
+        Mt.MateParams(absence_model='pattern', pattern_log_lr={'apart': -1.0})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('incomplete pattern_log_lr accepted')
+    assert set(Mt.PATTERN_LOG_LR) == set(Mt.PATTERNS)
+
+
+def test_pattern_absence_term():
+    _, _, L2, L0, _ = _gp(listed=None)
+    p0 = _p_co(L2, L0)
+    n = L2.block_of.size
+    prm = Mt.MateParams(absence_model='pattern')
+    for home2, date2, pat in (('h', 'd', 'same_day'), ('h', 'e', 'same_home'),
+                              ('g', 'd', 'apart')):
+        _, _, L2a, La, _ = _gp(listed=False, listable=True, params=prm,
+                               keys=_keys(n, 'h', home2, 'd', date2))
+        d = math.log(_odds(_p_co(L2a, La))) - math.log(_odds(p0))
+        assert abs(d - Mt.PATTERN_LOG_LR[pat]) < 1e-4, pat
+    # an unknown key, or no keys at all: no term
+    for keys in (_keys(n, '', 'h', 'd', 'd'), None):
+        _, _, L2b, Lb, _ = _gp(listed=False, listable=True, params=prm, keys=keys)
+        assert abs(_p_co(L2b, Lb) - p0) < 1e-12
+    # unlistable people: no term whatever the keys
+    _, _, L2c, Lc, _ = _gp(listed=False, listable=False, params=prm,
+                           keys=_keys(n, 'h', 'h', 'd', 'e'))
+    assert abs(_p_co(L2c, Lc) - p0) < 1e-12
+    # a listed pair keeps log Lambda, or takes the 'listed' ratio with pattern_listed
+    _, _, L2d, Ld, me = _gp(listed=True, params=prm, keys=_keys(n, 'h', 'h', 'd', 'd'))
+    d = math.log(_odds(_p_co(L2d, Ld))) - math.log(_odds(p0))
+    assert abs(d - float(me.params.log_lr(0.95))) < 1e-4
+    prm2 = Mt.MateParams(absence_model='pattern', pattern_listed=True)
+    _, _, L2e, Le, _ = _gp(listed=True, params=prm2)
+    d = math.log(_odds(_p_co(L2e, Le))) - math.log(_odds(p0))
+    assert abs(d - Mt.PATTERN_LOG_LR['listed']) < 1e-4
 
 
 def test_search_mode_and_plain_driver():

@@ -202,6 +202,12 @@ SPECS = {s.name: s for s in [
         _c('mate_listable', 'bool', note='could have been listed in the mates table (UK '
            'Biobank: home coordinates and an assessment visit); the absence term of `mates` '
            'applies only to pairs of such people; absent: nobody'),
+        _c('mate_home', 'str', note="the listing rule's home key (UK Biobank: the 1 km home "
+           "cell), for the match-pattern absence term of `mates`; '' unknown"),
+        _c('mate_area', 'str', note="the rule's area key (UK Biobank: the Townsend index of "
+           "the home's output area); '' unknown"),
+        _c('mate_center', 'str', note="the rule's visit place (UK Biobank: assessment center)"),
+        _c('mate_date', 'str', note="the rule's visit day; '' unknown"),
     ), key=('iid',), unique=True, note='one row per sampled person'),
     TableSpec('universe', (_c('iid', 'str', True),), key=('iid',), unique=True,
               note='everyone the pair table was computed over'),

@@ -163,6 +163,32 @@ there; within one component it is a product of marginals (an approximation, stat
   The coverage is selected (same-day attendance, the uniqueness rule), so the constant is a first
   version: a match-pattern likelihood ratio replaces it in a follow-up task. Sensitivity at
   $r$ = 0.4, 0.5 and 0.6 is part of the validation (`ped_impute/sim/check_mates.py`).
+- **Match-pattern likelihood ratio (option, `MateParams(absence_model='pattern')`; the user's
+  idea, 2026-12-16).** Instead of one factor for every unlisted pair, the pair's *match pattern*
+  under the listing rule enters through
+  $\mathrm{LR}(x) = P(x \mid \text{co-parents}) / P(x \mid \text{not co-parents, both related to a
+  common person})$. The denominator is the real alternative a pedigree weighs (two relatives of
+  one person by different routes), not random pairs: families cluster geographically, so random
+  pairs would overstate the evidence. Patterns (`pair_pattern`, from `individuals.mate_home`,
+  `mate_area`, `mate_center`, `mate_date`): listed; same_day (same home, area, center and day, not
+  listed: an ambiguous match); same_home (another day); same_cell (home key only); apart.
+  UK Biobank estimates (h2est `10_mate_patterns.py`; EUR; 0.5 added to every count; 95% bootstrap
+  intervals over families):
+
+  | pattern | co-parents (of 995) | alternative (of 10,082) | log LR | 95% interval | binary term |
+  |---|---|---|---|---|---|
+  | listed | 595 | under 20 | 6.10 | 5.67 to 6.81 | log Λ = 5.09 (kept) |
+  | same_day | 290 | under 20 | 6.48 | 5.80 to 7.67 | -0.92 |
+  | same_home | 74 | under 20 | 4.37 | 3.85 to 5.21 | -0.92 |
+  | same_cell | under 20 | 72 | -0.72 | -2.65 to 0.06 | -0.92 |
+  | apart | 33 | 9,984 | -3.38 | -3.77 to -3.10 | -0.92 |
+
+  The alternative's subsets give the same 'apart' ratio (-3.35 to -3.40); the pairs confirmed on
+  different sides of the common person (567) give smaller positive ratios (same_day 4.19,
+  same_home 2.50), the sensitivity variant `pattern_sides` in the simulation check. Listed pairs
+  keep $\log \Lambda$ (`pattern_listed=True` uses the data ratio, which is larger). A birth-year
+  gap of 13 years or more occurs in no co-parent pair and in about 30% of the alternative; it is
+  left out of the patterns, since it belongs to the age model.
 - **Latent co-parents need nothing new.** An offspring's other parent is already a latent slot
   when no sampled person is placed there; the mate term only adds a reason to place a listed mate
   there. No prior on "number of mates" is introduced.
@@ -275,6 +301,20 @@ UK Biobank pilot set (30,198 people; layers 1 to 3 with the term):
 - The in-law table has 20,900 rows (18,205 with one mate edge). The largest network has 84
   people.
 - mate_offspring has 212 listed rows, with mean `p_both` 0.72.
+
+**Binary against match-pattern absence term (2026-12-16).**
+- Simulation (`check_mates.py run --variants none,r0.6,pattern,pattern_sides`, the cohort
+  above, simulated keys): placement is identical under all four. The 38 blocks with several
+  kept pedigrees do not move (largest change 8e-16), because every kept pedigree agrees on which
+  sampled people are co-parents. By pattern, sampled-offspring co-parents are placed right in
+  645 of 645 listed, 298 of 298 same_day, 75 of 75 same_home, 4 of 4 same_cell and 371 of 372
+  apart pairs. The 23 co-parents of a latent child are unchanged (the alternative pedigree is
+  never kept, a search question rather than a term question).
+- UK Biobank pilot (h2est `11_mates_pattern_pilot.py`, 30,198 people, layer 3 and the outputs
+  once per model): no sampled co-parent pair's posterior moves by more than 0.1 (147 listed,
+  79 same_day, 25 same_home, fewer than 20 same_cell or apart; all near 1 under both); no block's
+  top pedigree changes; 26 of 10,000 blocks move by more than 1e-9 and fewer than 20 by more
+  than 0.1 (largest 0.50); 110 genetic edges under both; in-law rows 20,896 and 20,899.
 
 ## 9. Implementation
 

@@ -914,17 +914,21 @@ def class_member_logliks(pd, codes, lib, nuisance=None):
     return out
 
 
-def mix_class_columns(L, pd, codes, lib, ages, member_ll, *, skip_ibd1=SKIP_AGE_MIX_IBD1):
+def mix_class_columns(L, pd, codes, lib, ages, member_ll, *, skip_ibd1='default'):
     """Set the degree-class columns of L (n, K) to their age-weighted member mixtures, from
     `class_member_logliks`; in place, returns L.
 
-    When `skip_ibd1` is positive (default `SKIP_AGE_MIX_IBD1` = 0.12, PED-A4) and `ibd1` is
+    When `skip_ibd1` is positive (default `SKIP_AGE_MIX_IBD1` = 0.12, PED-A4; an approximation) and `ibd1` is
     present, rows far outside a degree class's sharing range skip the per-member age mixture
     and use age-free prior-count member weights:
       - deg6: skip when ibd1 + 2*ibd2 > skip_ibd1 (0.12)
       - deg5: skip when ibd1 + 2*ibd2 > 2 * skip_ibd1 (0.24)
       - deg4: skip when ibd1 + 2*ibd2 > 3 * skip_ibd1 (0.36) or < 0.015 (distant UKB tail).
-    Set `skip_ibd1=None` for exact age-weighted mixtures on all rows."""
+    Set `skip_ibd1=None` for exact age-weighted mixtures on all rows; 'default' reads the
+    module value `SKIP_AGE_MIX_IBD1` at call time (set it to None to turn the skip off for
+    every caller, layer 1 and `learn` included)."""
+    if isinstance(skip_ibd1, str) and skip_ibd1 == 'default':
+        skip_ibd1 = SKIP_AGE_MIX_IBD1
     ibd_tot = None
     if skip_ibd1 is not None and skip_ibd1 > 0 and pd.ages_known and 'ibd1' in pd.stats:
         ibd1 = np.asarray(pd.stats['ibd1'], float)

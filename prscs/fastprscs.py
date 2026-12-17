@@ -208,19 +208,22 @@ def main(argv=None):
             print('##### process chromosome %d #####' % chrom)
             print('... %d SNPs on chromosome %d read from %s ...' % (n_ref[chrom], chrom, ref_file))
             print('... %d SNPs on chromosome %d read from %s ...' % (n_bim[chrom], chrom, bim_file))
-            ld_cache = {}
-            for ti in range(len(param['sst_file'])):
-                sst_dict = matched.pop((ti, chrom))
+            psd_method = 'svd' if param['linalg'] == 'exact' else 'eigh'
+            chrom_ssts = [matched.pop((ti, chrom)) for ti in range(len(param['sst_file']))]
+            for ti, sst_dict in enumerate(chrom_ssts):
                 print('... %d common SNPs in the reference, sumstats, and validation set ...' % sst_dict['n_comm'])
                 overlap[ti][0] += sst_dict['n_comm']
                 overlap[ti][1] += sst_dict.get('n_wanted', 0)
-                key = (tuple(sst_dict['SNP']), tuple(sst_dict['FLP']))
-                if key not in ld_cache:
-                    print('... parse reference LD on chromosome %d ...' % chrom)
-                    sys.stdout.flush()
-                    ld_cache[key] = reader.load(chrom, sst_dict, nthr, param['svd_fallback'] == 'TRUE')
-                    lds.append(ld_cache[key])
-                ld = ld_cache[key]
+            print('... parse reference LD on chromosome %d ...' % chrom)
+            sys.stdout.flush()
+            chrom_lds = reader.load_many(chrom, chrom_ssts, nthr, param['svd_fallback'] == 'TRUE',
+                                         psd_method=psd_method)
+            seen_lds = set()
+            for ld in chrom_lds:
+                if id(ld) not in seen_lds:
+                    seen_lds.add(id(ld))
+                    lds.append(ld)
+            for ti, (sst_dict, ld) in enumerate(zip(chrom_ssts, chrom_lds)):
                 for phi in param['phi']:
                     ch = mcmc.Chain(ld, sst_dict['BETA'], param['n_gwas'][ti], param['a'], param['b'], phi,
                                     param['n_iter'], param['n_burnin'], param['thin'], param['seed'],
@@ -230,7 +233,6 @@ def main(argv=None):
                                     linalg=param['linalg'])
                     chains.append(ch)
                     meta.append((sst_dict, chrom, param['out_dir'][ti]))
-            del ld_cache
         _mem('LD loaded')
         print('... MCMC ...' if not multi else '... MCMC: %d chains, %d threads ...' % (len(chains), nthr))
         if multi:

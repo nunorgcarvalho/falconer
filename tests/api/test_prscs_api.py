@@ -230,13 +230,13 @@ def test_thread_limits_restored():
         before = _blas_limits()
         assert before and all(t == 3 for _, _, t in before), before
         reals = {}
-        for name in ('fp_run', 'fp_psd_blocks'):
+        for name in ('fp_run', 'fp_psd_eigh_blocks'):
             reals[name], fn = spy(name)
             setattr(L, name, fn)
         try:
             r = prscs.fit(blocks, bm, 9000, **mc)        # LD projection + sampling
             assert _blas_limits() == before
-            assert seen['fp_run'] and seen['fp_psd_blocks']
+            assert seen['fp_run'] and seen['fp_psd_eigh_blocks']
             assert all(t == 1 for calls in seen.values() for c in calls for t in c), seen
             assert np.array_equal(r.beta_std, serial.beta_std)
             seen['raise'] = True
@@ -408,6 +408,106 @@ def test_bad_arguments_raise_valueerror():
     B0 = [x.copy() for x in blocks]
     prscs.ld_from_blocks(blocks).close()
     assert all(np.array_equal(x, y) for x, y in zip(blocks, B0))
+
+
+def test_gig_p05_msh_exact_distribution():
+    """Closed-form Michael-Schucany-Haas IG sampler for GIG(p=+0.5, a, b) matches Devroye
+    distribution and exact moments across parameter regimes including b -> 0."""
+    import ctypes
+    from scipy import stats
+    L = kernel.lib()
+    n = 40000
+    for a_val, b_val in ((2.0, 0.5), (0.05, 5.0), (50.0, 1e-8), (3.0, 1e-12)):
+        a = np.full(n, a_val)
+        b = np.full(n, b_val)
+        out_msh = np.empty(n)
+        out_dev = np.empty(n)
+        L.fp_gig_p05_fill(ctypes.c_uint64(777), kernel.dptr(a), kernel.dptr(b), n, kernel.dptr(out_msh))
+        rs = np.random.RandomState(42)
+        s = kernel.rng_state(rs)
+        L.fp_gig_fill(ctypes.byref(s), 0.5, kernel.dptr(a), kernel.dptr(b), n, kernel.dptr(out_dev))
+        assert stats.ks_2samp(out_msh, out_dev).pvalue > 0.005
+        theo_mean = np.sqrt(b_val / a_val) + 1.0 / a_val
+        assert abs(out_msh.mean() - theo_mean) / theo_mean < 0.04
+    # Exact Gamma(1/2, rate=a/2) limit at b = 0
+    a0 = np.full(n, 4.0)
+    b0 = np.zeros(n)
+    out0 = np.empty(n)
+    L.fp_gig_p05_fill(ctypes.c_uint64(99), kernel.dptr(a0), kernel.dptr(b0), n, kernel.dptr(out0))
+    assert np.all(np.isfinite(out0)) and np.all(out0 >= 0)
+    assert stats.ks_2samp(out0, np.random.default_rng(1).gamma(0.5, 2.0 / 4.0, n)).pvalue > 0.005
+
+
+def test_dsyevd_woodbury_and_rao_blackwell():
+    """dsyevd PSD projection == dgesdd (<1e-12); both full-rank float32 scaled Cholesky and
+    rank-deficient Bhattacharya-Woodbury match exact PRS-CS posterior means, are thread-count
+    invariant, and Rao-Blackwellization strictly lowers across-seed MC variance."""
+    rng = np.random.default_rng(19)
+    for n_ref, m, expect_wb in ((400, 100, 0), (50, 140, 1)):
+        X = rng.standard_normal((n_ref, m))
+        X[:, 1:] += 0.7 * X[:, :-1]
+        R = np.corrcoef(X, rowvar=False)
+        R_svd, _ = mcmc.psd_block(R.copy(), method='svd')
+        btrue = np.where(rng.random(m) < 0.08, rng.standard_normal(m) * 0.05, 0.0)
+        bm = R @ btrue + rng.standard_normal(m) / np.sqrt(20000)
+        with prscs.ld_from_blocks([R], psd=True, psd_method='eigh') as ld:
+            assert np.allclose(ld.blocks[0], R_svd, atol=1e-11)
+            assert ld.n_woodbury == expect_wb
+            r_ex1 = prscs.fit(ld, bm, 20000, n_iter=1200, n_burnin=300, thin=2, seed=3, linalg='exact')
+            r_ex2 = prscs.fit(ld, bm, 20000, n_iter=1200, n_burnin=300, thin=2, seed=4, linalg='exact')
+            r_f1 = prscs.fit(ld, bm, 20000, n_iter=1200, n_burnin=300, thin=2, seed=3, linalg='fast', n_threads=1)
+            r_f3 = prscs.fit(ld, bm, 20000, n_iter=1200, n_burnin=300, thin=2, seed=3, linalg='fast', n_threads=3)
+            assert np.array_equal(r_f1.beta_std, r_f3.beta_std)
+            c_fast = np.corrcoef(r_ex1.beta_std, r_f1.beta_std)[0, 1]
+            c_ex = np.corrcoef(r_ex1.beta_std, r_ex2.beta_std)[0, 1]
+            assert c_fast > 0.99 and c_fast >= c_ex - 0.01, (c_fast, c_ex)
+            if expect_wb:
+                # Verify Rao-Blackwellization lowers MC variance across seeds
+                rb_on = np.array([prscs.fit(ld, bm, 20000, n_iter=150, n_burnin=50, thin=5, seed=s,
+                                            rao_blackwell=True).beta_std for s in range(1, 9)])
+                rb_off = np.array([prscs.fit(ld, bm, 20000, n_iter=150, n_burnin=50, thin=5, seed=s,
+                                             rao_blackwell=False).beta_std for s in range(1, 9)])
+                assert rb_on.var(axis=0).mean() < rb_off.var(axis=0).mean()
+
+
+def test_ld_from_ref_shared_multi_trait():
+    """ld_from_ref loads HDF5 blocks once across traits and shares LD objects when (SNP, FLP)
+    match, while still loading distinct subsets in one HDF5 pass."""
+    D = tempfile.mkdtemp(prefix='prscs_ref_multi_')
+    try:
+        info = make_data.make_panel(D + '/ldblk_1kg_test')
+        make_data.make_bim(D + '/target', info)
+        make_data.make_sumstats(D + '/sst1.txt', info, 20000, fmt='BETA_SE', seed=21)
+        make_data.make_sumstats(D + '/sst2.txt', info, 30000, fmt='BETA_P', seed=22)
+        ref = parse.Reference(D + '/ldblk_1kg_test', (21, 22))
+        bim = parse.Bim(D + '/target', (21, 22))
+        sd1 = {c: parse.parse_sumstats(ref, bim, parse.Sumstats(D + '/sst1.txt'), 20000, c) for c in (21, 22)}
+        sd2 = {c: parse.parse_sumstats(ref, bim, parse.Sumstats(D + '/sst2.txt'), 30000, c) for c in (21, 22)}
+        # Trait 1 twice (identical SNP/FLP -> shared LD object) + Trait 2 (different SNP subset)
+        by_chr = prscs.ld_from_ref(D + '/ldblk_1kg_test', (21, 22),
+                                   {c: [sd1[c], sd1[c], sd2[c]] for c in (21, 22)})
+        try:
+            for c in (21, 22):
+                ld_a, ld_b, ld_c = by_chr[c]
+                assert ld_a is ld_b
+                assert ld_a is not ld_c
+                assert ld_a.p == len(sd1[c]['SNP']) and ld_c.p == len(sd2[c]['SNP'])
+            # Fit two traits sharing the same loaded chromosome LD objects
+            B = np.c_[np.concatenate([sd1[21]['BETA'], sd1[22]['BETA']]),
+                      -0.5 * np.concatenate([sd1[21]['BETA'], sd1[22]['BETA']])]
+            res = prscs.fit([by_chr[21][0], by_chr[22][0]], B, [20000, 25000], phi=[None, 1e-3],
+                            n_iter=40, n_burnin=10, thin=3, seed=5)
+            assert res.beta_std.shape == (B.shape[0], 2, 2)
+            assert np.all(np.isfinite(res.beta_std))
+        finally:
+            seen = set()
+            for lds in by_chr.values():
+                for ld in lds:
+                    if id(ld) not in seen:
+                        seen.add(id(ld))
+                        ld.close()
+    finally:
+        shutil.rmtree(D, ignore_errors=True)
 
 
 if __name__ == '__main__':

@@ -268,13 +268,31 @@ static void init_lut(void) {
 }
 
 static void unpack_row(const uint8_t *src, int64_t n_all, const int64_t *keep,
-                       int64_t n, uint8_t *g, uint8_t *mk, size_t npad) {
+                       int64_t n, uint8_t *g, uint8_t *mk, int32_t *mlist,
+                       size_t npad) {
     static const uint8_t gmap[4] = {0, 0, 1, 2};
+    int32_t ml = 0;
     if (keep == NULL) {
         int64_t nfull = n_all / 4;
-        for (int64_t k = 0; k < nfull; k++) memcpy(g + 4 * k, LUT_G[src[k]], 4);
-        for (int64_t i = nfull * 4; i < n_all; i++)
-            g[i] = gmap[(src[i >> 2] >> ((i & 3) * 2)) & 3];
+        if (mlist) {
+            for (int64_t k = 0; k < nfull; k++) {
+                uint8_t b = src[k];
+                memcpy(g + 4 * k, LUT_G[b], 4);
+                if (__builtin_expect(CNTM[b], 0)) {
+                    for (int u = 0; u < 4; u++)
+                        if (((b >> (2 * u)) & 3) == 1) mlist[ml++] = (int32_t)(4 * k + u);
+                }
+            }
+            for (int64_t i = nfull * 4; i < n_all; i++) {
+                int code = (src[i >> 2] >> ((i & 3) * 2)) & 3;
+                g[i] = gmap[code];
+                if (code == 1) mlist[ml++] = (int32_t)i;
+            }
+        } else {
+            for (int64_t k = 0; k < nfull; k++) memcpy(g + 4 * k, LUT_G[src[k]], 4);
+            for (int64_t i = nfull * 4; i < n_all; i++)
+                g[i] = gmap[(src[i >> 2] >> ((i & 3) * 2)) & 3];
+        }
         if (mk) {
             for (int64_t k = 0; k < nfull; k++) memcpy(mk + 4 * k, LUT_M[src[k]], 4);
             for (int64_t i = nfull * 4; i < n_all; i++)
@@ -286,6 +304,7 @@ static void unpack_row(const uint8_t *src, int64_t n_all, const int64_t *keep,
             int code = (src[s >> 2] >> ((s & 3) * 2)) & 3;
             g[i] = gmap[code];
             if (mk) mk[i] = (code != 1);
+            if (mlist && code == 1) mlist[ml++] = (int32_t)i;
         }
     }
     memset(g + n, 0, npad - (size_t)n);
@@ -366,6 +385,196 @@ static void dot_block(const uint8_t *const *X, int nx, const uint8_t *const *Y, 
                 g_dot(X[i], Y + y0, nyb, off, len, D + (size_t)i * ld + y0);
         }
     }
+}
+
+/*
+ * Symmetric dot_block for diagonal chunks (Y x Y, c x c): computes only the strict
+ * upper triangle (i < j) and mirrors to the lower triangle.  Diagonal entries (i == j)
+ * are not needed because block_fp(diag=1) overwrites them directly.
+ */
+static void dot_block_sym(const uint8_t *const *Y, int c, size_t npad, int32_t *D, int ld) {
+    for (int i = 0; i < c; i++) memset(D + (size_t)i * ld, 0, sizeof(int32_t) * (size_t)c);
+    size_t seg = npad < SEG ? npad : SEG;
+    int yb = (int)(12288 / seg);
+    yb -= yb % 4;
+    if (yb < 4) yb = 4;
+    for (size_t off = 0; off < npad; off += SEG) {
+        size_t len = npad - off < SEG ? npad - off : SEG;
+        for (int y0 = 0; y0 < c; y0 += yb) {
+            int nyb = c - y0 < yb ? c - y0 : yb;
+            for (int i = 0; i < y0; i++)
+                g_dot(Y[i], Y + y0, nyb, off, len, D + (size_t)i * ld + y0);
+            for (int i = y0; i < y0 + nyb; i++) {
+                int j0 = i + 1;
+                if (j0 < y0 + nyb)
+                    g_dot(Y[i], Y + j0, y0 + nyb - j0, off, len, D + (size_t)i * ld + j0);
+            }
+        }
+    }
+    for (int i = 0; i < c; i++)
+        for (int j = i + 1; j < c; j++)
+            D[(size_t)j * ld + i] = D[(size_t)i * ld + j];
+}
+
+/*
+ * Exact integer sparse missing-index correction for T, U, N:
+ *   T[i, j] = sum_{k called at i} Y[j][k] = S_y[j] - sum_{k in M_i} Y[j][k]
+ *   U[i, j] = sum_{k called at j} X[i][k] = S_x[i] - sum_{k in M_j} X[i][k]
+ *   N[i, j] = |C_i intersect C_j| = n - |M_i| - |M_j| + |M_i intersect M_j|
+ *
+ * Uses bit 2 (value 4) of thread-private X[i] temporarily to compute U and N in a
+ * single branchless pass over M_j, restoring X[i][k] = 0 immediately after row i.
+ */
+static void sparse_missing_corr(
+    uint8_t **X, const int32_t *S_x, const int32_t *const *mx, const int32_t *nmx, int nx,
+    const uint8_t *const *Y, const int32_t *S_y, const int32_t *const *my, const int32_t *nmy, int ny,
+    int32_t n, int32_t *Dt, int32_t *Du, int32_t *Dn) {
+    /* T: outer j keeps Y[j] hot in L1 across all nx rows */
+    for (int j = 0; j < ny; j++) {
+        const uint8_t *yj = Y[j];
+        const int32_t syj = S_y[j];
+        for (int i = 0; i < nx; i++) {
+            const int32_t li = nmx[i];
+            if (li == 0) {
+                Dt[(size_t)i * ny + j] = syj;
+            } else {
+                const int32_t *mi = mx[i];
+                int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                int u = 0;
+                for (; u + 4 <= li; u += 4) {
+                    s0 += yj[mi[u]];
+                    s1 += yj[mi[u + 1]];
+                    s2 += yj[mi[u + 2]];
+                    s3 += yj[mi[u + 3]];
+                }
+                int32_t sub = (s0 + s1) + (s2 + s3);
+                for (; u < li; u++) sub += yj[mi[u]];
+                Dt[(size_t)i * ny + j] = syj - sub;
+            }
+        }
+    }
+    /* U and N fused: outer i keeps X[i] hot in L1 across all ny columns */
+    for (int i = 0; i < nx; i++) {
+        uint8_t *xi = X[i];
+        const int32_t sxi = S_x[i];
+        const int32_t li = nmx[i];
+        const int32_t *mi = mx[i];
+        const int32_t base = n - li;
+        int32_t *ui = Du + (size_t)i * ny;
+        int32_t *ni = Dn + (size_t)i * ny;
+        if (li == 0) {
+            for (int j = 0; j < ny; j++) {
+                const int32_t lj = nmy[j];
+                if (lj == 0) {
+                    ui[j] = sxi;
+                    ni[j] = base;
+                } else {
+                    const int32_t *mj = my[j];
+                    int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                    int u = 0;
+                    for (; u + 4 <= lj; u += 4) {
+                        s0 += xi[mj[u]];     s1 += xi[mj[u + 1]];
+                        s2 += xi[mj[u + 2]]; s3 += xi[mj[u + 3]];
+                    }
+                    int32_t sub = (s0 + s1) + (s2 + s3);
+                    for (; u < lj; u++) sub += xi[mj[u]];
+                    ui[j] = sxi - sub;
+                    ni[j] = base - lj;
+                }
+            }
+            continue;
+        }
+        for (int u = 0; u < li; u++) xi[mi[u]] = 4;
+        for (int j = 0; j < ny; j++) {
+            const int32_t lj = nmy[j];
+            if (lj == 0) {
+                ui[j] = sxi;
+                ni[j] = base;
+            } else {
+                const int32_t *mj = my[j];
+                int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                int32_t n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+                int u = 0;
+                for (; u + 4 <= lj; u += 4) {
+                    uint8_t v0 = xi[mj[u]],     v1 = xi[mj[u + 1]];
+                    uint8_t v2 = xi[mj[u + 2]], v3 = xi[mj[u + 3]];
+                    s0 += v0 & 3; n0 += v0 >> 2;
+                    s1 += v1 & 3; n1 += v1 >> 2;
+                    s2 += v2 & 3; n2 += v2 >> 2;
+                    s3 += v3 & 3; n3 += v3 >> 2;
+                }
+                int32_t sub = (s0 + s1) + (s2 + s3);
+                int32_t inter = (n0 + n1) + (n2 + n3);
+                for (; u < lj; u++) {
+                    uint8_t v = xi[mj[u]];
+                    sub += v & 3;
+                    inter += v >> 2;
+                }
+                ui[j] = sxi - sub;
+                ni[j] = base - lj + inter;
+            }
+        }
+        for (int u = 0; u < li; u++) xi[mi[u]] = 0;
+    }
+}
+
+/* Symmetric sparse missing-index correction for diagonal chunks (Y x Y, c x c):
+ * computes U and N in a single pass, then sets T[j, i] = U[i, j]. */
+static void sparse_missing_corr_sym(
+    uint8_t **Y, const int32_t *S_y, const int32_t *const *my, const int32_t *nmy, int c,
+    int32_t n, int32_t *Dt, int32_t *Du, int32_t *Dn) {
+    for (int i = 0; i < c; i++) {
+        uint8_t *yi = Y[i];
+        const int32_t syi = S_y[i];
+        const int32_t li = nmy[i];
+        const int32_t *mi = my[i];
+        const int32_t base = n - li;
+        int32_t *ui = Du + (size_t)i * c;
+        int32_t *ni = Dn + (size_t)i * c;
+        if (li > 0) {
+            for (int u = 0; u < li; u++) yi[mi[u]] = 4;
+        }
+        for (int j = 0; j < c; j++) {
+            if (j == i) {
+                ui[j] = syi;
+                ni[j] = base;
+                continue;
+            }
+            const int32_t lj = nmy[j];
+            if (lj == 0) {
+                ui[j] = syi;
+                ni[j] = base;
+            } else {
+                const int32_t *mj = my[j];
+                int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                int32_t n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+                int u = 0;
+                for (; u + 4 <= lj; u += 4) {
+                    uint8_t v0 = yi[mj[u]],     v1 = yi[mj[u + 1]];
+                    uint8_t v2 = yi[mj[u + 2]], v3 = yi[mj[u + 3]];
+                    s0 += v0 & 3; n0 += v0 >> 2;
+                    s1 += v1 & 3; n1 += v1 >> 2;
+                    s2 += v2 & 3; n2 += v2 >> 2;
+                    s3 += v3 & 3; n3 += v3 >> 2;
+                }
+                int32_t sub = (s0 + s1) + (s2 + s3);
+                int32_t inter = (n0 + n1) + (n2 + n3);
+                for (; u < lj; u++) {
+                    uint8_t v = yi[mj[u]];
+                    sub += v & 3;
+                    inter += v >> 2;
+                }
+                ui[j] = syi - sub;
+                ni[j] = base - lj + inter;
+            }
+        }
+        if (li > 0) {
+            for (int u = 0; u < li; u++) yi[mi[u]] = 0;
+        }
+    }
+    for (int i = 0; i < c; i++)
+        for (int j = 0; j < c; j++)
+            Dt[(size_t)j * c + i] = Du[(size_t)i * c + j];
 }
 
 /*
@@ -587,17 +796,23 @@ void fl_force_fp(int level) {
 
 /* everything one thread needs to process a segment of the plan */
 typedef struct {
-    uint8_t *G, *Mk;          /* ring buffers: genotypes, call masks */
+    uint8_t *G, *Mk;          /* ring buffers: genotypes, optional dense call masks */
+    int32_t **mlist;          /* ring buffer: per-slot sparse missing-index lists */
+    int32_t *mlen, *mcap;     /* per-slot missing counts and capacities */
     double *PT;               /* n_a x c8 partial sums for the current chunk's rows */
     uint8_t *flag;            /* n_a */
     int32_t *touched;         /* n_a */
-    const uint8_t **Bg, **Bm, **X;
+    uint8_t **Bg, **X;
+    const uint8_t **Bm, **XM;
+    const int32_t **Bml, **Xml;
+    int32_t *Bmn, *Xmn, *Sbi, *Sxi;
     double *Sb, *mub, *qb;
     int32_t *ccols, *ccptr, *ccnt, *cj;
     double *cval;
     int64_t ce_cap;
     int32_t *D;
     double *R, *RT, *T;
+    int64_t cap;
     int ok;
 } thread_t;
 
@@ -608,9 +823,10 @@ typedef struct {
     const int32_t *indices;
     const double *data;
     size_t npad;
-    int any_missing, cmax, cmax8, rbx, rb8;
+    int any_missing, any_dense_missing, cmax, cmax8, rbx, rb8;
     int64_t cap, rb;
     const double *S, *mu, *q;
+    const int32_t *Si, *nmiss;
     const uint8_t *hm, *ones_row;
     const int64_t *bg, *gptr;
     const int32_t *ga, *erow;
@@ -621,14 +837,27 @@ typedef struct {
 static int thread_alloc(thread_t *t, const shared_t *sh) {
     const size_t dsz = (size_t)sh->rbx * sh->cmax;
     memset(t, 0, sizeof(*t));
+    t->cap = sh->cap;
     t->G = xmalloc((size_t)sh->cap * sh->npad);
-    t->Mk = sh->any_missing ? xmalloc((size_t)sh->cap * sh->npad) : NULL;
+    t->Mk = sh->any_dense_missing ? xmalloc((size_t)sh->cap * sh->npad) : NULL;
+    if (sh->any_missing) {
+        t->mlist = calloc((size_t)sh->cap, sizeof(int32_t *));
+        t->mlen = calloc((size_t)sh->cap, sizeof(int32_t));
+        t->mcap = calloc((size_t)sh->cap, sizeof(int32_t));
+    }
     t->PT = xmalloc(sizeof(double) * (size_t)sh->n_a * sh->cmax8);
     t->flag = xmalloc((size_t)sh->n_a);
     t->touched = xmalloc(sizeof(int32_t) * sh->n_a);
     t->Bg = xmalloc(sizeof(uint8_t *) * sh->cmax);
     t->Bm = xmalloc(sizeof(uint8_t *) * sh->cmax);
-    t->X = xmalloc(sizeof(uint8_t *) * (size_t)sh->rbx * 2);
+    t->X = xmalloc(sizeof(uint8_t *) * (size_t)sh->rbx);
+    t->XM = xmalloc(sizeof(uint8_t *) * (size_t)sh->rbx);
+    t->Bml = xmalloc(sizeof(int32_t *) * sh->cmax);
+    t->Xml = xmalloc(sizeof(int32_t *) * (size_t)sh->rbx);
+    t->Bmn = xmalloc(sizeof(int32_t) * sh->cmax);
+    t->Xmn = xmalloc(sizeof(int32_t) * (size_t)sh->rbx);
+    t->Sbi = xmalloc(sizeof(int32_t) * sh->cmax);
+    t->Sxi = xmalloc(sizeof(int32_t) * (size_t)sh->rbx);
     t->Sb = xmalloc(sizeof(double) * sh->cmax8);
     t->mub = xmalloc(sizeof(double) * sh->cmax8);
     t->qb = xmalloc(sizeof(double) * sh->cmax8);
@@ -642,8 +871,11 @@ static int thread_alloc(thread_t *t, const shared_t *sh) {
     t->R = xmalloc(sizeof(double) * (size_t)sh->rbx * sh->cmax8);
     t->RT = xmalloc(sizeof(double) * (size_t)sh->cmax * sh->rb8);
     t->T = xmalloc(sizeof(double) * sh->rb8);
-    t->ok = t->G && (!sh->any_missing || t->Mk) && t->PT && t->flag && t->touched && t->Bg &&
-            t->Bm && t->X && t->Sb && t->mub && t->qb && t->ccols && t->ccptr && t->ccnt &&
+    t->ok = t->G && (!sh->any_dense_missing || t->Mk) &&
+            (!sh->any_missing || (t->mlist && t->mlen && t->mcap)) &&
+            t->PT && t->flag && t->touched && t->Bg && t->Bm && t->X && t->XM &&
+            t->Bml && t->Xml && t->Bmn && t->Xmn && t->Sbi && t->Sxi &&
+            t->Sb && t->mub && t->qb && t->ccols && t->ccptr && t->ccnt &&
             t->cj && t->cval && t->D && t->R && t->RT && t->T;
     if (t->ok) {
         memset(t->flag, 0, (size_t)sh->n_a);
@@ -655,10 +887,16 @@ static int thread_alloc(thread_t *t, const shared_t *sh) {
 }
 
 static void thread_free(thread_t *t) {
+    if (t->mlist) {
+        for (int64_t i = 0; i < t->cap; i++) free(t->mlist[i]);
+        free(t->mlist);
+    }
+    free(t->mlen); free(t->mcap);
     free(t->G); free(t->Mk); free(t->PT); free(t->flag); free(t->touched); free(t->Bg);
-    free(t->Bm); free(t->X); free(t->Sb); free(t->mub); free(t->qb); free(t->ccols);
-    free(t->ccptr); free(t->ccnt); free(t->cj); free(t->cval); free(t->D); free(t->R);
-    free(t->RT); free(t->T);
+    free(t->Bm); free(t->X); free(t->XM); free(t->Bml); free(t->Xml); free(t->Bmn);
+    free(t->Xmn); free(t->Sbi); free(t->Sxi); free(t->Sb); free(t->mub); free(t->qb);
+    free(t->ccols); free(t->ccptr); free(t->ccnt); free(t->cj); free(t->cval); free(t->D);
+    free(t->R); free(t->RT); free(t->T);
 }
 
 /*
@@ -690,17 +928,38 @@ static int run_segment(const shared_t *sh, thread_t *t, int64_t s0, int64_t s1, 
 
         /* decode new SNPs into the ring buffer */
         int64_t first = unpacked > lA ? unpacked : lA;
-        for (int64_t i = first; i < lB + c; i++)
-            unpack_row(sh->bed + sh->snp_idx[i] * sh->bps, sh->n_all, sh->keep, sh->n, GROW(i),
-                       hm[i] ? Mk + (size_t)(i % cap) * npad : NULL, npad);
+        for (int64_t i = first; i < lB + c; i++) {
+            int64_t slot = i % cap;
+            uint8_t *mk_dst = (Mk && hm[i]) ? Mk + (size_t)slot * npad : NULL;
+            int32_t *ml_dst = NULL;
+            if (t->mlist) {
+                int32_t nm = sh->nmiss[i];
+                t->mlen[slot] = nm;
+                if (hm[i] == 1 && nm > 0) {
+                    if (nm > t->mcap[slot]) {
+                        int32_t ncap = nm < 32 ? 32 : nm + nm / 2;
+                        int32_t *np = realloc(t->mlist[slot], (size_t)ncap * sizeof(int32_t));
+                        if (!np) return -1;
+                        t->mlist[slot] = np;
+                        t->mcap[slot] = ncap;
+                    }
+                    ml_dst = t->mlist[slot];
+                }
+            }
+            unpack_row(sh->bed + sh->snp_idx[i] * sh->bps, sh->n_all, sh->keep, sh->n,
+                       GROW(i), mk_dst, ml_dst, npad);
+        }
         if (lB + c > unpacked) unpacked = lB + c;
 
         /* describe the chunk */
         int chunk_missing = 0;
         for (int j = 0; j < c; j++) {
             int64_t g = lB + j;
+            int64_t slot = g % cap;
             t->Bg[j] = GROW(g);
-            t->Bm[j] = MROW(g);
+            if (Mk) t->Bm[j] = MROW(g);
+            if (t->mlist) { t->Bml[j] = t->mlist[slot]; t->Bmn[j] = t->mlen[slot]; }
+            t->Sbi[j] = sh->Si[g];
             t->Sb[j] = sh->S[g]; t->mub[j] = sh->mu[g]; t->qb[j] = sh->q[g];
             chunk_missing |= hm[g];
         }
@@ -761,15 +1020,29 @@ static int run_segment(const shared_t *sh, thread_t *t, int64_t s0, int64_t s1, 
             if (i0 < row0 && i1 > row0) i1 = row0;
             const int nb = (int)(i1 - i0);
             int miss = chunk_missing;
-            for (int i = 0; i < nb; i++) { t->X[i] = GROW(i0 + i); miss |= hm[i0 + i]; }
+            for (int i = 0; i < nb; i++) {
+                int64_t gi = i0 + i;
+                t->X[i] = GROW(gi);
+                miss |= hm[gi];
+            }
             TIC;
-            dot_block(t->X, nb, t->Bg, c, npad, D, c);
-            if (miss) {
-                const uint8_t **XM = t->X + rbx;
-                for (int i = 0; i < nb; i++) XM[i] = MROW(i0 + i);
-                dot_block(XM, nb, t->Bg, c, npad, D + dsz, c);     /* T */
-                dot_block(t->X, nb, t->Bm, c, npad, D + 2 * dsz, c); /* U */
-                dot_block(XM, nb, t->Bm, c, npad, D + 3 * dsz, c); /* N */
+            dot_block((const uint8_t *const *)t->X, nb, (const uint8_t *const *)t->Bg, c, npad, D, c);
+            if (miss == 1) {
+                for (int i = 0; i < nb; i++) {
+                    int64_t gi = i0 + i;
+                    int64_t slot = gi % cap;
+                    t->Xml[i] = t->mlist[slot];
+                    t->Xmn[i] = t->mlen[slot];
+                    t->Sxi[i] = sh->Si[gi];
+                }
+                sparse_missing_corr(t->X, t->Sxi, t->Xml, t->Xmn, nb,
+                                    (const uint8_t *const *)t->Bg, t->Sbi, t->Bml, t->Bmn, c,
+                                    (int32_t)sh->n, D + dsz, D + 2 * dsz, D + 3 * dsz);
+            } else if (miss >= 2) {
+                for (int i = 0; i < nb; i++) t->XM[i] = MROW(i0 + i);
+                dot_block(t->XM, nb, (const uint8_t *const *)t->Bg, c, npad, D + dsz, c);     /* T */
+                dot_block((const uint8_t *const *)t->X, nb, t->Bm, c, npad, D + 2 * dsz, c); /* U */
+                dot_block(t->XM, nb, t->Bm, c, npad, D + 3 * dsz, c);                         /* N */
             }
             TOC(0);
             double *cs = i0 >= row0 ? sh->cor_sum + (size_t)i0 * n_a
@@ -789,11 +1062,16 @@ static int run_segment(const shared_t *sh, thread_t *t, int64_t s0, int64_t s1, 
         }
 
         /* ---- pairs inside the chunk (including each SNP with itself) ---- */
-        dot_block(t->Bg, c, t->Bg, c, npad, D, c);
-        if (chunk_missing) {
-            dot_block(t->Bm, c, t->Bg, c, npad, D + dsz, c);
-            dot_block(t->Bg, c, t->Bm, c, npad, D + 2 * dsz, c);
-            dot_block(t->Bm, c, t->Bm, c, npad, D + 3 * dsz, c);
+        dot_block_sym((const uint8_t *const *)t->Bg, c, npad, D, c);
+        if (chunk_missing == 1) {
+            sparse_missing_corr_sym(t->Bg, t->Sbi, t->Bml, t->Bmn, c,
+                                    (int32_t)sh->n, D + dsz, D + 2 * dsz, D + 3 * dsz);
+        } else if (chunk_missing >= 2) {
+            dot_block(t->Bm, c, (const uint8_t *const *)t->Bg, c, npad, D + dsz, c);
+            int32_t *Dt = D + dsz, *Du = D + 2 * dsz;
+            for (int i = 0; i < c; i++)
+                for (int j = 0; j < c; j++) Du[(size_t)j * c + i] = Dt[(size_t)i * c + j];
+            dot_block_sym(t->Bm, c, npad, D + 3 * dsz, c);
         }
         g_block(&ck, c, lB, t->mub, t->qb, D, chunk_missing ? D + dsz : NULL, D + 2 * dsz,
                 D + 3 * dsz, 1, t->R, t->RT, t->T, sh->cor_sum + (size_t)lB * n_a, 0, NULL, NULL,
@@ -844,26 +1122,36 @@ int fl_ld_scores(const uint8_t *bed, int64_t n_all, int64_t bps,
     /* ---- per-SNP statistics from the genotype counts ---- */
     double *S = xmalloc(sizeof(double) * m), *mu = xmalloc(sizeof(double) * m);
     double *q = xmalloc(sizeof(double) * m);
+    int32_t *Si = xmalloc(sizeof(int32_t) * m), *nmiss = xmalloc(sizeof(int32_t) * m);
     uint8_t *hm = xmalloc(m), *ones_row = xmalloc(sh.npad);
     int64_t *bg = NULL, *gptr = NULL, *seg = NULL;
     int32_t *erow = NULL, *ga = NULL, *cnt = NULL, *pos = NULL;
     double *eval = NULL, **spills = NULL;
     thread_t *thr = NULL;
-    if (!S || !mu || !q || !hm || !ones_row) { rc = -1; goto done; }
+    if (!S || !mu || !q || !Si || !nmiss || !hm || !ones_row) { rc = -1; goto done; }
+    int64_t sparse_thresh = n / 20; /* <= 5% missing uses exact sparse index lists */
+    if (sparse_thresh < 16) sparse_thresh = n / 4;
     for (int64_t j = 0; j < m; j++) {
-        double n1 = counts[4 * j + 1], n2 = counts[4 * j + 2], nmiss = counts[4 * j + 3];
-        double nnj = (double)n - nmiss;
+        int32_t i1 = counts[4 * j + 1], i2 = counts[4 * j + 2], im = counts[4 * j + 3];
+        double n1 = i1, n2 = i2, nm = im;
+        double nnj = (double)n - nm;
         double s = n1 + 2.0 * n2, ss = n1 + 4.0 * n2;
         S[j] = s;
+        Si[j] = i1 + 2 * i2;
+        nmiss[j] = im;
         mu[j] = nnj > 0 ? s / nnj : 0.0;
         double var = nnj > 0 ? ss - s * s / nnj : 0.0;
         q[j] = var > 0 ? 1.0 / sqrt(var) : 0.0;
-        hm[j] = nmiss > 0;
-        sh.any_missing |= hm[j];
+        if (im == 0) hm[j] = 0;
+        else if ((int64_t)im <= sparse_thresh) hm[j] = 1;
+        else hm[j] = 2;
+        sh.any_missing |= (im > 0);
+        sh.any_dense_missing |= (hm[j] == 2);
     }
     memset(ones_row, 0, sh.npad);
     memset(ones_row, 1, (size_t)n);
-    sh.S = S; sh.mu = mu; sh.q = q; sh.hm = hm; sh.ones_row = ones_row;
+    sh.S = S; sh.mu = mu; sh.q = q; sh.Si = Si; sh.nmiss = nmiss;
+    sh.hm = hm; sh.ones_row = ones_row;
 
     /* ---- sizes ---- */
     int64_t maxspan = 1;
@@ -1019,7 +1307,7 @@ done:
     if (thr)
         for (int k = 0; k < nthr; k++) thread_free(&thr[k]);
     free(thr); free(seg); free(spills);
-    free(S); free(mu); free(q); free(hm); free(ones_row); free(bg); free(erow); free(eval);
+    free(S); free(mu); free(q); free(Si); free(nmiss); free(hm); free(ones_row); free(bg); free(erow); free(eval);
     free(cnt); free(pos); free(ga); free(gptr);
     return rc;
 }

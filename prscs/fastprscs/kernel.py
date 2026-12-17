@@ -173,7 +173,7 @@ def _compile():
             os.makedirs(d, exist_ok=True)
             tmp = so + '.%d.tmp' % os.getpid()
             # -ffp-contract=off and no -ffast-math / -march: IEEE arithmetic in source order
-            cmd = [cc, '-O2', '-fPIC', '-shared', '-ffp-contract=off', '-fno-fast-math', '-pthread',
+            cmd = [cc, '-O3', '-fPIC', '-shared', '-ffp-contract=off', '-fno-fast-math', '-pthread',
                    _SRC, '-o', tmp, '-lm']
             subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             os.replace(tmp, so)
@@ -190,10 +190,14 @@ def lib():
     L = ctypes.CDLL(_compile())
     vp, i64, dbl, cint = ctypes.c_void_p, ctypes.c_int64, ctypes.c_double, ctypes.c_int
     L.fp_set_lapack.argtypes = [vp, vp, vp, vp, cint]
+    L.fp_set_fast_la.argtypes = [vp, vp, vp, vp, vp, vp]
     L.fp_rng_fill.argtypes = [ctypes.POINTER(RngState), cint, dbl, i64, c_double_p]
     L.fp_gig_fill.argtypes = [ctypes.POINTER(RngState), dbl, c_double_p, c_double_p, i64, c_double_p]
+    L.fp_gig_p05_fill.argtypes = [ctypes.c_uint64, c_double_p, c_double_p, i64, c_double_p]
     L.fp_ld_new.restype = vp
     L.fp_ld_new.argtypes = [i64, c_double_p]
+    L.fp_ld_new_ex.restype = vp
+    L.fp_ld_new_ex.argtypes = [i64, c_double_p, vp, i64, cint]
     L.fp_ld_free.argtypes = [vp]
     L.fp_chain_new.restype = vp
     L.fp_chain_new.argtypes = [i64, i64, c_int64_p, ctypes.POINTER(vp), c_double_p,
@@ -222,6 +226,18 @@ def lib():
     nb = _numpy_cblas()
     L.fp_set_psd.argtypes = [vp, vp, cint]
     L.fp_psd_blocks.argtypes = [i64, ctypes.POINTER(c_double_p), c_int64_p, c_int64_p, c_int32_p, cint, dbl]
+    L.fp_psd_eigh_blocks.argtypes = [i64, ctypes.POINTER(c_double_p), c_int64_p, ctypes.POINTER(vp),
+                                     c_int64_p, c_int32_p, cint, dbl]
+    L.fp_set_fast_la(
+        _capsule_ptr(cython_lapack.__pyx_capi__['spotrf']),
+        _capsule_ptr(cython_lapack.__pyx_capi__['strtrs']),
+        _capsule_ptr(cython_blas.__pyx_capi__['strsm']),
+        _capsule_ptr(cython_blas.__pyx_capi__['ssyrk']),
+        _capsule_ptr(cython_lapack.__pyx_capi__['dsyevd']),
+        _capsule_ptr(cython_blas.__pyx_capi__['dgemv']),
+    )
+    status['psd_eigh_c'] = True
+    status['fast_f32'] = True
     status['psd_c'] = False
     if nb is not None:
         from scipy.linalg import lapack as _lp

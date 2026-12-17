@@ -556,29 +556,43 @@ void fp_gig_fill(rng_t *s, double p, const double *a, const double *b, int64_t n
 typedef struct {
     int64_t m;
     int64_t rank;
-    double *D;            /* m x m, row-major float64 (owned by Python) */
+    double *D;            /* m x m, row-major float64 (owned by Python; NULL if released for low-rank Woodbury) */
     double *diag0;        /* its diagonal */
     float *Df;            /* m x m, row-major float32 (for full-rank scaled spotrf; NULL if Woodbury) */
     double *Bd;           /* m x rank, column-major float64 positive factor (owned by C; NULL if full-rank) */
     float *Bf;            /* m x rank, column-major float32 positive factor (owned by C; NULL if full-rank) */
+    double *d_res;        /* m, float64 diagonal residual max(0, diag(D) - rowSums(B^2)) (owned by C; NULL if 0) */
     pthread_mutex_t mu;
 } ldblk_t;
 
-void *fp_ld_new_ex(int64_t m, double *D, void *B_take, int64_t rank, int want_f32) {
+void *fp_ld_new_lr(int64_t m, double *D, void *B_take, void *dres_take, int64_t rank, int want_f32) {
     ldblk_t *b = (ldblk_t *)calloc(1, sizeof(ldblk_t));
     b->m = m;
     b->rank = rank;
     b->D = D;
     b->diag0 = (double *)malloc((size_t)(m > 0 ? m : 1) * sizeof(double));
-    for (int64_t i = 0; i < m; i++) b->diag0[i] = D[i * m + i];
     if (B_take != NULL && rank > 0 && rank < m) {
         b->Bd = (double *)B_take;
+        b->d_res = (double *)dres_take;
         size_t mr = (size_t)m * (size_t)rank;
         b->Bf = (float *)malloc(mr * sizeof(float));
         for (size_t i = 0; i < mr; i++) b->Bf[i] = (float)b->Bd[i];
+        if (D != NULL) {
+            for (int64_t i = 0; i < m; i++) b->diag0[i] = D[i * m + i];
+        } else {
+            for (int64_t i = 0; i < m; i++) b->diag0[i] = b->d_res ? b->d_res[i] : 0.0;
+            for (int64_t j = 0; j < rank; j++) {
+                const double *bj = b->Bd + (size_t)j * (size_t)m;
+                for (int64_t i = 0; i < m; i++) b->diag0[i] += bj[i] * bj[i];
+            }
+        }
     } else {
         if (B_take != NULL) free(B_take);
-        if (want_f32 && m > 0) {
+        if (dres_take != NULL) free(dres_take);
+        if (D != NULL) {
+            for (int64_t i = 0; i < m; i++) b->diag0[i] = D[i * m + i];
+        }
+        if (want_f32 && m > 0 && D != NULL) {
             size_t mm = (size_t)m * (size_t)m;
             b->Df = (float *)malloc(mm * sizeof(float));
             for (size_t i = 0; i < mm; i++) b->Df[i] = (float)D[i];
@@ -588,8 +602,12 @@ void *fp_ld_new_ex(int64_t m, double *D, void *B_take, int64_t rank, int want_f3
     return b;
 }
 
+void *fp_ld_new_ex(int64_t m, double *D, void *B_take, int64_t rank, int want_f32) {
+    return fp_ld_new_lr(m, D, B_take, NULL, rank, want_f32);
+}
+
 void *fp_ld_new(int64_t m, double *D) {
-    return fp_ld_new_ex(m, D, NULL, m, 1);
+    return fp_ld_new_lr(m, D, NULL, NULL, m, 1);
 }
 
 void fp_ld_free(void *h) {
@@ -599,6 +617,7 @@ void fp_ld_free(void *h) {
     free(b->Df);
     free(b->Bd);
     free(b->Bf);
+    free(b->d_res);
     free(b);
 }
 
@@ -787,7 +806,7 @@ void fp_chain_set(void *h, int what, double v) {
 /* ------------------------------------------------------------------ one block */
 
 typedef struct {
-    double *F, *t, *y, *sp_d, *u1, *u2, *vr;
+    double *F, *t, *y, *sp_d, *psi_eff, *u1, *u2, *vr;
     float *Ff, *Mf, *tf, *sp_f;
 } work_t;
 
@@ -797,6 +816,7 @@ static void work_alloc(work_t *w, int64_t mmax) {
     w->t = (double *)malloc(2 * m * sizeof(double));
     w->y = (double *)malloc(m * sizeof(double));
     w->sp_d = (double *)malloc(m * sizeof(double));
+    w->psi_eff = (double *)malloc(m * sizeof(double));
     w->u1 = (double *)malloc(m * sizeof(double));
     w->u2 = (double *)malloc(m * sizeof(double));
     w->vr = (double *)malloc(m * sizeof(double));
@@ -807,7 +827,8 @@ static void work_alloc(work_t *w, int64_t mmax) {
 }
 
 static void work_free(work_t *w) {
-    free(w->F); free(w->t); free(w->y); free(w->sp_d); free(w->u1); free(w->u2); free(w->vr);
+    free(w->F); free(w->t); free(w->y); free(w->sp_d); free(w->psi_eff);
+    free(w->u1); free(w->u2); free(w->vr);
     free(w->Ff); free(w->Mf); free(w->tf); free(w->sp_f);
 }
 
@@ -940,31 +961,117 @@ static int do_block_scaled_f32(chain_t *c, int64_t k, work_t *w, double sc, int 
 }
 
 /*
- * Rank-deficient block (rank r < 0.7 m, m >= 32): exact Bhattacharya-Woodbury sampling
- * using D = B B' (B: m x r, column-major).
- *   M = I_r + W' W,  W = Psi^{1/2} B  (float32 ssyrk + blocked spotrf; eigenvalues >= 1)
- *   mu  = Psi (bm - B M^{-1} B' Psi bm)
- *   eta = Psi^{1/2} u1 - Psi B M^{-1} (B' Psi^{1/2} u1 + u2)  ~ N(0, (D + Psi^{-1})^{-1})
- *   beta = mu + sc * eta,   q = ||B' beta||_2^2 + sum(beta^2 / psi).
+ * Low-rank + diagonal-residual exact Bhattacharya-Woodbury sampling:
+ *   D_tilde = B B' + diag(d_res),  B: m x r (column-major), d_res >= 0 (NULL => 0).
+ *   A = D_tilde + Psi^{-1} = Psi_eff^{-1} + B B',
+ *   where psi_eff[i] = psi[i] / (1 + psi[i] * d_res[i]).
+ *   M = I_r + W' W,  W = Psi_eff^{1/2} B  (float32 ssyrk + blocked spotrf; eigenvalues >= 1)
+ *   mu  = Psi_eff (bm - B M^{-1} B' Psi_eff bm)
+ *   eta = Psi_eff^{1/2} u1 - Psi_eff B M^{-1} (B' Psi_eff^{1/2} u1 + u2) ~ N(0, A^{-1})
+ *   beta = mu + sc * eta
+ *   q = ||B' beta||_2^2 + sum(beta^2 * d_res) + sum(beta^2 / psi),  s2 = sum(beta^2 / psi).
  * On non-RB iterations, mu and sc*eta are combined into a single r-dim solve.
  */
+static int do_block_woodbury_f64(chain_t *c, int64_t k, work_t *w, double sc, int want_rb,
+                                 const double *psi_eff, const double *sp_d,
+                                 const double *u1, double *u2) {
+    ldblk_t *L = c->ld[k];
+    const int64_t m = L->m, r = L->rank, off = c->bs[k];
+    const double *Bd = L->Bd, *dr = L->d_res;
+    const double *psi = c->psi + off, *bm = c->beta_mrg + off;
+    double *beta = c->beta + off;
+    double *Md = w->F, *vr = w->vr, *ym = w->y;
+    double *Wd = (double *)malloc((size_t)m * (size_t)r * sizeof(double));
+    if (!Wd) { c->err = 1; c->err_blk = k; c->err_info = -1; return 1; }
+    for (int64_t j = 0; j < r; j++) {
+        const double *bj = Bd + j * m;
+        double *wj = Wd + j * m;
+        for (int64_t i = 0; i < m; i++) wj[i] = sp_d[i] * bj[i];
+    }
+    for (int64_t j = 0; j < r; j++) {
+        memset(Md + j * r + j, 0, (size_t)(r - j) * sizeof(double));
+        Md[j * r + j] = 1.0;
+    }
+    char Lo = 'L', Tr = 'T', No = 'N';
+    int mi = (int)m, ri = (int)r, one = 1;
+    double al = 1.0, be0 = 0.0, be1 = 1.0;
+    L_syrk(&Lo, &Tr, &ri, &mi, &al, Wd, &mi, &al, Md, &ri);
+    free(Wd);
+    int info = chol_lower(Md, ri, c->fast_la > 0 ? c->fast_la : 64);
+    if (info != 0) { c->err = 1; c->err_blk = k; c->err_info = info; return 1; }
+
+    if (!want_rb) {
+        double *g = w->t;
+        for (int64_t i = 0; i < m; i++) g[i] = psi_eff[i] * bm[i] + sc * sp_d[i] * u1[i];
+        for (int64_t j = 0; j < r; j++) vr[j] = sc * u2[j];
+        L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, g, &one, &be1, vr, &one);
+        L_trtrs(&Lo, &No, &No, &ri, &one, Md, &ri, vr, &ri, &info);
+        if (info == 0) L_trtrs(&Lo, &Tr, &No, &ri, &one, Md, &ri, vr, &ri, &info);
+        if (info != 0) { c->err = 2; c->err_blk = k; c->err_info = info; return 1; }
+        L_dgemv_f(&No, &mi, &ri, &al, (double *)Bd, &mi, vr, &one, &be0, ym, &one);
+        for (int64_t i = 0; i < m; i++) beta[i] = g[i] - psi_eff[i] * ym[i];
+    } else {
+        double *g_mu = w->t, *g_et = w->t + m;
+        for (int64_t i = 0; i < m; i++) {
+            g_mu[i] = psi_eff[i] * bm[i];
+            g_et[i] = sp_d[i] * u1[i];
+        }
+        L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, g_mu, &one, &be0, vr, &one);
+        L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, g_et, &one, &be1, u2, &one);
+        L_trtrs(&Lo, &No, &No, &ri, &one, Md, &ri, vr, &ri, &info);
+        if (info == 0) L_trtrs(&Lo, &Tr, &No, &ri, &one, Md, &ri, vr, &ri, &info);
+        if (info == 0) L_trtrs(&Lo, &No, &No, &ri, &one, Md, &ri, u2, &ri, &info);
+        if (info == 0) L_trtrs(&Lo, &Tr, &No, &ri, &one, Md, &ri, u2, &ri, &info);
+        if (info != 0) { c->err = 2; c->err_blk = k; c->err_info = info; return 1; }
+        L_dgemv_f(&No, &mi, &ri, &al, (double *)Bd, &mi, vr, &one, &be0, ym, &one);
+        double *mu = c->mu + off;
+        for (int64_t i = 0; i < m; i++) mu[i] = g_mu[i] - psi_eff[i] * ym[i];
+        L_dgemv_f(&No, &mi, &ri, &al, (double *)Bd, &mi, u2, &one, &be0, ym, &one);
+        for (int64_t i = 0; i < m; i++) beta[i] = mu[i] + sc * (g_et[i] - psi_eff[i] * ym[i]);
+    }
+    L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, beta, &one, &be0, vr, &one);
+    double qb = 0.0, s1 = 0.0, s2 = 0.0, s_dr = 0.0;
+    for (int64_t j = 0; j < r; j++) qb += vr[j] * vr[j];
+    for (int64_t i = 0; i < m; i++) {
+        s1 += beta[i] * bm[i];
+        const double b2 = beta[i] * beta[i];
+        s2 += b2 / psi[i];
+        if (dr != NULL) s_dr += b2 * dr[i];
+    }
+    c->quadk[k] = qb + s2 + s_dr;
+    c->s1k[k] = s1;
+    c->s2k[k] = s2;
+    return 0;
+}
+
 static int do_block_woodbury(chain_t *c, int64_t k, work_t *w, double sc, int want_rb) {
     ldblk_t *L = c->ld[k];
     const int64_t m = L->m, r = L->rank, off = c->bs[k];
     const float *Bf = L->Bf;
-    const double *Bd = L->Bd;
+    const double *Bd = L->Bd, *dr = L->d_res;
     const double *psi = c->psi + off;
     const double *bm = c->beta_mrg + off;
     double *beta = c->beta + off;
-    double *sp_d = w->sp_d, *u1 = w->u1, *u2 = w->u2, *vr = w->vr, *ym = w->y;
+    double *psi_eff = w->psi_eff, *sp_d = w->sp_d, *u1 = w->u1, *u2 = w->u2, *vr = w->vr, *ym = w->y;
     float *sp_f = w->sp_f, *Wf = w->Ff, *Mf = w->Mf, *rf = w->tf;
 
-    for (int64_t i = 0; i < m; i++) {
-        double s = sqrt(psi[i]);
-        sp_d[i] = s;
-        sp_f[i] = (float)s;
+    if (dr != NULL) {
+        for (int64_t i = 0; i < m; i++) {
+            const double pe = psi[i] / (1.0 + psi[i] * dr[i]);
+            psi_eff[i] = pe;
+            const double s = sqrt(pe);
+            sp_d[i] = s;
+            sp_f[i] = (float)s;
+        }
+    } else {
+        for (int64_t i = 0; i < m; i++) {
+            psi_eff[i] = psi[i];
+            const double s = sqrt(psi[i]);
+            sp_d[i] = s;
+            sp_f[i] = (float)s;
+        }
     }
-    /* W = Psi^{1/2} B (column-major m x r, contiguous per column) */
+    /* W = Psi_eff^{1/2} B (column-major m x r, contiguous per column) */
     for (int64_t j = 0; j < r; j++) {
         const float *bj = Bf + j * m;
         float *wj = Wf + j * m;
@@ -979,40 +1086,41 @@ static int do_block_woodbury(chain_t *c, int64_t k, work_t *w, double sc, int wa
     int mi = (int)m, ri = (int)r, one = 1;
     float one_f = 1.0f;
     L_ssyrk(&Lo, &Tr, &ri, &mi, &one_f, Wf, &mi, &one_f, Mf, &ri);
-    int info = chol_lower_f32(Mf, ri, c->fast_la > 0 ? c->fast_la : 64);
-    if (info != 0) {
-        return do_block_fast_f64(c, k, w, sc, want_rb, 1);
-    }
 
     xrng_t *xr = &c->blk_rng[k];
     for (int64_t i = 0; i < m; i++) u1[i] = xrng_gauss(xr);
     for (int64_t j = 0; j < r; j++) u2[j] = xrng_gauss(xr);
 
+    int info = chol_lower_f32(Mf, ri, c->fast_la > 0 ? c->fast_la : 64);
+    if (info != 0) {
+        return do_block_woodbury_f64(c, k, w, sc, want_rb, psi_eff, sp_d, u1, u2);
+    }
+
     double al = 1.0, be0 = 0.0, be1 = 1.0;
     if (!want_rb) {
-        /* Combined single solve: g = Psi * bm + sc * Psi^{1/2} * u1 */
+        /* Combined single solve: g = Psi_eff * bm + sc * Psi_eff^{1/2} * u1 */
         double *g = w->t;
-        for (int64_t i = 0; i < m; i++) g[i] = psi[i] * bm[i] + sc * sp_d[i] * u1[i];
+        for (int64_t i = 0; i < m; i++) g[i] = psi_eff[i] * bm[i] + sc * sp_d[i] * u1[i];
         /* vr = B' g + sc * u2 */
         for (int64_t j = 0; j < r; j++) vr[j] = sc * u2[j];
         L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, g, &one, &be1, vr, &one);
         for (int64_t j = 0; j < r; j++) rf[j] = (float)vr[j];
         L_strtrs(&Lo, &No, &No, &ri, &one, Mf, &ri, rf, &ri, &info);
         if (info == 0) L_strtrs(&Lo, &Tr, &No, &ri, &one, Mf, &ri, rf, &ri, &info);
-        if (info != 0) return do_block_fast_f64(c, k, w, sc, want_rb, 1);
+        if (info != 0) return do_block_woodbury_f64(c, k, w, sc, want_rb, psi_eff, sp_d, u1, u2);
         for (int64_t j = 0; j < r; j++) vr[j] = (double)rf[j];
         /* ym = B * vr */
         L_dgemv_f(&No, &mi, &ri, &al, (double *)Bd, &mi, vr, &one, &be0, ym, &one);
-        for (int64_t i = 0; i < m; i++) beta[i] = g[i] - psi[i] * ym[i];
+        for (int64_t i = 0; i < m; i++) beta[i] = g[i] - psi_eff[i] * ym[i];
     } else {
         /* Separate solves for conditional mean mu and draw beta = mu + sc * eta (nrhs=2) */
         double *g_mu = w->t;
         double *g_et = w->t + m;
         for (int64_t i = 0; i < m; i++) {
-            g_mu[i] = psi[i] * bm[i];
+            g_mu[i] = psi_eff[i] * bm[i];
             g_et[i] = sp_d[i] * u1[i];
         }
-        /* col 0: B' (Psi bm), col 1: B' (Psi^{1/2} u1) + u2 */
+        /* col 0: B' (Psi_eff bm), col 1: B' (Psi_eff^{1/2} u1) + u2 */
         L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, g_mu, &one, &be0, vr, &one);
         for (int64_t j = 0; j < r; j++) rf[j] = (float)vr[j];
         L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, g_et, &one, &be1, u2, &one);
@@ -1020,28 +1128,30 @@ static int do_block_woodbury(chain_t *c, int64_t k, work_t *w, double sc, int wa
         int two = 2;
         L_strtrs(&Lo, &No, &No, &ri, &two, Mf, &ri, rf, &ri, &info);
         if (info == 0) L_strtrs(&Lo, &Tr, &No, &ri, &two, Mf, &ri, rf, &ri, &info);
-        if (info != 0) return do_block_fast_f64(c, k, w, sc, want_rb, 1);
-        /* mu = Psi (bm - B u_mu) */
+        if (info != 0) return do_block_woodbury_f64(c, k, w, sc, want_rb, psi_eff, sp_d, u1, u2);
+        /* mu = Psi_eff (bm - B u_mu) */
         for (int64_t j = 0; j < r; j++) vr[j] = (double)rf[j];
         L_dgemv_f(&No, &mi, &ri, &al, (double *)Bd, &mi, vr, &one, &be0, ym, &one);
         double *mu = c->mu + off;
-        for (int64_t i = 0; i < m; i++) mu[i] = g_mu[i] - psi[i] * ym[i];
-        /* eta = Psi^{1/2} u1 - Psi (B u_eta); beta = mu + sc * eta */
+        for (int64_t i = 0; i < m; i++) mu[i] = g_mu[i] - psi_eff[i] * ym[i];
+        /* eta = Psi_eff^{1/2} u1 - Psi_eff (B u_eta); beta = mu + sc * eta */
         for (int64_t j = 0; j < r; j++) vr[j] = (double)rf[r + j];
         L_dgemv_f(&No, &mi, &ri, &al, (double *)Bd, &mi, vr, &one, &be0, ym, &one);
-        for (int64_t i = 0; i < m; i++) beta[i] = mu[i] + sc * (g_et[i] - psi[i] * ym[i]);
+        for (int64_t i = 0; i < m; i++) beta[i] = mu[i] + sc * (g_et[i] - psi_eff[i] * ym[i]);
     }
 
-    /* Exact quadratic form q = ||B' beta||_2^2 + sum(beta^2 / psi) */
+    /* Exact quadratic form q = ||B' beta||_2^2 + sum(beta^2 * d_res) + sum(beta^2 / psi) */
     L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, beta, &one, &be0, vr, &one);
     double qb = 0.0;
     for (int64_t j = 0; j < r; j++) qb += vr[j] * vr[j];
-    double s1 = 0.0, s2 = 0.0;
+    double s1 = 0.0, s2 = 0.0, s_dr = 0.0;
     for (int64_t i = 0; i < m; i++) {
         s1 += beta[i] * bm[i];
-        s2 += beta[i] * beta[i] / psi[i];
+        const double b2 = beta[i] * beta[i];
+        s2 += b2 / psi[i];
+        if (dr != NULL) s_dr += b2 * dr[i];
     }
-    c->quadk[k] = qb + s2;
+    c->quadk[k] = qb + s2 + s_dr;
     c->s1k[k] = s1;
     c->s2k[k] = s2;
     return 0;
@@ -1562,32 +1672,39 @@ void fp_psd_blocks(int64_t nb, double **ld, const int64_t *m, const int64_t *lwo
 }
 
 /*
- * Fast exact symmetric PSD projection via LAPACK dsyevd:
- *   For symmetric R = Q Lambda Q',  (R + V' S V)/2 = Q Lambda_+ Q' = B B',
- *   where B = Q_+ Lambda_+^{1/2} (m x r, column-major).
- * Reconstructs D = B B' in-place in `ld` via dsyrk, and returns B for rank-deficient
- * blocks (r > 0 && 10 * r < 7 * m && m >= 32) so Woodbury sampling reuses it directly.
+ * Fast symmetric PSD projection + optional low-rank + exact-diagonal residual via LAPACK dsyevd:
+ *   For symmetric R = Q Lambda Q', PSD projection is D = Q_+ Lambda_+ Q_+'.
+ *   When var_keep < 1.0 (e.g. 0.995):
+ *     Retain the smallest top-r eigenpairs explaining >= var_keep of sum(Lambda_+):
+ *       B_r = Q_r Lambda_r^{1/2},   d_res[i] = max(0, diag(D)[i] - sum_t B_r[i, t]^2),
+ *       D_tilde = B_r B_r' + diag(d_res)  (exact diagonal & trace preserved!).
+ *   When reconstruct_D == 0 and Woodbury is used, skips dsyrk reconstruction of dense m x m D.
  */
 typedef struct {
     int64_t nb, next;
     double **ld;
     const int64_t *m;
     void **B_out;
+    void **dres_out;
     int64_t *rank_out;
     int32_t *status;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     double used, budget;
+    double var_keep;
+    int reconstruct_D;
 } psde_t;
 
 static double psde_need(int64_t m) {
     return 8.0 * (3.0 * (double)m * (double)m + 6.0 * (double)m);
 }
 
-static void psde_one(double *ld, int64_t m, void **B_out, int64_t *rank_out, int32_t *status) {
+static void psde_one(double *ld, int64_t m, void **B_out, void **dres_out, int64_t *rank_out,
+                     int32_t *status, double var_keep, int reconstruct_D) {
     const size_t mm = (size_t)m * (size_t)m;
     for (size_t i = 0; i < mm; i++)
         if (!isfinite(ld[i])) { *status = -1; return; }
+    if (dres_out) *dres_out = NULL;
     if (m == 1) {
         if (ld[0] < 0.0) ld[0] = 0.0;
         *rank_out = ld[0] > 0.0 ? 1 : 0;
@@ -1624,22 +1741,64 @@ static void psde_one(double *ld, int64_t m, void **B_out, int64_t *rank_out, int
     }
     const double lmax = w[m - 1] > 1.0 ? w[m - 1] : 1.0;
     const double tol = 1e-12 * lmax;
-    int64_t k0 = 0;
-    while (k0 < m && w[k0] <= tol) k0++;
-    const int64_t r = m - k0;
-    *rank_out = r;
-    if (r == 0) {
+    int64_t k0_pos = 0;
+    while (k0_pos < m && w[k0_pos] <= tol) k0_pos++;
+    const int64_t r_pos = m - k0_pos;
+    if (r_pos == 0) {
+        *rank_out = 0;
         memset(ld, 0, mm * sizeof(double));
         if (B_out) *B_out = NULL;
-    } else {
-        double *B = (double *)malloc((size_t)m * (size_t)r * sizeof(double));
-        for (int64_t j = 0; j < r; j++) {
-            const double sw = sqrt(w[k0 + j]);
-            const double *src = a + (size_t)(k0 + j) * m;
-            double *dst = B + (size_t)j * m;
-            for (int64_t i = 0; i < m; i++) dst[i] = sw * src[i];
+        free(a); free(w);
+        *status = 0;
+        return;
+    }
+
+    int64_t k0 = k0_pos;
+    if (var_keep < 1.0) {
+        double s_pos = 0.0;
+        for (int64_t j = k0_pos; j < m; j++) s_pos += w[j];
+        const double target = var_keep * s_pos;
+        double acc = 0.0;
+        int64_t j = m - 1;
+        while (j >= k0_pos) {
+            acc += w[j];
+            if (acc >= target) break;
+            j--;
         }
-        /* Reconstruct D = B B' into ld (symmetric; dsyrk computes lower triangle in Fortran = upper in C) */
+        k0 = j < k0_pos ? k0_pos : j;
+    }
+    const int64_t r = m - k0;
+    const int truncated = (k0 > k0_pos);
+    *rank_out = r;
+
+    double *B = (double *)malloc((size_t)m * (size_t)r * sizeof(double));
+    for (int64_t j = 0; j < r; j++) {
+        const double sw = sqrt(w[k0 + j]);
+        const double *src = a + (size_t)(k0 + j) * m;
+        double *dst = B + (size_t)j * m;
+        for (int64_t i = 0; i < m; i++) dst[i] = sw * src[i];
+    }
+
+    double *dres = NULL;
+    if (truncated) {
+        /* Exact diagonal residual: d_res[i] = max(0, diag(D_psd)[i] - rowSums(B_r^2)[i])
+         * = sum_{j=k0_pos}^{k0-1} w[j] Q[i, j]^2 >= 0, preserving exact diag(D_psd)! */
+        dres = (double *)calloc((size_t)m, sizeof(double));
+        for (int64_t j = k0_pos; j < k0; j++) {
+            const double wj = w[j];
+            const double *qj = a + (size_t)j * m;
+            for (int64_t i = 0; i < m; i++) dres[i] += wj * qj[i] * qj[i];
+        }
+        for (int64_t i = 0; i < m; i++) if (dres[i] < 0.0) dres[i] = 0.0;
+    }
+
+    /* Woodbury costs m r^2 + r^3/3 vs m^3/3 for Cholesky: breakeven is r/m ~ 0.54. */
+    const int use_wb = (B_out != NULL) && (
+        (var_keep < 1.0) ? (20 * r < 11 * m && m >= 16) : (10 * r < 7 * m && m >= 32)
+    );
+
+    if (reconstruct_D || !use_wb) {
+        /* Reconstruct D = B B' + diag(d_res) into ld */
         char Lo = 'L', No = 'N';
         int ri = (int)r;
         double one = 1.0, zero = 0.0;
@@ -1647,12 +1806,19 @@ static void psde_one(double *ld, int64_t m, void **B_out, int64_t *rank_out, int
         for (int64_t i = 0; i < m; i++)
             for (int64_t j = i + 1; j < m; j++)
                 ld[j * m + i] = ld[i * m + j];
-        if (B_out && 10 * r < 7 * m && m >= 32) {
-            *B_out = B;
-        } else {
-            free(B);
-            if (B_out) *B_out = NULL;
+        if (dres != NULL) {
+            for (int64_t i = 0; i < m; i++) ld[i * m + i] += dres[i];
         }
+    }
+
+    if (use_wb) {
+        *B_out = B;
+        if (dres_out) *dres_out = dres;
+        else free(dres);
+    } else {
+        free(B);
+        free(dres);
+        if (B_out) *B_out = NULL;
     }
     free(a); free(w);
     *status = 0;
@@ -1673,7 +1839,11 @@ static void *psde_worker(void *arg) {
         P->next++;
         P->used += need;
         pthread_mutex_unlock(&P->mu);
-        psde_one(P->ld[k], P->m[k], P->B_out ? &P->B_out[k] : NULL, &P->rank_out[k], &P->status[k]);
+        psde_one(P->ld[k], P->m[k],
+                 P->B_out ? &P->B_out[k] : NULL,
+                 P->dres_out ? &P->dres_out[k] : NULL,
+                 &P->rank_out[k], &P->status[k],
+                 P->var_keep, P->reconstruct_D);
         pthread_mutex_lock(&P->mu);
         P->used -= need;
         pthread_cond_broadcast(&P->cv);
@@ -1682,11 +1852,14 @@ static void *psde_worker(void *arg) {
     return NULL;
 }
 
-void fp_psd_eigh_blocks(int64_t nb, double **ld, const int64_t *m, void **B_out, int64_t *rank_out,
-                        int32_t *status, int nthreads, double budget) {
+void fp_psd_eigh_blocks_lr(int64_t nb, double **ld, const int64_t *m, void **B_out, void **dres_out,
+                           int64_t *rank_out, int32_t *status, int nthreads, double budget,
+                           double var_keep, int reconstruct_D) {
     psde_t P;
-    P.nb = nb; P.next = 0; P.ld = ld; P.m = m; P.B_out = B_out; P.rank_out = rank_out; P.status = status;
+    P.nb = nb; P.next = 0; P.ld = ld; P.m = m; P.B_out = B_out; P.dres_out = dres_out;
+    P.rank_out = rank_out; P.status = status;
     P.used = 0.0; P.budget = budget;
+    P.var_keep = var_keep; P.reconstruct_D = reconstruct_D;
     pthread_mutex_init(&P.mu, NULL);
     pthread_cond_init(&P.cv, NULL);
     if (nthreads < 1) nthreads = 1;
@@ -1700,6 +1873,11 @@ void fp_psd_eigh_blocks(int64_t nb, double **ld, const int64_t *m, void **B_out,
     free(th);
     pthread_mutex_destroy(&P.mu);
     pthread_cond_destroy(&P.cv);
+}
+
+void fp_psd_eigh_blocks(int64_t nb, double **ld, const int64_t *m, void **B_out, int64_t *rank_out,
+                        int32_t *status, int nthreads, double budget) {
+    fp_psd_eigh_blocks_lr(nb, ld, m, B_out, NULL, rank_out, status, nthreads, budget, 1.0, 1);
 }
 
 /* ---- Python-driven stepping (normals and gammas drawn by NumPy itself) ---- */

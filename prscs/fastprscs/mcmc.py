@@ -23,24 +23,44 @@ from . import kernel
 class LD(object):
     """Processed LD blocks of one chromosome for one set of matched SNPs."""
 
-    def __init__(self, blocks, sizes, factors=None, ranks=None, want_f32=True):
-        self.blocks = blocks                  # list of C-contiguous float64 m x m arrays (m > 0)
+    def __init__(self, blocks, sizes, factors=None, dres=None, ranks=None, want_f32=True,
+                 ld_var_keep=1.0, keep_dense=True):
+        self.block_sizes = [int(b.shape[0]) for b in blocks]
+        self.blocks = list(blocks)            # C-contiguous float64 m x m arrays (None if released for low-rank Woodbury)
         self.sizes = sizes                    # PRS-CS's blk_size (zeros included)
         self.bs = np.zeros(len(blocks) + 1, dtype=np.int64)
-        self.bs[1:] = np.cumsum([b.shape[0] for b in blocks])
+        self.bs[1:] = np.cumsum(self.block_sizes)
         self.p = int(self.bs[-1])
-        self.ranks = [int(b.shape[0]) for b in blocks] if ranks is None else [int(r) for r in ranks]
+        self.ranks = list(self.block_sizes) if ranks is None else [int(r) for r in ranks]
+        self.ld_var_keep = float(ld_var_keep)
+        self.has_dense = True
         self.n_woodbury = 0
         L = kernel.lib()
         self._L = L
         self.handles = (ctypes.c_void_p * max(len(blocks), 1))()
+        nbytes = 0
         for k, b in enumerate(blocks):
+            m_k = self.block_sizes[k]
+            r_k = self.ranks[k]
             bptr = factors[k] if (factors is not None and factors[k]) else None
+            drptr = dres[k] if (dres is not None and dres[k]) else None
             if bptr is not None:
                 self.n_woodbury += 1
-            self.handles[k] = L.fp_ld_new_ex(b.shape[0], kernel.dptr(b), bptr, self.ranks[k],
-                                             1 if want_f32 else 0)
-        self.nbytes = sum(b.nbytes for b in blocks)
+            if bptr is not None and not keep_dense:
+                self.handles[k] = L.fp_ld_new_lr(m_k, None, bptr, drptr, r_k, 0)
+                self.blocks[k] = None
+                self.has_dense = False
+                # C holds Bd (8*m*r), Bf (4*m*r), diag0 (8*m), and optional d_res (8*m)
+                nbytes += 12 * m_k * r_k + (16 if drptr is not None else 8) * m_k
+            else:
+                self.handles[k] = L.fp_ld_new_lr(m_k, kernel.dptr(b), bptr, drptr, r_k,
+                                                 1 if want_f32 else 0)
+                nbytes += b.nbytes + 8 * m_k
+                if bptr is not None:
+                    nbytes += 12 * m_k * r_k + (8 * m_k if drptr is not None else 0)
+                elif want_f32:
+                    nbytes += 4 * m_k * m_k
+        self.nbytes = int(nbytes)
 
     def close(self):
         if self.blocks is not None:
@@ -61,22 +81,38 @@ class LD(object):
             pass
 
 
-def psd_block(ld, fallback=True, method='svd'):
+def psd_block(ld, fallback=True, method='svd', ld_var_keep=1.0):
     """PSD projection of a symmetric LD block.
 
     method='eigh': exact eigendecomposition Q_+ Lambda_+ Q_+' (mathematically identical to
-    (R + V' S V)/2 for symmetric R, 3-5x faster than SVD).
+    (R + V' S V)/2 for symmetric R, 3-5x faster than SVD).  When ld_var_keep < 1.0, retains
+    top eigenvectors explaining ld_var_keep of positive variance plus exact diagonal residual
+    d_res = max(0, diag(D_psd) - rowSums(B_r^2)).
     method='svd' (default for direct legacy calls / tests): PRS-CS's (R + V' S V)/2 via
     LAPACK gesdd with optional gesvd fallback."""
     if method == 'eigh':
         sym = 0.5 * (ld + ld.T)
         w, q = linalg.eigh(sym, driver='evd')
         tol = 1e-12 * max(float(w[-1]) if len(w) else 0.0, 1.0)
-        keep = w > tol
-        if not np.any(keep):
+        keep_pos = w > tol
+        if not np.any(keep_pos):
             return np.zeros_like(ld), False
-        B = q[:, keep] * np.sqrt(w[keep])[None, :]
-        D = B @ B.T
+        w_pos = w[keep_pos]
+        q_pos = q[:, keep_pos]
+        if ld_var_keep < 1.0:
+            s_pos = float(w_pos.sum())
+            cs = np.cumsum(w_pos[::-1])
+            r = int(np.searchsorted(cs, ld_var_keep * s_pos, side='left')) + 1
+            r = min(r, len(w_pos))
+            k0 = len(w_pos) - r
+            B = q_pos[:, k0:] * np.sqrt(w_pos[k0:])[None, :]
+            D = B @ B.T
+            if k0 > 0:
+                d_res = np.maximum(0.0, (q_pos[:, :k0] ** 2) @ w_pos[:k0])
+                D[np.diag_indices_from(D)] += d_res
+        else:
+            B = q_pos * np.sqrt(w_pos)[None, :]
+            D = B @ B.T
         return 0.5 * (D + D.T), False
     try:
         _, s, v = linalg.svd(ld)
@@ -130,12 +166,13 @@ class LDReader(object):
         return plan, sizes, order_ok
 
     def load(self, chrom, sst_dict, n_threads=1, svd_fallback=True, use_kernel=True,
-             psd_method='eigh'):
+             psd_method='eigh', ld_var_keep=1.0):
         return self.load_many(chrom, [sst_dict], n_threads=n_threads, svd_fallback=svd_fallback,
-                              use_kernel=use_kernel, psd_method=psd_method)[0]
+                              use_kernel=use_kernel, psd_method=psd_method,
+                              ld_var_keep=ld_var_keep)[0]
 
     def load_many(self, chrom, sst_dicts, n_threads=1, svd_fallback=True, use_kernel=True,
-                  psd_method='eigh'):
+                  psd_method='eigh', ld_var_keep=1.0):
         """Load chromosome `chrom` LD blocks ONCE from HDF5 for all traits in `sst_dicts`.
         Traits with identical (SNP, FLP) share one LD object; traits with distinct subsets
         still read each HDF5 block dataset from disk only once."""
@@ -174,10 +211,13 @@ class LDReader(object):
                 del raw
 
         ld_by_key = {}
+        keep_dense = (float(ld_var_keep) >= 1.0)
         for key, (plan, sizes) in unique_keys.items():
             blocks = blocks_by_key[key]
-            fell, factors, ranks = project_blocks(
-                blocks, n_threads, svd_fallback, use_kernel, method=psd_method, return_factors=True)
+            fell, factors, dres, ranks = project_blocks(
+                blocks, n_threads, svd_fallback, use_kernel, method=psd_method,
+                return_factors=True, return_dres=True, ld_var_keep=ld_var_keep,
+                reconstruct_dense=keep_dense)
             fell_blks = [blk_nums_by_key[key][k] for k in fell]
             if fell_blks:
                 sys.stderr.write('WARNING: chromosome %d: the SVD of LD block%s %s did not converge with LAPACK gesdd '
@@ -185,23 +225,29 @@ class LDReader(object):
                                  '(--svd_fallback=FALSE reproduces the stop)\n'
                                  % (chrom, 's' if len(fell_blks) > 1 else '',
                                     ','.join(str(x) for x in sorted(fell_blks))))
-            ld = LD(blocks, sizes, factors=factors, ranks=ranks, want_f32=(psd_method == 'eigh'))
+            ld = LD(blocks, sizes, factors=factors, dres=dres, ranks=ranks,
+                    want_f32=(psd_method == 'eigh'), ld_var_keep=ld_var_keep,
+                    keep_dense=keep_dense)
             ld.svd_fallback_blocks = sorted(fell_blks)
             ld_by_key[key] = ld
         return [ld_by_key[k] for k in key_for_trait]
 
 
 def project_blocks(blocks, n_threads=1, svd_fallback=True, use_kernel=True, method='eigh',
-                   return_factors=False):
+                   return_factors=False, return_dres=False, ld_var_keep=1.0, reconstruct_dense=True):
     """PSD projection of every block of `blocks` (list of C-contiguous float64 square arrays,
-    replaced in place).
+    replaced in place when reconstruct_dense=True).
 
     method='eigh' (default): LAPACK dsyevd in C, keeping exact positive-eigenvalue factor
-    B = Q_+ Lambda_+^{1/2} for rank-deficient blocks (r < 0.7 m, m >= 32) for exact Woodbury.
+    B = Q_+ Lambda_+^{1/2} (and diagonal residual d_res when ld_var_keep < 1.0) for Woodbury.
     method='svd': legacy PRS-CS (R + V' S V)/2 via dgesdd with optional gesvd fallback."""
+    ld_var_keep = float(ld_var_keep)
+    if not (0.0 < ld_var_keep <= 1.0):
+        raise ValueError('ld_var_keep must lie in (0, 1], got %r' % (ld_var_keep,))
     todo = list(range(len(blocks)))
     fell = []
     factors = [None] * len(blocks)
+    dres = [None] * len(blocks)
     ranks = [b.shape[0] for b in blocks]
     L = kernel.lib()
     with kernel.serial_blas():
@@ -211,13 +257,19 @@ def project_blocks(blocks, n_threads=1, svd_fallback=True, use_kernel=True, meth
             ms = np.array([blocks[k].shape[0] for k in order], dtype=np.int64)
             ptrs = (kernel.c_double_p * n)(*[kernel.dptr(blocks[k]) for k in order])
             b_out = (ctypes.c_void_p * n)() if return_factors else None
+            dr_out = (ctypes.c_void_p * n)() if (return_factors and return_dres) else None
             rk = np.zeros(n, dtype=np.int64)
             st = np.full(n, -9, dtype=np.int32)
             need = 8.0 * (3.0 * ms.astype(float) ** 2 + 6.0 * ms)
             budget = float(max(need.max(), (2.0 if n_threads > 1 else 0.0) * sum(b.nbytes for b in blocks)))
-            L.fp_psd_eigh_blocks(n, ptrs, ms.ctypes.data_as(kernel.c_int64_p), b_out,
-                                 rk.ctypes.data_as(kernel.c_int64_p), st.ctypes.data_as(kernel.c_int32_p),
-                                 int(n_threads), budget)
+            if ld_var_keep >= 1.0 and reconstruct_dense:
+                L.fp_psd_eigh_blocks(n, ptrs, ms.ctypes.data_as(kernel.c_int64_p), b_out,
+                                     rk.ctypes.data_as(kernel.c_int64_p), st.ctypes.data_as(kernel.c_int32_p),
+                                     int(n_threads), budget)
+            else:
+                L.fp_psd_eigh_blocks_lr(n, ptrs, ms.ctypes.data_as(kernel.c_int64_p), b_out, dr_out,
+                                        rk.ctypes.data_as(kernel.c_int64_p), st.ctypes.data_as(kernel.c_int32_p),
+                                        int(n_threads), budget, ld_var_keep, 1 if reconstruct_dense else 0)
             if (st == -1).any():
                 raise ValueError('array must not contain infs or NaNs')
             todo = []
@@ -227,6 +279,8 @@ def project_blocks(blocks, n_threads=1, svd_fallback=True, use_kernel=True, meth
                     ranks[k] = int(rk[i])
                     if return_factors:
                         factors[k] = b_out[i]
+                    if return_factors and return_dres:
+                        dres[k] = dr_out[i]
                 else:
                     todo.append(k)
         elif method == 'svd' and use_kernel and kernel.status.get('psd_c') and blocks:
@@ -244,10 +298,12 @@ def project_blocks(blocks, n_threads=1, svd_fallback=True, use_kernel=True, meth
                 raise ValueError('array must not contain infs or NaNs')
             todo = [order[i] for i in range(n) if st[i] != 0]
         for k in todo:
-            blocks[k], fb = psd_block(blocks[k], svd_fallback, method=method)
+            blocks[k], fb = psd_block(blocks[k], svd_fallback, method=method, ld_var_keep=ld_var_keep)
             blocks[k] = np.ascontiguousarray(blocks[k])
             if fb:
                 fell.append(k)
+    if return_factors and return_dres:
+        return fell, factors, dres, ranks
     if return_factors:
         return fell, factors, ranks
     return fell
@@ -304,10 +360,14 @@ class Chain(object):
             kernel.dptr(self.beta_pst) if write_pst else None)
         if linalg not in ('exact', 'fast'):
             raise ValueError("linalg must be 'exact' or 'fast'")
+        if linalg == 'exact' and not getattr(ld, 'has_dense', True):
+            raise ValueError("linalg='exact' requires dense LD blocks (use ld_var_keep=1.0 or linalg='fast')")
         self.linalg = linalg
         if linalg == 'fast':
             L.fp_chain_set(self.h, 5, 64.0)
             use_legacy = False if legacy_rng is None else bool(legacy_rng)
+            if use_legacy and not getattr(ld, 'has_dense', True):
+                raise ValueError('legacy_rng=True requires dense LD blocks (ld_var_keep=1.0)')
             use_rb = (not write_pst) if rao_blackwell == 'auto' else bool(rao_blackwell)
         else:
             use_legacy = True if legacy_rng is None else bool(legacy_rng)

@@ -767,7 +767,7 @@ class _TargetSum(object):
                 b = self.v[cols]
             b = np.asarray(b)
             if b.dtype == np.uint16:
-                f = (b.astype(np.float64) / self._U16_SCALE).astype(np.float32)
+                f = b.astype(np.float32) / np.float32(self._U16_SCALE)
                 f[b == self._U16_MISSING] = np.nan
                 b = f
         return b if targets is None else b[:, targets]
@@ -798,11 +798,14 @@ class _TargetSum(object):
         """out[k, :] = (value - lut[k, 0]) * lut[k, 1] of each offspring row at SNP cols[k]
         (lut[k, 2] where missing), float32 (p, n)."""
         tc = self._tcol(rows)
-        X = np.asarray(self._block(np.asarray(cols, dtype=np.int64), tc), dtype=np.float64)
+        dt = out.dtype
+        X = np.asarray(self._block(np.asarray(cols, dtype=np.int64), tc), dtype=dt)
         miss = ~(X >= 0)
-        Z = (X - lut[:, 0:1]) * lut[:, 1:2]
-        Z[miss] = np.broadcast_to(lut[:, 2:3], miss.shape)[miss]
-        out[...] = Z
+        lut_d = np.asarray(lut, dtype=dt)
+        np.subtract(X, lut_d[:, 0:1], out=out)
+        out *= lut_d[:, 1:2]
+        if miss.any():
+            out[miss] = np.broadcast_to(lut_d[:, 2:3], miss.shape)[miss]
         return out
 
 
@@ -1244,15 +1247,17 @@ def dgrm(geno, *, method='between_chroms', chrom=None, rows=None, freq=None, wit
     timing = dict(frequencies=time.time() - t0)
 
     w = int(block_snps) if block_snps else int(min(8192, max(64, _BLOCK_BYTES // (8 * n))))
-    w = max(1, w)
+    w = max(1, min(w, M))
     buf = np.empty((w, n), dtype=np.float32)
+    buf64 = np.empty((w, n), dtype=np.float64) if strategy == 'individuals' else None
 
-    def decode(cols):
+    def decode(cols, out=None):
         """(len(cols), n) float64 standardized genotypes (rows: SNPs)."""
-        out = np.empty((len(cols), n))
+        if out is None:
+            out = np.empty((len(cols), n), dtype=np.float64)
         for a in range(0, len(cols), w):
             c = cols[a:a + w]
-            out[a:a + len(c)] = src.decode(rows, c, lut[c], buf[:len(c)], nt)
+            np.copyto(out[a:a + len(c)], src.decode(rows, c, lut[c], buf[:len(c)], nt))
         return out
 
     def syrk(C, A, beta=1.0):
@@ -1292,7 +1297,7 @@ def dgrm(geno, *, method='between_chroms', chrom=None, rows=None, freq=None, wit
                 nonlocal t_dec, t_mul
                 cols = np.concatenate([idx[bounds[c]:bounds[c + 1]] for c in batch])
                 ta = time.time()
-                A = decode(cols)
+                A = decode(cols, buf64[:len(cols)] if len(cols) <= w else None)
                 tb = time.time()
                 syrk(S, A)
                 T = np.empty_like(A)
@@ -1317,8 +1322,9 @@ def dgrm(geno, *, method='between_chroms', chrom=None, rows=None, freq=None, wit
                 cols = idx[bounds[c]:bounds[c + 1]]
                 if not between:
                     for a in range(0, len(cols), w):
+                        c_blk = cols[a:a + w]
                         ta = time.time()
-                        A = decode(cols[a:a + w])
+                        A = decode(c_blk, buf64[:len(c_blk)])
                         tb = time.time()
                         syrk(S, A)
                         t_dec += tb - ta
@@ -1329,8 +1335,9 @@ def dgrm(geno, *, method='between_chroms', chrom=None, rows=None, freq=None, wit
                     else:
                         Sc[...] = 0.0
                     for a in range(0, len(cols), w):
+                        c_blk = cols[a:a + w]
                         ta = time.time()
-                        A = decode(cols[a:a + w])
+                        A = decode(c_blk, buf64[:len(c_blk)])
                         tb = time.time()
                         syrk(Sc, A)
                         t_dec += tb - ta
@@ -1358,7 +1365,7 @@ def dgrm(geno, *, method='between_chroms', chrom=None, rows=None, freq=None, wit
             t_mul += time.time() - tb
             Sg = S if with_grm else None
             del S, W
-    del buf
+    del buf, buf64
     timing.update(decode=t_dec, product=t_mul)
 
     tr = float(np.trace(X))

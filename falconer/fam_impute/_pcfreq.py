@@ -230,13 +230,23 @@ def unrelated_rows(fam, n_rows, max_degree=3, exclude=None):
     free = np.zeros(fam.n_nodes, dtype=bool)
     free[gen] = True
     chosen = []
-    for v in order:
-        if not free[v]:
+    batch = 4096
+    for start in range(0, order.size, batch):
+        cand = order[start:start + batch]
+        cand = cand[free[cand]]
+        if not cand.size:
             continue
-        chosen.append(v)
-        free[v] = False
-        rel = fam.relatives([v], int(max_degree), min_degree=0, genotyped_only=True)
-        free[rel.nodes] = False
+        rel = fam.relatives(cand, int(max_degree), min_degree=0, genotyped_only=True)
+        indptr, rnodes = rel.indptr, rel.nodes
+        for i in range(cand.size):
+            v = cand[i]
+            if not free[v]:
+                continue
+            chosen.append(v)
+            free[v] = False
+            a, b = indptr[i], indptr[i + 1]
+            if a < b:
+                free[rnodes[a:b]] = False
     keep = fam.row[np.asarray(chosen, dtype=np.int64)]
     return np.unique(np.concatenate([outside, keep])).astype(np.int64)
 

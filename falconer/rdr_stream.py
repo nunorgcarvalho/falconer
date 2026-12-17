@@ -74,6 +74,7 @@ parent indices the rows with both parents known.  Individuals with a missing phe
 covariate or PC are dropped after the frequencies are computed (as `rdr.fit` subsets
 `grm.rdr`'s matrices).
 """
+import threading
 import time
 
 import numpy as np
@@ -142,40 +143,63 @@ class _View(object):
         return out
 
 
+class _BlockCache(object):
+    """Thread-safe 1-slot cache holding the last decoded block for one RDROperators."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._owner = None
+        self._data = None
+
+    def get(self, owner, build):
+        with self._lock:
+            if self._owner is owner and self._data is not None:
+                return self._data
+            self._owner = None
+            self._data = None
+            arr = build()
+            self._owner = owner
+            self._data = arr
+            return arr
+
+    def clear(self):
+        with self._lock:
+            self._owner = None
+            self._data = None
+
+
 class _Decoded(object):
     """Dense standardized values of one site block (parental sums): decoded by the `grm`
     source (`_Geno` dense, or `_TargetSum`) with the per-site table `lut` (centre, scale,
-    value if missing), held as (p, n) doubles while the block is in use (one block at a
-    time), multiplied through BLAS."""
+    value if missing), held as (p, n) float32 values while the block is in use (one block at
+    a time per RDROperators instance), multiplied through BLAS."""
     kernel = False
-    _held = [None, None]                    # (owner, (p, n) values): the last block decoded
 
-    def __init__(self, src, rows, cols, lut, n_threads):
+    def __init__(self, src, rows, cols, lut, n_threads, cache=None):
         self.src, self.rows = src, rows
         self.cols = np.ascontiguousarray(cols, dtype=np.int64)
         self.lut = np.ascontiguousarray(lut, dtype=np.float64)
         self.n = src.n if rows is None else len(rows)
         self.m = len(self.cols)
         self.nt = n_threads
+        self._cache = _BlockCache() if cache is None else cache
+
+    def _build(self):
+        out = np.empty((self.m, self.n), dtype=np.float32)
+        self.src.decode(self.rows, self.cols, self.lut, out, self.nt)
+        return out
 
     def _Zt(self):
-        h = _Decoded._held
-        if h[0] is not self:
-            out = np.empty((self.m, self.n), dtype=np.float32)
-            self.src.decode(self.rows, self.cols, self.lut, out, self.nt)
-            h[0], h[1] = None, None
-            h[1] = out.astype(np.float64)
-            h[0] = self
-        return h[1]
+        return self._cache.get(self, self._build)
 
     def matvec(self, V):
-        return self._Zt().T @ np.asarray(V, dtype=np.float64)
+        return (self._Zt().T @ np.asarray(V, dtype=np.float32)).astype(np.float64)
 
     def rmatvec(self, U):
-        return self._Zt() @ np.asarray(U, dtype=np.float64)
+        return (self._Zt() @ np.asarray(U, dtype=np.float32)).astype(np.float64)
 
     def block(self, lo, hi):
-        return self._Zt()[lo:hi].T
+        return self._Zt()[lo:hi].T.astype(np.float64)
 
 
 def _rescale(op, mu, inv):
@@ -244,7 +268,7 @@ class RDROperators(object):
     n_snps (M, the sites used), n_blocks, parents (how the parents were given: 'index',
     'pair', 'sum' or 'target'), timing, messages."""
 
-    def __init__(self, ops, names, individuals, n_blocks, info):
+    def __init__(self, ops, names, individuals, n_blocks, info, _cache=None):
         self.ops = ops                                  # [offspring blocks, parental blocks]
         self.names = list(names)
         self.K = 3
@@ -255,6 +279,7 @@ class RDROperators(object):
                       dict(terms=[(0, 1, 0.5), (1, 0, 0.5)])]
         self.__dict__.update(info)
         self._symv = (None, None)
+        self._cache = _cache
 
     def subset(self, idx):
         """The operators over the offspring idx (positions among the current rows); the
@@ -264,9 +289,9 @@ class RDROperators(object):
             idx = np.flatnonzero(idx)
         idx = np.asarray(idx, dtype=np.int64)
         info = {k: v for k, v in self.__dict__.items()
-                if k not in ('ops', 'names', 'K', 'n', 'individuals', 'n_blocks', 'terms', '_symv')}
+                if k not in ('ops', 'names', 'K', 'n', 'individuals', 'n_blocks', 'terms', '_symv', '_cache')}
         return RDROperators([[v.subset(idx) for v in ol] for ol in self.ops], self.names,
-                            np.asarray(self.individuals)[idx], self.n_blocks, info)
+                            np.asarray(self.individuals)[idx], self.n_blocks, info, _cache=self._cache)
 
     def symv(self, k, A):
         """R_k A (exact) for an (n,) or (n, l) array A; the products of all three matrices
@@ -350,6 +375,7 @@ def operators(geno, mother=None, father=None, *, parental_sum=None, rows=None, f
     oind = None if np.array_equal(orows, np.arange(n_all)) else orows
     edges = np.linspace(0, m, n_blocks + 1).round().astype(np.int64)
     ops_o, ops_p = [], []
+    block_cache = _BlockCache() if kind in ('sum', 'target') else None
     p_o_all, p_p_all = np.full(m, np.nan), np.full(m, np.nan)
     use_all = np.zeros(m, dtype=bool)
     with np.errstate(divide='ignore', invalid='ignore'):
@@ -385,7 +411,7 @@ def operators(geno, mother=None, father=None, *, parental_sum=None, rows=None, f
                     _rescale(o, c_p, inv_p)
             else:                                   # parental sums: centre 4 p_par
                 lut = np.column_stack([2.0 * c_p, inv_p, np.zeros(hi - lo)])
-                bases = [_Decoded(par[1], oind, np.arange(lo, hi), lut, nt)]
+                bases = [_Decoded(par[1], oind, np.arange(lo, hi), lut, nt, cache=block_cache)]
             ops_o.append(_View([oo], 1, None, use))
             ops_p.append(_View(bases, fold, None, use))
             p_o_all[lo:hi], p_p_all[lo:hi], use_all[lo:hi] = p_o, p_p, use
@@ -400,7 +426,7 @@ def operators(geno, mother=None, father=None, *, parental_sum=None, rows=None, f
            n_blocks))
     info = dict(freq=p_o_all, freq_parents=p_p_all, n_snps=M, parents=kind, n_threads=nt,
                 messages=msgs, timing=dict(total=time.time() - t_start))
-    return RDROperators([ops_o, ops_p], names, orows, n_blocks, info)
+    return RDROperators([ops_o, ops_p], names, orows, n_blocks, info, _cache=block_cache)
 
 
 # --------------------------------------------------------------------------
@@ -484,7 +510,8 @@ def _he_fit(G, y, X=None, *, grm_names=None, covariate_names=None, log=None, n_t
                         diagnostics=dict(n_snps=int(G.n_snps), parents=G.parents),
                         sandwich=se == 'sandwich', se_probes=se_probes)
     finally:
-        _Decoded._held[:] = [None, None]            # release the last decoded block
+        if getattr(G, '_cache', None) is not None:
+            G._cache.clear()                        # release the last decoded block
 
 
 def fit_streaming(geno, y, pcs=None, X=None, *, mother=None, father=None, parental_sum=None,

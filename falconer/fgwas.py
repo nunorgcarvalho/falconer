@@ -578,9 +578,171 @@ def _neff_columns(res, *, starts, sizes, st_rows, tp_rows, om_rows, per_parent, 
 # --------------------------------------------------------------------------
 # inputs from other stages
 # --------------------------------------------------------------------------
-def parents_from_fam_impute(res, n_rows, *, linear_sources=LINEAR_SOURCES):
+class _TargetArray(object):
+    """Lazy (n_rows, m) view of per-target parental values stored SNP-major as (m, t).
+
+    Streams only the requested SNP block on demand inside `fgwas.fit`, avoiding a dense
+    (n_rows, m) float32 expansion.  `values_mt` may be a float array (including a memmap),
+    a uint16 fixed-point array (value * 65534 / 4, 65535 = NaN), or an object with `shape`
+    and `block(cols)` returning (len(cols), t) float32; `target_of` is an (n_rows,) integer
+    array with -1 for rows that have no target (decoded as NaN)."""
+    _U16_SCALE = 65534.0 / 4.0
+    _U16_MISSING = 65535
+    ndim = 2
+    dtype = np.dtype(np.float32)
+
+    def __init__(self, values_mt, target_of):
+        self.values_mt = values_mt
+        tof = np.asarray(target_of)
+        if tof.ndim != 1 or tof.dtype.kind not in 'iu':
+            raise ValueError('target_of must be an (n,) integer array')
+        self.target_of = np.ascontiguousarray(tof, dtype=np.int64)
+        shape = getattr(values_mt, 'shape', None)
+        if shape is None or len(shape) != 2:
+            raise ValueError('values_mt must be an (m, t) array')
+        self.n = int(self.target_of.size)
+        self.m = int(shape[0])
+        self.t = int(shape[1])
+        if self.target_of.size and self.target_of.max() >= self.t:
+            raise ValueError('target_of has a column beyond the %d target(s)' % self.t)
+        if not hasattr(values_mt, 'block') and np.asarray(values_mt[:0]).dtype.kind not in 'fu':
+            raise ValueError('values_mt must be float or uint16 fixed point')
+        self.shape = (self.n, self.m)
+
+    def __len__(self):
+        return self.n
+
+    @classmethod
+    def _decode_u16(cls, raw):
+        out = raw.astype(np.float32) / np.float32(cls._U16_SCALE)
+        out[raw == cls._U16_MISSING] = np.nan
+        return out
+
+    def _raw_cols(self, cols):
+        if hasattr(self.values_mt, 'block'):
+            return np.asarray(self.values_mt.block(cols))
+        if isinstance(cols, slice):
+            return np.asarray(self.values_mt[cols])
+        cols = np.asarray(cols, dtype=np.int64)
+        if cols.size and np.array_equal(cols, np.arange(cols[0], cols[0] + cols.size)):
+            return np.asarray(self.values_mt[cols[0]:cols[0] + cols.size])
+        return np.asarray(self.values_mt[cols])
+
+    def block(self, rows, lo, hi, dtype=np.float64):
+        """(len(rows), hi - lo) array of `dtype`, NaN where target_of < 0 or missing."""
+        tc = self.target_of if rows is None else self.target_of[rows]
+        w = int(hi) - int(lo)
+        if w <= 0 or tc.size == 0:
+            return np.empty((tc.size, max(w, 0)), dtype=dtype)
+        valid = tc >= 0
+        if not valid.any():
+            return np.full((tc.size, w), np.nan, dtype=dtype)
+        t_idx = tc[valid]
+        cols = np.arange(lo, hi, dtype=np.int64) if hasattr(self.values_mt, 'block') else slice(lo, hi)
+        raw = self._raw_cols(cols)
+        if raw.dtype == np.uint16:
+            if t_idx.size < self.t:
+                vals = self._decode_u16(raw[:, t_idx]).T
+            else:
+                vals = self._decode_u16(raw)[:, t_idx].T
+        else:
+            vals = raw[:, t_idx].T
+        if valid.all():
+            return np.array(vals, dtype=dtype, order='C')
+        out = np.full((tc.size, w), np.nan, dtype=dtype)
+        out[valid] = vals
+        return out
+
+    def has_any_finite(self, block_snps=4096):
+        """(n,) bool: True for rows whose target has at least one finite value."""
+        out = np.zeros(self.n, dtype=bool)
+        valid = self.target_of >= 0
+        if not valid.any() or self.m == 0:
+            return out
+        rem = np.unique(self.target_of[valid])
+        fin_t = np.zeros(self.t, dtype=bool)
+        w = max(1, min(int(block_snps), self.m))
+        for lo in range(0, self.m, w):
+            if not rem.size:
+                break
+            hi = min(self.m, lo + w)
+            cols = np.arange(lo, hi, dtype=np.int64) if hasattr(self.values_mt, 'block') else slice(lo, hi)
+            blk = self._raw_cols(cols)[:, rem]
+            if blk.dtype == np.uint16:
+                hit = (blk != self._U16_MISSING).any(axis=0)
+            else:
+                hit = np.isfinite(blk).any(axis=0)
+            if hit.any():
+                fin_t[rem[hit]] = True
+                rem = rem[~hit]
+        out[valid] = fin_t[self.target_of[valid]]
+        return out
+
+    def copy(self):
+        return self.block(None, 0, self.m, dtype=self.dtype)
+
+    def __array__(self, dtype=None, copy=None):
+        return self.block(None, 0, self.m, dtype=self.dtype if dtype is None else dtype)
+
+    def __getitem__(self, idx):
+        if isinstance(idx, tuple):
+            if len(idx) != 2:
+                raise IndexError('too many indices for 2-D array')
+            r_idx, c_idx = idx
+        else:
+            r_idx, c_idx = idx, slice(None)
+        r_scalar = isinstance(r_idx, (int, np.integer))
+        c_scalar = isinstance(c_idx, (int, np.integer))
+        tc = np.array([self.target_of[r_idx]], dtype=np.int64) if r_scalar else self.target_of[r_idx]
+        if c_scalar:
+            c = int(c_idx)
+            if c < 0:
+                c += self.m
+            cols = np.array([c], dtype=np.int64)
+        elif isinstance(c_idx, slice):
+            start, stop, step = c_idx.indices(self.m)
+            cols = slice(start, stop, step) if step == 1 and not hasattr(self.values_mt, 'block') \
+                else np.arange(start, stop, step, dtype=np.int64)
+        else:
+            cols = np.asarray(c_idx)
+            if cols.dtype == bool:
+                cols = np.flatnonzero(cols)
+            else:
+                cols = cols.astype(np.int64)
+        n_c = (cols.stop - cols.start) if isinstance(cols, slice) else int(cols.size)
+        valid = tc >= 0
+        out = np.full((tc.size, n_c), np.nan, dtype=self.dtype)
+        if valid.any() and n_c > 0:
+            t_idx = tc[valid]
+            raw = self._raw_cols(cols)
+            if raw.dtype == np.uint16:
+                vals = (self._decode_u16(raw[:, t_idx]) if t_idx.size < self.t
+                        else self._decode_u16(raw)[:, t_idx]).T
+            else:
+                vals = raw[:, t_idx].T
+            out[valid] = vals
+        if r_scalar and c_scalar:
+            return out[0, 0]
+        if r_scalar:
+            return out[0]
+        if c_scalar:
+            return out[:, 0]
+        return out
+
+
+def _as_values_mt(arr):
+    """(m, t) SNP-major backing store of a FamImputeResult target array without copying."""
+    return arr._s if hasattr(arr, '_s') else arr.T
+
+
+def parents_from_fam_impute(res, n_rows, *, linear_sources=LINEAR_SOURCES, dense=False):
     """Stage-5 imputed parents (`falconer.fam_impute.FamImputeResult`) as `fit`'s inputs on
     genotype rows 0..n_rows-1 (rows that are not probands get NaN / STATUS_NONE).
+
+    By default (`dense=False`) `par_sum`, `mother` and `father` are lightweight lazy
+    (n_rows, m) views backed by `(values_mt, target_of)`, so `fit` streams parental dosages
+    one SNP block at a time without expanding compressed targets into dense (n_rows, m)
+    float32 arrays; pass `dense=True` to materialize dense float32 ndarrays instead.
 
     Returns a dict: par_sum (n_rows, m) float32, mother and father (n_rows, m) when the result
     is per parent (else None), parent_status (n_rows, 2) int8 [mother, father] (0 observed, 1
@@ -592,14 +754,22 @@ def parents_from_fam_impute(res, n_rows, *, linear_sources=LINEAR_SOURCES):
     Pass the arrays through as `fit(..., **parents)` keyword arguments."""
     rows = np.asarray(res.individuals, dtype=np.int64)
     m = len(res.sites)
-    par = np.full((n_rows, m), np.nan, dtype=np.float32)
-    par[rows] = np.asarray(res.par_sum, dtype=np.float32)
     mo = fa = None
-    if getattr(res, 'target_mother', None) is not None:
-        mo = np.full((n_rows, m), np.nan, dtype=np.float32)
-        fa = np.full((n_rows, m), np.nan, dtype=np.float32)
-        mo[rows] = np.asarray(res.mother, dtype=np.float32)
-        fa[rows] = np.asarray(res.father, dtype=np.float32)
+    if dense:
+        par = np.full((n_rows, m), np.nan, dtype=np.float32)
+        par[rows] = np.asarray(res.par_sum, dtype=np.float32)
+        if getattr(res, 'target_mother', None) is not None:
+            mo = np.full((n_rows, m), np.nan, dtype=np.float32)
+            fa = np.full((n_rows, m), np.nan, dtype=np.float32)
+            mo[rows] = np.asarray(res.mother, dtype=np.float32)
+            fa[rows] = np.asarray(res.father, dtype=np.float32)
+    else:
+        target_of = np.full(n_rows, -1, dtype=np.int64)
+        target_of[rows] = np.asarray(res.target, dtype=np.int64)
+        par = _TargetArray(_as_values_mt(res.target_par_sum), target_of)
+        if getattr(res, 'target_mother', None) is not None:
+            mo = _TargetArray(_as_values_mt(res.target_mother), target_of)
+            fa = _TargetArray(_as_values_mt(res.target_father), target_of)
     st = np.full((n_rows, 2), -1, dtype=np.int8)
     st[rows] = np.asarray(res.parent_status, dtype=np.int8)
     src = np.asarray(res.source).astype(str)
@@ -668,9 +838,20 @@ def _group_mean(A, starts):
     return np.repeat(gm, size, axis=0)
 
 
-def _whiten(A, lam_row, starts, scale):
+def _whiten(A, lam_row, starts, scale, *, inplace=False):
     """(A - lambda_f mean_f(A)) / scale over the sorted rows (groups contiguous)."""
-    out = A - (lam_row[:, None] if A.ndim == 2 else lam_row) * _group_mean(A, starts)
+    if lam_row is None:
+        if inplace:
+            A /= scale
+            return A
+        return A / scale
+    gm = _group_mean(A, starts)
+    gm *= (lam_row[:, None] if A.ndim == 2 else lam_row)
+    if inplace:
+        A -= gm
+        A /= scale
+        return A
+    out = A - gm
     out /= scale
     return out
 
@@ -726,15 +907,76 @@ def reml_sibship(y, C, starts):
 # per-SNP regressions
 # --------------------------------------------------------------------------
 def _solve_batch(S, t):
-    """Per SNP solve of the (w, k, k) systems S with right-hand sides (w, k); NaN where S is
-    singular.  Returns (coef (w, k), inverse (w, k, k))."""
+    """Per SNP solve of the symmetric (w, k, k) systems S with right-hand sides (w, k);
+    NaN where S is singular.  Returns (coef (w, k), inverse (w, k, k))."""
     w, k, _ = S.shape
     coef = np.full((w, k), np.nan)
     inv = np.full((w, k, k), np.nan)
     if w == 0:
         return coef, inv
-    diag = np.einsum('wii->wi', S)
     with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+        if k == 1:
+            a = S[:, 0, 0]
+            good = np.isfinite(a) & (a > 0)
+            if good.any():
+                id_ = 1.0 / a[good]
+                inv[good, 0, 0] = id_
+                coef[good, 0] = t[good, 0] * id_
+            return coef, inv
+        if k == 2:
+            a = S[:, 0, 0]
+            b = S[:, 0, 1]
+            d = S[:, 1, 1]
+            det = a * d - b * b
+            good = (a > 0) & (d > 0) & np.isfinite(det) & (det > _DET_TOL * a * d)
+            if good.any():
+                ag, bg, dg = a[good], b[good], d[good]
+                id_ = 1.0 / det[good]
+                i00 = dg * id_
+                i01 = -bg * id_
+                i11 = ag * id_
+                inv[good, 0, 0] = i00
+                inv[good, 0, 1] = i01
+                inv[good, 1, 0] = i01
+                inv[good, 1, 1] = i11
+                t0, t1 = t[good, 0], t[good, 1]
+                coef[good, 0] = i00 * t0 + i01 * t1
+                coef[good, 1] = i01 * t0 + i11 * t1
+            return coef, inv
+        if k == 3:
+            a = S[:, 0, 0]
+            b = S[:, 0, 1]
+            c = S[:, 0, 2]
+            d = S[:, 1, 1]
+            e = S[:, 1, 2]
+            f = S[:, 2, 2]
+            c00 = d * f - e * e
+            c01 = c * e - b * f
+            c02 = b * e - c * d
+            det = a * c00 + b * c01 + c * c02
+            good = (a > 0) & (d > 0) & (f > 0) & np.isfinite(det) & (det > _DET_TOL * a * d * f)
+            if good.any():
+                ag, bg, cg = a[good], b[good], c[good]
+                dg, eg, fg = d[good], e[good], f[good]
+                id_ = 1.0 / det[good]
+                i00 = c00[good] * id_
+                i01 = c01[good] * id_
+                i02 = c02[good] * id_
+                i11 = (ag * fg - cg * cg) * id_
+                i12 = (bg * cg - ag * eg) * id_
+                i22 = (ag * dg - bg * bg) * id_
+                inv[good, 0, 0] = i00
+                inv[good, 0, 1] = inv[good, 1, 0] = i01
+                inv[good, 0, 2] = inv[good, 2, 0] = i02
+                inv[good, 1, 1] = i11
+                inv[good, 1, 2] = inv[good, 2, 1] = i12
+                inv[good, 2, 2] = i22
+                t0, t1, t2 = t[good, 0], t[good, 1], t[good, 2]
+                coef[good, 0] = i00 * t0 + i01 * t1 + i02 * t2
+                coef[good, 1] = i01 * t0 + i11 * t1 + i12 * t2
+                coef[good, 2] = i02 * t0 + i12 * t1 + i22 * t2
+            return coef, inv
+        diag = np.einsum('wii->wi', S)
         det = np.linalg.det(S)
         good = np.all(diag > 0, axis=1) & np.isfinite(det) & \
             (det > _DET_TOL * np.prod(np.where(diag > 0, diag, 1.0), axis=1))
@@ -770,24 +1012,51 @@ def _cross(cols, y, mask=None, iota=None):
 # --------------------------------------------------------------------------
 # the entry point
 # --------------------------------------------------------------------------
-def _dense_parent(a, name, n, m):
+def _parent_input(a, name, n, m):
     if a is None:
         return None
+    if isinstance(a, _TargetArray):
+        if a.shape != (n, m):
+            raise ValueError('%s must have shape (%d, %d), got %s' % (name, n, m, a.shape))
+        return a
+    if isinstance(a, tuple) and len(a) == 2 and np.ndim(a[1]) == 1:
+        ta = _TargetArray(a[0], a[1])
+        if ta.shape != (n, m):
+            raise ValueError('%s=(values_mt, target_of) must have shape (%d, %d), got %s'
+                             % (name, n, m, ta.shape))
+        return ta
     if a.ndim != 2 or a.shape != (n, m):
         raise ValueError('%s must be an (n, m) = (%d, %d) array of dosages, got %s'
                          % (name, n, m, np.shape(a)))
     return a
 
 
+def _read_parent_block(src, rows, lo, hi):
+    """Fresh (len(rows), hi - lo) float64 block of parental values."""
+    if isinstance(src, _TargetArray):
+        return src.block(rows, lo, hi, dtype=np.float64)
+    return np.asarray(src[rows, lo:hi], dtype=np.float64)
+
+
+def _has_finite_rows(src):
+    if isinstance(src, _TargetArray):
+        return src.has_any_finite()
+    return np.isfinite(src).any(axis=1)
+
+
 def _decode(src, rows, lo, hi):
-    """(len(rows), hi - lo) float64 dosages, NaN where missing."""
+    """Fresh (len(rows), hi - lo) float64 dosages, NaN where missing."""
     if src.packed is not None:
         g = _LUT[src.packed[lo:hi]].reshape(hi - lo, -1)[:, :src.n]
         g = g.T if rows is None else g[:, rows].T
-        return np.array(g, dtype=np.float64)
-    g = src.dense[:, lo:hi] if rows is None else src.dense[rows, lo:hi]
-    g = np.array(g, dtype=np.float64)
-    g[~(g >= 0)] = np.nan
+        return np.ascontiguousarray(g, dtype=np.float64)
+    if rows is None:
+        g = np.array(src.dense[:, lo:hi], dtype=np.float64)
+    else:
+        g = np.asarray(src.dense[rows, lo:hi], dtype=np.float64)
+    bad = ~(g >= 0)
+    if bad.any():
+        g[bad] = np.nan
     return g
 
 
@@ -868,9 +1137,9 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
         raise ValueError('give mother and father, or par_sum, not both')
     if per_parent and (mother is None or father is None):
         raise ValueError('mother and father go together')
-    mo = _dense_parent(mother, 'mother', n_all, m)
-    fa = _dense_parent(father, 'father', n_all, m)
-    ps = _dense_parent(par_sum, 'par_sum', n_all, m)
+    mo = _parent_input(mother, 'mother', n_all, m)
+    fa = _parent_input(father, 'father', n_all, m)
+    ps = _parent_input(par_sum, 'par_sum', n_all, m)
     needs_par = design in ('trio', 'young', 'unified', 'nt', 'robust')
     if needs_par and design != 'unified' and not (per_parent or ps is not None):
         raise ValueError("design %r needs mother/father or par_sum" % design)
@@ -879,10 +1148,10 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
     if parent_status is None:
         st = np.full((n_all, 2), -1, dtype=np.int8)
         if per_parent:
-            st[np.isfinite(mo).any(axis=1), 0] = 0
-            st[np.isfinite(fa).any(axis=1), 1] = 0
+            st[_has_finite_rows(mo), 0] = 0
+            st[_has_finite_rows(fa), 1] = 0
         elif ps is not None:
-            st[np.isfinite(ps).any(axis=1)] = 0
+            st[_has_finite_rows(ps)] = 0
     else:
         st = np.asarray(parent_status, dtype=np.int8)
         if st.shape != (n_all, 2):
@@ -965,7 +1234,8 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
               'h': s2s / (s2s + s2e) if s2s + s2e > 0 else 0.0, 'method': 'given'}
     say('variance components (%s): sigma2_s = %.4g, sigma2_e = %.4g'
         % (vc['method'], vc['sigma2_s'], vc['sigma2_e']))
-    lam_row = np.repeat(_lambda(sizes.astype(np.float64), vc['sigma2_s'], vc['sigma2_e']), sizes)
+    lam_row = (np.repeat(_lambda(sizes.astype(np.float64), vc['sigma2_s'], vc['sigma2_e']), sizes)
+               if vc['sigma2_s'] > 0 else None)
     sc = math.sqrt(vc['sigma2_e'])
     Ct = _whiten(C, lam_row, starts, sc)
     Q, R = np.linalg.qr(Ct)
@@ -1049,23 +1319,41 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
             gbar = np.asarray(Sm @ G) * inv_size[:, None]
             gsib = np.where(fam_code[rows][:, None] >= 0, gbar[np.maximum(fam_code[rows], 0)], Gu)
 
-        def par_cols():
+        def par_cols(*, sum_only=False, capture_lin=False):
             """parental regressors of the analysed rows, NaN cells filled with g/2 + f."""
-            fill = Gu / 2.0 + f_imp[lo:hi]
+            fill = Gu * 0.5
+            fill += f_imp[lo:hi]
+            D_lin = None
             if per_parent:
-                P = np.array(fa[rows, lo:hi], dtype=np.float64)
-                M = np.array(mo[rows, lo:hi], dtype=np.float64)
-                P = np.where(np.isfinite(P), P, fill)
-                M = np.where(np.isfinite(M), M, fill)
-                return P, M, P + M
+                P = _read_parent_block(fa, rows, lo, hi)
+                M = _read_parent_block(mo, rows, lo, hi)
+                if capture_lin:
+                    D_lin = M[lin_rows] + P[lin_rows]
+                bad_p = ~np.isfinite(P)
+                if bad_p.any():
+                    P[bad_p] = fill[bad_p]
+                bad_m = ~np.isfinite(M)
+                if bad_m.any():
+                    M[bad_m] = fill[bad_m]
+                if sum_only:
+                    P += M
+                    return None, None, P, D_lin
+                return P, M, P + M, D_lin
             if ps is not None:
-                S = np.array(ps[rows, lo:hi], dtype=np.float64)
+                S = _read_parent_block(ps, rows, lo, hi)
+                if capture_lin:
+                    D_lin = S[lin_rows].copy()
+                bad_s = ~np.isfinite(S)
+                if bad_s.any():
+                    fill *= 2.0
+                    S[bad_s] = fill[bad_s]
             else:
-                S = np.full(Gu.shape, np.nan)
-            return None, None, np.where(np.isfinite(S), S, 2.0 * fill)
+                fill *= 2.0
+                S = fill
+            return None, None, S, D_lin
 
         def prep(A):
-            A = _whiten(A, lam_row, starts, sc)
+            A = _whiten(A, lam_row, starts, sc, inplace=True)
             A -= Q @ (Q.T @ A)
             return A
 
@@ -1075,14 +1363,10 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
             elif design == 'sib_difference':
                 cols = [Gu, gsib]
             else:
-                P, M, S = par_cols()
+                want_lin = lin_rows is not None and lin_rows.size > 1
+                P, M, S, D = par_cols(sum_only=bool(parsum), capture_lin=want_lin)
                 cols = [Gu, S] if parsum else [Gu, P, M]
-                if lin_rows is not None and lin_rows.size > 1:
-                    if per_parent:
-                        D = np.asarray(mo[rows[lin_rows], lo:hi], dtype=np.float64) + \
-                            np.asarray(fa[rows[lin_rows], lo:hi], dtype=np.float64)
-                    else:
-                        D = np.array(ps[rows[lin_rows], lo:hi], dtype=np.float64)
+                if want_lin and D is not None:
                     D -= Gu[lin_rows]
                     with np.errstate(invalid='ignore'), warnings.catch_warnings():
                         warnings.simplefilter('ignore', RuntimeWarning)
@@ -1097,7 +1381,7 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
             continue
         # nt / robust: one regression per group, then the meta-analysis
         grp = np.asarray(ntg[rows, lo:hi])
-        P, M, S = par_cols() if (per_parent or ps is not None) else (None, None, None)
+        P, M, S, _ = par_cols() if (per_parent or ps is not None) else (None, None, None, None)
         g_w = prep(Gu)
         cache = {}
 

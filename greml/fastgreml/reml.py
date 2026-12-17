@@ -225,7 +225,11 @@ class PCGSolver(_Base):
     def __init__(self, model, tol=1e-5, maxit=500, precond='jacobi'):
         _Base.__init__(self, model)
         self.tol, self.maxit, self.kind = tol, maxit, precond
-        self.Hb = None                 # n x n blocks of H, for products (allocated when needed)
+        self.Hb = None                 # never allocated: matvec streams directly from packed/matrix-free GRMs
+        self._tile_buf = None
+        self._coefs = None
+        self._dadd = None
+        self._diag = None
         self.n_matvec = 0
         self.n_cg = []
         self.L = None
@@ -237,19 +241,20 @@ class PCGSolver(_Base):
         self.cg_expect = 5
         self.ny = None
 
-    def _form_blocks(self, theta):
-        m = self.m
+    def _store_params(self, theta):
+        '''Record block coefficients, diagonal terms, and exact block diagonals in O(K n)
+        without allocating any dense n x n matrix H.'''
+        m, n = self.m, self.n
         nv = m.n_vcs
-        if self.Hb is None:
-            self.Hb = [np.empty((self.n, self.n), dtype=np.float32, order='F') for _ in m.blocks]
-        coefs = np.array([theta[l * nv:(l + 1) * nv - 1] for l in range(len(m.blocks))])
-        dadd = np.array([theta[(l + 1) * nv - 1] * m.rmat[:, l] for l in range(len(m.blocks))])
+        self._coefs = [np.asarray(theta[l * nv:(l + 1) * nv - 1], dtype=np.float64)
+                       for l in range(len(m.blocks))]
         if m.dsc is not None:
-            self.grms.lincomb(coefs[0], self.Hb[0], np.full(self.n, theta[nv - 1]), scale=m.dsc)
-        elif len(m.blocks) == 1:
-            self.grms.lincomb(coefs[0], self.Hb[0], dadd[0])
+            e = float(theta[nv - 1])
+            self._dadd = [np.full(n, e, dtype=np.float64)]
+            self._diag = [(m.dsc ** 2) * (self._coefs[0] @ m.dG) + e]
         else:
-            self.grms.lincomb_multi(coefs, self.Hb, dadd)
+            self._dadd = [theta[(l + 1) * nv - 1] * m.rmat[:, l] for l in range(len(m.blocks))]
+            self._diag = [self._coefs[l] @ m.dG + self._dadd[l] for l in range(len(m.blocks))]
 
     def factor(self, theta):
         m, n, T = self.m, self.n, self.T
@@ -261,7 +266,7 @@ class PCGSolver(_Base):
                 # product ~ 2 direct solves) is cheaper than factorising again
                 self.refactor = self.refactor or (4.0 * self.cg_expect * self.t_solve > self.t_chol)
             if not self.refactor:
-                self._form_blocks(theta)             # products with the new H, old factor
+                self._store_params(theta)            # products with the new H, old factor
                 return True
             t0 = time.time()
             N = n * T
@@ -286,11 +291,11 @@ class PCGSolver(_Base):
             self.n_factor += 1
             self.t_chol = time.time() - t0
             return True
-        self._form_blocks(theta)
+        self._store_params(theta)
         # block-Jacobi preconditioner: the T x T diagonal blocks per individual
         D = np.empty((n, T, T))
         for l, (g, k) in enumerate(m.blocks):
-            d = np.diag(self.Hb[l]).astype(np.float64)
+            d = self._diag[l]
             D[:, g, k] = d
             D[:, k, g] = d
         try:
@@ -333,16 +338,38 @@ class PCGSolver(_Base):
             return
         self.ny = (DY, Sinv.astype(np.float32))
 
+    def _get_tile_buf(self, b):
+        if b <= 4 or getattr(self.grms, 'matrix_free', False):
+            return None
+        n = self.n
+        tile = min(n, max(64, min(2048, (1 << 24) // max(n, 1))))
+        need = n * tile
+        if self._tile_buf is None or self._tile_buf.size < need:
+            self._tile_buf = np.empty(need, dtype=np.float32)
+        return self._tile_buf
+
     def matvec(self, V):
         n, T, m = self.n, self.T, self.m
-        self.n_matvec += V.shape[1]
+        b = V.shape[1]
+        self.n_matvec += b
         if T == 1:
-            return linalg.symm(self.Hb[0], V)
+            buf = self._get_tile_buf(b)
+            return self.grms.lincomb_matvec(self._coefs[0], V, dadd=self._dadd[0], scale=m.dsc,
+                                            diag=self._diag[0], buf=buf)
         out = np.zeros(V.shape, dtype=np.float32, order='F')
         for l, (g, k) in enumerate(m.blocks):
-            out[g * n:(g + 1) * n] += linalg.symm(self.Hb[l], np.asfortranarray(V[k * n:(k + 1) * n]))
-            if g != k:
-                out[k * n:(k + 1) * n] += linalg.symm(self.Hb[l], np.asfortranarray(V[g * n:(g + 1) * n]))
+            if g == k:
+                buf = self._get_tile_buf(b)
+                out[g * n:(g + 1) * n] += self.grms.lincomb_matvec(
+                    self._coefs[l], np.asfortranarray(V[k * n:(k + 1) * n]),
+                    dadd=self._dadd[l], diag=self._diag[l], buf=buf)
+            else:
+                buf = self._get_tile_buf(2 * b)
+                Vpair = np.asfortranarray(np.hstack([V[k * n:(k + 1) * n], V[g * n:(g + 1) * n]]))
+                Rpair = self.grms.lincomb_matvec(self._coefs[l], Vpair, dadd=self._dadd[l],
+                                                 diag=self._diag[l], buf=buf)
+                out[g * n:(g + 1) * n] += Rpair[:, :b]
+                out[k * n:(k + 1) * n] += Rpair[:, b:]
         return out
 
     def precond(self, R):
@@ -561,10 +588,22 @@ class Model(object):
                 GZ[i, g * n:(g + 1) * n] = A[:, g * r:(g + 1) * r]
         self._tick('precompute G*probes', t0)
         t0 = time.time()
-        S = self.grms.gram()                                            # tr(G_i G_j), exact
+        S = self.grms.gram()                                            # tr(G_i G_j), exact (or None if matrix-free)
+        if S is None:
+            # Matrix-free operator: estimate tr(G_a G_b) from G_a Z . G_b Z for he_init ONLY
+            # (never used as a control-variate expectation, so REML gradients stay unbiased).
+            S_he = np.zeros((self.K, self.K), dtype=np.float64)
+            denom = float(T * r)
+            for a in range(self.K):
+                ga = GZ[a].astype(np.float64)
+                for b_ in range(a + 1):
+                    gb = GZ[b_].astype(np.float64)
+                    S_he[a, b_] = S_he[b_, a] = float(np.einsum('ij,ij->', ga, gb)) / denom
+        else:
+            S_he = S
         dG = np.array([self.grms.diag(i) for i in range(self.K)])       # K x n diagonals
         self._tick('tr(G_i G_j) for all pairs', t0)
-        return dict(Z=Z, GZ=GZ, S=S, dG=dG)
+        return dict(Z=Z, GZ=GZ, S=S, S_he=S_he, dG=dG, gq_cache=[])
 
     def _derive(self):
         '''This model's versions of the shared quantities, and G_i [Q, y].'''
@@ -572,6 +611,7 @@ class Model(object):
         n, T, K, c, b = self.n, self.T, self.K, self.c, self._base
         if self.mask is None:
             self.Z, self.GZ, self.S, self.dG = b['Z'], b['GZ'], b['S'], b['dG']
+            self.S_he = b.get('S_he', self.S)
         else:
             # masked individuals: with W = diag(mask) the model needs W G_i W Z, the Gram
             # matrix of the sub-GRMs and their diagonals.  All follow from the stored
@@ -582,30 +622,71 @@ class Model(object):
             mk = self.mask.astype(np.float32)[:, None]
             self.Z = np.asfortranarray(b['Z'] * mk)
             GZ = b['GZ'].copy()
-            T1, T2 = np.zeros((K, K)), np.zeros((K, K))
-            for c0 in range(0, len(miss), 256):
-                idx = miss[c0:c0 + 256]
-                cols = [self.grms.columns(i, idx) for i in range(K)]
-                Zm = np.ascontiguousarray(b['Z'][idx])
+            if b['S'] is None:
+                # Matrix-free operator: subtract G_i ((I - W) Z) directly via gemm.
+                Z_miss = np.asfortranarray(b['Z'] * (1.0 - mk))
                 for i in range(K):
-                    GZ[i] -= cols[i] @ Zm
-                    for j in range(i + 1):
-                        T1[i, j] += np.einsum('ij,ij->', cols[i], cols[j], dtype=np.float64)
-                        T2[i, j] += np.einsum('ij,ij->', cols[i][miss], cols[j][miss], dtype=np.float64)
-            GZ *= mk[None]
-            self.GZ = GZ
-            T1, T2 = [M + M.T - np.diag(np.diag(M)) for M in (T1, T2)]
-            self.S = b['S'] - 2.0 * T1 + T2
+                    GZ[i] -= self.grms.gemm(i, Z_miss)
+                GZ *= mk[None]
+                self.GZ = GZ
+                self.S = None
+                S_he = np.zeros((K, K), dtype=np.float64)
+                denom = float(T * self.r)
+                for a in range(K):
+                    ga = GZ[a].astype(np.float64)
+                    for b_ in range(a + 1):
+                        gb = GZ[b_].astype(np.float64)
+                        S_he[a, b_] = S_he[b_, a] = float(np.einsum('ij,ij->', ga, gb)) / denom
+                self.S_he = S_he
+            else:
+                T1, T2 = np.zeros((K, K)), np.zeros((K, K))
+                for c0 in range(0, len(miss), 256):
+                    idx = miss[c0:c0 + 256]
+                    cols = [self.grms.columns(i, idx) for i in range(K)]
+                    Zm = np.ascontiguousarray(b['Z'][idx])
+                    for i in range(K):
+                        GZ[i] -= cols[i] @ Zm
+                        for j in range(i + 1):
+                            T1[i, j] += np.einsum('ij,ij->', cols[i], cols[j], dtype=np.float64)
+                            T2[i, j] += np.einsum('ij,ij->', cols[i][miss], cols[j][miss], dtype=np.float64)
+                GZ *= mk[None]
+                self.GZ = GZ
+                T1, T2 = [M + M.T - np.diag(np.diag(M)) for M in (T1, T2)]
+                self.S = b['S'] - 2.0 * T1 + T2
+                self.S_he = self.S
             self.dG = b['dG'] * self.mask[None, :]
-        V = np.hstack([self.Q, self.y.reshape(T, n).T])                 # n x (c + T)
-        self.GQ, self.Gy = [], []
-        for i in range(K):           # (used only by the Haseman-Elston start: single precision)
-            A = self.grms.symv(i, V) if V.shape[1] <= 2 else \
-                self.grms.gemm(i, V.astype(np.float32)).astype(np.float64)
-            if self.mask is not None:
-                A *= self.mask[:, None]
-            self.GQ.append(A[:, :c])
-            self.Gy.append(A[:, c:])
+        Ymat = self.y.reshape(T, n).T                                    # n x T
+        cache = b.setdefault('gq_cache', [])
+        cached_GQ = None
+        for cQ, cmask, cGQ in cache:
+            same_mask = (self.mask is None and cmask is None) or (
+                self.mask is not None and cmask is not None and np.array_equal(self.mask, cmask))
+            if same_mask and cQ.shape == self.Q.shape and np.array_equal(cQ, self.Q):
+                cached_GQ = cGQ
+                break
+        self.gq_cache_hit = cached_GQ is not None
+        if cached_GQ is not None:
+            self.GQ = list(cached_GQ)
+            self.Gy = []
+            for i in range(K):
+                A = self.grms.symv(i, Ymat) if T <= 2 else \
+                    self.grms.gemm(i, Ymat.astype(np.float32)).astype(np.float64)
+                if self.mask is not None:
+                    A *= self.mask[:, None]
+                self.Gy.append(A)
+        else:
+            V = np.hstack([self.Q, Ymat])                                # n x (c + T)
+            self.GQ, self.Gy = [], []
+            for i in range(K):           # (used only by the Haseman-Elston start: single precision)
+                A = self.grms.symv(i, V) if V.shape[1] <= 2 else \
+                    self.grms.gemm(i, V.astype(np.float32)).astype(np.float64)
+                if self.mask is not None:
+                    A *= self.mask[:, None]
+                self.GQ.append(A[:, :c])
+                self.Gy.append(A[:, c:])
+            if len(cache) >= 4:
+                cache.pop(0)
+            cache.append((self.Q.copy(), None if self.mask is None else self.mask.copy(), list(self.GQ)))
         self._tick('G_i * [X, y]' + ('' if self.mask is None else ', masking'), t0)
 
     def he_init(self):
@@ -620,8 +701,9 @@ class Model(object):
         Yt = Y - Q @ QtY                                                 # M y, n x T
         theta = np.zeros(self.n_params)
         nv = self.n_vcs
+        S_he = self.S if self.S is not None else self.S_he
         for l, (g, k) in enumerate(self.blocks):
-            Tm, rhs = he_equations(self.S, self.dG, self.GQ, Q, Y, self.Gy, g, k, self.rmat[:, l])
+            Tm, rhs = he_equations(S_he, self.dG, self.GQ, Q, Y, self.Gy, g, k, self.rmat[:, l])
             try:
                 theta[l * nv:(l + 1) * nv] = np.linalg.solve(Tm, rhs)
             except np.linalg.LinAlgError:
@@ -788,16 +870,24 @@ class Model(object):
                             mu1[p] = theta[:K] @ self.dG.sum(axis=1)
                     elif self.control_variates:
                         ctrl0[p] = _coldot(self.Z[sg], a_k) * f
-                        ctrl1[p] = _coldot(HZ[sg], a_k)
-                        if g != k:
-                            ctrl1[p] += _coldot(HZ[sk], a_g)
                         # exact expectations: tr(dH) and tr(H dH)
                         th = theta[l * nv:(l + 1) * nv]
                         rl = self.rmat[:, l]
                         if i < K:
                             mu0[p] = self.dG[i].sum() if g == k else 0.0
-                            mu1[p] = f * (th[:K] @ self.S[:, i] + th[K] * (self.dG[i] @ rl))
+                            if self.S is not None:
+                                ctrl1[p] = _coldot(HZ[sg], a_k)
+                                if g != k:
+                                    ctrl1[p] += _coldot(HZ[sk], a_g)
+                                mu1[p] = f * (th[:K] @ self.S[:, i] + th[K] * (self.dG[i] @ rl))
+                            elif K > 1 and g == k:
+                                # Exact linear control variate z' A z with known mean sum_j th_j tr(G_j)
+                                ctrl1[p] = _coldot(self.Z[sg], HZ[sg])
+                                mu1[p] = float(th[:K] @ self.dG.sum(axis=1) + th[K] * rl.sum())
                         else:
+                            ctrl1[p] = _coldot(HZ[sg], a_k)
+                            if g != k:
+                                ctrl1[p] += _coldot(HZ[sk], a_g)
                             mu0[p] = rl.sum() if g == k else 0.0
                             mu1[p] = f * (th[:K] @ (self.dG @ rl) + th[K] * (rl @ rl))
         if not sv.exact:

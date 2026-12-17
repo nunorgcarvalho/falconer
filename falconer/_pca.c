@@ -172,23 +172,30 @@ static inline __attribute__((always_inline)) void build_tables(
 
 static inline __attribute__((always_inline)) void apply_tables(
         const uint8_t *restrict packed, int64_t bps, int64_t nrows, const double *restrict T,
-        int64_t qa, int64_t qn, double *restrict G, int64_t l, int64_t col, const int CW) {
+        int64_t qa, int64_t qn, double *restrict G, int64_t l, int64_t col, const int CW,
+        const double *restrict Um, const int64_t *restrict nmiss, double *restrict M) {
     const int SB = CW == 8 ? 8 : 4;                   /* tables of SB bytes: 16 KB */
     const int NV = CW / 8;                            /* vectors of 8 doubles per entry */
     int64_t nb = (nrows + RB - 1) / RB;
+    const int do_miss = (M != NULL && col == 0);
     #pragma omp for schedule(dynamic, 1)
     for (int64_t blk = 0; blk < nb; blk++) {
         int64_t r0 = blk * RB, nr = nrows - r0 < RB ? nrows - r0 : RB;
         v8d acc[RB * 2];
-        for (int64_t i = 0; i < nr; i++)
+        for (int64_t i = 0; i < nr; i++) {
             for (int v = 0; v < NV; v++)
                 for (int j = 0; j < 8; j++)
                     acc[i * NV + v][j] = qa == 0 ? 0.0 : G[(r0 + i) * l + col + 8 * v + j];
+            if (do_miss && qa == 0)
+                memset(M + (r0 + i) * l, 0, sizeof(double) * (size_t)l);
+        }
         for (int64_t s0 = 0; s0 < qn; s0 += SB) {
             int64_t s1 = s0 + SB < qn ? s0 + SB : qn;
             const v8d *ts = (const v8d *)(T + 2 * s0 * 16 * CW);
             for (int64_t i = 0; i < nr; i++) {
                 const uint8_t *p = packed + (r0 + i) * bps + qa;
+                const int row_miss = do_miss && (!nmiss || nmiss[r0 + i] > 0);
+                double *mr = row_miss ? (M + (r0 + i) * l) : NULL;
                 v8d a0[2], a1[2], a2[2], a3[2];        /* four chains of additions */
                 for (int v = 0; v < NV; v++) {
                     a0[v] = acc[i * NV + v];
@@ -204,12 +211,40 @@ static inline __attribute__((always_inline)) void apply_tables(
                     for (int v = 0; v < NV; v++) {
                         a0[v] += e0[v]; a1[v] += e1[v]; a2[v] += e2[v]; a3[v] += e3[v];
                     }
+                    if (row_miss) {
+                        unsigned mb = missing_mask(b);
+                        if (mb) {
+                            for (int k = 0; mb; k++, mb >>= 2)
+                                if (mb & 1u) {
+                                    const double *u = Um + (4 * (qa + q) + k) * l;
+                                    for (int64_t j = 0; j < l; j++) mr[j] += u[j];
+                                }
+                        }
+                        unsigned mc = missing_mask(c);
+                        if (mc) {
+                            for (int k = 0; mc; k++, mc >>= 2)
+                                if (mc & 1u) {
+                                    const double *u = Um + (4 * (qa + q + 1) + k) * l;
+                                    for (int64_t j = 0; j < l; j++) mr[j] += u[j];
+                                }
+                        }
+                    }
                 }
                 if (q < s1) {
                     unsigned b = p[q];
                     const v8d *e0 = ts + ((2 * (q - s0)) * 16 + (b & 15)) * NV;
                     const v8d *e1 = ts + ((2 * (q - s0) + 1) * 16 + (b >> 4)) * NV;
                     for (int v = 0; v < NV; v++) { a0[v] += e0[v]; a1[v] += e1[v]; }
+                    if (row_miss) {
+                        unsigned mb = missing_mask(b);
+                        if (mb) {
+                            for (int k = 0; mb; k++, mb >>= 2)
+                                if (mb & 1u) {
+                                    const double *u = Um + (4 * (qa + q) + k) * l;
+                                    for (int64_t j = 0; j < l; j++) mr[j] += u[j];
+                                }
+                        }
+                    }
                 }
                 for (int v = 0; v < NV; v++) acc[i * NV + v] = (a0[v] + a1[v]) + (a2[v] + a3[v]);
             }
@@ -223,18 +258,19 @@ static inline __attribute__((always_inline)) void apply_tables(
 #define CB 1024
 static inline __attribute__((always_inline)) void gtu_cw(
         const uint8_t *packed, int64_t bps, int64_t nrows, const double *U, int64_t l,
-        int64_t col, double *G, double *T, const int CW) {
+        int64_t col, double *G, double *T, const int CW,
+        const double *Um, const int64_t *nmiss, double *M) {
     for (int64_t qa = 0; qa < bps; qa += CB) {
         int64_t qn = bps - qa < CB ? bps - qa : CB;
         build_tables(T, U, l, col, qa, qn, CW);          /* implicit barriers */
-        apply_tables(packed, bps, nrows, T, qa, qn, G, l, col, CW);
+        apply_tables(packed, bps, nrows, T, qa, qn, G, l, col, CW, Um, nmiss, M);
     }
 }
 
 /*
  * G = D U for the dosages D (nrows x 4 bps, missing calls 0) of the packed rows, and, when M
- * is given, M = I U_m with I the indicators of the missing calls: M is computed for the rows
- * with nmiss[r] > 0 (all rows when nmiss is NULL) and zero for the others.
+ * is given, M = I U_m with I the indicators of the missing calls (fused into the first column
+ * strip pass so packed is never rescanned a second time).
  * U, U_m: (4 bps) x l, one row per position (padding positions must be rows of zeros in U);
  * l a multiple of 8.  G, M: nrows x l.
  */
@@ -246,24 +282,12 @@ FSG_CLONES void fsg_pca_gtu(const uint8_t *packed, int64_t bps, int64_t nrows, c
     #pragma omp parallel num_threads(nthreads)
     {
         for (int64_t col = 0; col < l; ) {
-            if (l - col >= 16) { gtu_cw(packed, bps, nrows, U, l, col, G, T, 16); col += 16; }
-            else { gtu_cw(packed, bps, nrows, U, l, col, G, T, 8); col += 8; }
-        }
-        if (M) {
-            #pragma omp for schedule(dynamic, 16)
-            for (int64_t r = 0; r < nrows; r++) {
-                double *mr = M + r * l;
-                memset(mr, 0, sizeof(double) * l);
-                if (nmiss && nmiss[r] == 0) continue;
-                const uint8_t *p = packed + r * bps;
-                for (int64_t q = 0; q < bps; q++) {
-                    unsigned mm = missing_mask(p[q]);
-                    for (int k = 0; mm; k++, mm >>= 2)
-                        if (mm & 1u) {
-                            const double *u = Um + (4 * q + k) * l;
-                            for (int64_t j = 0; j < l; j++) mr[j] += u[j];
-                        }
-                }
+            if (l - col >= 16) {
+                gtu_cw(packed, bps, nrows, U, l, col, G, T, 16, Um, nmiss, M);
+                col += 16;
+            } else {
+                gtu_cw(packed, bps, nrows, U, l, col, G, T, 8, Um, nmiss, M);
+                col += 8;
             }
         }
     }

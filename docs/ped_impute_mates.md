@@ -205,8 +205,9 @@ there; within one component it is a product of marginals (an approximation, stat
 
 - `mate_pairs`: id1, id2, source ('listed', or 'genetic' for unlisted co-parents of the kept
   pedigrees with probability at least 0.01), p_edge, component1, component2, block, p_coparent
-  (posterior over the block's kept pedigrees; 0 for one component but different blocks; NaN
-  otherwise), status ('ok', 'outside' when a mate is not in the cohort, 'related' when layer 1
+  (`mates.coparent_posteriors`: the posterior over the block's kept pedigrees, and where the
+  dense driver windowed the block, the windows' co-parent marginal; 0 for one component but
+  different blocks; NaN otherwise), status ('ok', 'outside' when a mate is not in the cohort, 'related' when layer 1
   calls the two relatives, left out of the term).
 - `mate_offspring`: the pair, its source, the offspring, p_both (the pair's own), p_one (one of
   them only), method ('pedigrees' when all three are in one block, else 'marginals').
@@ -220,6 +221,14 @@ there; within one component it is a product of marginals (an approximation, stat
   affinal_1edge, affinal_2edge. Filter on class, path or n_mate_edges.
 - `networks`: iid, network, n_people, n_mate_edges: layer-2 components joined by mate edges,
   mates outside the cohort included (reporting only).
+- `window_coparents` (made by `outputs.assemble` whenever layer 3 windowed a block, mates table
+  or not): id1, id2, block, p, p_latent, n_windows, p_min, p_max. The windows' pedigrees are not
+  listed (the windowed part of a block keeps its skeleton pedigree, first-degree links only), so
+  co-parents joined only through a latent offspring would read 0 in `pedigrees`; each window
+  returns the co-parent marginals of its people, the driver takes per pair the window whose seed
+  set is closest to the pair and keeps the spread over the windows that hold both, and the table
+  lists the pairs no exactly searched piece holds. `coparent_posteriors` takes, for those pairs,
+  the larger of the pedigree tables' value (1 for a skeleton link) and the window marginal.
 
 They are built by `outputs.assemble(..., mates=MateEvidence)` from the result's pedigrees and pair
 marginals; `diagnostics['mates']` holds the counts and `params['mates']` the parameters.
@@ -315,6 +324,27 @@ UK Biobank pilot set (30,198 people; layers 1 to 3 with the term):
   79 same_day, 25 same_home, fewer than 20 same_cell or apart; all near 1 under both); no block's
   top pedigree changes; 26 of 10,000 blocks move by more than 1e-9 and fewer than 20 by more
   than 0.1 (largest 0.50); 110 genetic edges under both; in-law rows 20,896 and 20,899.
+
+**Co-parents of a latent offspring through the windows (2026-12-16).** The misses above were not
+a search failure: 14 of the 23 latent-child pairs lie outside every exactly searched piece, and
+10 of those are held by windows whose kept pedigrees place them, but the dense driver kept only
+the windows' pair marginals, so the outputs read 0. With `window_coparents` (`check_mates.py`, same cohort; before = the
+previous head, after = with the window table):
+- Co-parents of a latent offspring, placed at p >= 0.5: before 5 of 11 listed and 4 of 12
+  unlisted under every variant; after, with no mate term 7 of 11 and 11 of 12, with the binary
+  term (r0.6, default) and with the pattern term 8 of 11 and 11 of 12. Of the 23, 9 lie in an
+  exactly searched piece, 10 in a window holding both (window p 1.0), and 4 in no window.
+- Nothing else moves: sampled-offspring co-parents, listed non-co-parents, block weights (largest
+  change 8e-16), `mate_offspring` (0.746) are as before; genetic edges 752 to 759; in-law recall
+  against the visible paths 0.948 to 0.951 at the same precision (0.959). The windows list 365
+  co-parent pairs (17 through a latent offspring), all at p > 0.5; the 151 pairs held by several
+  windows agree to 1e-16.
+- Binary against pattern on the latent-offspring co-parents: both move the same pair from 0 to 1
+  against no term; between them one pair differs by 0.034 (window table: one row, 0.034). Block
+  weights do not move under either.
+- The 4 pairs no window holds would need an extra window per pair with a shared likely
+  descendant (option B): 465 such pairs in the 85 pieces over budget, about 60 CPU-s, 20% of
+  layer 3's search time (301 CPU-s); those windows place all 4. Not built (over the 10% bar).
 
 ## 9. Implementation
 

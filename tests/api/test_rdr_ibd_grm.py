@@ -530,9 +530,12 @@ def test_coverage_shares(psgs_path):
     # is at most the expected share over 0.99
     assert np.all(pe['coverage_certain'] <= pe['coverage'] / 0.99 + 1e-9)
     # counted on the parental sum (decision D1) it is at least the per-role figure (up to the
-    # tolerance of two near-certain sides) and, where the coverage comes from full siblings
-    # with both parents latent, equals the expected coverage: the count of covered
-    # untransmitted alleles is known there, whichever parent's they are
+    # tolerance of two near-certain sides).  For people with one genotyped full sibling and
+    # both parents latent it recovers much of the gap to the expected coverage: the count of
+    # covered untransmitted alleles is known where the sibling covers, whichever parent's they
+    # are (equal to the expected coverage when siblings are the only cover, as in
+    # test_transmission_carriers.test_parental_sum_coverage_one_sibling; here, a small inbred
+    # population, other relatives add partial cover)
     assert ps.certain_sum is not None
     assert np.all(pe['coverage_certain'] >= pe['coverage_certain_role'] - 0.02)
     sibs = [pos[str(ids[k])] for c in range(cp.mother.size) for k in cp.children_of(c).tolist()
@@ -541,7 +544,7 @@ def test_coverage_shares(psgs_path):
     if len(sibs) >= 10:
         cc, ce, cr = (np.mean(pe[k][sibs]) for k in ('coverage_certain', 'coverage',
                                                      'coverage_certain_role'))
-        assert abs(cc - ce) < 0.05 * ce and cc > cr, (cc, ce, cr)
+        assert cr < cc <= ce + 1e-9 and cc - cr > 0.25 * (ce - cr), (cc, ce, cr)
 
 
 def test_by_chrom_sums_to_whole(psgs_path):

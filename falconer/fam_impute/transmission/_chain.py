@@ -226,6 +226,20 @@ class ChainOptions:
     lump_root_cap: int = 1600
     lump_root_tries: int = 10
     lump_fsp_tol: float = 1e-7
+    uexp_tail: float = 1e-18
+    beam_k: int = None
+
+    @classmethod
+    def preset(cls, name='exact', **overrides):
+        """Build `ChainOptions` from a named preset ('exact'/'default', or 'fast'/'phase2')."""
+        nm = str(name).strip().lower()
+        if nm in ('exact', 'default'):
+            return cls(**overrides)
+        if nm in ('fast', 'phase2'):
+            kw = dict(uexp_tail=1e-12, beam_k=512, lump_samples=128, lump_enum=2000)
+            kw.update(overrides)
+            return cls(**kw)
+        raise ValueError("unknown ChainOptions preset %r (expected 'exact' or 'fast'/'phase2')" % (name,))
 
 
 @dataclass
@@ -761,6 +775,34 @@ class _Runner:
 
     # -- operators ------------------------------------------------------------------------
 
+    @staticmethod
+    def _components(n, r0, c0):
+        """Connected component ids (n,) and count of an undirected graph with edges (r0, c0)."""
+        if n <= 1:
+            return np.zeros(n, np.int32), int(n)
+        parent = list(range(n))
+        for u, v in zip(r0.tolist(), c0.tolist()):
+            while parent[u] != u:
+                parent[u] = parent[parent[u]]
+                u = parent[u]
+            while parent[v] != v:
+                parent[v] = parent[parent[v]]
+                v = parent[v]
+            if u != v:
+                parent[u] = v
+        roots = {}
+        comp = np.empty(n, np.int32)
+        for i in range(n):
+            u = i
+            while parent[u] != u:
+                parent[u] = parent[parent[u]]
+                u = parent[u]
+            cid = roots.get(u)
+            if cid is None:
+                cid = roots[u] = len(roots)
+            comp[i] = cid
+        return comp, len(roots)
+
     def _hidden(self, k, src, alpha, codes=None):
         """Hidden moves from site k to k+1 (same interval), inside the compatible set of
         `codes` (default: the interval's)."""
@@ -772,12 +814,48 @@ class _Runner:
             return _Mat(sps.identity(src.shape[0], format='csr')), src, alpha.copy()
         cj = self.track.codes[j] if codes is None else codes
         h = sp._kernel()
+        # Hoisted interval closure reuse (exact): when stepping across knots within the same
+        # interval with the same active events and every connected component hit by src, the
+        # closure S and CSR topology are identical to the previous knot's.
+        hc = getattr(self, '_hid_cache', None) if (codes is None and not self.has_links) else None
+        if (hc is not None and hc['j'] == j and hc['sidx'] is not None
+                and np.array_equal(hc['act'], act) and src.shape[0]):
+            sidx = hc['sidx']
+            if hc['n_comp'] <= 1 or np.unique(hc['comp'][sidx]).size == hc['n_comp']:
+                S, n = hc['S'], hc['n']
+                mi = hc['mi']
+                ell = lens[mi]
+                r0, c0, q0 = hc['r0'], hc['c0'], hc['q0']
+                w0 = ell[r0, q0]
+                L = ell.sum(axis=1)
+                if not (np.isfinite(w0).all() and np.isfinite(L).all()):
+                    raise ChainError('non-finite map length between %.6g and %.6g cM'
+                                     % (self.pos[k], self.pos[k + 1]))
+                if h is not None:
+                    op = _Unif(_kernel.Generator(h.lib, n, r0, c0, w0, L,
+                                                 uexp_tail=getattr(self.o, 'uexp_tail', 1e-18)),
+                               np.ascontiguousarray(sidx, np.int64))
+                    return op, S, np.maximum(op.fwd(alpha), 0.0)
+                idx = np.arange(n)
+                rows = np.concatenate([r0, idx])
+                cols = np.concatenate([c0, idx])
+                vals = np.concatenate([w0, -L])
+                A = sps.csr_matrix((vals, (rows, cols)), shape=(n, n))
+                if n <= self.o.dense_max:
+                    Ad = A.toarray()
+                    w, V = np.linalg.eigh(Ad)
+                    Ex = (V * np.exp(w)) @ V.T
+                    np.maximum(Ex, 0.0, out=Ex)
+                    op = _Dense(Ex, sidx)
+                else:
+                    op = _Sparse(A, sidx, n)
+                return op, S, np.maximum(op.fwd(alpha), 0.0)
         if h is not None and not self.has_links and src.shape[0]:
             # K11 (`_kernel.hidden`): closure, generator and source indices in one call; K10
             # for the exponential (module notes)
             st, status, size, S, g, sidx, bad = _kernel.hidden(
                 h, src, cj, act, self.spec.ev_base, self.spec.ev_orient, lens,
-                self._budget(), self.o.closure_cap)
+                self._budget(), self.o.closure_cap, uexp_tail=getattr(self.o, 'uexp_tail', 1e-18))
             if status == 1:
                 raise LimitExceeded('steps', 'closure')
             if status == 2:
@@ -786,6 +864,13 @@ class _Runner:
             if bad:
                 raise ChainError('non-finite map length between %.6g and %.6g cM'
                                  % (self.pos[k], self.pos[k + 1]))
+            if codes is None and getattr(self, '_hoist_enabled', False):
+                r0, c0, q0 = _kernel.flip_entries(h, S, act)
+                mi = _kernel.mapidx(h, S, act, self.spec.ev_base, self.spec.ev_orient)
+                comp, n_comp = self._components(S.shape[0], r0, c0)
+                self._hid_cache = dict(j=j, act=act.copy(), S=S, n=S.shape[0], comp=comp,
+                                       n_comp=n_comp, r0=r0, c0=c0, q0=q0, mi=mi,
+                                       sidx=np.arange(S.shape[0], dtype=np.int64))
             op = _Unif(g, sidx)
             return op, S, np.maximum(op.fwd(alpha), 0.0)
         S, st = sp.closure(src, cj, act, budget=self._budget(), cap=self.o.closure_cap)
@@ -811,20 +896,38 @@ class _Runner:
             if not (np.isfinite(w0).all() and np.isfinite(L).all()):
                 raise ChainError('non-finite map length between %.6g and %.6g cM'
                                  % (self.pos[k], self.pos[k + 1]))
-            op = _Unif(_kernel.Generator(h.lib, n, r0, c0, w0, L),
+            if codes is None and getattr(self, '_hoist_enabled', False):
+                comp, n_comp = self._components(n, r0, c0)
+                self._hid_cache = dict(j=j, act=act.copy(), S=S, n=n, comp=comp, n_comp=n_comp,
+                                       r0=r0, c0=c0, q0=q0, mi=mi,
+                                       sidx=np.arange(n, dtype=np.int64))
+            op = _Unif(_kernel.Generator(h.lib, n, r0, c0, w0, L,
+                                         uexp_tail=getattr(self.o, 'uexp_tail', 1e-18)),
                        np.ascontiguousarray(sp.lookup(S, src), np.int64))
             return op, S, np.maximum(op.fwd(alpha), 0.0)
         else:
-            rows, cols, vals = [], [], []
+            rows_e, cols_e, qs_e, vals_e = [], [], [], []
             for q, e in enumerate(act.tolist()):
                 part = sp.lookup(S, S ^ sp.event_masks[e])
                 sel = part >= 0
-                rows.append(idx[sel])
-                cols.append(part[sel])
-                vals.append(ell[sel, q])
-            rows = np.concatenate(rows + [idx])
-            cols = np.concatenate(cols + [idx])
-            vals = np.concatenate(vals + [-ell.sum(axis=1)])
+                r_q = idx[sel]
+                rows_e.append(r_q)
+                cols_e.append(part[sel])
+                qs_e.append(np.full(r_q.size, q, np.int64))
+                vals_e.append(ell[sel, q])
+            r0 = np.concatenate(rows_e) if rows_e else np.zeros(0, np.int64)
+            c0 = np.concatenate(cols_e) if cols_e else np.zeros(0, np.int64)
+            q0 = np.concatenate(qs_e) if qs_e else np.zeros(0, np.int64)
+            w0 = np.concatenate(vals_e) if vals_e else np.zeros(0, np.float64)
+            L = ell.sum(axis=1)
+            rows = np.concatenate([r0, idx])
+            cols = np.concatenate([c0, idx])
+            vals = np.concatenate([w0, -L])
+            if codes is None and not self.has_links and getattr(self, '_hoist_enabled', False):
+                comp, n_comp = self._components(n, r0, c0)
+                self._hid_cache = dict(j=j, act=act.copy(), S=S, n=n, comp=comp, n_comp=n_comp,
+                                       r0=r0, c0=c0, q0=q0, mi=mi,
+                                       sidx=np.arange(n, dtype=np.int64))
         A = sps.csr_matrix((vals, (rows, cols)), shape=(n, n))
         src_idx = sp.lookup(S, src)
         if not np.isfinite(vals).all():
@@ -1084,10 +1187,13 @@ class _Runner:
 
     def _prune(self, a):
         """Indices kept after pruning a normalized vector, and the mass dropped."""
-        if self.o.prune <= 0 or a.size <= 1:
-            return np.flatnonzero(a > 0) if a.size > 1 else np.arange(a.size), \
-                float(a[a <= 0].sum()) if a.size > 1 else 0.0
-        r = _kernel.prune(a, self.o.prune, _TIE_RTOL, _TIE_ATOL)   # K12: the same decision
+        if a.size <= 1:
+            return np.arange(a.size), 0.0
+        bk = getattr(self.o, 'beam_k', None)
+        use_beam = bk is not None and int(bk) > 0 and a.size > int(bk)
+        if self.o.prune <= 0 and not use_beam:
+            return np.flatnonzero(a > 0), float(a[a <= 0].sum())
+        r = _kernel.prune(a, self.o.prune, _TIE_RTOL, _TIE_ATOL, beam_k=bk)   # K12
         if r is not None:
             return r
         o = np.argsort(a, kind='stable')
@@ -1097,7 +1203,12 @@ class _Runner:
         grp = np.r_[0, np.cumsum(np.diff(s) > _TIE_RTOL * s[1:] + _TIE_ATOL)]
         o = o[np.lexsort((o, grp))]
         c = np.cumsum(a[o])
-        nd = int(np.searchsorted(c, self.o.prune, side='right'))
+        if self.o.prune > 0:
+            nd = int(np.searchsorted(c, self.o.prune, side='right'))
+        else:
+            nd = int(np.searchsorted(a[o], 0.0, side='right'))
+        if use_beam and a.size - nd > int(bk):
+            nd = a.size - int(bk)
         nd = min(nd, a.size - 1)
         keep = np.sort(o[nd:])
         return keep, float(c[nd - 1]) if nd > 0 else 0.0
@@ -1106,14 +1217,24 @@ class _Runner:
         """Filter outward from site k0 (direction +1 or -1): live sets, operators, weights."""
         live = {k0: root}
         ops = {}
-        a = a0 / a0.sum()
+        s0 = float(a0.sum())
+        if not s0 > 0:
+            raise ChainError('zero normalizer: the observation has probability zero')
+        a = a0 / s0
+        alphas = {k0: a}
+        self._hid_cache = None
+        self._hoist_enabled = (type(self) is _Runner)
         k = k0
         while 0 <= k + direction < self.K:
             kn = k + direction
+            same_itv = self.itv[min(k, kn)] == self.itv[max(k, kn)]
+            if not same_itv:
+                self._hid_cache = None
             op, P, an = self._step(k, kn, live[k], a)
             an = an * self._emit(kn, P)
             s = an.sum()
             if not s > 0:
+                self._hid_cache = None
                 op, P = self._restart(live[k], int(self.itv[kn]), (float(self.pos[min(k, kn)]),
                                                                   float(self.pos[max(k, kn)])))
                 an = op.fwd(a) * self._emit(kn, P)
@@ -1127,14 +1248,24 @@ class _Runner:
                 P = P[keep]
                 an = an[keep] / an[keep].sum()
                 self.discarded += dropped
+                if self._hid_cache is not None and same_itv:
+                    if isinstance(op, (_Unif, _Dense, _Sparse)):
+                        self._hid_cache['sidx'] = keep
+                    else:
+                        self._hid_cache = None
+            elif self._hid_cache is not None and same_itv and isinstance(op, (_Unif, _Dense, _Sparse)):
+                self._hid_cache['sidx'] = np.arange(P.shape[0], dtype=np.int64)
             if P.shape[0] > self.o.max_live:
                 raise LimitExceeded('live', '%d states at site %d' % (P.shape[0], kn))
             self.max_live = max(self.max_live, P.shape[0])
             live[kn] = P
             ops[k] = op
+            alphas[kn] = an
             a = an
             k = kn
-        return live, ops
+        self._hid_cache = None
+        self._hoist_enabled = False
+        return live, ops, alphas
 
     def backward(self, k0, live, ops, direction):
         """Messages toward the root: msg[k] = P(data beyond k | s_k) (scaled), and the sum of
@@ -1197,19 +1328,178 @@ class _Runner:
             raise LimitExceeded('start', str(tried))
         return best[0], best[1], tried
 
+    def _const_tab(self):
+        """(1 << len(self.const),) float64 prior lookup table for `const_weight`."""
+        cb = self.const
+        if not cb:
+            return np.ones(1, dtype=np.float64)
+        n = 1 << len(cb)
+        joint = {k: v for k, v in self.spec.const_prior.items() if isinstance(k, tuple)}
+        if joint:
+            if any(len(k) != len(cb) for k in joint):
+                raise ValueError('a joint prior needs one value per constant bit %s' % cb)
+            tab = np.zeros(n, dtype=np.float64)
+            w = 1 << np.arange(len(cb))
+            for k, v in joint.items():
+                tab[int(np.dot(k, w))] = v
+            return tab
+        tab = np.ones(n, dtype=np.float64)
+        codes = np.arange(n, dtype=np.int64)
+        for q, b in enumerate(cb):
+            p1 = self.spec.const_prior.get(b, 0.5)
+            tab *= np.where((codes >> q) & 1, p1, 1.0 - p1)
+        return tab
+
+    def _run_c(self, h, j0, k0, root, tried):
+        """Fused C execution of `_Runner.run()` via `tm_run_chain` (no links, no WINDOW/MASKED)."""
+        tr, o, sp, spec = self.track, self.o, self.sp, self.spec
+        if sp._kplan[1] is None:
+            sp._kplan[1] = _kernel.SearchPlan(h, sp.fixed)
+        splan = sp._kplan[1]
+        J = int(tr.J)
+        n_maps = len(spec.maps)
+        if J > 1:
+            X = np.asarray(tr.lo, dtype=np.float64)
+            rates = np.ascontiguousarray(
+                np.array([m.slope(X) for m in spec.maps], dtype=np.float64).reshape(n_maps, J - 1).T
+            )
+        else:
+            rates = np.zeros((0, n_maps), dtype=np.float64)
+        # CSR site evidence
+        evid_ptr = np.zeros(self.K + 1, dtype=np.int32)
+        eb_l, eo_l, epr_l = [], [], []
+        for k, evs in enumerate(self.site_ev):
+            for b, ob, pr in evs:
+                eb_l.append(int(b))
+                eo_l.append(int(ob))
+                epr_l.append(float(pr))
+            evid_ptr[k + 1] = len(eb_l)
+        evid_b = np.array(eb_l, dtype=np.int32)
+        evid_o = np.array(eo_l, dtype=np.int32)
+        evid_pr = np.array(epr_l, dtype=np.float64)
+        const_bits = np.array(self.const, dtype=np.int32)
+        const_tab = self._const_tab()
+        rc = _kernel.run_chain_c(
+            h, splan, self.K, J, n_maps,
+            self.itv, self.pos, tr.codes, tr.kind, tr.lo, tr.hi,
+            self.cum, rates,
+            spec.ev_base, spec.ev_orient, self.free,
+            evid_ptr, evid_b, evid_o, evid_pr,
+            const_bits, const_tab, self.log_prior, k0, root,
+            o.max_live, o.max_steps, o.start_steps, o.closure_cap, self.steps,
+            o.prune, _TIE_RTOL, _TIE_ATOL, o.on_contradiction == 'fail',
+            uexp_tail=o.uexp_tail, beam_k=o.beam_k,
+        )
+        self.steps = rc['steps']
+        st = rc['status']
+        if st != 0:
+            if st == 1:
+                if rc['err_int0'] == 1:
+                    raise LimitExceeded('live', 'closure of %d states' % rc['err_int1'])
+                if rc['err_int0'] == 2:
+                    raise LimitExceeded('live', '%d states at site %d' % (rc['err_int1'], int(rc['err_d0'])))
+                raise LimitExceeded('live', 'restart')
+            if st == 2:
+                if rc['err_int0'] == 1:
+                    raise LimitExceeded('steps', 'closure')
+                if rc['err_int0'] == 3:
+                    raise LimitExceeded('steps', 'restart')
+                raise LimitExceeded('steps')
+            if st == 3:
+                raise ChainError('no compatible state is reached at %s'
+                                 % ((rc['err_d0'], rc['err_d1']),))
+            if st == 4:
+                jn = rc['err_int0']
+                raise _Impossible('no state matches the observation of interval %d' % jn, [jn])
+            if st == 5:
+                raise ChainError('zero normalizer: the observation has probability zero')
+            if st == 6:
+                raise ChainError('non-finite map length between %.6g and %.6g cM'
+                                 % (rc['err_d0'], rc['err_d1']))
+            raise ChainError('no weight after a restart')
+        self.max_live = rc['max_live']
+        self.discarded = rc['discarded']
+        self.restarts = rc['restarts']
+        self.restart_pos = rc['rpos']
+        log_z = rc['log_z']
+        site_off = rc['site_off']
+        all_words = rc['all_words']
+        all_post = rc['all_post']
+        all_packed = _kernel.to_packed(all_words, sp.nbytes)
+        live = [all_packed[site_off[k]:site_off[k + 1]] for k in range(self.K)]
+        post = [all_post[site_off[k]:site_off[k + 1]] for k in range(self.K)]
+        # log Z given the constant bits: use msgR0, msgL0 and exact log_z
+        lzc = {}
+        if self.const:
+            e0 = self._emit(k0, root)
+            msgL0, msgR0 = rc['msgL0'], rc['msgR0']
+            w0 = self._pi(root) * e0 * msgR0 * msgL0
+            z0 = float(w0.sum())
+            ls_sum = log_z - float(np.log(z0))
+            cv = np.stack([sp.bit(root, b) for b in self.const], axis=1)
+            base = np.exp(self.log_prior) * e0 * msgR0 * msgL0
+            for vals in {tuple(int(x) for x in r) for r in cv}:
+                m = np.all(cv == np.array(vals), axis=1)
+                zc = float(base[m].sum())
+                lzc[vals] = float(np.log(zc) + ls_sum) if zc > 0 else -np.inf
+        else:
+            lzc[()] = float(log_z)
+        g0 = post[k0]
+        orient = {}
+        for b in sp.cp._orient_bits:
+            if b in sp.fixed:
+                orient[b] = float(sp.fixed[b])
+            else:
+                orient[b] = float(g0[sp.bit(root, b) == 1].sum())
+        lim = dict(max_live=int(o.max_live), max_steps=int(o.max_steps), prune=float(o.prune))
+        if o.beam_k is not None:
+            lim['beam_k'] = int(o.beam_k)
+        if o.uexp_tail != 1e-18:
+            lim['uexp_tail'] = float(o.uexp_tail)
+        diag = dict(root=int(j0), root_size=int(root.shape[0]), candidates=tried,
+                    steps=int(self.steps), max_live=int(self.max_live),
+                    discarded=float(self.discarded), restarts=int(self.restarts),
+                    restart_pos=list(self.restart_pos),
+                    restart_skipped_cm=float(sum(h_ - l_ for l_, h_ in self.restart_pos)),
+                    limits=lim,
+                    states=int(rc['total_states']), sites=int(self.K),
+                    intervals=int(tr.J))
+        diag.update(self._mask_diag())
+        if self.restarts or self.mask_restarts:
+            diag['log_z_pieces'] = True
+        res = ChainResult(float(log_z), self.pos, self.itv, live, post, orient, diag, lzc,
+                          list(self.const))
+        res._c_words = all_words
+        res._c_post = all_post
+        res._c_off = site_off
+        return res
+
     def run(self):
         tr, o, sp = self.track, self.o, self.sp
         # the root: the smallest compatible set among the intervals with most active segments
         j0, root, tried = self._choose_root()
         k0 = int(np.flatnonzero(self.itv == j0)[0])
+        h = sp._kernel()
+        if (type(self) is _Runner and h is not None and not self.has_links
+                and sp.memo and sp.incremental and len(self.const) <= 16
+                and _Runner.filter is _BASE_FILTER and _Runner.backward is _BASE_BACKWARD
+                and _Runner.rerun is _BASE_RERUN
+                and not (tr.kind.size and np.any((tr.kind == WINDOW) | (tr.kind == MASKED)))):
+            return self._run_c(h, j0, k0, root, tried)
         self.max_live = root.shape[0]
         pi = self._pi(root)
         e0 = self._emit(k0, root)
-        liveR, opsR = self.filter(k0, root, pi * e0, +1)
-        liveL, opsL = self.filter(k0, root, pi * e0, -1)
-        msgR, lsR = self.backward(k0, liveR, opsR, +1)
+        pie0 = pi * e0
+        # Run left branch (filter(-1) + backward(-1)) BEFORE right branch so filter(+1) starts
+        # directly from pi * e0 * msgL[k0] and skips rerun(+1) for all root sizes.
+        liveL, opsL, alphaL = self.filter(k0, root, pie0, -1)
         msgL, lsL = self.backward(k0, liveL, opsL, -1)
-        w0 = pi * e0 * msgR[k0] * msgL[k0]
+        a0R = pie0 * msgL[k0]
+        if not a0R.sum() > 0:
+            raise ChainError('zero normalizer: the observation has probability zero')
+        liveR, opsR, alphaR = self.filter(k0, root, a0R, +1)
+        msgR, lsR = self.backward(k0, liveR, opsR, +1)
+        w0 = pie0 * msgR[k0] * msgL[k0]
         z0 = w0.sum()
         if not z0 > 0:
             # a zero normalizer (every state of the root has zero weight once the branches'
@@ -1229,8 +1519,25 @@ class _Runner:
                 lzc[vals] = float(np.log(zc) + lsR + lsL) if zc > 0 else -np.inf
         else:
             lzc[()] = float(log_z)
-        postR = self.rerun(k0, liveR, opsR, pi * e0 * msgL[k0], msgR, +1)
-        postL = self.rerun(k0, liveL, opsL, pi * e0 * msgR[k0], msgL, -1)
+        # Right branch posteriors directly from alphaR * msgR (no rerun(+1)!)
+        postR = {k0: w0 / z0}
+        for k in range(k0 + 1, self.K):
+            g = alphaR[k] * msgR[k]
+            gs = g.sum()
+            postR[k] = g / gs if gs > 0 else g
+        # Left branch posteriors: skip rerun(-1) when root has 1 state, k0 == K - 1, or
+        # msgR[k0] is constant on positive-weight root states
+        pos_r = pie0 > 0
+        mR0 = msgR[k0][pos_r]
+        skip_L = (root.shape[0] == 1) or (k0 == self.K - 1) or (mR0.size == 0) or np.all(mR0 == mR0[0])
+        if skip_L:
+            postL = {k0: postR[k0]}
+            for k in range(k0):
+                g = alphaL[k] * msgL[k]
+                gs = g.sum()
+                postL[k] = g / gs if gs > 0 else g
+        else:
+            postL = self.rerun(k0, liveL, opsL, pie0 * msgR[k0], msgL, -1)
         live = [None] * self.K
         post = [None] * self.K
         for k in range(self.K):
@@ -1245,13 +1552,17 @@ class _Runner:
                 orient[b] = float(sp.fixed[b])
             else:
                 orient[b] = float(g0[sp.bit(root, b) == 1].sum())
+        lim = dict(max_live=int(o.max_live), max_steps=int(o.max_steps), prune=float(o.prune))
+        if o.beam_k is not None:
+            lim['beam_k'] = int(o.beam_k)
+        if o.uexp_tail != 1e-18:
+            lim['uexp_tail'] = float(o.uexp_tail)
         diag = dict(root=int(j0), root_size=int(root.shape[0]), candidates=tried,
                     steps=int(self.steps), max_live=int(self.max_live),
                     discarded=float(self.discarded), restarts=int(self.restarts),
                     restart_pos=list(self.restart_pos),
                     restart_skipped_cm=float(sum(h - l for l, h in self.restart_pos)),
-                    limits=dict(max_live=int(o.max_live), max_steps=int(o.max_steps),
-                                prune=float(o.prune)),
+                    limits=lim,
                     states=int(sum(x.shape[0] for x in live)), sites=int(self.K),
                     intervals=int(tr.J))
         diag.update(self._mask_diag())
@@ -1259,6 +1570,11 @@ class _Runner:
             diag['log_z_pieces'] = True
         return ChainResult(float(log_z), self.pos, self.itv, live, post, orient, diag, lzc,
                            list(self.const))
+
+
+_BASE_FILTER = _Runner.filter
+_BASE_BACKWARD = _Runner.backward
+_BASE_RERUN = _Runner.rerun
 
 
 def impossible_intervals(sp, track, max_steps=500_000, skip=None):

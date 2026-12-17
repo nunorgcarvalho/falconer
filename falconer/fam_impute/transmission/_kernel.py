@@ -102,12 +102,25 @@ _SIG = {
     'tm_nb_free': (None, [VP]),
     'tm_coo_csr': (None, [I64, I64, VP, VP, VP, VP, VP, VP]),
     'tm_uexp': (I64, [I64, VP, VP, VP, VP, VP, VP, I64]),
+    'tm_uexp_tol': (I64, [I64, VP, VP, VP, VP, VP, VP, I64, C.c_double]),
     'tm_uexp_io': (None, [I64, VP, VP, VP, VP, I64, VP, VP, I64, VP, VP]),
+    'tm_uexp_io_tol': (None, [I64, VP, VP, VP, VP, I64, VP, VP, I64, VP, VP, C.c_double]),
     'tm_hidden': (VP, [VP, VP, I64, VP, VP, I64, VP, VP, VP, I64, I64, VP]),
     'tm_hidden_fetch': (None, [VP, VP, VP, VP, VP, VP, VP]),
     'tm_hidden_ne': (I64, [VP]),
     'tm_hidden_free': (None, [VP]),
     'tm_prune': (I64, [VP, I64, C.c_double, C.c_double, C.c_double, VP, VP]),
+    'tm_prune_beam': (I64, [VP, I64, C.c_double, I64, C.c_double, C.c_double, VP, VP]),
+    'tm_run_chain': (VP, [VP, VP, I64, I64, I64, VP, VP, VP, VP, VP, VP, VP, VP, VP, VP, VP,
+                          VP, VP, VP, VP, I64, VP, VP, C.c_double, I64, I64, VP, I64, I64, I64,
+                          I64, I64, C.c_double, C.c_double, C.c_double, C.c_int, C.c_double, I64]),
+    'tm_chain_meta': (None, [VP, VP, VP]),
+    'tm_chain_fetch': (None, [VP, VP, VP, VP, VP, VP, VP]),
+    'tm_chain_free': (None, [VP]),
+    'tm_label_post': (None, [VP, VP, VP, I64, C.c_int, I64, VP, VP, VP]),
+    'tm_extract_configs': (VP, [VP, VP, VP, VP, I64, VP, C.c_double, C.c_double, C.c_int, VP, VP]),
+    'tm_extract_configs_fetch': (None, [VP, I64, VP, VP, VP, VP, VP]),
+    'tm_extract_configs_free': (None, [VP]),
 }
 
 # the plan's int32 fields, in the order of the C side's F_* enum
@@ -332,6 +345,7 @@ class Plan:
             raise MemoryError('tm_plan_new')
         self.lib = lib
         self.W, self.P = sz['W'], sz['P']
+        self.no, self.nt = sz['no'], sz['nt']
         self.nbytes = max(1, (sz['B'] + 7) // 8)
         weakref.finalize(self, lib.tm_plan_free, self.ptr)
 
@@ -602,8 +616,9 @@ class Generator:
     """A hidden-move generator A = O - diag(L) (O symmetric, nonnegative, from COO entries;
     L each state's total rate) whose `expm(x)` is exp(A) x by uniformization (K10)."""
 
-    def __init__(self, lib, n, rows, cols, w, L):
+    def __init__(self, lib, n, rows, cols, w, L, uexp_tail=1e-18):
         self.lib, self.n = lib, int(n)
+        self.uexp_tail = float(uexp_tail)
         rows, cols = _i64(rows), _i64(cols)
         w = np.ascontiguousarray(w, np.float64)
         ne = rows.size
@@ -616,9 +631,10 @@ class Generator:
         self._args = (_a(self.ptr), _a(self.idx), _a(self.dat), _a(self.L))
 
     @classmethod
-    def from_csr(cls, lib, ptr, idx, dat, L):
+    def from_csr(cls, lib, ptr, idx, dat, L, uexp_tail=1e-18):
         g = cls.__new__(cls)
         g.lib, g.n = lib, int(L.shape[0])
+        g.uexp_tail = float(uexp_tail)
         g.ptr, g.idx, g.dat, g.L = ptr, idx, dat, L
         g._args = (_a(ptr), _a(idx), _a(dat), _a(L))
         return g
@@ -626,19 +642,26 @@ class Generator:
     def expm(self, x):
         x = np.ascontiguousarray(x, np.float64)
         y = np.empty_like(x)
-        self.lib.tm_uexp(self.n, *self._args, _a(x), _a(y), 1)
+        if self.uexp_tail == 1e-18:
+            self.lib.tm_uexp(self.n, *self._args, _a(x), _a(y), 1)
+        else:
+            self.lib.tm_uexp_tol(self.n, *self._args, _a(x), _a(y), 1, self.uexp_tail)
         return y
 
     def expm_io(self, in_idx, v, out_idx):
         """y = exp(A) x with x zero but x[in_idx] = v; returns y[out_idx]."""
         v = np.ascontiguousarray(v, np.float64)
         out = np.empty(out_idx.size, np.float64)
-        self.lib.tm_uexp_io(self.n, *self._args, in_idx.size, _a(in_idx), _a(v), out_idx.size,
-                            _a(out_idx), _a(out))
+        if self.uexp_tail == 1e-18:
+            self.lib.tm_uexp_io(self.n, *self._args, in_idx.size, _a(in_idx), _a(v), out_idx.size,
+                                _a(out_idx), _a(out))
+        else:
+            self.lib.tm_uexp_io_tol(self.n, *self._args, in_idx.size, _a(in_idx), _a(v),
+                                    out_idx.size, _a(out_idx), _a(out), self.uexp_tail)
         return out
 
 
-def hidden(h, src, codes, act, ev_base, ev_orient, lens, budget, cap):
+def hidden(h, src, codes, act, ev_base, ev_orient, lens, budget, cap, uexp_tail=1e-18):
     """A whole hidden step (K11, `_Runner._hidden` without links): (steps, status, size,
     sorted closure (packed), its `Generator`, the sources' indices in it, any non-finite
     rate).  status as `closure`; on a nonzero status the rest is None."""
@@ -666,21 +689,192 @@ def hidden(h, src, codes, act, ev_base, ev_orient, lens, budget, cap):
         h.lib.tm_hidden_fetch(H, _a(X), _a(ptr), _a(idx), _a(dat), _a(L), _a(sidx))
     finally:
         h.lib.tm_hidden_free(H)
-    return (steps, 0, size, to_packed(X, h.nbytes), Generator.from_csr(h.lib, ptr, idx, dat, L),
+    return (steps, 0, size, to_packed(X, h.nbytes),
+            Generator.from_csr(h.lib, ptr, idx, dat, L, uexp_tail=uexp_tail),
             sidx, bool(bad))
 
 
 # ---- K12 (TM-7) --------------------------------------------------------------------------------
 
-def prune(a, level, rtol, atol):
-    """`_Runner._prune`'s decision (level > 0, a.size > 1): (kept indices, increasing; dropped
-    mass), exactly as the numpy code (the same sort, tie groups and sequential sums), or None
-    when the kernel is off."""
+def prune(a, level, rtol, atol, beam_k=None):
+    """`_Runner._prune`'s decision: (kept indices, increasing; dropped mass), matching the
+    numpy code (including optional `beam_k` live-state cap), or None when the kernel is off."""
     if not active():
         return None
     a = np.ascontiguousarray(a, np.float64)
     keep = np.empty(a.size, np.int64)
     dr = np.zeros(1)
-    nk = int(_lib().tm_prune(_a(a), a.size, float(level), float(rtol), float(atol), _a(keep),
-                             _a(dr)))
+    bk = 0 if (beam_k is None or int(beam_k) <= 0) else int(beam_k)
+    if bk:
+        nk = int(_lib().tm_prune_beam(_a(a), a.size, float(level), bk, float(rtol), float(atol),
+                                      _a(keep), _a(dr)))
+    else:
+        nk = int(_lib().tm_prune(_a(a), a.size, float(level), float(rtol), float(atol), _a(keep),
+                                 _a(dr)))
     return keep[:nk], float(dr[0])
+
+
+# ---- K13-K14 (FALC-E2) -------------------------------------------------------------------------
+
+def run_chain_c(h, splan, K, J, n_maps, itv, pos, codes, tr_kind, tr_lo, tr_hi, cum, rates,
+                ev_base, ev_orient, ev_free, evid_ptr, evid_b, evid_o, evid_pr,
+                const_bits, const_tab, log_prior, k0, root_packed,
+                max_live, max_steps, start_steps, closure_cap, steps_so_far,
+                prune_level, tie_rtol, tie_atol, fail_on_contra,
+                uexp_tail=1e-18, beam_k=None):
+    """Fused no-link exact chain in C (`tm_run_chain`).  Returns a dict with status, scalars,
+    and flat arrays (all_words, all_post, site_off, msgL0, msgR0, rpos) on status == 0."""
+    itv = np.ascontiguousarray(itv, np.int32)
+    pos = np.ascontiguousarray(pos, np.float64)
+    codes = np.ascontiguousarray(codes, np.int8)
+    tr_kind = np.ascontiguousarray(tr_kind, np.int8)
+    tr_lo = np.ascontiguousarray(tr_lo, np.float64)
+    tr_hi = np.ascontiguousarray(tr_hi, np.float64)
+    cum = np.ascontiguousarray(cum, np.float64)
+    rates = np.ascontiguousarray(rates, np.float64)
+    ev_base = np.ascontiguousarray(ev_base, np.int32)
+    ev_orient = np.ascontiguousarray(ev_orient, np.int32)
+    ev_free = np.ascontiguousarray(ev_free, np.uint8)
+    evid_ptr = np.ascontiguousarray(evid_ptr, np.int32)
+    evid_b = np.ascontiguousarray(evid_b, np.int32)
+    evid_o = np.ascontiguousarray(evid_o, np.int32)
+    evid_pr = np.ascontiguousarray(evid_pr, np.float64)
+    const_bits = np.ascontiguousarray(const_bits, np.int32)
+    const_tab = np.ascontiguousarray(const_tab, np.float64)
+    root_words = to_words(root_packed, h.W)
+    n_root = int(root_words.shape[0])
+    # ensure non-empty dummy buffers for zero-length arrays
+    _z8 = np.zeros(1, np.int8)
+    _z32 = np.zeros(1, np.int32)
+    _zf = np.zeros(1, np.float64)
+    ptr = h.lib.tm_run_chain(
+        h.ptr, splan.ptr, int(K), int(J), int(n_maps),
+        _a(itv), _a(pos),
+        _a(codes) if codes.size else _a(_z8),
+        _a(tr_kind) if tr_kind.size else _a(_z8),
+        _a(tr_lo) if tr_lo.size else _a(_zf),
+        _a(tr_hi) if tr_hi.size else _a(_zf),
+        _a(cum) if cum.size else _a(_zf),
+        _a(rates) if rates.size else _a(_zf),
+        _a(ev_base) if ev_base.size else _a(_z32),
+        _a(ev_orient) if ev_orient.size else _a(_z32),
+        _a(ev_free) if ev_free.size else _a(_z8),
+        _a(evid_ptr),
+        _a(evid_b) if evid_b.size else _a(_z32),
+        _a(evid_o) if evid_o.size else _a(_z32),
+        _a(evid_pr) if evid_pr.size else _a(_zf),
+        int(const_bits.size),
+        _a(const_bits) if const_bits.size else _a(_z32),
+        _a(const_tab) if const_tab.size else _a(_zf),
+        float(log_prior), int(k0), n_root, _a(root_words),
+        int(max_live), int(max_steps), int(start_steps), int(closure_cap), int(steps_so_far),
+        float(prune_level), float(tie_rtol), float(tie_atol), int(bool(fail_on_contra)),
+        float(uexp_tail), 0 if (beam_k is None or int(beam_k) <= 0) else int(beam_k),
+    )
+    try:
+        iinfo = np.zeros(8, np.int64)
+        dinfo = np.zeros(4, np.float64)
+        h.lib.tm_chain_meta(ptr, _a(iinfo), _a(dinfo))
+        status = int(iinfo[0])
+        out = dict(
+            status=status,
+            steps=int(iinfo[1]),
+            max_live=int(iinfo[2]),
+            restarts=int(iinfo[3]),
+            total_states=int(iinfo[4]),
+            err_int0=int(iinfo[5]),
+            err_int1=int(iinfo[6]),
+            n_rpos=int(iinfo[7]),
+            log_z=float(dinfo[0]),
+            discarded=float(dinfo[1]),
+            err_d0=float(dinfo[2]),
+            err_d1=float(dinfo[3]),
+        )
+        if status == 0:
+            tot = out['total_states']
+            nrp = out['n_rpos']
+            site_off = np.empty(int(K) + 1, np.int64)
+            all_words = np.empty((tot, h.W), np.uint64)
+            all_post = np.empty(tot, np.float64)
+            msgL0 = np.empty(n_root, np.float64)
+            msgR0 = np.empty(n_root, np.float64)
+            rpos = np.empty((nrp, 2), np.float64)
+            h.lib.tm_chain_fetch(
+                ptr, _a(site_off),
+                _a(all_words) if tot else _a(_z32),
+                _a(all_post) if tot else _a(_zf),
+                _a(msgL0) if n_root else _a(_zf),
+                _a(msgR0) if n_root else _a(_zf),
+                _a(rpos) if nrp else _a(_zf),
+            )
+            out['site_off'] = site_off
+            out['all_words'] = all_words
+            out['all_post'] = all_post
+            out['msgL0'] = msgL0
+            out['msgR0'] = msgR0
+            out['rpos'] = [(float(rpos[i, 0]), float(rpos[i, 1])) for i in range(nrp)]
+        return out
+    finally:
+        h.lib.tm_chain_free(ptr)
+
+
+def label_post(all_words, all_post, site_off, W, bb, ob):
+    """(len(bb), K) float64: P(bit b ^ bit o == 1) across sites from u64 live states."""
+    K = int(site_off.size) - 1
+    bb = np.ascontiguousarray(bb, np.int32)
+    ob = np.ascontiguousarray(ob, np.int32)
+    out = np.empty((bb.size, K), np.float64)
+    if bb.size and K:
+        all_words = np.ascontiguousarray(all_words, np.uint64)
+        all_post = np.ascontiguousarray(all_post, np.float64)
+        site_off = np.ascontiguousarray(site_off, np.int64)
+        _lib().tm_label_post(_a(all_words), _a(all_post), _a(site_off), K, int(W),
+                             bb.size, _a(bb), _a(ob), _a(out))
+    return out
+
+
+def extract_configs(h, all_words, all_post, site_off, obs_kind, min_weight,
+                    max_cum_mass=1.0, renormalize=False):
+    """Extract canonical integer configuration tables across all K sites directly from u64
+    live states (no links): returns (cfg_ncls, cfg_slots, site_ptr, site_cid, site_w, dropped)."""
+    K = int(site_off.size) - 1
+    obs_kind = np.ascontiguousarray(obs_kind, np.int8)
+    all_words = np.ascontiguousarray(all_words, np.uint64)
+    all_post = np.ascontiguousarray(all_post, np.float64)
+    site_off = np.ascontiguousarray(site_off, np.int64)
+    info = np.zeros(2, np.int64)
+    dropped = np.zeros(1, np.float64)
+    _z8 = np.zeros(1, np.int8)
+    _z64 = np.zeros(1, np.uint64)
+    _zf = np.zeros(1, np.float64)
+    mcm = 1.0 if max_cum_mass is None else float(max_cum_mass)
+    ptr = h.lib.tm_extract_configs(
+        h.ptr,
+        _a(all_words) if all_words.size else _a(_z64),
+        _a(all_post) if all_post.size else _a(_zf),
+        _a(site_off), K,
+        _a(obs_kind) if obs_kind.size else _a(_z8),
+        float(min_weight), mcm, int(bool(renormalize)), _a(info), _a(dropped),
+    )
+    try:
+        n_cfg, tot_kept = int(info[0]), int(info[1])
+        S = 2 * h.no + 2 * h.nt
+        cfg_ncls = np.empty(n_cfg, np.int32)
+        cfg_slots = np.empty((n_cfg, S), np.int16)
+        site_ptr = np.empty(K + 1, np.int64)
+        site_cid = np.empty(tot_kept, np.int64)
+        site_w = np.empty(tot_kept, np.float64)
+        _z16 = np.zeros(1, np.int16)
+        _z32 = np.zeros(1, np.int32)
+        _z64i = np.zeros(1, np.int64)
+        h.lib.tm_extract_configs_fetch(
+            ptr, K,
+            _a(cfg_ncls) if n_cfg else _a(_z32),
+            _a(cfg_slots) if (n_cfg and S) else _a(_z16),
+            _a(site_ptr),
+            _a(site_cid) if tot_kept else _a(_z64i),
+            _a(site_w) if tot_kept else _a(_zf),
+        )
+        return cfg_ncls, cfg_slots, site_ptr, site_cid, site_w, float(dropped[0])
+    finally:
+        h.lib.tm_extract_configs_free(ptr)

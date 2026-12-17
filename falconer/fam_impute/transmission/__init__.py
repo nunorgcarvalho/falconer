@@ -88,7 +88,8 @@ from ._track import (Track, build_track, POINT, WINDOW, MASKED, RegionMask,  # n
 from ._chain import (ChainOptions, ChainSpec, ChainResult, ChainError, run_chain,  # noqa: F401,E402
                      prepare_track, Prepared)
 from ._trace import (ChromTrace, CoupleTrace, trace_pedigree, trace_window,  # noqa: F401,E402
-                     trace_couple)
+                     trace_couple, pedigree_cycle_rank, window_complexity,
+                     transmission_preset, STATIC_ROUTE_DEFAULTS)
 from ._soft import SoftModel  # noqa: F401,E402
 from ._readout import (Readout, read_configs, read_chrom, chrom_weights,  # noqa: F401,E402
                        single_locus_weights, parse_config, ERROR_RATE, masked_snps)

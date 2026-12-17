@@ -47,7 +47,8 @@ from . import schema as S
 from . import slots as Sl
 from . import types as T
 
-__all__ = ['Layer2', 'Block', 'build']
+__all__ = ['Layer2', 'Block', 'build', 'BlockCutTree', 'BlockCutPiece', 'BlockCutEdge',
+           'BlockCutPlan', 'tarjan_block_cut', 'block_cut_decompose']
 
 PAR, CHI, FS, TW = 'u1v0a1', 'u0v1a1', 'u1v1a2', 'u0v0a1'
 
@@ -221,9 +222,12 @@ class Layer2:
         loc = {int(r): q for q, r in enumerate(reps.tolist())}
         P = Sl.Partition(reps.size, self._sex[reps], self._year[reps], depth=depth,
                          min_gap=min_gap)
-        for k in blk.links:
-            ids = self.fixed['idents'][k]
-            P.identify_all([(P.slot(loc[a], pa), P.slot(loc[b2], pb)) for a, pa, b2, pb in ids])
+        if blk.links:
+            idents = self.fixed['idents']
+            all_pairs = [(P.slot(loc[a], pa), P.slot(loc[b2], pb))
+                         for k in blk.links for a, pa, b2, pb in idents[k]]
+            if all_pairs:
+                P.identify_all(all_pairs)
         return P, reps
 
 
@@ -407,18 +411,34 @@ def build(res, individuals, *, eps_fix=1e-4, tau=0.01, conflict_p=0.01, max_degr
 
     r1, r2 = rep[pd.row1], rep[pd.row2]                 # representative rows of each pair
 
-    # layer-1 lookup of a pair of representatives
+    # 2. candidate links, by decreasing posterior, grouped in connected sets of candidates
+    cand = []                                           # (p, kind, pair, child/a, parent/b)
+    for r in np.flatnonzero(p_par > thr):
+        cand.append((float(p_par[r]), 'PAR', int(r), int(r1[r]), int(r2[r])))
+    for r in np.flatnonzero(p_chi > thr):
+        cand.append((float(p_chi[r]), 'PAR', int(r), int(r2[r]), int(r1[r])))
+    for r in np.flatnonzero(p_fs > thr):
+        cand.append((float(p_fs[r]), 'FS', int(r), int(r1[r]), int(r2[r])))
+    cand = [c for c in cand if c[3] != c[4]]
+    cand.sort(key=lambda c: (-c[0], c[2], c[1]))
+
+    # layer-1 lookup of a pair of representatives (only pairs touching candidate-link people)
     by_pair = {}
-    for r in range(m):
-        a, b = int(r1[r]), int(r2[r])
-        if a != b:
-            by_pair.setdefault((min(a, b), max(a, b)), []).append(r)
+    if cand:
+        in_cand = np.zeros(n, dtype=bool)
+        for c in cand:
+            in_cand[c[3]] = True
+            in_cand[c[4]] = True
+        touch = np.flatnonzero(in_cand[r1] & in_cand[r2] & (r1 != r2))
+        for r in touch.tolist():
+            a, b = int(r1[r]), int(r2[r])
+            by_pair.setdefault((a, b) if a < b else (b, a), []).append(r)
     absent = {}
 
     def p_of(a, b, code):
         """Max posterior of `code` (b is a's ...) over the rows of the pair (a, b); (p, row)
         or (exp(absent_logp), -1) when unlisted."""
-        rows = by_pair.get((min(a, b), max(a, b)))
+        rows = by_pair.get((a, b) if a < b else (b, a))
         if not rows:
             if code not in absent:
                 absent[code] = float(np.exp(res.absent_logp(code)))
@@ -431,16 +451,6 @@ def build(res, individuals, *, eps_fix=1e-4, tau=0.01, conflict_p=0.01, max_degr
                 best, arg = float(v), r
         return best, arg
 
-    # 2. candidate links, by decreasing posterior, grouped in connected sets of candidates
-    cand = []                                           # (p, kind, pair, child/a, parent/b)
-    for r in np.flatnonzero(p_par > thr):
-        cand.append((float(p_par[r]), 'PAR', int(r), int(r1[r]), int(r2[r])))
-    for r in np.flatnonzero(p_chi > thr):
-        cand.append((float(p_chi[r]), 'PAR', int(r), int(r2[r]), int(r1[r])))
-    for r in np.flatnonzero(p_fs > thr):
-        cand.append((float(p_fs[r]), 'FS', int(r), int(r1[r]), int(r2[r])))
-    cand = [c for c in cand if c[3] != c[4]]
-    cand.sort(key=lambda c: (-c[0], c[2], c[1]))
     cdsu = _DSU(n)
     for c in cand:
         cdsu.union(c[3], c[4])
@@ -545,33 +555,39 @@ def build(res, individuals, *, eps_fix=1e-4, tau=0.01, conflict_p=0.01, max_degr
     close = [k for k, c in enumerate(res.codes) if T.degree(c) is not None
              and 0 <= T.degree(c) <= max_degree]
     pclose = post[:, close].max(axis=1) if close else np.zeros(m)
-    settled = np.zeros(m, dtype=bool)
-    p_sk_log = np.zeros(n)
+    same_rep = r1 == r2
+    settled = same_rep.copy()
     first_deg = np.zeros(m)                             # layer-1 mass on first-degree types
     for c in (PAR, CHI, FS, TW):
         first_deg += column(c)
-    for r in range(m):
-        a, b = int(r1[r]), int(r2[r])
-        if a == b:
-            settled[r] = True
-            continue
-        hit = None
-        for code in (PAR, FS):
-            if (a, b, code) in implied_p:
-                hit = (code, implied_p[(a, b, code)], True)
-            elif (b, a, code) in implied_p:
-                hit = (code, implied_p[(b, a, code)], False)
-            if hit:
-                break
-        if hit is None:                                 # not in the skeleton
-            f = float(np.clip(1.0 - first_deg[r], 1e-12, 1.0))
-        else:
-            pv = post[r, col[hit[0] if hit[2] else T.reverse(hit[0])]]
-            f = float(np.clip(pv, 1e-12, 1.0))
-            settled[r] = pv > thr
-        if f < 1.0:
-            p_sk_log[pd.row1[r]] += np.log(f)
-            p_sk_log[pd.row2[r]] += np.log(f)
+    f_arr = np.clip(1.0 - first_deg, 1e-12, 1.0)
+    f_arr[same_rep] = 1.0
+    if implied_p:
+        imp_pairs = {(a, b) if a < b else (b, a) for a, b, _ in implied_p}
+        for pair_key in imp_pairs:
+            rows_p = by_pair.get(pair_key)
+            if not rows_p:
+                continue
+            for r in rows_p:
+                a, b = int(r1[r]), int(r2[r])
+                hit = None
+                for code in (PAR, FS):
+                    if (a, b, code) in implied_p:
+                        hit = (code, True)
+                    elif (b, a, code) in implied_p:
+                        hit = (code, False)
+                    if hit:
+                        break
+                c_hit = hit[0] if hit[1] else T.reverse(hit[0])
+                pv = float(post[r, col[c_hit]])
+                f_arr[r] = min(max(pv, 1e-12), 1.0)
+                settled[r] = pv > thr
+    p_sk_log = np.zeros(n)
+    nz = f_arr < 1.0
+    if nz.any():
+        lf = np.log(f_arr[nz])
+        p_sk_log = (np.bincount(pd.row1[nz], weights=lf, minlength=n)
+                    + np.bincount(pd.row2[nz], weights=lf, minlength=n))
     for (a, b, code) in unlisted:
         f = float(np.clip(implied_p[(a, b, code)], 1e-12, 1.0))
         p_sk_log[a] += np.log(f)
@@ -616,3 +632,428 @@ def build(res, individuals, *, eps_fix=1e-4, tau=0.01, conflict_p=0.01, max_degr
                           'max_degree': max_degree, 'max_block': max_block, 'depth': depth,
                           'min_gap': min_gap},
                   n_unoriented=n_unoriented, _res=res, _sex=sex, _year=year)
+
+
+# ---- Tarjan block-cut tree decomposition (PED-A1) -------------------------------------------
+
+DEFAULT_BRIDGE_DEG1_MAX = 1e-3
+
+
+@dataclass
+class BlockCutTree:
+    """Tarjan biconnected-component / block-cut decomposition of a simple undirected graph.
+
+    n                    number of vertices (0..n-1)
+    bccs                 list of (sorted_verts_tuple, edge_ids_tuple) per biconnected component
+    bridges              list of edge_ids that are bridge edges (1-edge biconnected components)
+    articulation_points  sorted list of cut-vertices belonging to >= 2 biconnected components
+    isolated             sorted list of degree-0 vertices
+    """
+    n: int
+    bccs: list
+    bridges: list
+    articulation_points: list
+    isolated: list
+
+
+@dataclass
+class BlockCutPiece:
+    """One piece (sub-block) of a block-cut decomposition tree."""
+    pid: int
+    verts: tuple              # sorted local vertex indices in L2.blocks[b].reps
+    reps: np.ndarray          # corresponding representative individual rows
+    uncertain: np.ndarray     # layer-1 uncertain rows internal to this piece
+    within_budget: bool
+
+
+@dataclass
+class BlockCutEdge:
+    """A tree cut connecting two pieces in a `BlockCutPlan`.
+
+    kind    'bridge' (disjoint pieces joined by uncertain pair `row` between `u` in p1 and
+            `v` in p2) or 'cut_vertex' (pieces sharing articulation vertex `u == v`)
+    """
+    kind: str
+    p1: int
+    p2: int
+    u: int
+    v: int
+    row: int
+    p_deg1: float
+
+
+@dataclass
+class BlockCutPlan:
+    """Tree decomposition of a Layer-2 block into smaller pieces connected by low-deg-1
+    bridges and/or articulation points."""
+    block: int
+    pieces: list
+    cuts: list
+    n_bridges_split: int
+    n_cut_vertices_split: int
+    all_within_budget: bool
+    tree: BlockCutTree
+
+
+def tarjan_block_cut(n, edges):
+    """Iterative Tarjan algorithm for biconnected components, bridges, and articulation points.
+
+    Parameters
+    ----------
+    n : int
+        Number of vertices (0..n-1).
+    edges : sequence of (u, v, edge_id)
+        Undirected simple edges; self-loops (u == v) are ignored.
+    """
+    n = int(n)
+    adj = [[] for _ in range(n)]
+    for u, v, eid in edges:
+        u, v = int(u), int(v)
+        if u == v:
+            continue
+        adj[u].append((v, eid))
+        adj[v].append((u, eid))
+
+    disc = [-1] * n
+    low = [0] * n
+    parent = [-1] * n
+    parent_edge = [None] * n
+    timer = 0
+    edge_stack = []
+    bccs = []
+    bridges = []
+    art = set()
+    isolated = []
+
+    for root in range(n):
+        if disc[root] != -1:
+            continue
+        if not adj[root]:
+            isolated.append(root)
+            continue
+        disc[root] = low[root] = timer
+        timer += 1
+        root_children = 0
+        stack = [[root, 0]]
+        while stack:
+            u, idx = stack[-1]
+            if idx < len(adj[u]):
+                v, eid = adj[u][idx]
+                stack[-1][1] = idx + 1
+                if eid == parent_edge[u]:
+                    continue
+                if disc[v] == -1:
+                    parent[v] = u
+                    parent_edge[v] = eid
+                    if u == root:
+                        root_children += 1
+                    disc[v] = low[v] = timer
+                    timer += 1
+                    edge_stack.append((u, v, eid))
+                    stack.append([v, 0])
+                elif disc[v] < disc[u]:
+                    edge_stack.append((u, v, eid))
+                    if disc[v] < low[u]:
+                        low[u] = disc[v]
+            else:
+                stack.pop()
+                p = parent[u]
+                if p != -1:
+                    if low[u] < low[p]:
+                        low[p] = low[u]
+                    if low[u] >= disc[p]:
+                        comp_verts = set()
+                        comp_eids = []
+                        while edge_stack:
+                            eu, ev, ee = edge_stack.pop()
+                            comp_verts.add(eu)
+                            comp_verts.add(ev)
+                            comp_eids.append(ee)
+                            if ee == parent_edge[u]:
+                                break
+                        bccs.append((tuple(sorted(comp_verts)), tuple(comp_eids)))
+                        if len(comp_eids) == 1 and low[u] > disc[p]:
+                            bridges.append(comp_eids[0])
+                        if p != root:
+                            art.add(p)
+                else:
+                    if root_children > 1:
+                        art.add(root)
+
+    return BlockCutTree(n=n, bccs=bccs, bridges=bridges,
+                        articulation_points=sorted(art), isolated=sorted(isolated))
+
+
+def block_cut_decompose(L2, res, b, *, max_people=16, max_uncertain=40,
+                        bridge_deg1_max=DEFAULT_BRIDGE_DEG1_MAX,
+                        split_cut_vertices=True, post=None):
+    """Decompose Layer-2 block `b` along its Tarjan block-cut tree into smaller pieces joined
+    by low-deg-1 bridges (`P(deg <= 1) < bridge_deg1_max`) and, for still-over-budget pieces,
+    safe articulation points.
+
+    Returns a `BlockCutPlan` when the block splits into at least 2 pieces (and `max_people >= 2`),
+    otherwise None.
+    """
+    if max_people < 2:
+        return None
+    blk = L2.blocks[b]
+    reps = np.asarray(blk.reps, dtype=np.int64)
+    n = int(reps.size)
+    if n < 3 or not blk.uncertain.size:
+        return None
+    loc = {int(r): q for q, r in enumerate(reps.tolist())}
+    rep = L2.rep
+    pd = res.data
+    post_arr = res.post if post is None else post
+    deg = T.degree_array(res.codes)
+    deg1_mask = (deg >= 0) & (deg <= 1)
+
+    # Build simple undirected block graph: fixed skeleton links (unsplittable) + uncertain pairs.
+    edge_meta = {}          # (u, v) with u < v -> {'fixed': bool, 'rows': list, 'p_deg1': float}
+    fx_x, fx_y = L2.fixed['x'], L2.fixed['y']
+    for k in blk.links:
+        a = loc.get(int(rep[fx_x[k]]))
+        c = loc.get(int(rep[fx_y[k]]))
+        if a is None or c is None or a == c:
+            continue
+        key = (a, c) if a < c else (c, a)
+        edge_meta[key] = {'fixed': True, 'rows': [], 'p_deg1': 1.0}
+    for r in np.asarray(blk.uncertain, dtype=np.int64).tolist():
+        a = loc.get(int(rep[pd.row1[r]]))
+        c = loc.get(int(rep[pd.row2[r]]))
+        if a is None or c is None or a == c:
+            continue
+        key = (a, c) if a < c else (c, a)
+        p1 = float(post_arr[r, deg1_mask].sum()) if deg1_mask.any() else 0.0
+        if key not in edge_meta:
+            edge_meta[key] = {'fixed': False, 'rows': [int(r)], 'p_deg1': p1}
+        else:
+            edge_meta[key]['rows'].append(int(r))
+            if not edge_meta[key]['fixed']:
+                edge_meta[key]['p_deg1'] = max(edge_meta[key]['p_deg1'], p1)
+
+    edge_keys = sorted(edge_meta)
+    edges = [(u, v, eid) for eid, (u, v) in enumerate(edge_keys)]
+    tree = tarjan_block_cut(n, edges)
+
+    # Step 1: identify splittable bridges (non-fixed bridges with P(deg <= 1) < bridge_deg1_max).
+    bridge_set = set(tree.bridges)
+    split_bridges = []
+    for eid in sorted(bridge_set):
+        key = edge_keys[eid]
+        meta = edge_meta[key]
+        if (not meta['fixed']) and meta['rows'] and meta['p_deg1'] < bridge_deg1_max:
+            split_bridges.append(eid)
+    split_bridge_set = set(split_bridges)
+
+    # Partition vertices by removing splittable bridges -> super-components forming a tree.
+    dsu = _DSU(n)
+    for eid, (u, v) in enumerate(edge_keys):
+        if eid not in split_bridge_set:
+            dsu.union(u, v)
+    comp_verts = {}
+    for v in range(n):
+        comp_verts.setdefault(dsu.find(v), []).append(v)
+
+    # Map each initial piece to its vertex set and internal edge keys.
+    piece_verts = [set(vs) for _, vs in sorted(comp_verts.items(), key=lambda kv: min(kv[1]))]
+    v_to_piece = {}
+    for pid, vs in enumerate(piece_verts):
+        for v in vs:
+            v_to_piece[v] = pid
+
+    # Edge-set owned by each piece (used so cut-vertex splitting partitions edges cleanly).
+    piece_edges = [set() for _ in piece_verts]
+    cuts = []               # list of dicts: {'kind', 'p1', 'p2', 'u', 'v', 'row', 'p_deg1'}
+    for eid, (u, v) in enumerate(edge_keys):
+        if eid in split_bridge_set:
+            p1, p2 = v_to_piece[u], v_to_piece[v]
+            meta = edge_meta[(u, v)]
+            cuts.append({'kind': 'bridge', 'p1': p1, 'p2': p2, 'u': u, 'v': v,
+                         'row': int(meta['rows'][0]), 'p_deg1': float(meta['p_deg1'])})
+        else:
+            piece_edges[v_to_piece[u]].add((u, v))
+
+    def _unc_count(ekeys):
+        return sum(len(edge_meta[k]['rows']) for k in ekeys)
+
+    # Step 2: if any piece is still over budget, split along safe articulation points inside it.
+    n_cut_vertices_split = 0
+    if split_cut_vertices:
+        changed = True
+        while changed:
+            changed = False
+            for pid in range(len(piece_verts)):
+                vs = piece_verts[pid]
+                eks = piece_edges[pid]
+                if len(vs) <= max_people and _unc_count(eks) <= max_uncertain:
+                    continue
+                vlist = sorted(vs)
+                vmap = {v: i for i, v in enumerate(vlist)}
+                sub_ek = sorted(eks)
+                sub_edges = [(vmap[u], vmap[v], i) for i, (u, v) in enumerate(sub_ek)]
+                sub_tree = tarjan_block_cut(len(vlist), sub_edges)
+                if not sub_tree.articulation_points or len(sub_tree.bccs) < 2:
+                    continue
+                # Find an articulation point whose removal separates >= 2 BCC groups where at
+                # least one side has only low-deg-1 non-fixed edges incident to the cut vertex.
+                best_split = None
+                for ap_loc in sub_tree.articulation_points:
+                    ap = vlist[ap_loc]
+                    # Group BCCs touching ap; edges incident to ap with fixed=True or
+                    # p_deg1 >= bridge_deg1_max must stay together in the "anchor" group.
+                    # Connected components of sub-graph after removing vertex ap:
+                    rem = [v for v in vlist if v != ap]
+                    rloc = {v: i for i, v in enumerate(rem)}
+                    rdsu = _DSU(len(rem))
+                    for (u, v) in sub_ek:
+                        if u != ap and v != ap:
+                            rdsu.union(rloc[u], rloc[v])
+                    branches = {}
+                    for v in rem:
+                        branches.setdefault(rdsu.find(rloc[v]), set()).add(v)
+                    if len(branches) < 2:
+                        continue
+                    branch_list = []
+                    for br_vs in branches.values():
+                        br_with_ap = br_vs | {ap}
+                        br_eks = {(u, v) for (u, v) in sub_ek
+                                  if u in br_with_ap and v in br_with_ap}
+                        inc = [edge_meta[k] for k in br_eks if ap in k]
+                        max_p1 = max((m['p_deg1'] for m in inc), default=0.0)
+                        has_fix = any(m['fixed'] for m in inc)
+                        safe = (not has_fix) and (max_p1 < bridge_deg1_max)
+                        branch_list.append((br_with_ap, br_eks, safe, max_p1))
+                    safe_br = [x for x in branch_list if x[2]]
+                    if not safe_br:
+                        continue
+                    # Pick the most balanced safe split: one branch (or union of safe branches)
+                    # vs the rest, preferring splits that put a branch within budget.
+                    unsafe_br = [x for x in branch_list if not x[2]]
+                    if not unsafe_br:
+                        # All branches are safe: peel off the largest branch that fits in budget
+                        # (or the largest branch smaller than the piece).
+                        safe_br.sort(key=lambda x: (
+                            not (len(x[0]) <= max_people and _unc_count(x[1]) <= max_uncertain),
+                            -len(x[0]), min(x[0])))
+                        side_b = safe_br[0]
+                        others = safe_br[1:]
+                    else:
+                        safe_br.sort(key=lambda x: (
+                            not (len(x[0]) <= max_people and _unc_count(x[1]) <= max_uncertain),
+                            -len(x[0]), min(x[0])))
+                        side_b = safe_br[0]
+                        others = unsafe_br + safe_br[1:]
+                    vs_a = set().union(*(x[0] for x in others))
+                    eks_a = set().union(*(x[1] for x in others))
+                    vs_b, eks_b, _, p1_b = side_b
+                    if len(vs_a) >= len(vs) or len(vs_b) >= len(vs):
+                        continue
+                    score = (max(len(vs_a), len(vs_b)), abs(len(vs_a) - len(vs_b)))
+                    if best_split is None or score < best_split[0]:
+                        best_split = (score, ap, vs_a, eks_a, vs_b, eks_b, p1_b)
+                if best_split is None:
+                    continue
+                _, ap, vs_a, eks_a, vs_b, eks_b, p1_b = best_split
+                new_pid = len(piece_verts)
+                piece_verts[pid] = vs_a
+                piece_edges[pid] = eks_a
+                piece_verts.append(vs_b)
+                piece_edges.append(eks_b)
+                # Re-attach any existing cuts touching pid to whichever child holds their vertex.
+                for c in cuts:
+                    if c['p1'] == pid:
+                        if c['u'] in vs_b and c['u'] != ap:
+                            c['p1'] = new_pid
+                    if c['p2'] == pid:
+                        if c['v'] in vs_b and c['v'] != ap:
+                            c['p2'] = new_pid
+                cuts.append({'kind': 'cut_vertex', 'p1': pid, 'p2': new_pid,
+                             'u': ap, 'v': ap, 'row': -1, 'p_deg1': float(p1_b)})
+                n_cut_vertices_split += 1
+                changed = True
+                break
+
+    if len(piece_verts) < 2:
+        return None
+
+    # Step 3: coarsen tiny/empty pieces (0 uncertain pairs or <= 2 people) back into a neighbor
+    # when the merged piece still fits within budget, avoiding degenerate singleton vertices.
+    alive = [True] * len(piece_verts)
+    while True:
+        best_merge = None
+        for ci, c in enumerate(cuts):
+            if c is None:
+                continue
+            p1, p2 = c['p1'], c['p2']
+            if not (alive[p1] and alive[p2]) or p1 == p2:
+                continue
+            u1, u2 = _unc_count(piece_edges[p1]), _unc_count(piece_edges[p2])
+            tiny = (u1 == 0 or u2 == 0 or len(piece_verts[p1]) <= 2
+                    or len(piece_verts[p2]) <= 2)
+            if not tiny:
+                continue
+            merged_v = piece_verts[p1] | piece_verts[p2]
+            merged_e = piece_edges[p1] | piece_edges[p2]
+            if c['kind'] == 'bridge':
+                ek = (c['u'], c['v']) if c['u'] < c['v'] else (c['v'], c['u'])
+                merged_e = merged_e | {ek}
+            if len(merged_v) <= max_people and _unc_count(merged_e) <= max_uncertain:
+                key = (len(merged_v), _unc_count(merged_e), ci)
+                if best_merge is None or key < best_merge[0]:
+                    best_merge = (key, ci, p1, p2, merged_v, merged_e)
+        if best_merge is None:
+            break
+        _, ci, p1, p2, merged_v, merged_e = best_merge
+        piece_verts[p1] = merged_v
+        piece_edges[p1] = merged_e
+        alive[p2] = False
+        cuts[ci] = None
+        for oc in cuts:
+            if oc is None:
+                continue
+            if oc['p1'] == p2:
+                oc['p1'] = p1
+            if oc['p2'] == p2:
+                oc['p2'] = p1
+
+    # Compact alive pieces and cuts.
+    old_to_new = {}
+    pieces_out = []
+    for old_id, ok in enumerate(alive):
+        if not ok:
+            continue
+        new_id = len(pieces_out)
+        old_to_new[old_id] = new_id
+        vs = tuple(sorted(piece_verts[old_id]))
+        unc_rows = sorted({r for ek in piece_edges[old_id] for r in edge_meta[ek]['rows']})
+        unc_arr = np.array(unc_rows, dtype=np.int64)
+        within = (len(vs) <= max_people) and (unc_arr.size <= max_uncertain)
+        pieces_out.append(BlockCutPiece(pid=new_id, verts=vs, reps=reps[list(vs)],
+                                        uncertain=unc_arr, within_budget=within))
+
+    if len(pieces_out) < 2:
+        return None
+
+    cuts_out = []
+    n_br = n_cv = 0
+    for c in cuts:
+        if c is None:
+            continue
+        p1, p2 = old_to_new[c['p1']], old_to_new[c['p2']]
+        if p1 == p2:
+            continue
+        cuts_out.append(BlockCutEdge(kind=c['kind'], p1=p1, p2=p2, u=int(c['u']), v=int(c['v']),
+                                     row=int(c['row']), p_deg1=float(c['p_deg1'])))
+        if c['kind'] == 'bridge':
+            n_br += 1
+        else:
+            n_cv += 1
+
+    if not cuts_out:
+        return None
+
+    return BlockCutPlan(block=int(b), pieces=pieces_out, cuts=cuts_out,
+                        n_bridges_split=n_br, n_cut_vertices_split=n_cv,
+                        all_within_budget=all(p.within_budget for p in pieces_out),
+                        tree=tree)

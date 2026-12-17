@@ -226,50 +226,99 @@ def moment_tables(mother, father, row_node, couple_mother, couple_father, *, row
     ori = (np.ones(C, dtype=bool) if couple_oriented is None
            else np.asarray(couple_oriented, dtype=bool).ravel())
     Q = np.unique(np.concatenate([rn, cm, cf]))
-    Phi = slots.kinship_matrix(m, f, Q)
     pr, pm, pf = (np.searchsorted(Q, x) for x in (rn, cm, cf))
-
-    def at(A, i, j):
-        return np.asarray(A[i, j]).ravel() if len(i) else np.zeros(0)
-
-    out = {'couples': {'couple_id': np.arange(C), 'oriented': ori,
-                       'phi_mm': at(Phi, pm, pm), 'phi_ff': at(Phi, pf, pf),
-                       'phi_mf': at(Phi, pm, pf)}}
-    has = np.flatnonzero(rc >= 0)
-    out['proband_couple'] = {'row': has, 'couple_id': rc[has]}
-    # couple_relative: rows related to either parent
-    Pm, Pf = Phi[pm][:, pr], Phi[pf][:, pr]
-    nz = ((Pm != 0) + (Pf != 0)).tocoo()
-    o = np.lexsort((nz.col, nz.row))
-    c, r = nz.row[o].astype(np.int64), nz.col[o].astype(np.int64)
-    out['couple_relative'] = {'couple_id': c, 'genotyped_row': r,
-                              'phi_mother': at(Pm, c, r), 'phi_father': at(Pf, c, r)}
-    # couple_couple: c1 < c2 with any kinship between their parents
-    blocks = {'phi_mm': Phi[pm][:, pm], 'phi_mf': Phi[pm][:, pf],
-              'phi_fm': Phi[pf][:, pm], 'phi_ff': Phi[pf][:, pf]}
-    nz = None
-    for B in blocks.values():
-        nz = (B != 0) if nz is None else nz + (B != 0)
-    nz = nz.tocoo() if C else None
-    if C:
-        keep = nz.row < nz.col
-        c1, c2 = nz.row[keep].astype(np.int64), nz.col[keep].astype(np.int64)
-        o = np.lexsort((c2, c1))
-        c1, c2 = c1[o], c2[o]
+    if Q.size <= 500:
+        Phi = (slots._Henderson(m, f, Q).dense_matrix(Q)
+               if Q.size else np.zeros((0, 0), dtype=float))
+        out = {'couples': {'couple_id': np.arange(C, dtype=np.int64), 'oriented': ori,
+                           'phi_mm': Phi[pm, pm] if C else np.zeros(0),
+                           'phi_ff': Phi[pf, pf] if C else np.zeros(0),
+                           'phi_mf': Phi[pm, pf] if C else np.zeros(0)}}
+        has = np.flatnonzero(rc >= 0)
+        out['proband_couple'] = {'row': has, 'couple_id': rc[has]}
+        if C and n:
+            Pm = Phi[np.ix_(pm, pr)]
+            Pf = Phi[np.ix_(pf, pr)]
+            c, r = np.nonzero((Pm != 0) | (Pf != 0))
+            out['couple_relative'] = {'couple_id': c.astype(np.int64),
+                                      'genotyped_row': r.astype(np.int64),
+                                      'phi_mother': Pm[c, r], 'phi_father': Pf[c, r]}
+        else:
+            out['couple_relative'] = {'couple_id': np.zeros(0, dtype=np.int64),
+                                      'genotyped_row': np.zeros(0, dtype=np.int64),
+                                      'phi_mother': np.zeros(0), 'phi_father': np.zeros(0)}
+        if C > 1:
+            Bmm = Phi[np.ix_(pm, pm)]
+            Bmf = Phi[np.ix_(pm, pf)]
+            Bfm = Phi[np.ix_(pf, pm)]
+            Bff = Phi[np.ix_(pf, pf)]
+            nz = (Bmm != 0) | (Bmf != 0) | (Bfm != 0) | (Bff != 0)
+            c1, c2 = np.nonzero(np.triu(nz, k=1))
+            out['couple_couple'] = {'couple_id1': c1.astype(np.int64),
+                                    'couple_id2': c2.astype(np.int64),
+                                    'phi_mm': Bmm[c1, c2], 'phi_mf': Bmf[c1, c2],
+                                    'phi_fm': Bfm[c1, c2], 'phi_ff': Bff[c1, c2]}
+        else:
+            out['couple_couple'] = {'couple_id1': np.zeros(0, dtype=np.int64),
+                                    'couple_id2': np.zeros(0, dtype=np.int64),
+                                    'phi_mm': np.zeros(0), 'phi_mf': np.zeros(0),
+                                    'phi_fm': np.zeros(0), 'phi_ff': np.zeros(0)}
+        if n:
+            K = Phi[np.ix_(pr, pr)]
+            mask = np.triu(K != 0, k=1)
+            mask[np.arange(n), np.arange(n)] = True
+            r1, r2 = np.nonzero(mask)
+            out['kinship_expected'] = {'row1': r1.astype(np.int64),
+                                       'row2': r2.astype(np.int64),
+                                       'phi': K[r1, r2]}
+        else:
+            out['kinship_expected'] = {'row1': np.zeros(0, dtype=np.int64),
+                                       'row2': np.zeros(0, dtype=np.int64),
+                                       'phi': np.zeros(0)}
     else:
-        c1 = c2 = np.zeros(0, dtype=np.int64)
-    cc = {'couple_id1': c1, 'couple_id2': c2}
-    for name, B in blocks.items():
-        cc[name] = at(B, c1, c2)
-    out['couple_couple'] = cc
-    # kinship_expected among rows: the diagonal and the nonzero pairs above it
-    K = Phi[pr][:, pr].tocoo()
-    keep = K.row < K.col
-    r1 = np.concatenate([np.arange(n), K.row[keep].astype(np.int64)])
-    r2 = np.concatenate([np.arange(n), K.col[keep].astype(np.int64)])
-    o = np.lexsort((r2, r1))
-    r1, r2 = r1[o], r2[o]
-    out['kinship_expected'] = {'row1': r1, 'row2': r2, 'phi': at(Phi[pr][:, pr], r1, r2)}
+        Phi = slots.kinship_matrix(m, f, Q)
+
+        def at(A, i, j):
+            return np.asarray(A[i, j]).ravel() if len(i) else np.zeros(0)
+
+        out = {'couples': {'couple_id': np.arange(C), 'oriented': ori,
+                           'phi_mm': at(Phi, pm, pm), 'phi_ff': at(Phi, pf, pf),
+                           'phi_mf': at(Phi, pm, pf)}}
+        has = np.flatnonzero(rc >= 0)
+        out['proband_couple'] = {'row': has, 'couple_id': rc[has]}
+        # couple_relative: rows related to either parent
+        Pm, Pf = Phi[pm][:, pr], Phi[pf][:, pr]
+        nz = ((Pm != 0) + (Pf != 0)).tocoo()
+        o = np.lexsort((nz.col, nz.row))
+        c, r = nz.row[o].astype(np.int64), nz.col[o].astype(np.int64)
+        out['couple_relative'] = {'couple_id': c, 'genotyped_row': r,
+                                  'phi_mother': at(Pm, c, r), 'phi_father': at(Pf, c, r)}
+        # couple_couple: c1 < c2 with any kinship between their parents
+        blocks = {'phi_mm': Phi[pm][:, pm], 'phi_mf': Phi[pm][:, pf],
+                  'phi_fm': Phi[pf][:, pm], 'phi_ff': Phi[pf][:, pf]}
+        nz = None
+        for B in blocks.values():
+            nz = (B != 0) if nz is None else nz + (B != 0)
+        nz = nz.tocoo() if C else None
+        if C:
+            keep = nz.row < nz.col
+            c1, c2 = nz.row[keep].astype(np.int64), nz.col[keep].astype(np.int64)
+            o = np.lexsort((c2, c1))
+            c1, c2 = c1[o], c2[o]
+        else:
+            c1 = c2 = np.zeros(0, dtype=np.int64)
+        cc = {'couple_id1': c1, 'couple_id2': c2}
+        for name, B in blocks.items():
+            cc[name] = at(B, c1, c2)
+        out['couple_couple'] = cc
+        # kinship_expected among rows: the diagonal and the nonzero pairs above it
+        K = Phi[pr][:, pr].tocoo()
+        keep = K.row < K.col
+        r1 = np.concatenate([np.arange(n), K.row[keep].astype(np.int64)])
+        r2 = np.concatenate([np.arange(n), K.col[keep].astype(np.int64)])
+        o = np.lexsort((r2, r1))
+        r1, r2 = r1[o], r2[o]
+        out['kinship_expected'] = {'row1': r1, 'row2': r2, 'phi': at(Phi[pr][:, pr], r1, r2)}
     if not validate:
         return out
     return {name: schema.validate_table(name, t) for name, t in out.items()}
@@ -350,10 +399,29 @@ class PedImputeResult(Result):
         if self.pedigree_weights is not None:
             if self.pedigrees is None:
                 raise schema.SchemaError('pedigree_weights without pedigrees')
-            a = set(zip(self.pedigrees['block'].tolist(), self.pedigrees['pedigree'].tolist()))
-            b = set(zip(self.pedigree_weights['block'].tolist(),
-                        self.pedigree_weights['pedigree'].tolist()))
-            if a != b:
+            pb, pp = self.pedigrees['block'], self.pedigrees['pedigree']
+            wb, wp = self.pedigree_weights['block'], self.pedigree_weights['pedigree']
+            if pb.size:
+                po = np.lexsort((pp, pb))
+                psb, psp = pb[po], pp[po]
+                pm = np.empty(pb.size, dtype=np.bool_)
+                pm[0] = True
+                if pb.size > 1:
+                    pm[1:] = (psb[1:] != psb[:-1]) | (psp[1:] != psp[:-1])
+                ub_p, up_p = psb[pm], psp[pm]
+            else:
+                ub_p = up_p = np.zeros(0, dtype=np.int64)
+            if wb.size:
+                wo = np.lexsort((wp, wb))
+                wsb, wsp = wb[wo], wp[wo]
+                wm = np.empty(wb.size, dtype=np.bool_)
+                wm[0] = True
+                if wb.size > 1:
+                    wm[1:] = (wsb[1:] != wsb[:-1]) | (wsp[1:] != wsp[:-1])
+                ub_w, up_w = wsb[wm], wsp[wm]
+            else:
+                ub_w = up_w = np.zeros(0, dtype=np.int64)
+            if not (np.array_equal(ub_p, ub_w) and np.array_equal(up_p, up_w)):
                 raise schema.SchemaError('pedigrees and pedigree_weights list different pedigrees')
         # the pairs of each id pair account for all the mass
         p = self.pairs
@@ -405,9 +473,17 @@ class PedImputeResult(Result):
                 if b not in best or p > best[b][1]:
                     best[b] = (k, p)
         ped = self.pedigrees
-        keep = np.zeros(len(ped['iid']), dtype=bool)
-        for b, (k, _) in best.items():
-            keep |= (ped['block'] == b) & (ped['pedigree'] == k)
+        n = len(ped['iid'])
+        if not best or n == 0:
+            keep = np.zeros(n, dtype=bool)
+        else:
+            b_keys = np.array(sorted(best), dtype=np.int64)
+            k_vals = np.array([best[int(b)][0] for b in b_keys], dtype=np.int64)
+            pb = ped['block']
+            pos = np.searchsorted(b_keys, pb)
+            in_range = pos < b_keys.size
+            idx = np.minimum(pos, b_keys.size - 1)
+            keep = in_range & (b_keys[idx] == pb) & (ped['pedigree'] == k_vals[idx])
         out = {c: v[keep] for c, v in ped.items()}
         out['pedigree'] = np.zeros(int(keep.sum()), dtype=np.int64)
         return schema.validate_table('pedigrees', out)

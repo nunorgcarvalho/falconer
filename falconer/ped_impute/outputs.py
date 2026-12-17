@@ -129,7 +129,7 @@ def _sum_by_key(keys, *values):
     return (u,) + tuple(np.bincount(inv, weights=v, minlength=u.size) for v in values)
 
 
-def average_moments(P0, hyps, row_person, *, iids=None, block=0, pedigrees=False):
+def average_moments(P0, hyps, row_person, *, iids=None, block=0, pedigrees=False, validate=True):
     r"""The five second-moment tables of design section 7.1 for one block, averaged over its
     pedigrees (module notes).
 
@@ -188,7 +188,7 @@ def average_moments(P0, hyps, row_person, *, iids=None, block=0, pedigrees=False
         if pedigrees:
             if iids is None:
                 raise ValueError('pedigrees needs iids')
-            tab = Q.pedigree_table(iids, block=block, pedigree=k)
+            tab = Q.pedigree_table(iids, block=block, pedigree=k, validate=validate)
             peds.append(tab)
             for name, sampled in zip(tab['iid'].tolist(), tab['sampled'].tolist()):
                 if not sampled:
@@ -223,14 +223,17 @@ def average_moments(P0, hyps, row_person, *, iids=None, block=0, pedigrees=False
 MIN_BLENDED_PHI = 1e-6
 
 
-def blend_kinship(ke, res, P3, eps, n):
+def blend_kinship(ke, res, P3, eps, n, *, validate=True, eps_unlisted=None):
     r"""The layer-1 blend of the table `kinship_expected` (module notes).
 
     ke    the pedigree-averaged table (row1 <= row2, `phi`)
     res   `pairs.PairResult`; its classes' outbred kinships and layer-1 posterior
     P3    (m, K) the layer-3 pair marginals (`Layer3.post`), the same pairs and classes
-    eps   the weight of layer 1 in [0, 1] (the pair marginals' `pairwise_weight`)
+    eps   the weight of layer 1 in [0, 1], either a scalar float or a (m,) per-listed-row
+          array (source-stratified calibration, PED-A2)
     n     number of rows
+    eps_unlisted  weight for entries in `ke` that have no layer-1 row (only needed when
+          `eps` is a per-row array; default 0.0)
 
     Returns a table with `phi` = (1 - eps) phi_layer3 + eps phi_pairwise and the pure values
     in `phi_layer3` and `phi_pairwise`.  The layer-1 kinship of a listed pair is
@@ -238,9 +241,20 @@ def blend_kinship(ke, res, P3, eps, n):
     table that layer 1 does not list keep $(1-\varepsilon)\phi_{\rm layer 3}$, and the diagonal
     is the pedigree value in all three columns (founders are unrelated; no consanguinity).
     With `eps` 0 `phi` equals `phi_layer3` exactly."""
-    eps = float(eps)
-    if not 0.0 <= eps <= 1.0:
-        raise ValueError('the pairwise weight must be in [0, 1]')
+    scalar_eps = np.ndim(eps) == 0
+    if scalar_eps:
+        eps_val = float(eps)
+        if not 0.0 <= eps_val <= 1.0:
+            raise ValueError('the pairwise weight must be in [0, 1]')
+    else:
+        eps_row = np.asarray(eps, float)
+        if eps_row.ndim != 1 or eps_row.shape[0] != res.post.shape[0]:
+            raise ValueError('per-row pairwise weights must have shape (%d,)' % res.post.shape[0])
+        if (eps_row < 0.0).any() or (eps_row > 1.0).any():
+            raise ValueError('the pairwise weight must be in [0, 1]')
+        eps_u = 0.0 if eps_unlisted is None else float(eps_unlisted)
+        if not 0.0 <= eps_u <= 1.0:
+            raise ValueError('eps_unlisted must be in [0, 1]')
     d = res.data
     kc = np.nan_to_num(T.kinship_array(res.codes), nan=0.0)
     phi1 = np.asarray(res.post, float) @ kc
@@ -257,13 +271,19 @@ def blend_kinship(ke, res, P3, eps, n):
     ph1[inv[k_old.size:]] = phi1
     diag = (allk // n) == (allk % n)
     ph1[diag] = ph3[diag]
-    phi = (1.0 - eps) * ph3 + eps * ph1
-    sel = diag | (np.abs(phi) >= MIN_BLENDED_PHI) | (ph3 != 0)
-    if eps == 0.0:
-        sel = diag | (ph3 != 0)
+    if scalar_eps:
+        phi = (1.0 - eps_val) * ph3 + eps_val * ph1
+        sel = diag | (ph3 != 0) if eps_val == 0.0 else (
+            diag | (np.abs(phi) >= MIN_BLENDED_PHI) | (ph3 != 0))
+    else:
+        eps_all = np.full(allk.size, eps_u, dtype=float)
+        eps_all[inv[k_old.size:]] = eps_row[keep]
+        eps_all[diag] = 0.0
+        phi = (1.0 - eps_all) * ph3 + eps_all * ph1
+        sel = diag | (np.abs(phi) >= MIN_BLENDED_PHI) | (ph3 != 0)
     out = {'row1': allk[sel] // n, 'row2': allk[sel] % n, 'phi': phi[sel],
            'phi_layer3': ph3[sel], 'phi_pairwise': ph1[sel]}
-    return S.validate_table('kinship_expected', out)
+    return S.validate_table('kinship_expected', out) if validate else out
 
 
 # ---- the whole cohort -------------------------------------------------------------------------
@@ -305,11 +325,12 @@ def _block_pedigree_rows(L2, rows, reps, tabs, iids):
             add['mother'].append(tab['mother'][i])
             add['sex'].append(tab['sex'][i])
         k = len(extra)
-        t = {c: np.concatenate([tab[c], np.full(k, tab[c][0])]) for c in ('block', 'pedigree')}
+        t = {c: np.concatenate([tab[c], np.full(k, tab[c][0], dtype=_I64)])
+             for c in ('block', 'pedigree')}
         for c in add:
             t[c] = np.concatenate([tab[c], _pad_names(add[c])])
         t['sampled'] = np.concatenate([tab['sampled'], np.ones(k, dtype=bool)])
-        out.append(S.validate_table('pedigrees', t))
+        out.append(t)
     return out
 
 
@@ -328,12 +349,13 @@ _SORT = {'couples': ('couple_id',), 'proband_couple': ('row',),
          'couple_couple': ('couple_id1', 'couple_id2'), 'kinship_expected': ('row1', 'row2')}
 
 
-def _sorted_tables(parts):
+def _sorted_tables(parts, *, validate=True):
     out = {}
     for name in _MOMENT_NAMES:
         t = _concat(parts[name], _COLS[name])
         o = np.lexsort(tuple(t[c] for c in reversed(_SORT[name])))
-        out[name] = S.validate_table(name, {c: v[o] for c, v in t.items()})
+        tab = {c: v[o] for c, v in t.items()}
+        out[name] = S.validate_table(name, tab) if validate else tab
     return out
 
 
@@ -492,7 +514,8 @@ def _joint_pedigrees(weights, cap):
 
 
 def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pairwise_weight=None,
-             density=True, max_joint_pedigrees=MAX_JOINT_PEDIGREES, mates=None):
+             pairwise_weight_block=None, pairwise_weight_window=None, stratified=False,
+             temperature=1.0, density=True, max_joint_pedigrees=MAX_JOINT_PEDIGREES, mates=None):
     r"""The `PedImputeResult` of layers 1 to 3 (module notes).
 
     res          pairs.PairResult
@@ -519,9 +542,25 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
     (keyed by piece; the default layer 3 of `multiway.infer_pedigrees`).  Needs the kept
     pedigrees' partitions (a `Hypothesis.partition` that was not dropped).
     """
-    from .search import Layer3, DEFAULT_PAIRWISE_WEIGHT
-    pairwise_weight = (DEFAULT_PAIRWISE_WEIGHT if pairwise_weight is None
-                       else float(pairwise_weight))
+    from .search import (Layer3, DEFAULT_PAIRWISE_WEIGHT, DEFAULT_PAIRWISE_WEIGHT_BLOCK,
+                         DEFAULT_PAIRWISE_WEIGHT_WINDOW)
+    use_stratified = bool(stratified or pairwise_weight_block is not None
+                          or pairwise_weight_window is not None)
+    if use_stratified:
+        eps_block = (DEFAULT_PAIRWISE_WEIGHT_BLOCK if pairwise_weight_block is None
+                     else float(pairwise_weight_block))
+        eps_window = (DEFAULT_PAIRWISE_WEIGHT_WINDOW if pairwise_weight_window is None
+                      else float(pairwise_weight_window))
+        if not (0.0 <= eps_block <= 1.0 and 0.0 <= eps_window <= 1.0):
+            raise ValueError('the pairwise weight must be in [0, 1]')
+    else:
+        pairwise_weight = (DEFAULT_PAIRWISE_WEIGHT if pairwise_weight is None
+                           else float(pairwise_weight))
+        if not 0.0 <= pairwise_weight <= 1.0:
+            raise ValueError('the pairwise weight must be in [0, 1]')
+    temperature = float(temperature)
+    if temperature <= 0.0:
+        raise ValueError('temperature must be positive')
     n = L2.n
     if individuals is not None:
         iids = np.asarray(individuals['iid']).astype(str)
@@ -578,7 +617,7 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
             row_person = np.array([loc[int(rep[r])] for r in rows], dtype=_I64)
             hyps = [(h[0], h[1]) for h in g.hyps]
             av = average_moments(g.P0, hyps, row_person, iids=iids[g.reps], block=b,
-                                 pedigrees=True)
+                                 pedigrees=True, validate=False)
             t = av['tables']
             t['couples']['couple_id'] = t['couples']['couple_id'] + offset
             t['proband_couple'] = {'row': rows[t['proband_couple']['row']],
@@ -637,24 +676,29 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
         for name in t:
             parts[name].append(t[name])
         offset += no_block.size
-    moments = _sorted_tables(parts)
-    moments['kinship_expected'] = blend_kinship(moments['kinship_expected'], res, L3.post,
-                                                pairwise_weight, n)
-    pedigrees = (S.validate_table('pedigrees', _concat(ped_tabs, ped_tabs[0].keys()))
-                 if ped_tabs else None)
-    weights = (S.validate_table('pedigree_weights', {
+    moments = _sorted_tables(parts, validate=False)
+    if use_stratified:
+        pw_eff = L3.pairwise_weights(pairwise_weight_block=eps_block,
+                                     pairwise_weight_window=eps_window, stratified=True)
+        moments['kinship_expected'] = blend_kinship(moments['kinship_expected'], res, L3.post,
+                                                    pw_eff, n, validate=False,
+                                                    eps_unlisted=eps_block)
+    else:
+        moments['kinship_expected'] = blend_kinship(moments['kinship_expected'], res, L3.post,
+                                                    pairwise_weight, n, validate=False)
+    pedigrees = (_concat(ped_tabs, ped_tabs[0].keys()) if ped_tabs else None)
+    weights = ({
         'block': np.array([r[0] for r in w_rows], dtype=_I64),
         'pedigree': np.array([r[1] for r in w_rows], dtype=_I64),
         'log_score': np.array([r[2] for r in w_rows], dtype=float),
-        'p': np.array([r[3] for r in w_rows], dtype=float)}) if w_rows else None)
-    blocks = S.validate_table('blocks', {
+        'p': np.array([r[3] for r in w_rows], dtype=float)} if w_rows else None)
+    blocks = {
         'block': np.array(blk_rows['block'], dtype=_I64),
         'residual': np.array(blk_rows['residual'], dtype=float),
-        'approximate': np.array(blk_rows['approximate'], dtype=bool)})
+        'approximate': np.array(blk_rows['approximate'], dtype=bool)}
     for b in unsearched:
         c_flags[cpos[b]] = c_flags[cpos[b]] + ';unsearched'
-    comp = S.validate_table('components', dict(comp, n_pedigrees=c_npd, entropy=c_ent,
-                                               flags=c_flags.astype(str)))
+    comp = dict(comp, n_pedigrees=c_npd, entropy=c_ent, flags=c_flags.astype(str))
     latent = {'block': np.array([r[0] for r in latent_rows], dtype=_I64),
               'iid': _pad_names([r[1] for r in latent_rows]),
               'p': np.array([r[2] for r in latent_rows], dtype=float)}
@@ -663,8 +707,17 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
     p['moment_weights'] = ('kept pedigrees, normalized (the residual mass is not averaged '
                            'in); a block searched as pieces: the exact product of its pieces')
     p['max_joint_pedigrees'] = int(max_joint_pedigrees)
-    p['pairwise_weight'] = pairwise_weight
-    p['moment_pairwise_weight'] = pairwise_weight
+    if use_stratified:
+        p['calibration_mode'] = 'stratified'
+        p['pairwise_weight_block'] = eps_block
+        p['pairwise_weight_window'] = eps_window
+        p['pairwise_weight'] = eps_block
+        p['moment_pairwise_weight'] = {'block': eps_block, 'window': eps_window}
+    else:
+        p['pairwise_weight'] = pairwise_weight
+        p['moment_pairwise_weight'] = pairwise_weight
+    if temperature != 1.0:
+        p['calibration_temperature'] = temperature
     p['moment_tables_blended'] = ['kinship_expected']
     p['moment_tables_pedigree_only'] = ['couples', 'proband_couple', 'couple_relative',
                                         'couple_couple']
@@ -683,7 +736,13 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
     diag.update({'n_unsearched_blocks': len(unsearched), 'n_couples': int(offset),
                  'n_split_blocks': n_split, 'n_windowed_blocks': n_windowed,
                  'n_joint_truncated_blocks': n_truncated, 'joint_listed_mass_min': listed_min})
-    out = PedImputeResult(pairs=L3.pairs_table(min_p, pairwise_weight=pairwise_weight),
+    pairs_tab = (L3.pairs_table(min_p, pairwise_weight_block=eps_block,
+                                pairwise_weight_window=eps_window, stratified=True,
+                                temperature=temperature)
+                 if use_stratified
+                 else L3.pairs_table(min_p, pairwise_weight=pairwise_weight,
+                                     temperature=temperature))
+    out = PedImputeResult(pairs=pairs_tab,
                           skeleton=L2.skeleton_table(),
                           pedigrees=pedigrees, pedigree_weights=weights, blocks=blocks,
                           components=comp, iids=iids, sex=sex, params=p,

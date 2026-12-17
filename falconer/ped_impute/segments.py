@@ -357,7 +357,7 @@ class SegmentIndex:
         self._h1 = np.ascontiguousarray(h1[o], dtype=np.int8)
         self._h2 = np.ascontiguousarray(h2[o], dtype=np.int8)
         self.phased = bool(n and (self._h1 >= 0).all() and (self._h2 >= 0).all())
-        self._t = None if self.phased else np.ascontiguousarray(ty[o], dtype=np.int8)
+        self._t = np.ascontiguousarray(ty[o], dtype=np.int8)     # kept phased too (fam_impute reads it)
 
         # CSR pair offsets: _row_ptr[p].._row_ptr[p+1] slices _pair_col (sorted partner q > p),
         # and _starts[idx].._starts[idx+1] slices the segment arrays.
@@ -394,6 +394,19 @@ class SegmentIndex:
     @property
     def n(self):
         return self._n
+
+    @property
+    def _key(self):
+        """(n,) int64 pair key of each segment, a * n_ids + b (a < b): the sorted key of the
+        former layout, built on first use from the CSR offsets (read by `rdr_ibd_grm`)."""
+        k = self.__dict__.get('_key_cache')
+        if k is None:
+            n_ids = np.int64(self.ids.size)
+            pa = np.repeat(np.arange(self.ids.size, dtype=np.int64), np.diff(self._row_ptr))
+            pkey = pa * n_ids + self._pair_col.astype(np.int64)
+            k = np.repeat(pkey, np.diff(self._starts))
+            self.__dict__['_key_cache'] = k
+        return k
 
     def _slice(self, x, y):
         p = self._pos.get(x)

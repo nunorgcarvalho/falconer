@@ -37,6 +37,7 @@ Public names: SchemaError, Column, TableSpec, SPECS, SEX_*, sex converters, LATE
 OTHER, validate_table, empty_table, read_table, write_table, canonical_pair, check_ids,
 EvidenceProfile, PedInput.
 """
+import csv
 import gzip
 import json
 import math
@@ -44,6 +45,7 @@ import os
 from dataclasses import dataclass, field, asdict
 
 import numpy as np
+import pandas as pd
 
 from . import types as _types
 
@@ -127,13 +129,21 @@ def sex_from_ukb(codes):
 def check_ids(ids, what='id', strict_ids=False):
     """Raise SchemaError if an id is empty, begins with '-' or '~' (or, when strict_ids,
     contains '_')."""
-    for i in np.asarray(ids).astype(str):
+    a = np.asarray(ids)
+    if a.size == 0:
+        return
+    if a.dtype.kind != 'U':
+        a = a.astype(str)
+    bad = (a == '') | np.char.startswith(a, '-') | np.char.startswith(a, LATENT_PREFIX)
+    if strict_ids:
+        bad |= np.char.find(a, '_') >= 0
+    if bad.any():
+        i = str(a[int(np.flatnonzero(bad)[0])])
         if i == '':
             raise SchemaError('%s: empty id' % what)
         if i[0] in '-' + LATENT_PREFIX:
             raise SchemaError("%s: an id cannot begin with %r (%r)" % (what, i[0], i))
-        if strict_ids and '_' in i:
-            raise SchemaError("%s: '_' in id %r (strict_ids)" % (what, i))
+        raise SchemaError("%s: '_' in id %r (strict_ids)" % (what, i))
 
 
 def canonical_pair(id1, id2):
@@ -490,17 +500,40 @@ def _check_content(name, t, strict_ids):
 
 
 def _check_pedigrees(t):
-    key = t['block'].astype(str).astype(object) + '/' + t['pedigree'].astype(str).astype(object)
-    for k in np.unique(key.astype(str)):
-        m = key == k
-        ids = set(t['iid'][m].tolist())
-        for who in ('father', 'mother'):
-            for p, i in zip(t[who][m], t['iid'][m]):
-                if p != '' and p not in ids:
-                    raise SchemaError('pedigrees: %s %r of %r is not in pedigree %s' % (who, p, i, k))
-                if p == i:
-                    raise SchemaError('pedigrees: %r is their own %s' % (i, who))
-    if (np.char.startswith(t['iid'], LATENT_PREFIX) & t['sampled']).any():
+    blk = t['block']
+    ped = t['pedigree']
+    iid = t['iid']
+    fa = t['father']
+    mo = t['mother']
+    n = blk.size
+    if n:
+        order = np.lexsort((ped, blk))
+        sb = blk[order]
+        sp = ped[order]
+        starts = np.empty(n, dtype=np.bool_)
+        starts[0] = True
+        if n > 1:
+            starts[1:] = (sb[1:] != sb[:-1]) | (sp[1:] != sp[:-1])
+        cuts = np.flatnonzero(starts)
+        si = iid[order].tolist()
+        sf = fa[order].tolist()
+        sm = mo[order].tolist()
+        sbl = sb[cuts].tolist()
+        spl = sp[cuts].tolist()
+        ends = cuts[1:].tolist() + [n]
+        for g in range(cuts.size):
+            lo, hi = int(cuts[g]), ends[g]
+            ids = set(si[lo:hi])
+            for who, par in (('father', sf), ('mother', sm)):
+                for idx in range(lo, hi):
+                    p = par[idx]
+                    i = si[idx]
+                    if p != '' and p not in ids:
+                        raise SchemaError('pedigrees: %s %r of %r is not in pedigree %d/%d'
+                                          % (who, p, i, sbl[g], spl[g]))
+                    if p == i:
+                        raise SchemaError('pedigrees: %r is their own %s' % (i, who))
+    if n and (np.char.startswith(iid, LATENT_PREFIX) & t['sampled']).any():
         raise SchemaError("pedigrees: a sampled person's id begins with %r" % LATENT_PREFIX)
 
 
@@ -534,9 +567,18 @@ def validate_table(name, table, *, extra='keep', strict_ids=False):
         raise SchemaError('%s: columns have different lengths' % name)
     _check_content(name, out, strict_ids)
     if spec.unique and spec.key and all(k in out for k in spec.key) and len(next(iter(out.values()))):
-        seen = set(zip(*[out[k].tolist() for k in spec.key]))
-        if len(seen) != len(out[spec.key[0]]):
-            raise SchemaError('%s: duplicate rows for key %s' % (name, spec.key))
+        n_rows = len(out[spec.key[0]])
+        if n_rows > 1:
+            cols = [out[k] for k in spec.key]
+            order = np.argsort(cols[0]) if len(cols) == 1 else np.lexsort(tuple(reversed(cols)))
+            dup = np.ones(n_rows - 1, dtype=np.bool_)
+            for c in cols:
+                sc = c[order]
+                dup &= (sc[1:] == sc[:-1])
+                if not dup.any():
+                    break
+            if dup.any():
+                raise SchemaError('%s: duplicate rows for key %s' % (name, spec.key))
     return out
 
 
@@ -599,26 +641,50 @@ def _parse(col, vals, name):
     return np.array(vals, dtype=str)
 
 
+_BOOL_MAP = {'True': True, 'true': True, '1': True,
+             'False': False, 'false': False, '0': False}
+
+
+def _parse_series(col, s, name):
+    try:
+        if len(s) == 0:
+            return np.zeros(0, dtype=_NP[col.kind])
+        if col.kind == 'float':
+            return s.replace({'NA': 'nan', 'NaN': 'nan', '': 'nan'}).astype(np.float64).to_numpy()
+        if col.kind == 'int':
+            if col.name in _INT_NA:
+                return s.replace({'NA': '-1', '': '-1'}).astype(np.int64).to_numpy()
+            return s.astype(np.int64).to_numpy()
+        if col.kind == 'bool':
+            mapped = s.map(_BOOL_MAP)
+            if mapped.isna().any():
+                bad = s[mapped.isna()].iloc[0]
+                raise KeyError(bad)
+            return mapped.to_numpy(dtype=np.bool_)
+    except (ValueError, KeyError, TypeError) as e:
+        raise SchemaError('%s.%s: cannot read a value (%s)' % (name, col.name, e))
+    return s.to_numpy(dtype=str)
+
+
 def read_table(name, path, *, extra='keep', strict_ids=False):
     """Read a tab-separated file written by `write_table` (or by hand: same header, 'NA' or an
     empty field for a missing number) and validate it.  Columns not in the spec are read as
     strings."""
     spec = _spec(name)
-    with _open(path, 'r') as f:
-        lines = f.read().split('\n')
-    if lines and lines[-1] == '':
-        lines.pop()
-    if not lines:
+    try:
+        df = pd.read_csv(path, sep='\t', dtype=str, keep_default_na=False, na_filter=False,
+                         quoting=csv.QUOTE_NONE, engine='c')
+    except pd.errors.EmptyDataError:
         raise SchemaError('%s: empty file %s' % (name, path))
-    head = lines[0].split('\t')
-    rows = [ln.split('\t') for ln in lines[1:]]
-    for r in rows:
-        if len(r) != len(head):
-            raise SchemaError('%s: a row has %d fields, the header %d' % (name, len(r), len(head)))
+    except pd.errors.ParserError as e:
+        raise SchemaError('%s: %s' % (name, e))
+    if df.isna().any().any():
+        raise SchemaError('%s: a row has fewer fields than the header (%d)' % (name, len(df.columns)))
     t = {}
-    for j, h in enumerate(head):
-        vals = [r[j] for r in rows]
-        t[h] = _parse(spec.column(h), vals, name) if h in spec.names else np.array(vals, dtype=str)
+    spec_names = set(spec.names)
+    for h in df.columns:
+        s = df[h]
+        t[h] = _parse_series(spec.column(h), s, name) if h in spec_names else s.to_numpy(dtype=str)
     return validate_table(name, t, extra=extra, strict_ids=strict_ids)
 
 

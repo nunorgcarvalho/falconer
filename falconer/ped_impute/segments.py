@@ -41,16 +41,83 @@ proper one.
 Public names: SegmentIndex, PairSegments, union, intersect, subtract, length, summarize_pairs,
 randomize_phase, HapScores, hap_scores, CRUDE_ADAPTER.
 """
-from collections import namedtuple
+from collections import OrderedDict, namedtuple
+import ctypes
 from dataclasses import dataclass
+import os
 
 import numpy as np
+
+from .. import build as _build
 
 __all__ = ['SegmentIndex', 'PairSegments', 'union', 'intersect', 'subtract', 'length',
            'summarize_pairs', 'randomize_phase', 'HapScores', 'hap_scores', 'CRUDE_ADAPTER']
 
 #: The crude adapter for real calls (module notes): `summarize_pairs(..., **CRUDE_ADAPTER)`.
 CRUDE_ADAPTER = {'merge_gap_cm': 5.0, 'genome_scale': 0.95}
+MAX_COV_CACHE = 8192        # LRU bound on SegmentIndex._cov
+
+# ---- C kernel binding (_ped_segments.c) --------------------------------------------------------
+
+_SEG_LIB = None
+_SEG_TRIED = False
+
+
+def _bind_seg_lib(lib):
+    c_i32 = ctypes.c_int32
+    c_i64 = ctypes.c_int64
+    c_d = ctypes.c_double
+    c_vp = ctypes.c_void_p
+
+    lib.ped_seg_find_pair.argtypes = [
+        c_vp, c_vp, c_vp, c_i32, c_i32, ctypes.POINTER(c_i64), ctypes.POINTER(c_i64),
+    ]
+    lib.ped_seg_find_pair.restype = ctypes.c_int
+
+    lib.ped_interval_is_sorted.argtypes = [c_i64, c_vp, c_vp]
+    lib.ped_interval_is_sorted.restype = ctypes.c_int
+
+    lib.ped_interval_union_sorted.argtypes = [c_i64, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp]
+    lib.ped_interval_union_sorted.restype = c_i64
+
+    lib.ped_interval_intersect.argtypes = [
+        c_i64, c_vp, c_vp, c_vp, c_i64, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+    ]
+    lib.ped_interval_intersect.restype = c_i64
+
+    lib.ped_interval_subtract.argtypes = [
+        c_i64, c_vp, c_vp, c_vp, c_i64, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+    ]
+    lib.ped_interval_subtract.restype = c_i64
+
+    lib.ped_phased_ibd2.argtypes = [
+        c_i64, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+    ]
+    lib.ped_phased_ibd2.restype = c_i64
+
+    lib.ped_summarize_pairs.argtypes = [
+        c_i64, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_i32, c_d, c_d, c_i32, c_vp, c_vp, c_vp,
+    ]
+    lib.ped_summarize_pairs.restype = None
+
+    lib.ped_hmm_forward.argtypes = [
+        c_i64, c_i64, c_vp, c_vp, c_vp, c_vp,
+        c_d, c_d, c_d, c_d, c_d, c_vp,
+    ]
+    lib.ped_hmm_forward.restype = ctypes.c_int
+
+
+def _seg_lib():
+    global _SEG_LIB, _SEG_TRIED
+    if not _SEG_TRIED:
+        _SEG_TRIED = True
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_ped_segments.c')
+        lib = _build.load(src)
+        if lib is not None:
+            _bind_seg_lib(lib)
+        _SEG_LIB = lib
+    return _SEG_LIB
 
 
 # ---- interval sets -----------------------------------------------------------------------------
@@ -62,11 +129,27 @@ def _empty():
 def union(chrom, start, end):
     """The union of intervals as sorted disjoint intervals `(chrom, start, end)` (touching
     intervals are merged)."""
-    chrom = np.asarray(chrom, np.int64)
-    start = np.asarray(start, float)
-    end = np.asarray(end, float)
-    if chrom.size == 0:
+    chrom = np.ascontiguousarray(chrom, dtype=np.int64)
+    start = np.ascontiguousarray(start, dtype=np.float64)
+    end = np.ascontiguousarray(end, dtype=np.float64)
+    n = int(chrom.size)
+    if n == 0:
         return _empty()
+    lib = _seg_lib()
+    if lib is not None:
+        if not lib.ped_interval_is_sorted(n, chrom.ctypes.data, start.ctypes.data):
+            o = np.lexsort((start, chrom))
+            chrom = np.ascontiguousarray(chrom[o])
+            start = np.ascontiguousarray(start[o])
+            end = np.ascontiguousarray(end[o])
+        oc = np.empty(n, dtype=np.int64)
+        os_ = np.empty(n, dtype=np.float64)
+        oe = np.empty(n, dtype=np.float64)
+        m = int(lib.ped_interval_union_sorted(
+            n, chrom.ctypes.data, start.ctypes.data, end.ctypes.data,
+            oc.ctypes.data, os_.ctypes.data, oe.ctypes.data,
+        ))
+        return (oc[:m], os_[:m], oe[:m])
     o = np.lexsort((start, chrom))
     c, s, e = chrom[o], start[o], end[o]
     # running maximum of the end within each chromosome
@@ -92,9 +175,30 @@ def intersect(a, b):
     """The intersection of two sets of disjoint sorted intervals, as such a set."""
     ca, sa, ea = a
     cb, sb, eb = b
+    na, nb = int(ca.size), int(cb.size)
+    if na == 0 or nb == 0:
+        return _empty()
+    lib = _seg_lib()
+    if lib is not None:
+        ca = np.ascontiguousarray(ca, dtype=np.int64)
+        sa = np.ascontiguousarray(sa, dtype=np.float64)
+        ea = np.ascontiguousarray(ea, dtype=np.float64)
+        cb = np.ascontiguousarray(cb, dtype=np.int64)
+        sb = np.ascontiguousarray(sb, dtype=np.float64)
+        eb = np.ascontiguousarray(eb, dtype=np.float64)
+        cap = na + nb
+        oc = np.empty(cap, dtype=np.int64)
+        os_ = np.empty(cap, dtype=np.float64)
+        oe = np.empty(cap, dtype=np.float64)
+        m = int(lib.ped_interval_intersect(
+            na, ca.ctypes.data, sa.ctypes.data, ea.ctypes.data,
+            nb, cb.ctypes.data, sb.ctypes.data, eb.ctypes.data,
+            oc.ctypes.data, os_.ctypes.data, oe.ctypes.data,
+        ))
+        return _empty() if m == 0 else (oc[:m], os_[:m], oe[:m])
     i = j = 0
     out_c, out_s, out_e = [], [], []
-    while i < ca.size and j < cb.size:
+    while i < na and j < nb:
         if ca[i] < cb[j] or (ca[i] == cb[j] and ea[i] <= sb[j]):
             i += 1
             continue
@@ -115,15 +219,41 @@ def intersect(a, b):
 
 def subtract(a, b):
     """Interval set a minus interval set b (both sorted and disjoint), as such a set."""
+    ca, sa, ea = a
+    cb, sb, eb = b
+    na, nb = int(ca.size), int(cb.size)
+    if na == 0:
+        return _empty()
+    if nb == 0:
+        return (np.array(ca, dtype=np.int64, copy=True),
+                np.array(sa, dtype=np.float64, copy=True),
+                np.array(ea, dtype=np.float64, copy=True))
+    lib = _seg_lib()
+    if lib is not None:
+        ca = np.ascontiguousarray(ca, dtype=np.int64)
+        sa = np.ascontiguousarray(sa, dtype=np.float64)
+        ea = np.ascontiguousarray(ea, dtype=np.float64)
+        cb = np.ascontiguousarray(cb, dtype=np.int64)
+        sb = np.ascontiguousarray(sb, dtype=np.float64)
+        eb = np.ascontiguousarray(eb, dtype=np.float64)
+        cap = na + nb
+        oc = np.empty(cap, dtype=np.int64)
+        os_ = np.empty(cap, dtype=np.float64)
+        oe = np.empty(cap, dtype=np.float64)
+        m = int(lib.ped_interval_subtract(
+            na, ca.ctypes.data, sa.ctypes.data, ea.ctypes.data,
+            nb, cb.ctypes.data, sb.ctypes.data, eb.ctypes.data,
+            oc.ctypes.data, os_.ctypes.data, oe.ctypes.data,
+        ))
+        return _empty() if m == 0 else (oc[:m], os_[:m], oe[:m])
     out_c, out_s, out_e = [], [], []
     j = 0
-    cb, sb, eb = b
-    for c, s0, e0 in zip(*a):
+    for c, s0, e0 in zip(ca, sa, ea):
         cur = s0
-        while j < cb.size and (cb[j] < c or (cb[j] == c and eb[j] <= cur)):
+        while j < nb and (cb[j] < c or (cb[j] == c and eb[j] <= cur)):
             j += 1
         k = j
-        while k < cb.size and cb[k] == c and sb[k] < e0:
+        while k < nb and cb[k] == c and sb[k] < e0:
             if sb[k] > cur:
                 out_c.append(c), out_s.append(cur), out_e.append(sb[k])
             cur = max(cur, eb[k])
@@ -157,22 +287,25 @@ class PairSegments:
         return self.end - self.start
 
 
-_NONE = PairSegments(np.zeros(0, np.int64), np.zeros(0), np.zeros(0), np.zeros(0, np.int64),
-                     np.zeros(0, np.int64))
+_NONE = PairSegments(np.zeros(0, np.int8), np.zeros(0, np.float64), np.zeros(0, np.float64),
+                     np.zeros(0, np.int8), np.zeros(0, np.int8))
 
 
 class SegmentIndex:
     """IBD segments indexed by unordered pair of people (module notes).
 
-    table    a `segments` table (dict of arrays: id1, hap1, id2, hap2, chrom, start_cm,
-             end_cm; schema section 6.1), or a `PedInput` with one
-    min_cm   keep segments of at least this length (default: all)
+    table      a `segments` table (dict of arrays: id1, hap1, id2, hap2, chrom, start_cm,
+               end_cm; schema section 6.1), or a `PedInput` with one
+    min_cm     keep segments of at least this length (default: all)
+    cm_dtype   float dtype for start_cm/end_cm (default float64 for exact <1e-9 cM precision;
+               pass np.float32 to halve cM storage when 1e-5 cM rounding is acceptable)
+    cov_cache  maximum entries in the per-pair coverage LRU cache (default MAX_COV_CACHE)
 
     Attributes: `ids` (sorted person ids with a segment), `chroms` (chromosome names; codes
     index this array), `phased` (every segment has both haplotype indices), `n` (segments).
     """
 
-    def __init__(self, table, *, min_cm=None):
+    def __init__(self, table, *, min_cm=None, cm_dtype=np.float64, cov_cache=MAX_COV_CACHE):
         if hasattr(table, 'segments'):
             table = table.segments
         if table is None:
@@ -186,18 +319,20 @@ class SegmentIndex:
         integer_ids = id1.dtype == id2.dtype and id1.dtype.kind in 'iu'
         if not integer_ids:
             id1, id2 = id1.astype(str, copy=False), id2.astype(str, copy=False)
-        s = np.asarray(table['start_cm'], float)
-        e = np.asarray(table['end_cm'], float)
+        s = np.asarray(table['start_cm'], np.float64)
+        e = np.asarray(table['end_cm'], np.float64)
         n = id1.size
-        h1 = np.asarray(table['hap1'], np.int64) if 'hap1' in table else np.full(n, -1)
-        h2 = np.asarray(table['hap2'], np.int64) if 'hap2' in table else np.full(n, -1)
-        ty = np.asarray(table['ibd_type'], np.int64) if 'ibd_type' in table else np.ones(n, np.int64)
+        h1 = np.asarray(table['hap1'], np.int8) if 'hap1' in table else np.full(n, -1, np.int8)
+        h2 = np.asarray(table['hap2'], np.int8) if 'hap2' in table else np.full(n, -1, np.int8)
+        ty = np.asarray(table['ibd_type'], np.int8) if 'ibd_type' in table else np.ones(n, np.int8)
         keep = np.ones(n, bool) if min_cm is None else (e - s) >= float(min_cm)
         keep &= id1 != id2
         id1, id2, s, e, h1, h2, ty = (x[keep] for x in (id1, id2, s, e, h1, h2, ty))
         self.chroms, ch = np.unique(np.asarray(table['chrom']).astype(str, copy=False)[keep],
                                     return_inverse=True)
-        ch = ch.ravel().astype(np.int64)
+        n_ch = self.chroms.size
+        c_dtype = np.int8 if n_ch <= 127 else (np.int16 if n_ch <= 32767 else np.int32)
+        ch = ch.ravel().astype(c_dtype)
         self.ids, inv = np.unique(np.r_[id1, id2], return_inverse=True)
         if integer_ids:
             labels = self.ids.astype(str)
@@ -206,31 +341,85 @@ class SegmentIndex:
             rank = np.empty_like(order)
             rank[order] = np.arange(order.size)
             inv = rank[inv]
+        n_ids = int(self.ids.size)
         a, b = inv[:id1.size], inv[id1.size:]
         sw = a > b
         a, b = np.where(sw, b, a), np.where(sw, a, b)
         h1, h2 = np.where(sw, h2, h1), np.where(sw, h1, h2)
-        key = a * np.int64(self.ids.size) + b
+        key = a * np.int64(n_ids) + b
         o = np.lexsort((s, ch, key))
-        self._key = key[o]
-        self._c, self._s, self._e, self._h1, self._h2 = ch[o], s[o], e[o], h1[o], h2[o]
-        self._t = ty[o]
-        self._pos = {x: q for q, x in enumerate(self.ids.tolist())}
+        N = int(o.size)
+        self._n = N
+        cm_dt = np.dtype(cm_dtype)
+        self._c = np.ascontiguousarray(ch[o], dtype=c_dtype)
+        self._s = np.ascontiguousarray(s[o], dtype=cm_dt)
+        self._e = np.ascontiguousarray(e[o], dtype=cm_dt)
+        self._h1 = np.ascontiguousarray(h1[o], dtype=np.int8)
+        self._h2 = np.ascontiguousarray(h2[o], dtype=np.int8)
         self.phased = bool(n and (self._h1 >= 0).all() and (self._h2 >= 0).all())
-        self._cov = {}
+        self._t = None if self.phased else np.ascontiguousarray(ty[o], dtype=np.int8)
+
+        # CSR pair offsets: _row_ptr[p].._row_ptr[p+1] slices _pair_col (sorted partner q > p),
+        # and _starts[idx].._starts[idx+1] slices the segment arrays.
+        if N:
+            key_s = key[o]
+            change = np.empty(N, dtype=bool)
+            change[0] = True
+            change[1:] = key_s[1:] != key_s[:-1]
+            first = np.flatnonzero(change)
+            pkeys = key_s[first]
+            starts = np.empty(first.size + 1, dtype=np.int64)
+            starts[:-1] = first
+            starts[-1] = N
+            pa = (pkeys // n_ids).astype(np.int32)
+            pb = (pkeys % n_ids).astype(np.int32)
+            row_ptr = np.zeros(n_ids + 1, dtype=np.int32)
+            np.cumsum(np.bincount(pa, minlength=n_ids), out=row_ptr[1:])
+        else:
+            starts = np.zeros(1, dtype=np.int64)
+            pb = np.zeros(0, dtype=np.int32)
+            row_ptr = np.zeros(n_ids + 1, dtype=np.int32)
+        self._row_ptr = np.ascontiguousarray(row_ptr, dtype=np.int32)
+        self._pair_col = np.ascontiguousarray(pb, dtype=np.int32)
+        self._starts = np.ascontiguousarray(starts, dtype=np.int64)
+        self._rp_ptr = self._row_ptr.ctypes.data
+        self._pc_ptr = self._pair_col.ctypes.data
+        self._st_ptr = self._starts.ctypes.data
+        self._lo_c = ctypes.c_int64(0)
+        self._hi_c = ctypes.c_int64(0)
+        self._pos = {x: q for q, x in enumerate(self.ids.tolist())}
+        self._cov = OrderedDict()
+        self._cov_max = int(cov_cache)
 
     @property
     def n(self):
-        return int(self._key.size)
+        return self._n
 
     def _slice(self, x, y):
-        p, q = self._pos.get(x), self._pos.get(y)
-        if p is None or q is None or p == q:
+        p = self._pos.get(x)
+        if p is None:
             return None
-        k = min(p, q) * np.int64(self.ids.size) + max(p, q)
-        lo = np.searchsorted(self._key, k, 'left')
-        hi = np.searchsorted(self._key, k, 'right')
-        return (lo, hi, p > q) if hi > lo else None
+        q = self._pos.get(y)
+        if q is None or p == q:
+            return None
+        sw = p > q
+        if sw:
+            p, q = q, p
+        lib = _seg_lib()
+        if lib is not None:
+            found = lib.ped_seg_find_pair(
+                self._rp_ptr, self._pc_ptr, self._st_ptr,
+                p, q, ctypes.byref(self._lo_c), ctypes.byref(self._hi_c),
+            )
+            return (self._lo_c.value, self._hi_c.value, sw) if found else None
+        r0 = int(self._row_ptr[p])
+        r1 = int(self._row_ptr[p + 1])
+        if r0 == r1:
+            return None
+        pos = r0 + int(np.searchsorted(self._pair_col[r0:r1], q))
+        if pos < r1 and int(self._pair_col[pos]) == q:
+            return (int(self._starts[pos]), int(self._starts[pos + 1]), sw)
+        return None
 
     def has(self, x, y):
         """Do x and y share any segment?"""
@@ -247,13 +436,18 @@ class SegmentIndex:
                             h2 if sw else h1, h1 if sw else h2)
 
     def coverage(self, x, y):
-        """Union of the pair's segments (both haplotypes) as disjoint intervals (cached)."""
+        """Union of the pair's segments (both haplotypes) as disjoint intervals (LRU cached)."""
         x, y = str(x), str(y)
         k = (x, y) if x < y else (y, x)
         iv = self._cov.get(k)
-        if iv is None:
-            p = self.pair(x, y)
-            iv = union(p.chrom, p.start, p.end)
+        if iv is not None:
+            self._cov.move_to_end(k)
+            return iv
+        p = self.pair(x, y)
+        iv = union(p.chrom, p.start, p.end)
+        if self._cov_max > 0:
+            if len(self._cov) >= self._cov_max:
+                self._cov.popitem(last=False)
             self._cov[k] = iv
         return iv
 
@@ -271,11 +465,49 @@ def summarize_pairs(table, genome_cm, *, merge_gap_cm=1.0, min_cm=None, profile=
     haplotypes of both people (phased), or where segments with `ibd_type` 2 lie (unphased).
     Returns a `pair_summary` table (dict of arrays, canonical pairs) with `profile` filled."""
     idx = SegmentIndex(table, min_cm=min_cm)
-    genome_cm = float(genome_cm) * float(genome_scale)
-    out = {'id1': [], 'id2': [], 'ibd1': [], 'ibd2': [], 'n_seg_merged': []}
-    keys, first = np.unique(idx._key, return_index=True)
-    ends = np.r_[first[1:], idx._key.size]
-    for k, lo, hi in zip(keys.tolist(), first.tolist(), ends.tolist()):
+    g_cm = float(genome_cm) * float(genome_scale)
+    n_pairs = int(idx._pair_col.size)
+    if n_pairs == 0:
+        return {
+            'id1': np.zeros(0, dtype=str), 'id2': np.zeros(0, dtype=str),
+            'ibd1': np.zeros(0, dtype=np.float64), 'ibd2': np.zeros(0, dtype=np.float64),
+            'n_seg_merged': np.zeros(0, dtype=np.int64),
+            'profile': np.zeros(0, dtype=str),
+        }
+    counts = np.diff(idx._row_ptr)
+    a_idx = np.repeat(np.arange(idx.ids.size, dtype=np.int32), counts)
+    b_idx = idx._pair_col
+    lib = _seg_lib()
+    if lib is not None:
+        ibd1 = np.empty(n_pairs, dtype=np.float64)
+        ibd2 = np.empty(n_pairs, dtype=np.float64)
+        nseg = np.empty(n_pairs, dtype=np.int64)
+        ch32 = np.ascontiguousarray(idx._c, dtype=np.int32)
+        s64 = np.ascontiguousarray(idx._s, dtype=np.float64)
+        e64 = np.ascontiguousarray(idx._e, dtype=np.float64)
+        lib.ped_summarize_pairs(
+            n_pairs, idx._starts.ctypes.data,
+            ch32.ctypes.data, s64.ctypes.data, e64.ctypes.data,
+            idx._h1.ctypes.data, idx._h2.ctypes.data,
+            idx._t.ctypes.data if idx._t is not None else None,
+            1 if idx.phased else 0, g_cm, float(merge_gap_cm),
+            1 if genome_scale != 1.0 else 0,
+            ibd1.ctypes.data, ibd2.ctypes.data, nseg.ctypes.data,
+        )
+        return {
+            'id1': idx.ids[a_idx].astype(str),
+            'id2': idx.ids[b_idx].astype(str),
+            'ibd1': ibd1,
+            'ibd2': ibd2,
+            'n_seg_merged': nseg,
+            'profile': np.full(n_pairs, profile),
+        }
+    ibd1 = np.empty(n_pairs, dtype=np.float64)
+    ibd2 = np.empty(n_pairs, dtype=np.float64)
+    nseg = np.empty(n_pairs, dtype=np.int64)
+    starts = idx._starts.tolist()
+    for p in range(n_pairs):
+        lo, hi = starts[p], starts[p + 1]
         c, s, e = idx._c[lo:hi], idx._s[lo:hi], idx._e[lo:hi]
         cov = union(c, s, e)
         if idx.phased:
@@ -284,7 +516,6 @@ def summarize_pairs(table, genome_cm, *, merge_gap_cm=1.0, min_cm=None, profile=
             m2 = idx._t[lo:hi] == 2
             iv2 = union(c[m2], s[m2], e[m2])
         l_all, l2 = length(cov), length(iv2)
-        # merged regions: gaps under merge_gap_cm joined
         cc, cs, ce = cov
         if cc.size:
             new = np.ones(cc.size, bool)
@@ -292,21 +523,20 @@ def summarize_pairs(table, genome_cm, *, merge_gap_cm=1.0, min_cm=None, profile=
             nm = int(new.sum())
         else:
             nm = 0
-        a, b = divmod(k, idx.ids.size)
-        out['id1'].append(idx.ids[a])
-        out['id2'].append(idx.ids[b])
-        out['ibd1'].append((l_all - l2) / genome_cm)
-        out['ibd2'].append(l2 / genome_cm)
-        out['n_seg_merged'].append(nm)
-    t = {k: np.array(v) for k, v in out.items()}
-    if genome_scale != 1.0 and t['ibd1'].size:     # the scaled genome can exceed 1: cap
-        t['ibd2'] = np.minimum(t['ibd2'].astype(float), 1.0)
-        t['ibd1'] = np.minimum(t['ibd1'].astype(float), 1.0 - t['ibd2'])
-    t['id1'] = t['id1'].astype(str)
-    t['id2'] = t['id2'].astype(str)
-    t['n_seg_merged'] = t['n_seg_merged'].astype(np.int64)
-    t['profile'] = np.full(t['id1'].size, profile)
-    return t
+        ibd1[p] = (l_all - l2) / g_cm
+        ibd2[p] = l2 / g_cm
+        nseg[p] = nm
+    if genome_scale != 1.0:
+        ibd2 = np.minimum(ibd2, 1.0)
+        ibd1 = np.minimum(ibd1, 1.0 - ibd2)
+    return {
+        'id1': idx.ids[a_idx].astype(str),
+        'id2': idx.ids[b_idx].astype(str),
+        'ibd1': ibd1,
+        'ibd2': ibd2,
+        'n_seg_merged': nseg,
+        'profile': np.full(n_pairs, profile),
+    }
 
 
 # ---- haplotype scores ----------------------------------------------------------------------------
@@ -319,17 +549,64 @@ sharing they are computed over."""
 
 def _ibd2(ps):
     """The IBD2 regions of a phased pair: where two haplotype segments overlap on different
-    haplotypes of both people (as `summarize_pairs`)."""
-    two = []
-    for p in range(ps.n):
-        for q in range(p + 1, ps.n):
-            if ps.chrom[q] != ps.chrom[p] or ps.start[q] >= ps.end[p]:
-                break
-            if ps.hap_x[p] != ps.hap_x[q] and ps.hap_y[p] != ps.hap_y[q]:
-                lo, hi = max(ps.start[p], ps.start[q]), min(ps.end[p], ps.end[q])
-                if hi > lo:
-                    two.append((ps.chrom[p], lo, hi))
-    return union(*map(np.array, zip(*two))) if two else _empty()
+    haplotypes of both people (as `summarize_pairs`), computed in O(n) via a 4-state sweep."""
+    n = ps.n
+    if n == 0:
+        return _empty()
+    lib = _seg_lib()
+    if lib is not None:
+        c = np.ascontiguousarray(ps.chrom, dtype=np.int64)
+        s = np.ascontiguousarray(ps.start, dtype=np.float64)
+        e = np.ascontiguousarray(ps.end, dtype=np.float64)
+        h1 = np.ascontiguousarray(ps.hap_x, dtype=np.int8)
+        h2 = np.ascontiguousarray(ps.hap_y, dtype=np.int8)
+        oc = np.empty(n, dtype=np.int64)
+        os_ = np.empty(n, dtype=np.float64)
+        oe = np.empty(n, dtype=np.float64)
+        m = int(lib.ped_phased_ibd2(
+            n, c.ctypes.data, s.ctypes.data, e.ctypes.data,
+            h1.ctypes.data, h2.ctypes.data,
+            oc.ctypes.data, os_.ctypes.data, oe.ctypes.data,
+        ))
+        return _empty() if m == 0 else (oc[:m], os_[:m], oe[:m])
+    out_c, out_s, out_e = [], [], []
+    ch_l = ps.chrom.tolist()
+    s_l = ps.start.tolist()
+    e_l = ps.end.tolist()
+    h1_l = ps.hap_x.tolist()
+    h2_l = ps.hap_y.tolist()
+    cur_c = None
+    max_end = [-float('inf')] * 4
+    d2_active = False
+    d2_c, d2_s, d2_e = 0, 0.0, 0.0
+    for i in range(n):
+        c = ch_l[i]
+        if c != cur_c:
+            if d2_active:
+                out_c.append(d2_c), out_s.append(d2_s), out_e.append(d2_e)
+                d2_active = False
+            cur_c = c
+            max_end = [-float('inf')] * 4
+        s, e = s_l[i], e_l[i]
+        st = (h1_l[i] << 1) | h2_l[i]
+        me = max_end[st ^ 3]
+        hi = e if e < me else me
+        if hi > s:
+            if not d2_active:
+                d2_c, d2_s, d2_e, d2_active = c, s, hi, True
+            elif s <= d2_e:
+                if hi > d2_e:
+                    d2_e = hi
+            else:
+                out_c.append(d2_c), out_s.append(d2_s), out_e.append(d2_e)
+                d2_c, d2_s, d2_e = c, s, hi
+        if e > max_end[st]:
+            max_end[st] = e
+    if d2_active:
+        out_c.append(d2_c), out_s.append(d2_s), out_e.append(d2_e)
+    if not out_c:
+        return _empty()
+    return (np.array(out_c, np.int64), np.array(out_s, np.float64), np.array(out_e, np.float64))
 
 
 def hap_scores(ps, *, mask_ibd2=True):

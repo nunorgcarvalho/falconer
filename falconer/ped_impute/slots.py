@@ -79,12 +79,16 @@ Public names: PartitionConflict, Partition, Quotient, Couple, DEFAULT_DEPTH, DEF
 MAX_EXACT_GROUPS, n_slots, slot_depth, slot_path, path_index, relationship, to_type_space,
 kinship_pairs, kinship_matrix, inbreeding.
 """
+import ctypes
 import itertools
+import os
+import threading
 from dataclasses import dataclass
 
 import numpy as np
 import scipy.sparse as sp
 
+from .. import build as _build
 from . import types as _types
 from . import schema as _schema
 
@@ -97,6 +101,393 @@ DEFAULT_DEPTH = 3           # great-grandparents (design section 2.1)
 DEFAULT_MIN_GAP = 13.0      # years between a parent's birth and a child's (as h2est)
 MAX_EXACT_GROUPS = 12       # canonical_key enumerates 2**k mirror images up to this k
 _DENSE_MAX = 2000           # ancestral closures up to this size use dense T (kinship)
+
+# ---- C kernel binding (_ped_slots.c) ---------------------------------------------------------
+
+_SLOTS_LIB = None
+_SLOTS_TRIED = False
+_TLS = threading.local()
+_TYPE_CODE_CACHE = {}
+
+
+def _type_code_fast(u, v, a):
+    k = (u, v, a)
+    c = _TYPE_CODE_CACHE.get(k)
+    if c is None:
+        c = _types.type_code(u, v, a)
+        _TYPE_CODE_CACHE[k] = c
+    return c
+
+
+def _bind_slots_lib(lib):
+    c_i32 = ctypes.c_int32
+    c_i8 = ctypes.c_int8
+    c_d = ctypes.c_double
+    c_vp = ctypes.c_void_p
+
+    lib.ped_build_quotient_and_check.argtypes = [
+        c_i32, c_i32,
+        c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_i32, c_d,
+        c_vp, c_vp, c_vp,
+        c_vp, c_vp, c_vp,
+        c_vp, c_vp,
+        ctypes.POINTER(c_i32),
+    ]
+    lib.ped_build_quotient_and_check.restype = ctypes.c_int
+
+    lib.ped_identify_and_quotient.argtypes = [
+        c_i32, c_i32,
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_i32, c_d,
+        c_vp, c_i32,
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_vp, c_vp,
+        c_vp, c_vp, c_vp,
+        c_vp, c_vp,
+        ctypes.POINTER(c_i32), c_vp,
+    ]
+    lib.ped_identify_and_quotient.restype = ctypes.c_int
+
+    lib.ped_typer_init.argtypes = [
+        c_i32, c_i32, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+    ]
+    lib.ped_typer_init.restype = ctypes.c_int
+
+    lib.ped_typer_rel.argtypes = [
+        c_i32, c_i32, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_i32, c_i32,
+        ctypes.POINTER(c_i32), ctypes.POINTER(c_i32), ctypes.POINTER(c_i32),
+        ctypes.c_char_p, c_i32, ctypes.POINTER(c_i32),
+    ]
+    lib.ped_typer_rel.restype = ctypes.c_int
+
+    lib.ped_typer_all_pairs.argtypes = [
+        c_i32, c_i32, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_i32, c_vp, c_vp, c_vp, c_vp,
+    ]
+    lib.ped_typer_all_pairs.restype = None
+
+    lib.ped_typer_lines.argtypes = [
+        c_i32, c_i32, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_i32, c_i32,
+        c_vp, ctypes.POINTER(c_i32),
+        ctypes.POINTER(c_i8), ctypes.POINTER(c_i8),
+    ]
+    lib.ped_typer_lines.restype = ctypes.c_int
+
+    lib.ped_mirror_groups.argtypes = [
+        c_i32, c_i32, c_i32,
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_vp, ctypes.POINTER(c_i32),
+    ]
+    lib.ped_mirror_groups.restype = ctypes.c_int
+
+    lib.ped_canonical_flip.argtypes = [
+        c_i32, c_i32, c_i32,
+        c_vp, c_vp, c_vp,
+        c_vp, c_i32,
+        c_vp, c_i32,
+        c_vp, c_vp,
+    ]
+    lib.ped_canonical_flip.restype = ctypes.c_int
+
+    lib.ped_merged_classes.argtypes = [c_i32, c_i32, c_vp, c_vp, c_vp]
+    lib.ped_merged_classes.restype = c_i32
+
+    lib.ped_child_affected_rels.argtypes = [
+        c_i32, c_i32, c_i32,
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_i32,
+        c_vp, ctypes.POINTER(c_i32),
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+    ]
+    lib.ped_child_affected_rels.restype = c_i32
+
+
+def _addr(a):
+    """Raw integer data pointer for a contiguous NumPy array (None stays None)."""
+    return None if a is None else a.ctypes.data
+
+
+def _slots_lib():
+    global _SLOTS_LIB, _SLOTS_TRIED
+    if not _SLOTS_TRIED:
+        _SLOTS_TRIED = True
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_ped_slots.c')
+        lib = _build.load(src)
+        if lib is not None:
+            _bind_slots_lib(lib)
+        _SLOTS_LIB = lib
+    return _SLOTS_LIB
+
+
+def _scratch(N, n):
+    """Thread-local reusable output buffers for ped_identify_and_quotient and mirror/canon."""
+    buf = getattr(_TLS, 'slots_buf', None)
+    if buf is None or buf['cap_N'] < N or buf['cap_n'] < n:
+        cN = max(N, 256)
+        cn = max(n, 32)
+        mp = max(cn * (cn - 1) // 2, 64)
+        parent = np.empty(cN, dtype=np.int32)
+        size = np.empty(cN, dtype=np.int32)
+        csex = np.empty(cN, dtype=np.int8)
+        row = np.empty(cN, dtype=np.int32)
+        up = np.empty(cN, dtype=np.int32)
+        pin = np.empty(cN, dtype=np.uint8)
+        cls = np.empty(cN, dtype=np.int32)
+        mother = np.empty(cN, dtype=np.int32)
+        father = np.empty(cN, dtype=np.int32)
+        qsex = np.empty(cN, dtype=np.int8)
+        qrow = np.empty(cN, dtype=np.int32)
+        qpin = np.empty(cN, dtype=np.uint8)
+        level = np.empty(cN, dtype=np.int32)
+        nor = np.empty(cn, dtype=np.int32)
+        info = np.empty(2, dtype=np.int32)
+        pairs = np.empty(64, dtype=np.int32)
+        cg = np.empty(cN, dtype=np.int32)
+        pg = np.empty(cN, dtype=np.int32)
+        flip = np.empty(cN, dtype=np.uint8)
+        rgs = np.empty(cN, dtype=np.uint32)
+        aff_p = np.empty(cn, dtype=np.int32)
+        pa = np.empty(mp, dtype=np.int32)
+        pb = np.empty(mp, dtype=np.int32)
+        pkind = np.empty(mp, dtype=np.int8)
+        pu = np.empty(mp, dtype=np.int32)
+        pv = np.empty(mp, dtype=np.int32)
+        paa = np.empty(mp, dtype=np.int32)
+        buf = {
+            'cap_N': cN, 'cap_n': cn, 'cap_mp': mp,
+            'parent': parent, 'size': size, 'csex': csex, 'row': row, 'up': up, 'pin': pin,
+            'cls': cls, 'mother': mother, 'father': father, 'qsex': qsex, 'qrow': qrow,
+            'qpin': qpin, 'level': level, 'nor': nor, 'info': info, 'pairs': pairs,
+            'cg': cg, 'pg': pg, 'flip': flip, 'rgs': rgs,
+            'aff_p': aff_p, 'pa': pa, 'pb': pb, 'pkind': pkind, 'pu': pu, 'pv': pv, 'paa': paa,
+            'parent_p': parent.ctypes.data, 'size_p': size.ctypes.data,
+            'csex_p': csex.ctypes.data, 'row_p': row.ctypes.data,
+            'up_p': up.ctypes.data, 'pin_p': pin.ctypes.data,
+            'cls_p': cls.ctypes.data, 'mother_p': mother.ctypes.data,
+            'father_p': father.ctypes.data, 'qsex_p': qsex.ctypes.data,
+            'qrow_p': qrow.ctypes.data, 'qpin_p': qpin.ctypes.data,
+            'level_p': level.ctypes.data, 'nor_p': nor.ctypes.data,
+            'info_p': info.ctypes.data, 'pairs_p': pairs.ctypes.data,
+            'cg_p': cg.ctypes.data, 'pg_p': pg.ctypes.data,
+            'flip_p': flip.ctypes.data, 'rgs_p': rgs.ctypes.data,
+            'aff_p_p': aff_p.ctypes.data, 'pa_p': pa.ctypes.data, 'pb_p': pb.ctypes.data,
+            'pkind_p': pkind.ctypes.data, 'pu_p': pu.ctypes.data, 'pv_p': pv.ctypes.data,
+            'paa_p': paa.ctypes.data,
+            'out_nc': ctypes.c_int32(0), 'out_ng': ctypes.c_int32(0),
+            'out_naff': ctypes.c_int32(0),
+        }
+        _TLS.slots_buf = buf
+    return buf
+
+
+class _BitmaskTyper:
+    """C bitmask-accelerated pair relationship and lines typer on a Quotient."""
+
+    def __init__(self, q):
+        lib = _slots_lib()
+        self._lib = lib
+        self.q = q
+        self.C = q.n_classes
+        self.W = max((self.C + 63) >> 6, 1)
+        self.m = np.ascontiguousarray(q.mother, dtype=np.int32)
+        self.f = np.ascontiguousarray(q.father, dtype=np.int32)
+        self.topo = np.empty(self.C, dtype=np.int32)
+        self.topo_pos = np.empty(self.C, dtype=np.int32)
+        self.anc = np.empty((self.C, self.W), dtype=np.uint64)
+        self.desc = np.empty((self.C, self.W), dtype=np.uint64)
+        self._m_ptr = self.m.ctypes.data
+        self._f_ptr = self.f.ctypes.data
+        self._topo_ptr = self.topo.ctypes.data
+        self._tpos_ptr = self.topo_pos.ctypes.data
+        self._anc_ptr = self.anc.ctypes.data
+        self._desc_ptr = self.desc.ctypes.data
+        rc = lib.ped_typer_init(
+            self.C, self.W, self._m_ptr, self._f_ptr,
+            self._topo_ptr, self._tpos_ptr,
+            self._anc_ptr, self._desc_ptr,
+        )
+        if rc != 0:
+            raise ValueError('the pedigree has a cycle')
+        self._ou = ctypes.c_int32(0)
+        self._ov = ctypes.c_int32(0)
+        self._oa = ctypes.c_int32(0)
+        self._olen = ctypes.c_int32(0)
+        self._obuf = None
+        self._mrca_buf = None
+        self._onm = ctypes.c_int32(0)
+        self._ofa = ctypes.c_int8(0)
+        self._ofb = ctypes.c_int8(0)
+        self._R = None
+        self._desc_cache = {}
+        self._anc_cache = {}
+
+    def relationship(self, i, j):
+        rc = self._lib.ped_typer_rel(
+            self.C, self.W, self._m_ptr, self._f_ptr,
+            self._topo_ptr, self._tpos_ptr, self._anc_ptr, self._desc_ptr,
+            int(i), int(j),
+            ctypes.byref(self._ou), ctypes.byref(self._ov), ctypes.byref(self._oa),
+            None, 0, None,
+        )
+        if rc == 0:
+            return _types.UNRELATED
+        if rc < 0:
+            return _types.COMPLEX
+        return _type_code_fast(self._ou.value, self._ov.value, self._oa.value)
+
+    def relationship_with_orient(self, i, j):
+        if self._obuf is None:
+            self._obuf = ctypes.create_string_buffer(max(self.C + 1, 64))
+        rc = self._lib.ped_typer_rel(
+            self.C, self.W, self._m_ptr, self._f_ptr,
+            self._topo_ptr, self._tpos_ptr, self._anc_ptr, self._desc_ptr,
+            int(i), int(j),
+            ctypes.byref(self._ou), ctypes.byref(self._ov), ctypes.byref(self._oa),
+            self._obuf, len(self._obuf), ctypes.byref(self._olen),
+        )
+        if rc == 0:
+            return _types.UNRELATED, ''
+        if rc < 0:
+            return _types.COMPLEX, ''
+        orient = self._obuf.raw[:self._olen.value].decode('ascii') if self._olen.value else ''
+        return _type_code_fast(self._ou.value, self._ov.value, self._oa.value), orient
+
+    def all_pairs(self, nodes):
+        """{(a, b): raw_code} for all related pairs 0 <= a < b < len(nodes)."""
+        nd = np.ascontiguousarray(nodes, dtype=np.int32)
+        np_ = int(nd.size)
+        m = np_ * (np_ - 1) // 2
+        if m == 0:
+            return {}
+        buf = _scratch(self.C, np_)
+        self._lib.ped_typer_all_pairs(
+            self.C, self.W, self._m_ptr, self._f_ptr,
+            self._topo_ptr, self._tpos_ptr, self._anc_ptr, self._desc_ptr,
+            nd.ctypes.data, np_,
+            buf['pkind_p'], buf['pu_p'], buf['pv_p'], buf['paa_p'],
+        )
+        rel = {}
+        k_l = buf['pkind'][:m].tolist()
+        u_l = buf['pu'][:m].tolist()
+        v_l = buf['pv'][:m].tolist()
+        a_l = buf['paa'][:m].tolist()
+        idx = 0
+        for a in range(np_):
+            for b in range(a + 1, np_):
+                kv = k_l[idx]
+                if kv > 0:
+                    rel[(a, b)] = _type_code_fast(u_l[idx], v_l[idx], a_l[idx])
+                elif kv < 0:
+                    rel[(a, b)] = _types.COMPLEX
+                idx += 1
+        return rel
+
+    def child_affected_rels(self, q0_cls, nodes):
+        """(aff_people_list, [(a, b, raw_code), ...]) for all affected related pairs in child()."""
+        q_cls = self.q.cls
+        nd = np.ascontiguousarray(nodes, dtype=np.int32)
+        np_ = int(nd.size)
+        buf = _scratch(int(q_cls.size), np_)
+        npairs = int(self._lib.ped_child_affected_rels(
+            int(q_cls.size), self.C, self.W,
+            q_cls.ctypes.data, q0_cls.ctypes.data,
+            self._m_ptr, self._f_ptr,
+            self._topo_ptr, self._tpos_ptr, self._anc_ptr, self._desc_ptr,
+            nd.ctypes.data, np_,
+            buf['aff_p_p'], ctypes.byref(buf['out_naff']),
+            buf['pa_p'], buf['pb_p'], buf['pkind_p'],
+            buf['pu_p'], buf['pv_p'], buf['paa_p'],
+        ))
+        naff = int(buf['out_naff'].value)
+        aff_people = buf['aff_p'][:naff].tolist()
+        if npairs <= 0:
+            return aff_people, []
+        pa_l = buf['pa'][:npairs].tolist()
+        pb_l = buf['pb'][:npairs].tolist()
+        k_l = buf['pkind'][:npairs].tolist()
+        u_l = buf['pu'][:npairs].tolist()
+        v_l = buf['pv'][:npairs].tolist()
+        a_l = buf['paa'][:npairs].tolist()
+        out = []
+        for idx in range(npairs):
+            kv = k_l[idx]
+            if kv > 0:
+                code = _type_code_fast(u_l[idx], v_l[idx], a_l[idx])
+            elif kv < 0:
+                code = _types.COMPLEX
+            else:
+                code = _types.UNRELATED
+            out.append((pa_l[idx], pb_l[idx], code))
+        return aff_people, out
+
+    def lines(self, i, j):
+        if self._mrca_buf is None:
+            self._mrca_buf = np.empty(max(self.C, 1), dtype=np.int32)
+        self._lib.ped_typer_lines(
+            self.C, self.W, self._m_ptr, self._f_ptr,
+            self._topo_ptr, self._tpos_ptr, self._anc_ptr, self._desc_ptr,
+            int(i), int(j),
+            self._mrca_buf.ctypes.data, ctypes.byref(self._onm),
+            ctypes.byref(self._ofa), ctypes.byref(self._ofb),
+        )
+        nm = self._onm.value
+        mrca = frozenset(self._mrca_buf[:nm].tolist())
+        fa = None if self._ofa.value < 0 else ('m' if self._ofa.value == 0 else 'f')
+        fb = None if self._ofb.value < 0 else ('m' if self._ofb.value == 0 else 'f')
+        return mrca, fa, fb
+
+    def is_ancestor_or_self(self, x, y):
+        tx = int(self.topo_pos[x])
+        ty = int(self.topo_pos[y])
+        return bool((int(self.anc[tx, ty >> 6]) >> (ty & 63)) & 1)
+
+    def _mask_to_set(self, row):
+        out = set()
+        topo = self.topo
+        for w in range(self.W):
+            word = int(row[w])
+            base = w << 6
+            while word:
+                lsb = word & -word
+                out.add(int(topo[base + lsb.bit_length() - 1]))
+                word ^= lsb
+        return out
+
+    def descendants(self, x):
+        x = int(x)
+        d = self._desc_cache.get(x)
+        if d is None:
+            d = self._mask_to_set(self.desc[int(self.topo_pos[x])])
+            self._desc_cache[x] = d
+        return d
+
+    def ancestors(self, x):
+        x = int(x)
+        a = self._anc_cache.get(x)
+        if a is None:
+            a = self._mask_to_set(self.anc[int(self.topo_pos[x])])
+            self._anc_cache[x] = a
+        return a
+
+    def routes(self, x):
+        """Fallback route dict on demand (only if a caller inspects route strings)."""
+        if self._R is None:
+            self._R = {}
+            self._ml = self.m.tolist()
+            self._fl = self.f.tolist()
+        R = self._R.get(x)
+        if R is not None:
+            return R
+        R = {x: ['']}
+        for par, c in ((self._ml[x], 'm'), (self._fl[x], 'f')):
+            if par >= 0:
+                for a, ps in self.routes(par).items():
+                    R.setdefault(a, []).extend([c + p for p in ps])
+        self._R[x] = R
+        return R
 
 
 class PartitionConflict(ValueError):
@@ -168,6 +559,15 @@ class _Layout:
         role = np.where(self.k % 2 == 1, 0, 1).astype(np.int8)
         role[self.k == 0] = -1
         self.role = role
+        self.init_parent = np.arange(self.N, dtype=np.int32)
+        self.init_size = np.ones(self.N, dtype=np.int32)
+        rows = np.full(self.N, -1, dtype=np.int32)
+        rows[self.self_slots] = np.arange(n, dtype=np.int32)
+        self.init_row = rows
+        up = np.full(self.N, -1, dtype=np.int32)
+        up[self.inner] = self.inner.astype(np.int32)
+        self.init_up = up
+        self.init_pin = np.zeros(self.N, dtype=np.uint8)
 
     @classmethod
     def get(cls, n, depth):
@@ -332,6 +732,13 @@ class _Henderson:
         K = (0.5 * (Tq @ sp.diags(self.D) @ Tq.T)).tocsr()
         K.eliminate_zeros()
         return K
+
+    def dense_matrix(self, nodes):
+        """Dense (k, k) kinship matrix among nodes."""
+        if self.dense:
+            Tq = self.rows(nodes)
+            return 0.5 * ((Tq * self.D) @ Tq.T)
+        return self.matrix(nodes).toarray()
 
 
 def kinship_pairs(mother, father, a, b):
@@ -560,23 +967,22 @@ class Partition:
         L = _Layout.get(n, depth)
         self.n, self.depth, self.S = n, depth, L.S
         self.sex = _sex_array(sex, n)
-        self.birth_year = _year_array(birth_year, n)
+        self.birth_year = np.ascontiguousarray(_year_array(birth_year, n), dtype=np.float64)
+        self._has_ages = bool(n and not np.isnan(self.birth_year).all())
         self.min_gap = float(min_gap)
         self._L = L
         role = L.role.copy()
         role[L.self_slots] = self.sex
-        self._parent = list(range(L.N))
-        self._size = [1] * L.N
-        self._csex = role.tolist()
-        rows = np.full(L.N, -1, dtype=np.int64)
-        rows[L.self_slots] = np.arange(n)
-        self._row = rows.tolist()
-        up = np.full(L.N, -1, dtype=np.int64)
-        up[L.inner] = L.inner
-        self._up = up.tolist()
-        self._pin = [False] * L.N
+        self._parent = L.init_parent.copy()
+        self._size = L.init_size.copy()
+        self._csex = role
+        self._row = L.init_row.copy()
+        self._up = L.init_up.copy()
+        self._pin = L.init_pin.copy()
         self._q = None
         self._H = None
+        self._ty = None
+        self._canon = None
 
     # -- basics ------------------------------------------------------------------------------
 
@@ -601,16 +1007,25 @@ class Partition:
     def copy(self):
         p = Partition.__new__(Partition)
         p.__dict__.update(self.__dict__)
-        for a in ('_parent', '_size', '_csex', '_row', '_up', '_pin'):
-            setattr(p, a, list(getattr(self, a)))
+        p._parent = self._parent.copy()
+        p._size = self._size.copy()
+        p._csex = self._csex.copy()
+        p._row = self._row.copy()
+        p._up = self._up.copy()
+        p._pin = self._pin.copy()
+        p._canon = None
         return p
 
     def find(self, s):
         """Root slot of the class of slot s."""
         par = self._parent
-        while par[s] != s:
-            par[s] = par[par[s]]
-            s = par[s]
+        s = int(s)
+        p = int(par[s])
+        while p != s:
+            gp = int(par[p])
+            par[s] = gp
+            s = gp
+            p = int(par[s])
         return s
 
     def same(self, s, t):
@@ -619,7 +1034,7 @@ class Partition:
 
     def key(self):
         """Bytes identifying this partition exactly (labels as given)."""
-        return _rgs_key(self.quotient().cls)
+        return self.quotient().cls.astype('>i4').tobytes()
 
     def __eq__(self, other):
         return (isinstance(other, Partition) and other.n == self.n
@@ -630,51 +1045,153 @@ class Partition:
 
     # -- identifications ---------------------------------------------------------------------
 
-    def _merge(self, a, b, queue):
-        ra, rb = self.find(a), self.find(b)
-        if ra == rb:
-            return
-        if self._row[ra] >= 0 and self._row[rb] >= 0:
+    def _identify_c(self, pairs, *, raise_conflict):
+        lib = _slots_lib()
+        L = self._L
+        N = L.N
+        buf = _scratch(N, self.n)
+        if isinstance(pairs, np.ndarray) and pairs.ndim == 2 and pairs.shape[1] == 2:
+            m = int(pairs.shape[0])
+            p_arr = np.ascontiguousarray(pairs.ravel(), dtype=np.int32)
+            p_ptr = p_arr.ctypes.data if m else None
+        else:
+            plist = pairs if isinstance(pairs, (list, tuple)) else list(pairs)
+            m = len(plist)
+            if m * 2 > buf['pairs'].size:
+                buf['pairs'] = np.empty(max(m * 2, buf['pairs'].size * 2), dtype=np.int32)
+                buf['pairs_p'] = buf['pairs'].ctypes.data
+            p_arr = buf['pairs']
+            for idx, (s, t) in enumerate(plist):
+                p_arr[2 * idx] = int(s)
+                p_arr[2 * idx + 1] = int(t)
+            p_ptr = buf['pairs_p'] if m else None
+        rc = lib.ped_identify_and_quotient(
+            self.n, self.S,
+            self._parent.ctypes.data, self._size.ctypes.data, self._csex.ctypes.data,
+            self._row.ctypes.data, self._up.ctypes.data, self._pin.ctypes.data,
+            self.birth_year.ctypes.data if self._has_ages else None,
+            1 if self._has_ages else 0, self.min_gap,
+            p_ptr, m,
+            buf['parent_p'], buf['size_p'], buf['csex_p'],
+            buf['row_p'], buf['up_p'], buf['pin_p'],
+            buf['cls_p'], buf['mother_p'], buf['father_p'],
+            buf['qsex_p'], buf['qrow_p'], buf['qpin_p'],
+            buf['level_p'], buf['nor_p'],
+            ctypes.byref(buf['out_nc']), buf['info_p'],
+        )
+        if rc == 0:
+            nc = int(buf['out_nc'].value)
+            p = Partition.__new__(Partition)
+            p.__dict__.update(self.__dict__)
+            p._parent = buf['parent'][:N].copy()
+            p._size = buf['size'][:N].copy()
+            p._csex = buf['csex'][:N].copy()
+            p._row = buf['row'][:N].copy()
+            p._up = buf['up'][:N].copy()
+            p._pin = buf['pin'][:N].copy()
+            p._q = Quotient(
+                buf['cls'][:N].copy(), buf['mother'][:nc].copy(), buf['father'][:nc].copy(),
+                buf['qsex'][:nc].copy(), buf['qrow'][:nc].copy(), buf['qpin'][:nc].astype(bool),
+                buf['level'][:nc].copy(), buf['nor'][:self.n].copy(),
+            )
+            p._H = None
+            p._ty = None
+            p._canon = None
+            return p
+        if rc == -1:
+            raise IndexError('slot out of range')
+        if rc == -2:
+            raise MemoryError('ped_identify_and_quotient out of memory')
+        if not raise_conflict:
+            return None
+        info0, info1 = int(buf['info'][0]), int(buf['info'][1])
+        if rc == 1:
             raise PartitionConflict('sampled', 'sampled people %d and %d would be one person'
-                                    % (self._row[ra], self._row[rb]))
-        sa, sb = self._csex[ra], self._csex[rb]
-        if sa >= 0 and sb >= 0 and sa != sb:
+                                    % (info0, info1))
+        if rc == 2:
             raise PartitionConflict('sex', 'slots %s and %s have different sexes'
-                                    % (self.slot_name(a), self.slot_name(b)))
-        if self._size[ra] < self._size[rb]:
-            ra, rb = rb, ra
-        self._parent[rb] = ra
-        self._size[ra] += self._size[rb]
-        self._csex[ra] = sa if sa >= 0 else sb
-        self._row[ra] = max(self._row[ra], self._row[rb])
-        self._pin[ra] = self._pin[ra] or self._pin[rb]
-        ua, ub = self._up[ra], self._up[rb]
-        if ua >= 0 and ub >= 0:
-            S = self.S
-            ba, ka, bb, kb = ua - ua % S, ua % S, ub - ub % S, ub % S
-            queue.append((ba + 2 * ka + 1, bb + 2 * kb + 1))
-            queue.append((ba + 2 * ka + 2, bb + 2 * kb + 2))
-        elif ua < 0:
-            self._up[ra] = ub
+                                    % (self.slot_name(info0), self.slot_name(info1)))
+        if rc == 3:
+            raise PartitionConflict('cycle', 'someone would be their own ancestor')
+        raise PartitionConflict('age', 'birth years leave no room for a parent at least '
+                                '%g years older than the child' % self.min_gap)
 
-    def _identify_inplace(self, pairs):
+    def _identify_inplace_py(self, pairs):
+        N = self._L.N
         queue = [(int(s), int(t)) for s, t in pairs]
         for s, t in queue:
-            if not (0 <= s < self._L.N and 0 <= t < self._L.N):
+            if not (0 <= s < N and 0 <= t < N):
                 raise IndexError('slot out of range')
+        par = self._parent.tolist()
+        sz = self._size.tolist()
+        csex = self._csex.tolist()
+        row = self._row.tolist()
+        up = self._up.tolist()
+        pin = self._pin.tolist()
+        S = self.S
+
+        def fnd(x):
+            while par[x] != x:
+                par[x] = par[par[x]]
+                x = par[x]
+            return x
+
         queue.reverse()
         while queue:
             a, b = queue.pop()
-            self._merge(a, b, queue)
+            ra, rb = fnd(a), fnd(b)
+            if ra == rb:
+                continue
+            if row[ra] >= 0 and row[rb] >= 0:
+                raise PartitionConflict('sampled', 'sampled people %d and %d would be one person'
+                                        % (row[ra], row[rb]))
+            sa, sb = csex[ra], csex[rb]
+            if sa >= 0 and sb >= 0 and sa != sb:
+                raise PartitionConflict('sex', 'slots %s and %s have different sexes'
+                                        % (self.slot_name(a), self.slot_name(b)))
+            if sz[ra] < sz[rb]:
+                ra, rb = rb, ra
+            par[rb] = ra
+            sz[ra] += sz[rb]
+            csex[ra] = sa if sa >= 0 else sb
+            row[ra] = row[ra] if row[ra] >= row[rb] else row[rb]
+            pin[ra] = pin[ra] | pin[rb]
+            ua, ub = up[ra], up[rb]
+            if ua >= 0 and ub >= 0:
+                ka, kb = ua % S, ub % S
+                ba, bb = ua - ka, ub - kb
+                queue.append((ba + 2 * ka + 1, bb + 2 * kb + 1))
+                queue.append((ba + 2 * ka + 2, bb + 2 * kb + 2))
+            elif ua < 0:
+                up[ra] = ub
+        self._parent = np.array(par, dtype=np.int32)
+        self._size = np.array(sz, dtype=np.int32)
+        self._csex = np.array(csex, dtype=np.int8)
+        self._row = np.array(row, dtype=np.int32)
+        self._up = np.array(up, dtype=np.int32)
+        self._pin = np.array(pin, dtype=np.uint8)
         self._q = None
         self._H = None
+        self._ty = None
+        self._canon = None
         self._check()
+
+    def _identify_inplace(self, pairs):
+        if _slots_lib() is not None:
+            work = self._identify_c(pairs, raise_conflict=True)
+            self.__dict__.update(work.__dict__)
+            return
+        self._identify_inplace_py(pairs)
 
     def identify_all(self, pairs):
         """Identify every (s, t) slot pair, with closure; raise PartitionConflict (leaving the
         partition unchanged) if a constraint breaks.  Returns self."""
+        if _slots_lib() is not None:
+            work = self._identify_c(pairs, raise_conflict=True)
+            self.__dict__.update(work.__dict__)
+            return self
         work = self.copy()
-        work._identify_inplace(pairs)
+        work._identify_inplace_py(pairs)
         self.__dict__.update(work.__dict__)
         return self
 
@@ -684,9 +1201,11 @@ class Partition:
 
     def with_identified(self, pairs):
         """A new partition with the pairs identified, or None if a constraint breaks."""
+        if _slots_lib() is not None:
+            return self._identify_c(pairs, raise_conflict=False)
         work = self.copy()
         try:
-            work._identify_inplace(pairs)
+            work._identify_inplace_py(pairs)
         except PartitionConflict:
             return None
         return work
@@ -694,8 +1213,10 @@ class Partition:
     def orient(self, s):
         """Pin the orientation of the couple(s) the class of slot s is a member of (side
         evidence says which parent it is).  Returns self."""
-        self._pin[self.find(int(s))] = True
+        self._pin[self.find(int(s))] = 1
         self._q = None
+        self._ty = None
+        self._canon = None
         return self
 
     # -- the quotient and the constraints ---------------------------------------------------
@@ -706,9 +1227,37 @@ class Partition:
             self._q = self._build_quotient()
         return self._q
 
-    def _build_quotient(self):
+    def _build_quotient(self, *, check_ages=False):
+        lib = _slots_lib()
         L = self._L
-        roots = np.asarray(self._parent, dtype=np.int64)
+        N = L.N
+        if lib is not None:
+            buf = _scratch(N, self.n)
+            rc = lib.ped_build_quotient_and_check(
+                self.n, self.S,
+                self._parent.ctypes.data, self._csex.ctypes.data,
+                self._row.ctypes.data, self._pin.ctypes.data,
+                self.birth_year.ctypes.data if (check_ages and self._has_ages) else None,
+                1 if (check_ages and self._has_ages) else 0, self.min_gap,
+                buf['cls_p'], buf['mother_p'], buf['father_p'],
+                buf['qsex_p'], buf['qrow_p'], buf['qpin_p'],
+                buf['level_p'], buf['nor_p'],
+                ctypes.byref(buf['out_nc']),
+            )
+            if rc == 3:
+                raise PartitionConflict('cycle', 'someone would be their own ancestor')
+            if rc == 4:
+                raise PartitionConflict('age', 'birth years leave no room for a parent at least '
+                                        '%g years older than the child' % self.min_gap)
+            if rc != 0:
+                raise MemoryError('ped_build_quotient_and_check failed')
+            nc = int(buf['out_nc'].value)
+            return Quotient(
+                buf['cls'][:N].copy(), buf['mother'][:nc].copy(), buf['father'][:nc].copy(),
+                buf['qsex'][:nc].copy(), buf['qrow'][:nc].copy(), buf['qpin'][:nc].astype(bool),
+                buf['level'][:nc].copy(), buf['nor'][:self.n].copy(),
+            )
+        roots = self._parent.astype(np.int64, copy=True)
         while True:                                   # pointer jumping to the roots
             nxt = roots[roots]
             if np.array_equal(nxt, roots):
@@ -716,62 +1265,120 @@ class Partition:
             roots = nxt
         uniq, first, inv = np.unique(roots, return_index=True, return_inverse=True)
         order = np.argsort(first, kind='stable')
-        rank = np.empty(uniq.size, dtype=np.int64)
-        rank[order] = np.arange(uniq.size)
+        rank = np.empty(uniq.size, dtype=np.int32)
+        rank[order] = np.arange(uniq.size, dtype=np.int32)
         cls = rank[inv.ravel()]
         root_of = uniq[order]
-        nc = uniq.size
-        mother = np.full(nc, -1, dtype=np.int64)
-        father = np.full(nc, -1, dtype=np.int64)
+        nc = int(uniq.size)
+        mother = np.full(nc, -1, dtype=np.int32)
+        father = np.full(nc, -1, dtype=np.int32)
         mother[cls[L.inner]] = cls[L.mslot]
         father[cls[L.inner]] = cls[L.fslot]
-        sex = np.asarray(self._csex, dtype=np.int8)[root_of]
-        row = np.asarray(self._row, dtype=np.int64)[root_of]
-        pinned = np.asarray(self._pin, dtype=bool)[root_of]
-        level = np.zeros(nc, dtype=np.int64)
-        hm, hf = mother >= 0, father >= 0
-        for _ in range(nc + 2):
-            new = np.zeros(nc, dtype=np.int64)
-            new[hm] = level[mother[hm]] + 1
-            new[hf] = np.maximum(new[hf], level[father[hf]] + 1)
-            if np.array_equal(new, level):
-                break
-            level = new
-        else:
+        sex = self._csex[root_of].copy()
+        row = self._row[root_of].copy()
+        pinned = self._pin[root_of].astype(bool)
+        # O(C) Kahn topological sort + level computation
+        mo_l, fa_l = mother.tolist(), father.tolist()
+        kids = [[] for _ in range(nc)]
+        indeg = [0] * nc
+        for c in range(nc):
+            m_, f_ = mo_l[c], fa_l[c]
+            if m_ >= 0:
+                kids[m_].append(c)
+                indeg[c] += 1
+            if f_ >= 0:
+                kids[f_].append(c)
+                indeg[c] += 1
+        level_l = [0] * nc
+        topo = [c for c in range(nc) if indeg[c] == 0]
+        qh = 0
+        while qh < len(topo):
+            u = topo[qh]
+            qh += 1
+            nl = level_l[u] + 1
+            for v in kids[u]:
+                if nl > level_l[v]:
+                    level_l[v] = nl
+                indeg[v] -= 1
+                if indeg[v] == 0:
+                    topo.append(v)
+        if len(topo) < nc:
             raise PartitionConflict('cycle', 'someone would be their own ancestor')
-        return Quotient(cls, mother, father, sex, row, pinned, level, cls[L.self_slots])
+        q = Quotient(cls, mother, father, sex, row, pinned,
+                     np.array(level_l, dtype=np.int32), cls[L.self_slots])
+        if check_ages and self._has_ages:
+            self._check_ages_py(q, topo)
+        return q
+
+    def _check_ages_py(self, q, topo=None):
+        nc = q.n_classes
+        if nc == 0:
+            return
+        by = self.birth_year
+        row_l = q.row.tolist()
+        lo = [-float('inf')] * nc
+        hi = [float('inf')] * nc
+        any_k = False
+        for c in range(nc):
+            r = row_l[c]
+            if r >= 0:
+                v = float(by[r])
+                if v == v:
+                    lo[c] = hi[c] = v
+                    any_k = True
+        if not any_k:
+            return
+        mo_l, fa_l = q.mother.tolist(), q.father.tolist()
+        if topo is None:
+            topo = np.argsort(q.level, kind='stable').tolist()
+        g = self.min_gap
+        for c in topo:
+            m_, f_ = mo_l[c], fa_l[c]
+            if m_ >= 0:
+                v = lo[m_] + g
+                if v > lo[c]:
+                    lo[c] = v
+            if f_ >= 0:
+                v = lo[f_] + g
+                if v > lo[c]:
+                    lo[c] = v
+        for c in reversed(topo):
+            m_, f_ = mo_l[c], fa_l[c]
+            if m_ >= 0:
+                v = hi[c] - g
+                if v < hi[m_]:
+                    hi[m_] = v
+            if f_ >= 0:
+                v = hi[c] - g
+                if v < hi[f_]:
+                    hi[f_] = v
+        for c in range(nc):
+            if lo[c] > hi[c] + 1e-9:
+                raise PartitionConflict('age', 'birth years leave no room for a parent at least '
+                                        '%g years older than the child' % g)
 
     def _check(self):
-        q = self.quotient()          # raises on a cycle
-        by = np.full(q.n_classes, np.nan)
-        has = q.row >= 0
-        by[has] = self.birth_year[q.row[has]]
-        known = ~np.isnan(by)
-        if not known.any():
+        if self._q is None:
+            self._q = self._build_quotient(check_ages=True)
             return
-        lo = np.where(known, by, -np.inf)
-        hi = np.where(known, by, np.inf)
-        ch = np.concatenate([np.flatnonzero(q.mother >= 0), np.flatnonzero(q.father >= 0)])
-        par = np.concatenate([q.mother[q.mother >= 0], q.father[q.father >= 0]])
-        g = self.min_gap
-        for _ in range(int(q.level.max(initial=0)) + 2):
-            hi2 = hi.copy()
-            np.minimum.at(hi2, par, hi[ch] - g)
-            lo2 = lo.copy()
-            np.maximum.at(lo2, ch, lo[par] + g)
-            if np.array_equal(hi2, hi) and np.array_equal(lo2, lo):
-                break
-            hi, lo = hi2, lo2
-        if (lo > hi + 1e-9).any():
-            raise PartitionConflict('age', 'birth years leave no room for a parent at least '
-                                    '%g years older than the child' % g)
+        if self._has_ages:
+            self._check_ages_py(self._q)
 
     # -- pair types and kinship ---------------------------------------------------------------
+
+    def _typer(self):
+        if self._ty is None and _slots_lib() is not None:
+            self._ty = _BitmaskTyper(self.quotient())
+        return self._ty
 
     def relationship(self, i, j):
         """(raw code, orientation) of sampled people i and j, from i's point of view (see
         `relationship`)."""
         q = self.quotient()
+        ty = self._typer()
+        if ty is not None:
+            return ty.relationship_with_orient(int(q.node_of_row[int(i)]),
+                                               int(q.node_of_row[int(j)]))
         return relationship(None, None, q.node_of_row[int(i)], q.node_of_row[int(j)],
                             _lists=(q.mother.tolist(), q.father.tolist()))
 
@@ -782,6 +1389,22 @@ class Partition:
     def pair_types(self, d_max=None):
         """(n, n) array of type codes, entry [i, j] from i's point of view."""
         q = self.quotient()
+        ty = self._typer()
+        if ty is not None:
+            n = self.n
+            out = np.full((n, n), _types.UNRELATED, dtype=object)
+            self_code = to_type_space(_type_code_fast(0, 0, 1), d_max)
+            for i in range(n):
+                out[i, i] = self_code
+            rel = ty.all_pairs(q.node_of_row)
+            for (i, j), c in rel.items():
+                out[i, j] = to_type_space(c, d_max)
+                if c == _types.COMPLEX:
+                    out[j, i] = _types.COMPLEX
+                else:
+                    u, v, a = _types.parse_code(c)
+                    out[j, i] = to_type_space(_type_code_fast(v, u, a), d_max)
+            return out.astype(str)
         lists = (q.mother.tolist(), q.father.tolist())
         out = np.empty((self.n, self.n), dtype=object)
         for i in range(self.n):
@@ -821,7 +1444,7 @@ class Partition:
         q = self.quotient()
         nc = q.n_classes
         kids = np.flatnonzero(q.mother >= 0)
-        keys = q.mother[kids] * nc + q.father[kids]
+        keys = q.mother[kids].astype(np.int64) * nc + q.father[kids]
         order = {}
         for c, k in zip(kids.tolist(), keys.tolist()):
             order.setdefault(k, []).append(c)
@@ -860,10 +1483,401 @@ class Partition:
             C[:, 2 * k + 2] = f[C[:, k]]
         return C.ravel()
 
+    def _image_people(self, flip, people):
+        """Slot labels of the sampled people `people` (1-D int array) under one flip mask."""
+        q, L = self.quotient(), self._L
+        m = np.where(flip, q.father, q.mother)
+        f = np.where(flip, q.mother, q.father)
+        C = np.empty((people.size, self.S), dtype=np.int64)
+        C[:, 0] = q.node_of_row[people]
+        for k in L.inner_k:
+            C[:, 2 * k + 1] = m[C[:, k]]
+            C[:, 2 * k + 2] = f[C[:, k]]
+        return C.ravel()
+
+    def _image_people_batch(self, flips, people):
+        """(I, len(people) * S) slot labels of `people` under flip masks `flips` (I, C)."""
+        q, L = self.quotient(), self._L
+        I = flips.shape[0]
+        m = np.where(flips, q.father[None, :], q.mother[None, :])
+        f = np.where(flips, q.mother[None, :], q.father[None, :])
+        C = np.empty((I, people.size, self.S), dtype=np.int64)
+        C[:, :, 0] = q.node_of_row[people][None, :]
+        rows = np.arange(I)[:, None]
+        for k in L.inner_k:
+            x = C[:, :, k]
+            C[:, :, 2 * k + 1] = m[rows, x]
+            C[:, :, 2 * k + 2] = f[rows, x]
+        return C.reshape(I, -1)
+
+    def _quotient_components(self):
+        """Root id per quotient class for undirected parent-child connected components."""
+        q = self.quotient()
+        nc = q.n_classes
+        uf = list(range(nc))
+
+        def fnd(x):
+            while uf[x] != x:
+                uf[x] = uf[uf[x]]
+                x = uf[x]
+            return x
+
+        mo_l, fa_l = q.mother.tolist(), q.father.tolist()
+        for c in range(nc):
+            m_ = mo_l[c]
+            if m_ >= 0:
+                ra, rb = fnd(c), fnd(m_)
+                if ra != rb:
+                    uf[max(ra, rb)] = min(ra, rb)
+                rc = fnd(fa_l[c])
+                ra = fnd(c)
+                if ra != rc:
+                    uf[max(ra, rc)] = min(ra, rc)
+        return [fnd(c) for c in range(nc)]
+
+    @staticmethod
+    def _solve_component_exact_py(nc, S, mo_l, fa_l, nor_l, comp_people, loc_cgrp, kr):
+        """Exact level-wise frontier minimization (with DFS branch-and-bound fallback if frontier
+        exceeds 512) for one connected component's mirror groups.  100% exact for any kr."""
+        MAX_FRONTIER = 512
+        # Compact class indexing for classes reachable from comp_people
+        c2l = {}
+        bfs = []
+        for p in comp_people:
+            r = nor_l[p]
+            if r not in c2l:
+                c2l[r] = len(bfs)
+                bfs.append(r)
+        qi = 0
+        while qi < len(bfs):
+            u = bfs[qi]
+            qi += 1
+            m_ = mo_l[u]
+            if m_ >= 0:
+                if m_ not in c2l:
+                    c2l[m_] = len(bfs)
+                    bfs.append(m_)
+                f_ = fa_l[u]
+                if f_ not in c2l:
+                    c2l[f_] = len(bfs)
+                    bfs.append(f_)
+        nloc = len(bfs)
+        l_mo = [c2l[mo_l[u]] if mo_l[u] >= 0 else -1 for u in bfs]
+        l_fa = [c2l[fa_l[u]] if fa_l[u] >= 0 else -1 for u in bfs]
+        l_cg = [loc_cgrp[u] for u in bfs]
+
+        # Each frontier state: (dec_list, rmap_list, scls_list, next_id)
+        frontier = [([-1] * kr, [-1] * nloc, [0] * S, 0)]
+        overflow = False
+        for p in comp_people:
+            root_l = c2l[nor_l[p]]
+            for k in range(S):
+                nxt = []
+                best_r = 1 << 30
+                pk = (k - 1) >> 1
+                side = (k - 1) & 1
+                for dec, rmap, sc, nid in frontier:
+                    if k == 0:
+                        c = root_l
+                        r = rmap[c]
+                        if r < 0:
+                            r = nid
+                        if r > best_r:
+                            continue
+                        if r < best_r:
+                            best_r = r
+                            nxt = []
+                        nrm = list(rmap)
+                        nsc = [0] * S
+                        nsc[0] = c
+                        nnid = nid
+                        if nrm[c] < 0:
+                            nrm[c] = r
+                            nnid = nid + 1
+                        nxt.append((list(dec), nrm, nsc, nnid))
+                    else:
+                        u = sc[pk]
+                        g = l_cg[u]
+                        if g >= 0 and dec[g] < 0:
+                            c0 = l_mo[u] if side == 0 else l_fa[u]
+                            c1 = l_fa[u] if side == 0 else l_mo[u]
+                            r0 = rmap[c0] if rmap[c0] >= 0 else nid
+                            r1 = rmap[c1] if rmap[c1] >= 0 else nid
+                            lo = r0 if r0 < r1 else r1
+                            if lo > best_r:
+                                continue
+                            if lo < best_r:
+                                best_r = lo
+                                nxt = []
+                            for b, cb, rb in ((0, c0, r0), (1, c1, r1)):
+                                if rb != best_r:
+                                    continue
+                                ndec = list(dec)
+                                ndec[g] = b
+                                nrm = list(rmap)
+                                nsc = list(sc)
+                                nsc[k] = cb
+                                nnid = nid
+                                if nrm[cb] < 0:
+                                    nrm[cb] = rb
+                                    nnid = nid + 1
+                                nxt.append((ndec, nrm, nsc, nnid))
+                        else:
+                            fl = dec[g] if g >= 0 else 0
+                            c = l_mo[u] if (side ^ fl) == 0 else l_fa[u]
+                            r = rmap[c] if rmap[c] >= 0 else nid
+                            if r > best_r:
+                                continue
+                            if r < best_r:
+                                best_r = r
+                                nxt = []
+                            nrm = list(rmap)
+                            nsc = list(sc)
+                            nsc[k] = c
+                            nnid = nid
+                            if nrm[c] < 0:
+                                nrm[c] = r
+                                nnid = nid + 1
+                            nxt.append((list(dec), nrm, nsc, nnid))
+                if len(nxt) > MAX_FRONTIER:
+                    overflow = True
+                    break
+                frontier = nxt
+            if overflow:
+                break
+
+        if not overflow:
+            return [1 if x == 1 else 0 for x in frontier[0][0]]
+
+        # Exact DFS branch-and-bound fallback (O(kr) memory, 100% exact).
+        M = len(comp_people) * S
+        best_rgs = None
+        best_bits = [0] * kr
+        cur_rgs = [0] * M
+        cur_cls = [0] * M
+        rmap = [-1] * nloc
+        dec = [-1] * kr
+        roots = [c2l[nor_l[p]] for p in comp_people]
+
+        def dfs(pos, nid, tied):
+            nonlocal best_rgs, best_bits
+            if pos == M:
+                if best_rgs is None or not tied:
+                    best_rgs = list(cur_rgs)
+                    best_bits = [1 if x == 1 else 0 for x in dec]
+                return
+            pi, k = divmod(pos, S)
+            if k == 0:
+                c = roots[pi]
+            else:
+                u = cur_cls[pi * S + ((k - 1) >> 1)]
+                side = (k - 1) & 1
+                g = l_cg[u]
+                if g >= 0 and dec[g] < 0:
+                    c0 = l_mo[u] if side == 0 else l_fa[u]
+                    c1 = l_fa[u] if side == 0 else l_mo[u]
+                    r0 = rmap[c0] if rmap[c0] >= 0 else nid
+                    r1 = rmap[c1] if rmap[c1] >= 0 else nid
+                    if r0 < r1:
+                        if best_rgs is not None and tied and r0 > best_rgs[pos]:
+                            return
+                        dec[g] = 0
+                        cur_cls[pos] = c0
+                        cur_rgs[pos] = r0
+                        wn = rmap[c0] < 0
+                        if wn:
+                            rmap[c0] = r0
+                        dfs(pos + 1, nid + wn, tied and (best_rgs is None or r0 == best_rgs[pos]))
+                        if wn:
+                            rmap[c0] = -1
+                        dec[g] = -1
+                        return
+                    if r1 < r0:
+                        if best_rgs is not None and tied and r1 > best_rgs[pos]:
+                            return
+                        dec[g] = 1
+                        cur_cls[pos] = c1
+                        cur_rgs[pos] = r1
+                        wn = rmap[c1] < 0
+                        if wn:
+                            rmap[c1] = r1
+                        dfs(pos + 1, nid + wn, tied and (best_rgs is None or r1 == best_rgs[pos]))
+                        if wn:
+                            rmap[c1] = -1
+                        dec[g] = -1
+                        return
+                    for b, cb in ((0, c0), (1, c1)):
+                        if best_rgs is not None and tied and r0 > best_rgs[pos]:
+                            break
+                        dec[g] = b
+                        cur_cls[pos] = cb
+                        cur_rgs[pos] = r0
+                        rmap[cb] = r0
+                        dfs(pos + 1, nid + 1, tied and (best_rgs is None or r0 == best_rgs[pos]))
+                        rmap[cb] = -1
+                        dec[g] = -1
+                    return
+                fl = dec[g] if g >= 0 else 0
+                c = l_mo[u] if (side ^ fl) == 0 else l_fa[u]
+            r = rmap[c] if rmap[c] >= 0 else nid
+            if best_rgs is not None and tied and r > best_rgs[pos]:
+                return
+            wn = rmap[c] < 0
+            if wn:
+                rmap[c] = r
+            cur_cls[pos] = c
+            cur_rgs[pos] = r
+            dfs(pos + 1, nid + wn, tied and (best_rgs is None or r == best_rgs[pos]))
+            if wn:
+                rmap[c] = -1
+
+        dfs(0, 0, True)
+        return best_bits
+
+    def _canonical_flip_and_key_c(self, child_grp, ng, people_order=None, want_key=True):
+        lib = _slots_lib()
+        q = self.quotient()
+        nc = q.n_classes
+        if people_order is None:
+            p_ord = None
+            p_len = self.n
+        else:
+            p_ord = np.ascontiguousarray(people_order, dtype=np.int32)
+            p_len = int(p_ord.size)
+        cg = np.ascontiguousarray(child_grp, dtype=np.int32)
+        m_rgs = p_len * self.S
+        buf = _scratch(max(nc, m_rgs), self.n)
+        rc = lib.ped_canonical_flip(
+            self.n, self.S, nc,
+            q.mother.ctypes.data, q.father.ctypes.data, q.node_of_row.ctypes.data,
+            p_ord.ctypes.data if p_ord is not None else None, p_len,
+            cg.ctypes.data, int(ng),
+            buf['flip_p'], buf['rgs_p'] if want_key else None,
+        )
+        if rc != 0:
+            raise MemoryError('ped_canonical_flip failed')
+        return (buf['flip'][:nc].astype(bool),
+                buf['rgs'][:m_rgs].tobytes() if want_key else None)
+
+    def _component_canonical_flip(self, masks=None, people_order=None,
+                                  exact_groups=MAX_EXACT_GROUPS):
+        """Exact mirror-group flip vector minimizing the RGS key over `people_order` (default
+        0..n-1), factored independently by quotient connected components and solved exactly
+        via incremental RGS frontier / branch-and-bound (exact for any number of groups)."""
+        del exact_groups
+        q = self.quotient()
+        nc = q.n_classes
+        if masks is None:
+            if _slots_lib() is not None:
+                cg, _, ng = self._mirror_info_c()
+                if ng == 0:
+                    return np.zeros(nc, dtype=bool)
+                return self._canonical_flip_and_key_c(cg, ng, people_order=people_order,
+                                                      want_key=False)[0]
+            masks = self.mirror_groups()
+        if not masks:
+            return np.zeros(nc, dtype=bool)
+        if _slots_lib() is not None:
+            cg = np.full(nc, -1, dtype=np.int32)
+            for g, mk in enumerate(masks):
+                cg[mk] = g
+            return self._canonical_flip_and_key_c(cg, len(masks), people_order=people_order,
+                                                  want_key=False)[0]
+        flip = np.zeros(nc, dtype=bool)
+        comp_of = self._quotient_components()
+        comp_masks = {}
+        for mk in masks:
+            nz = np.flatnonzero(mk)
+            if nz.size:
+                comp_masks.setdefault(comp_of[int(nz[0])], []).append(mk)
+        if not comp_masks:
+            return flip
+        p_ord = (list(range(self.n)) if people_order is None
+                 else np.asarray(people_order, dtype=np.int64).tolist())
+        nor_l = q.node_of_row.tolist()
+        mo_l, fa_l = q.mother.tolist(), q.father.tolist()
+        comp_people = {}
+        for p in p_ord:
+            r = comp_of[nor_l[p]]
+            if r in comp_masks:
+                comp_people.setdefault(r, []).append(p)
+        for r, cmasks in comp_masks.items():
+            plist = comp_people.get(r)
+            if not plist:
+                continue
+            k_r = len(cmasks)
+            loc_cgrp = [-1] * nc
+            for g, mk in enumerate(cmasks):
+                for c in np.flatnonzero(mk).tolist():
+                    loc_cgrp[c] = g
+            bits = self._solve_component_exact_py(nc, self.S, mo_l, fa_l, nor_l,
+                                                  plist, loc_cgrp, k_r)
+            for b, mk in zip(bits, cmasks):
+                if b:
+                    flip |= mk
+        return flip
+
+    def _mirror_info_c(self):
+        """(child_grp[nc], parent_grp[nc], ng) via _ped_slots.c."""
+        lib = _slots_lib()
+        q = self.quotient()
+        nc = q.n_classes
+        buf = _scratch(nc, self.n)
+        qpin = q.pinned.view(np.uint8)
+        rc = lib.ped_mirror_groups(
+            self.n, self.S, nc,
+            q.cls.ctypes.data, q.mother.ctypes.data, q.father.ctypes.data,
+            q.row.ctypes.data, qpin.ctypes.data, self.sex.ctypes.data,
+            q.node_of_row.ctypes.data,
+            buf['cg_p'], buf['pg_p'], ctypes.byref(buf['out_ng']),
+        )
+        if rc != 0:
+            raise MemoryError('ped_mirror_groups failed')
+        return buf['cg'][:nc].copy(), buf['pg'][:nc].copy(), int(buf['out_ng'].value)
+
+    def _mirror_and_canon_c(self):
+        """(canonical_key_bytes, masks_list, parent_group_int64) in minimal C calls/allocs."""
+        lib = _slots_lib()
+        q = self.quotient()
+        nc = q.n_classes
+        N = self._L.N
+        buf = _scratch(max(nc, N), self.n)
+        qpin = q.pinned.view(np.uint8)
+        rc = lib.ped_mirror_groups(
+            self.n, self.S, nc,
+            q.cls.ctypes.data, q.mother.ctypes.data, q.father.ctypes.data,
+            q.row.ctypes.data, qpin.ctypes.data, self.sex.ctypes.data,
+            q.node_of_row.ctypes.data,
+            buf['cg_p'], buf['pg_p'], ctypes.byref(buf['out_ng']),
+        )
+        if rc != 0:
+            raise MemoryError('ped_mirror_groups failed')
+        ng = int(buf['out_ng'].value)
+        pg = buf['pg'][:nc].astype(np.int64)
+        if ng == 0:
+            return q.cls.astype('>i4').tobytes(), [], pg
+        rc2 = lib.ped_canonical_flip(
+            self.n, self.S, nc,
+            q.mother.ctypes.data, q.father.ctypes.data, q.node_of_row.ctypes.data,
+            None, self.n,
+            buf['cg_p'], ng,
+            buf['flip_p'], buf['rgs_p'],
+        )
+        if rc2 != 0:
+            raise MemoryError('ped_canonical_flip failed')
+        cg = buf['cg'][:nc]
+        cand = [cg == g for g in range(ng)]
+        return buf['rgs'][:N].tobytes(), cand, pg
+
     def mirror_groups(self):
         """Flip masks (bool per class: swap its parents) of the unoriented groups whose swap
         changes the partition."""
         q = self.quotient()
+        if _slots_lib() is not None:
+            cg, _, ng = self._mirror_info_c()
+            if ng == 0:
+                return []
+            return [cg == g for g in range(ng)]
         base = _rgs_key(q.cls)
         masks = {}
         for c in self.couples():
@@ -891,49 +1905,67 @@ class Partition:
 
     def multiplicity(self):
         """Number of distinct mirror images of this hypothesis (1 when every group is oriented
-        or symmetric); beyond MAX_EXACT_GROUPS groups, 2**k with the flips taken as
-        independent."""
-        keys = self.mirror_keys()
-        return 2 ** len(self.mirror_groups()) if keys is None else len(keys)
+        or symmetric); factored by quotient connected components (exact per component up to
+        MAX_EXACT_GROUPS groups, 2**k_r for larger components)."""
+        masks = self.mirror_groups()
+        if not masks:
+            return 1
+        q = self.quotient()
+        comp_of = self._quotient_components()
+        comp_masks = {}
+        for mk in masks:
+            nz = np.flatnonzero(mk)
+            if nz.size:
+                comp_masks.setdefault(comp_of[int(nz[0])], []).append(mk)
+        nor = q.node_of_row.tolist()
+        comp_people = {}
+        for p in range(self.n):
+            r = comp_of[nor[p]]
+            if r in comp_masks:
+                comp_people.setdefault(r, []).append(p)
+        from . import keys as _keys
+        mult = 1
+        for r, cmasks in comp_masks.items():
+            k_r = len(cmasks)
+            if k_r == 1:
+                mult *= 2
+            elif k_r <= MAX_EXACT_GROUPS:
+                p_arr = np.array(comp_people[r], dtype=np.int64)
+                bits = ((np.arange(1 << k_r, dtype=np.int64)[:, None]
+                         >> np.arange(k_r - 1, -1, -1, dtype=np.int64)[None, :]) & 1)
+                flips = (bits @ np.array(cmasks, dtype=np.int64)) % 2 == 1
+                lab = _keys.relabel_rows(self._image_people_batch(flips, p_arr)).astype('>i4')
+                mult *= len({row.tobytes() for row in lab})
+            else:
+                mult *= 2 ** k_r
+        return mult
 
     def _canonical_flip(self):
-        masks = self.mirror_groups()
-        q = self.quotient()
-        flip = np.zeros(q.n_classes, dtype=bool)
-        if len(masks) <= MAX_EXACT_GROUPS:
-            best = None
-            for bits in itertools.product((False, True), repeat=len(masks)):
-                fl = np.zeros(q.n_classes, dtype=bool)
-                for b, mk in zip(bits, masks):
-                    if b:
-                        fl ^= mk
-                k = _rgs_key(self._image(fl))
-                if best is None or k < best:
-                    best, flip = k, fl
-            return flip
-        # greedy local minimum: flip any group that lowers the key, until none does
-        cur = _rgs_key(self._image(flip))
-        improved = True
-        while improved:
-            improved = False
-            for mk in masks:
-                k = _rgs_key(self._image(flip ^ mk))
-                if k < cur:
-                    cur, flip, improved = k, flip ^ mk, True
-        return flip
+        return self._component_canonical_flip()
 
     def canonical_key(self):
-        """Key shared by all mirror images of this hypothesis: the smallest image key.  Exact
-        up to MAX_EXACT_GROUPS unoriented groups whose swap matters; beyond that a greedy
-        local minimum, which can fail to merge some mirror images (never merges different
-        pedigrees)."""
+        """Key shared by all mirror images of this hypothesis: the smallest image key,
+        computed exactly via component-factored incremental RGS branch-and-bound."""
+        if _slots_lib() is not None:
+            cg, _, ng = self._mirror_info_c()
+            if ng == 0:
+                return self.quotient().cls.astype('>i4').tobytes()
+            return self._canonical_flip_and_key_c(cg, ng, want_key=True)[1]
         return _rgs_key(self._image(self._canonical_flip()))
 
     def canonical(self):
         """The mirror image whose key is `canonical_key()`, as a new partition."""
+        if self._canon is not None:
+            return self._canon
         q = self.quotient()
-        labels = self._image(self._canonical_flip())
-        return self._from_classes(labels, q.pinned)
+        flip = self._canonical_flip()
+        if not flip.any():
+            self._canon = self
+            return self
+        c = self._from_classes(self._image(flip), q.pinned)
+        c._canon = c
+        self._canon = c
+        return c
 
     # -- construction from labels or a known pedigree -------------------------------------------
 
@@ -970,28 +2002,30 @@ class Partition:
         p.__dict__.update(self.__dict__)
         rep = first                                  # root slot of each class
         parent = rep[inv]
-        p._parent = parent.tolist()
-        size = np.zeros(L.N, dtype=np.int64)
+        p._parent = parent.astype(np.int32)
+        size = np.zeros(L.N, dtype=np.int32)
         size[rep] = np.bincount(inv, minlength=nc)
-        p._size = size.tolist()
-        csex = np.full(L.N, -1, dtype=np.int64)
+        p._size = size
+        csex = np.full(L.N, -1, dtype=np.int8)
         csex[rep] = smax
-        p._csex = csex.tolist()
-        row = np.full(L.N, -1, dtype=np.int64)
-        row[rep[inv[L.self_slots]]] = np.arange(self.n)
-        p._row = row.tolist()
-        up = np.full(L.N, -1, dtype=np.int64)
-        upc = np.full(nc, -1, dtype=np.int64)
+        p._csex = csex
+        row = np.full(L.N, -1, dtype=np.int32)
+        row[rep[inv[L.self_slots]]] = np.arange(self.n, dtype=np.int32)
+        p._row = row
+        up = np.full(L.N, -1, dtype=np.int32)
+        upc = np.full(nc, -1, dtype=np.int32)
         np.maximum.at(upc, inv[L.inner], L.inner)
         up[rep] = upc
-        p._up = up.tolist()
-        pin = np.zeros(L.N, dtype=bool)
+        p._up = up
+        pin = np.zeros(L.N, dtype=np.uint8)
         if pinned is not None:
             pinned = np.asarray(pinned, dtype=bool)
             pin[rep] = pinned[uniq]
-        p._pin = pin.tolist()
+        p._pin = pin
         p._q = None
         p._H = None
+        p._ty = None
+        p._canon = None
         p._check()
         return p
 
@@ -1101,7 +2135,7 @@ class Partition:
                 out.append('%s%s.%s' % (_schema.LATENT_PREFIX, iids[order[r]], slot_path(k)))
         return np.array(out, dtype=str)
 
-    def pedigree_table(self, iids=None, *, block=0, pedigree=0, latent='used'):
+    def pedigree_table(self, iids=None, *, block=0, pedigree=0, latent='used', validate=True):
         """This hypothesis as rows of the schema table 'pedigrees'.  latent='used' lists the
         sampled people, their parents, and every latent person at or below one with two or
         more children (where lines of descent branch: the people the hypothesis says something
@@ -1130,8 +2164,9 @@ class Partition:
             return np.where((p >= 0) & keep[np.maximum(p, 0)], names[np.maximum(p, 0)], '')
 
         sexnames = _schema.sex_int8_to_names(q.sex[idx])
-        t = {'block': np.full(idx.size, block), 'pedigree': np.full(idx.size, pedigree),
+        t = {'block': np.full(idx.size, block, dtype=np.int64),
+             'pedigree': np.full(idx.size, pedigree, dtype=np.int64),
              'iid': names[idx], 'father': parent_name(q.father[idx]),
              'mother': parent_name(q.mother[idx]), 'sex': sexnames,
              'sampled': q.row[idx] >= 0}
-        return _schema.validate_table('pedigrees', t)
+        return _schema.validate_table('pedigrees', t) if validate else t

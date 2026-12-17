@@ -671,7 +671,10 @@ def test_ped_e5_multiway_observations_and_side_term_exact():
     idx = Seg.SegmentIndex(seg_tab)
     P0 = Sl.Partition(n)
     for switch in (0.0, 0.005):
-        params = Mw.MultiwayParams(terms=('side', 'overlap'), switch_per_cm=switch)
+        # Exact component-factoring check (Phase 0); Phase 2 default ICM (max_exact_free=4)
+        # is validated separately in test_ped_impute_phase2.py.
+        params = Mw.MultiwayParams(terms=('side', 'overlap'), switch_per_cm=switch,
+                                   max_exact_free=None)
         mw = Mw.Multiway(idx, iids, params=params)
         ev = Mw.BlockEvidence(mw, P0, iids)
         ev._set_candidates({0: list(range(1, n))})

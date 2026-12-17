@@ -148,6 +148,45 @@ def symm(A, B):
     return getattr(_blas, p + 'symm')(1.0, A, B, lower=1)
 
 
+def gemm(A, B, alpha=1.0, beta=0.0, C=None, transa='N', transb='N'):
+    '''C <- alpha op(A) op(B) + beta C on column-major float32/float64 arrays (including
+    row-sliced Fortran views with stride[0] == itemsize and leading dimension ld >= rows).'''
+    p = 's' if A.dtype == np.float32 else 'd'
+    ta, tb = transa.upper(), transb.upper()
+    m = A.shape[0] if ta == 'N' else A.shape[1]
+    k = A.shape[1] if ta == 'N' else A.shape[0]
+    n = B.shape[1] if tb == 'N' else B.shape[0]
+    if C is None:
+        C = np.zeros((m, n), dtype=A.dtype, order='F')
+        beta = 0.0
+    if _mkl is not None and (A.strides[0] == A.itemsize and B.strides[0] == B.itemsize
+                             and C.strides[0] == C.itemsize):
+        lda = max(A.shape[0], A.strides[1] // A.itemsize)
+        ldb = max(B.shape[0], B.strides[1] // B.itemsize)
+        ldc = max(C.shape[0], C.strides[1] // C.itemsize)
+        mi, ni, ki = _ci(m), _ci(n), _ci(k)
+        ldai, ldbi, ldci = _ci(lda), _ci(ldb), _ci(ldc)
+        ft = ctypes.c_float if p == 's' else ctypes.c_double
+        av, bv = ft(alpha), ft(beta)
+        getattr(_mkl, p + 'gemm_')(ta.encode('ascii'), tb.encode('ascii'),
+                                   ctypes.byref(mi), ctypes.byref(ni), ctypes.byref(ki),
+                                   ctypes.byref(av), _p(A), ctypes.byref(ldai),
+                                   _p(B), ctypes.byref(ldbi),
+                                   ctypes.byref(bv), _p(C), ctypes.byref(ldci))
+        return C
+    opA = A if ta == 'N' else A.T
+    opB = B if tb == 'N' else B.T
+    if beta == 0.0:
+        np.matmul(opA, opB, out=C)
+        if alpha != 1.0:
+            C *= alpha
+    else:
+        if beta != 1.0:
+            C *= beta
+        C += (alpha * (opA @ opB)) if alpha != 1.0 else (opA @ opB)
+    return C
+
+
 def syevd(A):
     '''Eigendecomposition of the symmetric matrix whose lower triangle is in A (Fortran
     order); A is overwritten by the eigenvectors.  Returns the eigenvalues (ascending).'''

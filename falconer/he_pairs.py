@@ -2,6 +2,8 @@ r"""Haseman-Elston regression over a set of pairs, with pair-level regressors.
 
     from falconer import he
     res = he.fit_pairs([R_oo, R_pp, R_op], y, X)                   # sparse (or dense) matrices
+    out = he.fit_pairs([R_oo, R_pp, R_op], Y, X)                   # Y (n, T): a list of T results,
+                                                                    # the moments shared
     res = he.fit_pairs({'D_TT': (i, x, d_tt), 'D_UT': (i, x, d_ut)}, y, pairs=focal,
                        groups=family)                               # a pair table, D-0190 pairs
     res.get('var', 'D_TT'), res.get('var_e'), res.loo
@@ -87,6 +89,18 @@ model within blocks, test, test within blocks; two entries per pair, 12 bytes ea
 the elementwise products formed one at a time.  Measured peak, inputs included: about 200
 bytes per stored pair per component (K = 3, 0.5 to 2 million pairs, n = 20000), so about
 80 GB for 10^8 pairs and K = 4.  Larger sets need chunking over pairs (not implemented).
+
+Several phenotypes
+------------------
+y may be an (n, T) matrix whose columns share one missingness pattern (and so the individuals
+used, the projection and the blocks).  Only the right-hand sides q, their block deletions and
+var_y depend on the phenotype; M and its deletions DM are computed once, and the
+delete-one-block systems are solved for all T right-hand sides together.  The sandwich's
+covariance of q is quadratic in the fitted (b, var_e), so its probe products are computed once
+for every pair of terms of W (`_sandwich_multi`: (2 (K + 1) + 1)(K + 1) products with the
+matrices per probe, against 2 (K + 1) + K for one phenotype) from the same probes, and each
+phenotype then takes a small contraction.  Every result equals the fit of its column alone to
+rounding.  The exact sandwich (n_probes=0) is computed per phenotype.
 
 Low-rank parts of the unlisted pairs
 ------------------------------------
@@ -441,7 +455,12 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
                 matrix (dense or scipy.sparse; unstored entries are 0) or a pair table
                 (i, x, values) (one row per unordered pair; unlisted pairs are 0); or a
                 SparseGRMs.  `table_regressors(i, x, columns)` builds the dict of a pair table
-    y           (n,) phenotype; NaN = missing
+    y           (n,) phenotype, or (n, T) several phenotypes with one missingness pattern (a
+                row observed in every column or in none); NaN = missing.  With (n, T) the
+                result is a list of T HEPairsResult, each equal (to rounding) to the fit of
+                that column alone: the moment matrices, their block deletions and the
+                sandwich's probe products are computed once (module docstring, Several
+                phenotypes)
     X           (n, c) covariates or None (an intercept is added unless add_intercept=False)
     pairs       None (all pairs), a boolean (n,) focal mask (pairs with at least one focal
                 member), 'listed' (the pairs some regressor stores) or (i, x) (an explicit
@@ -492,11 +511,19 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
         raise ValueError('give names or grm_names, not both')
     names = grm_names if names is None else names
     y = np.asarray(y, dtype=np.float64)
-    if y.ndim == 2 and y.shape[1] == 1:
-        y = y[:, 0]
-    if y.ndim != 1:
-        raise ValueError('y must be (n,), got shape %s' % (y.shape,))
-    n_all = len(y)
+    multi = y.ndim == 2
+    if y.ndim not in (1, 2):
+        raise ValueError('y must be (n,) or (n, T), got shape %s' % (y.shape,))
+    Y = y if multi else y[:, None]
+    T = Y.shape[1]
+    if T == 0:
+        raise ValueError('y has no phenotype column')
+    fin = np.isfinite(Y)
+    if multi and not np.all(fin == fin[:, :1]):
+        raise ValueError('the phenotypes of y (n, T) must share one missingness pattern (a row is '
+                         'observed in every column or in none); fit groups of columns with the same '
+                         'pattern separately')
+    n_all = Y.shape[0]
     items = _components(regressors, names)
     comps = [nm for nm, _ in items]
     K = len(comps)
@@ -516,7 +543,7 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
     if add_intercept:
         Xm = np.column_stack([np.ones(n_all), Xm])
         cnames = ['intercept'] + cnames
-    ok = np.isfinite(y) & np.all(np.isfinite(Xm), axis=1)
+    ok = fin[:, 0] & np.all(np.isfinite(Xm), axis=1)
 
     # the set of pairs
     focal = None
@@ -655,12 +682,13 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
     # residuals
     inout = import_tool('fastgreml', 'inout')
     Xk, cnames = inout.independent_columns(Xm[used], cnames, say)
+    Yu = Y[used]
     if Xk.shape[1]:
         Qm, _ = qr(Xk, mode='economic')
-        r = y[used] - Qm @ (Qm.T @ y[used])
+        R = Yu - Qm @ (Qm.T @ Yu)
     else:
         Qm = np.zeros((n, 0))
-        r = y[used].copy()
+        R = Yu.copy()
     c_cols = Xk.shape[1]
 
     # blocks
@@ -705,63 +733,91 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
         n_pairs = len(Vt)
     if not has_lr and not np.any(Vt != 0):
         raise ValueError('no pair of the set has a nonzero regressor')
+    if not has_lr:
+        empty = [nm for k, nm in enumerate(comps) if not np.any(Vt[:, k] != 0)]
+        if empty:
+            raise ValueError('no pair of the set has a nonzero value of %s (every such pair is outside '
+                             'the set or left out by exclude_within / exclude_pairs): drop the '
+                             'component or keep its pairs' % ', '.join(empty))
     if has_lr:
         Kmod, At = _low_rank_operators(n, comps, lr, Kmod, Kw, Vt, ti, tj, same_t, gfoc,
                                        lab_code[used] if lab_code is not None else None, ex_keys,
                                        block)
-        M, q, DM, Dq = _moments_lr(At, Kmod, Qm, r, block, B)
+        M, DM = _moments_lr(At, Kmod, Qm, block, B)
+        q, Dq = _qmoments_lr(At, R, block, B)
     else:
-        M, q, DM, Dq = _moments(At, Aw, Kmod, Kw, Qm, r, block, B)
+        M, DM = _moments(At, Aw, Kmod, Kw, Qm, block, B)
+        q, Dq = _qmoments(At, Aw, R, block, B)
     try:
-        theta = np.linalg.solve(M, q)
+        Theta = np.linalg.solve(M, q.T).T                  # (T, K + 1)
     except np.linalg.LinAlgError:
         raise ValueError('the regressors are collinear over the set of pairs')
-    Qr = float(r @ r)
+    Qr = np.einsum('it,it->t', R, R)
     dof = n - c_cols
     var_y = Qr / dof
-    est = np.r_[theta, var_y]
 
-    # jackknife
-    Qb = np.bincount(block, weights=r * r, minlength=B)
+    # jackknife: the moment matrices are shared by the phenotypes, only q differs
+    Qb = np.zeros((B, T))
+    for t in range(T):
+        Qb[:, t] = np.bincount(block, weights=R[:, t] * R[:, t], minlength=B)
     nb = np.bincount(block, minlength=B)
-    loo = np.empty((B, K + 2))
+    loo = np.empty((T, B, K + 2))
     for b in range(B):
         try:
-            tb = np.linalg.solve(M - DM[b], q - Dq[b])
+            tb = np.linalg.solve(M - DM[b], (q - Dq[:, b]).T).T
         except np.linalg.LinAlgError:
-            tb = np.full(K + 1, np.nan)
-        loo[b] = np.r_[tb, (Qr - Qb[b]) / max(dof - nb[b], 1)]
-    with np.errstate(invalid='ignore'):
-        Dl = loo - loo.mean(axis=0)
-        cov_jk = (B - 1) / B * Dl.T @ Dl
+            tb = np.full((T, K + 1), np.nan)
+        loo[:, b, :K + 1] = tb
+        loo[:, b, K + 1] = (Qr - Qb[b]) / max(dof - nb[b], 1)
 
     # sandwich
-    cov_sw = None
+    cov_sws = [None] * T
     probes, sseed = 0, None
     if se == 'sandwich':
-        cov_sw = _sandwich(n, Qm, Kmod, At, theta, M, dof, int(n_probes), int(seed))
         probes = int(n_probes)
         sseed = int(seed) if probes else None
-    cov_all = cov_sw if se == 'sandwich' else cov_jk
-    sd = np.sqrt(np.maximum(np.diag(cov_all), 0.0))
-    sel = list(range(K + 1))
-    res = HEPairsResult(
-        components=comps, covariates=list(cnames), n=int(n), n_pairs=int(n_pairs), n_stored=int(len(Vt)),
-        pair_set=mode, var=est[sel], var_se=sd[sel], cov=cov_all[np.ix_(sel, sel)],
-        var_y=float(var_y), var_y_se=float(sd[K + 1]),
-        se_method=se, estimates=est, estimates_cov=cov_all, cov_jackknife=cov_jk, cov_sandwich=cov_sw,
-        n_blocks=int(B), block_method=bmethod, loo=loo, jackknife=loo[:, sel], se_probes=probes, se_seed=sseed,
-        M=M, q=q, block=block, individuals=used, messages=msgs,
-        diagnostics=dict(condition=float(np.linalg.cond(M)), n_covariates=int(c_cols),
-                         n_stored_any=int(n_stored_all), mean_diag=[float(np.mean(d)) for d in dvec],
-                         low_rank=[nm for nm in comps if lr[nm] is not None]))
-    say('Haseman-Elston over pairs (%s): n = %d, %d pairs (%d with a stored regressor), standard errors: %s'
+        if T > 1 and probes:
+            cov_sws = _sandwich_multi(n, Qm, Kmod, At, Theta, M, dof, probes, int(seed))
+        else:
+            cov_sws = [_sandwich(n, Qm, Kmod, At, Theta[t], M, dof, probes, int(seed)) for t in range(T)]
+    shared = list(msgs)
+    say('Haseman-Elston over pairs (%s): n = %d, %d pairs (%d with a stored regressor), standard errors: %s%s'
         % (mode, n, n_pairs, len(Vt), 'jackknife over %d blocks (%s)' % (B, bmethod) if se == 'jackknife'
-           else ('exact sandwich' if not probes else 'sandwich from %d probes (seed %d)' % (probes, sseed))))
-    for e in res.table():
-        say('  %-24s %12.6g  (se %.4g)' % (e.name, e.estimate, e.se))
-    res.timing = dict(total=time.time() - t_start)
-    return res
+           else ('exact sandwich' if not probes else 'sandwich from %d probes (seed %d)' % (probes, sseed)),
+           '; %d phenotypes sharing the moments' % T if multi else ''))
+    head = msgs[len(shared):]
+    sel = list(range(K + 1))
+    cond = float(np.linalg.cond(M))
+    elapsed = time.time() - t_start
+    out = []
+    for t in range(T):
+        lt = loo[t]
+        with np.errstate(invalid='ignore'):
+            Dl = lt - lt.mean(axis=0)
+            cov_jk = (B - 1) / B * Dl.T @ Dl
+        cov_sw = cov_sws[t]
+        cov_all = cov_sw if se == 'sandwich' else cov_jk
+        sd = np.sqrt(np.maximum(np.diag(cov_all), 0.0))
+        est = np.r_[Theta[t], var_y[t]]
+        res = HEPairsResult(
+            components=comps, covariates=list(cnames), n=int(n), n_pairs=int(n_pairs), n_stored=int(len(Vt)),
+            pair_set=mode, var=est[sel], var_se=sd[sel], cov=cov_all[np.ix_(sel, sel)],
+            var_y=float(var_y[t]), var_y_se=float(sd[K + 1]),
+            se_method=se, estimates=est, estimates_cov=cov_all, cov_jackknife=cov_jk, cov_sandwich=cov_sw,
+            n_blocks=int(B), block_method=bmethod, loo=lt, jackknife=lt[:, sel], se_probes=probes,
+            se_seed=sseed, M=M, q=q[t], block=block, individuals=used, messages=list(shared) + list(head),
+            diagnostics=dict(condition=cond, n_covariates=int(c_cols),
+                             n_stored_any=int(n_stored_all), mean_diag=[float(np.mean(d)) for d in dvec],
+                             low_rank=[nm for nm in comps if lr[nm] is not None], n_phenotypes=int(T)))
+        lines = (['phenotype %d of %d' % (t + 1, T)] if multi else []) + \
+            ['  %-24s %12.6g  (se %.4g)' % (e.name, e.estimate, e.se) for e in res.table()]
+        for line in lines:
+            res.messages.append(line)
+            if log is not None:
+                log(line)
+        res.timing = dict(total=elapsed, shared_by=int(T))
+        out.append(res)
+    return out if multi else out[0]
 
 
 def _low_rank_arg(low_rank, comps, n):
@@ -894,7 +950,7 @@ def _rowkron(A, B):
     return (A[:, :, None] * B[:, None, :]).reshape(A.shape[0], -1)
 
 
-def _moments_lr(At, Kmod, U, r, block, B):
+def _moments_lr(At, Kmod, U, block, B):
     """`_moments` for sparse + low-rank matrices (`_SLR`): the same equations and per-block
     deletions.  With PAP = A_sp + X Y' (X = [X_A, -U, -W, U S], Y = [Y_A, W, U, U]) the row
     sums of (PAP) o K are sums of: A_sp o K_sp (sparse); rowdot(X_K, A_sp Y_K) and
@@ -902,7 +958,6 @@ def _moments_lr(At, Kmod, U, r, block, B):
     Kronecker products); within a block the same with the within-block sparse parts and
     per-block sums of the right factors."""
     K = len(At)
-    n = len(r)
     nA = K + 1
 
     def per_block(rho, rho_w):
@@ -915,9 +970,7 @@ def _moments_lr(At, Kmod, U, r, block, B):
         return G
 
     M = np.zeros((nA, nA))
-    q = np.zeros(nA)
     DM = np.zeros((B, nA, nA))
-    Dq = np.zeros((B, nA))
     KU = [Kk @ U for Kk in Kmod]
     KwU = [Kk.within(U, block, B) for Kk in Kmod]
     for a in range(K):
@@ -926,9 +979,6 @@ def _moments_lr(At, Kmod, U, r, block, B):
         S = U.T @ W
         X = np.hstack([A.X, -U, -W, U @ S])
         Y = np.hstack([A.Y, W, U, U])
-        Ar, Awr = A @ r, A.within(r, block, B)
-        q[a] = float(r @ Ar)
-        Dq[:, a] = per_block(r * Ar, r * Awr)
         for k in range(K):
             Kk = Kmod[k]
             rho = np.asarray(A.sp.multiply(Kk.sp).sum(axis=1)).reshape(-1)
@@ -957,9 +1007,7 @@ def _moments_lr(At, Kmod, U, r, block, B):
     pd = 1.0 - _rowdot(U, U)
     M[K, K] = float(pd.sum())
     DM[:, K, K] = np.bincount(block, weights=pd, minlength=B)
-    q[K] = float(r @ r)
-    Dq[:, K] = np.bincount(block, weights=r * r, minlength=B)
-    return M, q, DM, Dq
+    return M, DM
 
 
 def _set_count(g, lab):
@@ -978,25 +1026,23 @@ def _rowdot(X, Y):
     return np.einsum('ij,ij->i', X, Y) if X.shape[1] else np.zeros(X.shape[0])
 
 
-def _moments(At, Aw, Kmod, Kw, U, r, block, B):
-    """The moment equations M theta = q of falconer.he.fit (diagonal=False), with test matrices
+def _moments(At, Aw, Kmod, Kw, U, block, B):
+    """The left-hand side M of the moment equations M theta = q of falconer.he.fit
+    (diagonal=False), which does not depend on the phenotype (q: `_qmoments`), with test matrices
     At (the set's pairs, zero diagonal) and model matrices Kmod (every pair, with the diagonal),
-    and per jackknife block the contributions DM[b], Dq[b] of every pair with a member in block b
+    and per jackknife block the contributions DM[b] of every pair with a member in block b
     (the projection P = I - U U' kept): for the a-th test and k-th model matrix the terms
     t_ij = (P A_a P)_ij K_k,ij, with (P A P)_ij = A_ij - u_i'w_j - w_i'u_j + u_i'S u_j
     (w = A U, S = U'A U), summed as 2 (row sums) - (row sums within the block) over the block's
     members, as he.fit's jackknife does."""
     K = len(At)
-    n = len(r)
     nA = K + 1
 
     def per_block(rho, rho_w):
         return np.bincount(block, weights=2.0 * rho - rho_w, minlength=B)
 
     M = np.zeros((nA, nA))
-    q = np.zeros(nA)
     DM = np.zeros((B, nA, nA))
-    Dq = np.zeros((B, nA))
     KU = [Kk @ U for Kk in Kmod]
     KwU = [Kk @ U for Kk in Kw]
     for a in range(K):
@@ -1004,9 +1050,6 @@ def _moments(At, Aw, Kmod, Kw, U, r, block, B):
         W = np.asarray(A @ U)
         S = U.T @ W
         US = U @ S
-        Ar, Awr = np.asarray(A @ r), np.asarray(Aw_ @ r)
-        q[a] = float(r @ Ar)
-        Dq[:, a] = per_block(r * Ar, r * Awr)
         for k in range(K):
             E = np.asarray(A.multiply(Kmod[k]).sum(axis=1)).reshape(-1)
             Ew = np.asarray(A.multiply(Kw[k]).sum(axis=1)).reshape(-1)
@@ -1027,9 +1070,36 @@ def _moments(At, Aw, Kmod, Kw, U, r, block, B):
     pd = 1.0 - _rowdot(U, U)
     M[K, K] = float(pd.sum())
     DM[:, K, K] = np.bincount(block, weights=pd, minlength=B)
-    q[K] = float(r @ r)
-    Dq[:, K] = np.bincount(block, weights=r * r, minlength=B)
-    return M, q, DM, Dq
+    return M, DM
+
+
+def _qmoments(At, Aw, R, block, B):
+    """The right-hand sides of `_moments`' equations for every phenotype: q (T, K + 1) with
+    q[t, a] = r_t' A_a r_t (a < K) and r_t' r_t, and Dq (T, B, K + 1) their per-block
+    contributions (2 (row sums) - (row sums within the block) over the block's members).  R is
+    (n, T), the residualized phenotypes.  Only these depend on y."""
+    K = len(At)
+    T = R.shape[1]
+    q = np.zeros((T, K + 1))
+    Dq = np.zeros((T, B, K + 1))
+    for a in range(K):
+        AR = np.asarray(At[a] @ R)
+        AwR = np.asarray(Aw[a] @ R) if Aw is not None else At[a].within(R, block, B)
+        AR = AR.reshape(R.shape)
+        AwR = np.asarray(AwR).reshape(R.shape)
+        for t in range(T):
+            rho, rho_w = R[:, t] * AR[:, t], R[:, t] * AwR[:, t]
+            q[t, a] = float(R[:, t] @ AR[:, t])
+            Dq[t, :, a] = np.bincount(block, weights=2.0 * rho - rho_w, minlength=B)
+    for t in range(T):
+        q[t, K] = float(R[:, t] @ R[:, t])
+        Dq[t, :, K] = np.bincount(block, weights=R[:, t] * R[:, t], minlength=B)
+    return q, Dq
+
+
+def _qmoments_lr(At, R, block, B):
+    """`_qmoments` for sparse + low-rank test matrices (`_SLR`)."""
+    return _qmoments(At, None, R, block, B)
 
 
 def _sym(n, r, c, v):
@@ -1084,3 +1154,54 @@ def _sandwich(n, Qm, Kmod, At, theta, M, dof, n_probes, seed):
     J[:K + 1] = Minv
     J[K + 1, K] = 1.0 / dof
     return J @ Cq @ J.T
+
+
+def _sandwich_multi(n, Qm, Kmod, At, Theta, M, dof, n_probes, seed):
+    """`_sandwich` for T phenotypes at once, from the same probes.  W = sum_m theta_m W_m with
+    W_m = P K_m P (W_K = P, the error term), so the probe sum S[a, b] = sum_z (C_a z)' W C_b W z
+    of `_sandwich` is sum_{l, m} theta_l theta_m G[a, b, l, m] with
+    G[a, b, l, m] = sum_z (W_l C_a z)' (C_b W_m z) (W_l symmetric).  G does not depend on the
+    phenotype: it costs (2 A + 1)(K + 1) products with the matrices per probe, against
+    (2 A + K) for one phenotype, and each phenotype then takes a (K + 1)^2 contraction.  The
+    probes are the same Rademacher vectors as `_sandwich`'s (one generator, drawn in order),
+    so each covariance equals `_sandwich`'s to rounding.  Returns a list of T covariances."""
+    K = len(At)
+    A = K + 1
+    nm = K + 1
+
+    def proj(Z):
+        return Z - Qm @ (Qm.T @ Z) if Qm.shape[1] else Z
+
+    def Wm(m, Z):                                   # W_m Z
+        Z = proj(Z)
+        return proj(np.asarray(Kmod[m] @ Z)) if m < K else Z
+
+    def Cz(a, Z):
+        return np.asarray(At[a] @ Z) if a < K else Z
+    rng = np.random.default_rng(seed)
+    step = max(1, min(n_probes, (1 << 24) // max(n * (A * nm + A + 3), 1)))
+    G = np.zeros((A, A, nm, nm))
+    for lo in range(0, n_probes, step):
+        bsz = min(step, n_probes - lo)
+        Z = np.where(rng.random((bsz, n)) < 0.5, -1.0, 1.0).T
+        H = np.empty((A, nm, n, bsz))
+        for m in range(nm):
+            WZ = Wm(m, Z)
+            for b in range(A):
+                H[b, m] = Cz(b, WZ)                                     # C_b W_m Z
+        for a in range(A):
+            CaZ = Cz(a, Z)
+            for l_ in range(nm):
+                Gal = Wm(l_, CaZ)                                       # W_l C_a Z
+                G[a, :, l_, :] += np.tensordot(H, Gal, axes=([2, 3], [0, 1]))
+        del H
+    Minv = np.linalg.inv(M)
+    out = []
+    for th in Theta:
+        S = np.einsum('ablm,l,m->ab', G, th, th)
+        Cq = (S + S.T) / n_probes
+        J = np.zeros((K + 2, A))
+        J[:K + 1] = Minv
+        J[K + 1, K] = 1.0 / dof
+        out.append(J @ Cq @ J.T)
+    return out

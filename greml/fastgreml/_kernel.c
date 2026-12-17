@@ -105,8 +105,8 @@ void fg_lincomb_multi_f(const float *const *G, const double *coef, int K, int64_
 }
 
 /* Y (n x b, double, column-major) = scale * G * X for a packed symmetric G and a few
- * vectors X (n x b double).  Threads own disjoint column ranges; the scattered half of
- * the product goes to per-thread buffers that are summed at the end. */
+ * vectors X (n x b double).  Zero scratch when nthreads == 1; when nthreads > 1, chunks
+ * vectors so thread-local scratch stays <= 64 MB (no nthreads * n * b * 8 blowup). */
 int fg_symv(const float *G, int64_t n, const double *X, int b, double scale, double *Y,
             int nthreads) {
 #ifdef _OPENMP
@@ -114,38 +114,215 @@ int fg_symv(const float *G, int64_t n, const double *X, int b, double scale, dou
 #else
     nthreads = 1;
 #endif
-    double *buf = calloc((size_t)nthreads * n * b, sizeof(double));
-    if (!buf) return -1;
-    #pragma omp parallel num_threads(nthreads)
-    {
-#ifdef _OPENMP
-        const int tid = omp_get_thread_num();
-#else
-        const int tid = 0;
-#endif
-        double *restrict acc = buf + (size_t)tid * n * b;
-        #pragma omp for schedule(dynamic, 32)
+    if (n <= 0 || b <= 0) return 0;
+    if (nthreads == 1) {
+        memset(Y, 0, sizeof(double) * (size_t)n * (size_t)b);
         for (int64_t j = 0; j < n; j++) {
             const float *restrict g = G + col_off(n, j);
             const int64_t len = n - j;
             for (int v = 0; v < b; v++) {
                 const double *restrict x = X + (size_t)v * n;
-                double *restrict a = acc + (size_t)v * n;
+                double *restrict a = Y + (size_t)v * n;
                 const double xj = x[j];
-                double s = (double)g[0] * xj;        /* diagonal */
+                double s = (double)g[0] * xj;
                 for (int64_t i = 1; i < len; i++) {
                     const double gij = (double)g[i];
-                    a[j + i] += gij * xj;            /* row j+i gets column j */
-                    s += gij * x[j + i];             /* row j gets the mirrored entries */
+                    a[j + i] += gij * xj;
+                    s += gij * x[j + i];
                 }
                 a[j] += s;
             }
         }
+        if (scale != 1.0) {
+            for (size_t k = 0; k < (size_t)n * (size_t)b; k++) Y[k] *= scale;
+        }
+        return 0;
     }
-    for (size_t k = 0; k < (size_t)n * b; k++) {
-        double s = 0;
-        for (int t = 0; t < nthreads; t++) s += buf[(size_t)t * n * b + k];
-        Y[k] = scale * s;
+    size_t max_bytes = 64ULL << 20;
+    size_t per_vec = (size_t)nthreads * (size_t)n * sizeof(double);
+    int vb_max = (per_vec > 0 && max_bytes >= per_vec) ? (int)(max_bytes / per_vec) : 1;
+    if (vb_max > 8) vb_max = 8;
+    if (vb_max > b) vb_max = b;
+    double *buf = malloc((size_t)nthreads * (size_t)n * (size_t)vb_max * sizeof(double));
+    if (!buf) return -1;
+    for (int v0 = 0; v0 < b; v0 += vb_max) {
+        int vb = b - v0 < vb_max ? b - v0 : vb_max;
+        memset(buf, 0, (size_t)nthreads * (size_t)n * (size_t)vb * sizeof(double));
+        #pragma omp parallel num_threads(nthreads)
+        {
+#ifdef _OPENMP
+            const int tid = omp_get_thread_num();
+#else
+            const int tid = 0;
+#endif
+            double *restrict acc = buf + (size_t)tid * (size_t)n * (size_t)vb;
+            #pragma omp for schedule(dynamic, 32)
+            for (int64_t j = 0; j < n; j++) {
+                const float *restrict g = G + col_off(n, j);
+                const int64_t len = n - j;
+                for (int v = 0; v < vb; v++) {
+                    const double *restrict x = X + (size_t)(v0 + v) * n;
+                    double *restrict a = acc + (size_t)v * n;
+                    const double xj = x[j];
+                    double s = (double)g[0] * xj;
+                    for (int64_t i = 1; i < len; i++) {
+                        const double gij = (double)g[i];
+                        a[j + i] += gij * xj;
+                        s += gij * x[j + i];
+                    }
+                    a[j] += s;
+                }
+            }
+        }
+        for (int v = 0; v < vb; v++) {
+            double *restrict y = Y + (size_t)(v0 + v) * n;
+            for (int64_t i = 0; i < n; i++) {
+                double s = 0.0;
+                for (int t = 0; t < nthreads; t++)
+                    s += buf[((size_t)t * vb + (size_t)v) * (size_t)n + (size_t)i];
+                y[i] = scale * s;
+            }
+        }
+    }
+    free(buf);
+    return 0;
+}
+
+/* T ((n - j0) x (j1 - j0), column-major, float32) = strictly lower-triangle tile of
+ *   sum_k coef[k] * G_k   (scaled by dsc[i] * dsc[j] when dsc != NULL),
+ * with zeros on and above the diagonal.  Fuses all K packed GRMs in one sweep so
+ * tiled sgemm needs no dense n x n matrix H. */
+void fg_unpack_lincomb_tile(const float *const *G, const double *coef, int K, int64_t n,
+                            int64_t j0, int64_t j1, const double *dsc, float *T, int nthreads) {
+    const int64_t rows = n - j0;
+    #pragma omp parallel for schedule(static) num_threads(nthreads)
+    for (int64_t j = j0; j < j1; j++) {
+        float *restrict t = T + (size_t)(j - j0) * (size_t)rows;
+        const int64_t top = j - j0 + 1;
+        memset(t, 0, sizeof(float) * (size_t)top);
+        const int64_t len = n - j - 1;
+        if (len <= 0) continue;
+        float *restrict dst = t + top;
+        const int64_t off = col_off(n, j) + 1;
+        int first = 1;
+        for (int k = 0; k < K; k++) {
+            const float c = (float)coef[k];
+            if (c == 0.0f) continue;
+            const float *restrict g = G[k] + off;
+            if (first) {
+                for (int64_t i = 0; i < len; i++) dst[i] = c * g[i];
+                first = 0;
+            } else {
+                for (int64_t i = 0; i < len; i++) dst[i] += c * g[i];
+            }
+        }
+        if (first) {
+            memset(dst, 0, sizeof(float) * (size_t)len);
+        } else if (dsc) {
+            const float dj = (float)dsc[j];
+            const double *restrict dd = dsc + j + 1;
+            for (int64_t i = 0; i < len; i++) dst[i] *= dj * (float)dd[i];
+        }
+    }
+}
+
+/* Y (n x b, float32, column-major) = (D (sum_k coef[k] G_k) D + diag(dadd)) * X,
+ * fused over all K packed GRMs in one streaming sweep, without allocating dense H.
+ * Uses double accumulators in bounded <= 64 MB scratch (single thread: 1 x n x vb). */
+int fg_lincomb_symv_f(const float *const *G, const double *coef, int K, int64_t n,
+                      const float *X, int b, const double *dadd, const double *dsc,
+                      float *Y, int nthreads) {
+#ifdef _OPENMP
+    if (nthreads <= 0) nthreads = omp_get_max_threads();
+#else
+    nthreads = 1;
+#endif
+    if (n <= 0 || b <= 0) return 0;
+    const int64_t CH = 2048;
+    size_t max_bytes = 64ULL << 20;
+    size_t per_vec = (size_t)nthreads * (size_t)n * sizeof(double);
+    int vb_max = (per_vec > 0 && max_bytes >= per_vec) ? (int)(max_bytes / per_vec) : 1;
+    if (vb_max > 8) vb_max = 8;
+    if (vb_max > b) vb_max = b;
+    double *buf = malloc((size_t)nthreads * (size_t)n * (size_t)vb_max * sizeof(double));
+    if (!buf) return -1;
+    for (int v0 = 0; v0 < b; v0 += vb_max) {
+        int vb = b - v0 < vb_max ? b - v0 : vb_max;
+        memset(buf, 0, (size_t)nthreads * (size_t)n * (size_t)vb * sizeof(double));
+        #pragma omp parallel num_threads(nthreads)
+        {
+#ifdef _OPENMP
+            const int tid = omp_get_thread_num();
+#else
+            const int tid = 0;
+#endif
+            double *restrict acc = buf + (size_t)tid * (size_t)n * (size_t)vb;
+            float hbuf[2048];
+            #pragma omp for schedule(dynamic, 16)
+            for (int64_t j = 0; j < n; j++) {
+                const int64_t off = col_off(n, j);
+                const int64_t len = n - j - 1;
+                const double dj = dsc ? dsc[j] : 1.0;
+                double diag = 0.0;
+                for (int k = 0; k < K; k++) {
+                    if (coef[k] != 0.0) diag += coef[k] * (double)G[k][off];
+                }
+                if (dsc) diag *= dj * dj;
+                if (dadd) diag += dadd[j];
+                double s_row[8];
+                for (int v = 0; v < vb; v++) {
+                    s_row[v] = diag * (double)X[(size_t)(v0 + v) * n + (size_t)j];
+                }
+                for (int64_t i0 = 0; i0 < len; i0 += CH) {
+                    const int64_t m = len - i0 < CH ? len - i0 : CH;
+                    const int64_t base = off + 1 + i0;
+                    int first = 1;
+                    for (int k = 0; k < K; k++) {
+                        const float c = (float)coef[k];
+                        if (c == 0.0f) continue;
+                        const float *restrict g = G[k] + base;
+                        if (first) {
+                            for (int64_t i = 0; i < m; i++) hbuf[i] = c * g[i];
+                            first = 0;
+                        } else {
+                            for (int64_t i = 0; i < m; i++) hbuf[i] += c * g[i];
+                        }
+                    }
+                    if (first) continue;
+                    if (dsc) {
+                        const float djf = (float)dj;
+                        const double *restrict dd = dsc + j + 1 + i0;
+                        for (int64_t i = 0; i < m; i++) hbuf[i] *= djf * (float)dd[i];
+                    }
+                    const int64_t r0 = j + 1 + i0;
+                    for (int v = 0; v < vb; v++) {
+                        const float *restrict x = X + (size_t)(v0 + v) * n;
+                        double *restrict a = acc + (size_t)v * n + r0;
+                        const double xj = (double)x[j];
+                        const float *restrict xr = x + r0;
+                        double sv = s_row[v];
+                        for (int64_t i = 0; i < m; i++) {
+                            const double hij = (double)hbuf[i];
+                            a[i] += hij * xj;
+                            sv += hij * (double)xr[i];
+                        }
+                        s_row[v] = sv;
+                    }
+                }
+                for (int v = 0; v < vb; v++) {
+                    acc[(size_t)v * n + (size_t)j] += s_row[v];
+                }
+            }
+        }
+        for (int v = 0; v < vb; v++) {
+            float *restrict y = Y + (size_t)(v0 + v) * n;
+            for (int64_t i = 0; i < n; i++) {
+                double s = 0.0;
+                for (int t = 0; t < nthreads; t++)
+                    s += buf[((size_t)t * vb + (size_t)v) * (size_t)n + (size_t)i];
+                y[i] = (float)s;
+            }
+        }
     }
     free(buf);
     return 0;

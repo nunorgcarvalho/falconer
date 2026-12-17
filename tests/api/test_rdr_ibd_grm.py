@@ -96,7 +96,7 @@ def _toy(n=1200, seed=1, seg=5.0, L=3500.0, mu=4e-4, sd=0.8, hold=0.25):
     ps = G.PairSums(ids=np.arange(n).astype(str), keys=(ii * n + xx)[keep], sums=out[keep],
                     window=np.zeros(keep.sum()), cov=cov, certain=np.stack([c * L] * 2, 1),
                     mapped=np.full(n, L), L=L, L_part=L * tp, sibship=-1 - np.arange(n),
-                    family=fam)
+                    family=fam, certain_sum=2 * c * L)
     return ps, ii, xx, out, truth / L, c, rho
 
 
@@ -119,6 +119,84 @@ def test_calibrated_fill_toy():
     assert slopes['mean'] > 1.15
     assert slopes['ratio'] < 0.9
     assert abs(slopes['calibrated'] - 1) < 0.08
+
+
+def _sums_of(F):
+    """The class sums S = (D_TT, D_UT + D_TU, D_UU) of filled classes F (P, 4)."""
+    return np.stack([F[:, 0], F[:, 1] + F[:, 2], F[:, 3]], 1)
+
+
+def test_class_map_against_the_fills():
+    """class_map is the calibrated fill's linear map: for one pair, the change of the filled
+    sums with each observed class (fill_classes is linear in the classes at fixed exposures);
+    over many pairs the mean of the pairs' maps; per band the mean over the band; the
+    identity map for w = 0 (the mean fill); delete-one-block maps on the calibration's
+    blocks."""
+    from falconer import rdr_ibd
+    ps, ii, xx, out, truth, c, rho = _toy(n=300, seed=4)
+    cal = G.calibrate_fill(ps, n_blocks=20)
+    tab = ps.table()
+    D = np.stack([tab[k] for k in ('D_TT', 'D_UT', 'D_TU', 'D_UU')], 1)
+    e = np.stack([tab[k] for k in ('e_UT', 'e_TU', 'e_UU')], 1)
+    P = D.shape[0]
+    rng = np.random.default_rng(0)
+    per = []
+    for p in rng.choice(P, 25, replace=False).tolist():
+        rows = np.zeros(P, bool)
+        rows[p] = True
+        L = G.class_map(tab, cal, rows=rows).L
+        S0 = _sums_of(G.fill_classes(D[[p]], e[[p]], 'calibrated', cal))
+        for k in range(4):
+            Dh = D[[p]].copy()
+            Dh[0, k] += 1e-3
+            dS = (_sums_of(G.fill_classes(Dh, e[[p]], 'calibrated', cal)) - S0) / 1e-3
+            assert np.allclose(dS[0], L[k], rtol=1e-8, atol=1e-10), (p, k, dS, L[k])
+        per.append(L)
+    # the mean over pairs
+    rows = np.zeros(P, bool)
+    sel = rng.choice(P, 200, replace=False)
+    rows[sel] = True
+    Ls = np.array([G.class_map(tab, cal, rows=np.isin(np.arange(P), [q])).L for q in sel])
+    cm = G.class_map(tab, cal, rows=rows)
+    assert np.allclose(cm.L, Ls.mean(0)) and cm.columns == list(rdr_ibd.CLASS_COLUMNS)
+    assert cm.n_rows.tolist() == [200]
+    # default rows: pairs in different windows (all here) with a focal member
+    foc = c >= 0.5
+    cf = G.class_map(tab, cal, focal=foc)
+    assert cf.n_rows[0] == int((foc[tab['i']] | foc[tab['x']]).sum())
+    # bands: one map per band, stacked in banded_table's column order
+    band = G.coverage_bands(tab, c, cuts=(0.9,))
+    assert np.array_equal(band, (np.maximum(c[tab['i']], c[tab['x']]) >= 0.9).astype(int))
+    cb = G.class_map(tab, cal, band=band)
+    btab, bcols = G.banded_table(tab, band)
+    assert cb.columns == bcols and cb.L.shape == (8, 3)
+    for k in range(2):
+        assert np.allclose(cb.L[4 * k:4 * k + 4], G.class_map(tab, cal, rows=band == k).L)
+        assert np.allclose(btab['D_UT_b%d' % k], np.where(band == k, tab['D_UT'], 0.0))
+    assert np.allclose(sum(btab['D_TT_b%d' % k] for k in range(2)), tab['D_TT'])
+    # w = 0: the identity map (the mean fill)
+    z = G.FillCalibration(mu=cal.mu, tau2=0.0, sigma2=cal.sigma2, slope=0, w_full=0, w_one=0, w_none=0)
+    assert np.allclose(G.class_map(tab, z).L, rdr_ibd.IDENTITY_CALIBRATION)
+    # delete-one-block maps on the calibration's blocks (hash blocks of the family labels)
+    cl = G.class_map(tab, cal, band=band, groups=ps.family, n_blocks=20)
+    assert cl.loo.shape == (20, 8, 3)
+    from falconer.relreg import assign_blocks
+    blk = assign_blocks(ps.family, n_blocks=20, method='hash')
+    q = 0
+    b = int(cal.loo_blocks[q])
+    cb_ = G.FillCalibration(mu=cal.loo[q, 0], tau2=cal.loo[q, 1], sigma2=cal.loo[q, 2], slope=0,
+                            w_full=0, w_one=0, w_none=0)
+    keep = (blk[tab['i']] != b) & (blk[tab['x']] != b)
+    assert np.allclose(cl.loo[b], G.class_map(tab, cb_, rows=keep, band=band).L)
+    for b in set(range(20)) - set(cal.loo_blocks.tolist()):
+        assert np.allclose(cl.loo[b], cl.L)
+    # the map and its delete-one values feed the class regression
+    y = rng.normal(size=ps.n)
+    res = rdr_ibd.fit_classes(btab, y, coverage=c, sibship=ps.sibship, family=ps.family,
+                              columns=cl.columns, calibration=cl.L, calibration_loo=cl.loo,
+                              n_blocks=20, diag={k: (2.0 if k.startswith(('D_TT', 'D_UU')) else 0.0)
+                                                 for k in cl.columns})
+    assert np.all(np.isfinite(res.v)) and np.all(res.v_se > 0) and res.overid_df == 5
 
 
 def test_fill_rules_on_fully_covered_pairs_change_nothing():
@@ -164,10 +242,18 @@ def test_combine_and_save_round_trip(tmp_path):
         parts.append(G.PairSums(ids=ps.ids, keys=ps.keys[sl], sums=ps.sums[sl] / 1.0,
                                 window=ps.window[sl], cov=ps.cov / 2, certain=ps.certain / 2,
                                 mapped=ps.mapped / 2, L=ps.L, L_part=ps.L_part / 2,
-                                sibship=ps.sibship, family=ps.family))
+                                sibship=ps.sibship, family=ps.family,
+                                certain_sum=ps.certain_sum / 2))
     parts[1].save(tmp_path / 'b.npz')
     back = G.combine([parts[0], G.PairSums.load(tmp_path / 'b.npz')])
     assert np.array_equal(back.keys, ps.keys)
+    assert np.allclose(back.certain_sum, ps.certain_sum)
+    assert np.allclose(back.coverage('certain'), back.coverage('certain_role'))
+    # pair sums without the parental-sum coverage fall back to the per-role figure, warning
+    old = G.combine([G.PairSums(**dict(vars(parts[0]), certain_sum=None)), parts[1]])
+    assert old.certain_sum is None
+    with pytest.warns(RuntimeWarning, match='parental-sum'):
+        assert np.allclose(old.coverage('certain'), old.coverage('certain_role'))
     assert np.allclose(back.sums, ps.sums) and np.allclose(back.cov, ps.cov)
     t0, t1 = back.table(), ps.table()
     for k in t1:
@@ -176,8 +262,10 @@ def test_combine_and_save_round_trip(tmp_path):
 
 def test_select_focal_rules():
     people = dict(coverage=np.array([0.0, 0.3, 0.6, 1.0]),
-                  coverage_certain=np.array([0.0, 0.0, 0.5, 1.0]))
+                  coverage_certain=np.array([0.0, 0.0, 0.5, 1.0]),
+                  coverage_certain_role=np.array([0.0, 0.0, 0.3, 1.0]))
     assert G.select_focal(people).tolist() == [False, False, True, True]
+    assert G.select_focal(people, 'certain_role').tolist() == [False, False, False, True]
     assert G.select_focal(people, 'expected', 0.5).tolist() == [False, False, True, True]
     assert G.select_focal(people, 'any').tolist() == [False, True, True, True]
     assert G.select_focal(people, 'everyone').all()
@@ -286,9 +374,29 @@ def _sides_resolved(cm, ps):
     return out
 
 
-def _truth(pop, ps, cm, names, step, keys, full):
+def _runs_at_least(eq, min_pts):
+    """eq (..., G) bool: only the True runs of at least min_pts grid points."""
+    eq = np.asarray(eq, bool)
+    if min_pts <= 1:
+        return eq
+    e2 = eq.reshape(-1, eq.shape[-1])
+    out = np.zeros_like(e2)
+    for r in range(e2.shape[0]):
+        d = np.diff(np.r_[0, e2[r].astype(np.int8), 0])
+        st, en = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+        for a, b in zip(st[(en - st) >= min_pts].tolist(), en[(en - st) >= min_pts].tolist()):
+            out[r, a:b] = True
+    return out.reshape(eq.shape)
+
+
+def _truth(pop, ps, cm, names, step, keys, full, min_cm=0.0):
     """Per pair (keys) the six classes (cM) from the founder labels; U weighted by the maps'
-    coverage, or (full) every U counted."""
+    coverage, or (full) every U counted.  IBD of every length (min_cm 0: right for a recent
+    pedigree, where all IBD is long), or (min_cm > 0) only the runs of shared label of at
+    least min_cm between real haplotypes, for segments called at that threshold (a long
+    ancestral history has much IBD below it; validation finding F1)."""
+    if min_cm > 0:
+        return _truth_threshold(pop, ps, cm, names, step, keys, full, min_cm)
     anal = ps.ids.astype(np.int64)
     ind = pop.individuals
     par = np.stack([np.asarray(ind.mother)[anal], np.asarray(ind.father)[anal]], 1)
@@ -337,10 +445,71 @@ def psgs_path():
     return pop, fam, ids, segs, names, cm, ps
 
 
-def _implied(pop, ps, cm, names, step, keys):
+def _truth_threshold(pop, ps, cm, names, step, keys, full, min_cm):
+    """`_truth` with IBD runs of at least min_cm between real haplotypes: the untransmitted
+    allele is each parental haplotype where it was not transmitted, so a run never splices two
+    of the parent's haplotypes (popstatgensim's segments are maximal runs per haplotype pair)."""
+    anal = ps.ids.astype(np.int64)
+    ind = pop.individuals
+    par = np.stack([np.asarray(ind.mother)[anal], np.asarray(ind.father)[anal]], 1)
+    n = ps.n
+    I, X = keys // n, keys % n
+    people = np.unique(np.r_[I, X])
+    need = np.unique(np.r_[anal, par[people][par[people] >= 0]])
+    where = {v: q for q, v in enumerate(need.tolist())}
+    out = np.zeros((keys.size, 6))
+    mp = int(round(min_cm / step))
+    for ci, name in enumerate(names):
+        grid = np.arange(step / 2, cm.length[name], step)
+        lab = _labels_on_grid(pop, need, ci, grid)
+        T = lab[[where[v] for v in anal.tolist()]]
+        cov = np.ones((n, 2, grid.size)) if full else _coverage_on_grid(cm, ps, name, grid, T)
+
+        def haps(p):
+            us = []
+            for s_ in (0, 1):
+                if par[p, s_] < 0:
+                    us.append([])
+                    continue
+                P = lab[where[int(par[p, s_])]]
+                u1 = P[0] == T[p, s_]               # hap 1 untransmitted where hap 0 is T
+                us.append([(P[0], ~u1), (P[1], u1)])
+            return [T[p, 0], T[p, 1]], us
+
+        def eqf(a, b):
+            return _runs_at_least(a == b, mp)
+        for q, (i, x) in enumerate(zip(I.tolist(), X.tolist())):
+            ti, ui = haps(i)
+            tx, ux = haps(x)
+            tt = np.array([[eqf(ti[a], tx[b]) for b in range(2)] for a in range(2)], float)
+            ut = np.zeros((2, 2, grid.size))
+            tu = np.zeros((2, 2, grid.size))
+            uu = np.zeros((2, 2, grid.size))
+            for s_ in range(2):
+                for h, w in ui[s_]:
+                    for b in range(2):
+                        ut[s_, b] += eqf(h, tx[b]) * w
+                for h, w in ux[s_]:
+                    for a in range(2):
+                        tu[a, s_] += eqf(ti[a], h) * w
+                for h, w in ui[s_]:
+                    for s2 in range(2):
+                        for h2, w2 in ux[s2]:
+                            uu[s_, s2] += eqf(h, h2) * w * w2
+            ci_, cx_ = cov[i][:, None], cov[x][None, :]
+            out[q] += step * np.array([
+                tt.sum(), (ut * ci_).sum(), (tu * cx_).sum(), (uu * ci_ * cx_).sum(),
+                (tt * ci_).sum(), (tt * cx_).sum()])
+    return out
+
+
+def _implied(pop, ps, cm, names, step, keys, min_cm=0.0):
     """Per pair (keys) the six classes (cM) implied by the pass's own units (carrier posteriors)
     with true IBD (founder labels) in place of segments: what the pass must return given exact
-    segments, computed without the join."""
+    segments, computed without the join.  min_cm > 0: true IBD runs of at least min_cm between
+    the carriers' real haplotypes (segments called at that threshold; finding F1)."""
+    if min_cm > 0:
+        return _implied_threshold(pop, ps, cm, names, step, keys, min_cm)
     anal = ps.ids.astype(np.int64)
     n = ps.n
     pidx = {p: q for q, p in enumerate(ps.ids.tolist())}
@@ -377,6 +546,84 @@ def _implied(pop, ps, cm, names, step, keys):
             out[q] += [dot((i, 0), (x, 0)), dot((i, 1), (x, 0)), dot((i, 0), (x, 1)),
                        dot((i, 1), (x, 1)), dot((i, 2), (x, 0)), dot((i, 0), (x, 2))]
     return out
+
+
+def _implied_threshold(pop, ps, cm, names, step, keys, min_cm):
+    anal = ps.ids.astype(np.int64)
+    n = ps.n
+    pidx = {p: q for q, p in enumerate(ps.ids.tolist())}
+    I, X = keys // n, keys % n
+    want = set(np.r_[I, X].tolist())
+    out = np.zeros((keys.size, 6))
+    mp = int(round(min_cm / step))
+    for ci, name in enumerate(names):
+        grid = np.arange(step / 2, cm.length[name], step)
+        T = _labels_on_grid(pop, anal, ci, grid)
+        u = G._build_units(cm, name, pidx, n)
+        W = {}                                   # (person, class) -> {haplotype: weights (G,)}
+        for j in range(u.H.size):
+            p, k = divmod(int(u.unit[j]), _NK)
+            if p not in want:
+                continue
+            a, b = np.searchsorted(grid, u.x0[j]), np.searchsorted(grid, u.x1[j])
+            if b <= a:
+                continue
+            y = np.arange(a, b)
+            t = (grid[y] - u.x0[j]) / max(u.x1[j] - u.x0[j], 1e-12)
+            arr = W.setdefault((p, k // 2), {}).setdefault(int(u.H[j]), np.zeros(grid.size))
+            arr[y] += u.v0[j] + (u.v1[j] - u.v0[j]) * t
+        cache = {}
+
+        def eqf(h1, h2):
+            key = (min(h1, h2), max(h1, h2))
+            if key not in cache:
+                cache[key] = _runs_at_least(T[h1 // 2, h1 % 2] == T[h2 // 2, h2 % 2], mp)
+            return cache[key]
+
+        def dot(a, b):
+            if a not in W or b not in W:
+                return 0.0
+            return step * sum(float((w1 * w2 * eqf(h1, h2)).sum())
+                              for h1, w1 in W[a].items() for h2, w2 in W[b].items())
+        for q, (i, x) in enumerate(zip(I.tolist(), X.tolist())):
+            out[q] += [dot((i, 0), (x, 0)), dot((i, 1), (x, 0)), dot((i, 0), (x, 1)),
+                       dot((i, 1), (x, 1)), dot((i, 2), (x, 0)), dot((i, 0), (x, 2))]
+    return out
+
+
+def test_pass_at_a_threshold(psgs_path):
+    """Finding F1: segments called at 4 cM.  The pass on them equals the threshold-aware
+    implied classes (runs of shared label of at least 4 cM between the carriers' real
+    haplotypes) for nearly every pair in different windows (the rest at the threshold's edge
+    on the truth's 0.02 cM grid), and D_TT the threshold-aware truth; the helpers at 0 cM give
+    the earlier values, and at 4 cM never more."""
+    from popstatgensim.cohort.relatedness import ibd_segments_among
+    from falconer.ped_impute.segments import SegmentIndex
+    pop, fam, ids, segs, names, cm, ps = psgs_path
+    gidx = ps.ids.astype(np.int64)
+    hs = ibd_segments_among(pop, gidx, min_cm=4.0)
+    tab = dict(id1=hs.i.astype(str), id2=hs.j.astype(str), hap1=hs.hap_i.astype(int),
+               hap2=hs.hap_j.astype(int), chrom=np.array(names)[hs.chrom],
+               start_cm=hs.start_cm, end_cm=hs.end_cm)
+    p4 = G.segment_pass(cm, SegmentIndex(tab))
+    step = 0.02
+    cw = p4.window > 0
+    rng = np.random.default_rng(0)
+    pick = np.sort(rng.choice(np.flatnonzero(~cw), min(150, int((~cw).sum())), replace=False))
+    keys = p4.keys[pick]
+    got = p4.sums.sum(2)[pick]
+    imp4 = _implied(pop, p4, cm, names, step, keys, min_cm=4.0)
+    imp0 = _implied(pop, p4, cm, names, step, keys)
+    assert np.all(imp4 <= imp0 + 1e-9)
+    close = np.abs(got - imp4).max(1) < 0.1
+    assert close.mean() > 0.95, np.abs(got - imp4).max(0)
+    tru4 = _truth(pop, p4, cm, names, step, keys, full=False, min_cm=4.0)
+    assert (np.abs(got[:, 0] - tru4[:, 0]) < 0.1).mean() > 0.95
+    # with min_cm 0 the threshold-aware helpers are the plain ones
+    k2 = keys[:20]
+    assert np.allclose(_implied_threshold(pop, p4, cm, names, step, k2, 0.0), imp0[:20], atol=1e-9)
+    assert np.allclose(_truth_threshold(pop, p4, cm, names, step, k2, False, 0.0),
+                       _truth(pop, p4, cm, names, step, k2, full=False), atol=1e-9)
 
 
 def test_pass_equals_truth(psgs_path):
@@ -441,6 +688,22 @@ def test_coverage_shares(psgs_path):
     # certain stretches have posterior at least 1 - certain_tol (0.01), so the certain share
     # is at most the expected share over 0.99
     assert np.all(pe['coverage_certain'] <= pe['coverage'] / 0.99 + 1e-9)
+    # counted on the parental sum (decision D1) it is at least the per-role figure (up to the
+    # tolerance of two near-certain sides).  For people with one genotyped full sibling and
+    # both parents latent it recovers much of the gap to the expected coverage: the count of
+    # covered untransmitted alleles is known where the sibling covers, whichever parent's they
+    # are (equal to the expected coverage when siblings are the only cover, as in
+    # test_transmission_carriers.test_parental_sum_coverage_one_sibling; here, a small inbred
+    # population, other relatives add partial cover)
+    assert ps.certain_sum is not None
+    assert np.all(pe['coverage_certain'] >= pe['coverage_certain_role'] - 0.02)
+    sibs = [pos[str(ids[k])] for c in range(cp.mother.size) for k in cp.children_of(c).tolist()
+            if gen[k] and not gen[cp.mother[c]] and not gen[cp.father[c]] and str(ids[k]) in pos
+            and int(gen[cp.children_of(c)].sum()) == 2]
+    if len(sibs) >= 10:
+        cc, ce, cr = (np.mean(pe[k][sibs]) for k in ('coverage_certain', 'coverage',
+                                                     'coverage_certain_role'))
+        assert cr < cc <= ce + 1e-9 and cc - cr > 0.25 * (ce - cr), (cc, ce, cr)
 
 
 def test_by_chrom_sums_to_whole(psgs_path):

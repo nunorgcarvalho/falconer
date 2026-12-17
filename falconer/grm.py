@@ -73,10 +73,11 @@ import time
 
 import numpy as np
 
-from . import build as _build
+from . import bedops as _bedops, build as _build
 from .threads import available_cpus, blas_threads
 
-__all__ = ['allele_freq', 'build', 'dgrm', 'rdr', 'write', 'project_covariates', 'MISSING', 'DGRM_METHODS']
+__all__ = ['allele_freq', 'build', 'dominance', 'dgrm', 'rdr', 'write', 'project_covariates',
+           'DominanceOperator', 'DGRMOperator', 'MISSING', 'DGRM_METHODS']
 
 MISSING = ('mean', 'pairwise')
 
@@ -767,7 +768,7 @@ class _TargetSum(object):
                 b = self.v[cols]
             b = np.asarray(b)
             if b.dtype == np.uint16:
-                f = (b.astype(np.float64) / self._U16_SCALE).astype(np.float32)
+                f = b.astype(np.float32) / np.float32(self._U16_SCALE)
                 f[b == self._U16_MISSING] = np.nan
                 b = f
         return b if targets is None else b[:, targets]
@@ -798,11 +799,14 @@ class _TargetSum(object):
         """out[k, :] = (value - lut[k, 0]) * lut[k, 1] of each offspring row at SNP cols[k]
         (lut[k, 2] where missing), float32 (p, n)."""
         tc = self._tcol(rows)
-        X = np.asarray(self._block(np.asarray(cols, dtype=np.int64), tc), dtype=np.float64)
+        dt = out.dtype
+        X = np.asarray(self._block(np.asarray(cols, dtype=np.int64), tc), dtype=dt)
         miss = ~(X >= 0)
-        Z = (X - lut[:, 0:1]) * lut[:, 1:2]
-        Z[miss] = np.broadcast_to(lut[:, 2:3], miss.shape)[miss]
-        out[...] = Z
+        lut_d = np.asarray(lut, dtype=dt)
+        np.subtract(X, lut_d[:, 0:1], out=out)
+        out *= lut_d[:, 1:2]
+        if miss.any():
+            out[miss] = np.broadcast_to(lut_d[:, 2:3], miss.shape)[miss]
         return out
 
 
@@ -1244,15 +1248,17 @@ def dgrm(geno, *, method='between_chroms', chrom=None, rows=None, freq=None, wit
     timing = dict(frequencies=time.time() - t0)
 
     w = int(block_snps) if block_snps else int(min(8192, max(64, _BLOCK_BYTES // (8 * n))))
-    w = max(1, w)
+    w = max(1, min(w, M))
     buf = np.empty((w, n), dtype=np.float32)
+    buf64 = np.empty((w, n), dtype=np.float64) if strategy == 'individuals' else None
 
-    def decode(cols):
+    def decode(cols, out=None):
         """(len(cols), n) float64 standardized genotypes (rows: SNPs)."""
-        out = np.empty((len(cols), n))
+        if out is None:
+            out = np.empty((len(cols), n), dtype=np.float64)
         for a in range(0, len(cols), w):
             c = cols[a:a + w]
-            out[a:a + len(c)] = src.decode(rows, c, lut[c], buf[:len(c)], nt)
+            np.copyto(out[a:a + len(c)], src.decode(rows, c, lut[c], buf[:len(c)], nt))
         return out
 
     def syrk(C, A, beta=1.0):
@@ -1292,7 +1298,7 @@ def dgrm(geno, *, method='between_chroms', chrom=None, rows=None, freq=None, wit
                 nonlocal t_dec, t_mul
                 cols = np.concatenate([idx[bounds[c]:bounds[c + 1]] for c in batch])
                 ta = time.time()
-                A = decode(cols)
+                A = decode(cols, buf64[:len(cols)] if len(cols) <= w else None)
                 tb = time.time()
                 syrk(S, A)
                 T = np.empty_like(A)
@@ -1317,8 +1323,9 @@ def dgrm(geno, *, method='between_chroms', chrom=None, rows=None, freq=None, wit
                 cols = idx[bounds[c]:bounds[c + 1]]
                 if not between:
                     for a in range(0, len(cols), w):
+                        c_blk = cols[a:a + w]
                         ta = time.time()
-                        A = decode(cols[a:a + w])
+                        A = decode(c_blk, buf64[:len(c_blk)])
                         tb = time.time()
                         syrk(S, A)
                         t_dec += tb - ta
@@ -1329,8 +1336,9 @@ def dgrm(geno, *, method='between_chroms', chrom=None, rows=None, freq=None, wit
                     else:
                         Sc[...] = 0.0
                     for a in range(0, len(cols), w):
+                        c_blk = cols[a:a + w]
                         ta = time.time()
-                        A = decode(cols[a:a + w])
+                        A = decode(c_blk, buf64[:len(c_blk)])
                         tb = time.time()
                         syrk(Sc, A)
                         t_dec += tb - ta
@@ -1358,7 +1366,7 @@ def dgrm(geno, *, method='between_chroms', chrom=None, rows=None, freq=None, wit
             t_mul += time.time() - tb
             Sg = S if with_grm else None
             del S, W
-    del buf
+    del buf, buf64
     timing.update(decode=t_dec, product=t_mul)
 
     tr = float(np.trace(X))
@@ -1433,3 +1441,623 @@ def project_covariates(K, covariates, *, chunk=2000):
         Qr = Q[lo:hi]
         K[lo:hi] -= Qr @ left + right[lo:hi] @ Q.T - (Qr @ core) @ Q.T
     return K
+
+
+# --------------------------------------------------------------------------
+# dominance GRM and matrix-free dominance / DGRM operators (bedops-backed)
+# --------------------------------------------------------------------------
+def _dom_lut_packed(p, poly):
+    """(m, 4) float64 standardized dominance LUT for PLINK 2-bit codes:
+    00 (x=2) -> -(1-p)/p, 01 (missing) -> 0, 10 (x=1) -> 1, 11 (x=0) -> -p/(1-p)."""
+    m = len(p)
+    tab = np.zeros((m, 4), dtype=np.float64)
+    if np.any(poly):
+        pp = p[poly]
+        tab[poly, 0] = -(1.0 - pp) / pp
+        tab[poly, 2] = 1.0
+        tab[poly, 3] = -pp / (1.0 - pp)
+    return np.ascontiguousarray(tab)
+
+
+def _dom_dense_values(X, miss, p, poly):
+    """Standardized dominance coding for dense dosages X (n, p_blk):
+        w_D(x) = (-x^2 + (1 + 2p) x - 2 p^2) / (2 p (1 - p)),
+    matching [-p/(1-p), 1, -(1-p)/p] at x = 0, 1, 2 and 0 where missing or monomorphic."""
+    inv_v = np.zeros(len(p), dtype=np.float64)
+    if np.any(poly):
+        pp = p[poly]
+        inv_v[poly] = 1.0 / (2.0 * pp * (1.0 - pp))
+    p_safe = np.where(poly, p, 0.0)
+    Z = (-X * X + (1.0 + 2.0 * p_safe) * X - 2.0 * p_safe * p_safe) * inv_v
+    if miss.any():
+        Z[miss] = 0.0
+    if not np.all(poly):
+        Z[:, ~poly] = 0.0
+    return Z
+
+
+def dominance(geno, *, rows=None, freq=None, with_grm=False, double=False, block_snps=None,
+              ids=None, names=None, log=None, n_threads=1):
+    """Standardized dominance relationship matrix K_D = Z_D Z_D' / M (Vitezica et al. 2013;
+    Zhu et al. 2015; GCTA --make-grm-d), optionally paired with the additive GRM K_A = Z_A Z_A' / M.
+
+    At each polymorphic SNP j with counted-allele frequency p_j:
+        x = 0 -> -p_j / (1 - p_j),   x = 1 -> 1,   x = 2 -> -(1 - p_j) / p_j,   missing -> 0.
+    Under Hardy-Weinberg equilibrium E[Z_D] = 0, Var(Z_D) = 1, Cov(Z_A, Z_D) = 0, and
+    E[diag(K_D)] = 1.
+
+    Returns a falconer.greml.GRMSet with `names=['dom']` (or `['grm', 'dom']` with
+    `with_grm=True`), `wt = [M]` (or `[M, M]`), `wt_given = False`, and attributes `n_snps`,
+    `freq`, `individuals`, `messages`, `timing`."""
+    t_start = time.time()
+    msgs = []
+
+    def say(*a):
+        line = ' '.join(str(x) for x in a)
+        msgs.append(line)
+        if log is not None:
+            log(line)
+
+    lib = _lib()
+    src = _Geno(geno, lib)
+    n_all, m = src.n, src.m
+    rows = _rows(rows, n_all)
+    n = n_all if rows is None else len(rows)
+    if n < 1:
+        raise ValueError('no individuals')
+    nt = int(n_threads) if n_threads else available_cpus()
+
+    t0 = time.time()
+    if freq is None:
+        s, nobs = src.called(rows, np.arange(m), nt)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            p = s / (2.0 * nobs)
+    else:
+        p = np.asarray(freq, dtype=np.float64).reshape(-1)
+        if p.shape != (m,):
+            raise ValueError('freq must have one entry per SNP (%d)' % m)
+    v = 2.0 * p * (1.0 - p)
+    poly = np.isfinite(v) & (v > 0)
+    M = int(poly.sum())
+    if M == 0:
+        raise ValueError('no polymorphic SNP')
+    if M < m:
+        say('%d SNP(s) monomorphic%s left out' % (m - M, '' if freq is None else ' under freq'))
+
+    dom_lut = _dom_lut_packed(p, poly) if src.packed is not None else None
+    add_lut = None
+    if with_grm:
+        sc = np.zeros(m)
+        sc[poly] = 1.0 / np.sqrt(v[poly])
+        add_lut = _std_lut(src, np.where(poly, 2.0 * p, 0.0), sc)
+    timing = dict(frequencies=time.time() - t0)
+
+    acc_t = np.float64 if double else np.float32
+    npk = n * (n + 1) // 2
+    n_mat = 2 if with_grm else 1
+    say('dominance GRM%s: %d individuals, %d SNPs; %.2f GB of triangles'
+        % (' + additive GRM' if with_grm else '', n, M,
+           n_mat * npk * np.dtype(acc_t).itemsize / 1e9))
+    acc_d = np.zeros(npk, dtype=acc_t)
+    acc_a = np.zeros(npk, dtype=acc_t) if with_grm else None
+    idx = np.flatnonzero(poly)
+    w = int(block_snps) if block_snps else int(min(8192, max(64, _BLOCK_BYTES // (4 * n))))
+    w = max(1, min(w, M))
+    Zbuf = np.empty((w, n), dtype=np.float32)
+    prod = _Product(n, lib, nt)
+    t_dec = t_mul = 0.0
+    with blas_threads(n_threads):
+        for a in range(0, M, w):
+            cols = idx[a:a + w]
+            p_blk = len(cols)
+            ta = time.time()
+            if src.packed is not None:
+                Zd = src.decode(rows, cols, dom_lut[cols], Zbuf[:p_blk], nt)
+            else:
+                X, miss = src._dense_block(rows, cols)
+                Zbuf[:p_blk] = _dom_dense_values(X, miss, p[cols], np.ones(p_blk, dtype=bool)).T
+                Zd = Zbuf[:p_blk]
+            tb = time.time()
+            prod.add(acc_d, Zd)
+            tc = time.time()
+            t_dec += tb - ta
+            t_mul += tc - tb
+            if with_grm:
+                ta = time.time()
+                Za = src.decode(rows, cols, add_lut[cols], Zbuf[:p_blk], nt)
+                tb = time.time()
+                prod.add(acc_a, Za)
+                t_dec += tb - ta
+                t_mul += time.time() - tb
+        del Zbuf, prod
+    timing.update(decode=t_dec, product=t_mul)
+
+    mats = []
+    if with_grm:
+        mats.append(acc_a if acc_a.dtype == np.float32 else acc_a.astype(np.float32))
+    mats.append(acc_d if acc_d.dtype == np.float32 else acc_d.astype(np.float32))
+    if names is None:
+        names = ['grm', 'dom'] if with_grm else ['dom']
+    names = [str(x) for x in names]
+    if len(names) != len(mats):
+        raise ValueError('names must name each of the %d matrices' % len(mats))
+    ids = _default_ids(ids, src, rows, n)
+    out = _grmset_class().from_arrays(mats, wt=[float(M)] * len(mats), names=names, n_threads=nt, ids=ids)
+    out.wt_given = False
+    out.n_snps = np.full(len(mats), M, dtype=np.int64)
+    out.alpha, out.missing, out.freq, out.pair_counts = -1.0, 'mean', p, None
+    out.individuals = np.arange(n_all) if rows is None else rows
+    out.messages = msgs
+    timing['total'] = time.time() - t_start
+    out.timing = timing
+    say('done in %.1f s (decode %.1f s, product %.1f s)' % (timing['total'], t_dec, t_mul))
+    return out
+
+
+class DominanceOperator(object):
+    """Matrix-free standardized dominance genotype operator Z_D (n individuals x m SNPs) backed
+    by zero-transpose 2-bit SNP-major `falconer.bedops`.
+
+    Uses the orthogonal dominance lookup table at allele frequency p:
+        x = 0 -> -p / (1 - p),   x = 1 -> 1,   x = 2 -> -(1 - p) / p,   missing -> 0,
+    so K_D = Z_D Z_D' / m_poly matches `falconer.grm.dominance`.  Implements the exact same
+    operator interface as `falconer.pca.Standardized` (`matvec`, `rmatvec`, `z_zt_v`, `block`,
+    `n`, `m`, `polymorphic`, `m_poly`, `trace`, `freq`, `n_obs`, `kernel`), plugging directly
+    into `falconer.he_stream._streaming_fit`."""
+
+    def __init__(self, geno, individuals=None, freq=None, n_threads=1, block_snps=None):
+        self.n_threads = int(n_threads) if n_threads else available_cpus()
+        self.packed = self.dense = None
+        if isinstance(geno, tuple):
+            if len(geno) != 2:
+                raise ValueError('geno: a tuple must be (packed, n)')
+            self.packed, n_all = np.ascontiguousarray(geno[0], dtype=np.uint8), int(geno[1])
+        elif hasattr(geno, 'packed') and hasattr(geno, 'n'):
+            self.packed, n_all = np.ascontiguousarray(geno.packed, dtype=np.uint8), int(geno.n)
+        else:
+            self.dense = np.asarray(geno)
+            if self.dense.ndim != 2 or self.dense.dtype.kind not in 'biuf':
+                raise ValueError('geno must be an (n, m) numeric dosage matrix, a falconer.geno.Bed, '
+                                 'or a (packed, n) tuple')
+            n_all, self.m = self.dense.shape
+        if self.packed is not None:
+            if self.packed.ndim != 2 or self.packed.shape[1] != (n_all + 3) // 4:
+                raise ValueError('packed genotypes must be (m, ceil(n/4)) = (m, %d), got %s'
+                                 % ((n_all + 3) // 4, self.packed.shape))
+            self.m, self.bps = self.packed.shape
+        self.n_all = n_all
+        if individuals is None:
+            self.rows = None
+            self.individuals = np.arange(n_all, dtype=np.int64)
+        else:
+            r = np.asarray(individuals)
+            if r.dtype == bool:
+                if r.shape != (n_all,):
+                    raise ValueError('individuals: a mask must have one entry per row of geno (%d)' % n_all)
+                r = np.flatnonzero(r)
+            r = np.ascontiguousarray(r, dtype=np.int64).reshape(-1)
+            if len(r) and (r.min() < 0 or r.max() >= n_all):
+                raise ValueError('individuals: row indices out of bounds')
+            self.rows = None if np.array_equal(r, np.arange(n_all)) else r
+            self.individuals = r
+        self.n = len(self.individuals)
+        if self.n == 0:
+            raise ValueError('no individuals to analyze')
+        self.kernel = (self.packed is not None) and _bedops.available()
+        self._block = int(block_snps) if block_snps else int(min(8192, max(16, (1 << 26) // (8 * self.n))))
+        self._stats(freq)
+
+    def _stats(self, freq):
+        m = self.m
+        cnt = None
+        if self.packed is not None:
+            cnt = _bedops.counts(self.packed, self.n_all, rows=self.rows, n_threads=self.n_threads)
+            nobs = cnt[:, 0] + cnt[:, 2] + cnt[:, 3]
+            s = (2 * cnt[:, 0] + cnt[:, 2]).astype(np.float64)
+            self.n_miss = np.ascontiguousarray(cnt[:, 1])
+        else:
+            nobs = np.zeros(m, dtype=np.int64)
+            s = np.zeros(m, dtype=np.float64)
+            for lo in range(0, m, self._block):
+                hi = min(m, lo + self._block)
+                g = self._raw_dense(lo, hi)
+                ok = g >= 0
+                nobs[lo:hi] = ok.sum(axis=0)
+                s[lo:hi] = np.where(ok, g, 0.0).sum(axis=0)
+            self.n_miss = self.n - nobs
+        if freq is None:
+            with np.errstate(divide='ignore', invalid='ignore'):
+                p = s / (2.0 * nobs)
+            poly = (nobs > 0) & np.isfinite(p) & (p > 0.0) & (p < 1.0)
+        else:
+            p = np.asarray(freq, dtype=np.float64).reshape(-1)
+            if p.shape != (m,):
+                raise ValueError('freq must have one entry per SNP (%d)' % m)
+            poly = np.isfinite(p) & (p > 0.0) & (p < 1.0)
+        self.freq, self.n_obs = p, nobs
+        self.polymorphic = poly
+        self.m_poly = int(poly.sum())
+        self.tab = _dom_lut_packed(p, poly)
+        if cnt is not None:
+            ss = (cnt[:, 0] * (self.tab[:, 0] ** 2)
+                  + cnt[:, 2] * (self.tab[:, 2] ** 2)
+                  + cnt[:, 3] * (self.tab[:, 3] ** 2))
+            self.trace = float(ss.sum()) / self.m_poly if self.m_poly else float('nan')
+        else:
+            tot = 0.0
+            for lo in range(0, m, self._block):
+                hi = min(m, lo + self._block)
+                B = self.block(lo, hi)
+                tot += float(np.einsum('ij,ij->', B, B))
+            self.trace = tot / self.m_poly if self.m_poly else float('nan')
+
+    def _raw_dense(self, lo, hi):
+        g = self.dense[:, lo:hi].astype(np.float64)
+        g[~(g >= 0)] = np.nan
+        return g if self.rows is None else g[self.rows]
+
+    def block(self, lo, hi, n_threads=None):
+        """(n, hi-lo) standardized dominance columns lo..hi-1."""
+        if self.packed is not None:
+            nt = self.n_threads if n_threads is None else int(n_threads)
+            return _bedops.decode(self.packed, self.n_all, rows=self.rows, col0=lo, p=hi - lo,
+                                  lut=self.tab[lo:hi], order='ind', n_threads=nt)
+        g = self._raw_dense(lo, hi)
+        return _dom_dense_values(g, np.isnan(g), self.freq[lo:hi], self.polymorphic[lo:hi])
+
+    def rmatvec(self, U):
+        """Z_D' U: (m,) or (m, l) for U (n,) or (n, l)."""
+        U = np.asarray(U, dtype=np.float64)
+        vec = U.ndim == 1
+        U2 = U[:, None] if vec else U.reshape(self.n, -1)
+        if self.packed is not None:
+            out = _bedops.zt_v(self.packed, self.n_all, U2, rows=self.rows, lut=self.tab,
+                               n_threads=self.n_threads)
+            return out[:, 0] if vec else out
+        out = np.empty((self.m, U2.shape[1]), dtype=np.float64)
+        for lo in range(0, self.m, self._block):
+            hi = min(self.m, lo + self._block)
+            out[lo:hi] = self.block(lo, hi).T @ U2
+        return out[:, 0] if vec else out
+
+    def matvec(self, V):
+        """Z_D V: (n,) or (n, l) for V (m,) or (m, l)."""
+        V = np.asarray(V, dtype=np.float64)
+        vec = V.ndim == 1
+        V2 = V[:, None] if vec else V.reshape(self.m, -1)
+        if self.packed is not None:
+            out = _bedops.z_u(self.packed, self.n_all, V2, rows=self.rows, lut=self.tab,
+                              n_threads=self.n_threads)
+            return out[:, 0] if vec else out
+        out = np.zeros((self.n, V2.shape[1]), dtype=np.float64)
+        for lo in range(0, self.m, self._block):
+            hi = min(self.m, lo + self._block)
+            out += self.block(lo, hi) @ V2[lo:hi]
+        return out[:, 0] if vec else out
+
+    def z_zt_v(self, U, scale=1.0, return_zt_v=False):
+        """Fused single-pass scale * Z_D (Z_D' U) directly from SNP-major genotypes."""
+        U = np.asarray(U, dtype=np.float64)
+        vec = U.ndim == 1
+        U2 = U[:, None] if vec else U.reshape(self.n, -1)
+        if self.packed is not None:
+            res = _bedops.z_zt_v(self.packed, self.n_all, U2, rows=self.rows, lut=self.tab,
+                                 scale=scale, return_zt_v=return_zt_v, n_threads=self.n_threads)
+            if return_zt_v:
+                out, W = res
+                return (out[:, 0], W[:, 0]) if vec else (out, W)
+            return res[:, 0] if vec else res
+        out = np.zeros((self.n, U2.shape[1]), dtype=np.float64)
+        W_all = np.empty((self.m, U2.shape[1]), dtype=np.float64) if return_zt_v else None
+        for lo in range(0, self.m, self._block):
+            hi = min(self.m, lo + self._block)
+            X = self.block(lo, hi)
+            W = X.T @ U2
+            if return_zt_v:
+                W_all[lo:hi] = W
+            out += (scale * X) @ W
+        if return_zt_v:
+            return (out[:, 0], W_all[:, 0]) if vec else (out, W_all)
+        return out[:, 0] if vec else out
+
+
+class DGRMOperator(object):
+    """Matrix-free disequilibrium relationship matrix (DGRM) operator for DGREML (Zhang et al.
+    2025, Nature Genetics 57:1418), backed by zero-transpose `falconer.bedops`.
+
+    Applies the exact DGRM linear operator D V (and simultaneously the additive GRM K V) to an
+    (n, L) matrix V in O(n M L) time and O(n L + M) RAM — never forming any n x n matrix:
+      * method='between_chroms':  X = S^2 - sum_c S_c^2,  D = ((1 - sum_c pi_c^2) n / tr(X)) X
+      * method='genome_wide':     X = S^2 - n S,          D = (n / tr(X)) X
+    where S = Z Z' and S_c = Z_c Z_c' for chromosome c.  Single-SNP chromosomes are batched
+    into one weighted `bedops.z_zt_v` pass (sum_j ||z_j||^2 z_j z_j' V)."""
+
+    def __init__(self, geno, *, method='between_chroms', chrom=None, individuals=None, freq=None,
+                 n_threads=1, block_snps=None):
+        if method not in DGRM_METHODS:
+            raise ValueError('method must be one of %s, got %r' % (DGRM_METHODS, method))
+        self.method = method
+        self.between = method == 'between_chroms'
+        self.n_threads = int(n_threads) if n_threads else available_cpus()
+        self.packed = self.dense = self.bim = None
+        if isinstance(geno, tuple):
+            if len(geno) != 2:
+                raise ValueError('geno: a tuple must be (packed, n)')
+            self.packed, n_all = np.ascontiguousarray(geno[0], dtype=np.uint8), int(geno[1])
+        elif hasattr(geno, 'packed') and hasattr(geno, 'n'):
+            self.packed, n_all = np.ascontiguousarray(geno.packed, dtype=np.uint8), int(geno.n)
+            self.bim = getattr(geno, 'bim', None)
+        else:
+            self.dense = np.asarray(geno)
+            if self.dense.ndim != 2 or self.dense.dtype.kind not in 'biuf':
+                raise ValueError('geno must be an (n, m) numeric dosage matrix, a falconer.geno.Bed, '
+                                 'or a (packed, n) tuple')
+            n_all, self.m = self.dense.shape
+        if self.packed is not None:
+            if self.packed.ndim != 2 or self.packed.shape[1] != (n_all + 3) // 4:
+                raise ValueError('packed genotypes must be (m, ceil(n/4)) = (m, %d), got %s'
+                                 % ((n_all + 3) // 4, self.packed.shape))
+            self.m, self.bps = self.packed.shape
+        self.n_all = n_all
+        if individuals is None:
+            self.rows = None
+            self.individuals = np.arange(n_all, dtype=np.int64)
+        else:
+            r = np.asarray(individuals)
+            if r.dtype == bool:
+                if r.shape != (n_all,):
+                    raise ValueError('individuals: a mask must have one entry per row of geno (%d)' % n_all)
+                r = np.flatnonzero(r)
+            r = np.ascontiguousarray(r, dtype=np.int64).reshape(-1)
+            if len(r) and (r.min() < 0 or r.max() >= n_all):
+                raise ValueError('individuals: row indices out of bounds')
+            self.rows = None if np.array_equal(r, np.arange(n_all)) else r
+            self.individuals = r
+        self.n = len(self.individuals)
+        if self.n < 2:
+            raise ValueError('a DGRM needs at least two individuals')
+        self.kernel = (self.packed is not None) and _bedops.available()
+        self._block = int(block_snps) if block_snps else int(min(8192, max(16, (1 << 26) // (8 * self.n))))
+
+        # Per-SNP frequencies, standardization LUT, and SNP squared norms
+        m = self.m
+        if self.packed is not None:
+            cnt = _bedops.counts(self.packed, self.n_all, rows=self.rows, n_threads=self.n_threads)
+            nobs = cnt[:, 0] + cnt[:, 2] + cnt[:, 3]
+            s = (2 * cnt[:, 0] + cnt[:, 2]).astype(np.float64)
+            ss = (4 * cnt[:, 0] + cnt[:, 2]).astype(np.float64)
+        else:
+            nobs = np.zeros(m, dtype=np.int64)
+            s = np.zeros(m, dtype=np.float64)
+            ss = np.zeros(m, dtype=np.float64)
+            for lo in range(0, m, self._block):
+                hi = min(m, lo + self._block)
+                g = self._raw_dense(lo, hi)
+                ok = g >= 0
+                g0 = np.where(ok, g, 0.0)
+                nobs[lo:hi] = ok.sum(axis=0)
+                s[lo:hi] = g0.sum(axis=0)
+                ss[lo:hi] = np.einsum('ij,ij->j', g0, g0)
+        if freq is None:
+            with np.errstate(divide='ignore', invalid='ignore'):
+                p = s / (2.0 * nobs)
+            poly = (nobs > 0) & np.isfinite(p) & (p > 0.0) & (p < 1.0)
+        else:
+            p = np.asarray(freq, dtype=np.float64).reshape(-1)
+            if p.shape != (m,):
+                raise ValueError('freq must have one entry per SNP (%d)' % m)
+            poly = np.isfinite(p) & (p > 0.0) & (p < 1.0)
+        self.freq, self.n_obs = p, nobs
+        self.polymorphic = poly
+        self.m_poly = int(poly.sum())
+        if self.m_poly == 0:
+            raise ValueError('no polymorphic SNP')
+        v = np.where(poly, 2.0 * p * (1.0 - p), 1.0)
+        self.mu = np.where(poly, 2.0 * p, 0.0)
+        self.inv = np.where(poly, 1.0 / np.sqrt(v), 0.0)
+        tab = np.zeros((m, 4), dtype=np.float64)
+        tab[:, 0] = (2.0 - self.mu) * self.inv
+        tab[:, 2] = (1.0 - self.mu) * self.inv
+        tab[:, 3] = -self.mu * self.inv
+        self.tab = np.ascontiguousarray(tab)
+        # ||z_j||^2 = inv_j^2 * (sum_called x^2 - 4 p_j sum_called x + 4 p_j^2 nobs)
+        self.col_sq = np.where(poly, (ss - 2.0 * self.mu * s + (self.mu ** 2) * nobs) * (self.inv ** 2), 0.0)
+
+        if self.between:
+            if chrom is None:
+                if self.bim is None:
+                    raise ValueError("method='between_chroms' needs chrom= (chromosome labels of the SNPs)")
+                chrom = self.bim['CHR'].to_numpy()
+            chrom = np.asarray(chrom).astype(str).reshape(-1)
+            if chrom.shape != (m,):
+                raise ValueError('chrom must have one label per SNP (%d)' % m)
+            order = list(dict.fromkeys(chrom[poly].tolist()))
+            if len(order) < 2:
+                raise ValueError("method='between_chroms' needs polymorphic SNPs on at least two chromosomes")
+            cidx = {c: i for i, c in enumerate(order)}
+            ccode = np.full(m, -1, dtype=np.int64)
+            ccode[poly] = [cidx[c] for c in chrom[poly]]
+            idx = np.flatnonzero(poly)
+            idx = idx[np.argsort(ccode[idx], kind='stable')]
+            m_c = np.bincount(ccode[idx], minlength=len(order))
+            bounds = np.r_[0, np.cumsum(m_c)]
+            self.chrom_order = order
+            self.chrom_snps = m_c
+            self.multi_chroms = [np.ascontiguousarray(idx[bounds[c]:bounds[c + 1]], dtype=np.int64)
+                                 for c in range(len(order)) if m_c[c] > 1]
+            singles = [idx[bounds[c]] for c in range(len(order)) if m_c[c] == 1]
+            self.single_cols = np.ascontiguousarray(singles, dtype=np.int64)
+            pi = m_c / float(self.m_poly)
+            self.between_share = 1.0 - float(np.sum(pi * pi))
+        else:
+            self.chrom_order = None
+            self.chrom_snps = np.array([self.m_poly], dtype=np.int64)
+            self.multi_chroms = []
+            self.single_cols = np.empty(0, dtype=np.int64)
+            self.between_share = 1.0
+        self.poly_cols = np.ascontiguousarray(np.flatnonzero(poly), dtype=np.int64)
+        self.trace_scale = None
+        self.diag_S = None
+        self.diag_X = None
+
+    def _raw_dense(self, lo, hi):
+        g = self.dense[:, lo:hi].astype(np.float64)
+        g[~(g >= 0)] = np.nan
+        return g if self.rows is None else g[self.rows]
+
+    def _decode_cols(self, cols):
+        if self.packed is not None:
+            return _bedops.decode(self.packed, self.n_all, rows=self.rows, cols=cols,
+                                  lut=self.tab[cols], order='ind', n_threads=self.n_threads)
+        g = self.dense[:, cols].astype(np.float64)
+        g[~(g >= 0)] = np.nan
+        if self.rows is not None:
+            g = g[self.rows]
+        Z = (g - self.mu[cols]) * self.inv[cols]
+        Z[np.isnan(Z)] = 0.0
+        return Z
+
+    def _apply_cols(self, cols, V, weights=None, beta=0.0, out=None):
+        """beta * out + Z_cols diag(weights) (Z_cols' V) for (n, L) float64 V."""
+        if len(cols) == 0:
+            if out is None:
+                return np.zeros_like(V)
+            if beta == 0.0:
+                out.fill(0.0)
+            elif beta != 1.0:
+                out *= beta
+            return out
+        if self.packed is not None:
+            return _bedops.z_zt_v(self.packed, self.n_all, V, rows=self.rows, cols=cols,
+                                  lut=self.tab[cols], weights=weights, beta=beta, out=out,
+                                  n_threads=self.n_threads)
+        if out is None:
+            out = np.zeros_like(V)
+        elif beta == 0.0:
+            out.fill(0.0)
+        elif beta != 1.0:
+            out *= beta
+        for a in range(0, len(cols), self._block):
+            b = min(len(cols), a + self._block)
+            csub = cols[a:b]
+            X = self._decode_cols(csub)
+            W = X.T @ V
+            if weights is not None:
+                W *= weights[a:b, None]
+            out += X @ W
+        return out
+
+    def apply_S(self, V):
+        """S V = Z (Z' V) for V (n,) or (n, L)."""
+        V = np.ascontiguousarray(V, dtype=np.float64)
+        vec = V.ndim == 1
+        V2 = V[:, None] if vec else V
+        out = self._apply_cols(self.poly_cols, V2)
+        return out[:, 0] if vec else out
+
+    def apply_unscaled(self, V, return_S=False):
+        """Unscaled DGRM product X V (and optionally S V) for V (n,) or (n, L):
+          * between_chroms: X V = S (S V) - sum_c S_c (S_c V)
+          * genome_wide:    X V = S (S V) - n S V."""
+        V = np.ascontiguousarray(V, dtype=np.float64)
+        vec = V.ndim == 1
+        V2 = V[:, None] if vec else V
+        if not self.between:
+            SV = self._apply_cols(self.poly_cols, V2)
+            XV = self._apply_cols(self.poly_cols, SV)
+            XV -= float(self.n) * SV
+        else:
+            SV = np.zeros_like(V2)
+            W_within = np.zeros_like(V2)
+            for cols in self.multi_chroms:
+                ScV = self._apply_cols(cols, V2)
+                SV += ScV
+                self._apply_cols(cols, ScV, beta=1.0, out=W_within)
+            if len(self.single_cols):
+                self._apply_cols(self.single_cols, V2, beta=1.0, out=SV)
+                self._apply_cols(self.single_cols, V2, weights=self.col_sq[self.single_cols],
+                                 beta=1.0, out=W_within)
+            XV = self._apply_cols(self.poly_cols, SV)
+            XV -= W_within
+        if return_S:
+            return (XV[:, 0], SV[:, 0]) if vec else (XV, SV)
+        return XV[:, 0] if vec else XV
+
+    def exact_diag_S(self):
+        """Exact diag(S) = row sums of squares of Z, (n,) float64."""
+        if self.diag_S is None:
+            d = np.zeros(self.n, dtype=np.float64)
+            cols = self.poly_cols
+            for a in range(0, len(cols), self._block):
+                X = self._decode_cols(cols[a:a + self._block])
+                d += np.einsum('ij,ij->i', X, X)
+            self.diag_S = d
+        return self.diag_S
+
+    def estimate_diag_and_trace(self, n_probes=100, seed=0):
+        """Unbiased Hutchinson estimate of diag(X) and tr(X) using `n_probes` Rademacher probes,
+        setting `trace_scale = between_share * n / tr(X)` and returning (diag_D, trace_scale).
+
+        For any Rademacher z, E[(S z)_i^2 - sum_c (S_c z)_i^2] = X_ii exactly; single-SNP
+        chromosomes contribute exact ||z_j||^2 z_ij^2 with zero probe noise.  Also records
+        `diag_X_var` (the per-individual variance of the mean estimator across probes, so
+        sum(diag_D^2) - scale^2 * sum(diag_X_var) is strictly unbiased for sum(D_ii^2))."""
+        Bp = int(n_probes)
+        if Bp < 1:
+            raise ValueError('n_probes must be positive')
+        rng = np.random.default_rng(seed)
+        step = max(1, min(Bp, max(1, (1 << 24) // max(1, self.n))))
+        sum_xi = np.zeros(self.n, dtype=np.float64)
+        sum_xi2 = np.zeros(self.n, dtype=np.float64)
+        for lo in range(0, Bp, step):
+            b = min(step, Bp - lo)
+            Zd = rng.integers(0, 2, size=(self.n, b)).astype(np.float64) * 2.0 - 1.0
+            if not self.between:
+                SZ = self._apply_cols(self.poly_cols, Zd)
+                xib = SZ * SZ
+            else:
+                SZ = np.zeros((self.n, b), dtype=np.float64)
+                wb = np.zeros((self.n, b), dtype=np.float64)
+                for cols in self.multi_chroms:
+                    ScZ = self._apply_cols(cols, Zd)
+                    SZ += ScZ
+                    wb += ScZ * ScZ
+                if len(self.single_cols):
+                    self._apply_cols(self.single_cols, Zd, beta=1.0, out=SZ)
+                xib = SZ * SZ - wb
+            sum_xi += xib.sum(axis=1)
+            sum_xi2 += np.einsum('ij,ij->i', xib, xib)
+        mean_xi = sum_xi / float(Bp)
+        if Bp > 1:
+            # Sample variance of the mean estimator: Var(mean_xi) = s^2 / Bp
+            var_mean = np.maximum(0.0, (sum_xi2 / float(Bp) - mean_xi * mean_xi) / float(Bp - 1))
+        else:
+            var_mean = np.zeros(self.n, dtype=np.float64)
+        if not self.between:
+            d_x = mean_xi - float(self.n) * self.exact_diag_S()
+        else:
+            d_x = mean_xi
+            if len(self.single_cols):
+                sc = self.single_cols
+                for a in range(0, len(sc), self._block):
+                    sub = sc[a:a + self._block]
+                    X = self._decode_cols(sub)
+                    d_x -= (X * X) @ self.col_sq[sub]
+        tr_x = float(d_x.sum())
+        if not np.isfinite(tr_x) or abs(tr_x) <= 1e-12 * float(self.m_poly) ** 2:
+            raise ValueError('DGRM normalization (the mean diagonal) is (numerically) zero')
+        scale = self.between_share * float(self.n) / tr_x
+        self.diag_X = d_x
+        self.diag_X_var = var_mean
+        self.trace_scale = scale
+        return scale * d_x, scale
+
+    def matvec(self, V, return_K=False):
+        """Normalized DGRM product D V (and optionally additive K V = S V / M).
+        Calls `estimate_diag_and_trace()` first if `trace_scale` has not yet been set."""
+        if self.trace_scale is None:
+            self.estimate_diag_and_trace()
+        if return_K:
+            XV, SV = self.apply_unscaled(V, return_S=True)
+            return self.trace_scale * XV, SV / float(self.m_poly)
+        return self.trace_scale * self.apply_unscaled(V, return_S=False)

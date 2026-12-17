@@ -766,7 +766,7 @@ def within_family_share(direct_pcs, pcs):
 def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_within_family=None,
         method='reml', pc_effect='fixed',
         grm_names=None, direct=(0,), nondirect=None, environment=None, covariate_names=None, log=None,
-        n_threads=1, **fit_kw):
+        n_threads=1, _shared=None, **fit_kw):
     """RDR (or any multi-component) fit with PCs whose variance is returned to the non-direct
     total.  Returns an RDRResult (see the module docstring).
 
@@ -783,7 +783,11 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
                 `rdr_ibd_grm.AssembledR.rdr_inputs()`); see he_pairs); or an RDROperators (falconer.rdr.operators: the same matrices as
                 genotype operators), fitted by randomized Haseman-Elston with method='he' (see
                 `fit_streaming`)
-    y           (n,) phenotype, NaN = missing
+    y           (n,) phenotype, NaN = missing; or (n, T) several phenotypes with one
+                missingness pattern, for a list of T RDRResult, each equal (to rounding) to the
+                fit of that column alone.  With sparse matrices (method='he') the Haseman-Elston
+                moments are computed once for all columns (`falconer.he.fit_pairs` with (n, T));
+                otherwise the columns are fitted one at a time
     pcs         (n, k) PC matrix (any fixed-effect PCs: the probands', their parents', ...), or
                 None (then pc_var = 0 and the result is the plain fit)
     X           (n, c) other covariates, fitted as fixed effects but not counted anywhere
@@ -853,7 +857,28 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
         if log is not None:
             log(line)
 
-    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    from .he_pairs import SparseGRMs, _issparse
+    sparse_in = isinstance(grms, SparseGRMs) or _issparse(grms) or \
+        (isinstance(grms, (list, tuple)) and any(_issparse(K_) for K_ in grms))
+    y = np.asarray(y, dtype=np.float64)
+    if y.ndim == 2 and _shared is None:
+        fin = np.isfinite(y)
+        if not np.all(fin == fin[:, :1]):
+            raise ValueError('the phenotypes of y (n, T) must share one missingness pattern (a row is '
+                             'observed in every column or in none); fit groups of columns with the '
+                             'same pattern separately')
+        args = dict(pcs=pcs, X=X, direct_pcs=direct_pcs, min_segregation=min_segregation,
+                    pc_within_family=pc_within_family, method=method, pc_effect=pc_effect,
+                    grm_names=grm_names, direct=direct, nondirect=nondirect, environment=environment,
+                    covariate_names=covariate_names, log=log, n_threads=n_threads)
+        sh = _SharedFit(y) if (sparse_in and not stream and method == 'he' and pc_effect == 'fixed') else None
+        out = []
+        for t in range(y.shape[1]):
+            if sh is not None:
+                sh.t = t
+            out.append(fit(grms, y[:, t], _shared=sh, **args, **fit_kw))
+        return out
+    y = y.reshape(-1)
     n_all = y.shape[0]
     C = None if pcs is None else np.asarray(pcs, dtype=np.float64)
     if C is not None:
@@ -933,9 +958,6 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
         fit_kw['low_rank'] = ({k_: sub(v) for k_, v in lr_.items()} if isinstance(lr_, dict)
                               else [sub(v) for v in lr_])
 
-    from .he_pairs import SparseGRMs, _issparse
-    sparse_in = isinstance(grms, SparseGRMs) or _issparse(grms) or \
-        (isinstance(grms, (list, tuple)) and any(_issparse(K_) for K_ in grms))
     if sparse_in:
         if method != 'he':
             raise ValueError("sparse relationship matrices are fitted by method='he' (falconer.he.fit_pairs); "
@@ -1054,7 +1076,11 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
         isdir = np.r_[np.zeros(k, dtype=bool), np.ones(l_, dtype=bool)]
         A = Xk if Call is None else (Call if Xk is None else np.column_stack([Xk, Call]))
         cn = (xnames + pnames) or None
-        r = fitter(G, yk, A, grm_names=comps, covariate_names=cn, log=say, n_threads=n_threads, **fit_kw)
+        if _shared is not None:
+            r = _shared(fitter, used, yk, say, G, A, grm_names=comps, covariate_names=cn,
+                        n_threads=n_threads, **fit_kw)
+        else:
+            r = fitter(G, yk, A, grm_names=comps, covariate_names=cn, log=say, n_threads=n_threads, **fit_kw)
         var, var_se, cov = np.asarray(r.var, float), np.asarray(r.var_se, float), np.asarray(r.cov, float)
         var_out, se_out = var, var_se
         pc = pc_se = 0.0
@@ -1159,6 +1185,31 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
         '(se %.3g; raw %.5g)' % (method, pc_effect, k, l_, v_d, v_d_se, v_nd, v_nd_se, pc, pc_se, raw))
     res.timing = dict(total=time.time() - t0)
     return res
+
+
+class _SharedFit(object):
+    """One `falconer.he.fit_pairs` call on every column of an (n, T) phenotype, handed out
+    column by column to `fit` (set `t` before each call): the moments are shared, and the rest
+    of `fit` runs per column as for a single phenotype."""
+
+    def __init__(self, Y):
+        self.Y = Y
+        self.t = 0
+        self.out = None
+        self.used = None
+
+    def __call__(self, fitter, used, yk, log, G, A, **kw):
+        if self.out is None:
+            self.used = np.asarray(used)
+            self.out = fitter(G, self.Y[self.used], A, log=None, **kw)
+        elif not np.array_equal(used, self.used):
+            raise RuntimeError('rdr.fit with (n, T): the columns use different individuals')
+        if not np.array_equal(yk, self.Y[self.used, self.t]):
+            raise RuntimeError('rdr.fit with (n, T): column mismatch')
+        r = self.out[self.t]
+        for line in r.messages:
+            log(line)
+        return r
 
 
 def _ols_pc_effects(G, y, X, C, var, n_threads):

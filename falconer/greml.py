@@ -90,6 +90,7 @@ Threads: every function takes n_threads, used for the GRM kernels (OpenMP, per c
 a BLAS limit scoped to the call (falconer.threads.blas_threads); nothing is set globally.
 """
 import math
+import os
 import time
 from dataclasses import dataclass, field
 
@@ -99,7 +100,8 @@ from ._tools import import_tool
 from .results import Result, estimate_name
 from .threads import blas_threads
 
-__all__ = ['GRMSet', 'GremlResult', 'fit', 'fit_glmm', 'eigen', 'h2_eigen']
+__all__ = ['GRMSet', 'BedGRM', 'GremlResult', 'fit', 'fit_bed', 'fit_multishift',
+           'fit_rhe_mc', 'fit_glmm', 'eigen', 'h2_eigen']
 
 _INIT_MAX_TOL = 1e-4          # the program's floor on tol (fastgreml.py)
 _NEG_EIG_TOL = 1e-6           # relative size of a negative eigenvalue that makes a GRM indefinite
@@ -254,17 +256,44 @@ def _logger(log, msgs):
 
 
 def _as_grmset(grms, n_threads):
+    if getattr(grms, 'matrix_free', False):
+        return grms
     if hasattr(grms, 'G') and hasattr(grms, 'wt') and hasattr(grms, 'lincomb'):
         return grms
     GRMSet = import_tool('fastgreml', 'grm').GRMSet
     return GRMSet.from_arrays(grms, n_threads=n_threads or 1)
 
 
+def _is_known_psd(Gs, k, psd=None):
+    '''True when GRM k is guaranteed positive semi-definite (explicit psd tag, matrix-free
+    BedGRM, or grm.build(..., missing='mean')), allowing the 60-step Lanczos indefiniteness
+    check to be skipped.'''
+    if psd is not None:
+        if isinstance(psd, (bool, np.bool_)):
+            if psd:
+                return True
+        else:
+            if psd[k] is True:
+                return True
+    g_psd = getattr(Gs, 'psd', None)
+    if g_psd is not None:
+        if isinstance(g_psd, (bool, np.bool_)):
+            if g_psd:
+                return True
+        elif g_psd[k] is True:
+            return True
+    if (getattr(Gs, 'missing', None) == 'mean' and getattr(Gs, 'wt_given', False)
+            and getattr(Gs, 'pair_counts', None) is None and hasattr(Gs, 'n_snps')
+            and not hasattr(Gs, 'freq_parents')):
+        return True
+    return False
+
+
 def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_probes=100, seed=0,
         distribution='Rademacher', cg_tol=1e-5, max_iter=20, tol=0.01, add_intercept=True,
         prevalence=None, share=None, log=None, n_threads=None, traits=None, covariate_names=None,
         grm_names=None, h2_init=0.5, vc_init=None, control_variates=True, nystrom=True,
-        se_at='estimates'):
+        se_at='estimates', mask=None, psd=None, deflate_pcs=0, hutch_pcs=None, n_blocks=100):
     """REML fit of a (multi-component, multi-trait) linear mixed model.  Returns a
     GremlResult (see the module docstring for the conventions).
 
@@ -421,23 +450,73 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
         ok = np.all(np.isfinite(Y), axis=1) & np.all(np.isfinite(X), axis=1)
         if rw is not None:
             ok &= np.all(np.isfinite(rw), axis=1)
+        mask_req = None
+        if mask is not None and not isinstance(mask, (bool, np.bool_)):
+            m_arr = np.asarray(mask, dtype=bool).reshape(-1)
+            if m_arr.shape != (n_all,):
+                raise ValueError('mask must be a bool or a boolean array of length %d, got %s'
+                                 % (n_all, m_arr.shape))
+            ok &= m_arr
+            mask_req = True
+        elif isinstance(mask, (bool, np.bool_)):
+            mask_req = bool(mask)
         used = np.nonzero(ok)[0]
-        if len(used) < n_all:
-            say('%d of %d individuals have every trait and covariate observed' % (len(used), n_all))
-            Gs = G.subset(used)
+        n = len(used)
+        if n < 10:
+            raise ValueError('there are <10 individuals in analysis.')
+        solver = fg_analysis.choose_solver(solver, n, T, matrix_free=getattr(G, 'matrix_free', False))
+        if solver == 'multishift':
+            if K != 1 or T != 1 or rw is not None:
+                raise ValueError("solver='multishift' in fit() requires K=1, T=1, and no error weights "
+                                 "(for multiple univariate traits call greml.fit_multishift)")
+            return fit_multishift(
+                G, Y[:, 0], X if not add_intercept else X[:, 1:],
+                add_intercept=add_intercept, n_probes=n_probes, seed=seed,
+                distribution=distribution, cg_tol=cg_tol, max_iter=max_iter, tol=tol,
+                prevalence=None if prevalence is None else prevalence[0],
+                control_variates=control_variates, se_at=se_at,
+                traits=traits, covariate_names=None if covariate_names is None else covariate_names,
+                grm_name=comps[0], n_threads=nt, log=log,
+            )
+        if solver == 'rhe':
+            if rw is not None:
+                raise ValueError("solver='rhe' does not support error weights rw")
+            if not getattr(G, 'matrix_free', False):
+                raise ValueError("solver='rhe' requires a matrix-free BedGRM (or call greml.fit_rhe_mc on genotypes)")
+            res_rhe = fit_rhe_mc(
+                G, Y if T > 1 else Y[:, 0], X if not add_intercept else X[:, 1:],
+                add_intercept=add_intercept, n_probes=n_probes, n_blocks=n_blocks,
+                seed=seed, distribution=distribution,
+                prevalence=prevalence if T > 1 else (None if prevalence is None else prevalence[0]),
+                traits=traits, covariate_names=None if covariate_names is None else covariate_names,
+                grm_names=comps, n_threads=nt, log=log,
+            )
+            return res_rhe
+        if getattr(G, 'matrix_free', False) and solver != 'pcg':
+            raise ValueError("matrix-free BedGRM supports solver='auto', 'pcg', 'multishift', or 'rhe' (got %r)" % (solver,))
+        prev = share.model if isinstance(share, GremlResult) else share
+        can_mask = (T == 1 and rw is None and solver != 'eigen')
+        if mask_req is True and not can_mask and n < n_all:
+            if isinstance(mask, (bool, np.bool_)):
+                raise ValueError('mask=True requires a single trait without error weights and solver != "eigen"')
+        use_mask = False
+        if n < n_all:
+            say('%d of %d individuals have every trait and covariate observed' % (n, n_all))
+            if can_mask and (mask_req is True or (mask_req is None and prev is not None
+                                                  and getattr(prev, 'grms', None) is G)):
+                use_mask = True
+                Gs = G
+            else:
+                Gs = G.subset(used)
             Y, X = Y[used], X[used]
             rw = None if rw is None else rw[used]
         else:
             Gs = G
-        n = len(used)
-        if n < 10:
-            raise ValueError('there are <10 individuals in analysis.')
         X, cnames = inout.independent_columns(X, cnames, say)
         pheno_mean, pheno_sd, Ys = fg_analysis.standardize(Y)
         if not np.all(pheno_sd > 0):
             raise ValueError('a phenotype has no variance')
         Q, Rq = qr(X, mode='economic')
-        solver = fg_analysis.choose_solver(solver, n, T)
         say('Solver: %s%s' % (solver, ' (double precision)' if double and solver == 'direct' else ''))
         U = evals = None
         grms_fit = Gs
@@ -451,13 +530,28 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
             Q_orig = Q
             Ys = (U.T @ Ys.astype(U.dtype)).astype(np.float64)
             Q = (U.T @ Q.astype(U.dtype)).astype(np.float64)
-        prev = share.model if isinstance(share, GremlResult) else share
         if prev is not None and (getattr(prev, 'grms', None) is not grms_fit or getattr(prev, '_base', None) is None):
             say('share= ignored: the previous model was fitted on other GRMs or individuals')
             prev = None
-        model = Model(grms_fit, Ys, Q, rw=rw, n_probes=n_probes, seed=seed, distribution=distribution,
-                      solver=solver, double=double, cg_tol=cg_tol, control_variates=control_variates,
-                      log=say, share=prev, nystrom=nystrom)
+        if use_mask:
+            Ym = np.zeros((n_all, 1), dtype=np.float64)
+            Qm = np.zeros((n_all, Q.shape[1]), dtype=np.float64)
+            Ym[used] = Ys
+            Qm[used] = Q
+            model = Model(grms_fit, Ym, Qm, rw=None, n_probes=n_probes, seed=seed, distribution=distribution,
+                          solver=solver, double=double, cg_tol=cg_tol, control_variates=control_variates,
+                          log=say, share=prev, nystrom=nystrom, mask=ok,
+                          deflate_pcs=deflate_pcs, hutch_pcs=hutch_pcs)
+        else:
+            hp_sub = None
+            if hutch_pcs is not None:
+                hp_arr = np.asarray(hutch_pcs[0] if isinstance(hutch_pcs, (tuple, list)) else hutch_pcs,
+                                    dtype=np.float64)
+                hp_sub = hp_arr if n == n_all else hp_arr[used]
+            model = Model(grms_fit, Ys, Q, rw=rw, n_probes=n_probes, seed=seed, distribution=distribution,
+                          solver=solver, double=double, cg_tol=cg_tol, control_variates=control_variates,
+                          log=say, share=prev, nystrom=nystrom,
+                          deflate_pcs=deflate_pcs, hutch_pcs=hp_sub)
         # ---- starting values
         if isinstance(init, str) and init == 'mph':
             vci = np.ones(K) if vc_init is None else np.asarray(vc_init, dtype=np.float64)
@@ -488,6 +582,8 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
                                  'definite at the starting values; with indefinite components (a '
                                  'cross term) give starting values that keep it so (init=...).' % e)
             raise
+        if use_mask:
+            model.ev['Pyb'] = model.ev['Pyb'][used]
         if U is not None:                        # P y back in the original coordinates
             model.ev['Pyb'] = (U @ model.ev['Pyb'].astype(U.dtype)).astype(np.float64)
             Q = Q_orig
@@ -500,17 +596,20 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
                 enrich_note = ('not reported: the GRMSet has no SNP counts (give GRMSet.from_arrays(..., wt=) '
                                'the number of SNPs behind each GRM)')
             else:
-                indefinite = [comps[k] for k in range(K) if _indefinite(Gs, k)]
+                indefinite = [comps[k] for k in range(K)
+                              if not _is_known_psd(Gs, k, psd=psd) and _indefinite(Gs, k)]
                 if indefinite:
                     enrich_note = 'not reported: indefinite GRM(s) %s, which do not partition SNPs' % indefinite
     diag = dict(init=label, he_fallback=bool(getattr(model, 'he_fallback', False)), tol=max(tol, _INIT_MAX_TOL),
                 se_at='estimates' if model.se_at == 'estimates' else
                 'last evaluated iterate (before the final dogleg step)',
                 logL_at='not available' if s['logL'] is None else
-                ('estimates' if model.se_at == 'estimates' else 'last evaluated iterate'))
+                ('estimates' if model.se_at == 'estimates' else 'last evaluated iterate'),
+                masked=use_mask)
     if solver in ('pcg', 'chol'):
         sv = model.solver
-        diag.update(n_factor=sv.n_factor, n_cg_solves=len(sv.n_cg), n_cg_iter=list(sv.n_cg), n_matvec=sv.n_matvec)
+        diag.update(n_factor=sv.n_factor, n_cg_solves=len(sv.n_cg), n_cg_iter=list(sv.n_cg),
+                    n_matvec=sv.n_matvec, deflate_pcs=int(model.s_deflate))
     if evals is not None:
         diag['min_eigenvalue'] = float(evals.min())
     if enrich_note is not None:
@@ -595,6 +694,760 @@ def _result_from_summary(s, model, traits, comps, cnames, n, solver, msgs, timin
         h2_liab=None if liab is None else liab['h2'], h2_liab_se=None if liab is None else liab['se'],
         mc_rel=s['mc_rel'], history=hist, pheno_mean=np.asarray(pheno_mean), pheno_sd=np.asarray(pheno_sd),
         Py=s['Py'], individuals=used, model=model, messages=msgs, timing=timing, diagnostics=diag)
+
+
+def _parse_rows(rows, n_all):
+    if rows is None:
+        return None
+    r = np.asarray(rows)
+    if r.dtype == bool:
+        if r.shape != (n_all,):
+            raise ValueError('rows: a boolean mask needs one entry per individual (%d)' % n_all)
+        r = np.flatnonzero(r)
+    r = np.ascontiguousarray(r, dtype=np.int64).reshape(-1)
+    if r.size and (r.min() < 0 or r.max() >= n_all):
+        raise ValueError('rows: indices out of bounds')
+    if np.unique(r).size != r.size:
+        raise ValueError('rows must contain distinct individuals')
+    if r.size == n_all and np.array_equal(r, np.arange(n_all)):
+        return None
+    return r
+
+
+def _parse_classes(classes, class_names, m):
+    '''Partition SNPs into K disjoint classes (same convention as falconer.grm.build).'''
+    if classes is None:
+        return np.zeros(m, dtype=np.int64), None
+    if isinstance(classes, dict):
+        names = list(classes.keys())
+        masks = [np.asarray(v, dtype=bool).reshape(-1) for v in classes.values()]
+        if any(mk.shape != (m,) for mk in masks):
+            raise ValueError('classes: each mask needs one entry per SNP (%d)' % m)
+        A = np.column_stack(masks) if masks else np.zeros((m, 0), dtype=bool)
+        if (A.sum(axis=1) > 1).any():
+            raise ValueError('classes overlap: a SNP may be in at most one class')
+        return np.where(A.any(axis=1), A.argmax(axis=1), -1).astype(np.int64), [str(x) for x in names]
+    a = np.asarray(classes)
+    if a.shape != (m,):
+        raise ValueError('classes must have one entry per SNP (%d), got shape %s' % (m, a.shape))
+    if a.dtype == bool:
+        return np.where(a, 0, -1).astype(np.int64), None
+    if a.dtype.kind in 'iu':
+        miss = a < 0
+    elif a.dtype.kind == 'f':
+        miss = ~np.isfinite(a) | (a < 0)
+    else:
+        a = a.astype(object)
+        miss = np.array([x is None or (isinstance(x, float) and np.isnan(x)) or str(x) == '' for x in a])
+        a = np.where(miss, '', a.astype(str))
+    vals = a[~miss]
+    uniq = list(np.unique(vals)) if vals.size else []
+    if class_names is not None:
+        names = [str(x) for x in class_names]
+        if sorted(names) != sorted(str(u) for u in uniq):
+            raise ValueError('class_names must list exactly the classes present: %s' % [str(u) for u in uniq])
+        uniq = [next(u for u in uniq if str(u) == nm) for nm in names]
+    codes = np.full(m, -1, dtype=np.int64)
+    for k, u in enumerate(uniq):
+        codes[~miss & (a == u)] = k
+    return codes, [str(u) for u in uniq]
+
+
+class BedGRM(object):
+    """Matrix-free genetic relationship operator backed by 2-bit PLINK `.bed` genotypes
+    and `falconer.bedops.z_zt_v`.
+
+    Represents K >= 1 disjoint SNP-partition GRMs:
+        G_k = Z_k Z_k' / D_k,   Z_{ij} = (x_{ij} - 2 p_j) v_j^(alpha / 2),
+        D_k = sum_{j in C_k} v_j^(1 + alpha)
+    with missing calls mean-imputed to 0, without ever forming an n x n matrix.
+    A linear combination H V = (sum_k theta_k G_k + theta_e I) V evaluates all K disjoint
+    SNP partitions in ONE streaming pass over the 2-bit `.bed` bytes via `bedops.z_zt_v`.
+    """
+    matrix_free = True
+
+    def __init__(self, geno, *, classes=None, class_names=None, alpha=-1.0, freq=None,
+                 rows=None, precision='float32', ids=None, names=None, n_threads=1):
+        from . import bedops, geno as geno_mod
+        if precision not in ('float32', 'float64'):
+            raise ValueError("precision must be 'float32' or 'float64', got %r" % (precision,))
+        fam = None
+        if isinstance(geno, (str, os.PathLike)):
+            bed = geno_mod.Bed(str(geno), mmap=True)
+            packed, n_all, fam = bed.packed, bed.n, bed.fam
+        elif isinstance(geno, tuple):
+            if len(geno) != 2:
+                raise ValueError('geno tuple must be (packed, n)')
+            packed = np.ascontiguousarray(geno[0], dtype=np.uint8)
+            n_all = int(geno[1])
+        elif hasattr(geno, 'packed') and hasattr(geno, 'n'):
+            packed = np.ascontiguousarray(geno.packed, dtype=np.uint8)
+            n_all = int(geno.n)
+            fam = getattr(geno, 'fam', None)
+        else:
+            bed = geno_mod.Bed.from_dosage(geno)
+            packed, n_all, fam = bed.packed, bed.n, bed.fam
+        m = packed.shape[0]
+        if packed.ndim != 2 or packed.shape[1] != (n_all + 3) // 4:
+            raise ValueError('packed genotypes must have shape (m, %d), got %s'
+                             % ((n_all + 3) // 4, packed.shape))
+        self._packed = packed
+        self._n_all = n_all
+        self._m_all = m
+        self._rows = _parse_rows(rows, n_all)
+        self.n = n_all if self._rows is None else len(self._rows)
+        if self.n < 1:
+            raise ValueError('no individuals')
+        self.nt = int(n_threads) if n_threads else 1
+        self.precision = precision
+        self.alpha = float(alpha)
+
+        codes, labels = _parse_classes(classes, class_names, m)
+        use = np.flatnonzero(codes >= 0)
+        if freq is None:
+            p = np.full(m, np.nan, dtype=np.float64)
+            if use.size:
+                cnt = bedops.counts(packed, n_all, rows=self._rows, cols=use, n_threads=self.nt)
+                nobs = self.n - cnt[:, 1]
+                s = (2 * cnt[:, 0] + cnt[:, 2]).astype(np.float64)
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    p[use] = s / (2.0 * nobs)
+        else:
+            p = np.asarray(freq, dtype=np.float64).reshape(-1)
+            if p.shape != (m,):
+                raise ValueError('freq must have one entry per SNP (%d)' % m)
+        v = 2.0 * p * (1.0 - p)
+        poly = np.isfinite(v) & (v > 0)
+        codes = np.where(poly, codes, -1)
+        K_raw = int(codes.max()) + 1 if (codes >= 0).any() else 0
+        if labels is None:
+            labels = ['grm'] * max(K_raw, 1)
+        if names is not None:
+            names = [str(x) for x in names]
+            if len(names) != len(labels):
+                raise ValueError('names must name each of the %d partition(s)' % len(labels))
+        else:
+            names = list(labels)
+        counts = np.bincount(codes[codes >= 0], minlength=len(labels))
+        empty = [labels[k] for k in range(len(labels)) if counts[k] == 0]
+        if empty:
+            raise ValueError('no polymorphic SNP in class(es) %s' % empty)
+        self.K = len(labels)
+        self.names = names
+        self.freq = p
+
+        part_cols, part_luts, wt_list, n_snps = [], [], [], []
+        self._slices = []
+        off = 0
+        for k in range(self.K):
+            ck = np.flatnonzero(codes == k).astype(np.int64)
+            pk = p[ck]
+            vk = v[ck]
+            sc = vk ** (self.alpha / 2.0)
+            lut = np.zeros((len(ck), 4), dtype=np.float64)
+            lut[:, 0] = (2.0 - 2.0 * pk) * sc
+            lut[:, 2] = (1.0 - 2.0 * pk) * sc
+            lut[:, 3] = (0.0 - 2.0 * pk) * sc
+            part_cols.append(ck)
+            part_luts.append(lut)
+            wt_list.append(float((vk ** (1.0 + self.alpha)).sum()))
+            n_snps.append(len(ck))
+            self._slices.append((off, off + len(ck)))
+            off += len(ck)
+        self._cols = np.ascontiguousarray(np.concatenate(part_cols), dtype=np.int64)
+        self._lut = np.ascontiguousarray(np.vstack(part_luts), dtype=np.float64)
+        self._lut32 = np.ascontiguousarray(self._lut, dtype=np.float32) if precision == 'float32' else None
+        self.wt = np.array(wt_list, dtype=np.float64)
+        self.wt_given = True
+        self.n_snps = np.array(n_snps, dtype=np.int64)
+        self.psd = (True,) * self.K
+        if ids is None:
+            if fam is not None:
+                fiid = fam['IID'].to_numpy().astype(str)
+                self.ids = list(fiid if self._rows is None else fiid[self._rows])
+            else:
+                self.ids = [str(i) for i in (range(self.n) if self._rows is None else self._rows)]
+        else:
+            self.ids = [str(x) for x in ids]
+            if len(self.ids) != self.n:
+                raise ValueError('ids must have length %d' % self.n)
+        self._diag_cache = {}
+
+    def subset(self, idx):
+        '''Lightweight O(n) view restricted to individuals `idx`, keeping the exact same
+        SNP standardizations and normalisers (matches GRMSet.subset without any n x n copy).'''
+        idx = np.ascontiguousarray(idx, dtype=np.int64).reshape(-1)
+        new = BedGRM.__new__(BedGRM)
+        new._packed = self._packed
+        new._n_all = self._n_all
+        new._m_all = self._m_all
+        new._rows = idx if self._rows is None else np.ascontiguousarray(self._rows[idx], dtype=np.int64)
+        new.n = len(idx)
+        new.nt = self.nt
+        new.precision = self.precision
+        new.alpha = self.alpha
+        new.K = self.K
+        new.names = list(self.names)
+        new.freq = self.freq
+        new._cols = self._cols
+        new._lut = self._lut
+        new._lut32 = self._lut32
+        new._slices = list(self._slices)
+        new.wt = self.wt
+        new.wt_given = self.wt_given
+        new.n_snps = self.n_snps
+        new.psd = self.psd
+        new.ids = [self.ids[i] for i in idx]
+        new._diag_cache = {k: d[idx].copy() for k, d in self._diag_cache.items()}
+        return new
+
+    def diag(self, k):
+        if k not in self._diag_cache:
+            from . import bedops
+            s0, s1 = self._slices[k]
+            lut_sq = np.ascontiguousarray(self._lut[s0:s1] ** 2, dtype=np.float64)
+            ones = np.ones(s1 - s0, dtype=np.float64)
+            d = bedops.z_u(self._packed, self._n_all, ones, rows=self._rows,
+                           cols=self._cols[s0:s1], lut=lut_sq, precision='float64',
+                           n_threads=self.nt)
+            self._diag_cache[k] = d / self.wt[k]
+        return self._diag_cache[k].copy()
+
+    def symv(self, k, X):
+        from . import bedops
+        X = np.ascontiguousarray(X, dtype=np.float64)
+        vec = X.ndim == 1
+        X2 = X[:, None] if vec else X
+        s0, s1 = self._slices[k]
+        lut = self._lut32[s0:s1] if self.precision == 'float32' else self._lut[s0:s1]
+        out = bedops.z_zt_v(self._packed, self._n_all, X2, rows=self._rows,
+                            cols=self._cols[s0:s1], lut=lut, scale=1.0 / self.wt[k],
+                            precision=self.precision, n_threads=self.nt)
+        return out if not vec else out[:, 0:1]
+
+    def gemm(self, k, V, tile=None):
+        V64 = np.ascontiguousarray(V, dtype=np.float64)
+        return np.asfortranarray(self.symv(k, V64), dtype=np.float32)
+
+    def lincomb_matvec(self, coef, V, dadd=None, scale=None, diag=None, tile=None, buf=None):
+        '''Evaluate (D (sum_k coef_k G_k) D + diag(dadd)) V in ONE single genotype pass
+        across all K disjoint SNP partitions via `bedops.z_zt_v`.'''
+        from . import bedops
+        V64 = np.ascontiguousarray(V, dtype=np.float64)
+        if V64.ndim == 1:
+            V64 = V64[:, None]
+        sc = None if scale is None else np.asarray(scale, dtype=np.float64).reshape(-1)
+        Vin = V64 * sc[:, None] if sc is not None else V64
+        w = np.empty(len(self._cols), dtype=np.float64)
+        any_nz = False
+        for k, (s0, s1) in enumerate(self._slices):
+            ck = float(coef[k])
+            if ck != 0.0:
+                any_nz = True
+            w[s0:s1] = ck / self.wt[k]
+        if any_nz:
+            lut = self._lut32 if self.precision == 'float32' else self._lut
+            out = bedops.z_zt_v(self._packed, self._n_all, Vin, rows=self._rows,
+                                cols=self._cols, lut=lut, weights=w, scale=1.0,
+                                precision=self.precision, n_threads=self.nt)
+            if sc is not None:
+                out *= sc[:, None]
+        else:
+            out = np.zeros_like(V64)
+        if dadd is not None:
+            out += np.asarray(dadd, dtype=np.float64).reshape(-1)[:, None] * V64
+        return np.asfortranarray(out, dtype=np.float32)
+
+    def gram(self, w=None, product=False):
+        return None
+
+
+def fit_bed(geno, Y, X=None, rw=None, *, classes=None, class_names=None, alpha=-1.0,
+            freq=None, rows=None, precision='float32', grm_names=None, n_threads=None, **kw):
+    """Exact matrix-free BOLT-REML directly from 2-bit PLINK `.bed` genotypes (never
+    forming an n x n GRM).
+
+    geno      `falconer.geno.Bed`, PLINK prefix string (memory-mapped), `(packed, n)` tuple,
+              or an `(n, m)` hard-call dosage array
+    Y, X, rw  phenotypes, covariates, and optional error weights (as in `fit`)
+    classes, class_names, alpha, freq, rows
+              SNP partitioning and standardization options (identical to `falconer.grm.build`;
+              all K >= 1 disjoint partitions are evaluated in a single `.bed` pass per CG step)
+    precision 'float32' (default; float32 block-GEMM with float64 accumulation) or 'float64'
+    **kw      forwarded to `fit` (`n_probes`, `seed`, `cg_tol`, `max_iter`, `tol`, `se_at`,
+              `prevalence`, `share`, `mask`, `traits`, `covariate_names`, etc.)
+    """
+    nt = int(n_threads) if n_threads else 1
+    bgrm = BedGRM(geno, classes=classes, class_names=class_names, alpha=alpha, freq=freq,
+                  rows=rows, precision=precision, names=grm_names, n_threads=nt)
+    if grm_names is None and (isinstance(classes, dict) or class_names is not None):
+        grm_names = bgrm.names
+    return fit(bgrm, Y, X, rw=rw, grm_names=grm_names, n_threads=nt, **kw)
+
+
+def _summarize_multishift_trait(rfit, X, Q, Rq, pheno_mean, pheno_sd, trait_name, comp_name,
+                                cnames, used, prevalence, krylov_diag, timing, msgs):
+    '''Build a standard GremlResult for one K = 1 trait fitted by DeflatedKrylov.'''
+    from math import erfc, sqrt
+    theta = rfit['theta']
+    cov = rfit['cov_std']
+    ev = rfit['ev']
+    n, c = X.shape
+    sd2 = pheno_sd * pheno_sd
+    var = theta * sd2
+    cov_s = cov * (sd2 * sd2)
+    vsum = float(theta.sum())
+    with np.errstate(divide='ignore', invalid='ignore'):
+        pve = theta / vsum
+        J2 = (np.eye(2) - np.outer(pve, np.ones(2))) / vsum
+        pve_cov = J2 @ cov @ J2.T
+    h2 = np.array([pve[0]], dtype=np.float64)
+    h2_se = np.array([np.sqrt(max(pve_cov[0, 0], 0.0))], dtype=np.float64)
+
+    # Fixed effects (BLUE), matching fastgreml.analysis.summarize exactly
+    Rb = np.linalg.inv(Rq)
+    blue = Rb @ (ev['Winv'] @ (ev['SX'].T @ (ev['Py'] * 0.0 + ((rfit['ys'])))))
+    blue_var = Rb @ ev['Winv'] @ Rb.T
+    adj_mean = np.linalg.solve(X.T @ X, X.T @ np.ones(n))
+    adj_pred = X @ adj_mean
+    shifting = abs(adj_pred.max() - 1.0) < 1e-4 and abs(adj_pred.min() - 1.0) < 1e-4
+    b = blue.copy()
+    if shifting:
+        b += adj_mean * pheno_mean / pheno_sd
+    beta = np.zeros((1, c))
+    beta_se = np.zeros((1, c))
+    beta_p = np.zeros((1, c))
+    beta_cov = blue_var * (pheno_sd * pheno_sd)
+    for j in range(c):
+        chi = blue[j] ** 2 / blue_var[j, j]
+        beta[0, j] = b[j] * pheno_sd
+        beta_se[0, j] = np.sqrt(max(blue_var[j, j], 0.0)) * pheno_sd
+        beta_p[0, j] = erfc(sqrt(chi) * sqrt(0.5)) if chi > 0 else 1.0
+
+    # Liability-scale h2 (Lee et al. 2011)
+    h2_liab = h2_liab_se = prev_arr = None
+    if prevalence is not None:
+        from statistics import NormalDist
+        prev_arr = np.array([math.nan if prevalence is None else float(prevalence)])
+        h2_liab = np.full((1, 2), np.nan)
+        h2_liab_se = np.full((1, 2), np.nan)
+        Kp = prevalence
+        P = float(pheno_mean)
+        if Kp is not None and 0 < Kp < 1 and 0 < P < 1:
+            z = NormalDist().pdf(NormalDist().inv_cdf(1 - Kp))
+            fac = Kp ** 2 * (1 - Kp) ** 2 / (z ** 2 * P * (1 - P))
+            h2_liab[0, 0] = h2_liab[0, 1] = pve[0] * fac
+            h2_liab_se[0, 0] = h2_liab_se[0, 1] = np.sqrt(max(pve_cov[0, 0], 0.0)) * fac
+
+    hist = None
+    if rfit['history']:
+        rows = list(rfit['history'])
+        final = rfit['history_at_estimates']
+        if final is not None:
+            rows = [dict(h, at_estimates=False) for h in rows] + [final]
+        keys = list(rows[0].keys())
+        hist = {key: [h.get(key) for h in rows] for key in keys}
+        for key in ('logLL', 'dLLpred', 'dogleg_Newton'):
+            hist[key] = [math.nan if v is None else float(v) for v in hist[key]]
+
+    diag = dict(
+        init=rfit['init_label'],
+        he_fallback=bool(rfit['he_fallback']),
+        se_at='estimates' if rfit['se_at'] == 'estimates' else
+        'last evaluated iterate (before the final dogleg step)',
+        logL_at='not available',
+        **krylov_diag,
+    )
+    return GremlResult(
+        traits=[trait_name], components=[comp_name], covariates=list(cnames), blocks=[(0, 0)],
+        names=_param_names([trait_name], [comp_name], [(0, 0)]), n=int(n),
+        var=var, var_se=_sd(cov_s), cov=cov_s,
+        pve=pve, pve_se=_sd(pve_cov), h2=h2, h2_se=h2_se,
+        logL=math.nan, converged=bool(rfit['converged']), n_iter=len(rfit['history']),
+        solver='multishift', theta=theta, pve_cov=pve_cov,
+        beta=beta, beta_se=beta_se, beta_p=beta_p, beta_cov=beta_cov,
+        prevalence=prev_arr, h2_liab=h2_liab, h2_liab_se=h2_liab_se,
+        mc_rel=rfit['mc_rel'], history=hist,
+        pheno_mean=np.array([pheno_mean]), pheno_sd=np.array([pheno_sd]),
+        Py=(ev['Py'] / pheno_sd)[:, None], individuals=used,
+        messages=list(msgs), timing=dict(timing), diagnostics=diag,
+    )
+
+
+def fit_multishift(grms, Y, X=None, *, pcs=None, n_pcs='auto', max_krylov=80, lam_min=0.05,
+                   n_probes=100, seed=0, distribution='Rademacher', cg_tol=1e-5, max_iter=20,
+                   tol=0.01, add_intercept=True, prevalence=None, control_variates=True,
+                   se_at='estimates', traits=None, covariate_names=None, grm_name=None,
+                   common_individuals=False, alpha=-1.0, freq=None, precision='float32',
+                   n_threads=None, log=None):
+    """Exact Deflated Multi-Shift CG / Lanczos REML for single-component (K = 1) single- or
+    multi-trait linear mixed models.
+
+    Deflates the top `s` PCs (`pcs=` or auto-computed `n_pcs` via randomized subspace
+    iteration) with exact block-Schur + Woodbury correction, and solves
+        (G + lam_t I)^-1 [Y, X, Z]
+    across ALL traits and ALL REML shifts in ONE single batched matrix-free Krylov pass.
+
+    grms      a single-component GRMSet, BedGRM, (n, n) array, `falconer.geno.Bed`,
+              `(packed, n)` tuple, or PLINK prefix string
+    Y         (n,) for a single trait (returns GremlResult), or (n, T) for T univariate
+              traits sharing the same GRM and covariates (returns a list of T GremlResults)
+    X         (n, c) covariates or None (intercept added when add_intercept=True)
+    pcs       optional (n, s) matrix U_s or (U_s, evals) of top PCs to deflate (exact even
+              for approximate PCs via block-Schur Woodbury); None auto-computes `n_pcs` PCs
+    n_pcs     number of top PCs to auto-deflate when pcs is None ('auto' -> min(20, n // 20))
+    common_individuals
+              when True and Y has per-trait missing values, restrict all traits to their
+              common observed individuals so all T traits run in one Krylov pass; when False
+              (default), traits with identical missingness share one Krylov pass
+    """
+    t_start = time.time()
+    if se_at not in ('estimates', 'last_iterate'):
+        raise ValueError("se_at must be 'estimates' or 'last_iterate', got %r" % (se_at,))
+    msgs = []
+    say = _logger(log, msgs)
+    fg_analysis = import_tool('fastgreml', 'analysis')
+    inout = import_tool('fastgreml', 'inout')
+    ms_mod = import_tool('fastgreml', 'multishift')
+    from scipy.linalg import qr
+
+    nt = int(n_threads) if n_threads else getattr(grms, 'nt', 1)
+    if isinstance(grms, (str, os.PathLike)) or (isinstance(grms, tuple) and len(grms) == 2) or (
+            hasattr(grms, 'packed') and hasattr(grms, 'n') and not getattr(grms, 'matrix_free', False)):
+        G = BedGRM(grms, alpha=alpha, freq=freq, precision=precision, n_threads=nt)
+    else:
+        G = _as_grmset(grms, nt)
+    if G.K != 1:
+        raise ValueError('fit_multishift requires a single GRM component (K = 1), got K = %d' % G.K)
+    n_all = G.n
+    comp_name = '1' if grm_name is None else str(grm_name)
+
+    Y_arr = np.asarray(Y, dtype=np.float64)
+    single = Y_arr.ndim == 1
+    if single:
+        Y_arr = Y_arr[:, None]
+    if Y_arr.ndim != 2 or Y_arr.shape[0] != n_all:
+        raise ValueError('Y must have %d rows, got %s' % (n_all, Y_arr.shape))
+    T = Y_arr.shape[1]
+    t_names = list(traits) if traits is not None else (['y'] if T == 1 else ['y%d' % (j + 1) for j in range(T)])
+    if len(t_names) != T:
+        raise ValueError('traits must name each column of Y')
+    t_names = _unique(t_names, 'traits')
+
+    if X is None:
+        X_arr = np.zeros((n_all, 0), dtype=np.float64)
+        cnames0 = []
+    else:
+        X_arr = np.asarray(X, dtype=np.float64)
+        if X_arr.ndim == 1:
+            X_arr = X_arr[:, None]
+        if X_arr.shape[0] != n_all:
+            raise ValueError('X must have %d rows, got %s' % (n_all, X_arr.shape))
+        cnames0 = list(covariate_names) if covariate_names is not None else [
+            'x%d' % (j + 1) for j in range(X_arr.shape[1])]
+        if len(cnames0) != X_arr.shape[1]:
+            raise ValueError('covariate_names must name each column of X')
+    if add_intercept:
+        X_arr = np.column_stack([np.ones(n_all), X_arr])
+        cnames0 = ['intercept'] + cnames0
+    cnames0 = _unique(cnames0, 'covariate names (with the added intercept)')
+    if X_arr.shape[1] == 0:
+        raise ValueError('no fixed effects: add_intercept=False needs covariates in X')
+
+    if prevalence is not None:
+        pv = list(prevalence) if np.ndim(prevalence) else [prevalence] * T
+        if len(pv) != T:
+            raise ValueError('prevalence: one value, or one per trait')
+        prev_list = [None if v is None or not np.isfinite(v) else float(v) for v in pv]
+    else:
+        prev_list = [None] * T
+
+    pcs_mat = None
+    if pcs is not None:
+        pcs_mat = np.asarray(pcs[0] if isinstance(pcs, (tuple, list)) else pcs, dtype=np.float64)
+        if pcs_mat.ndim == 1:
+            pcs_mat = pcs_mat[:, None]
+        if pcs_mat.shape[0] != n_all:
+            raise ValueError('pcs must have %d rows, got %s' % (n_all, pcs_mat.shape))
+
+    ok_x = np.all(np.isfinite(X_arr), axis=1)
+    if common_individuals:
+        ok_all = ok_x & np.all(np.isfinite(Y_arr), axis=1)
+        groups = [(ok_all, list(range(T)))]
+    else:
+        # Group traits sharing identical observed-individual masks -> one Krylov pass per group
+        gmap = {}
+        for j in range(T):
+            ok_j = ok_x & np.isfinite(Y_arr[:, j])
+            key = ok_j.tobytes()
+            if key not in gmap:
+                gmap[key] = (ok_j, [])
+            gmap[key][1].append(j)
+        groups = list(gmap.values())
+
+    results = [None] * T
+    tol_use = max(tol, _INIT_MAX_TOL)
+    with blas_threads(nt):
+        for ok_g, t_idxs in groups:
+            used = np.nonzero(ok_g)[0]
+            n = len(used)
+            if n < 10:
+                raise ValueError('there are <10 individuals in analysis.')
+            Gs = G if n == n_all else G.subset(used)
+            Xg, cnames = inout.independent_columns(X_arr[used], list(cnames0), say)
+            Yg = Y_arr[np.ix_(used, t_idxs)]
+            pmean, psd_y, Ys = fg_analysis.standardize(Yg)
+            if not np.all(psd_y > 0):
+                raise ValueError('a phenotype has no variance')
+            Q, Rq = qr(Xg, mode='economic')
+            pcs_g = None if pcs_mat is None else pcs_mat[used]
+            dk = ms_mod.DeflatedKrylov(
+                Gs, Ys, Q, pcs=pcs_g, n_pcs=n_pcs, n_probes=n_probes, seed=seed,
+                distribution=distribution, cg_tol=cg_tol, max_krylov=max_krylov,
+                lam_min=lam_min, control_variates=control_variates, log=say,
+            )
+            say('Deflated multi-shift CG: %d trait(s), n=%d, s=%d PCs, %d Krylov steps, %d total matvecs' % (
+                len(t_idxs), n, dk.s, dk.krylov_steps, dk.n_matvec))
+            for local_i, orig_t in enumerate(t_idxs):
+                rfit = dk.fit_trait(local_i, max_iter=max_iter, tol=tol_use,
+                                    eval_at_estimate=(se_at == 'estimates'))
+                rfit['ys'] = Ys[:, local_i]
+                kdiag = dict(
+                    tol=tol_use,
+                    n_pcs=dk.s,
+                    krylov_steps=int(dk.krylov_steps),
+                    n_matvec_total=int(dk.n_matvec),
+                    shared_traits=len(t_idxs),
+                )
+                tm = dict(dk.timing)
+                tm['trait_fit'] = rfit['fit_seconds']
+                tm['total'] = time.time() - t_start
+                results[orig_t] = _summarize_multishift_trait(
+                    rfit, Xg, Q, Rq, float(pmean[local_i]), float(psd_y[local_i]),
+                    t_names[orig_t], comp_name, cnames, used, prev_list[orig_t],
+                    kdiag, tm, msgs,
+                )
+    return results[0] if single else results
+
+
+def _summarize_rhe_trait(rhe, local_i, X, Q, Rq, y_std, pheno_mean, pheno_sd, trait_name,
+                         comps, cnames, used, prevalence, timing, msgs):
+    '''Build a standard GremlResult for one trait fitted by matrix-free RHE-mc.'''
+    from math import erfc, sqrt
+    K = len(comps)
+    nv = K + 1
+    n, c = X.shape
+    theta = rhe['theta'][:, local_i].copy()
+    cov_std = rhe['cov_std'][local_i].copy()
+    sd2 = pheno_sd * pheno_sd
+    var = theta * sd2
+    cov_s = cov_std * (sd2 * sd2)
+    pve = rhe['pve'][local_i].copy()
+    pve_cov = rhe['pve_cov'][local_i].copy()
+    h2 = np.array([float(rhe['h2'][local_i])], dtype=np.float64)
+    h2_v = float(rhe['h2_var'][local_i])
+    h2_se = np.array([math.sqrt(max(h2_v, 0.0)) if np.isfinite(h2_v) else math.nan], dtype=np.float64)
+
+    enr = enr_se = enr_cov = None
+    if K > 1 and rhe['enrichment'] is not None:
+        enr = np.full(nv, np.nan, dtype=np.float64)
+        enr[:K] = rhe['enrichment'][local_i]
+        enr_cov = np.full((nv, nv), np.nan, dtype=np.float64)
+        enr_cov[:K, :K] = rhe['enrichment_cov'][local_i]
+        enr_se = np.full(nv, np.nan, dtype=np.float64)
+        with np.errstate(invalid='ignore'):
+            enr_se[:K] = np.sqrt(np.maximum(np.diag(rhe['enrichment_cov'][local_i]), 0.0))
+
+    # OLS fixed effects (standard for method-of-moments RHE-mc)
+    Rb = np.linalg.inv(Rq)
+    qty = Q.T @ y_std
+    resid = y_std - Q @ qty
+    s2_ols = float(resid @ resid) / max(n - c, 1)
+    blue = Rb @ qty
+    blue_var = s2_ols * (Rb @ Rb.T)
+    adj_mean = np.linalg.solve(X.T @ X, X.T @ np.ones(n))
+    adj_pred = X @ adj_mean
+    shifting = abs(adj_pred.max() - 1.0) < 1e-4 and abs(adj_pred.min() - 1.0) < 1e-4
+    b = blue.copy()
+    if shifting:
+        b += adj_mean * pheno_mean / pheno_sd
+    beta = np.zeros((1, c))
+    beta_se = np.zeros((1, c))
+    beta_p = np.zeros((1, c))
+    beta_cov = blue_var * sd2
+    for j in range(c):
+        chi = blue[j] ** 2 / blue_var[j, j] if blue_var[j, j] > 0 else 0.0
+        beta[0, j] = b[j] * pheno_sd
+        beta_se[0, j] = math.sqrt(max(blue_var[j, j], 0.0)) * pheno_sd
+        beta_p[0, j] = erfc(sqrt(chi) * sqrt(0.5)) if chi > 0 else 1.0
+
+    # Liability-scale h2 (Lee et al. 2011)
+    h2_liab = h2_liab_se = prev_arr = None
+    if prevalence is not None:
+        from statistics import NormalDist
+        prev_arr = np.array([float(prevalence)], dtype=np.float64)
+        h2_liab = np.full((1, K + 1), np.nan)
+        h2_liab_se = np.full((1, K + 1), np.nan)
+        Kp = float(prevalence)
+        P = float(pheno_mean)
+        if 0 < Kp < 1 and 0 < P < 1:
+            z = NormalDist().pdf(NormalDist().inv_cdf(1 - Kp))
+            fac = Kp ** 2 * (1 - Kp) ** 2 / (z ** 2 * P * (1 - P))
+            h2_liab[0, :K] = pve[:K] * fac
+            h2_liab[0, K] = h2[0] * fac
+            h2_liab_se[0, :K] = _sd(pve_cov)[:K] * fac
+            h2_liab_se[0, K] = h2_se[0] * fac
+
+    diag = dict(rhe['diagnostics'], logL_at='not available', se_method='block_jackknife')
+    return GremlResult(
+        traits=[trait_name], components=list(comps), covariates=list(cnames), blocks=[(0, 0)],
+        names=_param_names([trait_name], comps, [(0, 0)]), n=int(n),
+        var=var, var_se=_sd(cov_s), cov=cov_s,
+        pve=pve, pve_se=_sd(pve_cov), h2=h2, h2_se=h2_se,
+        logL=math.nan, converged=True, n_iter=0, solver='rhe',
+        theta=theta, pve_cov=pve_cov,
+        enrichment=enr, enrichment_se=enr_se, enrichment_cov=enr_cov,
+        beta=beta, beta_se=beta_se, beta_p=beta_p, beta_cov=beta_cov,
+        prevalence=prev_arr, h2_liab=h2_liab, h2_liab_se=h2_liab_se,
+        pheno_mean=np.array([pheno_mean]), pheno_sd=np.array([pheno_sd]),
+        individuals=used, messages=list(msgs), timing=dict(timing), diagnostics=diag,
+    )
+
+
+def fit_rhe_mc(geno, Y, X=None, *, classes=None, class_names=None, alpha=-1.0, freq=None,
+               rows=None, precision='float32', n_probes=25, n_blocks=100, seed=0,
+               distribution='Rademacher', add_intercept=True, prevalence=None,
+               traits=None, covariate_names=None, grm_names=None, common_individuals=False,
+               n_threads=None, log=None):
+    """Matrix-free Randomized Haseman-Elston Multi-Component (RHE-mc) regression directly
+    from 2-bit PLINK `.bed` genotypes via `bedops`.
+
+    Computes variance components, PVE, total h2, enrichments (K > 1), and genomic SNP-block
+    jackknife SEs across K >= 1 disjoint SNP partitions and T >= 1 traits in 2 streaming
+    passes over `.bed`, without ever forming an n x n GRM.
+
+    geno      `BedGRM`, `falconer.geno.Bed`, PLINK prefix string (mmap), `(packed, n)` tuple,
+              or `(n, m)` hard-call dosage array
+    Y         (n,) for a single trait (returns GremlResult) or (n, T) for T traits sharing
+              the genotypes (returns a list of T GremlResults)
+    X         (n, c) covariates or None (intercept added when add_intercept=True)
+    classes, class_names, alpha, freq, rows, precision
+              SNP partition and standardization options (same as `BedGRM` / `fit_bed`; ignored
+              if `geno` is already a `BedGRM`)
+    n_probes  number of Rademacher/Gaussian Hutchinson probes (default 25)
+    n_blocks  number of contiguous genomic SNP jackknife blocks for SEs (default 100; 0 to skip)
+    common_individuals
+              when True and Y has per-trait missing values, restrict all traits to their common
+              observed individuals so all T traits run in one pass; when False (default),
+              traits sharing identical missingness share one pass
+    """
+    t_start = time.time()
+    msgs = []
+    say = _logger(log, msgs)
+    fg_analysis = import_tool('fastgreml', 'analysis')
+    inout = import_tool('fastgreml', 'inout')
+    rhe_mod = import_tool('fastgreml', 'rhe')
+    from scipy.linalg import qr
+
+    nt = int(n_threads) if n_threads else getattr(geno, 'nt', 1)
+    if getattr(geno, 'matrix_free', False):
+        G = geno
+    else:
+        G = BedGRM(geno, classes=classes, class_names=class_names, alpha=alpha, freq=freq,
+                   rows=rows, precision=precision, names=grm_names, n_threads=nt)
+    n_all, K = G.n, G.K
+    if grm_names is not None and len(grm_names) != K:
+        raise ValueError('grm_names must name each partition (%d)' % K)
+    if grm_names is None and (isinstance(classes, dict) or class_names is not None or
+                              getattr(geno, 'matrix_free', False)):
+        comps = _unique(G.names if len(set(G.names)) == K else ['%d' % (i + 1) for i in range(K)],
+                        'grm_names')
+    else:
+        comps = _unique(['%d' % (i + 1) for i in range(K)] if grm_names is None else grm_names,
+                        'grm_names')
+
+    Y_arr = np.asarray(Y, dtype=np.float64)
+    single = Y_arr.ndim == 1
+    if single:
+        Y_arr = Y_arr[:, None]
+    if Y_arr.ndim != 2 or Y_arr.shape[0] != n_all:
+        raise ValueError('Y must have %d rows, got %s' % (n_all, Y_arr.shape))
+    T = Y_arr.shape[1]
+    t_names = list(traits) if traits is not None else (['y'] if T == 1 else ['y%d' % (j + 1) for j in range(T)])
+    if len(t_names) != T:
+        raise ValueError('traits must name each column of Y')
+    t_names = _unique(t_names, 'traits')
+
+    if X is None:
+        X_arr = np.zeros((n_all, 0), dtype=np.float64)
+        cnames0 = []
+    else:
+        X_arr = np.asarray(X, dtype=np.float64)
+        if X_arr.ndim == 1:
+            X_arr = X_arr[:, None]
+        if X_arr.shape[0] != n_all:
+            raise ValueError('X must have %d rows, got %s' % (n_all, X_arr.shape))
+        cnames0 = list(covariate_names) if covariate_names is not None else [
+            'x%d' % (j + 1) for j in range(X_arr.shape[1])]
+        if len(cnames0) != X_arr.shape[1]:
+            raise ValueError('covariate_names must name each column of X')
+    if add_intercept:
+        X_arr = np.column_stack([np.ones(n_all), X_arr])
+        cnames0 = ['intercept'] + cnames0
+    cnames0 = _unique(cnames0, 'covariate names (with the added intercept)')
+    if X_arr.shape[1] == 0:
+        raise ValueError('no fixed effects: add_intercept=False needs covariates in X')
+
+    if prevalence is not None:
+        pv = list(prevalence) if np.ndim(prevalence) else [prevalence] * T
+        if len(pv) != T:
+            raise ValueError('prevalence: one value, or one per trait')
+        prev_list = [None if v is None or not np.isfinite(v) else float(v) for v in pv]
+    else:
+        prev_list = [None] * T
+
+    ok_x = np.all(np.isfinite(X_arr), axis=1)
+    if common_individuals:
+        ok_all = ok_x & np.all(np.isfinite(Y_arr), axis=1)
+        groups = [(ok_all, list(range(T)))]
+    else:
+        gmap = {}
+        for j in range(T):
+            ok_j = ok_x & np.isfinite(Y_arr[:, j])
+            key = ok_j.tobytes()
+            if key not in gmap:
+                gmap[key] = (ok_j, [])
+            gmap[key][1].append(j)
+        groups = list(gmap.values())
+
+    results = [None] * T
+    with blas_threads(nt):
+        for ok_g, t_idxs in groups:
+            used = np.nonzero(ok_g)[0]
+            n = len(used)
+            if n < 10:
+                raise ValueError('there are <10 individuals in analysis.')
+            Gs = G if n == n_all else G.subset(used)
+            Xg, cnames = inout.independent_columns(X_arr[used], list(cnames0), say)
+            Yg = Y_arr[np.ix_(used, t_idxs)]
+            pmean, psd_y, Ys = fg_analysis.standardize(Yg)
+            if not np.all(psd_y > 0):
+                raise ValueError('a phenotype has no variance')
+            Q, Rq = qr(Xg, mode='economic')
+            rhe = rhe_mod.fit_rhe_mc(
+                Gs, Ys, Q, n_probes=n_probes, n_blocks=n_blocks,
+                seed=seed, distribution=distribution, log=say,
+            )
+            tm = dict(rhe['timing'])
+            tm['total'] = time.time() - t_start
+            for local_i, orig_t in enumerate(t_idxs):
+                results[orig_t] = _summarize_rhe_trait(
+                    rhe, local_i, Xg, Q, Rq, Ys[:, local_i],
+                    float(pmean[local_i]), float(psd_y[local_i]),
+                    t_names[orig_t], comps, cnames, used, prev_list[orig_t],
+                    tm, msgs,
+                )
+    return results[0] if single else results
 
 
 def fit_glmm(grms, y, X=None, **kw):

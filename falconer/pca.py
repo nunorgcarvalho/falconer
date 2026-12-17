@@ -85,7 +85,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import build
+from . import bedops, build
 from .results import Result
 from .threads import available_cpus, blas_threads
 
@@ -181,23 +181,20 @@ class Standardized(object):
         if self.n == 0:
             raise ValueError('no individuals to analyse')
         self.lib = _lib() if self.packed is not None else None
-        self.kernel = self.lib is not None
+        self.kernel = (self.lib is not None) and bedops.available()
         self._dup = self.rows is not None and len(np.unique(self.rows)) < len(self.rows)
         self._block = int(block_snps) if block_snps else \
             int(min(8192, max(16, _BLOCK_BYTES // (8 * self.n))))
         self._stats()
         self.pt = None
         if self.kernel:
-            self._transpose()
+            self._build_tab()
 
     # ---- per-SNP statistics ----
     def _stats(self):
         m = self.m
         if self.packed is not None and self.kernel:
-            cnt = np.empty((m, 4), dtype=np.int64)
-            idx = self.rows
-            self.lib.fsg_pca_counts(build.ptr(self.packed), self.bps, m, self.n_all, build.ptr(idx),
-                                    0 if idx is None else len(idx), build.ptr(cnt), self.n_threads)
+            cnt = bedops.counts(self.packed, self.n_all, rows=self.rows, n_threads=self.n_threads)
             nobs = cnt[:, 0] + cnt[:, 2] + cnt[:, 3]
             s = (2 * cnt[:, 0] + cnt[:, 2]).astype(np.float64)
             ss = (4 * cnt[:, 0] + cnt[:, 2]).astype(np.float64)
@@ -236,29 +233,23 @@ class Standardized(object):
             g[~(g >= 0)] = np.nan
         return g if self.rows is None else g[self.rows]
 
-    def _transpose(self):
-        self.bpt = (self.m + 3) // 4
-        self.pt = np.empty((self.n, self.bpt), dtype=np.uint8)
-        self.lib.fsg_pca_transpose(build.ptr(self.packed), self.bps, self.m, build.ptr(self.rows), self.n,
-                                   build.ptr(self.pt), self.bpt, self.n_threads)
-        cnt = np.empty((self.n, 4), dtype=np.int64)
-        self.lib.fsg_pca_counts(build.ptr(self.pt), self.bpt, self.n, self.m, None, 0, build.ptr(cnt),
-                                self.n_threads)
-        self.n_miss_ind = np.ascontiguousarray(cnt[:, 1])
-        # value of each code at each SNP, for decoding: (x - 2p) inv, missing 0
-        tab = np.empty((self.m, 4))
-        for c, x in enumerate((2.0, np.nan, 1.0, 0.0)):
-            tab[:, c] = 0.0 if c == 1 else (x - self.mu) * self.inv
+    def _build_tab(self):
+        """Per-SNP 4-entry standardized code LUT: (x - 2p) * inv, missing (code 1) -> 0.
+        No individual-major transpose (`self.pt`) is allocated."""
+        tab = np.empty((self.m, 4), dtype=np.float64)
+        tab[:, 0] = (2.0 - self.mu) * self.inv
+        tab[:, 1] = 0.0
+        tab[:, 2] = (1.0 - self.mu) * self.inv
+        tab[:, 3] = -self.mu * self.inv
         self.tab = np.ascontiguousarray(tab)
 
     # ---- decoded blocks ----
     def block(self, lo, hi, n_threads=None):
         """(n, hi-lo) standardized columns lo..hi-1 (rows: the individuals used)."""
         if self.kernel:
-            X = np.empty((self.n, hi - lo))
-            self.lib.fsg_pca_decode(build.ptr(self.pt), self.bpt, 0, self.n, lo, hi - lo, build.ptr(self.tab),
-                                    build.ptr(X), self.n_threads if n_threads is None else n_threads)
-            return X
+            nt = self.n_threads if n_threads is None else int(n_threads)
+            return bedops.decode(self.packed, self.n_all, rows=self.rows, col0=lo, p=hi - lo,
+                                 lut=self.tab[lo:hi], order='ind', n_threads=nt)
         g = self._raw(lo, hi)
         g -= self.mu[lo:hi]
         g *= self.inv[lo:hi]
@@ -267,67 +258,97 @@ class Standardized(object):
 
     def _rows_block(self, lo, hi):
         """(hi-lo, m) standardized rows lo..hi-1 of the individuals used (kernel only)."""
-        X = np.empty((hi - lo, self.m))
-        self.lib.fsg_pca_decode(build.ptr(self.pt), self.bpt, lo, hi - lo, 0, self.m, build.ptr(self.tab),
-                                build.ptr(X), 1)
-        return X
+        rows_blk = np.arange(lo, hi, dtype=np.int64) if self.rows is None else self.rows[lo:hi]
+        return bedops.decode(self.packed, self.n_all, rows=rows_blk, col0=0, p=self.m,
+                             lut=self.tab, order='ind', n_threads=1)
 
     # ---- products ----
-    def _gtu(self, packed, bps, nrows, U, Um, nmiss):
-        l = U.shape[1]
-        G = np.empty((nrows, l))
-        M = np.empty((nrows, l)) if Um is not None else None
-        self.lib.fsg_pca_gtu(build.ptr(packed), bps, nrows, build.ptr(U), build.ptr(Um), l,
-                             build.ptr(nmiss), build.ptr(G), build.ptr(M), self.n_threads)
-        return G, M
-
     def rmatvec(self, U):
         """Z'U: (m,) or (m, l) for U (n,) or (n, l)."""
         U = np.asarray(U, dtype=np.float64)
         vec = U.ndim == 1
-        U = U.reshape(self.n, -1)
-        l = U.shape[1]
+        U2 = U[:, None] if vec else U.reshape(self.n, -1)
         if not self.kernel:
-            out = np.empty((self.m, l))
+            out = np.empty((self.m, U2.shape[1]))
             for lo in range(0, self.m, self._block):
                 hi = min(self.m, lo + self._block)
-                out[lo:hi] = self.block(lo, hi).T @ U
+                out[lo:hi] = self.block(lo, hi).T @ U2
             return out[:, 0] if vec else out
-        lp = _pad8(l)
-        Uf = np.zeros((4 * self.bps, lp))
-        if self.rows is None:
-            Uf[:self.n, :l] = U
-        elif self._dup:
-            np.add.at(Uf, (self.rows, slice(0, l)), U)
-        else:
-            Uf[self.rows, :l] = U
-        G, M = self._gtu(self.packed, self.bps, self.m, Uf, Uf, self.n_miss)
-        T = Uf.sum(axis=0)
-        out = self.inv[:, None] * (G - self.mu[:, None] * (T[None, :] - M))
-        out = np.ascontiguousarray(out[:, :l])
+        out = bedops.zt_v(self.packed, self.n_all, U2, rows=self.rows, lut=self.tab,
+                          n_threads=self.n_threads)
         return out[:, 0] if vec else out
 
     def matvec(self, V):
         """Z V: (n,) or (n, l) for V (m,) or (m, l)."""
         V = np.asarray(V, dtype=np.float64)
         vec = V.ndim == 1
-        V = V.reshape(self.m, -1)
-        l = V.shape[1]
+        V2 = V[:, None] if vec else V.reshape(self.m, -1)
         if not self.kernel:
-            out = np.zeros((self.n, l))
+            out = np.zeros((self.n, V2.shape[1]))
             for lo in range(0, self.m, self._block):
                 hi = min(self.m, lo + self._block)
-                out += self.block(lo, hi) @ V[lo:hi]
+                out += self.block(lo, hi) @ V2[lo:hi]
             return out[:, 0] if vec else out
-        lp = _pad8(l)
-        W = np.zeros((4 * self.bpt, lp))
-        W[:self.m, :l] = self.inv[:, None] * V
-        Wm = np.zeros_like(W)
-        Wm[:self.m] = self.mu[:, None] * W[:self.m]
-        G, M = self._gtu(self.pt, self.bpt, self.n, W, Wm, self.n_miss_ind)
-        out = G - Wm.sum(axis=0)[None, :] + M
-        out = np.ascontiguousarray(out[:, :l])
+        out = bedops.z_u(self.packed, self.n_all, V2, rows=self.rows, lut=self.tab,
+                         n_threads=self.n_threads)
         return out[:, 0] if vec else out
+
+    def z_zt_v(self, U, scale=1.0, return_zt_v=False):
+        """Fused single-pass scale * Z (Z' U) directly from SNP-major genotypes (zero transpose)."""
+        U = np.asarray(U, dtype=np.float64)
+        vec = U.ndim == 1
+        U2 = U[:, None] if vec else U.reshape(self.n, -1)
+        if self.kernel:
+            res = bedops.z_zt_v(self.packed, self.n_all, U2, rows=self.rows, lut=self.tab,
+                                scale=scale, return_zt_v=return_zt_v, n_threads=self.n_threads)
+            if return_zt_v:
+                out, W = res
+                return (out[:, 0], W[:, 0]) if vec else (out, W)
+            return res[:, 0] if vec else res
+        out = np.zeros((self.n, U2.shape[1]), dtype=np.float64)
+        W_all = np.empty((self.m, U2.shape[1]), dtype=np.float64) if return_zt_v else None
+        for lo in range(0, self.m, self._block):
+            hi = min(self.m, lo + self._block)
+            X = self.block(lo, hi)
+            W = X.T @ U2
+            if return_zt_v:
+                W_all[lo:hi] = W
+            out += (scale * X) @ W
+        if return_zt_v:
+            return (out[:, 0], W_all[:, 0]) if vec else (out, W_all)
+        return out[:, 0] if vec else out
+
+    def subset_view(self, sub_idx):
+        """Lightweight zero-copy view over rows `sub_idx` (indices into 0..self.n-1),
+        preserving this operator's full-cohort standardization (`mu`, `inv`, `tab`, `m_poly`)."""
+        sub_idx = np.ascontiguousarray(sub_idx, dtype=np.int64).reshape(-1)
+        sub = Standardized.__new__(Standardized)
+        sub.n_threads = self.n_threads
+        sub.packed = self.packed
+        sub.dense = self.dense
+        sub.m = self.m
+        if self.packed is not None:
+            sub.bps = self.bps
+        sub.n_all = self.n_all
+        sub.individuals = np.ascontiguousarray(self.individuals[sub_idx], dtype=np.int64)
+        sub.rows = sub_idx if self.rows is None else np.ascontiguousarray(self.rows[sub_idx], dtype=np.int64)
+        sub.n = len(sub_idx)
+        sub.lib = self.lib
+        sub.kernel = self.kernel
+        sub._dup = False
+        sub._block = int(min(8192, max(16, _BLOCK_BYTES // (8 * max(sub.n, 1)))))
+        sub.freq = self.freq
+        sub.n_obs = self.n_obs
+        sub.n_miss = self.n_miss
+        sub.polymorphic = self.polymorphic
+        sub.m_poly = self.m_poly
+        sub.inv = self.inv
+        sub.mu = self.mu
+        sub.trace = self.trace
+        sub.pt = None
+        if self.kernel:
+            sub.tab = self.tab
+        return sub
 
     def gram(self, side='n'):
         """Z Z' (side 'n', n x n) or Z'Z (side 'm', m x m), lower triangle filled (the upper
@@ -517,7 +538,7 @@ def _randomized(Z, k, side, block, tol, max_iter, rng, say):
     passes, it, conv = 1, 0, False
     res = np.full(k, np.inf)
     while True:
-        W = fwd(back(Qs[-1]))
+        W = Z.z_zt_v(Qs[-1]) if side == 'n' else fwd(back(Qs[-1]))
         passes += 2
         it += 1
         KQs.append(W)
@@ -558,8 +579,62 @@ def _randomized(Z, k, side, block, tol, max_iter, rng, say):
              residual=float(res.max()), residuals=[float(x) for x in res], converged=bool(conv), tol=float(tol))
 
 
-def pca(geno, k=10, method='auto', *, individuals=None, block=None, tol=1e-4, max_iter=50, seed=0,
-        block_snps=None, log=None, n_threads=1):
+def _subsampled(Z, k, sub_n, sub_method, block, tol, max_iter, rng, say):
+    """Subsampled cohort SVD on `sub_n` random individuals + 1-pass projection of all `n`
+    individuals via `Z.matvec` (`bedops.z_u`), followed by exact Rayleigh-Ritz SVD on the
+    projected (n, r_sub) matrix so U and V are strictly orthonormal on the full cohort."""
+    t0 = time.time()
+    sub_idx = np.sort(rng.choice(Z.n, size=int(sub_n), replace=False)).astype(np.int64)
+    Z_sub = Z.subset_view(sub_idx)
+    # For randomized Krylov, `_randomized` already oversamples via `block` and checks
+    # convergence only on the top `k` Ritz pairs (avoiding wasted steps on bulk noise).
+    r_sub = min(k + 4, Z_sub.n, Z_sub.m_poly) if sub_method == 'exact' else k
+    sub_side = 'n' if Z_sub.n <= Z_sub.m or not Z_sub.kernel else 'm'
+    say('subsampled PCA: %d of %d individuals (%s, rank %d) + 1-pass full projection'
+        % (Z_sub.n, Z.n, sub_method, r_sub))
+    if sub_method == 'exact':
+        _, _, V_sub, tm_sub, diag_sub = _exact(Z_sub, r_sub, sub_side, say)
+        sub_passes = 2
+    else:
+        b_sub = min(Z_sub.n if sub_side == 'n' else Z_sub.m_poly, max(k + 10, block))
+        with blas_threads(1):
+            _, _, V_sub, tm_sub, diag_sub = _randomized(
+                Z_sub, r_sub, sub_side, b_sub, tol, max_iter, rng, say)
+        sub_passes = int(diag_sub.get('passes', 0))
+    t1 = time.time()
+    # 1-pass projection of ALL n individuals via bedops.z_u (zero transpose!)
+    W = Z.matvec(V_sub)
+    t2 = time.time()
+    # Exact Rayleigh-Ritz SVD on W (n x r_sub) -> strictly orthonormal U, V and full-cohort eigenvalues
+    G_w = W.T @ W
+    G_w = 0.5 * (G_w + G_w.T)
+    ev, R = np.linalg.eigh(G_w)
+    th = np.maximum(ev[::-1][:k], 0.0)
+    Rk = np.ascontiguousarray(R[:, ::-1][:, :k])
+    s = np.sqrt(th)
+    U = W @ Rk
+    np.divide(U, s, out=U, where=s > 0)
+    V = V_sub @ Rk
+    t3 = time.time()
+    tm = dict(subsample_svd=t1 - t0, project=t2 - t1, rayleigh_ritz=t3 - t2)
+    for kk, vv in tm_sub.items():
+        tm['sub_' + kk] = vv
+    diag = dict(
+        sub_n=int(Z_sub.n),
+        sub_method=sub_method,
+        sub_rank=int(r_sub),
+        sub_passes=int(sub_passes),
+        full_passes=1,
+        passes=1,
+        side=sub_side,
+        converged=bool(diag_sub.get('converged', True)),
+        tol=float(tol),
+    )
+    return U, th, V, tm, diag
+
+
+def pca(geno, k=10, method='auto', *, individuals=None, block=None, tol=None, max_iter=50, seed=0,
+        block_snps=None, fast=False, sub_n=None, log=None, n_threads=1):
     """The k leading principal components of the genotypes.  Returns a PCAResult (see the
     module docstring for the definitions and methods).
 
@@ -570,14 +645,19 @@ def pca(geno, k=10, method='auto', *, individuals=None, block=None, tol=1e-4, ma
     method      'auto', 'exact' or 'randomized'
     individuals rows of geno to use, in order (index array or boolean mask; None: all)
     block       randomized: columns per Krylov block (default the multiple of 8 at or above
-                k + 2; the kernel's cost per pass grows in steps of 8 columns)
+                k + 2; with fast=True, defaults to k + 10)
     tol         randomized: largest relative residual ||K u - theta u|| / theta of the k Ritz
-                pairs at which to stop; the eigenvalues are then accurate to about tol^2
-                relative and the eigenvectors to about tol x theta / gap (the gap to the
-                nearest other eigenvalue)
+                pairs at which to stop (default 1e-4, or 1e-3 with fast=True); the eigenvalues
+                are accurate to about tol^2 relative and the eigenvectors to about
+                tol x theta / gap (the gap to the nearest other eigenvalue)
     max_iter    randomized: largest number of Krylov blocks
-    seed        randomized: seed of the Gaussian start block (numpy default_rng)
+    seed        randomized / sub_n: seed of the RNG (numpy default_rng)
     block_snps  SNPs per decoded block (exact method, dense input; default about 64 MB)
+    fast        fast UKB preset: defaults tol=1e-3, block=k+10, and selects 'randomized'
+                under method='auto' for min(n, m) > 500
+    sub_n       opt-in integer: run SVD on `sub_n` random individuals (with full-cohort SNP
+                standardization) followed by 1-pass projection of all `n` individuals via
+                `bedops` and exact Rayleigh-Ritz orthonormalization (ignored if sub_n >= n)
     log         callable for the progress lines (all lines also go to result.messages)
     n_threads   threads of the kernel and BLAS (None: all available to the process for the
                 kernel, BLAS left unchanged)"""
@@ -592,6 +672,14 @@ def pca(geno, k=10, method='auto', *, individuals=None, block=None, tol=1e-4, ma
 
     if method not in METHODS:
         raise ValueError('method must be one of %s, got %r' % (METHODS, method))
+    fast = bool(fast)
+    if tol is None:
+        tol = 1e-3 if fast else 1e-4
+    tol = float(tol)
+    if sub_n is not None:
+        if isinstance(sub_n, bool) or not isinstance(sub_n, (int, np.integer)):
+            raise ValueError('sub_n must be a positive integer, got %r' % (sub_n,))
+        sub_n = int(sub_n)
     with blas_threads(n_threads):
         t0 = time.time()
         Z = Standardized(geno, individuals=individuals, n_threads=n_threads, block_snps=block_snps)
@@ -601,30 +689,52 @@ def pca(geno, k=10, method='auto', *, individuals=None, block=None, tol=1e-4, ma
         d = min(Z.n, Z.m_poly)
         if not 1 <= k <= d:
             raise ValueError('k must be between 1 and min(n, polymorphic SNPs) = %d' % d)
-        if method == 'auto':
-            method = 'exact' if min(Z.n, Z.m) <= EXACT_MAX else 'randomized'
-        side = 'n' if Z.n <= Z.m or not Z.kernel else 'm'
+        if sub_n is not None and sub_n < max(k, 2):
+            raise ValueError('sub_n (%d) must be >= max(k, 2) = %d' % (sub_n, max(k, 2)))
         timing = dict(setup=time.time() - t0)
-        say('PCA (%s): %d individuals, %d SNPs (%d polymorphic), %d components'
-            % (method, Z.n, Z.m, Z.m_poly, k))
-        if method == 'exact':
-            U, th, V, tm, diag = _exact(Z, k, side, say)
-        else:
-            if side == 'm' and k > Z.m_poly:
-                raise ValueError('k exceeds the number of polymorphic SNPs')
-            b = _pad8(k + 2) if block is None else int(block)
+        use_sub = sub_n is not None and sub_n < Z.n
+        if use_sub:
+            sub_m = method
+            if sub_m == 'auto':
+                exact_lim = 500 if fast else EXACT_MAX
+                sub_m = 'exact' if min(sub_n, Z.m) <= exact_lim else 'randomized'
+            b = (k + 10) if (block is None and fast) else (_pad8(k + 2) if block is None else int(block))
             if b < 1:
                 raise ValueError('block must be positive')
-            # the dense steps are small next to the passes over the genotypes; BLAS threads
-            # spinning between them would compete with the kernel's OpenMP threads
-            with blas_threads(1):
-                U, th, V, tm, diag = _randomized(Z, k, side, b, float(tol), int(max_iter),
-                                                 np.random.default_rng(seed), say)
+            say('PCA (subsampled, sub_n=%d): %d individuals, %d SNPs (%d polymorphic), %d components'
+                % (sub_n, Z.n, Z.m, Z.m_poly, k))
+            U, th, V, tm, diag = _subsampled(
+                Z, k, sub_n, sub_m, b, tol, int(max_iter), np.random.default_rng(seed), say)
+            out_method = 'subsampled'
+        else:
+            if method == 'auto':
+                exact_lim = 500 if fast else EXACT_MAX
+                method = 'exact' if min(Z.n, Z.m) <= exact_lim else 'randomized'
+            side = 'n' if Z.n <= Z.m or not Z.kernel else 'm'
+            say('PCA (%s): %d individuals, %d SNPs (%d polymorphic), %d components'
+                % (method, Z.n, Z.m, Z.m_poly, k))
+            if method == 'exact':
+                U, th, V, tm, diag = _exact(Z, k, side, say)
+            else:
+                if side == 'm' and k > Z.m_poly:
+                    raise ValueError('k exceeds the number of polymorphic SNPs')
+                if block is None:
+                    b = (k + 10) if fast else _pad8(k + 2)
+                else:
+                    b = int(block)
+                if b < 1:
+                    raise ValueError('block must be positive')
+                # the dense steps are small next to the passes over the genotypes; BLAS threads
+                # spinning between them would compete with the kernel's OpenMP threads
+                with blas_threads(1):
+                    U, th, V, tm, diag = _randomized(Z, k, side, b, tol, int(max_iter),
+                                                     np.random.default_rng(seed), say)
+            out_method = method
         timing.update(tm)
     _fix_signs(U, V)
     values = th / Z.m_poly
-    diag.update(kernel=bool(Z.kernel), n_snps=int(Z.m), n_missing=int(np.sum(Z.n_miss)))
-    res = PCAResult(method=method, n=int(Z.n), n_sites=int(Z.m_poly), trace=float(Z.trace),
+    diag.update(kernel=bool(Z.kernel), n_snps=int(Z.m), n_missing=int(np.sum(Z.n_miss)), fast=fast)
+    res = PCAResult(method=out_method, n=int(Z.n), n_sites=int(Z.m_poly), trace=float(Z.trace),
                     values=np.ascontiguousarray(values), vectors=np.ascontiguousarray(U),
                     loadings=np.ascontiguousarray(V), freq=Z.freq, n_obs=Z.n_obs,
                     individuals=Z.individuals, messages=msgs, diagnostics=diag)

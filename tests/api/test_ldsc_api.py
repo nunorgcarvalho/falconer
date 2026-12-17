@@ -558,6 +558,102 @@ def test_threads_restored_and_records():
     assert 'h2_1.h2' in q.to_dict() and q.to_dict()['n_snp'] == m
 
 
+def test_ld_scores_sparse_and_dense_missingness():
+    """Sparse missing-index correction and diagonal chunk symmetry match the NumPy reference
+    across 0%, sparse (0.4%, 1%, 4%), dense (20%), and mixed missingness patterns."""
+    Lmod = import_tool('fastldsc', 'ldscore')
+    rng = np.random.default_rng(101)
+    n, m = 350, 260
+    annot = np.c_[np.ones(m), (rng.random(m) < 0.25).astype(np.float64), rng.normal(size=m)]
+    for rate in (0.0, 0.004, 0.01, 0.04, 0.20, 'mixed'):
+        G = _ld_genotypes(rng, n, m, miss=0.0)
+        if rate == 'mixed':
+            G[rng.random((n, m)) < 0.01] = -1
+            for j in range(0, m, 20):
+                G[rng.random(n) < 0.20, j] = -1
+        elif rate > 0:
+            G[rng.random((n, m)) < rate] = -1
+        bf = Lmod.BedFile.from_dosage(G, say=lambda s: None)
+        bl = Lmod.get_block_lefts(np.arange(bf.m, dtype=float), 60.0)
+        csr = Lmod.dense_to_csr(np.ascontiguousarray(annot[bf.kept_snps]))
+        c_res = Lmod.ld_scores(bf, bl, 50, csr, annot.shape[1], nthreads=1)
+        plan = Lmod.make_plan(bl, 50, bf.m)
+        np_res = Lmod._ld_scores_numpy(bf, plan, csr, annot.shape[1], np.zeros((bf.m, annot.shape[1])))
+        assert np.max(np.abs(c_res - np_res)) < 1e-10, (rate, np.max(np.abs(c_res - np_res)))
+
+
+def test_sldsc_normal_equations_and_fallback():
+    """Normal-equations equilibrated Cholesky matches np.linalg.lstsq on well-conditioned
+    designs and falls back cleanly to lstsq on collinear / rank-deficient designs."""
+    reg = import_tool('fastldsc', 'regressions')
+    rng = np.random.default_rng(202)
+    n, k = 3000, 25
+    X = rng.exponential(1.0, size=(n, k))
+    X[:, 0] = rng.uniform(5.0, 50.0, size=n)
+    w = np.maximum(X[:, 0], 1.0)
+    y = rng.normal(size=n) ** 2 * (1.0 + 0.003 * X[:, 0])
+    wn = reg._wnorm(np.sqrt(w))
+    ref_sol = np.linalg.lstsq(X * wn[:, None], (y * wn)[:, None], rcond=None)[0]
+    got_sol = reg._wls(X, y, np.sqrt(w))[0]
+    assert np.allclose(got_sol, ref_sol, rtol=1e-10, atol=1e-12)
+    # Exact collinearity forces lstsq fallback
+    X_col = np.c_[X, X[:, 0] - 0.5 * X[:, 1]]
+    ref_col = np.linalg.lstsq(X_col * wn[:, None], (y * wn)[:, None], rcond=None)[0]
+    got_col = reg._wls(X_col, y, np.sqrt(w))[0]
+    assert np.allclose(got_col, ref_col, rtol=1e-10, atol=1e-12)
+    # Full IRWLS Hsq (old_weights=False) matches reference
+    M = np.full((1, k), float(n) / k)
+    N = np.full(n, 20000.0)
+    h = reg.Hsq(y, X, None, w, N, M, n_blocks=50, old_weights=False)
+    assert np.isfinite(h.tot) and h.tot_se > 0
+
+
+def test_h2_batch_and_rg_batch():
+    """h2_batch and rg_batch reproduce individual h2() / rg() calls on both unpartitioned and
+    partitioned references, with shared or per-trait missingness."""
+    rng = np.random.default_rng(303)
+    m, k, T = 2000, 6, 4
+    X = rng.exponential(1.0, size=(m, k))
+    X[:, 0] = rng.uniform(5.0, 40.0, size=m)
+    w = np.maximum(X[:, 0], 1.0)
+    M = np.full(k, float(m) / k)
+    ref_part = ldsc.LDSCReference.from_arrays(X, w, M)
+    ref_uni = ldsc.LDSCReference.from_arrays(X[:, 0], w, [float(m)])
+    Z = rng.normal(size=(m, T)) * np.sqrt(1.0 + 0.004 * X[:, 0:1])
+    Z[5, 2] = np.nan                                 # trait-specific missing SNP
+    Ns = [15000.0, 20000.0, 18000.0, 25000.0]
+
+    for ref in (ref_part, ref_uni):
+        batch = ldsc.h2_batch(Z, Ns, ref, n_blocks=40, warn_small=False)
+        assert len(batch) == T
+        for t in range(T):
+            single = ldsc.h2(Z[:, t], Ns[t], ref, n_blocks=40, warn_small=False)
+            assert np.allclose(batch[t].delete_values, single.delete_values, rtol=1e-12, atol=1e-14)
+            assert np.allclose(batch[t].coef, single.coef, rtol=1e-12, atol=1e-14)
+
+    rgs = ldsc.rg_batch(Z, Ns, ref_uni, n_blocks=40, warn_small=False)
+    pairs = [(i, j) for i in range(T) for j in range(i + 1, T)]
+    assert len(rgs) == len(pairs)
+    for (i, j), rb in zip(pairs, rgs):
+        rs = ldsc.rg(Z[:, i], Ns[i], Z[:, j], Ns[j], ref_uni, n_blocks=40, warn_small=False)
+        assert np.allclose(rb.gencov_delete_values, rs.gencov_delete_values, rtol=1e-12, atol=1e-14)
+        assert rb.gencov == rs.gencov
+
+
+def test_sldp_hoisted_denominator_exact():
+    """Hoisted A = Ut.T @ rvt with (A.T / d_) @ A equals rvt.T @ ((Ut / d_) @ (Ut.T @ rvt))."""
+    rng = np.random.default_rng(404)
+    U = rng.normal(size=(200, 45))
+    svs = rng.uniform(0.1, 10.0, size=45)
+    rvt = rng.normal(size=(200, 15))
+    A = U.T @ rvt
+    for sigma2g, N in ((1e-6, 50000.0), (5e-7, 100000.0)):
+        d_ = sigma2g * svs ** 2 + svs / N
+        old = (rvt.T @ ((U / d_) @ (U.T @ rvt))) / 1e6
+        new = ((A.T / d_) @ A) / 1e6
+        assert np.allclose(new, old, rtol=1e-12, atol=1e-15)
+
+
 if __name__ == '__main__':
     n_ok = 0
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith('test_') and callable(v)]

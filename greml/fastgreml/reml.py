@@ -225,7 +225,11 @@ class PCGSolver(_Base):
     def __init__(self, model, tol=1e-5, maxit=500, precond='jacobi'):
         _Base.__init__(self, model)
         self.tol, self.maxit, self.kind = tol, maxit, precond
-        self.Hb = None                 # n x n blocks of H, for products (allocated when needed)
+        self.Hb = None                 # never allocated: matvec streams directly from packed/matrix-free GRMs
+        self._tile_buf = None
+        self._coefs = None
+        self._dadd = None
+        self._diag = None
         self.n_matvec = 0
         self.n_cg = []
         self.L = None
@@ -237,19 +241,20 @@ class PCGSolver(_Base):
         self.cg_expect = 5
         self.ny = None
 
-    def _form_blocks(self, theta):
-        m = self.m
+    def _store_params(self, theta):
+        '''Record block coefficients, diagonal terms, and exact block diagonals in O(K n)
+        without allocating any dense n x n matrix H.'''
+        m, n = self.m, self.n
         nv = m.n_vcs
-        if self.Hb is None:
-            self.Hb = [np.empty((self.n, self.n), dtype=np.float32, order='F') for _ in m.blocks]
-        coefs = np.array([theta[l * nv:(l + 1) * nv - 1] for l in range(len(m.blocks))])
-        dadd = np.array([theta[(l + 1) * nv - 1] * m.rmat[:, l] for l in range(len(m.blocks))])
+        self._coefs = [np.asarray(theta[l * nv:(l + 1) * nv - 1], dtype=np.float64)
+                       for l in range(len(m.blocks))]
         if m.dsc is not None:
-            self.grms.lincomb(coefs[0], self.Hb[0], np.full(self.n, theta[nv - 1]), scale=m.dsc)
-        elif len(m.blocks) == 1:
-            self.grms.lincomb(coefs[0], self.Hb[0], dadd[0])
+            e = float(theta[nv - 1])
+            self._dadd = [np.full(n, e, dtype=np.float64)]
+            self._diag = [(m.dsc ** 2) * (self._coefs[0] @ m.dG) + e]
         else:
-            self.grms.lincomb_multi(coefs, self.Hb, dadd)
+            self._dadd = [theta[(l + 1) * nv - 1] * m.rmat[:, l] for l in range(len(m.blocks))]
+            self._diag = [self._coefs[l] @ m.dG + self._dadd[l] for l in range(len(m.blocks))]
 
     def factor(self, theta):
         m, n, T = self.m, self.n, self.T
@@ -261,7 +266,7 @@ class PCGSolver(_Base):
                 # product ~ 2 direct solves) is cheaper than factorising again
                 self.refactor = self.refactor or (4.0 * self.cg_expect * self.t_solve > self.t_chol)
             if not self.refactor:
-                self._form_blocks(theta)             # products with the new H, old factor
+                self._store_params(theta)            # products with the new H, old factor
                 return True
             t0 = time.time()
             N = n * T
@@ -286,11 +291,11 @@ class PCGSolver(_Base):
             self.n_factor += 1
             self.t_chol = time.time() - t0
             return True
-        self._form_blocks(theta)
+        self._store_params(theta)
         # block-Jacobi preconditioner: the T x T diagonal blocks per individual
         D = np.empty((n, T, T))
         for l, (g, k) in enumerate(m.blocks):
-            d = np.diag(self.Hb[l]).astype(np.float64)
+            d = self._diag[l]
             D[:, g, k] = d
             D[:, k, g] = d
         try:
@@ -300,24 +305,26 @@ class PCGSolver(_Base):
         except np.linalg.LinAlgError:
             return False
         self.ny = None
-        if m.nystrom and m.r >= 8:
+        if m.nystrom and (m.r + m.s_deflate * m.T) >= 8:
             self._nystrom(theta)
         return True
 
     def _nystrom(self, theta):
         """Randomised Nystrom preconditioner.  The products (genetic part of H) Z with the
-        probe vectors are already in memory, and they are a random sketch of the range of
-        that matrix: A ~ Y C^+ Y', Y = A Z, C = Z'A Z.  It captures the few large
-        eigenvalues that population structure and relatedness put on top of the bulk of
-        the GRM spectrum -- exactly the ones that make conjugate gradients slow -- at no
-        extra pass over the GRMs.  Preconditioner: M = D + Y C^+ Y' (D: block-Jacobi),
-        applied through the Woodbury identity in O(n r) per vector."""
+        probe vectors are already in memory (plus U_blk when Hutchinson++ deflation is
+        active), and they sketch the range of that matrix: A ~ Y C^+ Y', Y = A Omega,
+        C = Omega' A Omega.  Including U_blk ensures the top PCs deflated from Z are still
+        preconditioned in CG at zero extra passes over the GRMs.  Preconditioner:
+        M = D + Y C^+ Y' (D: block-Jacobi), applied through Woodbury in O(n (r + sT))."""
         m = self.m
-        Y = m.AZ(theta)
-        if m.dsc is not None:                  # scaled system D A D: sketch with test matrix D^-1 Z
-            Y *= m.dsc.astype(np.float32)[:, None]
-        C = (m.Z.T @ Y).astype(np.float64) if m.dsc is None else \
-            (m.Z.T @ m.AZ(theta)).astype(np.float64)
+        if m.s_deflate > 0:
+            Omega = np.asfortranarray(np.hstack([m.U_blk, m.Z]), dtype=np.float32)
+            AOm = np.asfortranarray(np.hstack([m.AU(theta), m.AZ(theta)]), dtype=np.float32)
+        else:
+            Omega = m.Z
+            AOm = m.AZ(theta)
+        Y = AOm * m.dsc.astype(np.float32)[:, None] if m.dsc is not None else AOm
+        C = (Omega.T @ AOm).astype(np.float64)
         C = 0.5 * (C + C.T)
         lam, V = np.linalg.eigh(C)
         keep = lam > 1e-5 * lam[-1]
@@ -333,16 +340,38 @@ class PCGSolver(_Base):
             return
         self.ny = (DY, Sinv.astype(np.float32))
 
+    def _get_tile_buf(self, b):
+        if b <= 4 or getattr(self.grms, 'matrix_free', False):
+            return None
+        n = self.n
+        tile = min(n, max(64, min(2048, (1 << 24) // max(n, 1))))
+        need = n * tile
+        if self._tile_buf is None or self._tile_buf.size < need:
+            self._tile_buf = np.empty(need, dtype=np.float32)
+        return self._tile_buf
+
     def matvec(self, V):
         n, T, m = self.n, self.T, self.m
-        self.n_matvec += V.shape[1]
+        b = V.shape[1]
+        self.n_matvec += b
         if T == 1:
-            return linalg.symm(self.Hb[0], V)
+            buf = self._get_tile_buf(b)
+            return self.grms.lincomb_matvec(self._coefs[0], V, dadd=self._dadd[0], scale=m.dsc,
+                                            diag=self._diag[0], buf=buf)
         out = np.zeros(V.shape, dtype=np.float32, order='F')
         for l, (g, k) in enumerate(m.blocks):
-            out[g * n:(g + 1) * n] += linalg.symm(self.Hb[l], np.asfortranarray(V[k * n:(k + 1) * n]))
-            if g != k:
-                out[k * n:(k + 1) * n] += linalg.symm(self.Hb[l], np.asfortranarray(V[g * n:(g + 1) * n]))
+            if g == k:
+                buf = self._get_tile_buf(b)
+                out[g * n:(g + 1) * n] += self.grms.lincomb_matvec(
+                    self._coefs[l], np.asfortranarray(V[k * n:(k + 1) * n]),
+                    dadd=self._dadd[l], diag=self._diag[l], buf=buf)
+            else:
+                buf = self._get_tile_buf(2 * b)
+                Vpair = np.asfortranarray(np.hstack([V[k * n:(k + 1) * n], V[g * n:(g + 1) * n]]))
+                Rpair = self.grms.lincomb_matvec(self._coefs[l], Vpair, dadd=self._dadd[l],
+                                                 diag=self._diag[l], buf=buf)
+                out[g * n:(g + 1) * n] += Rpair[:, :b]
+                out[k * n:(k + 1) * n] += Rpair[:, b:]
         return out
 
     def precond(self, R):
@@ -441,20 +470,73 @@ class PCGSolver(_Base):
         return X
 
 
+def _orthonormalize_hutch_pcs(U, n, max_s):
+    '''Validate and orthonormalize user-supplied Hutchinson++ deflation PCs (n x s).'''
+    U = np.asarray(U[0] if isinstance(U, (tuple, list)) else U, dtype=np.float64)
+    if U.ndim == 1:
+        U = U[:, None]
+    if U.shape[0] != n:
+        raise ValueError('hutch_pcs must have %d rows, got %s' % (n, U.shape))
+    if U.shape[1] == 0 or max_s <= 0:
+        return None
+    if U.shape[1] > max_s:
+        U = U[:, :max_s]
+    Q, R = np.linalg.qr(U, mode='reduced')
+    diag = np.abs(np.diag(R))
+    if diag.size == 0 or diag.max() == 0:
+        return None
+    keep = diag > 1e-12 * diag.max()
+    if not keep.any():
+        return None
+    return np.ascontiguousarray(Q[:, keep], dtype=np.float64)
+
+
+def _auto_deflate_pcs(grms, s, seed=0, n_power=2):
+    '''Top-s orthonormal eigenvectors of G_tot = sum_k G_k via randomized subspace iteration
+    (n_power + 1 batched matvecs).  Works identically for packed GRMSet and matrix-free BedGRM
+    with K >= 1.'''
+    n, K = grms.n, grms.K
+    s = int(min(max(s, 0), n - 1))
+    if s <= 0:
+        return None
+    oversamp = min(8, n - s)
+    ell = s + oversamp
+    rng = np.random.RandomState(seed + 104729)
+    Q, _ = np.linalg.qr(rng.standard_normal((n, ell)), mode='reduced')
+    ones_k = np.ones(K, dtype=np.float64)
+
+    def mv(V):
+        V32 = np.asfortranarray(V, dtype=np.float32)
+        if K == 1:
+            return np.asarray(grms.gemm(0, V32), dtype=np.float64)
+        return np.asarray(grms.lincomb_matvec(ones_k, V32), dtype=np.float64)
+
+    for _ in range(n_power):
+        Q, _ = np.linalg.qr(mv(Q), mode='reduced')
+    GQ = mv(Q)
+    B = 0.5 * (Q.T @ GQ + GQ.T @ Q)
+    evals, evecs = np.linalg.eigh(B)
+    idx = np.argsort(evals)[::-1][:s]
+    return np.ascontiguousarray(Q @ evecs[:, idx], dtype=np.float64)
+
+
 # --------------------------------------------------------------------------
 # the model
 # --------------------------------------------------------------------------
 class Model(object):
     def __init__(self, grms, Y, Q, rw=None, n_probes=100, seed=0, distribution='Rademacher',
                  solver='pcg', double=False, cg_tol=1e-5, control_variates=True, log=print,
-                 share=None, nystrom=True, mask=None):
+                 share=None, nystrom=True, mask=None, deflate_pcs=0, hutch_pcs=None):
         '''Y: n x T (already standardised), Q: n x c orthonormal basis of the covariates,
         rw: n x T error-variance weights.
         mask (T = 1): boolean, True for individuals in the analysis.  The model is then
         fitted on the GRMs as they are, with the other individuals masked out (Y and Q must
         be zero in their rows) -- algebraically the model on the sub-GRMs, but nothing has
         to be gathered or recomputed when traits differ in who is missing.
-        share: an earlier Model on the same GRMs, whose probe products are reused.'''
+        share: an earlier Model on the same GRMs, whose probe products are reused.
+        deflate_pcs: Hutchinson++ spectral deflation rank s (top-s PCs of sum_k G_k
+        computed exactly in the trace, probes restricted to the deflated bulk P_perp).
+        hutch_pcs: optional precomputed (n, s) PC basis for Hutchinson++ deflation.'''
         self.grms, self.log = grms, log
         self.n, self.T = Y.shape
         self.K = grms.K
@@ -483,13 +565,21 @@ class Model(object):
             self.X[g * n:(g + 1) * n, g * c:(g + 1) * c] = Q
         self.dof = (n - self.n_pad) * T - c * T
         self.r = n_probes
-        self._probe_spec = (seed, distribution, n_probes)
+        self._deflate_pcs = int(deflate_pcs or 0)
+        self._hutch_pcs_in = hutch_pcs
         if solver == 'eigen':
             self.solver = EigenSolver(self)
         elif solver == 'direct':
             self.solver = DirectSolver(self, np.float64 if double else np.float32)
         else:
             self.solver = PCGSolver(self, tol=cg_tol, precond='chol' if solver == 'chol' else 'jacobi')
+        if self.solver.exact:
+            hutch_key = ('exact', 0)
+        elif hutch_pcs is not None:
+            hutch_key = ('user', id(hutch_pcs))
+        else:
+            hutch_key = ('auto', max(0, self._deflate_pcs))
+        self._probe_spec = (seed, distribution, n_probes, hutch_key)
         self.timing = {}
         self._warm = None
         self.dsc = None if self.mask is None else self.mask.astype(np.float64)
@@ -497,6 +587,11 @@ class Model(object):
         self.offdiag = False
         self.nystrom = nystrom
         self.control_variates = control_variates
+        self.U_s = None
+        self.GU = None
+        self.U_blk = None
+        self.tr_UG_U = None
+        self.s_deflate = 0
         # log-likelihood terms of the null model (no genetic variance), as MPH reports
         # logLL relative to it
         rvec = np.concatenate([rw[:, g] for g in range(T)])
@@ -540,38 +635,95 @@ class Model(object):
 
     # ---- one pass over the GRMs before the first iteration ----
     def _make_base(self):
-        '''What depends only on the GRMs: the probes Z, G_i Z for every GRM (one sgemm sweep
-        each; reused by every later iteration and by every other trait), the exact
-        tr(G_i G_j) and the diagonals.'''
+        '''What depends only on the GRMs: the probes Z, optional Hutchinson++ deflation
+        basis U_s, G_i [Z, U_s] for every GRM (one sgemm sweep each; reused by every later
+        iteration and by every other trait), the exact tr(G_i G_j) and the diagonals.'''
         t0 = time.time()
         n, T = self.n, self.T
-        seed, distribution, r = self._probe_spec
+        seed, distribution, r, hutch_key = self._probe_spec
+        U_s = None
+        if not self.solver.exact:
+            max_s = max(0, n - self.n_pad - self.c - 2)
+            if self._hutch_pcs_in is not None:
+                U_s = _orthonormalize_hutch_pcs(self._hutch_pcs_in, n, max_s)
+            elif self._deflate_pcs > 0 and max_s > 0:
+                t_pc = time.time()
+                U_s = _auto_deflate_pcs(self.grms, min(self._deflate_pcs, max_s), seed=seed)
+                self._tick('Hutchinson++ PC deflation', t_pc)
+        s = 0 if U_s is None else U_s.shape[1]
         rng = np.random.RandomState(seed)
         if distribution.lower().startswith('g'):
             Z = np.asfortranarray(rng.standard_normal((n * T, r)), dtype=np.float32)
         else:
             Z = np.asfortranarray(rng.randint(0, 2, (n * T, r)) * 2 - 1, dtype=np.float32)
-        V = np.empty((n, T * r), dtype=np.float32)
+        V = np.empty((n, T * r + s), dtype=np.float32)
         for g in range(T):
             V[:, g * r:(g + 1) * r] = Z[g * n:(g + 1) * n]
+        if s > 0:
+            V[:, T * r:] = U_s.astype(np.float32)
         GZ = np.empty((self.K, n * T, r), dtype=np.float32)            # block g = G_i Z_g
+        GU = np.empty((self.K, n, s), dtype=np.float64) if s > 0 else None
         for i in range(self.K):
             A = self.grms.gemm(i, V)
             for g in range(T):
                 GZ[i, g * n:(g + 1) * n] = A[:, g * r:(g + 1) * r]
+            if s > 0:
+                GU[i] = A[:, T * r:].astype(np.float64)
         self._tick('precompute G*probes', t0)
         t0 = time.time()
-        S = self.grms.gram()                                            # tr(G_i G_j), exact
+        S = self.grms.gram()                                            # tr(G_i G_j), exact (or None if matrix-free)
+        if S is None:
+            # Matrix-free operator: estimate tr(G_a G_b) from G_a Z . G_b Z for he_init ONLY
+            # (never used as a control-variate expectation, so REML gradients stay unbiased).
+            S_he = np.zeros((self.K, self.K), dtype=np.float64)
+            denom = float(T * r)
+            for a in range(self.K):
+                ga = GZ[a].astype(np.float64)
+                for b_ in range(a + 1):
+                    gb = GZ[b_].astype(np.float64)
+                    S_he[a, b_] = S_he[b_, a] = float(np.einsum('ij,ij->', ga, gb)) / denom
+        else:
+            S_he = S
         dG = np.array([self.grms.diag(i) for i in range(self.K)])       # K x n diagonals
         self._tick('tr(G_i G_j) for all pairs', t0)
-        return dict(Z=Z, GZ=GZ, S=S, dG=dG)
+        return dict(Z=Z, GZ=GZ, U_s=U_s, GU=GU, S=S, S_he=S_he, dG=dG, gq_cache=[])
 
     def _derive(self):
         '''This model's versions of the shared quantities, and G_i [Q, y].'''
         t0 = time.time()
         n, T, K, c, b = self.n, self.T, self.K, self.c, self._base
+        U_base = b.get('U_s')
+        GU_base = b.get('GU')
         if self.mask is None:
-            self.Z, self.GZ, self.S, self.dG = b['Z'], b['GZ'], b['S'], b['dG']
+            self.S, self.dG = b['S'], b['dG']
+            self.S_he = b.get('S_he', self.S)
+            if U_base is not None and U_base.shape[1] > 0:
+                s = U_base.shape[1]
+                self.U_s = U_base
+                self.GU = GU_base
+                self.s_deflate = s
+                self.tr_UG_U = np.array([float(np.sum(U_base * GU_base[i])) for i in range(K)],
+                                        dtype=np.float64)
+                # Project probes Z and products GZ onto P_perp = I - U U' (exact, zero bias)
+                Zp = np.empty_like(b['Z'], order='F')
+                GZp = np.empty_like(b['GZ'])
+                for g in range(T):
+                    sg = slice(g * n, (g + 1) * n)
+                    Zg64 = b['Z'][sg].astype(np.float64)
+                    Cg = U_base.T @ Zg64                                 # s x r
+                    Zp[sg] = (Zg64 - U_base @ Cg).astype(np.float32)
+                    for i in range(K):
+                        GZp[i, sg] = (b['GZ'][i, sg].astype(np.float64) - GU_base[i] @ Cg).astype(np.float32)
+                self.Z, self.GZ = Zp, GZp
+                U_blk = np.zeros((n * T, s * T), dtype=np.float32, order='F')
+                U32 = U_base.astype(np.float32)
+                for g in range(T):
+                    U_blk[g * n:(g + 1) * n, g * s:(g + 1) * s] = U32
+                self.U_blk = U_blk
+            else:
+                self.Z, self.GZ = b['Z'], b['GZ']
+                self.U_s = self.GU = self.U_blk = self.tr_UG_U = None
+                self.s_deflate = 0
         else:
             # masked individuals: with W = diag(mask) the model needs W G_i W Z, the Gram
             # matrix of the sub-GRMs and their diagonals.  All follow from the stored
@@ -580,32 +732,116 @@ class Model(object):
             # sum_{obs,obs} = sum_{all,all} - 2 sum_{all,miss} + sum_{miss,miss}.
             miss = np.nonzero(~self.mask)[0]
             mk = self.mask.astype(np.float32)[:, None]
-            self.Z = np.asfortranarray(b['Z'] * mk)
-            GZ = b['GZ'].copy()
-            T1, T2 = np.zeros((K, K)), np.zeros((K, K))
-            for c0 in range(0, len(miss), 256):
-                idx = miss[c0:c0 + 256]
-                cols = [self.grms.columns(i, idx) for i in range(K)]
-                Zm = np.ascontiguousarray(b['Z'][idx])
-                for i in range(K):
-                    GZ[i] -= cols[i] @ Zm
-                    for j in range(i + 1):
-                        T1[i, j] += np.einsum('ij,ij->', cols[i], cols[j], dtype=np.float64)
-                        T2[i, j] += np.einsum('ij,ij->', cols[i][miss], cols[j][miss], dtype=np.float64)
-            GZ *= mk[None]
-            self.GZ = GZ
-            T1, T2 = [M + M.T - np.diag(np.diag(M)) for M in (T1, T2)]
-            self.S = b['S'] - 2.0 * T1 + T2
+            Z_m = np.asfortranarray(b['Z'] * mk)
+            GZ_m = b['GZ'].copy()
+            has_u = U_base is not None and U_base.shape[1] > 0
+            GU_w = GU_base.copy() if has_u else None
+            if b['S'] is None:
+                # Matrix-free operator: subtract G_i ((I - W) [Z, U]) directly via gemm.
+                Z_miss = np.asfortranarray(b['Z'] * (1.0 - mk))
+                if has_u:
+                    U_miss = np.asfortranarray(U_base * (~self.mask)[:, None], dtype=np.float32)
+                    V_miss = np.asfortranarray(np.hstack([Z_miss, U_miss]), dtype=np.float32)
+                    for i in range(K):
+                        Am = self.grms.gemm(i, V_miss)
+                        GZ_m[i] -= Am[:, :self.r]
+                        GU_w[i] -= Am[:, self.r:].astype(np.float64)
+                else:
+                    for i in range(K):
+                        GZ_m[i] -= self.grms.gemm(i, Z_miss)
+                GZ_m *= mk[None]
+                self.S = None
+                S_he = np.zeros((K, K), dtype=np.float64)
+                denom = float(T * self.r)
+                for a in range(K):
+                    ga = GZ_m[a].astype(np.float64)
+                    for b_ in range(a + 1):
+                        gb = GZ_m[b_].astype(np.float64)
+                        S_he[a, b_] = S_he[b_, a] = float(np.einsum('ij,ij->', ga, gb)) / denom
+                self.S_he = S_he
+            else:
+                T1, T2 = np.zeros((K, K)), np.zeros((K, K))
+                for c0 in range(0, len(miss), 256):
+                    idx = miss[c0:c0 + 256]
+                    cols = [self.grms.columns(i, idx) for i in range(K)]
+                    Zm = np.ascontiguousarray(b['Z'][idx])
+                    Um = np.ascontiguousarray(U_base[idx], dtype=np.float64) if has_u else None
+                    for i in range(K):
+                        GZ_m[i] -= cols[i] @ Zm
+                        if has_u:
+                            GU_w[i] -= cols[i].astype(np.float64) @ Um
+                        for j in range(i + 1):
+                            T1[i, j] += np.einsum('ij,ij->', cols[i], cols[j], dtype=np.float64)
+                            T2[i, j] += np.einsum('ij,ij->', cols[i][miss], cols[j][miss], dtype=np.float64)
+                GZ_m *= mk[None]
+                T1, T2 = [M + M.T - np.diag(np.diag(M)) for M in (T1, T2)]
+                self.S = b['S'] - 2.0 * T1 + T2
+                self.S_he = self.S
             self.dG = b['dG'] * self.mask[None, :]
-        V = np.hstack([self.Q, self.y.reshape(T, n).T])                 # n x (c + T)
-        self.GQ, self.Gy = [], []
-        for i in range(K):           # (used only by the Haseman-Elston start: single precision)
-            A = self.grms.symv(i, V) if V.shape[1] <= 2 else \
-                self.grms.gemm(i, V.astype(np.float32)).astype(np.float64)
-            if self.mask is not None:
-                A *= self.mask[:, None]
-            self.GQ.append(A[:, :c])
-            self.Gy.append(A[:, c:])
+            if has_u:
+                GU_w *= self.mask[None, :, None]
+                U_w = U_base * self.mask[:, None]
+                Qm, Rm = np.linalg.qr(U_w, mode='reduced')
+                diag_r = np.abs(np.diag(Rm))
+                keep = diag_r > 1e-10 * max(float(diag_r.max()) if diag_r.size else 0.0, 1e-300)
+                if keep.any():
+                    Qm = np.ascontiguousarray(Qm[:, keep], dtype=np.float64)
+                    Rinv = np.linalg.inv(Rm[np.ix_(keep, keep)])
+                    GU_m = np.empty((K, n, Qm.shape[1]), dtype=np.float64)
+                    for i in range(K):
+                        GU_m[i] = GU_w[i][:, keep] @ Rinv
+                    Zm64 = Z_m.astype(np.float64)
+                    Cm = Qm.T @ Zm64
+                    self.Z = np.asfortranarray((Zm64 - Qm @ Cm).astype(np.float32))
+                    for i in range(K):
+                        GZ_m[i] = (GZ_m[i].astype(np.float64) - GU_m[i] @ Cm).astype(np.float32)
+                    self.GZ = GZ_m
+                    self.U_s = Qm
+                    self.GU = GU_m
+                    self.s_deflate = Qm.shape[1]
+                    self.U_blk = np.asfortranarray(Qm, dtype=np.float32)
+                    self.tr_UG_U = np.array([float(np.sum(Qm * GU_m[i])) for i in range(K)],
+                                            dtype=np.float64)
+                else:
+                    self.Z, self.GZ = Z_m, GZ_m
+                    self.U_s = self.GU = self.U_blk = self.tr_UG_U = None
+                    self.s_deflate = 0
+            else:
+                self.Z, self.GZ = Z_m, GZ_m
+                self.U_s = self.GU = self.U_blk = self.tr_UG_U = None
+                self.s_deflate = 0
+        Ymat = self.y.reshape(T, n).T                                    # n x T
+        cache = b.setdefault('gq_cache', [])
+        cached_GQ = None
+        for cQ, cmask, cGQ in cache:
+            same_mask = (self.mask is None and cmask is None) or (
+                self.mask is not None and cmask is not None and np.array_equal(self.mask, cmask))
+            if same_mask and cQ.shape == self.Q.shape and np.array_equal(cQ, self.Q):
+                cached_GQ = cGQ
+                break
+        self.gq_cache_hit = cached_GQ is not None
+        if cached_GQ is not None:
+            self.GQ = list(cached_GQ)
+            self.Gy = []
+            for i in range(K):
+                A = self.grms.symv(i, Ymat) if T <= 2 else \
+                    self.grms.gemm(i, Ymat.astype(np.float32)).astype(np.float64)
+                if self.mask is not None:
+                    A *= self.mask[:, None]
+                self.Gy.append(A)
+        else:
+            V = np.hstack([self.Q, Ymat])                                # n x (c + T)
+            self.GQ, self.Gy = [], []
+            for i in range(K):           # (used only by the Haseman-Elston start: single precision)
+                A = self.grms.symv(i, V) if V.shape[1] <= 2 else \
+                    self.grms.gemm(i, V.astype(np.float32)).astype(np.float64)
+                if self.mask is not None:
+                    A *= self.mask[:, None]
+                self.GQ.append(A[:, :c])
+                self.Gy.append(A[:, c:])
+            if len(cache) >= 4:
+                cache.pop(0)
+            cache.append((self.Q.copy(), None if self.mask is None else self.mask.copy(), list(self.GQ)))
         self._tick('G_i * [X, y]' + ('' if self.mask is None else ', masking'), t0)
 
     def he_init(self):
@@ -620,8 +856,9 @@ class Model(object):
         Yt = Y - Q @ QtY                                                 # M y, n x T
         theta = np.zeros(self.n_params)
         nv = self.n_vcs
+        S_he = self.S if self.S is not None else self.S_he
         for l, (g, k) in enumerate(self.blocks):
-            Tm, rhs = he_equations(self.S, self.dG, self.GQ, Q, Y, self.Gy, g, k, self.rmat[:, l])
+            Tm, rhs = he_equations(S_he, self.dG, self.GQ, Q, Y, self.Gy, g, k, self.rmat[:, l])
             try:
                 theta[l * nv:(l + 1) * nv] = np.linalg.solve(Tm, rhs)
             except np.linalg.LinAlgError:
@@ -674,15 +911,24 @@ class Model(object):
         try:
             if sv.exact:
                 S = sv.solve(np.hstack([self.X, self.y])).astype(np.float64)
-                SZ = None
+                SU = SZ = None
             else:
-                B = np.asfortranarray(np.hstack([self.X, self.y, self.Z]), dtype=np.float32)
+                sT = self.s_deflate * T
+                if sT > 0:
+                    B = np.asfortranarray(np.hstack([self.X, self.y, self.U_blk, self.Z]), dtype=np.float32)
+                else:
+                    B = np.asfortranarray(np.hstack([self.X, self.y, self.Z]), dtype=np.float32)
                 tol = np.full(B.shape[1], sv.tol)
                 X0 = self._warm
                 Sall = sv.solve(B, X0=X0, tol=tol)
                 self._new_warm = Sall
                 S = Sall[:, :c_tot + 1].astype(np.float64)
-                SZ = Sall[:, c_tot + 1:]
+                if sT > 0:
+                    SU = Sall[:, c_tot + 1:c_tot + 1 + sT]
+                    SZ = Sall[:, c_tot + 1 + sT:]
+                else:
+                    SU = None
+                    SZ = Sall[:, c_tot + 1:]
         except NotPD:
             self._tick('solve H^-1 [X, y, probes]', t0)
             return None
@@ -718,10 +964,14 @@ class Model(object):
         nv = self.n_vcs
         q = np.zeros(self.n_params)
         tr = np.zeros(self.n_params)
+        s_def = self.s_deflate
         if not sv.exact:
             PZ = SZ.astype(np.float64) - SX @ (Winv @ (SX.T @ self.Z.astype(np.float64)))
+            PU = (SU.astype(np.float64) - SX @ (Winv @ (SX.T @ self.U_blk.astype(np.float64)))) if s_def > 0 else None
+            tr_exact = np.zeros(self.n_params)
             wmode = self.wmode
             HZ = self.HZ(theta) if self.control_variates and not wmode else None
+            HU = self.HU(theta).astype(np.float64) if (self.control_variates and not wmode and s_def > 0) else None
             if wmode and self.control_variates:
                 # weighted model: controls built with W = D^2 in place of the identity,
                 # z'W dH z (mean tr(W dH)) and z'A W dH z (mean tr(A W dH), from the
@@ -734,6 +984,12 @@ class Model(object):
                 for i in range(K):
                     AZ += np.float32(theta[i]) * self.GZ[i]
                 AZ *= wv[:, None].astype(np.float32)                   # W A z
+                if s_def > 0:
+                    WU = wv[:, None] * self.U_s
+                    AU_w = np.zeros_like(self.U_s)
+                    for i in range(K):
+                        AU_w += theta[i] * self.GU[i]
+                    AU_w *= wv[:, None]
             samples = np.zeros((self.n_params, r))       # z_k' P dH z_k per probe
             ctrl0 = np.zeros((self.n_params, r))         # z_k' dH z_k        (mean known)
             ctrl1 = np.zeros((self.n_params, r))         # z_k' H dH z_k      (mean known)
@@ -745,6 +1001,7 @@ class Model(object):
         for l, (g, k) in enumerate(self.blocks):
             f = 1.0 if g == k else 2.0
             sg, sk = slice(g * n, (g + 1) * n), slice(k * n, (k + 1) * n)
+            cg, ck = slice(g * s_def, (g + 1) * s_def), slice(k * s_def, (k + 1) * s_def)
             for i in range(K + 1):
                 if i < K:
                     q[l * nv + i] = f * (Pyb[:, g] @ GP[i][:, k])
@@ -771,6 +1028,15 @@ class Model(object):
                         a_k = self.rmat[:, l][:, None] * self.Z[sk]
                         a_g = self.rmat[:, l][:, None] * self.Z[sg]
                     p = l * nv + i
+                    if s_def > 0:
+                        if i < K:
+                            au = self.GU[i] - self.dG[i][:, None] * self.U_s if off else self.GU[i]
+                        else:
+                            au = self.rmat[:, l][:, None] * self.U_s
+                        tr_ex = float(np.sum(PU[sg, ck] * au))
+                        if g != k:
+                            tr_ex += float(np.sum(PU[sk, cg] * au))
+                        tr_exact[p] = tr_ex
                     samples[p] = _coldot(PZ[sg], a_k)
                     if g != k:
                         samples[p] += _coldot(PZ[sk], a_g)
@@ -786,30 +1052,72 @@ class Model(object):
                         else:
                             mu0[p] = n
                             mu1[p] = theta[:K] @ self.dG.sum(axis=1)
+                        if s_def > 0:
+                            mu0[p] -= float(np.sum(WU * au))
+                            mu1[p] -= float(np.sum(AU_w * au))
                     elif self.control_variates:
                         ctrl0[p] = _coldot(self.Z[sg], a_k) * f
-                        ctrl1[p] = _coldot(HZ[sg], a_k)
-                        if g != k:
-                            ctrl1[p] += _coldot(HZ[sk], a_g)
-                        # exact expectations: tr(dH) and tr(H dH)
+                        # exact expectations on P_perp: tr(P_perp dH) and tr(P_perp H dH)
                         th = theta[l * nv:(l + 1) * nv]
                         rl = self.rmat[:, l]
                         if i < K:
-                            mu0[p] = self.dG[i].sum() if g == k else 0.0
-                            mu1[p] = f * (th[:K] @ self.S[:, i] + th[K] * (self.dG[i] @ rl))
+                            if g == k:
+                                m0 = float(self.dG[i].sum())
+                                if s_def > 0:
+                                    m0 -= float(np.sum(self.U_s * au))
+                                mu0[p] = m0
+                            else:
+                                mu0[p] = 0.0
+                            if self.S is not None:
+                                ctrl1[p] = _coldot(HZ[sg], a_k)
+                                if g != k:
+                                    ctrl1[p] += _coldot(HZ[sk], a_g)
+                                m1 = f * (th[:K] @ self.S[:, i] + th[K] * (self.dG[i] @ rl))
+                                if s_def > 0:
+                                    m1 -= float(np.sum(HU[sg, ck] * au))
+                                    if g != k:
+                                        m1 -= float(np.sum(HU[sk, cg] * au))
+                                mu1[p] = m1
+                            elif g == k:
+                                # Exact linear control variate on P_perp when S is unavailable (BedGRM)
+                                if K > 1:
+                                    ctrl1[p] = _coldot(self.Z[sg], HZ[sg])
+                                    if s_def > 0:
+                                        tr_r_u = float(np.sum((rl[:, None] * self.U_s) * self.U_s))
+                                        mu1[p] = float(th[:K] @ (self.dG.sum(axis=1) - self.tr_UG_U)
+                                                       + th[K] * (rl.sum() - tr_r_u))
+                                    else:
+                                        mu1[p] = float(th[:K] @ self.dG.sum(axis=1) + th[K] * rl.sum())
+                                elif s_def > 0:
+                                    ctrl1[p] = _coldot(self.Z[sg], rl[:, None] * self.Z[sg])
+                                    mu1[p] = float(rl.sum() - np.sum((rl[:, None] * self.U_s) * self.U_s))
                         else:
-                            mu0[p] = rl.sum() if g == k else 0.0
-                            mu1[p] = f * (th[:K] @ (self.dG @ rl) + th[K] * (rl @ rl))
+                            ctrl1[p] = _coldot(HZ[sg], a_k)
+                            if g != k:
+                                ctrl1[p] += _coldot(HZ[sk], a_g)
+                            if g == k:
+                                m0 = float(rl.sum())
+                                if s_def > 0:
+                                    m0 -= float(np.sum(self.U_s * au))
+                                mu0[p] = m0
+                            else:
+                                mu0[p] = 0.0
+                            m1 = f * (th[:K] @ (self.dG @ rl) + th[K] * (rl @ rl))
+                            if s_def > 0:
+                                m1 -= float(np.sum(HU[sg, ck] * au))
+                                if g != k:
+                                    m1 -= float(np.sum(HU[sk, cg] * au))
+                            mu1[p] = m1
         if not sv.exact:
-            tr = samples.mean(axis=1)
-            self.trace_plain = tr.copy()
+            tr_bulk = samples.mean(axis=1)
+            self.trace_plain = (tr_exact + tr_bulk).copy()
             mc_sd = samples.std(axis=1, ddof=1) / np.sqrt(r)     # Monte-Carlo SD of each trace
             if self.control_variates:
                 # Regression-adjusted Monte Carlo.  For every probe we also know two
                 # statistics whose expectations are known EXACTLY and which are strongly
                 # correlated with the unknown one, because P is close to a low-degree
-                # polynomial in H:  z'dH z (expectation tr dH) and z'H dH z (expectation
-                # tr(H dH), from the exact tr(G_i G_j)).  Subtract their fitted errors.
+                # polynomial in H:  z'dH z (expectation tr P_perp dH) and z'H dH z (expectation
+                # tr(P_perp H dH)).  Subtract their fitted errors.
                 for p in range(self.n_params):
                     Cc = np.column_stack([ctrl0[p] - ctrl0[p].mean(), ctrl1[p] - ctrl1[p].mean()])
                     keepc = Cc.std(axis=0) > 1e-12 * (np.abs(Cc).max() + 1e-300)
@@ -819,12 +1127,22 @@ class Model(object):
                     yc = samples[p] - samples[p].mean()
                     beta = np.linalg.lstsq(Cc, yc, rcond=None)[0]
                     err = np.array([ctrl0[p].mean() - mu0[p], ctrl1[p].mean() - mu1[p]])[keepc]
-                    tr[p] -= beta @ err
+                    tr_bulk[p] -= beta @ err
                     mc_sd[p] = (yc - Cc @ beta).std(ddof=1 + Cc.shape[1]) / np.sqrt(r)
             # sum_p theta_p tr(P dH_p) = tr(P H) = nT - rank(X) exactly: remove that component
-            # of the Monte-Carlo error as well
+            # of the Monte-Carlo error as well (keeping exact low-rank trace untouched)
             if not wmode:
-                tr *= self.dof / float(theta @ tr)
+                if s_def > 0:
+                    rem_dof = self.dof - float(theta @ tr_exact)
+                    bulk_dot = float(theta @ tr_bulk)
+                    if rem_dof > 0 and bulk_dot > 0:
+                        tr = tr_exact + tr_bulk * (rem_dof / bulk_dot)
+                    else:
+                        tr = (tr_exact + tr_bulk) * (self.dof / float(theta @ (tr_exact + tr_bulk)))
+                else:
+                    tr = tr_bulk * (self.dof / float(theta @ tr_bulk))
+            else:
+                tr = tr_exact + tr_bulk
         self._tick('traces / gradient', t0)
         ev = dict(theta=theta.copy(), grad=0.5 * (q - tr), q=q, tr=tr, Py=Py, Pyb=Pyb, GP=GP, SX=SX,
                   Winv=Winv, W=W, ypy=float(yv @ Py))
@@ -857,6 +1175,31 @@ class Model(object):
             e = theta[l * nv + K]
             for a, b in ((g, k),) if g == k else ((g, k), (k, g)):
                 out[a * n:(a + 1) * n] += (e * self.rmat[:, l]).astype(np.float32)[:, None] * self.Z[b * n:(b + 1) * n]
+        return out
+
+    def AU(self, theta):
+        '''(genetic part of H(theta)) U_blk from stored G_i U_s (zero extra GRM passes).'''
+        n, K, nv, s = self.n, self.K, self.n_vcs, self.s_deflate
+        out = np.zeros(self.U_blk.shape, dtype=np.float32)
+        for l, (g, k) in enumerate(self.blocks):
+            th = theta[l * nv:(l + 1) * nv]
+            for a, b in ((g, k),) if g == k else ((g, k), (k, g)):
+                sa = slice(a * n, (a + 1) * n)
+                cb = slice(b * s, (b + 1) * s)
+                for i in range(K):
+                    if th[i] != 0:
+                        out[sa, cb] += np.float32(th[i]) * self.GU[i].astype(np.float32)
+        return out
+
+    def HU(self, theta):
+        '''H(theta) U_blk, likewise.'''
+        n, K, nv, s = self.n, self.K, self.n_vcs, self.s_deflate
+        out = self.AU(theta)
+        U32 = self.U_s.astype(np.float32)
+        for l, (g, k) in enumerate(self.blocks):
+            e = theta[l * nv + K]
+            for a, b in ((g, k),) if g == k else ((g, k), (k, g)):
+                out[a * n:(a + 1) * n, b * s:(b + 1) * s] += (e * self.rmat[:, l]).astype(np.float32)[:, None] * U32
         return out
 
     def accept(self):

@@ -36,6 +36,9 @@
  */
 #include <stdint.h>
 #include <stdlib.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #define TCHUNK 256          /* targets per task: a SNP's packed row (r/4 bytes) stays cached */
 
@@ -49,44 +52,85 @@ void fsg_fi_apply_centered(const uint8_t *packed, int64_t bps, const int64_t *co
                            const int64_t *gmem, const float *gw, const float *lut,
                            const float *mu, const float *scale, const int64_t *tcols, float *Y, int64_t ldy, int64_t *filled,
                            int nthreads) {
+    if (b <= 0 || t <= 0) return;
     if (nthreads < 1) nthreads = 1;
     int64_t nch = (t + TCHUNK - 1) / TCHUNK;
-    #pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads)
-    for (int64_t task = 0; task < b * nch; task++) {
-        int64_t k = task / nch, i0 = (task % nch) * TCHUNK;
-        int64_t i1 = i0 + TCHUNK < t ? i0 + TCHUNK : t;
-        const uint8_t *src = packed + cols[k] * bps;
-        const float *l = lut + 4 * k;
-        float m = mu[k];
-        float *y = Y + k * ldy;
-        for (int64_t i = i0; i < i1; i++) {
-            float acc = 0.0f;
-            int miss = 0;
-            for (int64_t e = indptr[i]; e < indptr[i + 1]; e++) {
-                int c = code_at(src, nzrow[e]);
-                acc += data[e] * l[c];
-                miss |= (c == 1);
-            }
-            /* MZ groups: the group's weight times the mean of its called members' values */
-            for (int64_t g = gptr[i]; g < gptr[i + 1]; g++) {
-                float s = 0.0f, n = 0.0f;
-                for (int64_t q = gmptr[g]; q < gmptr[g + 1]; q++) {
-                    int c = code_at(src, gmem[q]);
-                    s += l[c];
-                    n += (c != 1) ? 1.0f : 0.0f;
+    int64_t *all_loc = NULL;
+    int64_t stride = 0;
+#ifdef _OPENMP
+    if (filled && nthreads > 1) {
+        /* Pad per-thread filled buffers to 64-byte cache lines to prevent false sharing. */
+        stride = (t + 7) & ~((int64_t)7);
+        all_loc = (int64_t *)calloc((size_t)nthreads * (size_t)stride, sizeof(int64_t));
+    }
+#endif
+    #pragma omp parallel num_threads(nthreads)
+    {
+        int64_t *loc = NULL;
+#ifdef _OPENMP
+        int nt_team = omp_get_num_threads();
+        if (all_loc) {
+            int tid = omp_get_thread_num();
+            if (tid < nthreads)
+                loc = all_loc + (size_t)tid * (size_t)stride;
+        }
+#endif
+        #pragma omp for schedule(dynamic, 1)
+        for (int64_t task = 0; task < b * nch; task++) {
+            int64_t k = task / nch, i0 = (task % nch) * TCHUNK;
+            int64_t i1 = i0 + TCHUNK < t ? i0 + TCHUNK : t;
+            const uint8_t *src = packed + cols[k] * bps;
+            const float *l = lut + 4 * k;
+            float m = mu[k];
+            float *y = Y + k * ldy;
+            for (int64_t i = i0; i < i1; i++) {
+                float acc = 0.0f;
+                int miss = 0;
+                for (int64_t e = indptr[i]; e < indptr[i + 1]; e++) {
+                    int c = code_at(src, nzrow[e]);
+                    acc += data[e] * l[c];
+                    miss |= (c == 1);
                 }
-                acc += n > 0.0f ? gw[g] * (s / n) : 0.0f;
-                miss |= (n == 0.0f);
-            }
-            acc += m;
-            acc *= scale[i];
-            y[tcols[i]] = acc;
-            if (filled && miss) {
-                #pragma omp atomic
-                filled[i] += 1;
+                /* MZ groups: the group's weight times the mean of its called members' values */
+                for (int64_t g = gptr[i]; g < gptr[i + 1]; g++) {
+                    float s = 0.0f, n = 0.0f;
+                    for (int64_t q = gmptr[g]; q < gmptr[g + 1]; q++) {
+                        int c = code_at(src, gmem[q]);
+                        s += l[c];
+                        n += (c != 1) ? 1.0f : 0.0f;
+                    }
+                    acc += n > 0.0f ? gw[g] * (s / n) : 0.0f;
+                    miss |= (n == 0.0f);
+                }
+                acc += m;
+                acc *= scale[i];
+                y[tcols[i]] = acc;
+                if (filled && miss) {
+                    if (loc) {
+                        loc[i] += 1;
+                    } else if (nthreads == 1) {
+                        filled[i] += 1;
+                    } else {
+                        #pragma omp atomic
+                        filled[i] += 1;
+                    }
+                }
             }
         }
+#ifdef _OPENMP
+        if (all_loc) {
+            int n_red = nt_team < nthreads ? nt_team : nthreads;
+            #pragma omp for schedule(static)
+            for (int64_t i = 0; i < t; i++) {
+                int64_t sum = 0;
+                for (int tid = 0; tid < n_red; tid++)
+                    sum += all_loc[(size_t)tid * (size_t)stride + i];
+                filled[i] += sum;
+            }
+        }
+#endif
     }
+    free(all_loc);
 }
 
 void fsg_fi_apply_renormalized(const uint8_t *packed, int64_t bps, const int64_t *cols,

@@ -853,50 +853,12 @@ class _Model:
         if not self.res.data.ages_known:
             return 0.0, 0
         persons = tuple(sorted(persons))
-        nodes = [int(q.node_of_row[p]) for p in persons]
-        qm, qf, qs = q.mother, q.father, q.sex
-        vid = {}
-        order = []
-        for nd in nodes:
-            if nd not in vid:
-                vid[nd] = len(order)
-                order.append(nd)
-        i = 0
-        while i < len(order):
-            x = order[i]
-            i += 1
-            mx = int(qm[x])
-            if mx >= 0:
-                fx = int(qf[x])
-                if mx not in vid:
-                    vid[mx] = len(order)
-                    order.append(mx)
-                if fx not in vid:
-                    vid[fx] = len(order)
-                    order.append(fx)
-        gmap = {}
-        sig_nodes = []
-        for x in order:
-            mx = int(qm[x])
-            if mx >= 0:
-                lm = vid[mx]
-                lf = vid[int(qf[x])]
-            else:
-                lm = lf = -1
-            gx = int(group[x]) if group is not None else -1
-            if gx >= 0:
-                lg = gmap.get(gx)
-                if lg is None:
-                    lg = len(gmap)
-                    gmap[gx] = lg
-            else:
-                lg = -1
-            sig_nodes.append((lm, lf, int(qs[x]), lg))
-        sig = (persons, tuple(vid[nd] for nd in nodes), tuple(sig_nodes))
+        p_idx = list(persons)
+        nodes = q.node_of_row[p_idx]
+        sig = (persons, A.component_signature(q.mother, q.father, q.sex, nodes, group))
         cached = self._age_cache.get(sig)
         if cached is not None:
             return cached
-        p_idx = list(persons)
         val = A.joint_log_density(q.mother, q.father, q.sex, nodes, self.year[p_idx],
                                   self.ages, obs_var=self.obs_var[p_idx],
                                   h_mean=self.h_mean, h_var=self.h_var, group=group)

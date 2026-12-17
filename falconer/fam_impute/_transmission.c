@@ -1726,6 +1726,34 @@ void tm_closure_fetch_sorted(const closure_t *c, u64 *out) {
 #define UEXP_TAIL 1e-18
 #define UEXP_CHUNK 256.0
 
+/* reusable workspace for tm_uexp / tm_uexp_io (zero malloc/free inside tm_run_chain) */
+typedef struct {
+    i64 cap_n, cap_ne;
+    double *dg, *u, *v, *x, *y, *sdat;
+} uexp_ws_t;
+
+static void uexp_ws_init(uexp_ws_t *ws) { memset(ws, 0, sizeof(*ws)); }
+static void uexp_ws_free(uexp_ws_t *ws) {
+    free(ws->dg); free(ws->u); free(ws->v); free(ws->x); free(ws->y); free(ws->sdat);
+    memset(ws, 0, sizeof(*ws));
+}
+static void uexp_ws_ensure(uexp_ws_t *ws, i64 n, i64 ne) {
+    if (n > ws->cap_n) {
+        i64 cn = n < 64 ? 64 : n + n / 2;
+        ws->dg = (double *)realloc(ws->dg, sizeof(double) * (size_t)cn);
+        ws->u = (double *)realloc(ws->u, sizeof(double) * (size_t)cn);
+        ws->v = (double *)realloc(ws->v, sizeof(double) * (size_t)cn);
+        ws->x = (double *)realloc(ws->x, sizeof(double) * (size_t)cn);
+        ws->y = (double *)realloc(ws->y, sizeof(double) * (size_t)cn);
+        ws->cap_n = cn;
+    }
+    if (ne > ws->cap_ne) {
+        i64 cne = ne < 128 ? 128 : ne + ne / 2;
+        ws->sdat = (double *)realloc(ws->sdat, sizeof(double) * (size_t)cne);
+        ws->cap_ne = cne;
+    }
+}
+
 /* COO entries (r, c, w) -> CSR (ptr (n+1), idx, dat), rows in order, entries of a row in
  * their input order */
 void tm_coo_csr(i64 n, i64 ne, const i64 *r, const i64 *c, const double *w, i64 *ptr,
@@ -1739,17 +1767,88 @@ void tm_coo_csr(i64 n, i64 ne, const i64 *r, const i64 *c, const double *w, i64 
     free(pos);
 }
 
-/* y = exp(A) x for nv vectors (columns of x and y, each n long, stored one after another);
- * returns the number of products by P per vector */
-i64 tm_uexp(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
-            const double *x, double *y, i64 nv) {
+/* y = exp(A) x for nv vectors, reusing workspace `ws` when non-NULL; exact fast paths for
+ * ne == 0, n == 1, and n == 2 (cancellation-free analytical 2x2 exponential), and pre-scaled
+ * sdat[jj] = dat[jj] * inv for general n > 2. */
+static i64 uexp_core(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
+                     const double *x, double *y, i64 nv, uexp_ws_t *ws) {
+    if (n <= 0 || nv <= 0) return 0;
+    i64 ne = ptr[n];
+    /* exact fast path: diagonal generator (includes n == 1 with no self-loop) */
+    if (ne == 0) {
+        if (nv == 1) {
+            for (i64 i = 0; i < n; i++) y[i] = exp(-L[i]) * x[i];
+        } else {
+            for (i64 i = 0; i < n; i++) {
+                double e = exp(-L[i]);
+                for (i64 q = 0; q < nv; q++) y[q * n + i] = e * x[q * n + i];
+            }
+        }
+        return 0;
+    }
+    /* exact fast path: n == 1 (possibly with self-loop) */
+    if (n == 1) {
+        double d0 = -L[0];
+        for (i64 jj = ptr[0]; jj < ptr[1]; jj++) d0 += dat[jj];
+        double e = exp(d0);
+        for (i64 q = 0; q < nv; q++) y[q] = e * x[q];
+        return 0;
+    }
+    /* exact fast path: n == 2 (cancellation-free analytical 2x2 exponential) */
+    if (n == 2) {
+        double d0 = -L[0], d1 = -L[1], b = 0.0, c = 0.0;
+        for (i64 jj = ptr[0]; jj < ptr[1]; jj++) {
+            if (idx[jj] == 1) b += dat[jj]; else if (idx[jj] == 0) d0 += dat[jj];
+        }
+        for (i64 jj = ptr[1]; jj < ptr[2]; jj++) {
+            if (idx[jj] == 0) c += dat[jj]; else if (idx[jj] == 1) d1 += dat[jj];
+        }
+        double tau = 0.5 * (d0 + d1), delta = 0.5 * (d0 - d1), bc = b * c;
+        double disc = delta * delta + bc;
+        double Delta = disc > 0.0 ? sqrt(disc) : 0.0;
+        double e00, e01, e10, e11;
+        if (Delta == 0.0) {
+            double et = exp(tau);
+            e00 = et; e11 = et; e01 = et * b; e10 = et * c;
+        } else {
+            double ep = exp(tau + Delta), em = exp(tau - Delta), s0;
+            if (Delta > 1e-7) {
+                s0 = (-ep * expm1(-2.0 * Delta)) / (2.0 * Delta);
+            } else {
+                double d2 = Delta * Delta;
+                s0 = exp(tau) * (1.0 + d2 * ((1.0 / 6.0) + d2 * (1.0 / 120.0)));
+            }
+            e01 = s0 * b; e10 = s0 * c;
+            if (delta >= 0.0) {
+                double wp = 0.5 * (1.0 + delta / Delta);
+                double wm = bc / (2.0 * Delta * (Delta + delta));
+                e00 = wp * ep + wm * em;
+                e11 = wm * ep + wp * em;
+            } else {
+                double a = -delta;
+                double wm = 0.5 * (1.0 + a / Delta);
+                double wp = bc / (2.0 * Delta * (Delta + a));
+                e00 = wp * ep + wm * em;
+                e11 = wm * ep + wp * em;
+            }
+        }
+        for (i64 q = 0; q < nv; q++) {
+            double x0 = x[2 * q], x1 = x[2 * q + 1];
+            y[2 * q] = e00 * x0 + e01 * x1;
+            y[2 * q + 1] = e10 * x0 + e11 * x1;
+        }
+        return 0;
+    }
     double mu = 0.0;
     for (i64 i = 0; i < n; i++) if (L[i] > mu) mu = L[i];
     if (!(mu > 0.0)) { memcpy(y, x, sizeof(double) * (size_t)(n * nv)); return 0; }
     double inv = 1.0 / mu;
-    double *dg = (double *)xmalloc(sizeof(double) * (size_t)(3 * n));
-    double *u = dg + n, *v = dg + 2 * n;
+    uexp_ws_t local;
+    if (!ws) { uexp_ws_init(&local); ws = &local; }
+    uexp_ws_ensure(ws, n, ne);
+    double *dg = ws->dg, *u = ws->u, *v = ws->v, *sdat = ws->sdat;
     for (i64 i = 0; i < n; i++) dg[i] = 1.0 - L[i] * inv;
+    for (i64 jj = 0; jj < ne; jj++) sdat[jj] = dat[jj] * inv;
     i64 m = (i64)ceil(mu / UEXP_CHUNK);
     double t = mu / (double)m, p0 = exp(-t);
     i64 prods = 0;
@@ -1761,21 +1860,52 @@ i64 tm_uexp(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const doub
             for (i64 i = 0; i < n; i++) yq[i] = p0 * u[i];
             double p = p0;
             for (i64 k = 1; k < 100000; k++) {
+                p *= t / (double)k;
                 for (i64 i = 0; i < n; i++) {
                     double s = dg[i] * u[i];
-                    for (i64 jj = ptr[i]; jj < ptr[i + 1]; jj++) s += dat[jj] * inv * u[idx[jj]];
+                    i64 j0 = ptr[i], j1 = ptr[i + 1];
+                    for (i64 jj = j0; jj < j1; jj++) s += sdat[jj] * u[idx[jj]];
                     v[i] = s;
+                    yq[i] += p * s;
                 }
-                p *= t / (double)k;
-                for (i64 i = 0; i < n; i++) yq[i] += p * v[i];
                 double *tmp = u; u = v; v = tmp;
                 if (q == 0) prods++;
                 if ((double)k > t && p * (double)(k + 1) / ((double)(k + 1) - t) < UEXP_TAIL) break;
             }
         }
     }
-    free(dg);
+    if (ws == &local) uexp_ws_free(&local);
     return prods;
+}
+
+/* y = exp(A) x for nv vectors (columns of x and y, each n long, stored one after another);
+ * returns the number of products by P per vector */
+i64 tm_uexp(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
+            const double *x, double *y, i64 nv) {
+    return uexp_core(n, ptr, idx, dat, L, x, y, nv, NULL);
+}
+
+static void uexp_io_ws(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
+                       i64 nin, const i64 *in_idx, const double *v, i64 nout, const i64 *out_idx,
+                       double *out, uexp_ws_t *ws) {
+    if (n <= 0 || nout <= 0) return;
+    uexp_ws_t local;
+    if (!ws) { uexp_ws_init(&local); ws = &local; }
+    uexp_ws_ensure(ws, n, ptr[n]);
+    double *x = ws->x, *y = ws->y;
+    memset(x, 0, sizeof(double) * (size_t)n);
+    if (in_idx) {
+        for (i64 i = 0; i < nin; i++) x[in_idx[i]] = v[i];
+    } else {
+        memcpy(x, v, sizeof(double) * (size_t)nin);
+    }
+    uexp_core(n, ptr, idx, dat, L, x, y, 1, ws);
+    if (out_idx) {
+        for (i64 i = 0; i < nout; i++) out[i] = y[out_idx[i]];
+    } else {
+        memcpy(out, y, sizeof(double) * (size_t)nout);
+    }
+    if (ws == &local) uexp_ws_free(&local);
 }
 
 /* exp(A) applied to a vector given on some states and read on others: x = 0, x[in_idx] = v,
@@ -1783,12 +1913,7 @@ i64 tm_uexp(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const doub
 void tm_uexp_io(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
                 i64 nin, const i64 *in_idx, const double *v, i64 nout, const i64 *out_idx,
                 double *out) {
-    double *x = (double *)xcalloc((size_t)(2 * n), sizeof(double));
-    double *y = x + n;
-    for (i64 i = 0; i < nin; i++) x[in_idx[i]] = v[i];
-    tm_uexp(n, ptr, idx, dat, L, x, y, 1);
-    for (i64 i = 0; i < nout; i++) out[i] = y[out_idx[i]];
-    free(x);
+    uexp_io_ws(n, ptr, idx, dat, L, nin, in_idx, v, nout, out_idx, out, NULL);
 }
 
 /* K11 (TM-7) a whole hidden step (`_Runner._hidden`, no links): the closure of src (K2c), its
@@ -1902,9 +2027,37 @@ static int cmp_i64(const void *x, const void *y) {
     i64 a = *(const i64 *)x, b = *(const i64 *)y;
     return (a > b) - (a < b);
 }
-i64 tm_prune(const double *a, i64 n, double prune, double rtol, double atol, i64 *keep,
-             double *dropped) {
-    i64 *o = (i64 *)xmalloc(sizeof(i64) * (size_t)(2 * n + 1));
+
+typedef struct { i64 cap; i64 *o; } prune_ws_t;
+static void prune_ws_free(prune_ws_t *ws) { free(ws->o); ws->o = NULL; ws->cap = 0; }
+
+static i64 prune_core(const double *a, i64 n, double prune, double rtol, double atol, i64 *keep,
+                      double *dropped, prune_ws_t *ws) {
+    if (prune <= 0.0 || n <= 1) {
+        if (n <= 1) {
+            for (i64 i = 0; i < n; i++) keep[i] = i;
+            *dropped = 0.0;
+            return n;
+        }
+        i64 nk = 0; double dr = 0.0;
+        for (i64 i = 0; i < n; i++) {
+            if (a[i] > 0.0) keep[nk++] = i;
+            else dr += a[i];
+        }
+        *dropped = dr;
+        return nk;
+    }
+    i64 *o;
+    if (ws) {
+        if (n > ws->cap) {
+            i64 cn = n < 64 ? 64 : n + n / 2;
+            ws->o = (i64 *)realloc(ws->o, sizeof(i64) * (size_t)(2 * cn + 1));
+            ws->cap = cn;
+        }
+        o = ws->o;
+    } else {
+        o = (i64 *)xmalloc(sizeof(i64) * (size_t)(2 * n + 1));
+    }
     i64 *tmp = o + n;
     for (i64 i = 0; i < n; i++) o[i] = i;
     msort_w(o, tmp, n, a);
@@ -1933,6 +2086,1228 @@ i64 tm_prune(const double *a, i64 n, double prune, double rtol, double atol, i64
     i64 nk = n - nd;
     memcpy(keep, o + nd, sizeof(i64) * (size_t)nk);
     qsort(keep, (size_t)nk, sizeof(i64), cmp_i64);
-    free(o);
+    if (!ws) free(o);
     return nk;
+}
+
+i64 tm_prune(const double *a, i64 n, double prune, double rtol, double atol, i64 *keep,
+             double *dropped) {
+    return prune_core(a, n, prune, rtol, atol, keep, dropped, NULL);
+}
+
+/* ---------------------------------------------------------------------------------------- */
+/* K13 (FALC-E2) fused no-link exact chain (`_Runner.run` in C): filter(-1) + backward(-1)  */
+/* -> filter(+1) starting from pi*e0*msgL[k0] (skipping rerun(+1) for all root sizes) ->    */
+/* backward(+1) -> optional rerun(-1) (skipped when n_root == 1 or k0 == K - 1); hoists     */
+/* closure + CSR topology across knots within the same interval j; keeps live states as u64 */
+/* words in C with reusable uexp/prune workspaces across all K sites.                       */
+
+enum {
+    CH_OK = 0,
+    CH_LIMIT_LIVE = 1,
+    CH_LIMIT_STEPS = 2,
+    CH_ERR_CONTRADICTION = 3,
+    CH_ERR_IMPOSSIBLE = 4,
+    CH_ERR_ZERO_NORM = 5,
+    CH_ERR_NONFINITE = 6,
+    CH_ERR_RESTART_ZERO = 7
+};
+
+enum { OP_ID = 0, OP_UNIF = 1, OP_COO = 2, OP_RESTART = 3 };
+
+typedef struct {
+    int j;
+    i64 n, ne, na;
+    i64 *act;
+    u64 *S;
+    i64 *ptr, *idx;
+    i32 *edge_mi;
+    i32 *comp;
+    i32 n_comp;
+} hid_topo_t;
+
+static void hid_topo_free(hid_topo_t *t) {
+    if (!t) return;
+    free(t->act); free(t->S); free(t->ptr); free(t->idx); free(t->edge_mi); free(t->comp);
+    free(t);
+}
+
+typedef struct {
+    int kind;
+    i64 ns, nd;
+    /* OP_UNIF */
+    const hid_topo_t *topo;
+    double *dat, *L;
+    i64 *sidx, *kept;         /* kept == NULL means 0..topo->n - 1 */
+    /* OP_COO */
+    i64 ne;
+    i64 *er, *ec;
+    double *ed;
+    /* OP_RESTART */
+    double *pi;
+} ch_op_t;
+
+static void ch_op_free(ch_op_t *op) {
+    if (!op) return;
+    if (op->kind == OP_UNIF) {
+        free(op->dat); free(op->L); free(op->sidx); free(op->kept);
+    } else if (op->kind == OP_COO) {
+        free(op->er); free(op->ec); free(op->ed);
+    } else if (op->kind == OP_RESTART) {
+        free(op->pi);
+    }
+    memset(op, 0, sizeof(*op));
+}
+
+static void ch_op_fwd(const ch_op_t *op, const double *v, double *out, uexp_ws_t *uws) {
+    if (op->kind == OP_ID) {
+        memcpy(out, v, sizeof(double) * (size_t)op->nd);
+    } else if (op->kind == OP_UNIF) {
+        uexp_io_ws(op->topo->n, op->topo->ptr, op->topo->idx, op->dat, op->L,
+                   op->ns, op->sidx, v, op->nd, op->kept, out, uws);
+        for (i64 i = 0; i < op->nd; i++) if (out[i] < 0.0) out[i] = 0.0;
+    } else if (op->kind == OP_COO) {
+        memset(out, 0, sizeof(double) * (size_t)op->nd);
+        for (i64 i = 0; i < op->ne; i++) out[op->ec[i]] += op->ed[i] * v[op->er[i]];
+        for (i64 i = 0; i < op->nd; i++) if (out[i] < 0.0) out[i] = 0.0;
+    } else {
+        double s = 0.0;
+        for (i64 i = 0; i < op->ns; i++) s += v[i];
+        for (i64 i = 0; i < op->nd; i++) out[i] = s * op->pi[i];
+    }
+}
+
+static void ch_op_back(const ch_op_t *op, const double *v, double *out, uexp_ws_t *uws) {
+    if (op->kind == OP_ID) {
+        memcpy(out, v, sizeof(double) * (size_t)op->ns);
+    } else if (op->kind == OP_UNIF) {
+        uexp_io_ws(op->topo->n, op->topo->ptr, op->topo->idx, op->dat, op->L,
+                   op->nd, op->kept, v, op->ns, op->sidx, out, uws);
+    } else if (op->kind == OP_COO) {
+        memset(out, 0, sizeof(double) * (size_t)op->ns);
+        for (i64 i = 0; i < op->ne; i++) out[op->er[i]] += op->ed[i] * v[op->ec[i]];
+    } else {
+        double s = 0.0;
+        for (i64 i = 0; i < op->nd; i++) s += op->pi[i] * v[i];
+        for (i64 i = 0; i < op->ns; i++) out[i] = s;
+    }
+}
+
+static void ch_op_restrict(ch_op_t *op, const i64 *keep, i64 nk) {
+    if (op->kind == OP_ID) {
+        /* identity restricted to keep -> COO (keep[i] -> i, weight 1.0) */
+        op->kind = OP_COO;
+        op->ne = nk;
+        op->er = (i64 *)xmalloc(sizeof(i64) * (size_t)(nk + 1));
+        op->ec = (i64 *)xmalloc(sizeof(i64) * (size_t)(nk + 1));
+        op->ed = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+        for (i64 i = 0; i < nk; i++) { op->er[i] = keep[i]; op->ec[i] = i; op->ed[i] = 1.0; }
+        op->nd = nk;
+    } else if (op->kind == OP_UNIF) {
+        i64 *nk_arr = (i64 *)xmalloc(sizeof(i64) * (size_t)(nk + 1));
+        if (op->kept) {
+            for (i64 i = 0; i < nk; i++) nk_arr[i] = op->kept[keep[i]];
+            free(op->kept);
+        } else {
+            for (i64 i = 0; i < nk; i++) nk_arr[i] = keep[i];
+        }
+        op->kept = nk_arr;
+        op->nd = nk;
+    } else if (op->kind == OP_COO) {
+        i64 *newi = (i64 *)xmalloc(sizeof(i64) * (size_t)(op->nd + 1));
+        for (i64 i = 0; i < op->nd; i++) newi[i] = -1;
+        for (i64 i = 0; i < nk; i++) newi[keep[i]] = i;
+        i64 ne = 0;
+        for (i64 i = 0; i < op->ne; i++) {
+            i64 nc = newi[op->ec[i]];
+            if (nc < 0) continue;
+            op->er[ne] = op->er[i];
+            op->ec[ne] = nc;
+            op->ed[ne] = op->ed[i];
+            ne++;
+        }
+        op->ne = ne;
+        op->nd = nk;
+        free(newi);
+    } else {
+        double *npi = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+        for (i64 i = 0; i < nk; i++) npi[i] = op->pi[keep[i]];
+        free(op->pi);
+        op->pi = npi;
+        op->nd = nk;
+    }
+}
+
+typedef struct {
+    int status;
+    int W;
+    i64 K, n_root;
+    i64 steps, max_live, restarts, total_states;
+    double log_z, discarded;
+    i64 err_int0, err_int1;
+    double err_d0, err_d1;
+    i64 *n_live;              /* K */
+    u64 **live;               /* K arrays of n_live[k] * W */
+    double **post;            /* K arrays of n_live[k] */
+    double *msgL0, *msgR0;    /* n_root each */
+    i64 n_rpos, cap_rpos;
+    double *rpos;             /* 2 * n_rpos: (lo, hi) */
+} chain_res_t;
+
+void tm_chain_free(chain_res_t *R) {
+    if (!R) return;
+    if (R->live) { for (i64 k = 0; k < R->K; k++) free(R->live[k]); free(R->live); }
+    if (R->post) { for (i64 k = 0; k < R->K; k++) free(R->post[k]); free(R->post); }
+    free(R->n_live); free(R->msgL0); free(R->msgR0); free(R->rpos);
+    free(R);
+}
+
+static void ch_add_rpos(chain_res_t *R, double lo, double hi) {
+    if (R->n_rpos == R->cap_rpos) {
+        R->cap_rpos = R->cap_rpos ? 2 * R->cap_rpos : 8;
+        R->rpos = (double *)realloc(R->rpos, sizeof(double) * (size_t)(2 * R->cap_rpos));
+    }
+    R->rpos[2 * R->n_rpos] = lo;
+    R->rpos[2 * R->n_rpos + 1] = hi;
+    R->n_rpos++;
+}
+
+static void ch_compute_pi(const u64 *S, i64 n, int W, double exp_log_prior,
+                          int n_const, const i32 *const_bits, const double *const_tab,
+                          double *out) {
+    if (n_const == 0) {
+        for (i64 i = 0; i < n; i++) out[i] = exp_log_prior;
+        return;
+    }
+    for (i64 i = 0; i < n; i++) {
+        const u64 *s = S + i * W;
+        int code = 0;
+        for (int q = 0; q < n_const; q++) code |= getbit(s, const_bits[q]) << q;
+        out[i] = exp_log_prior * const_tab[code];
+    }
+}
+
+static void ch_apply_emit(i64 k, const u64 *S, i64 n, int W,
+                          const i32 *evid_ptr, const i32 *evid_b, const i32 *evid_o,
+                          const double *evid_pr, double *v) {
+    i32 e0 = evid_ptr[k], e1 = evid_ptr[k + 1];
+    if (e0 == e1) return;
+    for (i32 e = e0; e < e1; e++) {
+        int b = evid_b[e], o = evid_o[e];
+        double pr = evid_pr[e], q = 1.0 - pr;
+        if (o < 0) {
+            for (i64 i = 0; i < n; i++) v[i] *= getbit(S + i * W, b) ? pr : q;
+        } else {
+            for (i64 i = 0; i < n; i++) {
+                const u64 *s = S + i * W;
+                v[i] *= (getbit(s, b) ^ getbit(s, o)) ? pr : q;
+            }
+        }
+    }
+}
+
+/* build hid_topo_t + initial dat/L/sidx from closure of src */
+static hid_topo_t *ch_build_topo(const plan_t *p, int j, const u64 *src, i64 ns,
+                                 const int8_t *codes, const i64 *act, i64 na,
+                                 const i32 *ev_base, const i32 *ev_orient, const double *lens,
+                                 i64 budget, i64 cap, i64 *out_steps, int *out_status,
+                                 i64 *out_size, int *out_bad,
+                                 double **out_dat, double **out_L, i64 **out_sidx) {
+    int W = p->W;
+    i64 ci[3];
+    closure_t *c = tm_closure(p, src, ns, codes, act, na, budget, cap, ci);
+    *out_steps = ci[0]; *out_status = (int)ci[1]; *out_size = ci[2]; *out_bad = 0;
+    if (ci[1]) { tm_closure_free(c); return NULL; }
+    hset_t *h = &c->hs;
+    i64 n = c->nS;
+    hid_topo_t *T = (hid_topo_t *)xcalloc(1, sizeof(hid_topo_t));
+    T->j = j; T->n = n; T->na = na;
+    T->act = (i64 *)xmalloc(sizeof(i64) * (size_t)(na + 1));
+    memcpy(T->act, act, sizeof(i64) * (size_t)na);
+    i64 *ord = (i64 *)xmalloc(sizeof(i64) * (size_t)(n + 1));
+    i64 k = 0;
+    for (i64 i = 0; i < h->n; i++) if (h->tag[i] == 1) ord[k++] = i;
+    sort_states(ord, k, h->st, W);
+    i64 *rank = (i64 *)xmalloc(sizeof(i64) * (size_t)(h->n + 1));
+    for (i64 i = 0; i < h->n; i++) rank[i] = -1;
+    for (i64 r = 0; r < n; r++) rank[ord[r]] = r;
+    T->S = (u64 *)xmalloc(sizeof(u64) * (size_t)(n * W + 1));
+    for (i64 r = 0; r < n; r++) memcpy(T->S + r * W, h->st + ord[r] * W, sizeof(u64) * W);
+    double *L = (double *)xmalloc(sizeof(double) * (size_t)(n + 1));
+    T->ptr = (i64 *)xmalloc(sizeof(i64) * (size_t)(n + 1));
+    i64 cap_e = n * na + 1;
+    T->idx = (i64 *)xmalloc(sizeof(i64) * (size_t)cap_e);
+    T->edge_mi = (i32 *)xmalloc(sizeof(i32) * (size_t)cap_e);
+    double *dat = (double *)xmalloc(sizeof(double) * (size_t)cap_e);
+    u64 t[MAXW];
+    i64 ne = 0;
+    int bad = 0;
+    T->ptr[0] = 0;
+    for (i64 r = 0; r < n; r++) {
+        const u64 *s = T->S + r * W;
+        double tot = 0.0;
+        for (i64 q = 0; q < na; q++) {
+            int mi = map_index(ev_base, ev_orient, s, (int)act[q]);
+            double l = lens[mi];
+            if (!isfinite(l)) bad = 1;
+            tot += l;
+            const u64 *mk = p->ev + act[q] * W;
+            for (int w = 0; w < W; w++) t[w] = s[w] ^ mk[w];
+            i64 jj = hs_find(h, t, 0, 0, NULL);
+            if (jj < 0 || h->tag[jj] != 1) continue;
+            T->idx[ne] = rank[jj]; T->edge_mi[ne] = (i32)mi; dat[ne] = l; ne++;
+        }
+        L[r] = tot;
+        T->ptr[r + 1] = ne;
+    }
+    T->ne = ne;
+    /* connected components of the undirected CSR graph */
+    T->comp = (i32 *)xmalloc(sizeof(i32) * (size_t)(n + 1));
+    for (i64 r = 0; r < n; r++) T->comp[r] = -1;
+    i64 *qbuf = (i64 *)xmalloc(sizeof(i64) * (size_t)(n + 1));
+    i32 nc = 0;
+    for (i64 r = 0; r < n; r++) {
+        if (T->comp[r] >= 0) continue;
+        i64 qh = 0, qt = 0;
+        T->comp[r] = nc; qbuf[qt++] = r;
+        while (qh < qt) {
+            i64 u = qbuf[qh++];
+            for (i64 e = T->ptr[u]; e < T->ptr[u + 1]; e++) {
+                i64 v = T->idx[e];
+                if (T->comp[v] < 0) { T->comp[v] = nc; qbuf[qt++] = v; }
+            }
+        }
+        nc++;
+    }
+    T->n_comp = nc;
+    free(qbuf);
+    i64 *sidx = (i64 *)xmalloc(sizeof(i64) * (size_t)(ns + 1));
+    for (i64 i = 0; i < ns; i++) {
+        i64 jj = hs_find(h, src + i * W, 0, 0, NULL);
+        sidx[i] = jj < 0 ? -1 : rank[jj];
+    }
+    *out_bad = bad;
+    *out_dat = dat; *out_L = L; *out_sidx = sidx;
+    free(ord); free(rank);
+    tm_closure_free(c);
+    return T;
+}
+
+typedef struct {
+    const plan_t *p;
+    splan_t *splan;
+    i64 K, J, n_maps;
+    const i32 *itv;
+    const double *pos;
+    const int8_t *codes;
+    const int8_t *tr_kind;
+    const double *tr_lo, *tr_hi;
+    const double *cum;            /* n_maps * K */
+    const double *rates;          /* (J - 1) * n_maps */
+    const i32 *ev_base, *ev_orient;
+    const uint8_t *ev_free;
+    const i32 *evid_ptr, *evid_b, *evid_o;
+    const double *evid_pr;
+    int n_const;
+    const i32 *const_bits;
+    const double *const_tab;
+    double exp_log_prior;
+    i64 max_live, max_steps, start_steps, closure_cap;
+    double prune, tie_rtol, tie_atol;
+    int fail_on_contra;
+    /* mutable state */
+    chain_res_t *R;
+    uexp_ws_t uws;
+    prune_ws_t pws;
+    hid_topo_t **topos;
+    i64 n_topos, cap_topos;
+    i64 *act_buf;
+    double *lens_buf;
+    uint8_t *comp_hit;
+    i64 cap_comp_hit;
+} ch_ctx_t;
+
+static void ch_push_topo(ch_ctx_t *C, hid_topo_t *t) {
+    if (C->n_topos == C->cap_topos) {
+        C->cap_topos = C->cap_topos ? 2 * C->cap_topos : 16;
+        C->topos = (hid_topo_t **)realloc(C->topos, sizeof(hid_topo_t *) * (size_t)C->cap_topos);
+    }
+    C->topos[C->n_topos++] = t;
+}
+
+static i64 ch_active(const ch_ctx_t *C, const double *vals, i64 *out) {
+    int E = C->p->E;
+    i64 na = 0;
+    for (int e = 0; e < E; e++) {
+        if (!C->ev_free[e]) continue;
+        int b = C->ev_base[e], o = C->ev_orient[e];
+        if (vals[b] > 0.0 || (o >= 0 && vals[b ^ 1] > 0.0)) out[na++] = e;
+    }
+    return na;
+}
+
+static int ch_do_restart(ch_ctx_t *C, i64 ns, i64 jn, double lo, double hi,
+                         ch_op_t *op, u64 **out_P, i64 *out_np) {
+    if (C->fail_on_contra) {
+        C->R->status = CH_ERR_CONTRADICTION;
+        C->R->err_d0 = lo; C->R->err_d1 = hi;
+        return 0;
+    }
+    i64 bud = C->max_steps - C->R->steps;
+    i64 ms = C->start_steps < bud ? C->start_steps : bud;
+    if (ms < 1) ms = 1;
+    cursor_t *cur = tm_cursor_new(C->splan, C->codes + jn * C->p->P);
+    i64 info[2] = {0, 0};
+    i64 r = tm_query(cur, C->max_live, ms, info);
+    i64 k = r >= 0 ? r : -1 - r;
+    int W = C->p->W;
+    u64 *raw = k ? (u64 *)xmalloc(sizeof(u64) * (size_t)(k * W)) : NULL;
+    if (k) tm_fetch(cur, raw);
+    tm_cursor_free(cur);
+    C->R->steps += info[0];
+    if (C->R->steps > C->max_steps) {
+        free(raw);
+        C->R->status = CH_LIMIT_STEPS; C->R->err_int0 = 0;
+        return 0;
+    }
+    if (info[1] != 0) {
+        free(raw);
+        C->R->status = (info[1] == 1) ? CH_LIMIT_LIVE : CH_LIMIT_STEPS;
+        C->R->err_int0 = 3; /* restart */
+        return 0;
+    }
+    if (k == 0) {
+        free(raw);
+        C->R->status = CH_ERR_IMPOSSIBLE;
+        C->R->err_int0 = jn;
+        return 0;
+    }
+    u64 *U = (u64 *)xmalloc(sizeof(u64) * (size_t)(k * W));
+    i64 *first = (i64 *)xmalloc(sizeof(i64) * (size_t)k);
+    i64 *inv = (i64 *)xmalloc(sizeof(i64) * (size_t)k);
+    i64 nu = tm_unique(raw, k, W, U, first, inv);
+    free(raw); free(first); free(inv);
+    C->R->restarts++;
+    ch_add_rpos(C->R, lo, hi);
+    double *pi = (double *)xmalloc(sizeof(double) * (size_t)(nu + 1));
+    ch_compute_pi(U, nu, W, C->exp_log_prior, C->n_const, C->const_bits, C->const_tab, pi);
+    memset(op, 0, sizeof(*op));
+    op->kind = OP_RESTART; op->ns = ns; op->nd = nu; op->pi = pi;
+    *out_P = U; *out_np = nu;
+    return 1;
+}
+
+static int ch_filter_branch(ch_ctx_t *C, i64 k0, const double *a0, int dir,
+                            ch_op_t *ops, double **alphas) {
+    const plan_t *p = C->p;
+    int W = p->W;
+    chain_res_t *R = C->R;
+    i64 n0 = R->n_live[k0];
+    double s0 = 0.0;
+    for (i64 i = 0; i < n0; i++) s0 += a0[i];
+    if (!(s0 > 0.0)) { R->status = CH_ERR_ZERO_NORM; return 0; }
+    double *a = (double *)xmalloc(sizeof(double) * (size_t)(n0 + 1));
+    for (i64 i = 0; i < n0; i++) a[i] = a0[i] / s0;
+    alphas[k0] = a;
+    i64 k = k0;
+    hid_topo_t *cur_topo = NULL;
+    i64 *cur_sidx = NULL;
+    i64 cur_sidx_cap = 0;
+    int cur_sidx_valid = 0;
+    i64 *keep = NULL;
+    i64 keep_cap = 0;
+    while (k + dir >= 0 && k + dir < C->K) {
+        i64 kn = k + dir;
+        i64 lo_k = k < kn ? k : kn, hi_k = k < kn ? kn : k;
+        i64 ns = R->n_live[k];
+        const u64 *src = R->live[k];
+        ch_op_t op; memset(&op, 0, sizeof(op));
+        u64 *P = NULL;
+        i64 np = 0;
+        double *an = NULL;
+        int used_hoist_topo = 0;
+        if (C->itv[lo_k] == C->itv[hi_k]) {
+            /* hidden step inside interval j */
+            int j = C->itv[lo_k];
+            for (i64 m = 0; m < C->n_maps; m++) {
+                C->lens_buf[m] = C->cum[m * C->K + lo_k + 1] - C->cum[m * C->K + lo_k];
+            }
+            i64 na = ch_active(C, C->lens_buf, C->act_buf);
+            if (na == 0 || ns == 0) {
+                op.kind = OP_ID; op.ns = ns; op.nd = ns;
+                P = (u64 *)xmalloc(sizeof(u64) * (size_t)(ns * W + 1));
+                if (ns) memcpy(P, src, sizeof(u64) * (size_t)(ns * W));
+                np = ns;
+                an = (double *)xmalloc(sizeof(double) * (size_t)(ns + 1));
+                if (ns) memcpy(an, a, sizeof(double) * (size_t)ns);
+                /* keep cur_topo valid if it was valid */
+                used_hoist_topo = cur_sidx_valid;
+            } else {
+                /* check if we can reuse cur_topo (same interval, same active events,
+                   every connected component hit by src) */
+                int can_reuse = 0;
+                if (cur_topo && cur_topo->j == j && cur_sidx_valid && cur_topo->na == na &&
+                    memcmp(cur_topo->act, C->act_buf, sizeof(i64) * (size_t)na) == 0) {
+                    if (cur_topo->n_comp <= 1) {
+                        can_reuse = (ns > 0);
+                    } else {
+                        if (cur_topo->n_comp > C->cap_comp_hit) {
+                            C->cap_comp_hit = cur_topo->n_comp + 16;
+                            C->comp_hit = (uint8_t *)realloc(C->comp_hit, (size_t)C->cap_comp_hit);
+                        }
+                        memset(C->comp_hit, 0, (size_t)cur_topo->n_comp);
+                        i32 hits = 0;
+                        for (i64 i = 0; i < ns; i++) {
+                            i32 cc = cur_topo->comp[cur_sidx[i]];
+                            if (!C->comp_hit[cc]) { C->comp_hit[cc] = 1; hits++; }
+                        }
+                        can_reuse = (hits == cur_topo->n_comp);
+                    }
+                }
+                if (can_reuse) {
+                    i64 n = cur_topo->n, ne = cur_topo->ne;
+                    double *dat = (double *)xmalloc(sizeof(double) * (size_t)(ne + 1));
+                    double *L = (double *)xmalloc(sizeof(double) * (size_t)(n + 1));
+                    int bad = 0;
+                    for (i64 jj = 0; jj < ne; jj++) {
+                        double l = C->lens_buf[cur_topo->edge_mi[jj]];
+                        if (!isfinite(l)) bad = 1;
+                        dat[jj] = l;
+                    }
+                    for (i64 r = 0; r < n; r++) {
+                        const u64 *s = cur_topo->S + r * W;
+                        double tot = 0.0;
+                        for (i64 q = 0; q < na; q++) {
+                            double l = C->lens_buf[map_index(C->ev_base, C->ev_orient, s, (int)C->act_buf[q])];
+                            if (!isfinite(l)) bad = 1;
+                            tot += l;
+                        }
+                        L[r] = tot;
+                    }
+                    if (bad) {
+                        free(dat); free(L);
+                        R->status = CH_ERR_NONFINITE;
+                        R->err_d0 = C->pos[lo_k]; R->err_d1 = C->pos[lo_k + 1];
+                        free(cur_sidx); free(keep);
+                        return 0;
+                    }
+                    i64 *sidx = (i64 *)xmalloc(sizeof(i64) * (size_t)(ns + 1));
+                    memcpy(sidx, cur_sidx, sizeof(i64) * (size_t)ns);
+                    op.kind = OP_UNIF; op.ns = ns; op.nd = n;
+                    op.topo = cur_topo; op.dat = dat; op.L = L; op.sidx = sidx; op.kept = NULL;
+                    P = (u64 *)xmalloc(sizeof(u64) * (size_t)(n * W + 1));
+                    memcpy(P, cur_topo->S, sizeof(u64) * (size_t)(n * W));
+                    np = n;
+                    an = (double *)xmalloc(sizeof(double) * (size_t)(n + 1));
+                    ch_op_fwd(&op, a, an, &C->uws);
+                    used_hoist_topo = 1;
+                } else {
+                    i64 st = 0, sz = 0; int cstat = 0, bad = 0;
+                    double *dat = NULL, *L = NULL; i64 *sidx = NULL;
+                    hid_topo_t *T = ch_build_topo(p, j, src, ns, C->codes + (i64)j * p->P,
+                                                  C->act_buf, na, C->ev_base, C->ev_orient,
+                                                  C->lens_buf, C->max_steps - R->steps,
+                                                  C->closure_cap, &st, &cstat, &sz, &bad,
+                                                  &dat, &L, &sidx);
+                    if (cstat == 1) {
+                        R->status = CH_LIMIT_STEPS; R->err_int0 = 1;
+                        free(cur_sidx); free(keep); return 0;
+                    }
+                    if (cstat == 2) {
+                        R->status = CH_LIMIT_LIVE; R->err_int0 = 1; R->err_int1 = sz;
+                        free(cur_sidx); free(keep); return 0;
+                    }
+                    R->steps += st;
+                    if (R->steps > C->max_steps) {
+                        hid_topo_free(T); free(dat); free(L); free(sidx);
+                        R->status = CH_LIMIT_STEPS; R->err_int0 = 0;
+                        free(cur_sidx); free(keep); return 0;
+                    }
+                    if (bad) {
+                        hid_topo_free(T); free(dat); free(L); free(sidx);
+                        R->status = CH_ERR_NONFINITE;
+                        R->err_d0 = C->pos[lo_k]; R->err_d1 = C->pos[lo_k + 1];
+                        free(cur_sidx); free(keep); return 0;
+                    }
+                    ch_push_topo(C, T);
+                    cur_topo = T;
+                    op.kind = OP_UNIF; op.ns = ns; op.nd = T->n;
+                    op.topo = T; op.dat = dat; op.L = L; op.sidx = sidx; op.kept = NULL;
+                    P = (u64 *)xmalloc(sizeof(u64) * (size_t)(T->n * W + 1));
+                    memcpy(P, T->S, sizeof(u64) * (size_t)(T->n * W));
+                    np = T->n;
+                    an = (double *)xmalloc(sizeof(double) * (size_t)(T->n + 1));
+                    ch_op_fwd(&op, a, an, &C->uws);
+                    used_hoist_topo = 1;
+                }
+            }
+        } else {
+            /* breakpoint transition between intervals */
+            cur_topo = NULL; cur_sidx_valid = 0;
+            i64 j = (i64)C->itv[lo_k];
+            i64 jn = (i64)C->itv[kn];
+            if (C->tr_kind[j] == 2) { /* RESTART */
+                if (!ch_do_restart(C, ns, jn, C->tr_lo[j], C->tr_hi[j], &op, &P, &np)) {
+                    free(cur_sidx); free(keep); return 0;
+                }
+                an = (double *)xmalloc(sizeof(double) * (size_t)(np + 1));
+                ch_op_fwd(&op, a, an, &C->uws);
+            } else { /* POINT */
+                const double *rt = C->rates + j * C->n_maps;
+                i64 na = ch_active(C, rt, C->act_buf);
+                int jumped = 0;
+                if (na > 0 && ns > 0) {
+                    i64 jinfo[3] = {0, 0, 0};
+                    jump_t *J = tm_jump(p, src, ns, C->act_buf, na, C->ev_base, C->ev_orient, rt,
+                                        C->codes + jn * p->P, C->codes + (i64)C->itv[k] * p->P, jinfo);
+                    i64 nu = jinfo[0], nok = jinfo[1], ne = jinfo[2];
+                    R->steps += nu;
+                    if (R->steps > C->max_steps) {
+                        tm_jump_free(J);
+                        R->status = CH_LIMIT_STEPS; R->err_int0 = 0;
+                        free(cur_sidx); free(keep); return 0;
+                    }
+                    if (nok > 0) {
+                        P = (u64 *)xmalloc(sizeof(u64) * (size_t)(nok * W + 1));
+                        i64 *er = (i64 *)xmalloc(sizeof(i64) * (size_t)(ne + 1));
+                        i64 *ec = (i64 *)xmalloc(sizeof(i64) * (size_t)(ne + 1));
+                        double *ed = (double *)xmalloc(sizeof(double) * (size_t)(ne + 1));
+                        tm_jump_fetch(J, P, er, ec, ed);
+                        op.kind = OP_COO; op.ns = ns; op.nd = nok;
+                        op.ne = ne; op.er = er; op.ec = ec; op.ed = ed;
+                        np = nok;
+                        an = (double *)xmalloc(sizeof(double) * (size_t)(nok + 1));
+                        ch_op_fwd(&op, a, an, &C->uws);
+                        jumped = 1;
+                    }
+                    tm_jump_free(J);
+                }
+                if (!jumped) {
+                    if (!ch_do_restart(C, ns, jn, C->tr_lo[j], C->tr_hi[j], &op, &P, &np)) {
+                        free(cur_sidx); free(keep); return 0;
+                    }
+                    an = (double *)xmalloc(sizeof(double) * (size_t)(np + 1));
+                    ch_op_fwd(&op, a, an, &C->uws);
+                }
+            }
+        }
+        /* emit at kn */
+        ch_apply_emit(kn, P, np, W, C->evid_ptr, C->evid_b, C->evid_o, C->evid_pr, an);
+        double s = 0.0;
+        for (i64 i = 0; i < np; i++) s += an[i];
+        if (!(s > 0.0)) {
+            ch_op_free(&op); free(P); free(an);
+            cur_topo = NULL; cur_sidx_valid = 0; used_hoist_topo = 0;
+            if (!ch_do_restart(C, ns, (i64)C->itv[kn], C->pos[lo_k], C->pos[hi_k], &op, &P, &np)) {
+                free(cur_sidx); free(keep); return 0;
+            }
+            an = (double *)xmalloc(sizeof(double) * (size_t)(np + 1));
+            ch_op_fwd(&op, a, an, &C->uws);
+            ch_apply_emit(kn, P, np, W, C->evid_ptr, C->evid_b, C->evid_o, C->evid_pr, an);
+            s = 0.0;
+            for (i64 i = 0; i < np; i++) s += an[i];
+            if (!(s > 0.0)) {
+                ch_op_free(&op); free(P); free(an);
+                R->status = CH_ERR_RESTART_ZERO;
+                free(cur_sidx); free(keep); return 0;
+            }
+        }
+        for (i64 i = 0; i < np; i++) an[i] /= s;
+        if (np > keep_cap) {
+            keep_cap = np < 64 ? 64 : np + np / 2;
+            keep = (i64 *)realloc(keep, sizeof(i64) * (size_t)keep_cap);
+        }
+        double dropped = 0.0;
+        i64 nk = prune_core(an, np, C->prune, C->tie_rtol, C->tie_atol, keep, &dropped, &C->pws);
+        if (nk < np) {
+            ch_op_restrict(&op, keep, nk);
+            u64 *Pk = (u64 *)xmalloc(sizeof(u64) * (size_t)(nk * W + 1));
+            double *ak = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+            double sk = 0.0;
+            for (i64 i = 0; i < nk; i++) {
+                memcpy(Pk + i * W, P + keep[i] * W, sizeof(u64) * W);
+                ak[i] = an[keep[i]];
+                sk += ak[i];
+            }
+            for (i64 i = 0; i < nk; i++) ak[i] /= sk;
+            free(P); free(an);
+            P = Pk; an = ak; np = nk;
+            R->discarded += dropped;
+            if (used_hoist_topo && cur_topo) {
+                if (nk > cur_sidx_cap) {
+                    cur_sidx_cap = nk < 64 ? 64 : nk + nk / 2;
+                    cur_sidx = (i64 *)realloc(cur_sidx, sizeof(i64) * (size_t)cur_sidx_cap);
+                }
+                if (op.kind == OP_UNIF && op.kept) {
+                    memcpy(cur_sidx, op.kept, sizeof(i64) * (size_t)nk);
+                    cur_sidx_valid = 1;
+                } else {
+                    cur_sidx_valid = 0;
+                }
+            }
+        } else if (used_hoist_topo && cur_topo) {
+            if (op.kind == OP_UNIF) {
+                if (np > cur_sidx_cap) {
+                    cur_sidx_cap = np < 64 ? 64 : np + np / 2;
+                    cur_sidx = (i64 *)realloc(cur_sidx, sizeof(i64) * (size_t)cur_sidx_cap);
+                }
+                for (i64 i = 0; i < np; i++) cur_sidx[i] = i;
+                cur_sidx_valid = 1;
+            }
+            /* if op.kind == OP_ID and nk == np, cur_sidx remains unchanged */
+        }
+        if (np > C->max_live) {
+            ch_op_free(&op); free(P); free(an);
+            R->status = CH_LIMIT_LIVE; R->err_int0 = 2; R->err_int1 = np; R->err_d0 = (double)kn;
+            free(cur_sidx); free(keep); return 0;
+        }
+        if (np > R->max_live) R->max_live = np;
+        R->live[kn] = P;
+        R->n_live[kn] = np;
+        ops[k] = op;
+        alphas[kn] = an;
+        a = an;
+        k = kn;
+    }
+    free(cur_sidx); free(keep);
+    return 1;
+}
+
+static double ch_backward_branch(ch_ctx_t *C, i64 k0, int dir, const ch_op_t *ops, double **msgs) {
+    chain_res_t *R = C->R;
+    int W = C->p->W;
+    i64 kend = dir > 0 ? (C->K - 1) : 0;
+    i64 nend = R->n_live[kend];
+    msgs[kend] = (double *)xmalloc(sizeof(double) * (size_t)(nend + 1));
+    for (i64 i = 0; i < nend; i++) msgs[kend][i] = 1.0;
+    double logs = 0.0;
+    double *tmp = NULL;
+    i64 tmp_cap = 0;
+    for (i64 k = kend - dir; dir > 0 ? (k >= k0) : (k <= k0); k -= dir) {
+        i64 kn = k + dir;
+        i64 n_kn = R->n_live[kn], n_k = R->n_live[k];
+        if (n_kn > tmp_cap) {
+            tmp_cap = n_kn < 64 ? 64 : n_kn + n_kn / 2;
+            tmp = (double *)realloc(tmp, sizeof(double) * (size_t)tmp_cap);
+        }
+        memcpy(tmp, msgs[kn], sizeof(double) * (size_t)n_kn);
+        ch_apply_emit(kn, R->live[kn], n_kn, W, C->evid_ptr, C->evid_b, C->evid_o, C->evid_pr, tmp);
+        double *v = (double *)xmalloc(sizeof(double) * (size_t)(n_k + 1));
+        ch_op_back(&ops[k], tmp, v, &C->uws);
+        double s = 0.0;
+        for (i64 i = 0; i < n_k; i++) if (v[i] > s) s = v[i];
+        if (!(s > 0.0)) {
+            for (i64 i = 0; i < n_k; i++) v[i] = 1.0;
+            s = 1.0;
+        } else {
+            double inv = 1.0 / s;
+            for (i64 i = 0; i < n_k; i++) v[i] *= inv;
+        }
+        logs += log(s);
+        msgs[k] = v;
+    }
+    free(tmp);
+    return logs;
+}
+
+chain_res_t *tm_run_chain(
+    const plan_t *p, splan_t *splan,
+    i64 K, i64 J, i64 n_maps,
+    const i32 *itv, const double *pos,
+    const int8_t *codes, const int8_t *tr_kind, const double *tr_lo, const double *tr_hi,
+    const double *cum, const double *rates,
+    const i32 *ev_base, const i32 *ev_orient, const uint8_t *ev_free,
+    const i32 *evid_ptr, const i32 *evid_b, const i32 *evid_o, const double *evid_pr,
+    i64 n_const, const i32 *const_bits, const double *const_tab, double log_prior,
+    i64 k0, i64 n_root, const u64 *root_words,
+    i64 max_live, i64 max_steps, i64 start_steps, i64 closure_cap, i64 steps_so_far,
+    double prune, double tie_rtol, double tie_atol, int fail_on_contra)
+{
+    int W = p->W;
+    chain_res_t *R = (chain_res_t *)xcalloc(1, sizeof(chain_res_t));
+    R->status = CH_OK;
+    R->W = W; R->K = K; R->n_root = n_root;
+    R->steps = steps_so_far;
+    R->max_live = n_root;
+    R->n_live = (i64 *)xcalloc((size_t)(K + 1), sizeof(i64));
+    R->live = (u64 **)xcalloc((size_t)(K + 1), sizeof(u64 *));
+    R->post = (double **)xcalloc((size_t)(K + 1), sizeof(double *));
+
+    ch_ctx_t C;
+    memset(&C, 0, sizeof(C));
+    C.p = p; C.splan = splan; C.K = K; C.J = J; C.n_maps = n_maps;
+    C.itv = itv; C.pos = pos; C.codes = codes;
+    C.tr_kind = tr_kind; C.tr_lo = tr_lo; C.tr_hi = tr_hi;
+    C.cum = cum; C.rates = rates;
+    C.ev_base = ev_base; C.ev_orient = ev_orient; C.ev_free = ev_free;
+    C.evid_ptr = evid_ptr; C.evid_b = evid_b; C.evid_o = evid_o; C.evid_pr = evid_pr;
+    C.n_const = (int)n_const; C.const_bits = const_bits; C.const_tab = const_tab;
+    C.exp_log_prior = exp(log_prior);
+    C.max_live = max_live; C.max_steps = max_steps;
+    C.start_steps = start_steps; C.closure_cap = closure_cap;
+    C.prune = prune; C.tie_rtol = tie_rtol; C.tie_atol = tie_atol;
+    C.fail_on_contra = fail_on_contra;
+    C.R = R;
+    uexp_ws_init(&C.uws);
+    C.act_buf = (i64 *)xmalloc(sizeof(i64) * (size_t)(p->E + 1));
+    C.lens_buf = (double *)xmalloc(sizeof(double) * (size_t)(n_maps + 1));
+
+    R->live[k0] = (u64 *)xmalloc(sizeof(u64) * (size_t)(n_root * W + 1));
+    memcpy(R->live[k0], root_words, sizeof(u64) * (size_t)(n_root * W));
+    R->n_live[k0] = n_root;
+
+    double *pi = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    double *e0 = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    double *pie0 = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    ch_compute_pi(R->live[k0], n_root, W, C.exp_log_prior, C.n_const, const_bits, const_tab, pi);
+    for (i64 i = 0; i < n_root; i++) e0[i] = 1.0;
+    ch_apply_emit(k0, R->live[k0], n_root, W, evid_ptr, evid_b, evid_o, evid_pr, e0);
+    for (i64 i = 0; i < n_root; i++) pie0[i] = pi[i] * e0[i];
+
+    ch_op_t *opsL = (ch_op_t *)xcalloc((size_t)(K + 1), sizeof(ch_op_t));
+    ch_op_t *opsR = (ch_op_t *)xcalloc((size_t)(K + 1), sizeof(ch_op_t));
+    double **alphaL = (double **)xcalloc((size_t)(K + 1), sizeof(double *));
+    double **alphaR = (double **)xcalloc((size_t)(K + 1), sizeof(double *));
+    double **msgL = (double **)xcalloc((size_t)(K + 1), sizeof(double *));
+    double **msgR = (double **)xcalloc((size_t)(K + 1), sizeof(double *));
+
+    /* 1. Left branch: filter(-1) + backward(-1) first */
+    if (!ch_filter_branch(&C, k0, pie0, -1, opsL, alphaL)) goto cleanup;
+    double lsL = ch_backward_branch(&C, k0, -1, opsL, msgL);
+
+    /* 2. Right branch: filter(+1) starting from pi*e0*msgL[k0] (eliminates rerun(+1)!) */
+    double *a0R = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    for (i64 i = 0; i < n_root; i++) a0R[i] = pie0[i] * msgL[k0][i];
+    if (!ch_filter_branch(&C, k0, a0R, +1, opsR, alphaR)) { free(a0R); goto cleanup; }
+    free(a0R);
+    double lsR = ch_backward_branch(&C, k0, +1, opsR, msgR);
+
+    /* 3. Root normalizer and log_z */
+    double *w0 = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    double z0 = 0.0;
+    for (i64 i = 0; i < n_root; i++) {
+        w0[i] = pie0[i] * msgR[k0][i] * msgL[k0][i];
+        z0 += w0[i];
+    }
+    if (!(z0 > 0.0)) { free(w0); R->status = CH_ERR_ZERO_NORM; goto cleanup; }
+    R->log_z = log(z0) + lsR + lsL;
+    R->msgL0 = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    R->msgR0 = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    memcpy(R->msgL0, msgL[k0], sizeof(double) * (size_t)n_root);
+    memcpy(R->msgR0, msgR[k0], sizeof(double) * (size_t)n_root);
+
+    /* 4. Posteriors at root and right branch (no rerun(+1)!) */
+    R->post[k0] = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    for (i64 i = 0; i < n_root; i++) R->post[k0][i] = w0[i] / z0;
+    free(w0);
+    for (i64 k = k0 + 1; k < K; k++) {
+        i64 nk = R->n_live[k];
+        double *pk = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+        double gs = 0.0;
+        for (i64 i = 0; i < nk; i++) { pk[i] = alphaR[k][i] * msgR[k][i]; gs += pk[i]; }
+        if (gs > 0.0) { double inv = 1.0 / gs; for (i64 i = 0; i < nk; i++) pk[i] *= inv; }
+        R->post[k] = pk;
+    }
+
+    /* 5. Left branch posteriors: skip rerun(-1) when n_root == 1 or k0 == K - 1 */
+    int skip_rerun_L = (n_root == 1) || (k0 == K - 1);
+    if (!skip_rerun_L) {
+        int all_eq = 1;
+        double ref_m = -1.0;
+        for (i64 i = 0; i < n_root; i++) {
+            if (!(pie0[i] > 0.0)) continue;
+            if (ref_m < 0.0) ref_m = msgR[k0][i];
+            else if (msgR[k0][i] != ref_m) { all_eq = 0; break; }
+        }
+        if (all_eq) skip_rerun_L = 1;
+    }
+    if (skip_rerun_L) {
+        for (i64 k = 0; k < k0; k++) {
+            i64 nk = R->n_live[k];
+            double *pk = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+            double gs = 0.0;
+            for (i64 i = 0; i < nk; i++) { pk[i] = alphaL[k][i] * msgL[k][i]; gs += pk[i]; }
+            if (gs > 0.0) { double inv = 1.0 / gs; for (i64 i = 0; i < nk; i++) pk[i] *= inv; }
+            R->post[k] = pk;
+        }
+    } else {
+        double *a = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+        double sa = 0.0;
+        for (i64 i = 0; i < n_root; i++) { a[i] = pie0[i] * msgR[k0][i]; sa += a[i]; }
+        if (sa > 0.0) { double inv = 1.0 / sa; for (i64 i = 0; i < n_root; i++) a[i] *= inv; }
+        for (i64 k = k0; k > 0; k--) {
+            i64 kn = k - 1;
+            i64 nk = R->n_live[kn];
+            double *an = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+            ch_op_fwd(&opsL[k], a, an, &C.uws);
+            free(a);
+            ch_apply_emit(kn, R->live[kn], nk, W, evid_ptr, evid_b, evid_o, evid_pr, an);
+            double s = 0.0;
+            for (i64 i = 0; i < nk; i++) s += an[i];
+            if (s > 0.0) { double inv = 1.0 / s; for (i64 i = 0; i < nk; i++) an[i] *= inv; }
+            double *pk = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+            double gs = 0.0;
+            for (i64 i = 0; i < nk; i++) { pk[i] = an[i] * msgL[kn][i]; gs += pk[i]; }
+            if (gs > 0.0) { double inv = 1.0 / gs; for (i64 i = 0; i < nk; i++) pk[i] *= inv; }
+            R->post[kn] = pk;
+            a = an;
+        }
+        free(a);
+    }
+
+    i64 tot = 0;
+    for (i64 k = 0; k < K; k++) tot += R->n_live[k];
+    R->total_states = tot;
+
+cleanup:
+    for (i64 k = 0; k < K; k++) {
+        ch_op_free(&opsL[k]); ch_op_free(&opsR[k]);
+        free(alphaL[k]); free(alphaR[k]); free(msgL[k]); free(msgR[k]);
+    }
+    free(opsL); free(opsR); free(alphaL); free(alphaR); free(msgL); free(msgR);
+    free(pi); free(e0); free(pie0);
+    for (i64 i = 0; i < C.n_topos; i++) hid_topo_free(C.topos[i]);
+    free(C.topos);
+    uexp_ws_free(&C.uws); prune_ws_free(&C.pws);
+    free(C.act_buf); free(C.lens_buf); free(C.comp_hit);
+    return R;
+}
+
+void tm_chain_meta(const chain_res_t *R, i64 *iinfo, double *dinfo) {
+    iinfo[0] = R->status;
+    iinfo[1] = R->steps;
+    iinfo[2] = R->max_live;
+    iinfo[3] = R->restarts;
+    iinfo[4] = R->total_states;
+    iinfo[5] = R->err_int0;
+    iinfo[6] = R->err_int1;
+    iinfo[7] = R->n_rpos;
+    dinfo[0] = R->log_z;
+    dinfo[1] = R->discarded;
+    dinfo[2] = R->err_d0;
+    dinfo[3] = R->err_d1;
+}
+
+void tm_chain_fetch(const chain_res_t *R, i64 *site_off, u64 *all_words, double *all_post,
+                    double *msgL0, double *msgR0, double *rpos) {
+    i64 off = 0;
+    int W = R->W;
+    site_off[0] = 0;
+    for (i64 k = 0; k < R->K; k++) {
+        i64 nk = R->n_live[k];
+        if (nk) {
+            memcpy(all_words + off * W, R->live[k], sizeof(u64) * (size_t)(nk * W));
+            memcpy(all_post + off, R->post[k], sizeof(double) * (size_t)nk);
+        }
+        off += nk;
+        site_off[k + 1] = off;
+    }
+    if (R->msgL0 && msgL0) memcpy(msgL0, R->msgL0, sizeof(double) * (size_t)R->n_root);
+    if (R->msgR0 && msgR0) memcpy(msgR0, R->msgR0, sizeof(double) * (size_t)R->n_root);
+    if (R->n_rpos && rpos) memcpy(rpos, R->rpos, sizeof(double) * (size_t)(2 * R->n_rpos));
+}
+
+/* ---------------------------------------------------------------------------------------- */
+/* K14 (FALC-E2) direct label posteriors and integer canonical config extraction on u64     */
+/* live states                                                                              */
+
+void tm_label_post(const u64 *all_words, const double *all_post, const i64 *site_off, i64 K,
+                   int W, i64 n_lab, const i32 *bb, const i32 *ob, double *out) {
+    for (i64 k = 0; k < K; k++) {
+        i64 s0 = site_off[k], s1 = site_off[k + 1];
+        for (i64 q = 0; q < n_lab; q++) {
+            int b = bb[q], o = ob[q];
+            double acc = 0.0;
+            if (o < 0) {
+                for (i64 r = s0; r < s1; r++) {
+                    if (getbit(all_words + r * W, b)) acc += all_post[r];
+                }
+            } else {
+                for (i64 r = s0; r < s1; r++) {
+                    const u64 *s = all_words + r * W;
+                    if (getbit(s, b) ^ getbit(s, o)) acc += all_post[r];
+                }
+            }
+            out[q * K + k] = acc;
+        }
+    }
+}
+
+typedef struct {
+    i64 n_cfg, total_kept;
+    int S;
+    double dropped_mass;
+    i32 *cfg_ncls;
+    int16_t *cfg_slots;       /* n_cfg * S */
+    i64 *site_ptr;            /* K + 1 */
+    i64 *site_cid;            /* total_kept */
+    double *site_w;           /* total_kept */
+} cfg_ext_t;
+
+void tm_extract_configs_free(cfg_ext_t *E) {
+    if (!E) return;
+    free(E->cfg_ncls); free(E->cfg_slots);
+    free(E->site_ptr); free(E->site_cid); free(E->site_w);
+    free(E);
+}
+
+typedef struct { i64 cid; double w; } cw_pair_t;
+static int cmp_cw_pair(const void *x, const void *y) {
+    i64 a = ((const cw_pair_t *)x)->cid, b = ((const cw_pair_t *)y)->cid;
+    return (a > b) - (a < b);
+}
+
+/* Extract canonical integer configuration tables across all K sites directly from u64 live
+ * states (no links, p->G == 0).
+ * obs_kind[j]: 0 = unlabeled ('u'), 1 = labeled ('l'), 2 = side-coded ('s').
+ * Output cfg_slots row (length S = 2*no + 2*nt):
+ *   slots 2*j, 2*j+1: (obs_a[j], obs_b[j]) — for 'u', ordered obs_a <= obs_b; for 'l',
+ *                     hap 0 and hap 1; for 's', graph-maternal (label 2) and graph-paternal (3);
+ *   slots 2*no + 2*t, 2*no + 2*t + 1: (tgt_a[t], tgt_b[t]) ordered tgt_a <= tgt_b. */
+cfg_ext_t *tm_extract_configs(const plan_t *p, const u64 *all_words, const double *all_post,
+                              const i64 *site_off, i64 K, const int8_t *obs_kind,
+                              double min_weight, i64 *out_info, double *out_dropped) {
+    int no = p->no, nt = p->nt, W = p->W, S = 2 * no + 2 * nt;
+    cfg_ext_t *E = (cfg_ext_t *)xcalloc(1, sizeof(cfg_ext_t));
+    E->S = S;
+    E->site_ptr = (i64 *)xcalloc((size_t)(K + 1), sizeof(i64));
+
+    /* global hash table mapping canonical int16[S] row -> raw config id */
+    i64 tcap = 1024, nraw = 0, rcap = 256;
+    i64 *hslot = (i64 *)xmalloc(sizeof(i64) * (size_t)tcap);
+    memset(hslot, -1, sizeof(i64) * (size_t)tcap);
+    u64 *rhash = (u64 *)xmalloc(sizeof(u64) * (size_t)rcap);
+    int16_t *rslots = (int16_t *)xmalloc(sizeof(int16_t) * (size_t)(rcap * (S ? S : 1)));
+    i32 *rncls = (i32 *)xmalloc(sizeof(i32) * (size_t)rcap);
+    i64 *out_id = (i64 *)xmalloc(sizeof(i64) * (size_t)rcap); /* raw id -> kept output id or -1 */
+    double *acc_w = (double *)xcalloc((size_t)rcap, sizeof(double));
+    i32 *seen_stamp = (i32 *)xcalloc((size_t)rcap, sizeof(i32));
+
+    /* per-state scratch */
+    i32 *al = (i32 *)xmalloc(sizeof(i32) * (size_t)(2 * p->n + 1));
+    i32 *fids = (i32 *)xmalloc(sizeof(i32) * (size_t)(S + 1));
+    i32 *mcode = (i32 *)xmalloc(sizeof(i32) * (size_t)(S + 1));
+    for (int j = 0; j < no; j++) {
+        if (obs_kind[j] == 0) { mcode[2 * j] = 2 * j; mcode[2 * j + 1] = 2 * j; }
+        else { mcode[2 * j] = 2 * j; mcode[2 * j + 1] = 2 * j + 1; }
+    }
+    for (int t = 0; t < nt; t++) {
+        mcode[2 * no + 2 * t] = 2 * no + 2 * t;
+        mcode[2 * no + 2 * t + 1] = 2 * no + 2 * t;
+    }
+    i32 *fid_grp = (i32 *)xmalloc(sizeof(i32) * (size_t)(p->NF + 1));
+    for (int i = 0; i <= p->NF; i++) fid_grp[i] = -1;
+    i32 *g_mem = (i32 *)xmalloc(sizeof(i32) * (size_t)((S + 1) * (S + 1))); /* S <= small */
+    i32 *g_len = (i32 *)xmalloc(sizeof(i32) * (size_t)(S + 1));
+    i32 *g_ord = (i32 *)xmalloc(sizeof(i32) * (size_t)(S + 1));
+    i32 *g_rank = (i32 *)xmalloc(sizeof(i32) * (size_t)(S + 1));
+    i32 *s_grp = (i32 *)xmalloc(sizeof(i32) * (size_t)(S + 1));
+    int16_t *crow = (int16_t *)xmalloc(sizeof(int16_t) * (size_t)(S + 1));
+
+    i64 *prev_rcid = NULL;
+    i64 prev_n = -1, prev_cap = 0, prev_s0 = 0;
+    i64 *site_seen = NULL;
+    i64 seen_cap = 0;
+    cw_pair_t *kept_buf = NULL;
+    i64 kept_buf_cap = 0;
+
+    i64 tot_kept = 0, tot_cap = 256;
+    E->site_cid = (i64 *)xmalloc(sizeof(i64) * (size_t)tot_cap);
+    E->site_w = (double *)xmalloc(sizeof(double) * (size_t)tot_cap);
+    i64 n_out = 0, out_cap = 64;
+    E->cfg_ncls = (i32 *)xmalloc(sizeof(i32) * (size_t)out_cap);
+    E->cfg_slots = (int16_t *)xmalloc(sizeof(int16_t) * (size_t)(out_cap * (S ? S : 1)));
+    double dropped = 0.0;
+
+    for (i64 k = 0; k < K; k++) {
+        i64 s0 = site_off[k], s1 = site_off[k + 1], nk = s1 - s0;
+        int same_as_prev = (nk == prev_n) && (nk == 0 ||
+            memcmp(all_words + s0 * W, all_words + prev_s0 * W, sizeof(u64) * (size_t)(nk * W)) == 0);
+        if (!same_as_prev) {
+            if (nk > prev_cap) {
+                prev_cap = nk < 64 ? 64 : nk + nk / 2;
+                prev_rcid = (i64 *)realloc(prev_rcid, sizeof(i64) * (size_t)prev_cap);
+            }
+            for (i64 r = 0; r < nk; r++) {
+                const u64 *s = all_words + (s0 + r) * W;
+                alleles(p, s, NULL, al);
+                for (int j = 0; j < no; j++) {
+                    obs_id(p, s, al, j, fids + 2 * j);
+                    if (obs_kind[j] == 2) {
+                        /* side-coded: label 0 held paternal (3), label 1 held maternal (2) */
+                        i32 tmp = fids[2 * j]; fids[2 * j] = fids[2 * j + 1]; fids[2 * j + 1] = tmp;
+                    }
+                }
+                for (int t = 0; t < nt; t++) {
+                    int v = p->f[F_TARGETS][t];
+                    fids[2 * no + 2 * t] = al[2 * v];
+                    fids[2 * no + 2 * t + 1] = al[2 * v + 1];
+                }
+                /* group slots by founder id; since q increases, each group's mcode list is sorted */
+                int ng = 0;
+                for (int q = 0; q < S; q++) {
+                    int f = fids[q];
+                    int g = fid_grp[f];
+                    if (g < 0) {
+                        g = ng++;
+                        fid_grp[f] = g;
+                        g_len[g] = 0;
+                        g_ord[g] = g;
+                    }
+                    g_mem[g * S + g_len[g]++] = mcode[q];
+                    s_grp[q] = g;
+                }
+                for (int q = 0; q < S; q++) fid_grp[fids[q]] = -1;
+                /* insertion-sort groups lexicographically by their mcode tuples */
+                for (int a = 1; a < ng; a++) {
+                    int x = g_ord[a], b = a;
+                    while (b > 0 && tcmp(g_mem + g_ord[b - 1] * S, g_len[g_ord[b - 1]],
+                                         g_mem + x * S, g_len[x]) > 0) {
+                        g_ord[b] = g_ord[b - 1]; b--;
+                    }
+                    g_ord[b] = x;
+                }
+                for (int a = 0; a < ng; a++) g_rank[g_ord[a]] = a;
+                for (int j = 0; j < no; j++) {
+                    int c0 = g_rank[s_grp[2 * j]], c1 = g_rank[s_grp[2 * j + 1]];
+                    if (obs_kind[j] == 0 && c0 > c1) { int t = c0; c0 = c1; c1 = t; }
+                    crow[2 * j] = (int16_t)c0; crow[2 * j + 1] = (int16_t)c1;
+                }
+                for (int t = 0; t < nt; t++) {
+                    int c0 = g_rank[s_grp[2 * no + 2 * t]], c1 = g_rank[s_grp[2 * no + 2 * t + 1]];
+                    if (c0 > c1) { int u = c0; c0 = c1; c1 = u; }
+                    crow[2 * no + 2 * t] = (int16_t)c0; crow[2 * no + 2 * t + 1] = (int16_t)c1;
+                }
+                /* hash lookup / insert crow */
+                u64 hh = S ? hbytes((const uint8_t *)crow, (i64)S * 2) : 0x123456789ULL;
+                i64 mask = tcap - 1, q = (i64)(hh & (u64)mask);
+                i64 rid = -1;
+                for (;;) {
+                    i64 e = hslot[q];
+                    if (e < 0) break;
+                    if (rhash[e] == hh && (S == 0 || memcmp(rslots + e * S, crow, sizeof(int16_t) * (size_t)S) == 0)) {
+                        rid = e; break;
+                    }
+                    q = (q + 1) & mask;
+                }
+                if (rid < 0) {
+                    if (nraw == rcap) {
+                        i64 old_cap = rcap;
+                        rcap *= 2;
+                        rhash = (u64 *)realloc(rhash, sizeof(u64) * (size_t)rcap);
+                        rslots = (int16_t *)realloc(rslots, sizeof(int16_t) * (size_t)(rcap * (S ? S : 1)));
+                        rncls = (i32 *)realloc(rncls, sizeof(i32) * (size_t)rcap);
+                        out_id = (i64 *)realloc(out_id, sizeof(i64) * (size_t)rcap);
+                        acc_w = (double *)realloc(acc_w, sizeof(double) * (size_t)rcap);
+                        seen_stamp = (i32 *)realloc(seen_stamp, sizeof(i32) * (size_t)rcap);
+                        memset(acc_w + old_cap, 0, sizeof(double) * (size_t)(rcap - old_cap));
+                        memset(seen_stamp + old_cap, 0, sizeof(i32) * (size_t)(rcap - old_cap));
+                    }
+                    rid = nraw++;
+                    rhash[rid] = hh;
+                    if (S) memcpy(rslots + rid * S, crow, sizeof(int16_t) * (size_t)S);
+                    rncls[rid] = (i32)ng;
+                    out_id[rid] = -1;
+                    hslot[q] = rid;
+                    if (2 * nraw > tcap) {
+                        tcap <<= 1;
+                        free(hslot);
+                        hslot = (i64 *)xmalloc(sizeof(i64) * (size_t)tcap);
+                        memset(hslot, -1, sizeof(i64) * (size_t)tcap);
+                        i64 nm = tcap - 1;
+                        for (i64 x = 0; x < nraw; x++) {
+                            i64 p2 = (i64)(rhash[x] & (u64)nm);
+                            while (hslot[p2] >= 0) p2 = (p2 + 1) & nm;
+                            hslot[p2] = x;
+                        }
+                    }
+                }
+                prev_rcid[r] = rid;
+            }
+            prev_n = nk; prev_s0 = s0;
+        }
+        /* accumulate weights for site k */
+        i32 stamp = (i32)(k + 1);
+        i64 n_seen = 0;
+        for (i64 r = 0; r < nk; r++) {
+            i64 rid = prev_rcid[r];
+            if (seen_stamp[rid] != stamp) {
+                seen_stamp[rid] = stamp;
+                acc_w[rid] = 0.0;
+                if (n_seen == seen_cap) {
+                    seen_cap = seen_cap ? 2 * seen_cap : 64;
+                    site_seen = (i64 *)realloc(site_seen, sizeof(i64) * (size_t)seen_cap);
+                }
+                site_seen[n_seen++] = rid;
+            }
+            acc_w[rid] += all_post[s0 + r];
+        }
+        if (n_seen > kept_buf_cap) {
+            kept_buf_cap = n_seen < 64 ? 64 : n_seen * 2;
+            kept_buf = (cw_pair_t *)realloc(kept_buf, sizeof(cw_pair_t) * (size_t)kept_buf_cap);
+        }
+        i64 n_kept = 0;
+        double dr_k = 0.0;
+        for (i64 i = 0; i < n_seen; i++) {
+            i64 rid = site_seen[i];
+            double w = acc_w[rid];
+            if (w >= min_weight) {
+                i64 oid = out_id[rid];
+                if (oid < 0) {
+                    if (n_out == out_cap) {
+                        out_cap *= 2;
+                        E->cfg_ncls = (i32 *)realloc(E->cfg_ncls, sizeof(i32) * (size_t)out_cap);
+                        E->cfg_slots = (int16_t *)realloc(E->cfg_slots, sizeof(int16_t) * (size_t)(out_cap * (S ? S : 1)));
+                    }
+                    oid = n_out++;
+                    out_id[rid] = oid;
+                    E->cfg_ncls[oid] = rncls[rid];
+                    if (S) memcpy(E->cfg_slots + oid * S, rslots + rid * S, sizeof(int16_t) * (size_t)S);
+                }
+                kept_buf[n_kept].cid = oid;
+                kept_buf[n_kept].w = w;
+                n_kept++;
+            } else {
+                dr_k += w;
+            }
+        }
+        if (dr_k > dropped) dropped = dr_k;
+        if (n_kept > 1) qsort(kept_buf, (size_t)n_kept, sizeof(cw_pair_t), cmp_cw_pair);
+        if (tot_kept + n_kept > tot_cap) {
+            while (tot_kept + n_kept > tot_cap) tot_cap *= 2;
+            E->site_cid = (i64 *)realloc(E->site_cid, sizeof(i64) * (size_t)tot_cap);
+            E->site_w = (double *)realloc(E->site_w, sizeof(double) * (size_t)tot_cap);
+        }
+        for (i64 i = 0; i < n_kept; i++) {
+            E->site_cid[tot_kept] = kept_buf[i].cid;
+            E->site_w[tot_kept] = kept_buf[i].w;
+            tot_kept++;
+        }
+        E->site_ptr[k + 1] = tot_kept;
+    }
+    E->n_cfg = n_out;
+    E->total_kept = tot_kept;
+    E->dropped_mass = dropped;
+    out_info[0] = n_out;
+    out_info[1] = tot_kept;
+    *out_dropped = dropped;
+
+    free(hslot); free(rhash); free(rslots); free(rncls); free(out_id);
+    free(acc_w); free(seen_stamp); free(al); free(fids); free(mcode);
+    free(fid_grp); free(g_mem); free(g_len); free(g_ord); free(g_rank); free(s_grp);
+    free(crow); free(prev_rcid); free(site_seen); free(kept_buf);
+    return E;
+}
+
+void tm_extract_configs_fetch(const cfg_ext_t *E, i64 K, i32 *cfg_ncls, int16_t *cfg_slots,
+                              i64 *site_ptr, i64 *site_cid, double *site_w) {
+    if (E->n_cfg) {
+        memcpy(cfg_ncls, E->cfg_ncls, sizeof(i32) * (size_t)E->n_cfg);
+        if (E->S) memcpy(cfg_slots, E->cfg_slots, sizeof(int16_t) * (size_t)(E->n_cfg * E->S));
+    }
+    memcpy(site_ptr, E->site_ptr, sizeof(i64) * (size_t)(K + 1));
+    if (E->total_kept) {
+        memcpy(site_cid, E->site_cid, sizeof(i64) * (size_t)E->total_kept);
+        memcpy(site_w, E->site_w, sizeof(double) * (size_t)E->total_kept);
+    }
 }

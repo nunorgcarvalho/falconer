@@ -2215,14 +2215,20 @@ class Layer3:
         def col(X):
             rest = 1.0 - np.bincount(r, weights=X[r, c], minlength=m)
             return np.r_[X[r, c], np.maximum(rest, 0.0)]
-        rr = np.r_[r, np.arange(m)]
-        ty = np.r_[np.array(res.codes, dtype=object)[c], np.full(m, S.OTHER, dtype=object)]
-        order = np.lexsort((np.r_[c, np.full(m, len(res.codes))], rr))
+        rr = np.r_[r, np.arange(m, dtype=np.int64)]
+        c_all = np.r_[c.astype(np.int64), np.full(m, len(res.codes), dtype=np.int64)]
+        order = np.lexsort((c_all, rr))
+        rr_o = rr[order]
+        c_o = c_all[order]
+        del rr, c_all
+        codes_arr = np.array(list(res.codes) + [S.OTHER], dtype=str)
         d = res.data
-        t = {'id1': d.id1[rr][order], 'id2': d.id2[rr][order], 'type': ty[order].astype(str),
-             'orientation': np.full(order.size, ''), 'p': np.clip(col(P)[order], 0, 1),
+        t = {'id1': d.id1[rr_o], 'id2': d.id2[rr_o], 'type': codes_arr[c_o],
+             'orientation': np.full(order.size, '', dtype='<U1'),
+             'p': np.clip(col(P)[order], 0, 1),
              'p_layer3': np.clip(col(P3)[order], 0, 1),
              'p_pairwise': np.clip(col(P1)[order], 0, 1)}
+        del P, rr_o, c_o, order
         return S.validate_table('pairs', t)
 
     def summary(self):

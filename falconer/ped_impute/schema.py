@@ -82,15 +82,19 @@ def sex_names_to_int8(names):
     return out
 
 
+_SEX_LUT = np.array(['female', 'male', 'unknown'])
+
+
 def sex_int8_to_names(codes):
     """0 -> 'female', 1 -> 'male', -1 -> 'unknown' (a str array)."""
     codes = np.asarray(codes)
+    if codes.dtype.kind in 'iu':
+        if codes.size and (int(codes.min()) < -1 or int(codes.max()) > 1):
+            raise SchemaError('sex codes must be 0 (female), 1 (male) or -1 (unknown)')
+        return _SEX_LUT[codes]
     if not np.isin(codes, (SEX_FEMALE, SEX_MALE, SEX_UNKNOWN)).all():
         raise SchemaError('sex codes must be 0 (female), 1 (male) or -1 (unknown)')
-    out = np.full(codes.shape, 'unknown', dtype=object)
-    out[codes == SEX_FEMALE] = 'female'
-    out[codes == SEX_MALE] = 'male'
-    return out.astype(str)
+    return _SEX_LUT[codes.astype(np.int8)]
 
 
 def _as_float_codes(codes):
@@ -418,7 +422,8 @@ def _check_content(name, t, strict_ids):
         if 'birth_year_sd' in t and np.nanmin(t['birth_year_sd'], initial=0) < 0:
             raise SchemaError('individuals.birth_year_sd: negative')
     if name in ('pair_summary', 'pairs', 'segments'):
-        check_ids(np.concatenate([t['id1'], t['id2']]), name, strict_ids)
+        check_ids(t['id1'], name, strict_ids)
+        check_ids(t['id2'], name, strict_ids)
         if (t['id1'] >= t['id2']).any():
             raise SchemaError('%s: pairs must be canonical (id1 < id2 as strings)' % name)
     if name == 'pair_summary':
@@ -452,14 +457,16 @@ def _check_content(name, t, strict_ids):
         if np.isnan(p).any() or (p < 0).any() or (p > 1).any():
             raise SchemaError('side_evidence.p_maternal: must be in [0, 1], no NaN')
     if name == 'mates':
-        check_ids(np.concatenate([t['id1'], t['id2']]), name, strict_ids)
+        check_ids(t['id1'], name, strict_ids)
+        check_ids(t['id2'], name, strict_ids)
         if (t['id1'] >= t['id2']).any():
             raise SchemaError('mates: pairs must be canonical (id1 < id2 as strings)')
         p = t['p_mate']
         if np.isnan(p).any() or (p <= 0).any() or (p > 1).any():
             raise SchemaError('mates.p_mate: must be in (0, 1], no NaN')
     if name == 'known_links':
-        check_ids(np.concatenate([t['child'], t['parent']]), name, strict_ids)
+        check_ids(t['child'], name, strict_ids)
+        check_ids(t['parent'], name, strict_ids)
         if (t['child'] == t['parent']).any():
             raise SchemaError('known_links: a person is their own parent')
         if 'p' in t and (np.nanmin(t['p'], initial=1) <= 0 or np.nanmax(t['p'], initial=0) > 1):
@@ -517,17 +524,26 @@ def _check_pedigrees(t):
     mo = t['mother']
     n = blk.size
     if n:
-        order = np.lexsort((ped, blk))
-        sb = blk[order]
-        sp = ped[order]
+        sorted_ok = (n == 1) or bool(
+            ((blk[1:] > blk[:-1]) | ((blk[1:] == blk[:-1]) & (ped[1:] >= ped[:-1]))).all()
+        )
+        if sorted_ok:
+            sb, sp = blk, ped
+            si = iid.tolist()
+            sf = fa.tolist()
+            sm = mo.tolist()
+        else:
+            order = np.lexsort((ped, blk))
+            sb = blk[order]
+            sp = ped[order]
+            si = iid[order].tolist()
+            sf = fa[order].tolist()
+            sm = mo[order].tolist()
         starts = np.empty(n, dtype=np.bool_)
         starts[0] = True
         if n > 1:
             starts[1:] = (sb[1:] != sb[:-1]) | (sp[1:] != sp[:-1])
         cuts = np.flatnonzero(starts)
-        si = iid[order].tolist()
-        sf = fa[order].tolist()
-        sm = mo[order].tolist()
         sbl = sb[cuts].tolist()
         spl = sp[cuts].tolist()
         ends = cuts[1:].tolist() + [n]
@@ -580,15 +596,28 @@ def validate_table(name, table, *, extra='keep', strict_ids=False):
         n_rows = len(out[spec.key[0]])
         if n_rows > 1:
             cols = [out[k] for k in spec.key]
-            order = np.argsort(cols[0]) if len(cols) == 1 else np.lexsort(tuple(reversed(cols)))
-            dup = np.ones(n_rows - 1, dtype=np.bool_)
-            for c in cols:
-                sc = c[order]
-                dup &= (sc[1:] == sc[:-1])
-                if not dup.any():
-                    break
-            if dup.any():
-                raise SchemaError('%s: duplicate rows for key %s' % (name, spec.key))
+            if len(cols) == 1:
+                c0 = cols[0]
+                strictly_sorted = bool((c0[1:] > c0[:-1]).all())
+            else:
+                gt = np.zeros(n_rows - 1, dtype=np.bool_)
+                eq = np.ones(n_rows - 1, dtype=np.bool_)
+                for c in cols:
+                    gt |= eq & (c[1:] > c[:-1])
+                    eq &= (c[1:] == c[:-1])
+                    if not eq.any():
+                        break
+                strictly_sorted = bool(gt.all())
+            if not strictly_sorted:
+                order = np.argsort(cols[0]) if len(cols) == 1 else np.lexsort(tuple(reversed(cols)))
+                dup = np.ones(n_rows - 1, dtype=np.bool_)
+                for c in cols:
+                    sc = c[order]
+                    dup &= (sc[1:] == sc[:-1])
+                    if not dup.any():
+                        break
+                if dup.any():
+                    raise SchemaError('%s: duplicate rows for key %s' % (name, spec.key))
     return out
 
 

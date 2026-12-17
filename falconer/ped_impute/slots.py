@@ -204,6 +204,13 @@ def _bind_slots_lib(lib):
     ]
     lib.ped_child_affected_rels.restype = c_i32
 
+    lib.ped_henderson_dense.argtypes = [
+        c_i32, c_vp, c_vp,
+        c_i32, c_vp, c_i32,
+        c_vp,
+    ]
+    lib.ped_henderson_dense.restype = c_i32
+
 
 def _addr(a):
     """Raw integer data pointer for a contiguous NumPy array (None stays None)."""
@@ -525,8 +532,7 @@ def path_index(path):
     return k
 
 
-def slot_path(k):
-    """The path ('' or 'M'/'F' letters, read outward) of heap index k."""
+def _slot_path_compute(k):
     k = int(k)
     out = []
     while k > 0:
@@ -534,6 +540,17 @@ def slot_path(k):
         out.append('M' if k == 2 * p + 1 else 'F')
         k = p
     return ''.join(reversed(out))
+
+
+_SLOT_PATHS = tuple(_slot_path_compute(k) for k in range(128))
+
+
+def slot_path(k):
+    """The path ('' or 'M'/'F' letters, read outward) of heap index k."""
+    ki = int(k)
+    if 0 <= ki < 128:
+        return _SLOT_PATHS[ki]
+    return _slot_path_compute(ki)
 
 
 class _Layout:
@@ -629,7 +646,30 @@ def _as_parents(mother, father):
 
 def _closure(m, f, nodes):
     """Sorted nodes and all their ancestors."""
-    seen = np.zeros(m.size, dtype=bool)
+    n = m.size
+    if n <= 1024:
+        ml, fl = m.tolist(), f.tolist()
+        seen = [False] * n
+        stack = []
+        for x in np.asarray(nodes, dtype=np.int64).ravel().tolist():
+            if not seen[x]:
+                seen[x] = True
+                stack.append(x)
+        i = 0
+        while i < len(stack):
+            u = stack[i]
+            i += 1
+            mu = ml[u]
+            if mu >= 0 and not seen[mu]:
+                seen[mu] = True
+                stack.append(mu)
+            fu = fl[u]
+            if fu >= 0 and not seen[fu]:
+                seen[fu] = True
+                stack.append(fu)
+        stack.sort()
+        return np.array(stack, dtype=np.int64)
+    seen = np.zeros(n, dtype=bool)
     front = np.unique(np.asarray(nodes, dtype=np.int64))
     while front.size:
         seen[front] = True
@@ -637,6 +677,31 @@ def _closure(m, f, nodes):
         par = par[par >= 0]
         front = np.unique(par[~seen[par]])
     return np.flatnonzero(seen)
+
+
+def _henderson_dense_fast(m, f, Q):
+    """Exact dense (k, k) kinship matrix among query nodes `Q` via C kernel (falling back
+    to Python `_Henderson` when `FSG_NO_KERNEL=1` or closure exceeds `_DENSE_MAX`)."""
+    Q = np.asarray(Q, dtype=np.int64).ravel()
+    k = Q.size
+    if k == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    lib = _slots_lib()
+    if lib is not None:
+        m32 = np.ascontiguousarray(m, dtype=np.int32)
+        f32 = np.ascontiguousarray(f, dtype=np.int32)
+        q32 = np.ascontiguousarray(Q, dtype=np.int32)
+        phi = np.empty((k, k), dtype=np.float64)
+        rc = lib.ped_henderson_dense(
+            int(m32.size), m32.ctypes.data, f32.ctypes.data,
+            int(k), q32.ctypes.data, _DENSE_MAX,
+            phi.ctypes.data,
+        )
+        if rc == 0:
+            return phi
+        if rc == -1:
+            raise ValueError('the pedigree has a cycle (someone is their own ancestor)')
+    return _Henderson(m, f, Q).dense_matrix(Q)
 
 
 class _Henderson:
@@ -1443,11 +1508,18 @@ class Partition:
         """The couples of the quotient (list of `Couple`), in order of their first child."""
         q = self.quotient()
         nc = q.n_classes
-        kids = np.flatnonzero(q.mother >= 0)
-        keys = q.mother[kids].astype(np.int64) * nc + q.father[kids]
+        mo = q.mother.tolist()
+        fa = q.father.tolist()
         order = {}
-        for c, k in zip(kids.tolist(), keys.tolist()):
-            order.setdefault(k, []).append(c)
+        for c in range(nc):
+            mc = mo[c]
+            if mc >= 0:
+                key = mc * nc + fa[c]
+                lst = order.get(key)
+                if lst is None:
+                    order[key] = [c]
+                else:
+                    lst.append(c)
         uf = list(range(nc))
 
         def fnd(x):
@@ -1459,16 +1531,69 @@ class Partition:
         for k in order:
             a, b = fnd(k // nc), fnd(k % nc)
             if a != b:
-                uf[max(a, b)] = min(a, b)
+                if a < b:
+                    uf[b] = a
+                else:
+                    uf[a] = b
+        qrow = q.row.tolist()
+        qpin = q.pinned.tolist()
+        sex = self.sex.tolist()
         orient = {}
         for k in order:
-            g = fnd(k // nc)
-            for member in (k // nc, k % nc):
-                r = q.row[member]
-                if q.pinned[member] or (r >= 0 and self.sex[r] >= 0):
+            m_, f_ = divmod(k, nc)
+            g = fnd(m_)
+            if not orient.get(g):
+                if qpin[m_] or (qrow[m_] >= 0 and sex[qrow[m_]] >= 0) or \
+                   qpin[f_] or (qrow[f_] >= 0 and sex[qrow[f_]] >= 0):
                     orient[g] = True
         return [Couple(k // nc, k % nc, tuple(ch), fnd(k // nc), orient.get(fnd(k // nc), False))
                 for k, ch in order.items()]
+
+    def _couples_oriented(self, cm, cf):
+        """Boolean array of orientation flags for couple pairs `(cm[i], cf[i])`, exact match to
+        `{(c.mother, c.father): c.oriented for c in self.couples()}` without building `Couple`
+        records."""
+        q = self.quotient()
+        nc = q.n_classes
+        mo = q.mother.tolist()
+        fa = q.father.tolist()
+        uf = list(range(nc))
+
+        def fnd(x):
+            while uf[x] != x:
+                uf[x] = uf[uf[x]]
+                x = uf[x]
+            return x
+
+        has_par = []
+        for c in range(nc):
+            mc = mo[c]
+            if mc >= 0:
+                fc = fa[c]
+                has_par.append((mc, fc))
+                a, b = fnd(mc), fnd(fc)
+                if a != b:
+                    if a < b:
+                        uf[b] = a
+                    else:
+                        uf[a] = b
+        qrow = q.row.tolist()
+        qpin = q.pinned.tolist()
+        sex = self.sex.tolist()
+        orient = [False] * nc
+        seen_c = set()
+        for mc, fc in has_par:
+            key = mc * nc + fc
+            if key in seen_c:
+                continue
+            seen_c.add(key)
+            g = fnd(mc)
+            if not orient[g]:
+                if qpin[mc] or (qrow[mc] >= 0 and sex[qrow[mc]] >= 0) or \
+                   qpin[fc] or (qrow[fc] >= 0 and sex[qrow[fc]] >= 0):
+                    orient[g] = True
+        return np.array([orient[fnd(a)] if (a * nc + b) in seen_c else False
+                         for a, b in zip(cm.tolist(), cf.tolist())], dtype=bool)
 
     def _image(self, flip):
         """Slot labels (classes of this partition) of the mirror image that swaps the parents
@@ -2112,28 +2237,51 @@ class Partition:
                             (self.slot(i, 'FF'), self.slot(j, y + 'F'))])
         return out
 
+    def _names_subset(self, iids=None, subset=None):
+        """Class names for all classes (`subset=None`) or for class indices `subset`."""
+        q, L = self.quotient(), self._L
+        n = self.n
+        if iids is None:
+            iids_l = [str(i) for i in range(n)]
+        else:
+            iids_arr = np.asarray(iids)
+            if iids_arr.shape != (n,):
+                raise ValueError('iids must have one entry per sampled person')
+            iids_l = iids_arr.astype(str).tolist()
+        if n <= 64:
+            order_l = sorted(range(n), key=iids_l.__getitem__)
+            rank = np.empty(n, dtype=np.int64)
+            for r, p in enumerate(order_l):
+                rank[p] = r
+        else:
+            iids_a = np.array(iids_l, dtype=str)
+            order_a = np.argsort(iids_a, kind='stable')
+            rank = np.empty(n, dtype=np.int64)
+            rank[order_a] = np.arange(n)
+            order_l = order_a.tolist()
+        S = self.S
+        score = rank[L.person] * S + L.k
+        best = np.full(q.n_classes, np.iinfo(np.int64).max, dtype=np.int64)
+        np.minimum.at(best, q.cls, score)
+        best_l = best.tolist()
+        qrow = q.row.tolist()
+        pref = _schema.LATENT_PREFIX
+        indices = range(q.n_classes) if subset is None else subset
+        out = []
+        for c in indices:
+            rc = qrow[c]
+            if rc >= 0:
+                out.append(iids_l[rc])
+            else:
+                r, k = divmod(best_l[c], S)
+                out.append('%s%s.%s' % (pref, iids_l[order_l[r]],
+                                        _SLOT_PATHS[k] if k < 128 else _slot_path_compute(k)))
+        return out
+
     def names(self, iids=None):
         """Name of every class: the sampled person's id, or '~<iid>.<path>' from the slot of
         the lowest-sorting person in the class (shortest path, then M before F)."""
-        q, L = self.quotient(), self._L
-        iids = (np.arange(self.n).astype(str) if iids is None
-                else np.asarray(iids).astype(str))
-        if iids.shape != (self.n,):
-            raise ValueError('iids must have one entry per sampled person')
-        rank = np.empty(self.n, dtype=np.int64)
-        rank[np.argsort(iids, kind='stable')] = np.arange(self.n)
-        score = rank[L.person] * self.S + L.k
-        best = np.full(q.n_classes, np.iinfo(np.int64).max, dtype=np.int64)
-        np.minimum.at(best, q.cls, score)
-        out = []
-        order = np.argsort(rank)
-        for c in range(q.n_classes):
-            if q.row[c] >= 0:
-                out.append(str(iids[q.row[c]]))
-            else:
-                r, k = divmod(int(best[c]), self.S)
-                out.append('%s%s.%s' % (_schema.LATENT_PREFIX, iids[order[r]], slot_path(k)))
-        return np.array(out, dtype=str)
+        return np.array(self._names_subset(iids), dtype=str)
 
     def pedigree_table(self, iids=None, *, block=0, pedigree=0, latent='used', validate=True):
         """This hypothesis as rows of the schema table 'pedigrees'.  latent='used' lists the
@@ -2141,32 +2289,48 @@ class Partition:
         more children (where lines of descent branch: the people the hypothesis says something
         about); 'all' lists every class.  A parent that is not listed is written ''."""
         q = self.quotient()
-        names = self.names(iids)
+        nc = q.n_classes
+        mo = q.mother.tolist()
+        fa = q.father.tolist()
+        qrow = q.row.tolist()
         if latent == 'used':
-            kids = np.zeros(q.n_classes, dtype=np.int64)
-            for par in (q.mother, q.father):
-                np.add.at(kids, par[par >= 0], 1)
-            below = kids > 1                        # at or below a branching person
-            for c in np.argsort(q.level, kind='stable'):
-                for par in (q.mother[c], q.father[c]):
-                    if par >= 0 and below[par]:
-                        below[c] = True
-            keep = below | (q.row >= 0)
-            for par in (q.mother[q.node_of_row], q.father[q.node_of_row]):
-                keep[par[par >= 0]] = True
+            kids = [0] * nc
+            for c in range(nc):
+                mc = mo[c]
+                if mc >= 0:
+                    kids[mc] += 1
+                    kids[fa[c]] += 1
+            below = [k > 1 for k in kids]
+            lev = q.level.tolist()
+            for c in sorted(range(nc), key=lev.__getitem__):
+                mc = mo[c]
+                if mc >= 0 and (below[mc] or below[fa[c]]):
+                    below[c] = True
+            keep = [below[c] or (qrow[c] >= 0) for c in range(nc)]
+            for r in q.node_of_row.tolist():
+                mc = mo[r]
+                if mc >= 0:
+                    keep[mc] = True
+                    keep[fa[r]] = True
+            idx_l = [c for c in range(nc) if keep[c]]
         elif latent == 'all':
-            keep = np.ones(q.n_classes, dtype=bool)
+            keep = [True] * nc
+            idx_l = list(range(nc))
         else:
             raise ValueError("latent must be 'used' or 'all'")
-        idx = np.flatnonzero(keep)
-
-        def parent_name(p):
-            return np.where((p >= 0) & keep[np.maximum(p, 0)], names[np.maximum(p, 0)], '')
-
+        kept_names = self._names_subset(iids, subset=idx_l)
+        name_of = {}
+        for c, nm in zip(idx_l, kept_names):
+            name_of[c] = nm
+        fa_names = [name_of[fa[c]] if (fa[c] >= 0 and keep[fa[c]]) else '' for c in idx_l]
+        mo_names = [name_of[mo[c]] if (mo[c] >= 0 and keep[mo[c]]) else '' for c in idx_l]
+        idx = np.array(idx_l, dtype=np.int64)
         sexnames = _schema.sex_int8_to_names(q.sex[idx])
         t = {'block': np.full(idx.size, block, dtype=np.int64),
              'pedigree': np.full(idx.size, pedigree, dtype=np.int64),
-             'iid': names[idx], 'father': parent_name(q.father[idx]),
-             'mother': parent_name(q.mother[idx]), 'sex': sexnames,
+             'iid': np.array(kept_names, dtype=str),
+             'father': np.array(fa_names, dtype=str),
+             'mother': np.array(mo_names, dtype=str),
+             'sex': sexnames,
              'sampled': q.row[idx] >= 0}
         return _schema.validate_table('pedigrees', t) if validate else t

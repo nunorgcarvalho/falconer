@@ -1611,4 +1611,201 @@ int32_t ped_child_affected_rels(
     return npairs;
 }
 
+/* ---- exact dense Henderson kinship matrix for small/medium ancestral closures -------------- */
+
+/*
+ * Compute the exact (k x k) kinship matrix Phi among query nodes Q[0..k-1] on an acyclic
+ * pedigree (mother[0..N-1], father[0..N-1], -1 for unknown) via Henderson's 2*Phi = T D T^T.
+ * Returns: 0 OK, -1 cycle detected, -2 OOM or closure size > max_nc.
+ */
+int ped_henderson_dense(
+    int32_t N, const int32_t *mother, const int32_t *father,
+    int32_t k, const int32_t *Q, int32_t max_nc,
+    double *out_phi
+) {
+    if (k <= 0) return 0;
+    if (N <= 0) return -2;
+
+    int32_t stack_pos[512], stack_clo[512];
+    int32_t *pos = (N <= 512) ? stack_pos : (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    int32_t *clo = (N <= 512) ? stack_clo : (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    if (!pos || !clo) {
+        if (N > 512) { free(pos); free(clo); }
+        return -2;
+    }
+    for (int32_t i = 0; i < N; i++) pos[i] = -1;
+
+    int32_t nc = 0;
+    for (int32_t i = 0; i < k; i++) {
+        int32_t u = Q[i];
+        if (u < 0 || u >= N) {
+            if (N > 512) { free(pos); free(clo); }
+            return -2;
+        }
+        if (pos[u] < 0) {
+            pos[u] = nc;
+            clo[nc++] = u;
+        }
+    }
+    int32_t head = 0;
+    while (head < nc) {
+        int32_t u = clo[head++];
+        int32_t m = mother[u];
+        if (m >= 0 && pos[m] < 0) {
+            pos[m] = nc;
+            clo[nc++] = m;
+        }
+        int32_t f = father[u];
+        if (f >= 0 && pos[f] < 0) {
+            pos[f] = nc;
+            clo[nc++] = f;
+        }
+    }
+
+    if (nc > max_nc) {
+        if (N > 512) { free(pos); free(clo); }
+        return -2;
+    }
+
+    /* Kahn topological sort (parents before children) on closure 0..nc-1 */
+    int32_t stack_i[512 * 9 + 1];
+    int32_t *heap_i = NULL;
+    int32_t *lm, *lf, *in_deg, *chead, *cedges, *topo, *rank, *cur;
+    if (nc <= 512) {
+        lm     = stack_i;
+        lf     = lm + nc;
+        in_deg = lf + nc;
+        chead  = in_deg + nc;
+        cedges = chead + nc + 1;
+        topo   = cedges + 2 * nc;
+        rank   = topo + nc;
+        cur    = rank + nc;
+    } else {
+        heap_i = (int32_t *)malloc((size_t)(9 * nc + 1) * sizeof(int32_t));
+        if (!heap_i) {
+            if (N > 512) { free(pos); free(clo); }
+            return -2;
+        }
+        lm     = heap_i;
+        lf     = lm + nc;
+        in_deg = lf + nc;
+        chead  = in_deg + nc;
+        cedges = chead + nc + 1;
+        topo   = cedges + 2 * nc;
+        rank   = topo + nc;
+        cur    = rank + nc;
+    }
+
+    memset(chead, 0, (size_t)(nc + 1) * sizeof(int32_t));
+    for (int32_t i = 0; i < nc; i++) {
+        int32_t u = clo[i];
+        int32_t m = mother[u], f = father[u];
+        int32_t lmi = (m >= 0) ? pos[m] : -1;
+        int32_t lfi = (f >= 0) ? pos[f] : -1;
+        lm[i] = lmi;
+        lf[i] = lfi;
+        int32_t deg = 0;
+        if (lmi >= 0) { chead[lmi + 1]++; deg++; }
+        if (lfi >= 0) { chead[lfi + 1]++; deg++; }
+        in_deg[i] = deg;
+    }
+    for (int32_t i = 0; i < nc; i++) chead[i + 1] += chead[i];
+    memcpy(cur, chead, (size_t)nc * sizeof(int32_t));
+    for (int32_t i = 0; i < nc; i++) {
+        if (lm[i] >= 0) cedges[cur[lm[i]]++] = i;
+        if (lf[i] >= 0) cedges[cur[lf[i]]++] = i;
+    }
+
+    int32_t qh = 0, qt = 0;
+    for (int32_t i = 0; i < nc; i++) {
+        if (in_deg[i] == 0) topo[qt++] = i;
+    }
+    while (qh < qt) {
+        int32_t u = topo[qh++];
+        for (int32_t e = chead[u]; e < chead[u + 1]; e++) {
+            int32_t v = cedges[e];
+            if (--in_deg[v] == 0) topo[qt++] = v;
+        }
+    }
+    if (qt < nc) {
+        if (heap_i) free(heap_i);
+        if (N > 512) { free(pos); free(clo); }
+        return -1;
+    }
+    for (int32_t t = 0; t < nc; t++) rank[topo[t]] = t;
+
+    /* Allocate T (nc x nc), D (nc), F (nc); use stack for tiny closures (nc <= 64) */
+    double stack_T[64 * 64];
+    double stack_DF[128];
+    double *T = (nc <= 64) ? stack_T : (double *)malloc((size_t)nc * (size_t)nc * sizeof(double));
+    double *D = (nc <= 64) ? stack_DF : (double *)malloc((size_t)(2 * nc) * sizeof(double));
+    if (!T || !D) {
+        if (nc > 64) { free(T); free(D); }
+        if (heap_i) free(heap_i);
+        if (N > 512) { free(pos); free(clo); }
+        return -2;
+    }
+    double *F = D + nc;
+
+    for (int32_t x = 0; x < nc; x++) {
+        double *Tx = T + (size_t)x * (size_t)nc;
+        memset(Tx, 0, (size_t)x * sizeof(double));
+        Tx[x] = 1.0;
+        int32_t orig = topo[x];
+        int32_t m = (lm[orig] >= 0) ? rank[lm[orig]] : -1;
+        int32_t f = (lf[orig] >= 0) ? rank[lf[orig]] : -1;
+        const double *Tm = (m >= 0) ? (T + (size_t)m * (size_t)nc) : NULL;
+        const double *Tf = (f >= 0) ? (T + (size_t)f * (size_t)nc) : NULL;
+        if (m >= 0) {
+            for (int32_t j = 0; j <= m; j++) Tx[j] += 0.5 * Tm[j];
+        }
+        if (f >= 0) {
+            for (int32_t j = 0; j <= f; j++) Tx[j] += 0.5 * Tf[j];
+        }
+        if (m >= 0 && f >= 0) {
+            int32_t lim = (m < f) ? m : f;
+            double s = 0.0;
+            for (int32_t j = 0; j <= lim; j++) s += Tm[j] * Tf[j] * D[j];
+            F[x] = 0.5 * s;
+        } else {
+            F[x] = 0.0;
+        }
+        double Fm = (m >= 0) ? F[m] : -1.0;
+        double Ff = (f >= 0) ? F[f] : -1.0;
+        D[x] = 1.0 - (2.0 + Fm + Ff) * 0.25;
+    }
+
+    int32_t stack_qidx[128];
+    int32_t *qidx = (k <= 128) ? stack_qidx : (int32_t *)malloc((size_t)k * sizeof(int32_t));
+    if (!qidx) {
+        if (nc > 64) { free(T); free(D); }
+        if (heap_i) free(heap_i);
+        if (N > 512) { free(pos); free(clo); }
+        return -2;
+    }
+    for (int32_t i = 0; i < k; i++) qidx[i] = rank[pos[Q[i]]];
+
+    for (int32_t a = 0; a < k; a++) {
+        int32_t u = qidx[a];
+        const double *Tu = T + (size_t)u * (size_t)nc;
+        for (int32_t b = a; b < k; b++) {
+            int32_t v = qidx[b];
+            int32_t lim = (u < v) ? u : v;
+            const double *Tv = T + (size_t)v * (size_t)nc;
+            double s = 0.0;
+            for (int32_t j = 0; j <= lim; j++) s += Tu[j] * Tv[j] * D[j];
+            double val = 0.5 * s;
+            out_phi[(size_t)a * (size_t)k + (size_t)b] = val;
+            out_phi[(size_t)b * (size_t)k + (size_t)a] = val;
+        }
+    }
+
+    if (k > 128) free(qidx);
+    if (nc > 64) { free(T); free(D); }
+    if (heap_i) free(heap_i);
+    if (N > 512) { free(pos); free(clo); }
+    return 0;
+}
+
+
 

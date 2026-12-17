@@ -158,14 +158,34 @@ class FamilyStructure:
                     if len(t[c]) and (t[c].min() < 0 or t[c].max() >= self.n):
                         raise schema.SchemaError('%s.%s: row out of range' % (name, c))
         if self.couples is not None:
-            ids = set(self.couples['couple_id'].tolist())
-            for name, cols in (('proband_couple', ('couple_id',)), ('couple_relative', ('couple_id',)),
-                               ('couple_couple', ('couple_id1', 'couple_id2'))):
-                t = getattr(self, name)
-                if t is not None:
-                    for c in cols:
-                        if not set(t[c].tolist()) <= ids:
-                            raise schema.SchemaError('%s.%s: couple_id not in couples' % (name, c))
+            cids = self.couples['couple_id']
+            if cids.size:
+                cmin, cmax = int(cids.min()), int(cids.max())
+                use_mask = cmin >= 0 and cmax <= max(cids.size * 4, 10_000_000)
+            else:
+                cmin = cmax = 0
+                use_mask = True
+            if use_mask:
+                present = np.zeros(cmax + 1 if cids.size else 0, dtype=np.bool_)
+                if cids.size:
+                    present[cids] = True
+                for name, cols in (('proband_couple', ('couple_id',)), ('couple_relative', ('couple_id',)),
+                                   ('couple_couple', ('couple_id1', 'couple_id2'))):
+                    t = getattr(self, name)
+                    if t is not None:
+                        for c in cols:
+                            v = t[c]
+                            if v.size and (v.min() < 0 or v.max() >= present.size or not present[v].all()):
+                                raise schema.SchemaError('%s.%s: couple_id not in couples' % (name, c))
+            else:
+                ids = set(cids.tolist())
+                for name, cols in (('proband_couple', ('couple_id',)), ('couple_relative', ('couple_id',)),
+                                   ('couple_couple', ('couple_id1', 'couple_id2'))):
+                    t = getattr(self, name)
+                    if t is not None:
+                        for c in cols:
+                            if not set(t[c].tolist()) <= ids:
+                                raise schema.SchemaError('%s.%s: couple_id not in couples' % (name, c))
         return self
 
 
@@ -228,7 +248,7 @@ def moment_tables(mother, father, row_node, couple_mother, couple_father, *, row
     Q = np.unique(np.concatenate([rn, cm, cf]))
     pr, pm, pf = (np.searchsorted(Q, x) for x in (rn, cm, cf))
     if Q.size <= 500:
-        Phi = (slots._Henderson(m, f, Q).dense_matrix(Q)
+        Phi = (slots._henderson_dense_fast(m, f, Q)
                if Q.size else np.zeros((0, 0), dtype=float))
         out = {'couples': {'couple_id': np.arange(C, dtype=np.int64), 'oriented': ori,
                            'phi_mm': Phi[pm, pm] if C else np.zeros(0),
@@ -237,8 +257,8 @@ def moment_tables(mother, father, row_node, couple_mother, couple_father, *, row
         has = np.flatnonzero(rc >= 0)
         out['proband_couple'] = {'row': has, 'couple_id': rc[has]}
         if C and n:
-            Pm = Phi[np.ix_(pm, pr)]
-            Pf = Phi[np.ix_(pf, pr)]
+            Pm = Phi[pm][:, pr]
+            Pf = Phi[pf][:, pr]
             c, r = np.nonzero((Pm != 0) | (Pf != 0))
             out['couple_relative'] = {'couple_id': c.astype(np.int64),
                                       'genotyped_row': r.astype(np.int64),
@@ -248,10 +268,12 @@ def moment_tables(mother, father, row_node, couple_mother, couple_father, *, row
                                       'genotyped_row': np.zeros(0, dtype=np.int64),
                                       'phi_mother': np.zeros(0), 'phi_father': np.zeros(0)}
         if C > 1:
-            Bmm = Phi[np.ix_(pm, pm)]
-            Bmf = Phi[np.ix_(pm, pf)]
-            Bfm = Phi[np.ix_(pf, pm)]
-            Bff = Phi[np.ix_(pf, pf)]
+            Pm_all = Phi[pm]
+            Pf_all = Phi[pf]
+            Bmm = Pm_all[:, pm]
+            Bmf = Pm_all[:, pf]
+            Bfm = Pf_all[:, pm]
+            Bff = Pf_all[:, pf]
             nz = (Bmm != 0) | (Bmf != 0) | (Bfm != 0) | (Bff != 0)
             c1, c2 = np.nonzero(np.triu(nz, k=1))
             out['couple_couple'] = {'couple_id1': c1.astype(np.int64),
@@ -264,7 +286,7 @@ def moment_tables(mother, father, row_node, couple_mother, couple_father, *, row
                                     'phi_mm': np.zeros(0), 'phi_mf': np.zeros(0),
                                     'phi_fm': np.zeros(0), 'phi_ff': np.zeros(0)}
         if n:
-            K = Phi[np.ix_(pr, pr)]
+            K = Phi[pr][:, pr]
             mask = np.triu(K != 0, k=1)
             mask[np.arange(n), np.arange(n)] = True
             r1, r2 = np.nonzero(mask)
@@ -402,8 +424,14 @@ class PedImputeResult(Result):
             pb, pp = self.pedigrees['block'], self.pedigrees['pedigree']
             wb, wp = self.pedigree_weights['block'], self.pedigree_weights['pedigree']
             if pb.size:
-                po = np.lexsort((pp, pb))
-                psb, psp = pb[po], pp[po]
+                psorted = (pb.size == 1) or bool(
+                    ((pb[1:] > pb[:-1]) | ((pb[1:] == pb[:-1]) & (pp[1:] >= pp[:-1]))).all()
+                )
+                if psorted:
+                    psb, psp = pb, pp
+                else:
+                    po = np.lexsort((pp, pb))
+                    psb, psp = pb[po], pp[po]
                 pm = np.empty(pb.size, dtype=np.bool_)
                 pm[0] = True
                 if pb.size > 1:
@@ -412,8 +440,14 @@ class PedImputeResult(Result):
             else:
                 ub_p = up_p = np.zeros(0, dtype=np.int64)
             if wb.size:
-                wo = np.lexsort((wp, wb))
-                wsb, wsp = wb[wo], wp[wo]
+                wsorted = (wb.size == 1) or bool(
+                    ((wb[1:] > wb[:-1]) | ((wb[1:] == wb[:-1]) & (wp[1:] >= wp[:-1]))).all()
+                )
+                if wsorted:
+                    wsb, wsp = wb, wp
+                else:
+                    wo = np.lexsort((wp, wb))
+                    wsb, wsp = wb[wo], wp[wo]
                 wm = np.empty(wb.size, dtype=np.bool_)
                 wm[0] = True
                 if wb.size > 1:
@@ -426,9 +460,18 @@ class PedImputeResult(Result):
         # the pairs of each id pair account for all the mass
         p = self.pairs
         if len(p['p']):
-            keys = np.char.add(np.char.add(p['id1'], '\t'), p['id2'])
-            _, inv = np.unique(keys, return_inverse=True)
-            tot = np.bincount(inv, weights=p['p'])
+            id1, id2, pv = p['id1'], p['id2'], p['p']
+            if id1.size == 1:
+                tot = pv
+            elif bool(((id1[1:] > id1[:-1]) | ((id1[1:] == id1[:-1]) & (id2[1:] >= id2[:-1]))).all()):
+                starts = np.empty(id1.size, dtype=np.bool_)
+                starts[0] = True
+                starts[1:] = (id1[1:] != id1[:-1]) | (id2[1:] != id2[:-1])
+                tot = np.add.reduceat(pv, np.flatnonzero(starts))
+            else:
+                keys = np.char.add(np.char.add(id1, '\t'), id2)
+                _, inv = np.unique(keys, return_inverse=True)
+                tot = np.bincount(inv, weights=pv)
             if np.abs(tot - 1).max() > 1e-6:
                 raise schema.SchemaError("pairs: the p of each pair (with its 'other' row) "
                                          "must sum to 1")

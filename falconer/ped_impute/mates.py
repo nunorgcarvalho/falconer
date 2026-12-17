@@ -312,18 +312,28 @@ class MateEvidence:
     def prepare(self, L2, res, *, related_p=0.5):
         """Map to the representative rows of `L2` and mark the pairs that layer 1 (`res`)
         calls relatives of degree 1 to 3 with probability above `related_p`; returns self."""
-        deg = T.degree_array(res.codes)
-        close = (deg >= 1) & (deg <= 3)
-        pr = res.post[:, close].sum(axis=1) if res.post.size else np.zeros(0)
-        pd = res.data
-        key = {}
-        for r, (i, j) in enumerate(zip(np.asarray(pd.row1).tolist(),
-                                       np.asarray(pd.row2).tolist())):
-            key[(min(i, j), max(i, j))] = float(pr[r])
-        for k in np.flatnonzero(self.inside).tolist():
-            i, j = int(self.row1[k]), int(self.row2[k])
-            if key.get((min(i, j), max(i, j)), 0.0) > related_p:
-                self.status[k] = 'related'
+        ins = np.flatnonzero(self.inside)
+        if ins.size and res.post.size:
+            deg = T.degree_array(res.codes)
+            close = (deg >= 1) & (deg <= 3)
+            pr = res.post[:, close].sum(axis=1)
+            hi = np.flatnonzero(pr > related_p)
+            if hi.size:
+                in_mate = np.zeros(self.n, dtype=bool)
+                in_mate[self.row1[ins]] = True
+                in_mate[self.row2[ins]] = True
+                pd = res.data
+                r1 = np.asarray(pd.row1)[hi]
+                r2 = np.asarray(pd.row2)[hi]
+                keep = in_mate[r1] & in_mate[r2]
+                if keep.any():
+                    r1k, r2k = r1[keep], r2[keep]
+                    rel_set = {(min(i, j), max(i, j))
+                               for i, j in zip(r1k.tolist(), r2k.tolist())}
+                    for k in ins.tolist():
+                        i, j = int(self.row1[k]), int(self.row2[k])
+                        if (min(i, j), max(i, j)) in rel_set:
+                            self.status[k] = 'related'
         self._build(np.asarray(L2.rep))
         return self
 
@@ -382,31 +392,35 @@ def _pedigree_coparents(result):
     cop, kid = {}, {}
     if ped is None or w is None:
         return cop, kid
+    fa_arr, mo_arr = ped['father'], ped['mother']
+    if not fa_arr.size:
+        return cop, kid
+    both_sampled_par = ((fa_arr != '') & (mo_arr != '')
+                        & ~np.char.startswith(fa_arr, S.LATENT_PREFIX)
+                        & ~np.char.startswith(mo_arr, S.LATENT_PREFIX))
+    if not both_sampled_par.any():
+        return cop, kid
     wt = {(int(b), int(k)): float(p) for b, k, p in zip(w['block'].tolist(),
                                                        w['pedigree'].tolist(), w['p'].tolist())}
     seen = set()
-    for b, k, i, fa, mo in zip(ped['block'].tolist(), ped['pedigree'].tolist(),
-                               ped['iid'].tolist(), ped['father'].tolist(),
-                               ped['mother'].tolist()):
-        if _is_latent(fa) or _is_latent(mo):
-            continue
+    for b, k, i, fa, mo in zip(ped['block'][both_sampled_par].tolist(),
+                               ped['pedigree'][both_sampled_par].tolist(),
+                               ped['iid'][both_sampled_par].tolist(),
+                               fa_arr[both_sampled_par].tolist(),
+                               mo_arr[both_sampled_par].tolist()):
         a, c = (fa, mo) if fa < mo else (mo, fa)
-        p = wt.get((int(b), int(k)), 0.0)
+        p = wt.get((b, k), 0.0)
         if (b, k, a, c) not in seen:
             seen.add((b, k, a, c))
-            cop[(int(b), a, c)] = cop.get((int(b), a, c), 0.0) + p
+            cop[(b, a, c)] = cop.get((b, a, c), 0.0) + p
         if not _is_latent(i):
             kid[(a, c, i)] = kid.get((a, c, i), 0.0) + p
     return cop, kid
 
 
-def coparent_posteriors(result):
-    """({(block, a, b): p}, {(block, a, b): source}) the posterior that two sampled people of one
-    block are co-parents (ids, a < b; module notes, 'Co-parents in the outputs'): from the kept
-    pedigrees (`pedigrees`, `pedigree_weights`), and for the pairs no exactly searched piece
-    holds, the larger of that and the dense driver's window marginal (`window_coparents`).
-    Sources: 'pedigrees' or 'windows'."""
-    cop, _ = _pedigree_coparents(result)
+def _coparent_posteriors_and_kids(result):
+    """(cop, cop_src, kid) in a single pass over `result.pedigrees`."""
+    cop, kid = _pedigree_coparents(result)
     src = {k: 'pedigrees' for k in cop}
     w = getattr(result, 'window_coparents', None)
     if w is not None:
@@ -416,28 +430,53 @@ def coparent_posteriors(result):
             if p > cop.get(k, 0.0) + 1e-9:            # rounding never relabels a source
                 cop[k] = float(p)
                 src[k] = 'windows'
+    return cop, src, kid
+
+
+def coparent_posteriors(result):
+    """({(block, a, b): p}, {(block, a, b): source}) the posterior that two sampled people of one
+    block are co-parents (ids, a < b; module notes, 'Co-parents in the outputs'): from the kept
+    pedigrees (`pedigrees`, `pedigree_weights`), and for the pairs no exactly searched piece
+    holds, the larger of that and the dense driver's window marginal (`window_coparents`).
+    Sources: 'pedigrees' or 'windows'."""
+    cop, src, _ = _coparent_posteriors_and_kids(result)
     return cop, src
 
 
 def _legs(pairs, min_p):
     """({x: [(y, code from x, p)]}, {(x, y): P(blood relatives through degree 3)}) from the
     reported pair marginals (orientations summed)."""
+    ty_arr = pairs['type']
+    if not ty_arr.size:
+        return {}, {}
+    u_ty, inv = np.unique(ty_arr, return_inverse=True)
+    valid_u = np.zeros(u_ty.size, dtype=bool)
+    for idx, ty in enumerate(u_ty.tolist()):
+        if ty != S.OTHER:
+            d = T.degree(ty)
+            if d is not None and 1 <= d <= 3:
+                valid_u[idx] = True
+    keep = valid_u[inv.ravel()]
+    if not keep.any():
+        return {}, {}
     acc = {}
-    for i, j, ty, p in zip(pairs['id1'].tolist(), pairs['id2'].tolist(),
-                           pairs['type'].tolist(), pairs['p'].tolist()):
-        if ty == S.OTHER:
-            continue
-        d = T.degree(ty)
-        if d is None or not 1 <= d <= 3:
-            continue
-        acc[(i, j, ty)] = acc.get((i, j, ty), 0.0) + p
+    for i, j, ty, p in zip(pairs['id1'][keep].tolist(), pairs['id2'][keep].tolist(),
+                           ty_arr[keep].tolist(), pairs['p'][keep].tolist()):
+        k = (i, j, ty)
+        acc[k] = acc.get(k, 0.0) + p
     rel, blood = {}, {}
+    rev_cache = {}
     for (i, j, ty), p in acc.items():
-        blood[(i, j)] = blood.get((i, j), 0.0) + p
+        ij = (i, j)
+        blood[ij] = blood.get(ij, 0.0) + p
         if p < min_p:
             continue
+        rty = rev_cache.get(ty)
+        if rty is None:
+            rty = T.reverse(ty)
+            rev_cache[ty] = rty
         rel.setdefault(i, []).append((j, ty, p))
-        rel.setdefault(j, []).append((i, T.reverse(ty), p))
+        rel.setdefault(j, []).append((i, rty, p))
     return rel, blood
 
 
@@ -466,42 +505,77 @@ def _inlaws(edges, rel, blood, direct, min_p):
         part.setdefault(b, []).append((a, p, src))
     rows = {}
 
-    def emit(i, j, path, via, pe, pl, srcs):
-        if i == j or i > j or (min(i, j), max(i, j)) in direct:
+    path_meta_cache = {}
+
+    def emit(i, j, path, via, pe, pl, src):
+        if i == j or i > j or (i, j) in direct:
             return
         if len(set(via)) != len(via):
             return
-        pu = max(0.0, 1.0 - blood.get((min(i, j), max(i, j)), 0.0))
+        pu = 1.0 - blood.get((i, j), 0.0)
+        if pu < 0.0:
+            pu = 0.0
         p = pe * pl * pu
         if p < min_p:
             return
-        key = (i, j, '|'.join(path), ','.join(via))
-        src = srcs[0] if len(set(srcs)) == 1 else 'mixed'
-        rows[key] = (_class_of(path), sum(s == 'mate' for s in path),
-                     max([_deg(s) for s in path]), src, pe, pl, pu, p)
+        meta = path_meta_cache.get(path)
+        if meta is None:
+            meta = (_class_of(path), sum(1 for s in path if s == 'mate'),
+                    max(_deg(s) for s in path), '|'.join(path))
+            path_meta_cache[path] = meta
+        key = (i, j, meta[3], ','.join(via))
+        rows[key] = (meta[0], meta[1], meta[2], src, pe, pl, pu, p)
+
+    rev_cache = {}
+    deg_cache = {}
+
+    def _get_deg(c):
+        d = deg_cache.get(c)
+        if d is None:
+            d = _deg(c)
+            deg_cache[c] = d
+        return d
+
+    def _get_rev(c):
+        r = rev_cache.get(c)
+        if r is None:
+            r = T.reverse(c)
+            rev_cache[c] = r
+        return r
 
     for a, b, pe, src in edges:
         for A, B in ((a, b), (b, a)):
-            left = [(A, None, 1.0)] + [(i, T.reverse(c), p) for i, c, p in rel.get(A, [])]
-            right = [(B, None, 1.0)] + list(rel.get(B, []))
+            relA = rel.get(A, ())
+            relB = rel.get(B, ())
+            left = [(A, None, 1.0)] + [(i, _get_rev(c), p) for i, c, p in relA]
+            right = [(B, None, 1.0)] + list(relB)
             for i, c1, p1 in left:
+                d1 = 0 if c1 is None else _get_deg(c1)
                 for j, c2, p2 in right:
                     if c1 is None and c2 is None:
                         continue
-                    if c1 is not None and c2 is not None and (_deg(c1) > 1 or _deg(c2) > 1):
+                    if c1 is not None and c2 is not None and (d1 > 1 or _get_deg(c2) > 1):
                         continue
-                    path = ([c1] if c1 else []) + ['mate'] + ([c2] if c2 else [])
-                    via = [i] + ([A] if c1 else []) + ([B] if c2 else []) + [j]
-                    emit(i, j, path, via, pe, p1 * p2, [src])
+                    if c1 is None:
+                        path = ('mate', c2)
+                        via = (A, B, j)
+                    elif c2 is None:
+                        path = (c1, 'mate')
+                        via = (i, A, B)
+                    else:
+                        path = (c1, 'mate', c2)
+                        via = (i, A, B, j)
+                    emit(i, j, path, via, pe, p1 * p2, src)
             # two mate edges: A = B, then B's own other partner or a blood relative's partner
-            mids = [(B, None, 1.0)] + list(rel.get(B, []))
-            for c, cm, pm in mids:
-                for d, pe2, src2 in part.get(c, []):
-                    if cm is None and d == A:
-                        continue
-                    path = ['mate'] + ([cm] if cm else []) + ['mate']
-                    via = [A, B] + ([c] if cm else []) + [d]
-                    emit(A, d, path, via, pe * pe2, pm, [src, src2])
+            for d, pe2, src2 in part.get(B, ()):
+                if d == A:
+                    continue
+                emit(A, d, ('mate', 'mate'), (A, B, d), pe * pe2, 1.0,
+                     src if src == src2 else 'mixed')
+            for c, cm, pm in relB:
+                for d, pe2, src2 in part.get(c, ()):
+                    emit(A, d, ('mate', cm, 'mate'), (A, B, c, d), pe * pe2, pm,
+                         src if src == src2 else 'mixed')
     keys = sorted(rows)
     cols = list(zip(*[rows[k] for k in keys])) if keys else [[]] * 8
     return {'id1': np.array([k[0] for k in keys], dtype=str),
@@ -540,8 +614,7 @@ def mate_tables(result, L2, me, *, params=None):
     iids = np.asarray(result.iids).astype(str)
     pos = {x: k for k, x in enumerate(iids.tolist())}
     comp, blk = np.asarray(L2.component), np.asarray(L2.block_of)
-    _, kid = _pedigree_coparents(result)
-    cop, cop_src = coparent_posteriors(result)
+    cop, cop_src, kid = _coparent_posteriors_and_kids(result)
     cop_any = {}
     for (b, a, c), p in cop.items():
         cop_any[(a, c)] = cop_any.get((a, c), 0.0) + p
@@ -580,14 +653,23 @@ def mate_tables(result, L2, me, *, params=None):
     # offspring of each pair
     rel, blood = _legs(result.pairs, min_p)
     par = {}                                          # child -> {parent: p}
+    children_of = {}                                  # parent -> [child, ...]
     for x, lst in rel.items():
         for y, code, p in lst:
             if code == _PAR:                         # y is x's parent
                 par.setdefault(x, {})[y] = p
+                children_of.setdefault(y, []).append(x)
     mo = []
     for a, c, pe, src in edges:
-        kids = {k for k, ps in par.items() if a in ps or c in ps}
-        for k in sorted(kids):
+        ka = children_of.get(a)
+        kc = children_of.get(c)
+        if not ka and not kc:
+            continue
+        if ka and kc:
+            kids = sorted(set(ka) | set(kc))
+        else:
+            kids = sorted(set(ka if ka else kc))
+        for k in kids:
             pa, pc = par[k].get(a, 0.0), par[k].get(c, 0.0)
             ra, rc, rk = pos.get(a, -1), pos.get(c, -1), pos.get(k, -1)
             same = min(ra, rc, rk) >= 0 and blk[ra] == blk[rc] == blk[rk] and blk[ra] >= 0

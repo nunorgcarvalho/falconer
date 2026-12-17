@@ -413,7 +413,7 @@ def coparent_posteriors(result):
         for a, c, b, p in zip(w['id1'].tolist(), w['id2'].tolist(), w['block'].tolist(),
                               w['p'].tolist()):
             k = (int(b), a, c)
-            if p > cop.get(k, 0.0):
+            if p > cop.get(k, 0.0) + 1e-9:            # rounding never relabels a source
                 cop[k] = float(p)
                 src[k] = 'windows'
     return cop, src

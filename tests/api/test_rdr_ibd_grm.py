@@ -96,7 +96,7 @@ def _toy(n=1200, seed=1, seg=5.0, L=3500.0, mu=4e-4, sd=0.8, hold=0.25):
     ps = G.PairSums(ids=np.arange(n).astype(str), keys=(ii * n + xx)[keep], sums=out[keep],
                     window=np.zeros(keep.sum()), cov=cov, certain=np.stack([c * L] * 2, 1),
                     mapped=np.full(n, L), L=L, L_part=L * tp, sibship=-1 - np.arange(n),
-                    family=fam)
+                    family=fam, certain_sum=2 * c * L)
     return ps, ii, xx, out, truth / L, c, rho
 
 
@@ -164,10 +164,18 @@ def test_combine_and_save_round_trip(tmp_path):
         parts.append(G.PairSums(ids=ps.ids, keys=ps.keys[sl], sums=ps.sums[sl] / 1.0,
                                 window=ps.window[sl], cov=ps.cov / 2, certain=ps.certain / 2,
                                 mapped=ps.mapped / 2, L=ps.L, L_part=ps.L_part / 2,
-                                sibship=ps.sibship, family=ps.family))
+                                sibship=ps.sibship, family=ps.family,
+                                certain_sum=ps.certain_sum / 2))
     parts[1].save(tmp_path / 'b.npz')
     back = G.combine([parts[0], G.PairSums.load(tmp_path / 'b.npz')])
     assert np.array_equal(back.keys, ps.keys)
+    assert np.allclose(back.certain_sum, ps.certain_sum)
+    assert np.allclose(back.coverage('certain'), back.coverage('certain_role'))
+    # pair sums without the parental-sum coverage fall back to the per-role figure, warning
+    old = G.combine([G.PairSums(**dict(vars(parts[0]), certain_sum=None)), parts[1]])
+    assert old.certain_sum is None
+    with pytest.warns(RuntimeWarning, match='parental-sum'):
+        assert np.allclose(old.coverage('certain'), old.coverage('certain_role'))
     assert np.allclose(back.sums, ps.sums) and np.allclose(back.cov, ps.cov)
     t0, t1 = back.table(), ps.table()
     for k in t1:
@@ -176,8 +184,10 @@ def test_combine_and_save_round_trip(tmp_path):
 
 def test_select_focal_rules():
     people = dict(coverage=np.array([0.0, 0.3, 0.6, 1.0]),
-                  coverage_certain=np.array([0.0, 0.0, 0.5, 1.0]))
+                  coverage_certain=np.array([0.0, 0.0, 0.5, 1.0]),
+                  coverage_certain_role=np.array([0.0, 0.0, 0.3, 1.0]))
     assert G.select_focal(people).tolist() == [False, False, True, True]
+    assert G.select_focal(people, 'certain_role').tolist() == [False, False, False, True]
     assert G.select_focal(people, 'expected', 0.5).tolist() == [False, False, True, True]
     assert G.select_focal(people, 'any').tolist() == [False, True, True, True]
     assert G.select_focal(people, 'everyone').all()
@@ -441,6 +451,19 @@ def test_coverage_shares(psgs_path):
     # certain stretches have posterior at least 1 - certain_tol (0.01), so the certain share
     # is at most the expected share over 0.99
     assert np.all(pe['coverage_certain'] <= pe['coverage'] / 0.99 + 1e-9)
+    # counted on the parental sum (decision D1) it is at least the per-role figure (up to the
+    # tolerance of two near-certain sides) and, where the coverage comes from full siblings
+    # with both parents latent, equals the expected coverage: the count of covered
+    # untransmitted alleles is known there, whichever parent's they are
+    assert ps.certain_sum is not None
+    assert np.all(pe['coverage_certain'] >= pe['coverage_certain_role'] - 0.02)
+    sibs = [pos[str(ids[k])] for c in range(cp.mother.size) for k in cp.children_of(c).tolist()
+            if gen[k] and not gen[cp.mother[c]] and not gen[cp.father[c]] and str(ids[k]) in pos
+            and int(gen[cp.children_of(c)].sum()) == 2]
+    if len(sibs) >= 10:
+        cc, ce, cr = (np.mean(pe[k][sibs]) for k in ('coverage_certain', 'coverage',
+                                                     'coverage_certain_role'))
+        assert abs(cc - ce) < 0.05 * ce and cc > cr, (cc, ce, cr)
 
 
 def test_by_chrom_sums_to_whole(psgs_path):

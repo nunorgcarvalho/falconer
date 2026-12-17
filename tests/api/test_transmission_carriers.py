@@ -264,6 +264,20 @@ def _case(kw, pairs_of, per_parent, level='phased', seeds=(0, 1, 2), L=150.0, **
             tot = cm.q[:, cm.col_role == r].sum(1) + cm.uncovered[:, r]
             assert np.allclose(tot, 1.0)
         assert not cm.unresolved.any()
+        check_untransmitted_count(sim, cm, rank)
+
+
+def check_untransmitted_count(sim, cm, rank):
+    """The number of a proband's untransmitted alleles with a carrier, summed over the parents,
+    is identified in every case here: its posterior is the truth's at every midpoint."""
+    for x in _midpoints(sim.ct):
+        i = sim.piece(x)
+        for p, mp in enumerate(cm.pairs):
+            for j in mp.probands:
+                d = cm.untransmitted_covered(j, p, [x])[0]
+                k = sum(sim.carrier(i, sim.role_founder(i, j, par, False), rank) is not None
+                        for par in (0, 1))
+                assert abs(d[k] - 1.0) < 1e-6 and np.all(d > -1e-9), (x, j, d, k)
 
 
 def test_sibships_without_parent():
@@ -427,6 +441,33 @@ def test_covered_shares_table():
         assert np.all(np.abs(mean - want) <= np.maximum(4.0 * se, 0.03)), (kw, mean, se, want)
 
 
+def test_parental_sum_coverage_one_sibling():
+    """Two full siblings, both parents latent: per position exactly the IBD0 stretches cover
+    both untransmitted alleles and the IBD1 stretches one of them, whichever parent it is.  The
+    expected number covered over the two parents is 2 x 1/4 + 1/2 = 1 (a share 1/2), and it is
+    known: P(count) is 0 or 1 everywhere, so the certain share counted on the parental sum is
+    1/2 too (1/4 from IBD0, 1/4 from IBD1), while each parent's role alone is certain only on
+    the IBD0 stretches and where the side is resolved."""
+    nuc = lambda s: [('n0', 'n1', tuple(s.kids('n0', 'n1')))]  # noqa: E731
+    out = []
+    for seed in range(8):
+        s = Sim(dict(nkids=2), seed=seed, L=600.0)
+        cm = read_carriers(s.ct, nuc(s))
+        j = s.kids('n0', 'n1')[0]
+        d = cm.untransmitted_covered(j, 0)
+        exp, _ = cm._integral(d[:, 1] + 2.0 * d[:, 2])
+        cert, length = cm._integral((d[:, 1] + d[:, 2] >= 0.99) + 1.0 * (d[:, 2] >= 0.99))
+        r0, r1 = cm.roles_of(j, 0)[1::2]
+        role, _ = cm._integral((cm.uncovered[:, r0] <= 0.01) + 1.0 * (cm.uncovered[:, r1] <= 0.01))
+        assert np.all((d < 1e-6) | (d > 1 - 1e-6))           # the count is known everywhere
+        out.append([exp / (2 * length), cert / (2 * length), role / (2 * length)])
+    a = np.array(out)
+    m, se = a.mean(0), a.std(0, ddof=1) / np.sqrt(len(a))
+    assert np.allclose(a[:, 0], a[:, 1], atol=1e-9)           # certain = expected
+    assert abs(m[1] - 0.5) <= max(4.0 * se[1], 0.03), (m, se)
+    assert np.all(a[:, 2] < a[:, 1] - 0.05), a                # the per-role figure falls short
+
+
 # ---- unlabeled people: caller indices from the window's segments --------------------------------
 
 def test_unlabeled_indices_from_segments():
@@ -488,6 +529,7 @@ def test_vectorized_equals_per_configuration():
             da, db = _as_dict(a[0]), _as_dict(b[0])
             assert set(da) == set(db) and all(abs(da[k] - db[k]) < 1e-12 for k in da)
             assert np.allclose(a[0].unresolved, b[0].unresolved, atol=1e-12)
+            assert np.allclose(a[0].uncovered_both, b[0].uncovered_both, atol=1e-12)
             assert np.allclose(a[1].ibd, b[1].ibd, atol=1e-9)
             # the kinship per site integrates to the kinship
             c = read_ibd(s.ct, pairs, carriers=False, kinship_sites=True)[1]

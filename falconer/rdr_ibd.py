@@ -58,9 +58,10 @@ inputs come separately: `coverage` (n,), the covered share of each person's two 
 haplotypes (mean over the two parental sides; 1 for a person with both parents genotyped, 0
 for a singleton), and `sibship` (n,), the full-sibling group (the same two parents).  The
 coverage is the caller's choice of definition; by default it should be the **certain**
-coverage (stretches where the untransmitted haplotype is known, e.g. from siblings or a
-genotyped parent).  A diffuse posterior coverage (an aunt or a cousin: about 1/2 everywhere)
-can be passed instead.  Here it only picks the side of each pair in fit_contrast and the set
+coverage counted on the parental sum (`rdr_ibd_grm.PairSums.people()['coverage_certain']`:
+the share of the two untransmitted alleles per position whose covered status is known, e.g.
+from siblings or a genotyped parent, a stretch with exactly one covered counting half).  A
+diffuse posterior coverage (an aunt or a cousin: about 1/2 everywhere) can be passed instead.  Here it only picks the side of each pair in fit_contrast and the set
 of pairs (coverage >= min_coverage); it does not enter the regressors.
 
 Estimator 1: free coefficients on the observed classes (`fit_classes`)

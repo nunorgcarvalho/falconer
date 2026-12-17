@@ -96,11 +96,18 @@ is known are left to the own-haplotype rule.
 Coverage and the person table
 -----------------------------
 Per person and parental side, the covered length of U is the integral of P(covered)
-(**expected** coverage) and the length on which that posterior is at least 1 - `certain_tol`
-(**certain** coverage, finding 1 of step 1: a parent's sibling or a cousin gives about 1/2
-everywhere, not half the genome for certain).  `people()` reports both as shares of the two
-U haplotypes (mean over the sides), the length each person is mapped, and sibship and family
-labels.  For a pair in different windows the observed exposure of D_UT is i's expected
+(**expected** coverage).  The **certain** coverage (finding 1 of step 1: a parent's sibling or
+a cousin gives about 1/2 everywhere, not half the genome for certain) is counted on the
+parental sum (validation decision D1): per position, the largest k in 0, 1, 2 such that at
+least k of the two untransmitted alleles are covered with posterior at least 1 - `certain_tol`
+(from `CarrierMap.uncovered_both`, the joint posterior of the two parents' U), integrated.  A
+stretch where exactly one of them is covered, whichever parent's (a sibling IBD1 with the
+person, both parents latent), counts half: a person with one genotyped full sibling comes out
+near 1/2 (1/4 from IBD0 stretches, 1/4 from IBD1 stretches), as the expected coverage does.
+Counted per parent's role instead (`coverage_certain_role`), the IBD1 stretches count only
+where the chain resolves the side (about 0.28 in the validation pilot).  `people()` reports
+these as shares of the two U haplotypes, the length each person is mapped, and sibship and
+family labels.  For a pair in different windows the observed exposure of D_UT is i's expected
 coverage (`e_UT` in the pair table), of D_UU the product of the two coverages (positions of
 two families' coverage are independent), and 1 within one window.
 
@@ -149,8 +156,9 @@ One row per unordered pair of analysis people with any IBD (i < x, no duplicates
 pairs are 0): i, x (rows of `ids`); D_TT, D_UT, D_TU, D_UU, C_i, C_x as above, shares of the
 unmasked genome summed over haplotype pairs; e_UT, e_TU, e_UU the observed share of each
 class's exposure; window, the share of the genome on which the row comes from a window.  The
-person arrays come separately (`PairSums.people`): coverage (expected) and coverage_certain
-(mean covered share of the two untransmitted haplotypes), coverage by side, mapped share,
+person arrays come separately (`PairSums.people`): coverage (expected), coverage_certain
+(counted on the parental sum) and coverage_certain_role (per parent) (covered shares of the two
+untransmitted haplotypes), coverage by side, mapped share,
 sibship (the parents' couple) and family (extended family: connected components of the pairs
 that a window constrains, joined with sibships; pairs within a family are relatives whose
 classes relate differently to the unobserved parts, such as cousins).
@@ -461,6 +469,7 @@ def _direct_map(segments, chrom, mother, father, kids):
                       col_role=np.array([c[0] for c in keys], np.int64),
                       col_carrier=np.array([c[1] for c in keys], np.int64),
                       q=q, uncovered=unc, unresolved=np.zeros((K, R)),
+                      uncovered_both=unc * unc[:, np.arange(R) ^ 2],
                       diagnostics=dict(direct=True))
 
 
@@ -587,13 +596,24 @@ def _build_units(cmaps, chrom, pindex, n, block=5.0):
             X1.append(x1[kk][ok])
             V0.append(va[kk, jj][ok])
             V1.append(vb[kk, jj][ok])
-        # coverage pieces of U per (person, side)
+        # coverage pieces of U per (person, side); per person, of the count of covered U over
+        # the two parents: P(count >= 1) (key side 2) and P(count = 2) (key side 3)
         ivs = _intervals_of(cm)
+        both = getattr(cm, 'uncovered_both', None)
         for r in range(cm.n_roles):
             if cm.role_transmitted[r] or rp[r] < 0:
                 continue
             k, x0, x1, va, vb = _site_pieces(cm, covered[:, [r]])
             cov[(int(rp[r]), int(side[r]))] = (x0, x1, va[:, 0], vb[:, 0])
+            if side[r] != 0:
+                continue
+            if both is None:
+                cov[(int(rp[r]), 2)] = None                  # a map made before the joint
+                continue
+            p2 = 1.0 - cm.uncovered[:, r] - cm.uncovered[:, r ^ 2] + both[:, r]
+            k, x0, x1, va, vb = _site_pieces(cm, np.stack([1.0 - both[:, r], p2], axis=1))
+            cov[(int(rp[r]), 2)] = (x0, x1, va[:, 0], vb[:, 0])
+            cov[(int(rp[r]), 3)] = (x0, x1, va[:, 1], vb[:, 1])
         for p in set(rp[rp >= 0].tolist()):
             mapped_iv[p] = ivs
     # own haplotypes as T outside each person's map, outside the mask
@@ -780,7 +800,12 @@ class PairSums:
                     window kinship (module notes)
     cov             (n, 2, 2) expected covered length of U (cM) by parental side and part
     certain         (n, 2) length (cM) on which U of that side is covered with posterior at
-                    least 1 - certain_tol
+                    least 1 - certain_tol (per role: `coverage('certain_role')`)
+    certain_sum     (n,) the covered untransmitted alleles known for certain, counted on the
+                    parental sum: the integral over positions of the largest k (0, 1, 2) with
+                    P(at least k of the two U alleles covered) >= 1 - certain_tol, in cM (at
+                    most 2 L; `coverage('certain')`); None for maps made before the joint
+                    posterior (`CarrierMap.uncovered_both`)
     mapped          (n,) length (cM) of each person's own map
     L, L_part       unmasked length (cM), and by part (2,)
     sibship, family (n,) labels (int)
@@ -800,6 +825,7 @@ class PairSums:
     sibship: np.ndarray
     family: np.ndarray
     focal: np.ndarray = None
+    certain_sum: np.ndarray = None
     diagnostics: dict = field(default_factory=dict)
 
     @property
@@ -816,10 +842,26 @@ class PairSums:
 
     def coverage(self, kind='expected', part=None):
         """(n,) covered share of each person's two untransmitted haplotypes (mean over the two
-        sides): 'expected' (posterior mean) or 'certain'; `part` 0/1 for one part of the
-        genome (as a share of the whole unmasked length)."""
+        sides): 'expected' (posterior mean), 'certain' (counted on the parental sum: the share
+        of the two untransmitted alleles per position whose covered status is known, so a
+        stretch where exactly one is covered, whichever parent's, counts 1/2; `certain_sum`)
+        or 'certain_role' (each parent's allele on its own, certain only where its side is
+        known); `part` 0/1 for one part of the genome (expected only; as a share of the whole
+        unmasked length).  'certain' falls back to 'certain_role', with a warning, for pair
+        sums made from carrier maps without the joint posterior."""
         if kind == 'certain':
+            if self.certain_sum is None:
+                import warnings
+                warnings.warn('these pair sums have no parental-sum coverage (carrier maps made '
+                              'before CarrierMap.uncovered_both): the certain coverage is per '
+                              'role; trace and pass again for the parental-sum figure',
+                              RuntimeWarning, stacklevel=2)
+                return self.certain.sum(1) / (2.0 * self.L)
+            return self.certain_sum / (2.0 * self.L)
+        if kind == 'certain_role':
             return self.certain.sum(1) / (2.0 * self.L)
+        if kind != 'expected':
+            raise ValueError("kind must be 'expected', 'certain' or 'certain_role', got %r" % (kind,))
         c = self.cov.sum(2) if part is None else self.cov[:, :, part]
         return c.sum(1) / (2.0 * self.L)
 
@@ -850,7 +892,8 @@ class PairSums:
         np.savez(path, ids=self.ids, keys=self.keys, sums=self.sums, window=self.window,
                  cov=self.cov, certain=self.certain, mapped=self.mapped, L=self.L,
                  L_part=self.L_part, sibship=self.sibship, family=self.family,
-                 **({} if self.focal is None else {'focal': self.focal}))
+                 **({} if self.focal is None else {'focal': self.focal}),
+                 **({} if self.certain_sum is None else {'certain_sum': self.certain_sum}))
 
     @classmethod
     def load(cls, path):
@@ -858,15 +901,19 @@ class PairSums:
         return cls(ids=z['ids'], keys=z['keys'], sums=z['sums'], window=z['window'],
                    cov=z['cov'], certain=z['certain'], mapped=z['mapped'], L=float(z['L']),
                    L_part=z['L_part'], sibship=z['sibship'], family=z['family'],
-                   focal=z['focal'] if 'focal' in z.files else None)
+                   focal=z['focal'] if 'focal' in z.files else None,
+                   certain_sum=z['certain_sum'] if 'certain_sum' in z.files else None)
 
     def people(self):
-        """Person table: id, coverage (expected), coverage_certain, coverage_side0 and
+        """Person table: id, coverage (expected), coverage_certain (counted on the parental
+        sum), coverage_certain_role (each parent's allele on its own), coverage_side0 and
         coverage_side1 (expected, by the map's parental side: the chain does not tell mother
-        from father, so the sides are only labels), mapped share, sibship, family."""
+        from father, so the sides are only labels), mapped share, sibship, family.  See
+        `coverage`."""
         cs = self.cov.sum(2) / self.L
         return dict(id=self.ids, coverage=self.coverage(),
                     coverage_certain=self.coverage('certain'),
+                    coverage_certain_role=self.coverage('certain_role'),
                     coverage_side0=cs[:, 0], coverage_side1=cs[:, 1],
                     mapped=self.mapped / self.L, sibship=self.sibship, family=self.family)
 
@@ -1004,11 +1051,12 @@ def combine(parts):
         for k, v in p.diagnostics.items():
             if isinstance(v, (int, float)):
                 diag[k] = diag.get(k, 0) + v
+    cs = None if any(p.certain_sum is None for p in parts) else sum(p.certain_sum for p in parts)
     return PairSums(ids=p0.ids, keys=uk, sums=acc[:, :12].reshape(-1, 6, 2),
                     window=acc[:, 12] / p0.L, cov=sum(p.cov for p in parts),
                     certain=sum(p.certain for p in parts), mapped=sum(p.mapped for p in parts),
                     L=p0.L, L_part=sum(p.L_part for p in parts), sibship=p0.sibship,
-                    family=p0.family, focal=p0.focal, diagnostics=diag)
+                    family=p0.family, focal=p0.focal, certain_sum=cs, diagnostics=diag)
 
 
 def _pass_chrom(cmaps, chrom, segments, anal, sib, fl, chunk, holdout, block_cm, seed,
@@ -1020,11 +1068,18 @@ def _pass_chrom(cmaps, chrom, segments, anal, sib, fl, chunk, holdout, block_cm,
     srt = anal[order]
     cov = np.zeros((n, 2, 2))
     certain = np.zeros((n, 2))
+    certain_sum = np.zeros(n)
     u = _build_units(cmaps, chrom, pindex, n, block_cm)
     for (p, s), pcs in u.cov.items():
+        if pcs is None:
+            certain_sum = None                              # maps without the joint posterior
+            continue
         e, c = _cov_lengths(pcs, chrom, block_cm, holdout, seed, certain_tol)
-        cov[p, s] += e
-        certain[p, s] += c
+        if s < 2:
+            cov[p, s] += e
+            certain[p, s] += c
+        elif certain_sum is not None:
+            certain_sum[p] += c
     Lc = cmaps.length[chrom]
     free = _complement(cmaps.mask.get(chrom, []), 0.0, Lc)
     L_part = np.zeros(2)
@@ -1092,7 +1147,7 @@ def _pass_chrom(cmaps, chrom, segments, anal, sib, fl, chunk, holdout, block_cm,
     L = cmaps.L
     return PairSums(ids=anal, keys=ck, sums=cv.reshape(-1, 6, 2), window=window / L, cov=cov,
                     certain=certain, mapped=u.mapped, L=L, L_part=L_part, sibship=sib,
-                    family=fl, focal=focal,
+                    family=fl, focal=focal, certain_sum=certain_sum,
                     diagnostics=dict(seconds=time.time() - t0, seconds_units=t_units,
                                      segments=n_seg, rows=n_rows, pairs=int(ck.size)))
 
@@ -1517,13 +1572,20 @@ def indicators(fam, anal_ids, ids=None):
 
 def select_focal(people, rule='certain', min_share=0.5):
     """(n,) focal people of D-0190 (2): the analysis pairs are those with at least one focal
-    member.  rule 'certain' (default: certain coverage of the parents at least `min_share`,
-    step 1 finding 1), 'expected' (posterior mean coverage), 'any' (expected coverage above 0),
-    'everyone' (the negative control).  `people`: `PairSums.people()` or a `PairSums`."""
+    member.  rule 'certain' (default: the certain coverage of the parents, counted on the
+    parental sum, at least `min_share`; step 1 finding 1 and validation decision D1: a person
+    with one genotyped full sibling has about 1/2, a quarter from the IBD0 stretches and a
+    quarter from the IBD1 stretches), 'certain_role' (each parent's allele certain on its own,
+    the earlier figure: about 0.28 for one genotyped sibling, since the IBD1 stretches count
+    only where the parental side is resolved), 'expected' (posterior mean coverage), 'any'
+    (expected coverage above 0), 'everyone' (the negative control).  `people`:
+    `PairSums.people()` or a `PairSums`."""
     if hasattr(people, 'people'):
         people = people.people()
     if rule == 'certain':
         return np.asarray(people['coverage_certain']) >= min_share
+    if rule == 'certain_role':
+        return np.asarray(people['coverage_certain_role']) >= min_share
     if rule == 'expected':
         return np.asarray(people['coverage']) >= min_share
     if rule == 'any':

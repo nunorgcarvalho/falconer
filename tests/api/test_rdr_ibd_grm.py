@@ -374,9 +374,29 @@ def _sides_resolved(cm, ps):
     return out
 
 
-def _truth(pop, ps, cm, names, step, keys, full):
+def _runs_at_least(eq, min_pts):
+    """eq (..., G) bool: only the True runs of at least min_pts grid points."""
+    eq = np.asarray(eq, bool)
+    if min_pts <= 1:
+        return eq
+    e2 = eq.reshape(-1, eq.shape[-1])
+    out = np.zeros_like(e2)
+    for r in range(e2.shape[0]):
+        d = np.diff(np.r_[0, e2[r].astype(np.int8), 0])
+        st, en = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+        for a, b in zip(st[(en - st) >= min_pts].tolist(), en[(en - st) >= min_pts].tolist()):
+            out[r, a:b] = True
+    return out.reshape(eq.shape)
+
+
+def _truth(pop, ps, cm, names, step, keys, full, min_cm=0.0):
     """Per pair (keys) the six classes (cM) from the founder labels; U weighted by the maps'
-    coverage, or (full) every U counted."""
+    coverage, or (full) every U counted.  IBD of every length (min_cm 0: right for a recent
+    pedigree, where all IBD is long), or (min_cm > 0) only the runs of shared label of at
+    least min_cm between real haplotypes, for segments called at that threshold (a long
+    ancestral history has much IBD below it; validation finding F1)."""
+    if min_cm > 0:
+        return _truth_threshold(pop, ps, cm, names, step, keys, full, min_cm)
     anal = ps.ids.astype(np.int64)
     ind = pop.individuals
     par = np.stack([np.asarray(ind.mother)[anal], np.asarray(ind.father)[anal]], 1)
@@ -425,10 +445,71 @@ def psgs_path():
     return pop, fam, ids, segs, names, cm, ps
 
 
-def _implied(pop, ps, cm, names, step, keys):
+def _truth_threshold(pop, ps, cm, names, step, keys, full, min_cm):
+    """`_truth` with IBD runs of at least min_cm between real haplotypes: the untransmitted
+    allele is each parental haplotype where it was not transmitted, so a run never splices two
+    of the parent's haplotypes (popstatgensim's segments are maximal runs per haplotype pair)."""
+    anal = ps.ids.astype(np.int64)
+    ind = pop.individuals
+    par = np.stack([np.asarray(ind.mother)[anal], np.asarray(ind.father)[anal]], 1)
+    n = ps.n
+    I, X = keys // n, keys % n
+    people = np.unique(np.r_[I, X])
+    need = np.unique(np.r_[anal, par[people][par[people] >= 0]])
+    where = {v: q for q, v in enumerate(need.tolist())}
+    out = np.zeros((keys.size, 6))
+    mp = int(round(min_cm / step))
+    for ci, name in enumerate(names):
+        grid = np.arange(step / 2, cm.length[name], step)
+        lab = _labels_on_grid(pop, need, ci, grid)
+        T = lab[[where[v] for v in anal.tolist()]]
+        cov = np.ones((n, 2, grid.size)) if full else _coverage_on_grid(cm, ps, name, grid, T)
+
+        def haps(p):
+            us = []
+            for s_ in (0, 1):
+                if par[p, s_] < 0:
+                    us.append([])
+                    continue
+                P = lab[where[int(par[p, s_])]]
+                u1 = P[0] == T[p, s_]               # hap 1 untransmitted where hap 0 is T
+                us.append([(P[0], ~u1), (P[1], u1)])
+            return [T[p, 0], T[p, 1]], us
+
+        def eqf(a, b):
+            return _runs_at_least(a == b, mp)
+        for q, (i, x) in enumerate(zip(I.tolist(), X.tolist())):
+            ti, ui = haps(i)
+            tx, ux = haps(x)
+            tt = np.array([[eqf(ti[a], tx[b]) for b in range(2)] for a in range(2)], float)
+            ut = np.zeros((2, 2, grid.size))
+            tu = np.zeros((2, 2, grid.size))
+            uu = np.zeros((2, 2, grid.size))
+            for s_ in range(2):
+                for h, w in ui[s_]:
+                    for b in range(2):
+                        ut[s_, b] += eqf(h, tx[b]) * w
+                for h, w in ux[s_]:
+                    for a in range(2):
+                        tu[a, s_] += eqf(ti[a], h) * w
+                for h, w in ui[s_]:
+                    for s2 in range(2):
+                        for h2, w2 in ux[s2]:
+                            uu[s_, s2] += eqf(h, h2) * w * w2
+            ci_, cx_ = cov[i][:, None], cov[x][None, :]
+            out[q] += step * np.array([
+                tt.sum(), (ut * ci_).sum(), (tu * cx_).sum(), (uu * ci_ * cx_).sum(),
+                (tt * ci_).sum(), (tt * cx_).sum()])
+    return out
+
+
+def _implied(pop, ps, cm, names, step, keys, min_cm=0.0):
     """Per pair (keys) the six classes (cM) implied by the pass's own units (carrier posteriors)
     with true IBD (founder labels) in place of segments: what the pass must return given exact
-    segments, computed without the join."""
+    segments, computed without the join.  min_cm > 0: true IBD runs of at least min_cm between
+    the carriers' real haplotypes (segments called at that threshold; finding F1)."""
+    if min_cm > 0:
+        return _implied_threshold(pop, ps, cm, names, step, keys, min_cm)
     anal = ps.ids.astype(np.int64)
     n = ps.n
     pidx = {p: q for q, p in enumerate(ps.ids.tolist())}
@@ -465,6 +546,84 @@ def _implied(pop, ps, cm, names, step, keys):
             out[q] += [dot((i, 0), (x, 0)), dot((i, 1), (x, 0)), dot((i, 0), (x, 1)),
                        dot((i, 1), (x, 1)), dot((i, 2), (x, 0)), dot((i, 0), (x, 2))]
     return out
+
+
+def _implied_threshold(pop, ps, cm, names, step, keys, min_cm):
+    anal = ps.ids.astype(np.int64)
+    n = ps.n
+    pidx = {p: q for q, p in enumerate(ps.ids.tolist())}
+    I, X = keys // n, keys % n
+    want = set(np.r_[I, X].tolist())
+    out = np.zeros((keys.size, 6))
+    mp = int(round(min_cm / step))
+    for ci, name in enumerate(names):
+        grid = np.arange(step / 2, cm.length[name], step)
+        T = _labels_on_grid(pop, anal, ci, grid)
+        u = G._build_units(cm, name, pidx, n)
+        W = {}                                   # (person, class) -> {haplotype: weights (G,)}
+        for j in range(u.H.size):
+            p, k = divmod(int(u.unit[j]), _NK)
+            if p not in want:
+                continue
+            a, b = np.searchsorted(grid, u.x0[j]), np.searchsorted(grid, u.x1[j])
+            if b <= a:
+                continue
+            y = np.arange(a, b)
+            t = (grid[y] - u.x0[j]) / max(u.x1[j] - u.x0[j], 1e-12)
+            arr = W.setdefault((p, k // 2), {}).setdefault(int(u.H[j]), np.zeros(grid.size))
+            arr[y] += u.v0[j] + (u.v1[j] - u.v0[j]) * t
+        cache = {}
+
+        def eqf(h1, h2):
+            key = (min(h1, h2), max(h1, h2))
+            if key not in cache:
+                cache[key] = _runs_at_least(T[h1 // 2, h1 % 2] == T[h2 // 2, h2 % 2], mp)
+            return cache[key]
+
+        def dot(a, b):
+            if a not in W or b not in W:
+                return 0.0
+            return step * sum(float((w1 * w2 * eqf(h1, h2)).sum())
+                              for h1, w1 in W[a].items() for h2, w2 in W[b].items())
+        for q, (i, x) in enumerate(zip(I.tolist(), X.tolist())):
+            out[q] += [dot((i, 0), (x, 0)), dot((i, 1), (x, 0)), dot((i, 0), (x, 1)),
+                       dot((i, 1), (x, 1)), dot((i, 2), (x, 0)), dot((i, 0), (x, 2))]
+    return out
+
+
+def test_pass_at_a_threshold(psgs_path):
+    """Finding F1: segments called at 4 cM.  The pass on them equals the threshold-aware
+    implied classes (runs of shared label of at least 4 cM between the carriers' real
+    haplotypes) for nearly every pair in different windows (the rest at the threshold's edge
+    on the truth's 0.02 cM grid), and D_TT the threshold-aware truth; the helpers at 0 cM give
+    the earlier values, and at 4 cM never more."""
+    from popstatgensim.cohort.relatedness import ibd_segments_among
+    from falconer.ped_impute.segments import SegmentIndex
+    pop, fam, ids, segs, names, cm, ps = psgs_path
+    gidx = ps.ids.astype(np.int64)
+    hs = ibd_segments_among(pop, gidx, min_cm=4.0)
+    tab = dict(id1=hs.i.astype(str), id2=hs.j.astype(str), hap1=hs.hap_i.astype(int),
+               hap2=hs.hap_j.astype(int), chrom=np.array(names)[hs.chrom],
+               start_cm=hs.start_cm, end_cm=hs.end_cm)
+    p4 = G.segment_pass(cm, SegmentIndex(tab))
+    step = 0.02
+    cw = p4.window > 0
+    rng = np.random.default_rng(0)
+    pick = np.sort(rng.choice(np.flatnonzero(~cw), min(150, int((~cw).sum())), replace=False))
+    keys = p4.keys[pick]
+    got = p4.sums.sum(2)[pick]
+    imp4 = _implied(pop, p4, cm, names, step, keys, min_cm=4.0)
+    imp0 = _implied(pop, p4, cm, names, step, keys)
+    assert np.all(imp4 <= imp0 + 1e-9)
+    close = np.abs(got - imp4).max(1) < 0.1
+    assert close.mean() > 0.95, np.abs(got - imp4).max(0)
+    tru4 = _truth(pop, p4, cm, names, step, keys, full=False, min_cm=4.0)
+    assert (np.abs(got[:, 0] - tru4[:, 0]) < 0.1).mean() > 0.95
+    # with min_cm 0 the threshold-aware helpers are the plain ones
+    k2 = keys[:20]
+    assert np.allclose(_implied_threshold(pop, p4, cm, names, step, k2, 0.0), imp0[:20], atol=1e-9)
+    assert np.allclose(_truth_threshold(pop, p4, cm, names, step, k2, False, 0.0),
+                       _truth(pop, p4, cm, names, step, k2, full=False), atol=1e-9)
 
 
 def test_pass_equals_truth(psgs_path):

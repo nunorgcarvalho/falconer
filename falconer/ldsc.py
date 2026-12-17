@@ -165,7 +165,7 @@ class LDScoreResult(Result):
             yield 'mean_l2', nm, (), float(np.mean(col)) if len(col) else math.nan, None
 
 
-def _bedfile(geno, keep, maf_min, n_threads, say):
+def _bedfile(geno, keep, maf_min, n_threads, say, max_samples=None, seed=0):
     L = _fl('ldscore')
     if isinstance(geno, tuple):
         packed, n = geno
@@ -191,14 +191,15 @@ def _bedfile(geno, keep, maf_min, n_threads, say):
             keep_idx = keep.astype(np.int64)
             if keep_idx.size and (keep_idx.min() < 0 or keep_idx.max() >= n_all):
                 raise ValueError('keep indices out of bounds')
-    kw = dict(keep_indivs=keep_idx, mafMin=maf_min, nthreads=_nt(n_threads), say=say)
+    kw = dict(keep_indivs=keep_idx, mafMin=maf_min, nthreads=_nt(n_threads), say=say,
+              max_samples=max_samples, seed=seed)
     if packed is not None:
         return L.BedFile.from_packed(packed, n_all, **kw), m_all
     return L.BedFile.from_dosage(geno, **kw), m_all
 
 
 def ld_scores(geno, window, coords=None, annot=None, chunk=50, maf_min=None, keep=None,
-              n_threads=1, names=None, chrom=None):
+              n_threads=1, names=None, chrom=None, max_samples=None, seed=0):
     """LD Scores (`falconer ldsc --l2`) from genotypes in memory.
 
     geno: one of
@@ -226,13 +227,19 @@ def ld_scores(geno, window, coords=None, annot=None, chunk=50, maf_min=None, kee
       input order, M and M_5_50 are summed over chromosomes, n_snp is summed,
       max_window_snps is the largest, and `messages` are those of each chromosome
       prefixed by its label.
+    max_samples: optional int (>= 3; e.g. 10000).  When the cohort has more individuals
+      than `max_samples`, randomly subsample `max_samples` individuals without replacement
+      (using `seed`) and compute LD Scores with the exact finite-sample unbiased correction
+      r^2 - (1 - r^2) / (n_ref - 2).  With `chrom=`, all chromosomes share the exact same
+      subsampled individuals.
+    seed: RNG seed for `max_samples` subsampling (default 0).
 
     Returns an LDScoreResult whose rows follow the input SNP order."""
     if chrom is None:
         return _ld_scores_one(geno, window, coords, annot, chunk, maf_min, keep, n_threads,
-                              names)
+                              names, max_samples=max_samples, seed=seed)
     return _ld_scores_by_chrom(geno, window, coords, annot, chunk, maf_min, keep, n_threads,
-                               names, chrom)
+                               names, chrom, max_samples=max_samples, seed=seed)
 
 
 def _take_snps(geno, idx):
@@ -245,7 +252,7 @@ def _take_snps(geno, idx):
 
 
 def _ld_scores_by_chrom(geno, window, coords, annot, chunk, maf_min, keep, n_threads, names,
-                        chrom):
+                        chrom, max_samples=None, seed=0):
     chrom = np.asarray(chrom)
     if chrom.ndim != 1:
         raise ValueError('chrom must be a 1-d array with one label per SNP')
@@ -276,7 +283,8 @@ def _ld_scores_by_chrom(geno, window, coords, annot, chunk, maf_min, keep, n_thr
         try:
             parts.append((idx, _ld_scores_one(
                 g, window, None if coords is None else coords[idx],
-                None if annot is None else annot[idx], chunk, maf_min, keep, n_threads, names)))
+                None if annot is None else annot[idx], chunk, maf_min, keep, n_threads, names,
+                max_samples=max_samples, seed=seed)))
         except ValueError as e:
             raise ValueError('chromosome %s: %s' % (lab, e))
     r0 = parts[0][1]
@@ -301,7 +309,7 @@ def _ld_scores_by_chrom(geno, window, coords, annot, chunk, maf_min, keep, n_thr
 
 
 def _ld_scores_one(geno, window, coords=None, annot=None, chunk=50, maf_min=None, keep=None,
-              n_threads=1, names=None):
+              n_threads=1, names=None, max_samples=None, seed=0):
     L = _fl('ldscore')
     msgs, timing = [], {}
     t0 = time.perf_counter()
@@ -309,7 +317,8 @@ def _ld_scores_one(geno, window, coords=None, annot=None, chunk=50, maf_min=None
         raise ValueError('chunk must be a positive integer')
     chunk = int(chunk)
     with _threads(n_threads):
-        bf, m_all = _bedfile(geno, keep, maf_min, n_threads, msgs.append)
+        bf, m_all = _bedfile(geno, keep, maf_min, n_threads, msgs.append,
+                             max_samples=max_samples, seed=seed)
         kept = np.asarray(bf.kept_snps, dtype=np.int64)
         timing['genotypes'] = time.perf_counter() - t0
         t1 = time.perf_counter()
@@ -366,7 +375,11 @@ def _ld_scores_one(geno, window, coords=None, annot=None, chunk=50, maf_min=None
         maf=maf, kept=mask, names=names, n_indiv=int(bf.n), n_snp=int(bf.m),
         window=float(window), chunk=chunk, max_window_snps=max_w, messages=msgs, timing=timing,
         diagnostics={'kernel': 'C' if _fl('kernel').load() is not None else 'numpy',
-                     'n_input_snps': int(m_all)})
+                     'n_input_snps': int(m_all),
+                     'subsampled': bool(getattr(bf, 'subsampled', False)),
+                     'n_indiv_full': int(getattr(bf, 'n_before_subsample', bf.n)),
+                     'max_samples': getattr(bf, 'max_samples', None),
+                     'seed': int(getattr(bf, 'seed', 0))})
 
 
 # --------------------------------------------------------------------------

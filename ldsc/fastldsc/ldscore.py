@@ -93,6 +93,37 @@ def _filter(fname, noun, verb, merge_obj, log):
 # --------------------------------------------------------------------------
 # genotypes
 # --------------------------------------------------------------------------
+def subsample_indivs(n_all, keep_indivs=None, max_samples=None, seed=0):
+    '''Subsample up to `max_samples` individuals without replacement from `keep_indivs` (or
+    `0..n_all-1`), returning `(keep_out, subsampled, n_full)` with indices sorted for cache-
+    friendly `.bed` access.  When `max_samples` is None or >= the pool size, returns
+    `keep_indivs` unchanged.'''
+    if keep_indivs is not None:
+        pool = np.ascontiguousarray(keep_indivs, dtype=np.int64).reshape(-1)
+        if pool.size and (pool.min() < 0 or pool.max() >= n_all):
+            raise ValueError('keep_indivs indices out of bounds')
+        n_full = int(len(pool))
+    else:
+        pool = None
+        n_full = int(n_all)
+    if max_samples is None:
+        return pool, False, n_full
+    if isinstance(max_samples, bool) or not isinstance(max_samples, (int, np.integer)):
+        raise ValueError('max_samples must be an integer >= 3, got %r' % (max_samples,))
+    max_s = int(max_samples)
+    if max_s < 3:
+        raise ValueError('max_samples must be >= 3 (needed for n_ref - 2 bias correction), got %d' % max_s)
+    if n_full <= max_s:
+        return pool, False, n_full
+    rng = np.random.default_rng(int(seed))
+    if pool is None:
+        sub = np.sort(rng.choice(n_all, size=max_s, replace=False)).astype(np.int64)
+    else:
+        idx = np.sort(rng.choice(n_full, size=max_s, replace=False))
+        sub = np.ascontiguousarray(pool[idx], dtype=np.int64)
+    return np.ascontiguousarray(sub, dtype=np.int64), True, n_full
+
+
 class BedFile(object):
     '''PLINK .bed (SNP-major), memory mapped.  Mirrors LDSC's PlinkBEDFile filters.
 
@@ -102,10 +133,12 @@ class BedFile(object):
     SNPs are always dropped) and it is not heterozygous or missing in every individual.
     `standardized` mean-imputes missing calls and divides by the population SD (divisor n).
 
-    `from_packed` / `from_dosage` build the same object from genotypes held in memory.'''
+    `from_packed` / `from_dosage` build the same object from genotypes held in memory.
+    `max_samples` (with `seed`) subsamples up to `max_samples` individuals without
+    replacement so LD Scores use the exact finite-sample correction r^2 - (1 - r^2)/(n_ref - 2).'''
 
     def __init__(self, fname, n_all, m_all, keep_snps=None, keep_indivs=None, mafMin=None,
-                 nthreads=0, log=None):
+                 nthreads=0, log=None, max_samples=None, seed=0):
         if not fname.endswith('.bed'):
             raise ValueError('.bed filename must end in .bed')
         bps = (n_all + 3) // 4
@@ -118,11 +151,12 @@ class BedFile(object):
             raise IOError("Plink .bed file has {n1} bits, expected {n2}".format(
                 n1=(len(raw) - 3) * 8, n2=bps * m_all * 8))
         self.raw = raw
-        self._setup(raw[3:], n_all, m_all, keep_snps, keep_indivs, mafMin, nthreads, print)
+        self._setup(raw[3:], n_all, m_all, keep_snps, keep_indivs, mafMin, nthreads, print,
+                    max_samples=max_samples, seed=seed)
 
     @classmethod
     def from_packed(cls, packed, n, keep_snps=None, keep_indivs=None, mafMin=None, nthreads=0,
-                    say=print):
+                    say=print, max_samples=None, seed=0):
         '''The same object over genotypes already in memory in PLINK's SNP-major 2-bit layout:
         `packed` is (m, ceil(n/4)) uint8, the .bed body without its 3-byte header (one row
         per SNP; codes 00 = no copy of A2, 10 = one, 11 = two, 01 = missing).  Used without
@@ -136,12 +170,12 @@ class BedFile(object):
         self = cls.__new__(cls)
         self.raw = None
         self._setup(packed.reshape(-1), n, packed.shape[0], keep_snps, keep_indivs, mafMin,
-                    nthreads, say)
+                    nthreads, say, max_samples=max_samples, seed=seed)
         return self
 
     @classmethod
     def from_dosage(cls, G, keep_snps=None, keep_indivs=None, mafMin=None, nthreads=0,
-                    say=print):
+                    say=print, max_samples=None, seed=0):
         '''The same object from an (n individuals, m SNPs) matrix of hard calls, packed once
         to 2 bits.  G counts copies of A2, LDSC's counted allele, so `unpack` gives G back;
         missing calls are -1 (integer input) or NaN (float input).  LD Scores and the MAF
@@ -155,9 +189,10 @@ class BedFile(object):
         # falconer.geno packs copies of A1 = 2 - copies of A2 (missing stays missing)
         a1 = 2.0 - G if G.dtype.kind == 'f' else np.where(G == -1, -1, 2 - G.astype(np.int8))
         return cls.from_packed(Bed.from_dosage(a1).packed, G.shape[0], keep_snps, keep_indivs,
-                               mafMin, nthreads, say)
+                               mafMin, nthreads, say, max_samples=max_samples, seed=seed)
 
-    def _setup(self, bed, n_all, m_all, keep_snps, keep_indivs, mafMin, nthreads, say):
+    def _setup(self, bed, n_all, m_all, keep_snps, keep_indivs, mafMin, nthreads, say,
+               max_samples=None, seed=0):
         self.bps = (n_all + 3) // 4
         self.bed = bed
         self.n_all = n_all
@@ -167,10 +202,21 @@ class BedFile(object):
             keep_indivs = np.ascontiguousarray(keep_indivs, dtype=np.int64)
             if np.any(keep_indivs > n_all):
                 raise ValueError('keep_indivs indices out of bounds')
-            self.keep = keep_indivs
-            self.n = len(keep_indivs)
+        keep_use, subsampled, n_full = subsample_indivs(
+            n_all, keep_indivs=keep_indivs, max_samples=max_samples, seed=seed)
+        self.n_before_subsample = int(n_full)
+        self.subsampled = bool(subsampled)
+        self.max_samples = None if max_samples is None else int(max_samples)
+        self.seed = int(seed)
+        if keep_use is not None:
+            self.keep = keep_use
+            self.n = len(keep_use)
             if self.n > 0:
-                say('After filtering, {n} individuals remain'.format(n=self.n))
+                if subsampled:
+                    say('Subsampled {n} of {nf} individuals for LD Score estimation (seed={s})'.format(
+                        n=self.n, nf=n_full, s=self.seed))
+                else:
+                    say('After filtering, {n} individuals remain'.format(n=self.n))
             else:
                 raise ValueError('After filtering, no individuals remain')
         if keep_snps is not None:
@@ -315,9 +361,47 @@ def dense_to_csr(annot, nthreads=0):
     return indptr, np.ascontiguousarray(cols, dtype=np.int32), data
 
 
-def ld_scores(geno, block_left, c, annot_csr, n_a, nthreads=0):
+def ld_scores(geno, block_left, c, annot_csr, n_a, nthreads=0, max_samples=None, seed=0):
     '''Annotation-weighted sums of unbiased r^2 (m x n_a), equivalent to
-    LDSC's ldScoreVarBlocks.'''
+    LDSC's ldScoreVarBlocks.  If `max_samples` is given and `geno.n > max_samples`,
+    subsamples `max_samples` individuals without replacement and applies the exact
+    finite-sample correction r^2 - (1 - r^2) / (n_ref - 2) on the subsample.'''
+    if max_samples is not None:
+        keep_sub, subsampled, _ = subsample_indivs(
+            geno.n_all, keep_indivs=geno.keep, max_samples=max_samples, seed=seed)
+        if subsampled:
+            m_all = len(geno.bed) // geno.bps
+            sub_bf = BedFile.__new__(BedFile)
+            sub_bf.raw = geno.raw
+            sub_bf._setup(geno.bed, geno.n_all, m_all, keep_snps=geno.kept_snps,
+                          keep_indivs=keep_sub, mafMin=0.0, nthreads=nthreads,
+                          say=lambda *_: None)
+            pos = np.searchsorted(geno.kept_snps, sub_bf.kept_snps)
+            # Map block_left and annot_csr onto subsampled kept SNPs
+            if len(pos) == geno.m:
+                geno = sub_bf
+            else:
+                # Remap block_left and annot_csr for the surviving polymorphic SNPs
+                bl_sub = np.searchsorted(pos, block_left[pos], side='left').astype(np.int64)
+                ip, ix, dt = annot_csr
+                new_ip = np.zeros(len(pos) + 1, dtype=np.int64)
+                counts = np.diff(ip)[pos]
+                np.cumsum(counts, out=new_ip[1:])
+                new_ix = np.empty(new_ip[-1], dtype=np.int32)
+                new_dt = np.empty(new_ip[-1], dtype=np.float64)
+                off = 0
+                for p_old in pos:
+                    a, b = ip[p_old], ip[p_old + 1]
+                    k = b - a
+                    if k:
+                        new_ix[off:off + k] = ix[a:b]
+                        new_dt[off:off + k] = dt[a:b]
+                        off += k
+                sub_res = ld_scores(sub_bf, bl_sub, c, (new_ip, new_ix, new_dt), n_a,
+                                    nthreads=nthreads)
+                out = np.full((geno.m, n_a), np.nan, dtype=np.float64)
+                out[pos] = sub_res
+                return out
     m = geno.m
     plan = make_plan(block_left, c, m)
     cor_sum = np.zeros((m, n_a), dtype=np.float64)
@@ -635,7 +719,9 @@ def ldscore(args, log):
 
     log.log('Reading genotypes from {fname}'.format(fname=array_file))
     geno = BedFile(array_file, n, m, keep_snps=keep_snps, keep_indivs=keep_indivs,
-                   mafMin=args.maf, nthreads=nthreads, log=log)
+                   mafMin=args.maf, nthreads=nthreads, log=log,
+                   max_samples=getattr(args, 'max_samples', None),
+                   seed=getattr(args, 'seed', 0))
     kept = geno.kept_snps
     tick('genotype counts + MAF filter')
     for st in sets:

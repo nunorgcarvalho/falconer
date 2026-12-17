@@ -100,7 +100,8 @@ from ._tools import import_tool
 from .results import Result, estimate_name
 from .threads import blas_threads
 
-__all__ = ['GRMSet', 'BedGRM', 'GremlResult', 'fit', 'fit_bed', 'fit_multishift', 'fit_glmm', 'eigen', 'h2_eigen']
+__all__ = ['GRMSet', 'BedGRM', 'GremlResult', 'fit', 'fit_bed', 'fit_multishift',
+           'fit_rhe_mc', 'fit_glmm', 'eigen', 'h2_eigen']
 
 _INIT_MAX_TOL = 1e-4          # the program's floor on tol (fastgreml.py)
 _NEG_EIG_TOL = 1e-6           # relative size of a negative eigenvalue that makes a GRM indefinite
@@ -292,7 +293,7 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
         distribution='Rademacher', cg_tol=1e-5, max_iter=20, tol=0.01, add_intercept=True,
         prevalence=None, share=None, log=None, n_threads=None, traits=None, covariate_names=None,
         grm_names=None, h2_init=0.5, vc_init=None, control_variates=True, nystrom=True,
-        se_at='estimates', mask=None, psd=None):
+        se_at='estimates', mask=None, psd=None, deflate_pcs=0, hutch_pcs=None, n_blocks=100):
     """REML fit of a (multi-component, multi-trait) linear mixed model.  Returns a
     GremlResult (see the module docstring for the conventions).
 
@@ -477,8 +478,22 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
                 traits=traits, covariate_names=None if covariate_names is None else covariate_names,
                 grm_name=comps[0], n_threads=nt, log=log,
             )
+        if solver == 'rhe':
+            if rw is not None:
+                raise ValueError("solver='rhe' does not support error weights rw")
+            if not getattr(G, 'matrix_free', False):
+                raise ValueError("solver='rhe' requires a matrix-free BedGRM (or call greml.fit_rhe_mc on genotypes)")
+            res_rhe = fit_rhe_mc(
+                G, Y if T > 1 else Y[:, 0], X if not add_intercept else X[:, 1:],
+                add_intercept=add_intercept, n_probes=n_probes, n_blocks=n_blocks,
+                seed=seed, distribution=distribution,
+                prevalence=prevalence if T > 1 else (None if prevalence is None else prevalence[0]),
+                traits=traits, covariate_names=None if covariate_names is None else covariate_names,
+                grm_names=comps, n_threads=nt, log=log,
+            )
+            return res_rhe
         if getattr(G, 'matrix_free', False) and solver != 'pcg':
-            raise ValueError("matrix-free BedGRM supports solver='auto', 'pcg', or 'multishift' (got %r)" % (solver,))
+            raise ValueError("matrix-free BedGRM supports solver='auto', 'pcg', 'multishift', or 'rhe' (got %r)" % (solver,))
         prev = share.model if isinstance(share, GremlResult) else share
         can_mask = (T == 1 and rw is None and solver != 'eigen')
         if mask_req is True and not can_mask and n < n_all:
@@ -525,11 +540,18 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
             Qm[used] = Q
             model = Model(grms_fit, Ym, Qm, rw=None, n_probes=n_probes, seed=seed, distribution=distribution,
                           solver=solver, double=double, cg_tol=cg_tol, control_variates=control_variates,
-                          log=say, share=prev, nystrom=nystrom, mask=ok)
+                          log=say, share=prev, nystrom=nystrom, mask=ok,
+                          deflate_pcs=deflate_pcs, hutch_pcs=hutch_pcs)
         else:
+            hp_sub = None
+            if hutch_pcs is not None:
+                hp_arr = np.asarray(hutch_pcs[0] if isinstance(hutch_pcs, (tuple, list)) else hutch_pcs,
+                                    dtype=np.float64)
+                hp_sub = hp_arr if n == n_all else hp_arr[used]
             model = Model(grms_fit, Ys, Q, rw=rw, n_probes=n_probes, seed=seed, distribution=distribution,
                           solver=solver, double=double, cg_tol=cg_tol, control_variates=control_variates,
-                          log=say, share=prev, nystrom=nystrom)
+                          log=say, share=prev, nystrom=nystrom,
+                          deflate_pcs=deflate_pcs, hutch_pcs=hp_sub)
         # ---- starting values
         if isinstance(init, str) and init == 'mph':
             vci = np.ones(K) if vc_init is None else np.asarray(vc_init, dtype=np.float64)
@@ -586,7 +608,8 @@ def fit(grms, Y, X=None, rw=None, *, solver='auto', init='he', double=False, n_p
                 masked=use_mask)
     if solver in ('pcg', 'chol'):
         sv = model.solver
-        diag.update(n_factor=sv.n_factor, n_cg_solves=len(sv.n_cg), n_cg_iter=list(sv.n_cg), n_matvec=sv.n_matvec)
+        diag.update(n_factor=sv.n_factor, n_cg_solves=len(sv.n_cg), n_cg_iter=list(sv.n_cg),
+                    n_matvec=sv.n_matvec, deflate_pcs=int(model.s_deflate))
     if evals is not None:
         diag['min_eigenvalue'] = float(evals.min())
     if enrich_note is not None:
@@ -1203,6 +1226,226 @@ def fit_multishift(grms, Y, X=None, *, pcs=None, n_pcs='auto', max_krylov=80, la
                     rfit, Xg, Q, Rq, float(pmean[local_i]), float(psd_y[local_i]),
                     t_names[orig_t], comp_name, cnames, used, prev_list[orig_t],
                     kdiag, tm, msgs,
+                )
+    return results[0] if single else results
+
+
+def _summarize_rhe_trait(rhe, local_i, X, Q, Rq, y_std, pheno_mean, pheno_sd, trait_name,
+                         comps, cnames, used, prevalence, timing, msgs):
+    '''Build a standard GremlResult for one trait fitted by matrix-free RHE-mc.'''
+    from math import erfc, sqrt
+    K = len(comps)
+    nv = K + 1
+    n, c = X.shape
+    theta = rhe['theta'][:, local_i].copy()
+    cov_std = rhe['cov_std'][local_i].copy()
+    sd2 = pheno_sd * pheno_sd
+    var = theta * sd2
+    cov_s = cov_std * (sd2 * sd2)
+    pve = rhe['pve'][local_i].copy()
+    pve_cov = rhe['pve_cov'][local_i].copy()
+    h2 = np.array([float(rhe['h2'][local_i])], dtype=np.float64)
+    h2_v = float(rhe['h2_var'][local_i])
+    h2_se = np.array([math.sqrt(max(h2_v, 0.0)) if np.isfinite(h2_v) else math.nan], dtype=np.float64)
+
+    enr = enr_se = enr_cov = None
+    if K > 1 and rhe['enrichment'] is not None:
+        enr = np.full(nv, np.nan, dtype=np.float64)
+        enr[:K] = rhe['enrichment'][local_i]
+        enr_cov = np.full((nv, nv), np.nan, dtype=np.float64)
+        enr_cov[:K, :K] = rhe['enrichment_cov'][local_i]
+        enr_se = np.full(nv, np.nan, dtype=np.float64)
+        with np.errstate(invalid='ignore'):
+            enr_se[:K] = np.sqrt(np.maximum(np.diag(rhe['enrichment_cov'][local_i]), 0.0))
+
+    # OLS fixed effects (standard for method-of-moments RHE-mc)
+    Rb = np.linalg.inv(Rq)
+    qty = Q.T @ y_std
+    resid = y_std - Q @ qty
+    s2_ols = float(resid @ resid) / max(n - c, 1)
+    blue = Rb @ qty
+    blue_var = s2_ols * (Rb @ Rb.T)
+    adj_mean = np.linalg.solve(X.T @ X, X.T @ np.ones(n))
+    adj_pred = X @ adj_mean
+    shifting = abs(adj_pred.max() - 1.0) < 1e-4 and abs(adj_pred.min() - 1.0) < 1e-4
+    b = blue.copy()
+    if shifting:
+        b += adj_mean * pheno_mean / pheno_sd
+    beta = np.zeros((1, c))
+    beta_se = np.zeros((1, c))
+    beta_p = np.zeros((1, c))
+    beta_cov = blue_var * sd2
+    for j in range(c):
+        chi = blue[j] ** 2 / blue_var[j, j] if blue_var[j, j] > 0 else 0.0
+        beta[0, j] = b[j] * pheno_sd
+        beta_se[0, j] = math.sqrt(max(blue_var[j, j], 0.0)) * pheno_sd
+        beta_p[0, j] = erfc(sqrt(chi) * sqrt(0.5)) if chi > 0 else 1.0
+
+    # Liability-scale h2 (Lee et al. 2011)
+    h2_liab = h2_liab_se = prev_arr = None
+    if prevalence is not None:
+        from statistics import NormalDist
+        prev_arr = np.array([float(prevalence)], dtype=np.float64)
+        h2_liab = np.full((1, K + 1), np.nan)
+        h2_liab_se = np.full((1, K + 1), np.nan)
+        Kp = float(prevalence)
+        P = float(pheno_mean)
+        if 0 < Kp < 1 and 0 < P < 1:
+            z = NormalDist().pdf(NormalDist().inv_cdf(1 - Kp))
+            fac = Kp ** 2 * (1 - Kp) ** 2 / (z ** 2 * P * (1 - P))
+            h2_liab[0, :K] = pve[:K] * fac
+            h2_liab[0, K] = h2[0] * fac
+            h2_liab_se[0, :K] = _sd(pve_cov)[:K] * fac
+            h2_liab_se[0, K] = h2_se[0] * fac
+
+    diag = dict(rhe['diagnostics'], logL_at='not available', se_method='block_jackknife')
+    return GremlResult(
+        traits=[trait_name], components=list(comps), covariates=list(cnames), blocks=[(0, 0)],
+        names=_param_names([trait_name], comps, [(0, 0)]), n=int(n),
+        var=var, var_se=_sd(cov_s), cov=cov_s,
+        pve=pve, pve_se=_sd(pve_cov), h2=h2, h2_se=h2_se,
+        logL=math.nan, converged=True, n_iter=0, solver='rhe',
+        theta=theta, pve_cov=pve_cov,
+        enrichment=enr, enrichment_se=enr_se, enrichment_cov=enr_cov,
+        beta=beta, beta_se=beta_se, beta_p=beta_p, beta_cov=beta_cov,
+        prevalence=prev_arr, h2_liab=h2_liab, h2_liab_se=h2_liab_se,
+        pheno_mean=np.array([pheno_mean]), pheno_sd=np.array([pheno_sd]),
+        individuals=used, messages=list(msgs), timing=dict(timing), diagnostics=diag,
+    )
+
+
+def fit_rhe_mc(geno, Y, X=None, *, classes=None, class_names=None, alpha=-1.0, freq=None,
+               rows=None, precision='float32', n_probes=25, n_blocks=100, seed=0,
+               distribution='Rademacher', add_intercept=True, prevalence=None,
+               traits=None, covariate_names=None, grm_names=None, common_individuals=False,
+               n_threads=None, log=None):
+    """Matrix-free Randomized Haseman-Elston Multi-Component (RHE-mc) regression directly
+    from 2-bit PLINK `.bed` genotypes via `bedops`.
+
+    Computes variance components, PVE, total h2, enrichments (K > 1), and genomic SNP-block
+    jackknife SEs across K >= 1 disjoint SNP partitions and T >= 1 traits in 2 streaming
+    passes over `.bed`, without ever forming an n x n GRM.
+
+    geno      `BedGRM`, `falconer.geno.Bed`, PLINK prefix string (mmap), `(packed, n)` tuple,
+              or `(n, m)` hard-call dosage array
+    Y         (n,) for a single trait (returns GremlResult) or (n, T) for T traits sharing
+              the genotypes (returns a list of T GremlResults)
+    X         (n, c) covariates or None (intercept added when add_intercept=True)
+    classes, class_names, alpha, freq, rows, precision
+              SNP partition and standardization options (same as `BedGRM` / `fit_bed`; ignored
+              if `geno` is already a `BedGRM`)
+    n_probes  number of Rademacher/Gaussian Hutchinson probes (default 25)
+    n_blocks  number of contiguous genomic SNP jackknife blocks for SEs (default 100; 0 to skip)
+    common_individuals
+              when True and Y has per-trait missing values, restrict all traits to their common
+              observed individuals so all T traits run in one pass; when False (default),
+              traits sharing identical missingness share one pass
+    """
+    t_start = time.time()
+    msgs = []
+    say = _logger(log, msgs)
+    fg_analysis = import_tool('fastgreml', 'analysis')
+    inout = import_tool('fastgreml', 'inout')
+    rhe_mod = import_tool('fastgreml', 'rhe')
+    from scipy.linalg import qr
+
+    nt = int(n_threads) if n_threads else getattr(geno, 'nt', 1)
+    if getattr(geno, 'matrix_free', False):
+        G = geno
+    else:
+        G = BedGRM(geno, classes=classes, class_names=class_names, alpha=alpha, freq=freq,
+                   rows=rows, precision=precision, names=grm_names, n_threads=nt)
+    n_all, K = G.n, G.K
+    if grm_names is not None and len(grm_names) != K:
+        raise ValueError('grm_names must name each partition (%d)' % K)
+    if grm_names is None and (isinstance(classes, dict) or class_names is not None or
+                              getattr(geno, 'matrix_free', False)):
+        comps = _unique(G.names if len(set(G.names)) == K else ['%d' % (i + 1) for i in range(K)],
+                        'grm_names')
+    else:
+        comps = _unique(['%d' % (i + 1) for i in range(K)] if grm_names is None else grm_names,
+                        'grm_names')
+
+    Y_arr = np.asarray(Y, dtype=np.float64)
+    single = Y_arr.ndim == 1
+    if single:
+        Y_arr = Y_arr[:, None]
+    if Y_arr.ndim != 2 or Y_arr.shape[0] != n_all:
+        raise ValueError('Y must have %d rows, got %s' % (n_all, Y_arr.shape))
+    T = Y_arr.shape[1]
+    t_names = list(traits) if traits is not None else (['y'] if T == 1 else ['y%d' % (j + 1) for j in range(T)])
+    if len(t_names) != T:
+        raise ValueError('traits must name each column of Y')
+    t_names = _unique(t_names, 'traits')
+
+    if X is None:
+        X_arr = np.zeros((n_all, 0), dtype=np.float64)
+        cnames0 = []
+    else:
+        X_arr = np.asarray(X, dtype=np.float64)
+        if X_arr.ndim == 1:
+            X_arr = X_arr[:, None]
+        if X_arr.shape[0] != n_all:
+            raise ValueError('X must have %d rows, got %s' % (n_all, X_arr.shape))
+        cnames0 = list(covariate_names) if covariate_names is not None else [
+            'x%d' % (j + 1) for j in range(X_arr.shape[1])]
+        if len(cnames0) != X_arr.shape[1]:
+            raise ValueError('covariate_names must name each column of X')
+    if add_intercept:
+        X_arr = np.column_stack([np.ones(n_all), X_arr])
+        cnames0 = ['intercept'] + cnames0
+    cnames0 = _unique(cnames0, 'covariate names (with the added intercept)')
+    if X_arr.shape[1] == 0:
+        raise ValueError('no fixed effects: add_intercept=False needs covariates in X')
+
+    if prevalence is not None:
+        pv = list(prevalence) if np.ndim(prevalence) else [prevalence] * T
+        if len(pv) != T:
+            raise ValueError('prevalence: one value, or one per trait')
+        prev_list = [None if v is None or not np.isfinite(v) else float(v) for v in pv]
+    else:
+        prev_list = [None] * T
+
+    ok_x = np.all(np.isfinite(X_arr), axis=1)
+    if common_individuals:
+        ok_all = ok_x & np.all(np.isfinite(Y_arr), axis=1)
+        groups = [(ok_all, list(range(T)))]
+    else:
+        gmap = {}
+        for j in range(T):
+            ok_j = ok_x & np.isfinite(Y_arr[:, j])
+            key = ok_j.tobytes()
+            if key not in gmap:
+                gmap[key] = (ok_j, [])
+            gmap[key][1].append(j)
+        groups = list(gmap.values())
+
+    results = [None] * T
+    with blas_threads(nt):
+        for ok_g, t_idxs in groups:
+            used = np.nonzero(ok_g)[0]
+            n = len(used)
+            if n < 10:
+                raise ValueError('there are <10 individuals in analysis.')
+            Gs = G if n == n_all else G.subset(used)
+            Xg, cnames = inout.independent_columns(X_arr[used], list(cnames0), say)
+            Yg = Y_arr[np.ix_(used, t_idxs)]
+            pmean, psd_y, Ys = fg_analysis.standardize(Yg)
+            if not np.all(psd_y > 0):
+                raise ValueError('a phenotype has no variance')
+            Q, Rq = qr(Xg, mode='economic')
+            rhe = rhe_mod.fit_rhe_mc(
+                Gs, Ys, Q, n_probes=n_probes, n_blocks=n_blocks,
+                seed=seed, distribution=distribution, log=say,
+            )
+            tm = dict(rhe['timing'])
+            tm['total'] = time.time() - t_start
+            for local_i, orig_t in enumerate(t_idxs):
+                results[orig_t] = _summarize_rhe_trait(
+                    rhe, local_i, Xg, Q, Rq, Ys[:, local_i],
+                    float(pmean[local_i]), float(psd_y[local_i]),
+                    t_names[orig_t], comps, cnames, used, prev_list[orig_t],
+                    tm, msgs,
                 )
     return results[0] if single else results
 

@@ -87,7 +87,8 @@ def _positive(name, x):
     return v
 
 
-def ld_from_blocks(blocks, psd=True, svd_fallback=True, n_threads=1, psd_method='eigh'):
+def ld_from_blocks(blocks, psd=True, svd_fallback=True, n_threads=1, psd_method='eigh',
+                   ld_var_keep=1.0):
     """LD blocks held in memory -> the sampler's LD object (fastprscs.mcmc.LD).
 
     blocks: a list of (m_b, m_b) correlation matrices (or one 2-D array for a single block),
@@ -101,16 +102,26 @@ def ld_from_blocks(blocks, psd=True, svd_fallback=True, n_threads=1, psd_method=
     n_threads: threads for the eigendecompositions / SVDs (the result does not depend on it).
     psd_method: 'eigh' (default; LAPACK dsyevd, retains exact positive factor B for Woodbury
         on rank-deficient blocks) or 'svd' (legacy PRS-CS dgesdd projection).
+    ld_var_keep: fraction of positive eigenvalue variance retained in low-rank Woodbury
+        factor B_r (default 1.0 = exact PSD; e.g. 0.995 retains 99.5% variance in B_r plus
+        exact diagonal residual d_res = max(0, diag(D) - rowSums(B_r^2)) to preserve diag 1.0,
+        cutting LD RAM 5-8x and accelerating full-rank panels via Woodbury).
 
     The object holds the blocks in memory shared with the kernel, can be reused for any
     number of traits, phi values and replicates on the same SNPs, and should be closed when
     done (`ld.close()`, or use it in a `with` block).  Attributes: `p` (number of SNPs),
-    `blocks`, `sizes` (block sizes including empty ones), `ranks` (positive rank per block),
-    `n_woodbury` (blocks using exact Woodbury), `svd_fallback_blocks`."""
+    `blocks`, `sizes` (block sizes including empty ones), `ranks` (retained rank per block),
+    `n_woodbury` (blocks using Woodbury), `nbytes` (retained LD memory in bytes),
+    `svd_fallback_blocks`."""
     mcmc = _tool('mcmc')
     n_threads = _int('n_threads', n_threads, 1)
     if psd_method not in ('eigh', 'svd'):
         raise ValueError("psd_method must be 'eigh' or 'svd', got %r" % (psd_method,))
+    ld_var_keep = _positive('ld_var_keep', ld_var_keep)
+    if ld_var_keep > 1.0:
+        raise ValueError('ld_var_keep must lie in (0, 1], got %r' % (ld_var_keep,))
+    if ld_var_keep < 1.0 and (not psd or psd_method != 'eigh'):
+        raise ValueError("ld_var_keep < 1.0 requires psd=True and psd_method='eigh'")
     if isinstance(blocks, np.ndarray) and blocks.ndim == 2:
         blocks = [blocks]
     if isinstance(blocks, (str, bytes)) or not hasattr(blocks, '__iter__'):
@@ -134,21 +145,26 @@ def ld_from_blocks(blocks, psd=True, svd_fallback=True, n_threads=1, psd_method=
         pos.append(k)
     if not out:
         raise ValueError('no LD block with any SNP')
-    fell, factors, ranks = [], None, None
+    keep_dense = (ld_var_keep >= 1.0)
+    fell, factors, dres, ranks = [], None, None, None
     if psd:
-        fell_idx, factors, ranks = mcmc.project_blocks(
-            out, n_threads, bool(svd_fallback), method=psd_method, return_factors=True)
+        fell_idx, factors, dres, ranks = mcmc.project_blocks(
+            out, n_threads, bool(svd_fallback), method=psd_method,
+            return_factors=True, return_dres=True, ld_var_keep=ld_var_keep,
+            reconstruct_dense=keep_dense)
         fell = [pos[k] for k in fell_idx]
     if fell:
         warnings.warn('the SVD of LD block(s) %s did not converge with LAPACK gesdd (PRS-CS stops '
                       'there); gesvd was used instead' % ','.join(str(k) for k in sorted(fell)),
                       RuntimeWarning, stacklevel=2)
-    ld = mcmc.LD(out, sizes, factors=factors, ranks=ranks, want_f32=True)
+    ld = mcmc.LD(out, sizes, factors=factors, dres=dres, ranks=ranks, want_f32=True,
+                 ld_var_keep=ld_var_keep, keep_dense=keep_dense)
     ld.svd_fallback_blocks = sorted(fell)
     return ld
 
 
-def ld_from_ref(ref_dir, chroms, sst_dicts, *, n_threads=1, svd_fallback=True, psd_method='eigh'):
+def ld_from_ref(ref_dir, chroms, sst_dicts, *, n_threads=1, svd_fallback=True, psd_method='eigh',
+                ld_var_keep=1.0):
     """Load HDF5 LD blocks ONCE per chromosome for one or many traits from a PRS-CS reference
     panel (`ref_dir`), returning a dict `{chrom: [LD, ...]}` aligned to `sst_dicts` (a list of
     `parse.parse_sumstats` dicts per chromosome, or `{chrom: [sst_dict, ...]}`).
@@ -158,6 +174,9 @@ def ld_from_ref(ref_dir, chroms, sst_dicts, *, n_threads=1, svd_fallback=True, p
     dataset from disk only once."""
     parse, mcmc = _tool('parse'), _tool('mcmc')
     n_threads = _int('n_threads', n_threads, 1)
+    ld_var_keep = _positive('ld_var_keep', ld_var_keep)
+    if ld_var_keep > 1.0:
+        raise ValueError('ld_var_keep must lie in (0, 1], got %r' % (ld_var_keep,))
     chrom_list = [int(c) for c in chroms]
     ref = parse.Reference(ref_dir, chrom_list)
     reader = mcmc.LDReader(ref)
@@ -167,7 +186,7 @@ def ld_from_ref(ref_dir, chroms, sst_dicts, *, n_threads=1, svd_fallback=True, p
         if isinstance(sds, dict):
             sds = [sds]
         out[c] = reader.load_many(c, sds, n_threads=n_threads, svd_fallback=bool(svd_fallback),
-                                  psd_method=psd_method)
+                                  psd_method=psd_method, ld_var_keep=ld_var_keep)
     return out
 
 
@@ -305,28 +324,36 @@ def _as_ld_list(ld, mcmc):
     return None, False, True
 
 
-def fit(ld, beta_mrg, n, *, a=1.0, b=0.5, phi=None, n_iter=1000, n_burnin=500, thin=5, seed=None,
+def fit(ld, beta_mrg, n, *, a=1.0, b=0.5, phi=None, n_iter=None, n_burnin=None, thin=5, seed=None,
         keep_samples=False, count_kept=False, linalg='fast', n_threads=1, maf=None, stream='auto',
-        traits=None, ld_names=None, rao_blackwell='auto', legacy_rng=None):
+        traits=None, ld_names=None, rao_blackwell='auto', legacy_rng=None, ld_var_keep=None,
+        preset=None):
     """Run PRS-CS on aligned arrays; returns a PrscsResult.
 
     ld: an LD object from `ld_from_blocks` (reusable), a list of them (one chain per object:
         the command's per-chromosome fit, see the module docstring), or the blocks themselves
-        (converted with ld_from_blocks(blocks, n_threads=n_threads) and released afterwards).
+        (converted with ld_from_blocks(blocks, n_threads=n_threads, ld_var_keep=...) and
+        released afterwards).
     beta_mrg: (p,) standardized marginal effects (`standardized_marginal`), or (p, T) for T
         traits, in the order and orientation of the LD blocks; p = total SNPs of `ld`.
     n: GWAS sample size, a scalar or one per trait.
     a, b: the Strawderman-Berger prior's parameters (PRS-CS defaults 1 and 0.5).
     phi: global shrinkage; None or 'auto' learns it from the data (PRS-CS's default), a
         number fixes it, a list runs every value (one chain per trait and value, one pass).
-    n_iter, n_burnin, thin: MCMC length, burn-in and thinning (PRS-CS defaults).
+    n_iter, n_burnin, thin: MCMC length, burn-in and thinning (defaults 1000 / 500 / 5, or
+        350 / 150 / 5 with preset='fast').
+    preset: None / 'default' (1000/500 exact LD) or 'fast' (Rao-Blackwellized short-chain
+        preset: n_iter=350, n_burnin=150, rao_blackwell=True, and ld_var_keep=0.995 when
+        raw LD blocks are passed).
+    ld_var_keep: forwarded to `ld_from_blocks` when raw LD blocks are passed (default 1.0,
+        or 0.995 under preset='fast').
     seed: integer seed of every chain's RandomState (None: not reproducible).
     keep_samples: also return the posterior draws (memory p x draws per chain).
     count_kept: divide posterior means by the number of retained draws instead of PRS-CS's
         int((n_iter - n_burnin) / thin), which differs when thin does not divide both
         (required with keep_samples in that case).
-    linalg: 'fast' (blocked Cholesky; the command's default) or 'exact' (PRS-CS's own LAPACK
-        calls; identical output by construction, about 1.7 times slower).
+    linalg: 'fast' (blocked Cholesky / Woodbury; the command's default) or 'exact' (PRS-CS's
+        own LAPACK calls; requires ld_var_keep=1.0).
     n_threads: the kernel's threads (chains and blocks in parallel); results do not depend on it.
     maf: (p,) allele frequencies in the LD panel, for `beta_per_allele`.
     stream: where normal and gamma variates are drawn: 'auto', 'c' or 'numpy' (as --stream).
@@ -341,6 +368,24 @@ def fit(ld, beta_mrg, n, *, a=1.0, b=0.5, phi=None, n_iter=1000, n_burnin=500, t
     mcmc, kernel = _tool('mcmc'), _tool('kernel')
 
     # ---- arguments ---------------------------------------------------------------------------
+    if preset not in (None, 'default', 'fast'):
+        raise ValueError("preset must be None, 'default', or 'fast', got %r" % (preset,))
+    if preset == 'fast':
+        if n_iter is None:
+            n_iter = 350
+        if n_burnin is None:
+            n_burnin = 150
+        if rao_blackwell == 'auto':
+            rao_blackwell = True
+        if ld_var_keep is None:
+            ld_var_keep = 0.995
+    else:
+        if n_iter is None:
+            n_iter = 1000
+        if n_burnin is None:
+            n_burnin = 500
+        if ld_var_keep is None:
+            ld_var_keep = 1.0
     a, b = _positive('a', a), _positive('b', b)
     n_iter = _int('n_iter', n_iter, 1)
     n_burnin = _int('n_burnin', n_burnin, 0)
@@ -381,7 +426,7 @@ def fit(ld, beta_mrg, n, *, a=1.0, b=0.5, phi=None, n_iter=1000, n_burnin=500, t
     timing = {}
     if own:
         t0 = time.time()
-        groups = [ld_from_blocks(ld, n_threads=n_threads)]
+        groups = [ld_from_blocks(ld, n_threads=n_threads, ld_var_keep=ld_var_keep)]
         timing['ld'] = time.time() - t0
     chains = []
     try:
@@ -510,7 +555,13 @@ def fit(ld, beta_mrg, n, *, a=1.0, b=0.5, phi=None, n_iter=1000, n_burnin=500, t
                      'quad_exact': bool(st.get('quad_exact')), 'n_chains': len(chains),
                      'n_kept': n_kept, 'n_div': n_kept if count_kept else n_pst, 'n_threads': n_threads,
                      'rao_blackwell': bool(chains[0].rao_blackwell),
+                     'preset': 'default' if preset is None else preset,
+                     'ld_var_keep': [float(getattr(g, 'ld_var_keep', 1.0)) for g in groups]
+                     if has_g else float(getattr(groups[0], 'ld_var_keep', 1.0)),
+                     'ld_nbytes': int(sum(getattr(g, 'nbytes', 0) for g in groups)),
                      'n_woodbury_blocks': sum(getattr(g, 'n_woodbury', 0) for g in groups),
+                     'mean_rank': float(np.mean([r for g in groups for r in getattr(g, 'ranks', [])]))
+                     if any(getattr(g, 'ranks', []) for g in groups) else math.nan,
                      'gig_draws': per_chain(draws, int), 'gig_trials': per_chain(trials, int),
                      'svd_fallback_blocks': [list(getattr(g, 'svd_fallback_blocks', [])) for g in groups]
                      if has_g else list(getattr(groups[0], 'svd_fallback_blocks', []))},

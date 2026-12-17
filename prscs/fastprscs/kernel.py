@@ -198,6 +198,8 @@ def lib():
     L.fp_ld_new.argtypes = [i64, c_double_p]
     L.fp_ld_new_ex.restype = vp
     L.fp_ld_new_ex.argtypes = [i64, c_double_p, vp, i64, cint]
+    L.fp_ld_new_lr.restype = vp
+    L.fp_ld_new_lr.argtypes = [i64, c_double_p, vp, vp, i64, cint]
     L.fp_ld_free.argtypes = [vp]
     L.fp_chain_new.restype = vp
     L.fp_chain_new.argtypes = [i64, i64, c_int64_p, ctypes.POINTER(vp), c_double_p,
@@ -228,6 +230,8 @@ def lib():
     L.fp_psd_blocks.argtypes = [i64, ctypes.POINTER(c_double_p), c_int64_p, c_int64_p, c_int32_p, cint, dbl]
     L.fp_psd_eigh_blocks.argtypes = [i64, ctypes.POINTER(c_double_p), c_int64_p, ctypes.POINTER(vp),
                                      c_int64_p, c_int32_p, cint, dbl]
+    L.fp_psd_eigh_blocks_lr.argtypes = [i64, ctypes.POINTER(c_double_p), c_int64_p, ctypes.POINTER(vp),
+                                        ctypes.POINTER(vp), c_int64_p, c_int32_p, cint, dbl, dbl, cint]
     L.fp_set_fast_la(
         _capsule_ptr(cython_lapack.__pyx_capi__['spotrf']),
         _capsule_ptr(cython_lapack.__pyx_capi__['strtrs']),

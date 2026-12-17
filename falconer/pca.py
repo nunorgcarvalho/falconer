@@ -318,6 +318,38 @@ class Standardized(object):
             return (out[:, 0], W_all[:, 0]) if vec else (out, W_all)
         return out[:, 0] if vec else out
 
+    def subset_view(self, sub_idx):
+        """Lightweight zero-copy view over rows `sub_idx` (indices into 0..self.n-1),
+        preserving this operator's full-cohort standardization (`mu`, `inv`, `tab`, `m_poly`)."""
+        sub_idx = np.ascontiguousarray(sub_idx, dtype=np.int64).reshape(-1)
+        sub = Standardized.__new__(Standardized)
+        sub.n_threads = self.n_threads
+        sub.packed = self.packed
+        sub.dense = self.dense
+        sub.m = self.m
+        if self.packed is not None:
+            sub.bps = self.bps
+        sub.n_all = self.n_all
+        sub.individuals = np.ascontiguousarray(self.individuals[sub_idx], dtype=np.int64)
+        sub.rows = sub_idx if self.rows is None else np.ascontiguousarray(self.rows[sub_idx], dtype=np.int64)
+        sub.n = len(sub_idx)
+        sub.lib = self.lib
+        sub.kernel = self.kernel
+        sub._dup = False
+        sub._block = int(min(8192, max(16, _BLOCK_BYTES // (8 * max(sub.n, 1)))))
+        sub.freq = self.freq
+        sub.n_obs = self.n_obs
+        sub.n_miss = self.n_miss
+        sub.polymorphic = self.polymorphic
+        sub.m_poly = self.m_poly
+        sub.inv = self.inv
+        sub.mu = self.mu
+        sub.trace = self.trace
+        sub.pt = None
+        if self.kernel:
+            sub.tab = self.tab
+        return sub
+
     def gram(self, side='n'):
         """Z Z' (side 'n', n x n) or Z'Z (side 'm', m x m), lower triangle filled (the upper
         is not referenced), Fortran order, accumulated with BLAS dsyrk.  The blocks are decoded
@@ -547,8 +579,62 @@ def _randomized(Z, k, side, block, tol, max_iter, rng, say):
              residual=float(res.max()), residuals=[float(x) for x in res], converged=bool(conv), tol=float(tol))
 
 
-def pca(geno, k=10, method='auto', *, individuals=None, block=None, tol=1e-4, max_iter=50, seed=0,
-        block_snps=None, log=None, n_threads=1):
+def _subsampled(Z, k, sub_n, sub_method, block, tol, max_iter, rng, say):
+    """Subsampled cohort SVD on `sub_n` random individuals + 1-pass projection of all `n`
+    individuals via `Z.matvec` (`bedops.z_u`), followed by exact Rayleigh-Ritz SVD on the
+    projected (n, r_sub) matrix so U and V are strictly orthonormal on the full cohort."""
+    t0 = time.time()
+    sub_idx = np.sort(rng.choice(Z.n, size=int(sub_n), replace=False)).astype(np.int64)
+    Z_sub = Z.subset_view(sub_idx)
+    # For randomized Krylov, `_randomized` already oversamples via `block` and checks
+    # convergence only on the top `k` Ritz pairs (avoiding wasted steps on bulk noise).
+    r_sub = min(k + 4, Z_sub.n, Z_sub.m_poly) if sub_method == 'exact' else k
+    sub_side = 'n' if Z_sub.n <= Z_sub.m or not Z_sub.kernel else 'm'
+    say('subsampled PCA: %d of %d individuals (%s, rank %d) + 1-pass full projection'
+        % (Z_sub.n, Z.n, sub_method, r_sub))
+    if sub_method == 'exact':
+        _, _, V_sub, tm_sub, diag_sub = _exact(Z_sub, r_sub, sub_side, say)
+        sub_passes = 2
+    else:
+        b_sub = min(Z_sub.n if sub_side == 'n' else Z_sub.m_poly, max(k + 10, block))
+        with blas_threads(1):
+            _, _, V_sub, tm_sub, diag_sub = _randomized(
+                Z_sub, r_sub, sub_side, b_sub, tol, max_iter, rng, say)
+        sub_passes = int(diag_sub.get('passes', 0))
+    t1 = time.time()
+    # 1-pass projection of ALL n individuals via bedops.z_u (zero transpose!)
+    W = Z.matvec(V_sub)
+    t2 = time.time()
+    # Exact Rayleigh-Ritz SVD on W (n x r_sub) -> strictly orthonormal U, V and full-cohort eigenvalues
+    G_w = W.T @ W
+    G_w = 0.5 * (G_w + G_w.T)
+    ev, R = np.linalg.eigh(G_w)
+    th = np.maximum(ev[::-1][:k], 0.0)
+    Rk = np.ascontiguousarray(R[:, ::-1][:, :k])
+    s = np.sqrt(th)
+    U = W @ Rk
+    np.divide(U, s, out=U, where=s > 0)
+    V = V_sub @ Rk
+    t3 = time.time()
+    tm = dict(subsample_svd=t1 - t0, project=t2 - t1, rayleigh_ritz=t3 - t2)
+    for kk, vv in tm_sub.items():
+        tm['sub_' + kk] = vv
+    diag = dict(
+        sub_n=int(Z_sub.n),
+        sub_method=sub_method,
+        sub_rank=int(r_sub),
+        sub_passes=int(sub_passes),
+        full_passes=1,
+        passes=1,
+        side=sub_side,
+        converged=bool(diag_sub.get('converged', True)),
+        tol=float(tol),
+    )
+    return U, th, V, tm, diag
+
+
+def pca(geno, k=10, method='auto', *, individuals=None, block=None, tol=None, max_iter=50, seed=0,
+        block_snps=None, fast=False, sub_n=None, log=None, n_threads=1):
     """The k leading principal components of the genotypes.  Returns a PCAResult (see the
     module docstring for the definitions and methods).
 
@@ -559,14 +645,19 @@ def pca(geno, k=10, method='auto', *, individuals=None, block=None, tol=1e-4, ma
     method      'auto', 'exact' or 'randomized'
     individuals rows of geno to use, in order (index array or boolean mask; None: all)
     block       randomized: columns per Krylov block (default the multiple of 8 at or above
-                k + 2; the kernel's cost per pass grows in steps of 8 columns)
+                k + 2; with fast=True, defaults to k + 10)
     tol         randomized: largest relative residual ||K u - theta u|| / theta of the k Ritz
-                pairs at which to stop; the eigenvalues are then accurate to about tol^2
-                relative and the eigenvectors to about tol x theta / gap (the gap to the
-                nearest other eigenvalue)
+                pairs at which to stop (default 1e-4, or 1e-3 with fast=True); the eigenvalues
+                are accurate to about tol^2 relative and the eigenvectors to about
+                tol x theta / gap (the gap to the nearest other eigenvalue)
     max_iter    randomized: largest number of Krylov blocks
-    seed        randomized: seed of the Gaussian start block (numpy default_rng)
+    seed        randomized / sub_n: seed of the RNG (numpy default_rng)
     block_snps  SNPs per decoded block (exact method, dense input; default about 64 MB)
+    fast        fast UKB preset: defaults tol=1e-3, block=k+10, and selects 'randomized'
+                under method='auto' for min(n, m) > 500
+    sub_n       opt-in integer: run SVD on `sub_n` random individuals (with full-cohort SNP
+                standardization) followed by 1-pass projection of all `n` individuals via
+                `bedops` and exact Rayleigh-Ritz orthonormalization (ignored if sub_n >= n)
     log         callable for the progress lines (all lines also go to result.messages)
     n_threads   threads of the kernel and BLAS (None: all available to the process for the
                 kernel, BLAS left unchanged)"""
@@ -581,6 +672,14 @@ def pca(geno, k=10, method='auto', *, individuals=None, block=None, tol=1e-4, ma
 
     if method not in METHODS:
         raise ValueError('method must be one of %s, got %r' % (METHODS, method))
+    fast = bool(fast)
+    if tol is None:
+        tol = 1e-3 if fast else 1e-4
+    tol = float(tol)
+    if sub_n is not None:
+        if isinstance(sub_n, bool) or not isinstance(sub_n, (int, np.integer)):
+            raise ValueError('sub_n must be a positive integer, got %r' % (sub_n,))
+        sub_n = int(sub_n)
     with blas_threads(n_threads):
         t0 = time.time()
         Z = Standardized(geno, individuals=individuals, n_threads=n_threads, block_snps=block_snps)
@@ -590,30 +689,52 @@ def pca(geno, k=10, method='auto', *, individuals=None, block=None, tol=1e-4, ma
         d = min(Z.n, Z.m_poly)
         if not 1 <= k <= d:
             raise ValueError('k must be between 1 and min(n, polymorphic SNPs) = %d' % d)
-        if method == 'auto':
-            method = 'exact' if min(Z.n, Z.m) <= EXACT_MAX else 'randomized'
-        side = 'n' if Z.n <= Z.m or not Z.kernel else 'm'
+        if sub_n is not None and sub_n < max(k, 2):
+            raise ValueError('sub_n (%d) must be >= max(k, 2) = %d' % (sub_n, max(k, 2)))
         timing = dict(setup=time.time() - t0)
-        say('PCA (%s): %d individuals, %d SNPs (%d polymorphic), %d components'
-            % (method, Z.n, Z.m, Z.m_poly, k))
-        if method == 'exact':
-            U, th, V, tm, diag = _exact(Z, k, side, say)
-        else:
-            if side == 'm' and k > Z.m_poly:
-                raise ValueError('k exceeds the number of polymorphic SNPs')
-            b = _pad8(k + 2) if block is None else int(block)
+        use_sub = sub_n is not None and sub_n < Z.n
+        if use_sub:
+            sub_m = method
+            if sub_m == 'auto':
+                exact_lim = 500 if fast else EXACT_MAX
+                sub_m = 'exact' if min(sub_n, Z.m) <= exact_lim else 'randomized'
+            b = (k + 10) if (block is None and fast) else (_pad8(k + 2) if block is None else int(block))
             if b < 1:
                 raise ValueError('block must be positive')
-            # the dense steps are small next to the passes over the genotypes; BLAS threads
-            # spinning between them would compete with the kernel's OpenMP threads
-            with blas_threads(1):
-                U, th, V, tm, diag = _randomized(Z, k, side, b, float(tol), int(max_iter),
-                                                 np.random.default_rng(seed), say)
+            say('PCA (subsampled, sub_n=%d): %d individuals, %d SNPs (%d polymorphic), %d components'
+                % (sub_n, Z.n, Z.m, Z.m_poly, k))
+            U, th, V, tm, diag = _subsampled(
+                Z, k, sub_n, sub_m, b, tol, int(max_iter), np.random.default_rng(seed), say)
+            out_method = 'subsampled'
+        else:
+            if method == 'auto':
+                exact_lim = 500 if fast else EXACT_MAX
+                method = 'exact' if min(Z.n, Z.m) <= exact_lim else 'randomized'
+            side = 'n' if Z.n <= Z.m or not Z.kernel else 'm'
+            say('PCA (%s): %d individuals, %d SNPs (%d polymorphic), %d components'
+                % (method, Z.n, Z.m, Z.m_poly, k))
+            if method == 'exact':
+                U, th, V, tm, diag = _exact(Z, k, side, say)
+            else:
+                if side == 'm' and k > Z.m_poly:
+                    raise ValueError('k exceeds the number of polymorphic SNPs')
+                if block is None:
+                    b = (k + 10) if fast else _pad8(k + 2)
+                else:
+                    b = int(block)
+                if b < 1:
+                    raise ValueError('block must be positive')
+                # the dense steps are small next to the passes over the genotypes; BLAS threads
+                # spinning between them would compete with the kernel's OpenMP threads
+                with blas_threads(1):
+                    U, th, V, tm, diag = _randomized(Z, k, side, b, tol, int(max_iter),
+                                                     np.random.default_rng(seed), say)
+            out_method = method
         timing.update(tm)
     _fix_signs(U, V)
     values = th / Z.m_poly
-    diag.update(kernel=bool(Z.kernel), n_snps=int(Z.m), n_missing=int(np.sum(Z.n_miss)))
-    res = PCAResult(method=method, n=int(Z.n), n_sites=int(Z.m_poly), trace=float(Z.trace),
+    diag.update(kernel=bool(Z.kernel), n_snps=int(Z.m), n_missing=int(np.sum(Z.n_miss)), fast=fast)
+    res = PCAResult(method=out_method, n=int(Z.n), n_sites=int(Z.m_poly), trace=float(Z.trace),
                     values=np.ascontiguousarray(values), vectors=np.ascontiguousarray(U),
                     loadings=np.ascontiguousarray(V), freq=Z.freq, n_obs=Z.n_obs,
                     individuals=Z.individuals, messages=msgs, diagnostics=diag)

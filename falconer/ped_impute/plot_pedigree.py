@@ -477,8 +477,10 @@ def pick_blocks(result, n=10, seed=0, min_sampled=3):
     s = np.asarray(ped['sampled'], bool)
     w = result.pedigree_weights
     nped = dict(zip(*np.unique(np.asarray(w['block']), return_counts=True)))
-    blocks = [int(x) for x in np.unique(b)
-              if int(s[b == x].sum()) >= min_sampled]
+    ub, inv = np.unique(b, return_inverse=True)
+    counts = np.bincount(inv[s], minlength=ub.size)
+    blocks = [int(x) for x, c in zip(ub.tolist(), counts.tolist())
+              if c >= min_sampled]
     multi = [x for x in blocks if nped.get(x, 0) > 1]
     single = [x for x in blocks if nped.get(x, 0) <= 1]
     rng = np.random.default_rng(seed)

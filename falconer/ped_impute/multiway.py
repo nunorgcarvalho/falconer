@@ -183,16 +183,17 @@ from . import types as T
 __all__ = ['MultiwayParams', 'Multiway', 'BlockEvidence', 'SibshipLibrary', 'HapLibrary',
            'Structure',
            'sibship_psi', 'log_psi', 'side_loglik', 'estimate_switch_rate', 'rescore_block',
-           'side_probabilities', 'layer3_block', 'infer_pedigrees',
+           'side_probabilities', 'layer3_block', 'infer_pedigrees', 'adaptive_search_delta',
            'parent_offspring_pairs',
            'resolve_switch_rate', 'sided_code', 'MIN_PO_PAIRS', 'DEFAULT_SEARCH_DELTA',
-           'PSI_FLOOR', 'PSI_DF', 'TERMS', 'DEFAULT_TERMS']
+           'MAX_EXACT_FREE', 'PSI_FLOOR', 'PSI_DF', 'TERMS', 'DEFAULT_TERMS']
 
 DEFAULT_SEARCH_DELTA = math.log(1e6)
 PSI_FLOOR = 0.1             # psi is scored on log(max(psi, PSI_FLOOR))
 PSI_DF = 8                  # degrees of freedom of the Student-t of log psi
 MIN_PIECE_CM = 2.0          # shortest exclusive piece of a segment used as a phase observation
 MAX_FREE = 10               # free relatives summed over in the side term (the most observed)
+MAX_EXACT_FREE = 4          # components with <= this many free relatives use exact 2^k (PED-A4)
 TERMS = ('side', 'overlap', 'sibship', 'hap', 'hapseq')
 DEFAULT_TERMS = ('side', 'overlap', 'sibship', 'hapseq')     # module notes: not 'hap' with these
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'library_data')
@@ -230,6 +231,7 @@ class MultiwayParams:
     hap_degrees: tuple = (2, 3)
     psi_sd_floor: float = 0.01
     mosaic_per_cm: float = 0.01
+    max_exact_free: int = MAX_EXACT_FREE
 
 
 # ---- the sibship statistic and its library -----------------------------------------------------
@@ -442,6 +444,22 @@ def _forward(start, end, O, same, seg_error, rate_gap, rate_in, boundary, tol):
     that abut (gap at most `tol`) a change is a point the pieces show, weighted `rate_in`
     against `boundary` for no change (the rate of the other causes of a boundary).  Each piece
     reports the state with probability 1 - seg_error."""
+    lib = G._seg_lib()
+    if lib is not None:
+        st_a = np.ascontiguousarray(start, dtype=np.float64)
+        en_a = np.ascontiguousarray(end, dtype=np.float64)
+        O_a = np.ascontiguousarray(O, dtype=np.int8)
+        sm_a = np.ascontiguousarray(same, dtype=np.uint8)
+        R, M = int(O_a.shape[0]), int(O_a.shape[1])
+        out = np.empty(R, dtype=np.float64)
+        rc = lib.ped_hmm_forward(
+            R, M, st_a.ctypes.data, en_a.ctypes.data,
+            O_a.ctypes.data, sm_a.ctypes.data,
+            float(seg_error), float(rate_gap), float(rate_in),
+            float(boundary), float(tol), out.ctypes.data,
+        )
+        if rc == 0:
+            return out
     e = float(seg_error)
     le, l1 = math.log(e), math.log1p(-e)
     lb = math.log(boundary)
@@ -615,7 +633,7 @@ class Structure:
     anc     memoized ancestor sets of classes
     """
 
-    def __init__(self, P):
+    def __init__(self, P, rel=None):
         q = P.quotient()
         self.q = q
         ty = Se._Typer(q)
@@ -626,26 +644,28 @@ class Structure:
         self.mother = q.mother[q.node_of_row]
         self.father = q.father[q.node_of_row]
         self.rel, self.side, self.mrca = {}, {}, {}
-        for a in range(n):
-            for b in range(a + 1, n):
-                code = ty.relationship(node[a], node[b])
-                if code in (_UN, _CX):
-                    continue
-                self.rel[(a, b)] = code
-                u, v, aa = T.parse_code(code)
-                self.rel[(b, a)] = T.type_code(v, u, aa)
-                mrca, fa, fb = ty.lines(node[a], node[b])
-                self.mrca[(a, b)] = self.mrca[(b, a)] = mrca
-                for x, y, f0 in ((a, b, fa), (b, a, fb)):
-                    if f0 is not None:
-                        self.side[(x, y)] = int(q.mother[node[x]] if f0 == 'm'
-                                                else q.father[node[x]])
-                    else:
-                        self.side[(x, y)] = -1
+        if rel is None:
+            pairs_iter = ((a, b, code) for (a, b), code in ty.all_pairs(q.node_of_row).items())
+        else:
+            pairs_iter = ((a, b, code) for (a, b), code in rel.items())
+        for a, b, code in pairs_iter:
+            if code in (_UN, _CX):
+                continue
+            self.rel[(a, b)] = code
+            u, v, aa = T.parse_code(code)
+            self.rel[(b, a)] = T.type_code(v, u, aa)
+            mrca, fa, fb = ty.lines(node[a], node[b])
+            self.mrca[(a, b)] = self.mrca[(b, a)] = mrca
+            for x, y, f0 in ((a, b, fa), (b, a, fb)):
+                if f0 is not None:
+                    self.side[(x, y)] = int(q.mother[node[x]] if f0 == 'm'
+                                            else q.father[node[x]])
+                else:
+                    self.side[(x, y)] = -1
 
     def is_ancestor_or_self(self, x, y):
         """Is class y an ancestor of class x, or x itself?"""
-        return y in self._ty.routes(x)
+        return self._ty.is_ancestor_or_self(x, y)
 
     def nested(self, a, b, c):
         """Can the lines from a to b and from a to c meet (some MRCA of (a, b) is an ancestor
@@ -737,6 +757,7 @@ class BlockEvidence:
         self._seq = {}          # (a, b, sided?) -> log P(b's phase observations at a)
         self._seqt = {}         # (a, b, code) -> hapseq term
         self._ovp = {}          # a -> pairs of relatives whose sharing with a overlaps
+        self._other_cov = {}    # a -> ({b: union of other candidates}, union of all candidates)
 
     # -- data ---------------------------------------------------------------------------------
 
@@ -757,6 +778,41 @@ class BlockEvidence:
         ok = s.length_cm >= self.p.min_side_cm
         return s.chrom[ok], s.start[ok], s.end[ok], s.hap_x[ok]
 
+    @staticmethod
+    def _union2(u, v):
+        if not u[0].size:
+            return v
+        if not v[0].size:
+            return u
+        return G.union(np.concatenate([u[0], v[0]]), np.concatenate([u[1], v[1]]),
+                       np.concatenate([u[2], v[2]]))
+
+    def _others_coverage(self, a, b):
+        """Union of long segments of all candidate relatives of `a` other than `b`,
+        computed in O(k) per focal person via prefix/suffix unions."""
+        entry = self._other_cov.get(a)
+        if entry is None:
+            cand_a = list((self._cand or {}).get(a, ()))
+            empty = (np.zeros(0, np.int64), np.zeros(0), np.zeros(0))
+            k = len(cand_a)
+            if k == 0:
+                entry = ({}, empty)
+            elif k == 1:
+                entry = ({cand_a[0]: empty}, self._cov_long(a, cand_a[0]))
+            else:
+                covs = [self._cov_long(a, x) for x in cand_a]
+                pref = [empty] * (k + 1)
+                for i in range(k):
+                    pref[i + 1] = self._union2(pref[i], covs[i])
+                suff = [empty] * (k + 1)
+                for i in range(k - 1, -1, -1):
+                    suff[i] = self._union2(covs[i], suff[i + 1])
+                by_b = {cand_a[i]: self._union2(pref[i], suff[i + 1]) for i in range(k)}
+                entry = (by_b, pref[k])
+            self._other_cov[a] = entry
+        by_b, all_cov = entry
+        return by_b.get(b, all_cov)
+
     def observations(self, a, b):
         """(chrom, start, end, haplotype of a) of the phase observations of relative b of
         focal person a, sorted by chromosome and start: the parts of their segments (at least
@@ -769,20 +825,19 @@ class BlockEvidence:
         o = self._obs.get(k)
         if o is None:
             c, st, en, h = self._segs_long(a, b)
-            others = [x for x in (self._cand or {}).get(a, []) if x != b]
-            if others and c.size:
-                oc = G.union(*[np.concatenate(v) for v in zip(*[
-                    (self._segs_long(a, x)[:3]) for x in others])])
-                pc, ps, pe, ph = [], [], [], []
-                for q in range(c.size):
-                    one = (c[q:q + 1], st[q:q + 1], en[q:q + 1])
-                    rest = _subtract(one, oc)
-                    for cc, s0, e0 in zip(*rest):
-                        if e0 - s0 >= MIN_PIECE_CM:
-                            pc.append(cc), ps.append(s0), pe.append(e0), ph.append(h[q])
-                c = np.array(pc, np.int64)
-                st, en = np.array(ps, float), np.array(pe, float)
-                h = np.array(ph, np.int64)
+            if c.size:
+                oc = self._others_coverage(a, b)
+                if oc[0].size:
+                    pc, ps, pe, ph = [], [], [], []
+                    for q in range(c.size):
+                        one = (c[q:q + 1], st[q:q + 1], en[q:q + 1])
+                        rest = _subtract(one, oc)
+                        for cc, s0, e0 in zip(*rest):
+                            if e0 - s0 >= MIN_PIECE_CM:
+                                pc.append(cc), ps.append(s0), pe.append(e0), ph.append(h[q])
+                    c = np.array(pc, np.int64)
+                    st, en = np.array(ps, float), np.array(pe, float)
+                    h = np.array(ph, np.int64)
             order = np.lexsort((st, c))
             o = (c[order], st[order], en[order], h[order])
             self._obs[k] = o
@@ -846,6 +901,7 @@ class BlockEvidence:
                       for a, v in cand.items()}
         self._obs, self._marg, self._joint = {}, {}, {}
         self._seq, self._seqt = {}, {}
+        self._other_cov = {}
 
     def candidates(self, a):
         """The candidate relatives of focal person a (after `prepare` or `prepare_search`)."""
@@ -900,38 +956,307 @@ class BlockEvidence:
             self._joint[key] = v
         return v
 
-    def _side_term(self, a, fixed, free):
-        rel = [b for b, _ in fixed] + list(free)
+    def _side_comp_icm(self, cds, vars_r, comp_has_fix, n_fixed, fixed_g, rho, bw,
+                       max_exact_free):
+        """Exact 2**k solve on the top `max_exact_free` most-observed free relatives plus
+        2-restart ICM coordinate ascent over all free relatives in the component (O(kr) vs
+        O(2**kr); PED-A4)."""
+        kr = len(vars_r)
+        # Count observations of each free var inside this component's chromosomes
+        obs_cnt = {fv: 0 for fv in vars_r}
+        for _, _, _, wk, _, loc_free, _ in cds:
+            for fv in loc_free:
+                obs_cnt[fv] += int((wk == n_fixed + fv).sum())
+        ordered = sorted(vars_r, key=lambda fv: (-obs_cnt[fv], fv))
+        pin0 = not comp_has_fix
+        k_top = min(kr, max(int(max_exact_free), 1))
+        top_vars = ordered[:k_top]
+        rest_vars = ordered[k_top:]
+        top_set = set(top_vars)
+        top_pos = {fv: i for i, fv in enumerate(top_vars)}
+
+        # Step 1: exact 2**n_top solve on top_vars (restricted to fixed + top_vars)
+        n_top_bits = k_top - 1 if pin0 else k_top
+        n_top_states = 1 << n_top_bits
+        top_tot = np.zeros(n_top_states, dtype=float)
+        if n_top_states > 1:
+            t_arr = np.arange(n_top_states, dtype=np.int64)
+            for stk, enk, hk, wk, _, loc_free, _ in cds:
+                present_top = [fv for fv in loc_free if fv in top_set]
+                if not present_top:
+                    continue
+                mask = (wk < n_fixed)
+                for fv in present_top:
+                    mask |= (wk == n_fixed + fv)
+                w_sub = wk[mask]
+                if np.unique(w_sub).size < 2:
+                    continue
+                st_s, en_s, h_s = stk[mask], enk[mask], hk[mask]
+                same_s = np.r_[True, w_sub[1:] == w_sub[:-1]]
+                kf = len(present_top)
+                loc_pos = {fv: i for i, fv in enumerate(present_top)}
+                n_loc = 1 << kf
+                O = np.empty((n_loc, h_s.size), dtype=np.int64)
+                lbits = (np.arange(n_loc, dtype=np.int64)[:, None]
+                         >> np.arange(kf, dtype=np.int64)[None, :]) & 1
+                is_fix = w_sub < n_fixed
+                if is_fix.any():
+                    O[:, is_fix] = (h_s[is_fix] ^ fixed_g[w_sub[is_fix]])[None, :]
+                if not is_fix.all():
+                    fr_idx = np.flatnonzero(~is_fix)
+                    col_in_loc = np.array([loc_pos[int(j) - n_fixed]
+                                           for j in w_sub[fr_idx].tolist()], dtype=np.int64)
+                    O[:, fr_idx] = h_s[fr_idx][None, :] ^ lbits[:, col_in_loc]
+                vals = _forward(st_s, en_s, O, same_s, self.p.seg_error, rho, rho, bw,
+                                self.p.overlap_tol_cm)
+                s_idx = np.zeros(n_top_states, dtype=np.int64)
+                for bit_out, fv in enumerate(present_top):
+                    vp = top_pos[fv]
+                    if pin0:
+                        if vp == 0:
+                            continue
+                        bit_in = vp - 1
+                    else:
+                        bit_in = vp
+                    s_idx |= ((t_arr >> bit_in) & 1) << bit_out
+                top_tot += vals[s_idx]
+        top_order = np.argsort(-top_tot, kind='stable')
+        s_best = int(top_order[0])
+        s_second = int(top_order[1]) if n_top_states > 1 else s_best
+
+        def _unpack_top(state_int):
+            g = {}
+            for vp, fv in enumerate(top_vars):
+                if pin0:
+                    g[fv] = 0 if vp == 0 else int((state_int >> (vp - 1)) & 1)
+                else:
+                    g[fv] = int((state_int >> vp) & 1)
+            return g
+
+        # Precompute per-chrom contiguous arrays and variable index lists for zero-alloc flips
+        n_ch = len(cds)
+        ch_base = []
+        ch_idx = []
+        chroms_of = {fv: [] for fv in ordered}
+        for ci, (stk, enk, hk, wk, same, loc_free, _) in enumerate(cds):
+            st_c = np.ascontiguousarray(stk, dtype=np.float64)
+            en_c = np.ascontiguousarray(enk, dtype=np.float64)
+            sm_c = np.ascontiguousarray(same, dtype=np.uint8)
+            base_o = np.ascontiguousarray(hk, dtype=np.int8)
+            is_fix = wk < n_fixed
+            if is_fix.any():
+                base_o[is_fix] ^= fixed_g[wk[is_fix]].astype(np.int8)
+            ch_base.append((st_c, en_c, base_o, sm_c, loc_free))
+            idx_map = {}
+            for fv in loc_free:
+                idx_map[fv] = np.flatnonzero(wk == n_fixed + fv)
+                chroms_of[fv].append(ci)
+            ch_idx.append(idx_map)
+
+        seg_lib = G._seg_lib()
+        seg_err = float(self.p.seg_error)
+        tol_cm = float(self.p.overlap_tol_cm)
+        out1 = np.empty(1, dtype=np.float64)
+        out1_ptr = out1.ctypes.data
+
+        def _eval_one(ci, o_row):
+            st_c, en_c, _, sm_c, _ = ch_base[ci]
+            if seg_lib is not None:
+                rc = seg_lib.ped_hmm_forward(
+                    1, int(o_row.size), st_c.ctypes.data, en_c.ctypes.data,
+                    o_row.ctypes.data, sm_c.ctypes.data,
+                    seg_err, rho, rho, bw, tol_cm, out1_ptr)
+                if rc == 0:
+                    return float(out1[0])
+            return float(_forward(st_c, en_c, o_row[None, :], sm_c.astype(bool),
+                                  seg_err, rho, rho, bw, tol_cm)[0])
+
+        sweep_vars = ordered[1:] if pin0 else ordered
+
+        def _icm_from(g_init, greedy_rest=False):
+            g = dict(g_init)
+            # Build mutable int8 observation rows for each chromosome
+            cur_o = []
+            ch_val = []
+            for ci in range(n_ch):
+                _, _, base_o, _, loc_free = ch_base[ci]
+                o = base_o.copy()
+                imap = ch_idx[ci]
+                for fv in loc_free:
+                    if g[fv]:
+                        o[imap[fv]] ^= 1
+                cur_o.append(o)
+                ch_val.append(_eval_one(ci, o))
+            tot = float(sum(ch_val))
+
+            def _try_flip(fv):
+                nonlocal tot
+                cis = chroms_of[fv]
+                if not cis:
+                    return False
+                alt_vals = []
+                cur_sum = alt_sum = 0.0
+                for ci in cis:
+                    idx_f = ch_idx[ci][fv]
+                    o = cur_o[ci]
+                    o[idx_f] ^= 1
+                    nv = _eval_one(ci, o)
+                    alt_vals.append(nv)
+                    cur_sum += ch_val[ci]
+                    alt_sum += nv
+                if alt_sum > cur_sum + 1e-12:
+                    g[fv] ^= 1
+                    for ci, nv in zip(cis, alt_vals):
+                        ch_val[ci] = nv
+                    tot += (alt_sum - cur_sum)
+                    return True
+                # Revert in-place
+                for ci in cis:
+                    cur_o[ci][ch_idx[ci][fv]] ^= 1
+                return False
+
+            if greedy_rest:
+                for fv in rest_vars:
+                    _try_flip(fv)
+            for _ in range(10):
+                changed = False
+                for fv in sweep_vars:
+                    if _try_flip(fv):
+                        changed = True
+                if not changed:
+                    break
+            return tot, g
+
+        # Restart 0: top_vars = s_best, greedy initialization of rest_vars then ICM
+        g0 = _unpack_top(s_best)
+        for fv in rest_vars:
+            g0[fv] = 0
+        best_tot, best_g = _icm_from(g0, greedy_rest=True)
+
+        # Restart 1: top_vars = s_second, complement rest_vars then ICM
+        g1 = _unpack_top(s_second)
+        for fv in rest_vars:
+            g1[fv] = 1 - best_g[fv]
+        tot1, _ = _icm_from(g1, greedy_rest=False)
+        return max(best_tot, tot1)
+
+    def _side_term(self, a, fixed, free, *, max_exact_free=None):
+        n_fixed = len(fixed)
         nf = len(free)
-        # groupings: fixed sides, every assignment of the free relatives
-        Gm = np.zeros((2 ** nf, len(rel)), dtype=np.int64)
-        for q, (b, g) in enumerate(fixed):
-            Gm[:, q] = g
-        if nf:
-            bits = (np.arange(2 ** nf)[:, None] >> np.arange(nf)[None, :]) & 1
-            Gm[:, len(fixed):] = bits
+        rel = [b for b, _ in fixed] + list(free)
         obs = [self.observations(a, b) for b in rel]
         c = np.concatenate([o[0] for o in obs])
+        if not c.size:
+            return 0.0
         st = np.concatenate([o[1] for o in obs])
         en = np.concatenate([o[2] for o in obs])
         h = np.concatenate([o[3] for o in obs])
         who = np.concatenate([np.full(o[0].size, q, np.int64) for q, o in enumerate(obs)])
         rho = float(self.p.switch_per_cm)
         bw = rho + self.p.mosaic_per_cm
-        tot = np.zeros(Gm.shape[0])
+        fixed_g = np.array([g for _, g in fixed], dtype=np.int64)
+
+        # Group chromosomes with >= 2 relatives present; union free variables that co-occur
+        # on any chromosome so maximization factors exactly across independent components.
+        uf = list(range(nf))
+
+        def fnd(x):
+            while uf[x] != x:
+                uf[x] = uf[uf[x]]
+                x = uf[x]
+            return x
+
         marg = 0.0
+        fixed_tot = 0.0
+        chrom_data = []
         for ch in np.unique(c).tolist():
             k = np.flatnonzero(c == ch)
             present = np.unique(who[k])
             if present.size < 2:
                 continue
             k = k[np.lexsort((en[k], st[k]))]
-            same = np.r_[True, who[k][1:] == who[k][:-1]]
-            O = h[k][None, :] ^ Gm[:, who[k]]           # the index the hidden state must take
-            tot += _forward(st[k], en[k], O, same, self.p.seg_error, rho, rho, bw,
-                            self.p.overlap_tol_cm)
+            wk = who[k]
+            same = np.r_[True, wk[1:] == wk[:-1]]
             marg += sum(self._marginal(a, rel[j])[ch] for j in present.tolist())
-        return float(tot.max() - marg)
+            loc_free = [int(j) - n_fixed for j in present.tolist() if j >= n_fixed]
+            if not loc_free:
+                O = (h[k] ^ fixed_g[wk])[None, :]
+                fixed_tot += float(_forward(st[k], en[k], O, same, self.p.seg_error, rho, rho,
+                                            bw, self.p.overlap_tol_cm)[0])
+                continue
+            r0 = fnd(loc_free[0])
+            for fv in loc_free[1:]:
+                rf = fnd(fv)
+                if rf != r0:
+                    uf[max(r0, rf)] = min(r0, rf)
+                    r0 = min(r0, rf)
+            has_fix = bool((present < n_fixed).any())
+            chrom_data.append((st[k], en[k], h[k], wk, same, loc_free, has_fix))
+
+        if not chrom_data:
+            return float(fixed_tot - marg)
+
+        comp_chroms = {}
+        comp_vars = {}
+        comp_has_fix = {}
+        for cd in chrom_data:
+            r = fnd(cd[5][0])
+            comp_chroms.setdefault(r, []).append(cd)
+            comp_has_fix[r] = comp_has_fix.get(r, False) or cd[6]
+        for fv in range(nf):
+            r = fnd(fv)
+            if r in comp_chroms:
+                comp_vars.setdefault(r, []).append(fv)
+
+        mef = self.p.max_exact_free if max_exact_free is None else max_exact_free
+        tot_max = fixed_tot
+        for r, cds in comp_chroms.items():
+            vars_r = comp_vars[r]
+            kr = len(vars_r)
+            if mef is not None and kr > mef:
+                tot_max += self._side_comp_icm(cds, vars_r, comp_has_fix[r], n_fixed,
+                                               fixed_g, rho, bw, mef)
+                continue
+            vpos = {fv: i for i, fv in enumerate(vars_r)}
+            # Without fixed relatives on any chromosome of this component, _forward is exact
+            # under global flip O -> 1 - O, so pinning vars_r[0] = 0 halves the search space.
+            pin0 = not comp_has_fix[r]
+            n_bits = kr - 1 if pin0 else kr
+            n_states = 1 << n_bits
+            comp_tot = np.zeros(n_states, dtype=float)
+            for stk, enk, hk, wk, same, loc_free, _ in cds:
+                kf = len(loc_free)
+                loc_pos = {fv: i for i, fv in enumerate(loc_free)}
+                # Evaluate _forward only on the 2**kf assignments of loc_free on this chrom.
+                n_loc = 1 << kf
+                O = np.empty((n_loc, hk.size), dtype=np.int64)
+                lbits = (np.arange(n_loc, dtype=np.int64)[:, None]
+                         >> np.arange(kf, dtype=np.int64)[None, :]) & 1
+                is_fix = wk < n_fixed
+                if is_fix.any():
+                    O[:, is_fix] = (hk[is_fix] ^ fixed_g[wk[is_fix]])[None, :]
+                if not is_fix.all():
+                    fr_idx = np.flatnonzero(~is_fix)
+                    col_in_loc = np.array([loc_pos[int(j) - n_fixed] for j in wk[fr_idx].tolist()],
+                                          dtype=np.int64)
+                    O[:, fr_idx] = hk[fr_idx][None, :] ^ lbits[:, col_in_loc]
+                vals = _forward(stk, enk, O, same, self.p.seg_error, rho, rho, bw,
+                                self.p.overlap_tol_cm)
+                # Map each component state s in 0..n_states-1 to its local index in 0..n_loc-1
+                s_idx = np.zeros(n_states, dtype=np.int64)
+                states_arr = np.arange(n_states, dtype=np.int64)
+                for bit_out, fv in enumerate(loc_free):
+                    vp = vpos[fv]
+                    if pin0:
+                        if vp == 0:
+                            continue            # pinned to 0
+                        bit_in = vp - 1
+                    else:
+                        bit_in = vp
+                    s_idx |= ((states_arr >> bit_in) & 1) << bit_out
+                comp_tot += vals[s_idx]
+            tot_max += float(comp_tot.max())
+        return float(tot_max - marg)
 
     def overlap_term(self, st):
         """log eps for every (focal, relative, relative) triple whose relatives are on the same
@@ -1159,8 +1484,8 @@ class BlockEvidence:
 # ---- re-weighting the hypotheses of a block ------------------------------------------------------
 
 def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, temperature=1.0,
-                  eps_cand=Se.DEFAULT_EPS_CAND, weights=None, structures=None, prepare=True,
-                  mates=None):
+                  eps_cand=Se.DEFAULT_EPS_CAND, cand_floor=Se.CAND_FLOOR, weights=None,
+                  structures=None, prepare=True, model=None, mates=None):
     """A `search.BlockResult` with every kept hypothesis of `br` (a search result, typically
     with a wide delta) re-scored by the multi-way terms of `ev` (a `BlockEvidence`; None adds
     nothing) and kept within `delta` of the new best.  `weights` {term: factor} scales the
@@ -1169,16 +1494,22 @@ def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, tempera
     must be those of the search.  `structures` {id(partition): Structure} reuses structures
     already read from the hypotheses' partitions.  `prepare` False keeps the candidate
     relatives `ev` already has (from `BlockEvidence.prepare_search`, as a search with the
-    terms used) instead of taking them from the hypotheses.  `mates` (a prepared
-    `mates.MateEvidence`, or None) adds the term 'mates': the log likelihood ratio of the
-    mate observations, listed and missing (`mates` module notes)."""
+    terms used) instead of taking them from the hypotheses.  `model` reuses `search._Model`
+    from `search_block` when already built.  `mates` (a prepared `mates.MateEvidence`, or
+    None) adds the term 'mates': the log likelihood ratio of the mate observations, listed
+    and missing (`mates` module notes)."""
     t0 = time.perf_counter()
-    if rows is None:
-        rows = Se._block_rows(L2, res).get(br.block, [])
-    M = Se._Model(L2, res, br.block, rows, temperature=temperature, eps_cand=eps_cand)
+    if model is not None:
+        M = model
+    else:
+        if rows is None:
+            rows = Se._block_rows(L2, res).get(br.block, [])
+        M = Se._Model(L2, res, br.block, rows, temperature=temperature, eps_cand=eps_cand,
+                      cand_floor=cand_floor)
     w = weights or {}
     states, terms = [], []
-    sts = [(structures or {}).get(id(h.partition)) or Structure(h.partition)
+    sts = [(structures or {}).get(id(h.partition))
+           or Structure(h.partition, rel=getattr(h, '_rel', None))
            for h in br.hypotheses]
     if ev is not None and prepare:
         ev.prepare(sts)
@@ -1222,39 +1553,147 @@ def side_probabilities(br, a, b, c, structures=None):
     return out
 
 
+def adaptive_search_delta(ev, delta=Se.DEFAULT_DELTA, *, weights=None):
+    """Block-adaptive `search_delta` (PED-A3): `delta + min(log(1e6), max(2.0, bound_mw))`
+    when `ev` has active multi-way units, or `delta` when `ev` is None or `bound_mw == 0`
+    (unphased with no active sibship/overlap units).
+
+    Returns `(effective_search_delta, bound_mw)`."""
+    delta = float(delta)
+    if ev is None or math.isinf(delta):
+        return delta, 0.0
+    w = dict(weights or {})
+    terms = ev.p.terms
+
+    def _w(name):
+        return float(w.get(name, 1.0)) if name in terms else 0.0
+
+    w_side = _w('side') if ev.mw.phased else 0.0
+    w_ovl = _w('overlap')
+    w_sib = _w('sibship') if ev.mw.library is not None else 0.0
+    w_hapseq = _w('hapseq') if ev.mw.phased else 0.0
+    w_hap = _w('hap') if (ev.mw.phased and ev.mw.hap_library is not None) else 0.0
+
+    bound_mw = 0.0
+    n = ev.n
+    # 1. Side term bound: chromosomes with >= 2 long relatives of focal person a
+    if w_side > 0.0 and n >= 3:
+        ln2 = math.log(2.0)
+        for a in range(n):
+            ch_cnt = {}
+            for b in range(n):
+                if b == a:
+                    continue
+                c = ev._segs_long(a, b)[0]
+                if c.size:
+                    for ch in np.unique(c).tolist():
+                        ch_cnt[ch] = ch_cnt.get(ch, 0) + 1
+            for cnt in ch_cnt.values():
+                if cnt >= 2:
+                    bound_mw += w_side * (cnt - 1) * ln2
+    # 2. Overlap term bound
+    if w_ovl > 0.0 and n >= 3:
+        pen = abs(math.log(ev.p.overlap_eps))
+        for a in range(n):
+            n_ov = len(ev.overlap_pairs(a))
+            if n_ov:
+                bound_mw += w_ovl * n_ov * pen
+    # 3. Sibship term bound
+    if w_sib > 0.0 and ev.sibs:
+        lib = ev.mw.library
+        sib_codes = [c for c in lib.types if _raw_degree(c) in ev.p.sib_degrees]
+        for gi, S_ in enumerate(ev.sibs):
+            Sset = set(S_)
+            for x in range(n):
+                if x in Sset:
+                    continue
+                psi, k = ev._psi_of(gi, x)
+                if not np.isfinite(psi):
+                    continue
+                vals = [lib.term(c, k, psi, ev.p.psi_sd_floor) for c in sib_codes]
+                if vals:
+                    bound_mw += w_sib * (max(0.0, max(vals)) - min(0.0, min(vals)))
+    # 4. Single-relative phase terms (hapseq / hap)
+    if (w_hapseq > 0.0 or w_hap > 0.0) and n >= 2:
+        for a in range(n):
+            for b in range(a + 1, n):
+                if not ev.long_pair(a, b):
+                    continue
+                if w_hapseq > 0.0:
+                    vals = [ev.hapseq_pair(a, b, c)
+                            for d in ev.p.hap_degrees for c in _seq_types(d)]
+                    if vals:
+                        bound_mw += w_hapseq * (max(0.0, max(vals)) - min(0.0, min(vals)))
+                if w_hap > 0.0:
+                    vals = [ev.hap_pair(a, b, c)
+                            for d in ev.p.hap_degrees
+                            for c in ev.mw.hap_library.by_degree.get(d, ())]
+                    if vals:
+                        bound_mw += w_hap * (max(0.0, max(vals)) - min(0.0, min(vals)))
+    if bound_mw <= 0.0:
+        return delta, 0.0
+    eff = delta + min(DEFAULT_SEARCH_DELTA, max(2.0, bound_mw))
+    return eff, float(bound_mw)
+
+
 def layer3_block(L2, res, b, rows, mw, *, mode='rescore', delta=Se.DEFAULT_DELTA,
-                 search_delta=DEFAULT_SEARCH_DELTA, weights=None, mates=None, **search_kw):
+                 search_delta='adaptive', weights=None, mates=None, **search_kw):
     """One block's layer 3 with the multi-way terms of `mw` (None: pairwise only), in `mode`
     'rescore' or 'search' (`infer_pedigrees`).  `L2` may be anything `search.search_block`
     reads (a `skeleton.Layer2`, or the windows of `dense`).  Returns a `search.BlockResult`
-    with stats 'multiway_seconds'.  `mates` (a prepared `mates.MateEvidence`) adds the mate
-    terms: in mode 'rescore' with the other terms; in mode 'search' as a re-scoring of the
-    search's pedigrees kept at `search_delta`, trimmed to `delta`."""
-    if mode == 'search' and mw is not None:
+    with stats 'multiway_seconds' and 'search_delta'.
+
+    `search_delta` is a float (e.g. `DEFAULT_SEARCH_DELTA`, the exact margin) or 'adaptive'
+    (default, PED-A3): `adaptive_search_delta`, `delta + min(log(1e6), max(2, bound_mw))` for
+    a bound `bound_mw` on what the multi-way terms can move, or `delta` when there are none.
+    The bound does not cover the mate terms, so with `mates` an 'adaptive' margin is
+    `DEFAULT_SEARCH_DELTA`.
+
+    `mates` (a prepared `mates.MateEvidence`) adds the mate terms: in mode 'rescore' with the
+    other terms; in mode 'search' as a re-scoring of the search's pedigrees kept at
+    `search_delta`, trimmed to `delta`."""
+    ev = mw.block(L2, b) if mw is not None else None
+    bound_mw = None
+    if search_delta == 'adaptive' or search_delta is None:
+        if mates is not None:
+            eff_sd = DEFAULT_SEARCH_DELTA
+        else:
+            eff_sd, bound_mw = adaptive_search_delta(ev, delta=delta, weights=weights)
+    else:
+        eff_sd = float(search_delta)
+    rkw = dict(temperature=search_kw.get('temperature', 1.0),
+               eps_cand=search_kw.get('eps_cand', Se.DEFAULT_EPS_CAND),
+               cand_floor=search_kw.get('cand_floor', Se.CAND_FLOOR))
+
+    def _tag(br):
+        # drop the scoring model (it holds L2, res and the block's caches): kept, it is pickled
+        # with every block result a worker returns
+        br.__dict__.pop('_model', None)
+        br.stats['search_delta'] = eff_sd
+        if bound_mw is not None:
+            br.stats['bound_mw'] = bound_mw
+        return br
+
+    if mode == 'search' and ev is not None:
         br = Se.search_block(L2, res, b, rows=rows,
-                             delta=delta if mates is None else search_delta,
-                             evidence=mw.block(L2, b),
-                             weights=weights, search_delta=search_delta, **search_kw)
+                             delta=delta if mates is None else eff_sd, evidence=ev,
+                             weights=weights, search_delta=eff_sd, **search_kw)
         br.stats['multiway_seconds'] = br.stats['evidence_seconds']
         if mates is None:
-            return br
+            return _tag(br)
         sec = br.stats['multiway_seconds']
-        out = rescore_block(L2, res, br, None, rows=rows, delta=delta,
-                            temperature=search_kw.get('temperature', 1.0),
-                            eps_cand=search_kw.get('eps_cand', Se.DEFAULT_EPS_CAND),
-                            weights=weights, mates=mates)
+        out = rescore_block(L2, res, br, None, rows=rows, delta=delta, weights=weights,
+                            mates=mates, **rkw)
         out.stats['multiway_seconds'] += sec
-        return out
-    br = Se.search_block(L2, res, b, rows=rows, delta=search_delta, **search_kw)
-    ev = mw.block(L2, b) if mw is not None else None
-    return rescore_block(L2, res, br, ev, rows=rows, delta=delta,
-                         temperature=search_kw.get('temperature', 1.0),
-                         eps_cand=search_kw.get('eps_cand', Se.DEFAULT_EPS_CAND),
-                         weights=weights, mates=mates)
+        return _tag(out)
+    br = Se.search_block(L2, res, b, rows=rows, delta=eff_sd, **search_kw)
+    out = rescore_block(L2, res, br, ev, rows=rows, delta=delta, weights=weights,
+                        mates=mates, model=getattr(br, '_model', None), **rkw)
+    return _tag(out)
 
 
 def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
-                    search_delta=DEFAULT_SEARCH_DELTA, weights=None, max_people=None,
+                    search_delta='adaptive', weights=None, max_people=None,
                     verbose=False, switch_per_cm='auto', min_po_pairs=MIN_PO_PAIRS,
                     mode='rescore', driver='dense', dense_kw=None, mates=None, **search_kw):
     """Layer 3 with the multi-way terms over the blocks: pedImpute's default layer 3.  `mw`

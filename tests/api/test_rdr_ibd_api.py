@@ -231,6 +231,38 @@ def test_window_pairs_left_out():
     assert e.n_pairs - d.n_pairs == nw
 
 
+def test_kept_sibships_survive_max_window():
+    """Finding F3: full siblings are window pairs.  exclude_within=False keeps them under the
+    default max_window=0 (only the other window pairs leave), so the 'sib' component has its
+    pairs; and fit_pairs names a component that the exclusions leave with no pair."""
+    from falconer.he_pairs import fit_pairs, group_matrix
+    rng = np.random.default_rng(6)
+    n = 300
+    ii, xx = np.triu_indices(n, 1)
+    sib = np.arange(n) // 2
+    keep = (rng.random(ii.size) < 0.05) | (sib[ii] == sib[xx])
+    i, x = ii[keep], xx[keep]
+    P = i.size
+    ss = sib[i] == sib[x]
+    tab = {'i': i, 'x': x, 'D_TT': rng.random(P) * 0.1, 'D_UT': rng.random(P) * 0.05,
+           'D_TU': rng.random(P) * 0.05, 'D_UU': rng.random(P) * 0.02,
+           'window': np.where(ss | (rng.random(P) < 0.1), 1.0, 0.0)}     # every sibling pair
+    tab['D_TT'][ss] = rng.normal(1.0, 0.1, int(ss.sum()))
+    y = rng.normal(size=n)
+    cov = np.ones(n)
+    a = rdr_ibd.fit_classes(tab, y, coverage=cov, sibship=sib, exclude_within=False)
+    b = rdr_ibd.fit_classes(tab, y, coverage=cov, sibship=sib, exclude_within=False, max_window=None)
+    nw = int(((tab['window'] > 0) & ~ss).sum())
+    assert b.n_pairs - a.n_pairs == nw > 0
+    assert np.all(np.isfinite(a.coef)) and np.all(np.isfinite(a.extra_var))
+    c = rdr_ibd.fit_classes(tab, y, coverage=cov, sibship=sib)          # sibships left out
+    assert a.n_pairs - c.n_pairs == int(ss.sum())
+    # the sibling component with every sibling pair excluded: a clear error
+    regs = {'D_TT': (i, x, tab['D_TT']), 'sib': group_matrix(sib)}
+    with pytest.raises(ValueError, match='no pair of the set has a nonzero value of sib'):
+        fit_pairs(regs, y, pairs=np.ones(n, bool), exclude_pairs=(i[ss], x[ss]))
+
+
 # ---- several phenotypes per fit ---------------------------------------------------------------
 
 def _close(a, b, rtol=1e-9):

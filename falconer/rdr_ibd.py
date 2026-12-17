@@ -370,7 +370,10 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
                   sibships, whose classes relate to the unobserved parts differently from
                   unrelated pairs, so one calibration does not fit both (sibling regression uses
                   them for v_o).  False: keep every pair and add the sibling indicator as the
-                  extra component 'sib' (unless `extra` names one)
+                  extra component 'sib' (unless `extra` names one).  The sibling pairs stay in
+                  whatever max_window is: they are window pairs, whose classes come from the
+                  window's kinship and lack background IBD among the window's founders
+                  (`rdr_ibd_grm` module notes); the other window pairs follow max_window
     family        (n,) jackknife units (default exclude_within's labels, else sibship); hash
                   blocks (relreg.assign_blocks).  A family component holding more than 5% of
                   the people (a closed simulated population) gives few blocks: the sibships
@@ -415,6 +418,14 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     if fam is None:
         fam = exw if exw is not None else sib
     exp = _window_pairs(table, max_window)
+    if keep_sibs and sib is not None and exp is not None:
+        # full siblings are window pairs (their classes come from their window's kinship): kept
+        # sibships must not lose them to max_window, or the 'sib' component has no pair
+        within = sib[exp[0]] == sib[exp[1]]
+        if within.any():
+            exp = (exp[0][~within], exp[1][~within])
+            if log is not None:
+                log('exclude_within=False: %d sibling pairs kept despite max_window' % int(within.sum()))
     f = _focal(coverage, focal, min_coverage, n)
     _, _, regs = _class_regressors(table, columns, n)
     extra = dict(extra or {})

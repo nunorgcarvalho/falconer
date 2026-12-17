@@ -733,6 +733,12 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
         n_pairs = len(Vt)
     if not has_lr and not np.any(Vt != 0):
         raise ValueError('no pair of the set has a nonzero regressor')
+    if not has_lr:
+        empty = [nm for k, nm in enumerate(comps) if not np.any(Vt[:, k] != 0)]
+        if empty:
+            raise ValueError('no pair of the set has a nonzero value of %s (every such pair is outside '
+                             'the set or left out by exclude_within / exclude_pairs): drop the '
+                             'component or keep its pairs' % ', '.join(empty))
     if has_lr:
         Kmod, At = _low_rank_operators(n, comps, lr, Kmod, Kw, Vt, ti, tj, same_t, gfoc,
                                        lab_code[used] if lab_code is not None else None, ex_keys,

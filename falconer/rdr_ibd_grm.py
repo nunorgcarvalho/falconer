@@ -87,6 +87,15 @@ fill over the chain's dropped spans, usually none).  The window of i's or x's ow
 used when it qualifies; otherwise the first window that does.  Such pairs have the whole of
 every class observed (`window` share in the pair table, exposure 1 there).
 
+The window's kinship is the chain's, which treats the window's ungenotyped founders (the
+latent parents) as unrelated: it leaves out background IBD between and within those founders,
+which the segment pass counts for pairs in different windows.  Window pairs therefore come out
+short by about half their parents' own IBD.  In the validation pilot (a population with a long
+history and dense background IBD, segments at 4 cM) full-sibling pairs were short on average
+by about 17 cM in D_TT and about 34 cM in D_UT, and the shortfall regressed on the parents' own
+IBD with slope about -0.4 (about -0.5 expected).  This is not corrected here; `max_window`
+(default 0) in `rdr_ibd.fit_classes` and `fit_contrast` leaves window pairs out.
+
 **Couples with both parents genotyped** have no latent member and no chain window.  Their
 children's roles are read directly from the parent-offspring segments: on a stretch where the
 child's haplotype h is IBD with the mother's haplotype g, the mother's T is the child's (child,

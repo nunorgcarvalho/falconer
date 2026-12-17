@@ -381,7 +381,9 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     max_window    with a `window` column in the table (RDR-IBD's pair-level share of the genome
                   read from a traced window's kinship, `rdr_ibd_grm.PairSums.table`): pairs
                   with a window share above this are left out (default 0: every pair related
-                  inside a traced window, cousins included); None: keep them
+                  inside a traced window, cousins included; the window kinships leave out
+                  background IBD among the window's founders, `rdr_ibd_grm` module notes);
+                  None: keep them
     se            'sandwich' (default) or 'jackknife' (forced with calibration_loo)
     """
     from .he_pairs import fit_pairs, group_matrix

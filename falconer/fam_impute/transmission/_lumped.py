@@ -612,7 +612,8 @@ class LumpedRunner(_Runner):
         n = A.shape[0]
         L = np.zeros(n)
         np.add.at(L, A.row[~off], -A.data[~off])
-        return _kernel.Generator(_kernel._lib(), n, A.row[off], A.col[off], A.data[off], L)
+        return _kernel.Generator(_kernel._lib(), n, A.row[off], A.col[off], A.data[off], L,
+                                 uexp_tail=getattr(self.o, 'uexp_tail', 1e-18))
 
     def _hidden(self, k, src, alpha, codes=None):
         """Hidden moves over a stretch of interval j on a growing class set (finite-state

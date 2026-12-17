@@ -62,7 +62,136 @@ from ._chain import (ChainSpec, ChainOptions, run_chain, prepare_track, two_stat
                      ChainError)
 from . import _kernel
 
-__all__ = ['trace_couple', 'trace_window', 'trace_pedigree', 'CoupleTrace', 'ChromTrace']
+__all__ = ['trace_couple', 'trace_window', 'trace_pedigree', 'CoupleTrace', 'ChromTrace',
+           'pedigree_cycle_rank', 'window_complexity', 'transmission_preset',
+           'STATIC_ROUTE_DEFAULTS']
+
+# Default window-complexity thresholds for static routing (FALC-A2).
+STATIC_ROUTE_DEFAULTS = dict(
+    lump_b=18,
+    lump_n_obs=10,
+    lump_cycle_rank=2,
+    cap2_b=56,
+    cap2_n_obs=18,
+    cap2_cycle_rank=3,
+)
+
+
+def pedigree_cycle_rank(mother, father):
+    """Marriage-graph cyclomatic number (independent pedigree loops) of a subpedigree.
+    Returns 0 for any tree pedigree (including multi-child full/half sibships) and >= 1 for
+    inbreeding or marriage loops (e.g. double first cousins)."""
+    mo = np.asarray(mother, dtype=np.int64)
+    fa = np.asarray(father, dtype=np.int64)
+    n = int(mo.size)
+    if n == 0:
+        return 0
+    marriages = {}
+    edges = []
+    for v in range(n):
+        m, f = int(mo[v]), int(fa[v])
+        if m < 0 and f < 0:
+            continue
+        key = (m, f)
+        mid = marriages.get(key)
+        if mid is None:
+            mid = n + len(marriages)
+            marriages[key] = mid
+            if m >= 0:
+                edges.append((m, mid))
+            if f >= 0:
+                edges.append((f, mid))
+        edges.append((v, mid))
+    V = n + len(marriages)
+    E = len(edges)
+    if E == 0:
+        return 0
+    parent = list(range(V))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    comps = V
+    for a, b in edges:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+            comps -= 1
+    return max(0, E - V + comps)
+
+
+def window_complexity(cp, fixed=None):
+    """Window complexity summary `(n_obs, B, B_free, cycle_rank)` for static routing (FALC-A2)."""
+    n_obs = int(cp.observed.size)
+    B = int(cp.B)
+    n_fix = 0 if fixed is None else len(fixed)
+    return dict(
+        n_obs=n_obs,
+        B=B,
+        B_free=max(0, B - n_fix),
+        cycle_rank=pedigree_cycle_rank(cp.mother, cp.father),
+    )
+
+
+def _route_cfg(static_route):
+    """Normalize `static_route` (False/None, True, or threshold dict) for FALC-A2."""
+    if not static_route:
+        return None
+    cfg = dict(STATIC_ROUTE_DEFAULTS)
+    if isinstance(static_route, dict):
+        alias = {'b': 'lump_b', 'n_obs': 'lump_n_obs', 'cycle_rank': 'lump_cycle_rank'}
+        for k, v in static_route.items():
+            kk = alias.get(k, k)
+            if kk not in cfg:
+                raise ValueError('unknown static_route key %r' % (k,))
+            cfg[kk] = int(v)
+    return cfg
+
+
+def _should_route_lumped(cx, rcfg):
+    return (cx['B_free'] >= rcfg['lump_b'] or cx['n_obs'] >= rcfg['lump_n_obs']
+            or cx['cycle_rank'] >= rcfg['lump_cycle_rank'])
+
+
+def _should_route_cap2(cx, rcfg):
+    return (cx['B'] >= rcfg['cap2_b'] or cx['n_obs'] >= rcfg['cap2_n_obs']
+            or cx['cycle_rank'] >= rcfg['cap2_cycle_rank'])
+
+
+def transmission_preset(mode='exact'):
+    """Return a dict of Phase 2A approximation parameters for `mode` ('exact' or 'fast'/'phase2')."""
+    nm = str(mode).strip().lower()
+    if nm in ('exact', 'default'):
+        return dict(
+            max_genotyped_relatives=None,
+            static_route=False,
+            min_weight=1e-9,
+            max_cum_mass=1.0,
+            renormalize_weights=False,
+            merge_tol_cm=0.0,
+            uexp_tail=1e-18,
+            beam_k=None,
+            lump_samples=512,
+            lump_enum=20000,
+        )
+    if nm in ('fast', 'phase2'):
+        return dict(
+            max_genotyped_relatives=12,
+            static_route=True,
+            min_weight=1e-3,
+            max_cum_mass=0.999,
+            renormalize_weights=True,
+            merge_tol_cm=0.0,
+            uexp_tail=1e-12,
+            beam_k=512,
+            lump_samples=128,
+            lump_enum=2000,
+        )
+    raise ValueError("unknown transmission mode/preset %r (expected 'exact', 'fast', or 'phase2')"
+                     % (mode,))
 
 
 class _LazyKeys:
@@ -319,10 +448,11 @@ def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unorient
 
 
 def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constant_prior=None,
-                   opts=None, tol_cm=0.0, kmax=2, edge_cm=1e-3, unconstrained=None,
-                   masked_regions=None, mask_rule='piece', mask_min_piece_cm=None,
-                   min_weight=1e-9, configs=True, lazy=False, config_links=False,
-                   lumped=False, called=None):
+                   opts=None, tol_cm=0.0, merge_tol_cm=None, kmax=2, edge_cm=1e-3,
+                   unconstrained=None, masked_regions=None, mask_rule='piece',
+                   mask_min_piece_cm=None, min_weight=1e-9, max_cum_mass=1.0,
+                   renormalize_weights=False, configs=True, lazy=False, config_links=False,
+                   lumped=False, static_route=False, called=None):
     """Stage B on a compiled pedigree, per chromosome: {chrom: ChromTrace}.  No couple is
     assumed: the observed people are the compiled pedigree's genotyped ones and the targets
     may be empty (then configurations are the observed partition alone).  A chromosome over a
@@ -379,6 +509,13 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
     import time
     from ._maps import resolve_labels
     opts = opts or ChainOptions()
+    if merge_tol_cm is not None:
+        if tol_cm and abs(float(tol_cm) - float(merge_tol_cm)) > 1e-15:
+            raise ValueError('pass either tol_cm or merge_tol_cm, not conflicting values')
+        tol_cm = float(merge_tol_cm)
+    rcfg = _route_cfg(static_route)
+    mcm = 1.0 if max_cum_mass is None else float(max_cum_mass)
+    renorm = bool(renormalize_weights)
     gid = [str(x) for x in ids]
     ids_obs = [gid[int(cp.nodes[v])] for v in cp.observed.tolist()]
     labels = resolve_labels(labels, [ids_obs[j] for j, v in enumerate(cp.observed.tolist())
@@ -428,6 +565,9 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         sp._part_memo = part_memo                        # keyed by the slot codes (cp only)
         spec = ChainSpec.build(sp, maps, ch, labels, ids_obs, const_prior=constant_prior)
         exact_limit, exact_reason, exact_seconds = None, None, 0.0
+        cx = window_complexity(cp, fixed) if rcfg is not None else None
+        route_lump = (rcfg is not None and lumped and lumped != 'always'
+                      and not (lazy and cp.links) and _should_route_lumped(cx, rcfg))
         try:
             tr = build_track(sp, ids_obs, segments, ch, L, tol_cm=tol_cm, kmax=kmax,
                              edge_cm=edge_cm, unconstrained=free,
@@ -438,6 +578,9 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                 if lumped == 'always':
                     res = run_chain(spec, tr, opts, chain='lumped', prepared=prep)
                     exact_limit = 'not run'
+                elif route_lump:
+                    res = run_chain(spec, tr, opts, chain='lumped', prepared=prep)
+                    exact_limit = 'static_route'
                 else:
                     res = run_chain(spec, tr, opts, prepared=prep)
             except LimitExceeded as e:
@@ -449,13 +592,16 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                 exact_seconds = time.time() - t0
                 res = run_chain(spec, tr, opts, chain='lumped', prepared=prep)
         except LimitExceeded as e:
-            both = exact_limit not in (None, 'not run')
+            both = exact_limit not in (None, 'not run', 'static_route')
             reason = 'exact: %s; lumped: %s' % (exact_reason, e) if both else str(e)
+            diag_ov = dict(base, lumped_limit=None if exact_limit is None else e.what)
+            if exact_limit == 'static_route':
+                diag_ov['static_routed'] = 'lumped'
+                diag_ov['complexity'] = cx
             out[ch] = ChromTrace(chrom=ch, degree=-1, status='over_limit',
                                  limit=exact_limit if both else e.what,
                                  reason=reason, seconds=time.time() - t0, uncalled=uncalled,
-                                 diagnostics=dict(base, lumped_limit=None if
-                                                  exact_limit is None else e.what))
+                                 diagnostics=diag_ov)
             continue
         except (ChainError, ValueError) as e:
             if isinstance(e, ValueError) and 'is masked' not in str(e):
@@ -469,8 +615,11 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                         interval_end=res.track.end[res.interval], diagnostics=dict(res.diagnostics),
                         discarded=float(res.diagnostics['discarded']),
                         chain='exact' if exact_limit is None else 'lumped',
-                        limit=None if exact_limit in (None, 'not run') else exact_limit)
-        if exact_limit not in (None, 'not run'):
+                        limit=None if exact_limit in (None, 'not run', 'static_route') else exact_limit)
+        if exact_limit == 'static_route':
+            ct.diagnostics['static_routed'] = 'lumped'
+            ct.diagnostics['complexity'] = cx
+        elif exact_limit not in (None, 'not run'):
             ct.diagnostics['exact_reason'] = exact_reason
             ct.diagnostics['exact_seconds'] = exact_seconds
         ct.const_names = [cnames.get(b, ()) for b in res.const_bits]
@@ -571,7 +720,8 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                     dtype=np.int8,
                 )
                 cfg_ncls, cfg_slots, sptr, scid, sw, dropped = _kernel.extract_configs(
-                    h_k, c_words, c_post, c_off, obs_kind, min_weight
+                    h_k, c_words, c_post, c_off, obs_kind, min_weight,
+                    max_cum_mass=mcm, renormalize=renorm,
                 )
                 ct._cfg_table = ConfigTable.from_c_slots(ids_obs, tids, obs_kind,
                                                          cfg_ncls, cfg_slots)
@@ -585,6 +735,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                 per = []
                 dropped = 0.0
                 prev = None                                  # (live set, parts, index)
+                use_cum = 0.0 < mcm < 1.0
                 for k in range(res.pos.size):
                     P = res.live[k]
                     if prev is not None and (P is prev[0] or (P.shape == prev[0].shape
@@ -595,26 +746,69 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                         prev = (P, parts, pix)
                     w = np.bincount(pix, weights=np.asarray(res.post[k], float),
                                     minlength=len(parts))
-                    keep = w >= min_weight
-                    dropped = max(dropped, float(w[~keep].sum()))
-                    ix = []
-                    for p in np.flatnonzero(keep).tolist():
+                    # Merge equal keys (exchangeable relabelings) before weight filtering so
+                    # the Python path matches `tm_extract_configs` identically.
+                    key_w = {}
+                    for p in range(len(parts)):
+                        wp = float(w[p])
                         key = kmemo.get(parts[p])
                         if key is None:
                             key = kmemo[parts[p]] = _config_key(parts[p], cp, ids_obs, tids,
                                                                 side_coded)
+                        key_w[key] = key_w.get(key, 0.0) + wp
+                    if not key_w:
+                        per.append((np.zeros(0, np.int64), np.zeros(0, np.float64)))
+                        continue
+                    items = list(key_w.items())
+                    if not use_cum and not renorm:
+                        kept_items = [(ky, wk) for ky, wk in items if wk >= min_weight]
+                        dr_k = sum(wk for _, wk in items if wk < min_weight)
+                        if not kept_items:
+                            best_item = max(items, key=lambda kv: kv[1])
+                            kept_items = [best_item]
+                            dr_k = max(0.0, dr_k - best_item[1])
+                    else:
+                        tot_w = sum(wk for _, wk in items)
+                        max_w = max(wk for _, wk in items)
+                        thr = float(min_weight) * tot_w
+                        eff_min = thr if max_w >= thr else 0.5 * max_w
+                        cand_items = [(ky, wk) for ky, wk in items if wk >= eff_min]
+                        if use_cum and len(cand_items) > 1:
+                            cand_items.sort(key=lambda kv: (-kv[1], kv[0]))
+                            target = mcm * tot_w
+                            cum = cand_items[0][1]
+                            cut_w = cand_items[0][1]
+                            n_sel = 1
+                            for idx_i in range(1, len(cand_items)):
+                                wi = cand_items[idx_i][1]
+                                if cum < target:
+                                    cum += wi
+                                    cut_w = wi
+                                    n_sel = idx_i + 1
+                                elif cut_w - wi <= 1e-11 * cut_w + 1e-13:
+                                    cum += wi
+                                    n_sel = idx_i + 1
+                                else:
+                                    break
+                            cand_items = cand_items[:n_sel]
+                        kept_sum = sum(wk for _, wk in cand_items)
+                        dr_k = max(0.0, tot_w - kept_sum)
+                        if renorm and kept_sum > 0.0:
+                            inv_s = 1.0 / kept_sum
+                            kept_items = [(ky, wk * inv_s) for ky, wk in cand_items]
+                        else:
+                            kept_items = cand_items
+                    dropped = max(dropped, float(dr_k))
+                    pairs = []
+                    for key, wk in kept_items:
                         q = kidx.get(key)
                         if q is None:
                             q = kidx[key] = len(keys)
                             keys.append(key)
-                        ix.append(q)
-                    ix = np.array(ix, np.int64)
-                    ww = w[keep]
-                    # equal keys (exchangeable relabelings) are merged
-                    if ix.size != np.unique(ix).size:
-                        u, inv = np.unique(ix, return_inverse=True)
-                        ww = np.bincount(inv.ravel(), weights=ww)
-                        ix = u
+                        pairs.append((q, wk))
+                    pairs.sort(key=lambda x: x[0])
+                    ix = np.array([q for q, _ in pairs], np.int64)
+                    ww = np.array([wk for _, wk in pairs], np.float64)
                     per.append((ix, ww))
                 ct.configs, ct.keys = per, keys
                 ct.diagnostics['dropped_mass'] = dropped
@@ -671,7 +865,8 @@ def _with_targets(win, extra):
 def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3,
                  fallback_degree=2, fallback_scope='chromosome', chroms=None,
                  mask_outside=True, unconstrained=None, links=None, lumped=True, called=None,
-                 extra_targets=None, windows=None, **kw):
+                 extra_targets=None, windows=None, max_genotyped_relatives=None,
+                 static_route=False, mode=None, preset=None, **kw):
     """Stage B on a couple (module notes): a `CoupleTrace`, or None when the couple has no
     window (no genotyped child, or no latent member).
 
@@ -715,12 +910,39 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
     threshold: `mask_min_piece_cm`, or a soft model in `opts`"""
     if fallback_scope not in ('chromosome', 'couple'):
         raise ValueError("fallback_scope must be 'chromosome' or 'couple'")
+    if mode is not None and preset is not None and str(mode).strip().lower() != str(preset).strip().lower():
+        raise ValueError('pass either mode or preset, not conflicting values (%r vs %r)'
+                         % (mode, preset))
+    p_name = mode if mode is not None else preset
+    if p_name is not None:
+        ps = transmission_preset(p_name)
+        if max_genotyped_relatives is None:
+            max_genotyped_relatives = ps['max_genotyped_relatives']
+        if static_route is False:
+            static_route = ps['static_route']
+        kw.setdefault('min_weight', ps['min_weight'])
+        kw.setdefault('max_cum_mass', ps['max_cum_mass'])
+        kw.setdefault('renormalize_weights', ps['renormalize_weights'])
+        opts_in = kw.get('opts')
+        if opts_in is None:
+            kw['opts'] = ChainOptions(
+                uexp_tail=ps['uexp_tail'], beam_k=ps['beam_k'],
+                lump_samples=ps['lump_samples'], lump_enum=ps['lump_enum'],
+            )
+        if 'tol_cm' not in kw and 'merge_tol_cm' not in kw:
+            soft_on = kw['opts'].soft is not None
+            kw['tol_cm'] = 0.0 if soft_on else ps['merge_tol_cm']
+    rcfg = _route_cfg(static_route)
     if ids is None:
         lb = getattr(fam, 'labels', None)
         ids = np.asarray(lb).astype(str) if lb is not None else np.arange(fam.n_nodes).astype(str)
     chs = maps.chroms if chroms is None else [str(c) for c in chroms]
+
     def window(d):
-        base = couple_window(fam, couple, d) if windows is None else windows[d]
+        if windows is not None and d in windows:
+            base = windows[d]
+        else:
+            base = couple_window(fam, couple, d, max_genotyped_relatives=max_genotyped_relatives)
         return _with_targets(base, extra_targets)
 
     w = window(degree)
@@ -748,11 +970,52 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
     def run(win, chs_):
         unc, L, info = mask(win)
         out_ = trace_window(win, ids, segments, maps, labels, chroms=chs_, unconstrained=unc,
-                            links=L, lumped=lumped, called=has, **kw)
+                            links=L, lumped=lumped, static_route=static_route, called=has, **kw)
         if info is not None:
             for r in out_.values():
                 r.diagnostics['link_build'] = dict(info)
         return out_
+
+    # Static cap-2 routing (FALC-A2): skip degree-3 completely on extreme windows
+    if rcfg is not None and fallback_degree is not None and int(degree) > int(fallback_degree):
+        gen_w = np.asarray(w['genotyped'], bool)
+        n_obs_w = int(gen_w.sum())
+        cyc_w = pedigree_cycle_rank(w['mother'], w['father'])
+        b_upper = int((np.asarray(w['mother']) >= 0).sum() + (np.asarray(w['father']) >= 0).sum()) + n_obs_w
+        route_fb = (n_obs_w >= rcfg['cap2_n_obs'] or cyc_w >= rcfg['cap2_cycle_rank'])
+        b_exact = -1
+        if not route_fb and b_upper >= rcfg['cap2_b']:
+            from ._maps import resolve_labels
+            gid_w = [str(ids[int(v)]) for v in np.asarray(w['nodes']).tolist()]
+            labs_w = resolve_labels(labels, [g for g, x in zip(gid_w, gen_w)
+                                             if x and (has is None or g in has)], segments)
+            lab_arr = np.array([gen_w[i] and labs_w.is_labeled(gid_w[i])
+                                for i in range(gen_w.size)], bool)
+            cp_chk = compile_pedigree(w['mother'], w['father'], genotyped=gen_w,
+                                      labeled=lab_arr, targets=w['targets'], sex=w['sex'],
+                                      orientation='exchangeable')
+            b_exact = int(cp_chk.B)
+            route_fb = b_exact >= rcfg['cap2_b']
+        if route_fb:
+            w2 = window(fallback_degree)
+            second = run(w2, chs) if w2 else {}
+            out = {}
+            for c in chs:
+                r = second.get(c)
+                if r is None:
+                    r = ChromTrace(chrom=c, degree=int(fallback_degree), status='failed',
+                                   reason='no window')
+                r.degree = int(fallback_degree)
+                r.first_reason = 'static_route'
+                r.diagnostics['static_routed'] = 'fallback_degree'
+                r.diagnostics['route_complexity'] = dict(n_obs=n_obs_w, B=b_exact,
+                                                         cycle_rank=cyc_w)
+                if r.status == 'over_limit':
+                    r.status = 'failed'
+                    r.reason = 'over the limit at the fallback cap too: ' + str(r.reason)
+                out[c] = r
+            return CoupleTrace(int(couple), tids, {c: out[c] for c in chs}, fallback_scope)
+
     first = run(w, chs)
     over = [c for c in chs if first[c].status == 'over_limit']
     out = {}

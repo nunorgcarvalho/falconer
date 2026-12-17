@@ -944,6 +944,70 @@ static i32 compile_all_plans(
     return max_pool;
 }
 
+/* Per-SNP configuration weight filtering and renormalization (FALC-A3) */
+typedef struct { i64 cid; double w; } ro_cw_t;
+static int cmp_ro_cw_desc(const void *x, const void *y) {
+    double wa = ((const ro_cw_t *)x)->w, wb = ((const ro_cw_t *)y)->w;
+    if (wa > wb) return -1;
+    if (wa < wb) return 1;
+    i64 a = ((const ro_cw_t *)x)->cid, b = ((const ro_cw_t *)y)->cid;
+    return (a > b) - (a < b);
+}
+
+static i64 filter_snp_configs(
+    i64 k, i64 *cids, double *ws, double min_weight, double max_cum_mass, ro_cw_t *buf)
+{
+    if (k <= 0) return 0;
+    double tot_w = 0.0, max_w = -1.0;
+    for (i64 i = 0; i < k; i++) {
+        double wi = ws[i];
+        if (wi > 0.0) {
+            tot_w += wi;
+            if (wi > max_w) max_w = wi;
+        }
+    }
+    if (!(tot_w > 0.0)) return 0;
+    double thr = (min_weight > 0.0) ? (min_weight * tot_w) : 0.0;
+    double eff_min = (max_w >= thr) ? thr : (0.5 * max_w);
+    i64 nk = 0;
+    for (i64 i = 0; i < k; i++) {
+        if (ws[i] >= eff_min && ws[i] > 0.0) {
+            buf[nk].cid = cids[i];
+            buf[nk].w = ws[i];
+            nk++;
+        }
+    }
+    int use_cum = (max_cum_mass > 0.0 && max_cum_mass < 1.0);
+    if (use_cum && nk > 1) {
+        qsort(buf, (size_t)nk, sizeof(ro_cw_t), cmp_ro_cw_desc);
+        double target = max_cum_mass * tot_w;
+        double cum = buf[0].w, cut_w = buf[0].w;
+        i64 n_sel = 1;
+        for (i64 i = 1; i < nk; i++) {
+            double wi = buf[i].w;
+            if (cum < target) {
+                cum += wi;
+                cut_w = wi;
+                n_sel = i + 1;
+            } else if (cut_w - wi <= 1e-11 * cut_w + 1e-13) {
+                cum += wi;
+                n_sel = i + 1;
+            } else {
+                break;
+            }
+        }
+        nk = n_sel;
+    }
+    double kept_sum = 0.0;
+    for (i64 i = 0; i < nk; i++) kept_sum += buf[i].w;
+    double inv_s = kept_sum > 0.0 ? (1.0 / kept_sum) : 1.0;
+    for (i64 i = 0; i < nk; i++) {
+        cids[i] = buf[i].cid;
+        ws[i] = buf[i].w * inv_s;
+    }
+    return nk;
+}
+
 /* ---------------------------------------------------------------------------------------- */
 /* Entry point 1: CSR weights (`read_configs`)                                              */
 /* Returns >= 0 (number of impossible config-SNP cells), or -1 if fallback to Python needed */
@@ -959,6 +1023,7 @@ i64 ro_eval_csr(
     const int8_t *G, const int8_t *H, const double *f,
     double error, double site_err_scalar, const double *site_err,
     const uint8_t *has_sp, const double *side_post, const double *tilt,
+    double min_weight, double max_cum_mass,
     int8_t *status, double *log_lik, i64 *n_configs,
     double *out_m1, double *out_m2, double *out_mf, double *out_al)
 {
@@ -984,6 +1049,7 @@ i64 ro_eval_csr(
         need_kind, plans, status, log_lik, n_configs, out_m1, out_m2, out_mf, out_al
     };
 
+    int do_filter = (min_weight > 0.0) || (max_cum_mass > 0.0 && max_cum_mass < 1.0);
     i64 total_imp = 0;
     #pragma omp parallel reduction(+:total_imp)
     {
@@ -993,6 +1059,9 @@ i64 ro_eval_csr(
         double *F_s = (double *)rxmalloc(sizeof(double) * (size_t)(4 * (n_obs + 1)));
         mix_ws_t MW;
         mix_ws_init(&MW, n_qp, n_prob);
+        i64 *loc_cids = do_filter ? (i64 *)rxmalloc(sizeof(i64) * (size_t)(n_cfg + 1)) : NULL;
+        double *loc_ws = do_filter ? (double *)rxmalloc(sizeof(double) * (size_t)(n_cfg + 1)) : NULL;
+        ro_cw_t *filt_buf = do_filter ? (ro_cw_t *)rxmalloc(sizeof(ro_cw_t) * (size_t)(n_cfg + 1)) : NULL;
         i64 loc_imp = 0;
 
         #pragma omp for schedule(static)
@@ -1005,6 +1074,11 @@ i64 ro_eval_csr(
             compute_snp_edges(&C, s, F_u, F_l, F_s);
             if (k == 1) {
                 eval_single_cfg_snp(&C, s, w_cid[p0], w_val[p0], F_u, F_l, F_s, pool, &loc_imp);
+            } else if (do_filter) {
+                memcpy(loc_cids, w_cid + p0, sizeof(i64) * (size_t)k);
+                memcpy(loc_ws, w_val + p0, sizeof(double) * (size_t)k);
+                i64 kf = filter_snp_configs(k, loc_cids, loc_ws, min_weight, max_cum_mass, filt_buf);
+                eval_multi_cfg_snp(&C, s, kf, loc_cids, loc_ws, F_u, F_l, F_s, pool, &MW, &loc_imp);
             } else {
                 eval_multi_cfg_snp(&C, s, k, w_cid + p0, w_val + p0, F_u, F_l, F_s, pool, &MW, &loc_imp);
             }
@@ -1013,6 +1087,7 @@ i64 ro_eval_csr(
         total_imp += loc_imp;
         mix_ws_free(&MW);
         free(pool); free(F_u); free(F_l); free(F_s);
+        free(loc_cids); free(loc_ws); free(filt_buf);
     }
 
     for (int c = 0; c < n_cfg; c++) cfg_plan_free(&plans[c]);
@@ -1037,6 +1112,7 @@ i64 ro_eval_chrom(
     const int8_t *G, const int8_t *H, const double *f,
     double error, double site_err_scalar, const double *site_err,
     const uint8_t *has_sp, const double *side_post, const double *tilt,
+    double min_weight, double max_cum_mass,
     int8_t *status, double *log_lik, i64 *n_configs,
     double *out_m1, double *out_m2, double *out_mf, double *out_al)
 {
@@ -1062,6 +1138,7 @@ i64 ro_eval_chrom(
         need_kind, plans, status, log_lik, n_configs, out_m1, out_m2, out_mf, out_al
     };
 
+    int do_filter = (min_weight > 0.0) || (max_cum_mass > 0.0 && max_cum_mass < 1.0);
     i64 total_imp = 0;
     #pragma omp parallel reduction(+:total_imp)
     {
@@ -1076,6 +1153,7 @@ i64 ro_eval_chrom(
         for (int c = 0; c < n_cfg; c++) pos_of[c] = -1;
         i64 *loc_cids = (i64 *)rxmalloc(sizeof(i64) * (size_t)(n_cfg + 1));
         double *loc_ws = (double *)rxmalloc(sizeof(double) * (size_t)(n_cfg + 1));
+        ro_cw_t *filt_buf = do_filter ? (ro_cw_t *)rxmalloc(sizeof(ro_cw_t) * (size_t)(n_cfg + 1)) : NULL;
         i64 loc_imp = 0;
 
         #pragma omp for schedule(static)
@@ -1135,6 +1213,9 @@ i64 ro_eval_chrom(
                 }
             }
             for (i64 i = 0; i < k; i++) pos_of[loc_cids[i]] = -1;
+            if (do_filter && k > 1) {
+                k = filter_snp_configs(k, loc_cids, loc_ws, min_weight, max_cum_mass, filt_buf);
+            }
             if (k == 0) {
                 write_nan_snp(&C, s, 1, 0);
                 continue;
@@ -1146,7 +1227,7 @@ i64 ro_eval_chrom(
         total_imp += loc_imp;
         mix_ws_free(&MW);
         free(pool); free(F_u); free(F_l); free(F_s);
-        free(pos_of); free(loc_cids); free(loc_ws);
+        free(pos_of); free(loc_cids); free(loc_ws); free(filt_buf);
     }
 
     for (int c = 0; c < n_cfg; c++) cfg_plan_free(&plans[c]);

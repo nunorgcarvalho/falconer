@@ -226,6 +226,20 @@ class ChainOptions:
     lump_root_cap: int = 1600
     lump_root_tries: int = 10
     lump_fsp_tol: float = 1e-7
+    uexp_tail: float = 1e-18
+    beam_k: int = None
+
+    @classmethod
+    def preset(cls, name='exact', **overrides):
+        """Build `ChainOptions` from a named preset ('exact'/'default', or 'fast'/'phase2')."""
+        nm = str(name).strip().lower()
+        if nm in ('exact', 'default'):
+            return cls(**overrides)
+        if nm in ('fast', 'phase2'):
+            kw = dict(uexp_tail=1e-12, beam_k=512, lump_samples=128, lump_enum=2000)
+            kw.update(overrides)
+            return cls(**kw)
+        raise ValueError("unknown ChainOptions preset %r (expected 'exact' or 'fast'/'phase2')" % (name,))
 
 
 @dataclass
@@ -818,7 +832,8 @@ class _Runner:
                     raise ChainError('non-finite map length between %.6g and %.6g cM'
                                      % (self.pos[k], self.pos[k + 1]))
                 if h is not None:
-                    op = _Unif(_kernel.Generator(h.lib, n, r0, c0, w0, L),
+                    op = _Unif(_kernel.Generator(h.lib, n, r0, c0, w0, L,
+                                                 uexp_tail=getattr(self.o, 'uexp_tail', 1e-18)),
                                np.ascontiguousarray(sidx, np.int64))
                     return op, S, np.maximum(op.fwd(alpha), 0.0)
                 idx = np.arange(n)
@@ -840,7 +855,7 @@ class _Runner:
             # for the exponential (module notes)
             st, status, size, S, g, sidx, bad = _kernel.hidden(
                 h, src, cj, act, self.spec.ev_base, self.spec.ev_orient, lens,
-                self._budget(), self.o.closure_cap)
+                self._budget(), self.o.closure_cap, uexp_tail=getattr(self.o, 'uexp_tail', 1e-18))
             if status == 1:
                 raise LimitExceeded('steps', 'closure')
             if status == 2:
@@ -886,7 +901,8 @@ class _Runner:
                 self._hid_cache = dict(j=j, act=act.copy(), S=S, n=n, comp=comp, n_comp=n_comp,
                                        r0=r0, c0=c0, q0=q0, mi=mi,
                                        sidx=np.arange(n, dtype=np.int64))
-            op = _Unif(_kernel.Generator(h.lib, n, r0, c0, w0, L),
+            op = _Unif(_kernel.Generator(h.lib, n, r0, c0, w0, L,
+                                         uexp_tail=getattr(self.o, 'uexp_tail', 1e-18)),
                        np.ascontiguousarray(sp.lookup(S, src), np.int64))
             return op, S, np.maximum(op.fwd(alpha), 0.0)
         else:
@@ -1171,10 +1187,13 @@ class _Runner:
 
     def _prune(self, a):
         """Indices kept after pruning a normalized vector, and the mass dropped."""
-        if self.o.prune <= 0 or a.size <= 1:
-            return np.flatnonzero(a > 0) if a.size > 1 else np.arange(a.size), \
-                float(a[a <= 0].sum()) if a.size > 1 else 0.0
-        r = _kernel.prune(a, self.o.prune, _TIE_RTOL, _TIE_ATOL)   # K12: the same decision
+        if a.size <= 1:
+            return np.arange(a.size), 0.0
+        bk = getattr(self.o, 'beam_k', None)
+        use_beam = bk is not None and int(bk) > 0 and a.size > int(bk)
+        if self.o.prune <= 0 and not use_beam:
+            return np.flatnonzero(a > 0), float(a[a <= 0].sum())
+        r = _kernel.prune(a, self.o.prune, _TIE_RTOL, _TIE_ATOL, beam_k=bk)   # K12
         if r is not None:
             return r
         o = np.argsort(a, kind='stable')
@@ -1184,7 +1203,12 @@ class _Runner:
         grp = np.r_[0, np.cumsum(np.diff(s) > _TIE_RTOL * s[1:] + _TIE_ATOL)]
         o = o[np.lexsort((o, grp))]
         c = np.cumsum(a[o])
-        nd = int(np.searchsorted(c, self.o.prune, side='right'))
+        if self.o.prune > 0:
+            nd = int(np.searchsorted(c, self.o.prune, side='right'))
+        else:
+            nd = int(np.searchsorted(a[o], 0.0, side='right'))
+        if use_beam and a.size - nd > int(bk):
+            nd = a.size - int(bk)
         nd = min(nd, a.size - 1)
         keep = np.sort(o[nd:])
         return keep, float(c[nd - 1]) if nd > 0 else 0.0
@@ -1364,6 +1388,7 @@ class _Runner:
             const_bits, const_tab, self.log_prior, k0, root,
             o.max_live, o.max_steps, o.start_steps, o.closure_cap, self.steps,
             o.prune, _TIE_RTOL, _TIE_ATOL, o.on_contradiction == 'fail',
+            uexp_tail=o.uexp_tail, beam_k=o.beam_k,
         )
         self.steps = rc['steps']
         st = rc['status']
@@ -1426,13 +1451,17 @@ class _Runner:
                 orient[b] = float(sp.fixed[b])
             else:
                 orient[b] = float(g0[sp.bit(root, b) == 1].sum())
+        lim = dict(max_live=int(o.max_live), max_steps=int(o.max_steps), prune=float(o.prune))
+        if o.beam_k is not None:
+            lim['beam_k'] = int(o.beam_k)
+        if o.uexp_tail != 1e-18:
+            lim['uexp_tail'] = float(o.uexp_tail)
         diag = dict(root=int(j0), root_size=int(root.shape[0]), candidates=tried,
                     steps=int(self.steps), max_live=int(self.max_live),
                     discarded=float(self.discarded), restarts=int(self.restarts),
                     restart_pos=list(self.restart_pos),
                     restart_skipped_cm=float(sum(h_ - l_ for l_, h_ in self.restart_pos)),
-                    limits=dict(max_live=int(o.max_live), max_steps=int(o.max_steps),
-                                prune=float(o.prune)),
+                    limits=lim,
                     states=int(rc['total_states']), sites=int(self.K),
                     intervals=int(tr.J))
         diag.update(self._mask_diag())
@@ -1523,13 +1552,17 @@ class _Runner:
                 orient[b] = float(sp.fixed[b])
             else:
                 orient[b] = float(g0[sp.bit(root, b) == 1].sum())
+        lim = dict(max_live=int(o.max_live), max_steps=int(o.max_steps), prune=float(o.prune))
+        if o.beam_k is not None:
+            lim['beam_k'] = int(o.beam_k)
+        if o.uexp_tail != 1e-18:
+            lim['uexp_tail'] = float(o.uexp_tail)
         diag = dict(root=int(j0), root_size=int(root.shape[0]), candidates=tried,
                     steps=int(self.steps), max_live=int(self.max_live),
                     discarded=float(self.discarded), restarts=int(self.restarts),
                     restart_pos=list(self.restart_pos),
                     restart_skipped_cm=float(sum(h - l for l, h in self.restart_pos)),
-                    limits=dict(max_live=int(o.max_live), max_steps=int(o.max_steps),
-                                prune=float(o.prune)),
+                    limits=lim,
                     states=int(sum(x.shape[0] for x in live)), sites=int(self.K),
                     intervals=int(tr.J))
         diag.update(self._mask_diag())

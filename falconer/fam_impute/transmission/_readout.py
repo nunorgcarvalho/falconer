@@ -92,11 +92,13 @@ _RO_SIG = {
                            _VP, _VP, _VP, _VP, _VP, _VP, _VP, _VP,
                            _VP, _VP, _VP, _VP, _VP, _VP,
                            _DBL, _DBL, _VP, _VP, _VP, _VP,
+                           _DBL, _DBL,
                            _VP, _VP, _VP, _VP, _VP, _VP, _VP]),
     'ro_eval_chrom': (_I64, [_I64, _INT, _INT, _INT, _INT, _INT, _INT, _INT,
                              _VP, _VP, _VP, _VP, _VP, _VP, _VP, _VP,
                              _I64, _VP, _VP, _VP, _VP, _VP, _VP, _VP, _INT, _VP, _VP, _VP, _VP,
                              _VP, _VP, _VP, _DBL, _DBL, _VP, _VP, _VP, _VP,
+                             _DBL, _DBL,
                              _VP, _VP, _VP, _VP, _VP, _VP, _VP]),
 }
 
@@ -824,10 +826,88 @@ def _prep_edge_aux(obs_ids, m, site_error, side_post):
     return se_scalar, se_arr, has_sp, sp_arr
 
 
+def _filter_weight_matrix(W_in, min_weight, max_cum_mass):
+    """Per-SNP configuration weight filtering & renormalization (Python mirror of
+    `_readout_kernel.c:filter_snp_configs` for FALC-A3)."""
+    W_csr = sps.csr_matrix(W_in) if not sps.issparse(W_in) else W_in.tocsr()
+    if not W_csr.has_canonical_format:
+        W_csr.sum_duplicates()
+    m, nc = W_csr.shape
+    mw = float(min_weight or 0.0)
+    mcm = 1.0 if max_cum_mass is None else float(max_cum_mass)
+    use_cum = 0.0 < mcm < 1.0
+    if not (mw > 0.0 or use_cum):
+        return W_csr.tocsc()
+    indptr = W_csr.indptr
+    indices = W_csr.indices
+    data = W_csr.data
+    new_ptr = np.zeros(m + 1, dtype=np.int64)
+    out_c = []
+    out_v = []
+    for s in range(m):
+        p0, p1 = int(indptr[s]), int(indptr[s + 1])
+        k = p1 - p0
+        if k == 0:
+            new_ptr[s + 1] = new_ptr[s]
+            continue
+        if k == 1:
+            if data[p0] > 0.0:
+                out_c.append(int(indices[p0]))
+                out_v.append(float(data[p0]))
+                new_ptr[s + 1] = new_ptr[s] + 1
+            else:
+                new_ptr[s + 1] = new_ptr[s]
+            continue
+        cids = indices[p0:p1]
+        ws = data[p0:p1]
+        pos = ws > 0.0
+        if not pos.any():
+            new_ptr[s + 1] = new_ptr[s]
+            continue
+        cids, ws = cids[pos], ws[pos]
+        tot_w = float(ws.sum())
+        max_w = float(ws.max())
+        thr = mw * tot_w if mw > 0.0 else 0.0
+        eff_min = thr if max_w >= thr else 0.5 * max_w
+        keep = ws >= eff_min
+        cids, ws = cids[keep], ws[keep]
+        if use_cum and cids.size > 1:
+            order = np.lexsort((cids, -ws))
+            cids, ws = cids[order], ws[order]
+            target = mcm * tot_w
+            cum = float(ws[0])
+            cut_w = float(ws[0])
+            n_sel = 1
+            for i in range(1, cids.size):
+                wi = float(ws[i])
+                if cum < target:
+                    cum += wi
+                    cut_w = wi
+                    n_sel = i + 1
+                elif cut_w - wi <= 1e-11 * cut_w + 1e-13:
+                    cum += wi
+                    n_sel = i + 1
+                else:
+                    break
+            cids, ws = cids[:n_sel], ws[:n_sel]
+        kept_sum = float(ws.sum())
+        if kept_sum > 0.0:
+            ws = ws / kept_sum
+        out_c.extend(cids.tolist())
+        out_v.extend(ws.tolist())
+        new_ptr[s + 1] = new_ptr[s] + cids.size
+    W_f = sps.csr_matrix(
+        (np.asarray(out_v, dtype=np.float64), np.asarray(out_c, dtype=np.int64), new_ptr),
+        shape=(m, nc),
+    )
+    return W_f.tocsc()
+
+
 def _read_configs_c(
     cfg_table, W_csr, ids, G, f, *, haps=None, site_error=0.0, side_post=None,
     error=ERROR_RATE, couple=None, probands=(), persons=(), keep_calls=True,
-    targets=None, parent_tilt=None, _geno_int8=False, _haps_int8=False,
+    targets=None, parent_tilt=None, min_weight=0.0, max_cum_mass=1.0,
+    _geno_int8=False, _haps_int8=False,
 ):
     """OpenMP C readout for CSR `W_csr`; returns `Readout` or None if Python fallback needed."""
     lib = _ro_lib()
@@ -915,6 +995,7 @@ def _read_configs_c(
         _addr_ne(G_ord, _z), _addr(H_ord), _addr_ne(f64, _z),
         float(error), float(se_scalar), _addr(se_arr),
         _addr(has_sp), _addr(sp_arr), _addr(parent_tilt),
+        float(min_weight or 0.0), 1.0 if max_cum_mass is None else float(max_cum_mass),
         _addr_ne(status, _z), _addr_ne(log_lik, _z), _addr_ne(n_configs, _z),
         _addr_ne(out_m1, _z), _addr_ne(out_m2, _z), _addr(out_mf), _addr(out_al),
     ))
@@ -930,8 +1011,8 @@ def _read_configs_c(
 
 def read_configs(keys, W, ids, G, f, *, haps=None, site_error=0.0, side_post=None,
                  error=ERROR_RATE, couple=None, probands=(), persons=(), keep_calls=True,
-                 targets=None, parent_tilt=None, _cfg_table=None, _geno_int8=False,
-                 _haps_int8=False):
+                 targets=None, parent_tilt=None, min_weight=0.0, max_cum_mass=1.0,
+                 _cfg_table=None, _geno_int8=False, _haps_int8=False):
     r"""The readout of configurations with per-SNP weights (module notes).
 
     keys        list of configuration keys (`ChromTrace.keys` format)
@@ -972,6 +1053,7 @@ def read_configs(keys, W, ids, G, f, *, haps=None, site_error=0.0, side_post=Non
             tbl, W_csr, ids, G_in, f, haps=haps, site_error=site_error, side_post=side_post,
             error=error, couple=couple, probands=probands, persons=persons,
             keep_calls=keep_calls, targets=targets, parent_tilt=parent_tilt,
+            min_weight=min_weight, max_cum_mass=max_cum_mass,
             _geno_int8=_geno_int8, _haps_int8=_haps_int8,
         )
         if rd is not None:
@@ -986,6 +1068,8 @@ def read_configs(keys, W, ids, G, f, *, haps=None, site_error=0.0, side_post=Non
     W = sps.csc_matrix(W) if not sps.issparse(W) else W.tocsc()
     if W.shape != (m, nc_in):
         raise ValueError('W must be (%d, %d)' % (m, nc_in))
+    if (min_weight and float(min_weight) > 0.0) or (max_cum_mass is not None and 0.0 < float(max_cum_mass) < 1.0):
+        W = _filter_weight_matrix(W, min_weight, max_cum_mass)
     eta = _as_rows(site_error, ids, m, 'site_error')
     side_post = side_post or {}
     if haps is None:
@@ -1486,6 +1570,7 @@ def masked_snps(ct, snp_cm):
 def read_chrom_prepared(prep, snp_cm, G_obs, f, *, haps_obs=None, site_error=0.0,
                         side_post=None, error=ERROR_RATE, keep_calls=True,
                         parent_tilt=None, mix=None, couple_calls=None,
+                        min_weight=0.0, max_cum_mass=1.0,
                         geno_int8=False, haps_int8=False):
     """Fast Stage C readout using a pre-parsed `PreparedReadout` (zero string-key scanning,
     zero sparse weight matrix allocation, weight-1.0 fast path, OpenMP C kernel)."""
@@ -1539,6 +1624,7 @@ def read_chrom_prepared(prep, snp_cm, G_obs, f, *, haps_obs=None, site_error=0.0
             _addr_ne(G_i8, _z), _addr(H_i8), _addr_ne(f64, _z),
             float(error), float(se_scalar), _addr(se_arr),
             _addr(has_sp), _addr(sp_arr), _addr(pt64),
+            float(min_weight or 0.0), 1.0 if max_cum_mass is None else float(max_cum_mass),
             _addr_ne(status, _z), _addr_ne(log_lik, _z), _addr_ne(n_configs, _z),
             _addr_ne(out_m1, _z), _addr_ne(out_m2, _z), _addr(out_mf), _addr(out_al),
         ))
@@ -1577,6 +1663,7 @@ def read_chrom_prepared(prep, snp_cm, G_obs, f, *, haps_obs=None, site_error=0.0
         None, W, ids_use, G_use, f, haps=H_use, site_error=site_error,
         side_post=sp_use, error=error, couple=prep.couple, probands=prep.probands,
         keep_calls=keep_calls, targets=prep.targets, parent_tilt=parent_tilt,
+        min_weight=min_weight, max_cum_mass=max_cum_mass,
         _cfg_table=tbl, _geno_int8=geno_int8, _haps_int8=haps_int8,
     )
     rd.masked = masked_snps(ct, x)

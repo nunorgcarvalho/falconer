@@ -213,7 +213,7 @@ def test_windowed_latent_coparents_reach_the_outputs():
     inp, res, L2, L3x, me = _gp(listed=True)
     p_exact = _p_co(L2, L3x)
     ids = inp.individuals['iid']
-    dkw = {'max_people': 2, 'window_people': 3, 'cousin_fallback': False}
+    dkw = {'max_people': 2, 'window_people': 3, 'cousin_fallback': False, 'block_cut': False}
     L3w = MW.infer_pedigrees(L2, res, None, mates=me, delta=MW.DEFAULT_SEARCH_DELTA,
                              dense_kw=dkw)
     assert L3w.windows and not L3w.blocks
@@ -241,6 +241,15 @@ def test_windowed_latent_coparents_reach_the_outputs():
     assert rx.window_coparents is None
     post, src = Mt.coparent_posteriors(rx)
     assert abs(post[(b, a_, c_)] - p_exact) < 1e-9 and src[(b, a_, c_)] == 'pedigrees'
+    # with the block-cut decomposition (the default) the block is cut at the grandchild, not
+    # windowed: the glued full-block pedigrees carry the couple, read from the pedigree tables
+    L3c = MW.infer_pedigrees(L2, res, None, mates=me, delta=MW.DEFAULT_SEARCH_DELTA,
+                             dense_kw={'max_people': 2, 'cousin_fallback': False})
+    assert not L3c.windows
+    rc = O.assemble(res, L2, L3c, individuals=inp.individuals, mates=me)
+    assert rc.window_coparents is None
+    post, src = Mt.coparent_posteriors(rc)
+    assert post[(b, a_, c_)] > 0.5 and src[(b, a_, c_)] == 'pedigrees'
 
 
 # ---- outputs ----------------------------------------------------------------------------------

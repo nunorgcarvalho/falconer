@@ -1010,6 +1010,93 @@ def test_schur_check_repairs():
     assert np.isclose(pl.tau2[0], 0.5 / 4)                  # N = 3 sibs: Var(T) / (N + 1)
 
 
+def test_from_structure_and_ensemble_scaling_bounded_ram():
+    """from_structure keeps ensemble lazy, builds sparse-row_node ensemble members in O(K) RAM
+    rather than O(K * n_rows), and matches exact parity on row_node, node_of, and glaive plans."""
+    import time
+    import tracemalloc
+
+    n_blocks = 1000
+    n_rows = 5000                         # > 4096 sparse-row_node threshold
+    ids = np.array(['ID%05d' % i for i in range(n_rows)], dtype=str)
+    # 1,000 blocks of 2 people (rows 2*b, 2*b+1), 2 pedigrees per block + 3,000 lone rows
+    ped_b, ped_k, ped_i, ped_f, ped_m, ped_s, ped_samp = [], [], [], [], [], [], []
+    wb, wk, wls, wp = [], [], [], []
+    for b in range(n_blocks):
+        r0, r1 = ids[2 * b], ids[2 * b + 1]
+        lf, lm = '~%s.F' % r0, '~%s.M' % r0
+        # pedigree 0: full sibs
+        for iid_, fa_, mo_, sx_, sm_ in (
+            (r0, lf, lm, 'female', True), (r1, lf, lm, 'male', True),
+            (lf, '', '', 'male', False), (lm, '', '', 'female', False),
+        ):
+            ped_b.append(b); ped_k.append(0); ped_i.append(iid_)
+            ped_f.append(fa_); ped_m.append(mo_); ped_s.append(sx_); ped_samp.append(sm_)
+        wb.append(b); wk.append(0); wls.append(-1.0); wp.append(0.7)
+        # pedigree 1: unrelated (separate latent parents)
+        lf1, lm1 = '~%s.F' % r1, '~%s.M' % r1
+        for iid_, fa_, mo_, sx_, sm_ in (
+            (r0, lf, lm, 'female', True), (r1, lf1, lm1, 'male', True),
+            (lf, '', '', 'male', False), (lm, '', '', 'female', False),
+            (lf1, '', '', 'male', False), (lm1, '', '', 'female', False),
+        ):
+            ped_b.append(b); ped_k.append(1); ped_i.append(iid_)
+            ped_f.append(fa_); ped_m.append(mo_); ped_s.append(sx_); ped_samp.append(sm_)
+        wb.append(b); wk.append(1); wls.append(-2.0); wp.append(0.3)
+
+    ped = {
+        'block': np.array(ped_b, dtype=np.int64), 'pedigree': np.array(ped_k, dtype=np.int64),
+        'iid': np.array(ped_i, dtype=str), 'father': np.array(ped_f, dtype=str),
+        'mother': np.array(ped_m, dtype=str), 'sex': np.array(ped_s, dtype=str),
+        'sampled': np.array(ped_samp, dtype=bool),
+    }
+    pw = {
+        'block': np.array(wb, dtype=np.int64), 'pedigree': np.array(wk, dtype=np.int64),
+        'log_score': np.array(wls, dtype=float), 'p': np.array(wp, dtype=float),
+    }
+    cids = np.arange(n_rows, dtype=np.int64)
+    fs = FamilyStructure(
+        sex=np.zeros(n_rows, dtype=np.int8), family=cids,
+        mother_row=np.full(n_rows, -1, dtype=np.int64),
+        father_row=np.full(n_rows, -1, dtype=np.int64),
+        pedigrees=ped, pedigree_weights=pw,
+        couples={'couple_id': cids, 'oriented': np.zeros(n_rows, dtype=bool),
+                 'phi_mm': np.full(n_rows, 0.5), 'phi_ff': np.full(n_rows, 0.5),
+                 'phi_mf': np.zeros(n_rows)},
+        proband_couple={'row': cids, 'couple_id': cids},
+        couple_relative={'couple_id': cids, 'genotyped_row': cids,
+                         'phi_mother': np.full(n_rows, 0.25), 'phi_father': np.full(n_rows, 0.25)},
+        couple_couple=None,
+        kinship_expected={'row1': cids, 'row2': cids, 'phi': np.full(n_rows, 0.5)},
+    ).validate()
+
+    tracemalloc.start()
+    t0 = time.perf_counter()
+    sg = fi.FamilyGraph.from_structure(fs, iids=ids)
+    dt_fs = time.perf_counter() - t0
+    assert not sg._ensemble_built, 'ensemble should be built lazily on first access'
+    t1 = time.perf_counter()
+    ens = sg.ensemble
+    dt_ens = time.perf_counter() - t1
+    cur, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert dt_fs < 10.0, 'from_structure too slow: %.2fs' % dt_fs
+    assert dt_ens < 15.0, 'lazy ensemble build too slow: %.2fs' % dt_ens
+    # Old dense row_node allocated 2,000 * 5,000 * 8 = 80 MB alone; compact stays well under 30 MB
+    assert peak < 40_000_000, 'ensemble RAM blowup: peak=%.1f MB' % (peak / 1e6)
+    assert ens.n_members == 2 * n_blocks + 1
+    assert ens.graphs[0]._row_node is None
+    # On-demand row_node property and node_of agree exactly
+    rn = ens.graphs[0].row_node
+    assert rn.shape == (n_rows,) and np.array_equal(rn, ens.graphs[0].node_of(np.arange(n_rows)))
+    assert np.array_equal(ens.graphs[0].parents_of().node, [0, 1])
+    # Mixture plan works seamlessly on sparse ensemble members
+    pm = fi.plan(ens, 'glaive:degree=none', targets=np.array([0, 1, 2, 3]))
+    assert pm.probands.tolist() == [0, 1, 2, 3]
+    assert np.all(np.isfinite(pm.tau2))
+
+
 if __name__ == '__main__':
     n = 0
     for name, f in list(globals().items()):

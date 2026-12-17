@@ -41,7 +41,7 @@ def disjoint_union(graphs):
     genotyped rows) side by side; MZ groups and `assumed` marks are kept."""
     from ._family import FamilyGraph
     n_rows = graphs[0].n_rows
-    mo, fa, row, sex, lab, mz, asm = [], [], [], [], [], [], []
+    mo, fa, row, sex, lab_list, mz, asm = [], [], [], [], [], [], []
     off = 0
     labeled = all(g.labels is not None for g in graphs)
     for k, g in enumerate(graphs):
@@ -51,26 +51,38 @@ def disjoint_union(graphs):
         n_extra = int(extra.sum())
         base_m = np.where(g.mother >= 0, g.mother + off, -1)
         base_f = np.where(g.father >= 0, g.father + off, -1)
-        own = np.repeat(np.arange(n), extra)
-        ex_rows = np.concatenate([g.rows_of(v)[1:] for v in np.flatnonzero(extra)]) \
-            if n_extra else np.zeros(0, np.int64)
-        mo += [base_m, base_m[own]]
-        fa += [base_f, base_f[own]]
-        row += [g.row, ex_rows]                 # g.row is the smallest member row
-        sex += [g.sex, g.sex[own]]
-        if labeled:
-            lab += [np.char.add('%d:' % k, g.labels.astype(str)),
-                    np.array(['%d:%s#%d' % (k, g.labels[v], q) for q, v in enumerate(own)],
-                             dtype=str)]
-        ex_idx = off + n + np.arange(n_extra)
-        for v in np.flatnonzero(extra):
-            mz.append(np.concatenate([[off + v], ex_idx[own == v]]))
-        a = getattr(g, 'assumed', None)
-        asm += [np.zeros(n, bool) if a is None else a, np.zeros(n_extra, bool)]
+        if n_extra:
+            own = np.repeat(np.arange(n), extra)
+            ex_rows = np.concatenate([g.rows_of(v)[1:] for v in np.flatnonzero(extra)])
+            mo += [base_m, base_m[own]]
+            fa += [base_f, base_f[own]]
+            row += [g.row, ex_rows]                 # g.row is the smallest member row
+            sex += [g.sex, g.sex[own]]
+            if labeled:
+                gl = g.labels.tolist()
+                pref = '%d:' % k
+                lab_list.extend(pref + s for s in gl)
+                lab_list.extend('%s%s#%d' % (pref, gl[v], q) for q, v in enumerate(own.tolist()))
+            ex_idx = off + n + np.arange(n_extra)
+            for v in np.flatnonzero(extra):
+                mz.append(np.concatenate([[off + v], ex_idx[own == v]]))
+            a = getattr(g, 'assumed', None)
+            asm += [np.zeros(n, bool) if a is None else a, np.zeros(n_extra, bool)]
+        else:
+            mo.append(base_m)
+            fa.append(base_f)
+            row.append(g.row)
+            sex.append(g.sex)
+            if labeled:
+                pref = '%d:' % k
+                lab_list.extend(pref + s for s in g.labels.tolist())
+            a = getattr(g, 'assumed', None)
+            asm.append(np.zeros(n, bool) if a is None else a)
         off += n + n_extra
     cat = np.concatenate
     u = FamilyGraph(cat(mo), cat(fa), cat(row), cat(sex).astype(np.int8),
-                    cat(lab) if labeled else None, mz=mz or None, n_rows=n_rows)
+                    np.array(lab_list, dtype=str) if labeled else None, mz=mz or None,
+                    n_rows=n_rows)
     keep = np.ones(off, dtype=bool)
     for grp in mz:
         keep[grp[1:]] = False
@@ -97,29 +109,35 @@ class FamilyEnsemble:
         n_rows = graphs[0].n_rows
         if any(g.n_rows != n_rows for g in graphs):
             raise ValueError('ensemble members must share the genotype row space (n_rows)')
-        ucomp = np.unique(comp)
-        for c in ucomp:
-            s = w[comp == c].sum()
-            if s <= 0:
-                raise ValueError('the weights of component %d sum to 0' % c)
-            w[comp == c] /= s
+        ucomp, inv = np.unique(comp, return_inverse=True)
+        inv = inv.ravel()
+        sums = np.bincount(inv, weights=w, minlength=ucomp.size)
+        bad = np.flatnonzero(sums <= 0)
+        if bad.size:
+            raise ValueError('the weights of component %d sum to 0' % int(ucomp[bad[0]]))
+        w = w / sums[inv]
         owner = np.full(n_rows, -1, dtype=np.int64)
-        for g, c in zip(graphs, comp):
+        for g, c in zip(graphs, comp.tolist()):
             r = g.member_rows
-            clash = (owner[r] >= 0) & (owner[r] != c)
-            if clash.any():
-                raise ValueError('two components of an ensemble share genotype rows')
-            owner[r] = c
+            if r.size:
+                ow = owner[r]
+                if ((ow >= 0) & (ow != c)).any():
+                    raise ValueError('two components of an ensemble share genotype rows')
+                owner[r] = c
         d = self.__dict__
         d['graphs'], d['weights'], d['component'] = graphs, w, comp
         d['row_component'] = owner
-        best = []
-        for c in ucomp:
-            ks = np.flatnonzero(comp == c)
-            best.append(int(ks[np.argmax(w[ks])]))
-        d['map_members'] = np.array(best, dtype=np.int64)
-        d['map'] = (graphs[best[0]] if len(best) == 1
-                    else disjoint_union([graphs[k] for k in best]))
+        k_idx = np.arange(len(graphs), dtype=np.int64)
+        o_best = np.lexsort((k_idx, -w, inv))
+        inv_s = inv[o_best]
+        starts = np.empty(inv_s.size, dtype=np.bool_)
+        starts[0] = True
+        if inv_s.size > 1:
+            starts[1:] = inv_s[1:] != inv_s[:-1]
+        best = o_best[starts]
+        d['map_members'] = best.astype(np.int64)
+        d['map'] = (graphs[int(best[0])] if best.size == 1
+                    else disjoint_union([graphs[int(k)] for k in best.tolist()]))
 
     def __getattr__(self, name):
         if name.startswith('__'):
@@ -150,8 +168,8 @@ def _row_moments(g, probands, rows):
     K = np.eye(r)
     S = np.zeros((p, r))
     M = 0.5 * np.eye(p)
-    rnode = g.row_node[rows]
-    pnode = g.row_node[probands]
+    rnode = g.node_of(rows)
+    pnode = g.node_of(probands)
     # lone probands (not in g): Cov(T, own genotype) = 1/2, Var(T) = 1/2, tau2_self = 1/4
     tau2_self = np.full(p, 0.25)
     lone = pnode < 0
@@ -199,15 +217,28 @@ def mixture_plan(ens, probands, *, key='glaive', **kw):
     p_r, p_c, p_v = [], [], []
     status = np.ones((p, 2), dtype=np.int8)
     diag = {'n_members': ens.n_members, 'n_components': int(np.unique(ens.component).size)}
-    for c in np.unique(comp_of):
-        pi = np.flatnonzero(comp_of == c)
+    # Group probands and ensemble members by component in O(p log p + K log K)
+    p_ord = np.argsort(comp_of, kind='stable')
+    p_comp_s = comp_of[p_ord]
+    p_ucomp, p_starts = np.unique(p_comp_s, return_index=True)
+    p_ends = np.r_[p_starts[1:], p_ord.size]
+
+    m_ord = np.argsort(ens.component, kind='stable')
+    m_comp_s = ens.component[m_ord]
+    m_ucomp, m_starts = np.unique(m_comp_s, return_index=True)
+    m_ends = np.r_[m_starts[1:], m_ord.size]
+    m_loc = {int(c): (int(s), int(e)) for c, s, e in zip(m_ucomp.tolist(), m_starts.tolist(), m_ends.tolist())}
+
+    for ci, c in enumerate(p_ucomp.tolist()):
+        pi = p_ord[p_starts[ci]:p_ends[ci]]
         pc = probands[pi]
-        ks = np.flatnonzero(ens.component == c)
+        ms, me = m_loc[c]
+        ks = m_ord[ms:me]
         # each member's weights on genotype rows, per proband
         Wk = []
         for k in ks:
             g = ens.graphs[k]
-            inn = g.row_node[pc] >= 0
+            inn = g.node_of(pc) >= 0
             Wd = {}
             if inn.any():
                 pl = covariance_plan(g, pc[inn], key=key, decompose=False, pcov=False, **kw)
@@ -247,12 +278,12 @@ def mixture_plan(ens, probands, *, key='glaive', **kw):
         rows_e.append(U[uu])
         w_e.append(Wbar[jj, uu])
         # a parent genotyped (and the same) in every member enters exactly
-        for j, pr in enumerate(pc):
+        for j, pr in enumerate(pc.tolist()):
             for side in (0, 1):
                 exact = True
                 for k in ks:
                     g = ens.graphs[k]
-                    v = g.row_node[pr]
+                    v = g._node_of_int(pr)
                     par = (g.mother if side == 0 else g.father)[v] if v >= 0 else -1
                     if par < 0 or g.row[par] < 0:
                         exact = False

@@ -1666,6 +1666,9 @@ def layer3_block(L2, res, b, rows, mw, *, mode='rescore', delta=Se.DEFAULT_DELTA
                cand_floor=search_kw.get('cand_floor', Se.CAND_FLOOR))
 
     def _tag(br):
+        # drop the scoring model (it holds L2, res and the block's caches): kept, it is pickled
+        # with every block result a worker returns
+        br.__dict__.pop('_model', None)
         br.stats['search_delta'] = eff_sd
         if bound_mw is not None:
             br.stats['bound_mw'] = bound_mw

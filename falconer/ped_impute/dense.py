@@ -1162,6 +1162,7 @@ def _run(job):
         skw = {k: v for k, v in kw.items() if not k.startswith('_')}
         br = solve_block_cut(L2x, res, b, plan, rows=rows,
                              multiway=kw.get('_multiway'), **skw)
+        br.__dict__.pop('_model', None)     # holds L2, res and caches; never pickled back
         if kw.get('_drop_partitions'):
             for h in br.hypotheses:
                 h.partition = None
@@ -1171,6 +1172,7 @@ def _run(job):
     mws = kw.get('_multiway')
     if mws is None:
         br = Se.search_block(L2x, res, b, rows=rows, **skw)
+        br.__dict__.pop('_model', None)
     else:
         from . import multiway as MW
         br = MW.layer3_block(L2x, res, b, rows, mws['mw'], mode=mws['mode'],

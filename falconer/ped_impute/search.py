@@ -2278,6 +2278,7 @@ def infer_pedigrees(L2, res, *, blocks=None, delta=DEFAULT_DELTA, beam=DEFAULT_B
             sc = scorer(b, br) if callable(scorer) else scorer.get(b)
             br = Sc.rescore_genetic(L2, res, br, sc, delta=delta, rows=rows_by.get(b, []),
                                     temperature=temperature, eps_cand=eps_cand)
+        br.__dict__.pop('_model', None)    # the scoring model holds L2, res and caches
         out[b] = br
         for r, p in br.pair_post.items():
             post[r] = p

@@ -1062,13 +1062,25 @@ def window_kinship(ct, pairs, **kw):
     return read_ibd(ct, pairs, carriers=False, **kw)[1]
 
 
-def couple_pairs(fam, couple, ct, ids=None, *, extra=True, window=None):
+def node_index(ids):
+    """{id: graph node} of `ids` (one str per node, distinct), for `couple_pairs(nodes=...)`:
+    build it once per cohort."""
+    ids = np.asarray(ids).astype(str)
+    out = {s: v for v, s in enumerate(ids.tolist())}
+    if len(out) != ids.size:
+        raise ValueError('ids must be distinct')
+    return out
+
+
+def couple_pairs(fam, couple, ct, ids=None, *, extra=True, window=None, nodes=None):
     """The mate pairs of a couple's `ChromTrace` for `read_ibd`: the couple with its genotyped
     children among the members, then (with `extra`) every other couple of `fam` with a
     genotyped child among the members whose parents are each a member of the configurations
     or outside the window (`window`: the couple's `couple_window` at the trace's degree,
     default recomputed).  A couple with a latent parent in the window that is not a target is
-    left out: make her a target (`trace_couple(extra_targets=...)`) to report it (design 2.4)."""
+    left out: make her a target (`trace_couple(extra_targets=...)`) to report it (design 2.4).
+    `nodes`: `node_index(ids)`, built once per cohort (default built here).  Only the couples
+    of the members' genotyped children are visited, in couple order."""
     from ._window import couple_window
     if ids is None:
         lb = getattr(fam, 'labels', None)
@@ -1104,9 +1116,14 @@ def couple_pairs(fam, couple, ct, ids=None, *, extra=True, window=None):
     wnodes = set(np.asarray(window['nodes']).tolist()) if window is not None else set()
     out = [pair(int(couple), True)]
     if extra:
-        for c in range(cp.mother.size):
-            if c == int(couple):
-                continue
+        # a couple yields a pair only with a genotyped child among the members: the couples of
+        # the members' genotyped nodes, in couple order, are every candidate
+        if nodes is None:
+            nodes = node_index(ids)
+        ob = np.array([v for pid in cs.obs for v in ([nodes[pid]] if pid in nodes else [])],
+                      np.int64)
+        cand = np.unique(cp.of_node[ob[gen[ob]]]) if ob.size else np.zeros(0, np.int64)
+        for c in cand[(cand >= 0) & (cand != int(couple))].tolist():
             p = pair(c, False)
             if p is not None:
                 out.append(p)
@@ -1123,24 +1140,17 @@ def pair_targets(fam, couple, degree=3, window=None):
         window = couple_window(fam, couple, degree)
     if window is None:
         return np.zeros(0, np.int64)
-    nodes = np.asarray(window['nodes'])
+    nodes = np.asarray(window['nodes']).astype(np.int64)
     gen = np.asarray(window['genotyped'], bool)
-    inwin = set(nodes.tolist())
-    latent = set(nodes[~gen].tolist())
     cp = fam.couples()
     fgen = np.asarray(fam.genotyped, bool)
-    out = set()
-    for c in range(cp.mother.size):
-        if c == int(couple):
-            continue
-        kids = cp.children_of(c)
-        if not any(int(k) in inwin and fgen[k] for k in kids.tolist()):
-            continue
-        for v in (int(cp.mother[c]), int(cp.father[c])):
-            if v in latent:
-                out.add(v)
-    out -= {int(cp.mother[int(couple)]), int(cp.father[int(couple)])}
-    return np.array(sorted(out), np.int64)
+    # the couples with a genotyped child in the window: those of the window's genotyped nodes
+    cand = np.unique(cp.of_node[nodes[fgen[nodes]]])
+    cand = cand[(cand >= 0) & (cand != int(couple))]
+    par = np.concatenate([cp.mother[cand], cp.father[cand]])
+    out = np.unique(par[np.isin(par, nodes[~gen])])
+    out = out[~np.isin(out, [int(cp.mother[int(couple)]), int(cp.father[int(couple)])])]
+    return out.astype(np.int64)
 
 
 class CarrierIndex:

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Exact-equivalence tests between Phase 1 C kernels (_ped_slots.c, _ped_segments.c) and
+"""Exact-equivalence tests between C kernels (_ped_slots.c, _ped_segments.c, _ped_ages.c) and
 their pure-Python fallbacks (FSG_NO_KERNEL=1), plus >MAX_EXACT_GROUPS exact canonicalization,
-multi-word bitmask typing (C > 64), compact CSR SegmentIndex, LRU _cov bound, and scaled
-probability-space HMM _forward.
+multi-word bitmask typing (C > 64), compact CSR SegmentIndex, LRU _cov bound, scaled
+probability-space HMM _forward, and PED-A4 MAX_EXACT_IMAGES=4 accuracy.
 """
 import contextlib
 import itertools
@@ -11,6 +11,7 @@ import math
 import numpy as np
 import pytest
 
+from falconer.ped_impute import ages as A
 from falconer.ped_impute import keys as K
 from falconer.ped_impute import library as Lb
 from falconer.ped_impute import multiway as Mw
@@ -25,16 +26,19 @@ from falconer.ped_impute import types as T
 
 @contextlib.contextmanager
 def _no_kernel():
-    """Temporarily disable both C kernels in-process to compare C vs pure-Python directly."""
+    """Temporarily disable all ped_impute C kernels in-process to compare C vs pure-Python."""
     s_lib, s_tr = Sl._SLOTS_LIB, Sl._SLOTS_TRIED
     g_lib, g_tr = Seg._SEG_LIB, Seg._SEG_TRIED
+    a_lib, a_tr = A._AGES_LIB, A._AGES_TRIED
     Sl._SLOTS_LIB, Sl._SLOTS_TRIED = None, True
     Seg._SEG_LIB, Seg._SEG_TRIED = None, True
+    A._AGES_LIB, A._AGES_TRIED = None, True
     try:
         yield
     finally:
         Sl._SLOTS_LIB, Sl._SLOTS_TRIED = s_lib, s_tr
         Seg._SEG_LIB, Seg._SEG_TRIED = g_lib, g_tr
+        A._AGES_LIB, A._AGES_TRIED = a_lib, a_tr
 
 
 def _random_partition(rng, n, depth=3, n_merges=5, sex_probs=(0.5, 0.25, 0.25),
@@ -433,3 +437,159 @@ def test_end_to_end_search_and_multiway_c_vs_python():
         assert math.isclose(a.residual, c.residual, abs_tol=1e-11)
         for r in a.pair_post:
             assert np.allclose(a.pair_post[r], c.pair_post[r], atol=1e-11)
+
+
+# ---- _ped_ages.c exact equivalence & PED-A4 MAX_EXACT_IMAGES = 4 -----------------------------
+
+def _chain_partition(n, depth=3):
+    P = Sl.Partition(n, sex=np.full(n, -1, dtype=np.int8), depth=depth)
+    for i in range(n - 1):
+        s1 = 'M' if i % 2 == 0 else 'F'
+        s2 = 'F' if i % 2 == 0 else 'M'
+        P.identify_all([(P.slot(i, s1 + 'M'), P.slot(i + 1, s2 + 'M')),
+                        (P.slot(i, s1 + 'F'), P.slot(i + 1, s2 + 'F'))])
+    return P
+
+
+def test_ages_c_kernel_exact_parity_and_edge_cases():
+    """Verify _ped_ages.c matches pure-Python fallback (FSG_NO_KERNEL=1) to <= 1e-12 relative
+    error across k_g = 0..10 (uncapped exact and max_exact=4), missing years, custom/scalar/None
+    obs_var, None group, duplicate person nodes (MZ twins), heap path (nc > 256), ValueError
+    handling, and component_signature bijection."""
+    rng = np.random.default_rng(707)
+    ap = A.AgeParams.default()
+    sig_c_to_py = {}
+    sig_py_to_c = {}
+
+    for trial in range(80):
+        n = int(rng.integers(2, 11))
+        P = _random_partition(rng, n, depth=3, n_merges=int(rng.integers(1, 12)),
+                              sex_probs=(0.8, 0.1, 0.1))
+        q = P.quotient()
+        _, grp = Se._mirror_info(P)
+        if trial % 8 == 0:
+            grp = None
+        yrs = rng.integers(1930, 2005, size=n).astype(float)
+        if trial % 4 == 0:
+            yrs[rng.integers(0, n)] = np.nan
+        if trial % 5 == 0:
+            ov = rng.uniform(0.05, 1.5, size=n)
+        elif trial % 5 == 1:
+            ov = 0.25
+        else:
+            ov = None
+        nodes = q.node_of_row
+        if trial % 13 == 0 and n >= 2:
+            # Duplicate person class (MZ twins sharing one class)
+            nodes = np.concatenate([nodes, nodes[:1]])
+            yrs = np.concatenate([yrs, yrs[:1]])
+            if isinstance(ov, np.ndarray):
+                ov = np.concatenate([ov, ov[:1]])
+
+        # component_signature collision-free bijection between C and Python
+        sc = A.component_signature(q.mother, q.father, q.sex, nodes, grp)
+        with _no_kernel():
+            sp = A.component_signature(q.mother, q.father, q.sex, nodes, grp)
+        if sc in sig_c_to_py:
+            assert sig_c_to_py[sc] == sp
+        else:
+            sig_c_to_py[sc] = sp
+        if sp in sig_py_to_c:
+            assert sig_py_to_c[sp] == sc
+        else:
+            sig_py_to_c[sp] = sc
+
+        for me in (None, A.MAX_EXACT_IMAGES, 0):
+            vc, kgc = A.joint_log_density(
+                q.mother, q.father, q.sex, nodes, yrs, ap,
+                obs_var=ov, h_mean=1965.0, h_var=400.0, group=grp, max_exact=me,
+            )
+            with _no_kernel():
+                vp, kgp = A.joint_log_density(
+                    q.mother, q.father, q.sex, nodes, yrs, ap,
+                    obs_var=ov, h_mean=1965.0, h_var=400.0, group=grp, max_exact=me,
+                )
+            assert kgc == kgp
+            assert math.isclose(vc, vp, abs_tol=1e-12, rel_tol=1e-12), (trial, me, kgc, vc, vp)
+
+    # Heap-allocation path (nc > 256) and large group IDs (> nc)
+    P_big = Sl.Partition(22, sex=np.full(22, -1, dtype=np.int8), depth=3)
+    for i in range(0, 20, 2):
+        P_big.identify_all([(P_big.slot(i, 'MM'), P_big.slot(i + 1, 'MM')),
+                            (P_big.slot(i, 'MF'), P_big.slot(i + 1, 'MF'))])
+    qb = P_big.quotient()
+    assert qb.n_classes > 256
+    _, grpb = Se._mirror_info(P_big)
+    grpb_hi = np.where(grpb >= 0, grpb + 1000, -1)
+    yrs_b = rng.integers(1940, 2000, size=22).astype(float)
+    for g_use in (grpb, grpb_hi):
+        vc, kgc = A.joint_log_density(qb.mother, qb.father, qb.sex, qb.node_of_row, yrs_b, ap,
+                                      group=g_use)
+        with _no_kernel():
+            vp, kgp = A.joint_log_density(qb.mother, qb.father, qb.sex, qb.node_of_row, yrs_b, ap,
+                                          group=g_use)
+        assert kgc == kgp
+        assert math.isclose(vc, vp, abs_tol=1e-11, rel_tol=1e-12)
+        sc = A.component_signature(qb.mother, qb.father, qb.sex, qb.node_of_row, g_use)
+        assert sc is not None
+
+    # Missing year without h_mean/h_var raises ValueError in both C and Python
+    P2 = Sl.Partition(2, [1, 0])
+    q2 = P2.quotient()
+    with pytest.raises(ValueError):
+        A.joint_log_density(q2.mother, q2.father, q2.sex, q2.node_of_row, [1980.0, np.nan], ap)
+    with _no_kernel():
+        with pytest.raises(ValueError):
+            A.joint_log_density(q2.mother, q2.father, q2.sex, q2.node_of_row, [1980.0, np.nan], ap)
+
+
+def test_ages_max_exact_images_4_accuracy():
+    """Verify PED-A4 MAX_EXACT_IMAGES = 4: exact 0.0 difference for k_g <= 4, and < 0.02 nat
+    log-density error across multi-generation blocks with k_g = 5..10."""
+    assert A.MAX_EXACT_IMAGES == 4
+    rng = np.random.default_rng(808)
+    ap = A.AgeParams.default()
+
+    # Exact 0.0 for k_g <= 4
+    for n in (2, 3, 4):
+        P = _chain_partition(n, depth=3)
+        q = P.quotient()
+        _, grp = Se._mirror_info(P)
+        yrs = np.linspace(1945.0, 1985.0, n)
+        v_def, kg = A.joint_log_density(q.mother, q.father, q.sex, q.node_of_row, yrs, ap,
+                                        group=grp)
+        v_ex, kg2 = A.joint_log_density(q.mother, q.father, q.sex, q.node_of_row, yrs, ap,
+                                        group=grp, max_exact=None)
+        assert kg == kg2 <= 4
+        assert v_def == v_ex
+
+    # Bounded approximation < 0.02 nat for k_g = 5..10 on chains & random multi-gen blocks
+    seen_kg = set()
+    for n in range(6, 11):
+        P = _chain_partition(n, depth=3)
+        q = P.quotient()
+        _, grp = Se._mirror_info(P)
+        for yrs in (np.linspace(1940.0, 1990.0, n),
+                    np.linspace(1920.0, 2000.0, n),
+                    rng.integers(1935, 2000, size=n).astype(float)):
+            v_def, kg = A.joint_log_density(q.mother, q.father, q.sex, q.node_of_row, yrs, ap,
+                                            group=grp)
+            v_ex, _ = A.joint_log_density(q.mother, q.father, q.sex, q.node_of_row, yrs, ap,
+                                          group=grp, max_exact=None)
+            assert abs(v_def - v_ex) < 0.02, (n, kg, v_def, v_ex, abs(v_def - v_ex))
+            seen_kg.add(kg)
+    for trial in range(60):
+        n = int(rng.integers(6, 11))
+        P = _random_partition(rng, n, depth=3, n_merges=int(rng.integers(5, 14)),
+                              sex_probs=(0.85, 0.075, 0.075))
+        q = P.quotient()
+        _, grp = Se._mirror_info(P)
+        yrs = rng.integers(1930, 2000, size=n).astype(float)
+        v_def, kg = A.joint_log_density(q.mother, q.father, q.sex, q.node_of_row, yrs, ap,
+                                        group=grp)
+        if 5 <= kg <= 10:
+            v_ex, _ = A.joint_log_density(q.mother, q.father, q.sex, q.node_of_row, yrs, ap,
+                                          group=grp, max_exact=None)
+            assert abs(v_def - v_ex) < 0.02, (trial, kg, v_def, v_ex, abs(v_def - v_ex))
+            seen_kg.add(kg)
+    assert {5, 6, 7, 8, 9, 10}.issubset(seen_kg)

@@ -138,6 +138,9 @@ class PairData:
     ages_known      False when nobody in the cohort has a birth year: there is no $h$ to
                     average over, and the age factor of the prior is left out (constant
                     across types) rather than evaluated at a placeholder
+    v1, v2          float (n,): visit years of the two people (individuals' `visit_year`;
+                    NaN where unknown or absent), for the known participation of
+                    `ages.Participation` when age parameters are learned
     """
     id1: np.ndarray
     id2: np.ndarray
@@ -156,6 +159,14 @@ class PairData:
     window: tuple
     n_people: int
     ages_known: bool = True
+    v1: np.ndarray = None
+    v2: np.ndarray = None
+
+    def __post_init__(self):
+        if self.v1 is None:
+            self.v1 = np.full(self.id1.size, np.nan)
+        if self.v2 is None:
+            self.v2 = np.full(self.id1.size, np.nan)
 
     @property
     def n(self):
@@ -192,6 +203,8 @@ class PairData:
         bsd = np.asarray(ind['birth_year_sd'], float) if 'birth_year_sd' in ind else \
             np.zeros(len(iid))
         bsd = np.nan_to_num(bsd, nan=0.0)
+        vy = np.asarray(ind['visit_year'], float) if 'visit_year' in ind else \
+            np.full(len(iid), np.nan)
         sex = S.sex_names_to_int8(ind['sex'])
         yrs = by[np.isfinite(by)]
         if 'genotyped' in ind:
@@ -211,13 +224,13 @@ class PairData:
         return cls(id1=id1, id2=id2, row1=row1, row2=row2, stats=st, b1=by[row1], b2=by[row2],
                    sex1=sex[row1], sex2=sex[row2], extra_var=bsd[row1] ** 2 + bsd[row2] ** 2,
                    key=profile, profile=ep, kind=kind, hist=hist, window=window,
-                   n_people=n_people, ages_known=bool(yrs.size))
+                   n_people=n_people, ages_known=bool(yrs.size), v1=vy[row1], v2=vy[row2])
 
     def subset(self, rows):
         """A PairData of some rows."""
         rows = np.asarray(rows)
         kw = {f: getattr(self, f)[rows] for f in ('id1', 'id2', 'row1', 'row2', 'b1', 'b2',
-                                                  'sex1', 'sex2', 'extra_var')}
+                                                  'sex1', 'sex2', 'extra_var', 'v1', 'v2')}
         return PairData(stats={s: v[rows] for s, v in self.stats.items()}, key=self.key,
                         profile=self.profile, kind=self.kind, hist=self.hist,
                         window=self.window, n_people=self.n_people,
@@ -1106,7 +1119,10 @@ def infer_pairs(inp, *, profile=None, d_max=None, learn=True, params=None, libra
     params : dict, optional
         User-set sample-level values, overriding `inp.params` (see `learn.SampleParams`;
         each is kept and marked 'user'): {'ages': {...}, 'family': {...}, 'rates': {...}, 'enrich': {...},
-        'nuisance': {...}, 'background': {...}}.
+        'nuisance': {...}, 'background': {...}, 'recruitment': {'age_edges': [...],
+        'weights': [...], 'source': str}} ('recruitment': the known participation by age at
+        the visit, `ages.Participation`, used with the individuals' `visit_year` when age
+        parameters are learned).
     library : Library, optional
         Default `library.load(profile)`.
     age_weighted_classes : bool

@@ -194,6 +194,9 @@ SPECS = {s.name: s for s in [
         _c('iid', 'str', True), _c('sex', 'enum', True, _SEX),
         _c('p_male', 'float', note='probabilistic sex'),
         _c('birth_year', 'float'), _c('birth_year_sd', 'float'),
+        _c('visit_year', 'float', note='date of the recruitment visit in years (e.g. 2008.5); '
+           'with a known participation by age at the visit (`params` "recruitment") it '
+           'replaces the flat birth-year window when age parameters are learned'),
         _c('genotyped', 'bool', note='false for placeholders supplied by the user'),
         _c('F_hbd', 'float'), _c('population', 'str'), _c('pofo_prob', 'float'),
         _c('mate_listable', 'bool', note='could have been listed in the mates table (UK '

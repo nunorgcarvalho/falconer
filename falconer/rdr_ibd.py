@@ -210,14 +210,14 @@ def _person(v, n, what, dtype=None):
 
 def _residuals(y, X, add_intercept):
     """r = y residualized on [1, X] over the individuals with y and X observed (NaN elsewhere),
-    as he_pairs.fit_pairs does."""
+    as he_pairs.fit_pairs does; y (n,) or (n, T) with one missingness pattern."""
     from scipy.linalg import qr
-    n = len(y)
+    n = y.shape[0]
     Xm = np.zeros((n, 0)) if X is None else np.asarray(X, dtype=np.float64).reshape(n, -1)
     if add_intercept:
         Xm = np.column_stack([np.ones(n), Xm])
-    ok = np.isfinite(y) & np.all(np.isfinite(Xm), axis=1)
-    r = np.full(n, np.nan)
+    ok = np.isfinite(y if y.ndim == 1 else y[:, 0]) & np.all(np.isfinite(Xm), axis=1)
+    r = np.full(y.shape, np.nan)
     if Xm.shape[1]:
         Q, R, piv = qr(Xm[ok], mode='economic', pivoting=True)
         d = np.abs(np.diag(R))
@@ -227,6 +227,16 @@ def _residuals(y, X, add_intercept):
     else:
         r[ok] = y[ok]
     return r
+
+
+def _phenotypes(y):
+    """y as (n,) or (n, T) floats."""
+    y = np.asarray(y, dtype=np.float64)
+    if y.ndim == 2:
+        if y.shape[1] == 0:
+            raise ValueError('y has no phenotype column')
+        return y
+    return y.reshape(-1)
 
 
 def _window_pairs(table, max_window):
@@ -335,7 +345,10 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     ClassFitResult (see the module docstring).
 
     table         the pair table (module docstring); the `columns` are the regressors
-    y, X          phenotype (n,) and covariates (n, c) (an intercept is added)
+    y, X          phenotype (n,) and covariates (n, c) (an intercept is added); y may be (n, T),
+                  several phenotypes with one missingness pattern: a list of T results, each
+                  equal (to rounding) to the fit of its column alone, the moments shared
+                  (`falconer.he.fit_pairs`)
     coverage      (n,) covered share of each person's untransmitted haplotypes; the set of pairs
                   is those with a member at coverage >= min_coverage (D-0190 default 0.5);
                   focal= (n,) bool gives the set directly; neither: all pairs
@@ -366,8 +379,8 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     """
     from .he_pairs import fit_pairs, group_matrix
     t0 = time.time()
-    y = np.asarray(y, dtype=np.float64).reshape(-1)
-    n = len(y)
+    y = _phenotypes(y)
+    n = y.shape[0]
     columns = [str(c) for c in columns]
     C = len(columns)
     if calibration is None:
@@ -415,6 +428,14 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
                     n_blocks=n_blocks, se=se,
                     n_probes=n_probes, seed=seed, add_intercept=add_intercept, covariate_names=covariate_names,
                     log=log)
+    if y.ndim == 2:
+        return [_class_result(r_, columns, enames, L, Lloo, combine, k0, se, t0) for r_ in res]
+    return _class_result(res, columns, enames, L, Lloo, combine, k0, se, t0)
+
+
+def _class_result(res, columns, enames, L, Lloo, combine, k0, se, t0):
+    """The ClassFitResult of one phenotype's fit_pairs result (fit_classes)."""
+    C = len(columns)
     E = len(enames)
     est, cov = res.estimates, res.estimates_cov          # [cols (C), extras (E), var_e, var_y]
     ib = np.arange(C)
@@ -526,7 +547,10 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, max_window
     for v_o, so v_op = 4 slope - 2 v_o.  Returns a ContrastResult (see the module docstring).
 
     table         the pair table (module docstring): i, x, D_TT, C_i, C_x
-    y, X          phenotype (n,) and covariates (n, c) (an intercept is added)
+    y, X          phenotype (n,) and covariates (n, c) (an intercept is added); y may be (n, T)
+                  with one missingness pattern: a list of T results, each equal (to rounding) to
+                  the fit of its column alone (the contrast moments shared, the sibling
+                  regression of all columns in one relreg call)
     coverage      (n,) covered share of each person's untransmitted haplotypes: picks the side
                   of each pair (the larger; ties i) and, with min_coverage, the set of pairs
                   (pairs with a member at coverage >= min_coverage; or focal= directly)
@@ -551,8 +575,9 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, max_window
     from .he_pairs import _labels_codes, fit_pairs
     from .relreg import REGRESSIONS
     t0 = time.time()
-    y = np.asarray(y, dtype=np.float64).reshape(-1)
-    n = len(y)
+    y = _phenotypes(y)
+    multi = y.ndim == 2
+    n = y.shape[0]
     cov_ = _person(coverage, n, 'coverage', np.float64)
     sib = _person(sibship, n, 'sibship')
     fam = _jackknife_units(_person(family, n, 'family'), sib, log)
@@ -573,21 +598,30 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, max_window
                     blocks='hash',
                     n_blocks=n_blocks, se=se, n_probes=n_probes, seed=seed, add_intercept=add_intercept,
                     covariate_names=covariate_names, log=log)
-    B = res.n_blocks
-    scale = 1.0 - float(k0)
-    slope = scale * float(res.estimates[0])
-    loo_s = scale * res.loo[:, 0]
-    # sibling regression on the residuals, the same blocks
+    ress = res if multi else [res]
+    B = ress[0].n_blocks
+    # sibling regression on the residuals, the same blocks (relreg fits trait by trait)
     r = _residuals(y, X, add_intercept)
     scode, _ = _labels_codes(sib, n, 'sibship')
     same = scode[i] == scode[x]
     si, sx = i[same], x[same]
     pi = dtt[same] / 2.0
-    sres = sibreg.fit(pi, r[si], r[sx], family=np.asarray(fam, dtype=object)[si], blocks='hash',
-                      n_blocks=B, min_pairs=min_sib_pairs, log=log)
+    sres_all = sibreg.fit(pi, r[si], r[sx], family=np.asarray(fam, dtype=object)[si], blocks='hash',
+                          n_blocks=B, min_pairs=min_sib_pairs, log=log)
     k = list(REGRESSIONS).index(sib_regression)
-    v_o = float(sres.var_a[0, k])
-    loo_vo = np.asarray(sres.loo_var_a[0, k], dtype=np.float64)
+    out = [_contrast_result(res_, sres_all, t, k, B, k0, se, sib_regression, side_i, i, t0)
+           for t, res_ in enumerate(ress)]
+    return out if multi else out[0]
+
+
+def _contrast_result(res, sres, t, k, B, k0, se, sib_regression, side_i, i, t0):
+    """The ContrastResult of phenotype t (fit_contrast): its contrast fit and the t-th trait
+    of the sibling regression."""
+    scale = 1.0 - float(k0)
+    slope = scale * float(res.estimates[0])
+    loo_s = scale * res.loo[:, 0]
+    v_o = float(sres.var_a[t, k])
+    loo_vo = np.asarray(sres.loo_var_a[t, k], dtype=np.float64)
     v_op = 4.0 * slope - 2.0 * v_o
     loo_vop = 4.0 * loo_s - 2.0 * loo_vo
     f_ = (B - 1) / B
@@ -607,7 +641,7 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, max_window
     with np.errstate(invalid='ignore', divide='ignore'):
         corr = cov_s_vo / np.sqrt(jvar(loo_s) * var_vo)
     out = ContrastResult(
-        n=res.n, n_pairs=res.n_pairs, n_sib_pairs=int(sres.n_pairs[0]), slope=slope, slope_se=s_se,
+        n=res.n, n_pairs=res.n_pairs, n_sib_pairs=int(sres.n_pairs[t]), slope=slope, slope_se=s_se,
         contrast=4.0 * slope, contrast_se=4.0 * s_se, v_o=v_o, v_o_se=float(np.sqrt(max(var_vo, 0.0))),
         v_op=float(v_op), v_op_se=float(np.sqrt(max(var_vop, 0.0))), corr_slope_vo=float(corr),
         sib_regression=sib_regression,
@@ -723,7 +757,14 @@ def direct_population_correlation(contrast, filled, *, v_p='p'):
     contrast (ratios 1.00, 1.04) and overstates v_p's variance (1.8), which matters little
     here.  The jackknife SE of r is conservative there (SE/SD about 1.3).
     No sample-overlap correction is applied: the inputs are moment regressions with the noise
-    in the response, so their point estimates are unbiased."""
+    in the response, so their point estimates are unbiased.
+
+    Several phenotypes: lists of contrast and filled fits (as fit_contrast and rdr.fit return for
+    an (n, T) phenotype) give a list of results, phenotype by phenotype."""
+    if isinstance(contrast, (list, tuple)):              # several phenotypes, fit by fit
+        if not isinstance(filled, (list, tuple)) or len(filled) != len(contrast):
+            raise ValueError('with a list of contrast fits, filled must be a list of the same length')
+        return [direct_population_correlation(c_, f_, v_p=v_p) for c_, f_ in zip(contrast, filled)]
     if not isinstance(contrast, ContrastResult):
         raise ValueError('contrast must be a ContrastResult (rdr_ibd.fit_contrast)')
     vp, loo_vp, fit, rows = _filled_vp(filled, v_p)

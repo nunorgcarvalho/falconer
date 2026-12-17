@@ -229,3 +229,94 @@ def test_window_pairs_left_out():
     e = rdr_ibd.fit_contrast(tab, y, coverage=cov, sibship=sib, min_sib_pairs=5, n_blocks=20,
                              max_window=None)
     assert e.n_pairs - d.n_pairs == nw
+
+
+# ---- several phenotypes per fit ---------------------------------------------------------------
+
+def _close(a, b, rtol=1e-9):
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    assert a.shape == b.shape
+    fb = b[np.isfinite(b)]
+    if b.size:
+        np.testing.assert_allclose(a, b, rtol=rtol, atol=1e-13 * max(1.0, float(np.max(np.abs(fb), initial=0.0))))
+
+
+@pytest.fixture(scope='module')
+def ymulti(sim):
+    rng = np.random.default_rng(21)
+    Y = np.column_stack([S.draw(sim, rng) for _ in range(3)])
+    Y[[4, 17]] = np.nan                                      # one missingness pattern
+    return Y
+
+
+def test_multi_fit_classes(sim, ymulti):
+    """fit_classes with (n, T): each result equals its column's own fit (sandwich and jackknife,
+    sibships out and kept, a calibration with delete-one values)."""
+    tt = dict(sim['table'])
+    L = S.oracle_calibration(sim, sim['coverage'] >= 0.5, exclude=sim['sibship'])
+    for kw in (dict(n_probes=30), dict(se='jackknife'), dict(exclude_within=False, n_probes=20),
+               dict(calibration=L, combine='gls', n_probes=20)):
+        out = rdr_ibd.fit_classes(tt, ymulti, coverage=sim['coverage'], sibship=sim['sibship'], n_blocks=30,
+                                  **kw)
+        assert len(out) == ymulti.shape[1]
+        for t, r in enumerate(out):
+            one = rdr_ibd.fit_classes(tt, ymulti[:, t], coverage=sim['coverage'], sibship=sim['sibship'],
+                                      n_blocks=30, **kw)
+            for a in ('coef', 'coef_se', 'theta', 'theta_se', 'v', 'v_se', 'v_cov', 'extra_var', 'loo_v'):
+                _close(getattr(r, a), getattr(one, a))
+            _close(r.var_e, one.var_e)
+            _close(r.overid_stat, one.overid_stat)
+
+
+def test_multi_fit_contrast_and_correlation(sim, ymulti):
+    """fit_contrast and rdr.fit (sparse, HE) with (n, T), and direct_population_correlation on the
+    lists: each equals the fits of its column alone."""
+    Rs = [sp.csr_matrix(R) for R in sim['R']] + [sp.csr_matrix(sim['S'])]
+    kw = dict(method='he', grm_names=['o', 'p', 'op', 'sib'], nondirect=(1, 2), groups=sim['sibship'],
+              blocks='hash', n_blocks=30, n_probes=20)
+    for se in ('jackknife', 'sandwich'):
+        cs = rdr_ibd.fit_contrast(sim['table'], ymulti, coverage=sim['coverage'], sibship=sim['sibship'],
+                                  n_blocks=30, se=se, n_probes=20)
+        for t, c in enumerate(cs):
+            one = rdr_ibd.fit_contrast(sim['table'], ymulti[:, t], coverage=sim['coverage'],
+                                       sibship=sim['sibship'], n_blocks=30, se=se, n_probes=20)
+            for a in ('slope', 'slope_se', 'v_o', 'v_o_se', 'v_op', 'v_op_se', 'corr_slope_vo', 'loo_v_op'):
+                _close(getattr(c, a), getattr(one, a))
+            assert c.n_sib_pairs == one.n_sib_pairs
+    fs = rdr.fit(Rs, ymulti, **kw)
+    assert len(fs) == ymulti.shape[1]
+    for t, f in enumerate(fs):
+        one = rdr.fit(Rs, ymulti[:, t], **kw)
+        for a in ('var', 'var_se', 'v_direct', 'v_direct_se', 'v_nondirect', 'v_nondirect_se',
+                  'v_environment'):
+            _close(getattr(f, a), getattr(one, a))
+        _close(f.fit.loo, one.fit.loo)
+        np.testing.assert_array_equal(f.individuals, one.individuals)
+    rs = rdr_ibd.direct_population_correlation(cs, fs)
+    for t, r in enumerate(rs):
+        one = rdr_ibd.direct_population_correlation(cs[t], fs[t])
+        _close([r.r, r.r_se, r.r_bias], [one.r, one.r_se, one.r_bias])
+    with pytest.raises(ValueError, match='list'):
+        rdr_ibd.direct_population_correlation(cs, fs[0])
+
+
+def test_multi_rdr_fit_dense_and_pcs(sim, ymulti):
+    """rdr.fit with (n, T) on dense matrices (one fit per column) and on sparse matrices with
+    PCs as fixed effects (shared moments, PC parts per column)."""
+    keep = np.arange(400)
+    Ks = [M[np.ix_(keep, keep)] for M in sim['R']]
+    Y = ymulti[keep]
+    pcs = np.random.default_rng(3).normal(size=(len(keep), 2))
+    out = rdr.fit(Ks, Y, method='he')
+    for t, r in enumerate(out):
+        _close(r.var, rdr.fit(Ks, Y[:, t], method='he').var)
+    Ss = [sp.csr_matrix(K) for K in Ks]
+    out = rdr.fit(Ss, Y, pcs, method='he', n_probes=20)
+    for t, r in enumerate(out):
+        one = rdr.fit(Ss, Y[:, t], pcs, method='he', n_probes=20)
+        for a in ('var', 'var_se', 'pc_var', 'pc_var_se', 'v_nondirect', 'v_nondirect_se'):
+            _close(getattr(r, a), getattr(one, a))
+    Y2 = Y.copy()
+    Y2[0, 1] = np.nan
+    with pytest.raises(ValueError, match='missingness'):
+        rdr.fit(Ss, Y2, method='he')

@@ -227,3 +227,74 @@ def test_zero_low_rank_changes_nothing():
     assert np.array_equal(a.cov_sandwich, b.cov_sandwich)
     with pytest.raises(ValueError):
         he.fit_pairs(d['sparse'], d['y'], d['X'], pairs='listed', low_rank=d['lrs'])
+
+
+# ---- several phenotypes per fit ---------------------------------------------------------------
+
+def _same_fit(a, b, rtol=1e-9):
+    """Two HEPairsResult equal to rounding: estimates, delete-one values, both covariances."""
+    assert a.n == b.n and a.n_pairs == b.n_pairs and a.components == b.components
+    assert np.allclose(a.estimates, b.estimates, rtol=rtol, atol=1e-13)
+    assert np.allclose(a.loo, b.loo, rtol=rtol, atol=1e-13, equal_nan=True)
+    assert np.allclose(a.cov_jackknife, b.cov_jackknife, rtol=rtol, atol=1e-15)
+    if b.cov_sandwich is not None:
+        assert np.allclose(a.cov_sandwich, b.cov_sandwich, rtol=rtol, atol=1e-15)
+    assert np.allclose(a.var_se, b.var_se, rtol=rtol, atol=1e-13)
+
+
+def _multi_y(rng, n, T, miss=()):
+    Y = rng.normal(size=(n, T))
+    for i in miss:
+        Y[i] = np.nan
+    return Y
+
+
+@pytest.mark.parametrize('kw', ['all', 'focal', 'within', 'focal_within', 'focal_pairs'])
+@pytest.mark.parametrize('n_probes', [0, 40])
+def test_multi_equals_one_at_a_time_low_rank(kw, n_probes):
+    """(n, T) phenotypes share the moments: every column's result equals its own fit, with
+    sparse + low-rank components, every pair set, exact and probe sandwiches."""
+    d = _low_rank_case()
+    opts = {'all': {}, 'focal': dict(pairs=d['focal']), 'within': dict(exclude_within=d['fam']),
+            'focal_within': dict(pairs=d['focal'], exclude_within=d['fam']),
+            'focal_pairs': dict(pairs=d['focal'], groups=d['fam'],
+                                exclude_pairs=(np.array([0, 3, 5, 7]), np.array([1, 9, 6, 70])))}[kw]
+    Y = _multi_y(np.random.default_rng(5), d['n'], 4, miss=(2, 11))
+    out = he.fit_pairs(d['sparse'], Y, d['X'], n_probes=n_probes, low_rank=d['lrs'], **opts)
+    assert isinstance(out, list) and len(out) == 4
+    for t in range(4):
+        one = he.fit_pairs(d['sparse'], Y[:, t], d['X'], n_probes=n_probes, low_rank=d['lrs'], **opts)
+        _same_fit(out[t], one)
+        assert np.array_equal(out[t].individuals, one.individuals)
+
+
+@pytest.mark.parametrize('se', ['sandwich', 'jackknife'])
+def test_multi_equals_one_at_a_time_tables(small, se):
+    """Pair tables and dense matrices, explicit pair lists and hash blocks."""
+    rng = np.random.default_rng(8)
+    n = small['n']
+    Y = _multi_y(rng, n, 3, miss=(3, 40))
+    a, b = np.triu_indices(n, 1)
+    keep = rng.random(len(a)) < 0.3
+    tab = table_regressors(a[keep], b[keep], {'u': small['Ks'][0][a[keep], b[keep]],
+                                              'v': small['Ks'][1][a[keep], b[keep]]})
+    for regs, kw in ((small['Ks'], dict(pairs=small['focal'])),
+                     (tab, dict(pairs='listed', diag=1.0)),
+                     (small['Ks'], dict(pairs=(a[keep][:300], b[keep][:300]))),
+                     (small['Ks'], dict(exclude_within=small['fam']))):
+        out = he.fit_pairs(regs, Y, small['X'], groups=small['fam'], n_blocks=7, se=se, n_probes=30, **kw)
+        for t in range(3):
+            _same_fit(out[t], he.fit_pairs(regs, Y[:, t], small['X'], groups=small['fam'], n_blocks=7,
+                                           se=se, n_probes=30, **kw))
+
+
+def test_multi_inputs():
+    """One column gives a list of one; differing missingness is refused."""
+    d = _low_rank_case()
+    Y = _multi_y(np.random.default_rng(2), d['n'], 2)
+    out = he.fit_pairs(d['sparse'], Y[:, :1], d['X'])
+    assert isinstance(out, list) and len(out) == 1
+    _same_fit(out[0], he.fit_pairs(d['sparse'], Y[:, 0], d['X']))
+    Y[4, 1] = np.nan
+    with pytest.raises(ValueError, match='missingness'):
+        he.fit_pairs(d['sparse'], Y, d['X'])

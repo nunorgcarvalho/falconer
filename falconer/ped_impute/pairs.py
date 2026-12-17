@@ -93,13 +93,15 @@ from . import types as T
 
 __all__ = ['PairData', 'Background', 'PairResult', 'infer_pairs', 'type_space',
            'loglik_matrix', 'prior_matrix', 'absent_logp', 'truth_class', 'D_MAX_DEFAULT',
-           'D_DISTANT_DEFAULT', 'MIN_KINSHIP_DEFAULT', 'prefilter', 'filter_rule', 'row_kinship',
-           'distant_count_shape', 'member_map', 'member_log_weights', 'class_member_logliks',
-           'mix_class_columns', 'degree_labels', 'degree_label_order']
+           'D_DISTANT_DEFAULT', 'MIN_KINSHIP_DEFAULT', 'SKIP_AGE_MIX_IBD1', 'prefilter',
+           'filter_rule', 'row_kinship', 'distant_count_shape', 'member_map',
+           'member_log_weights', 'class_member_logliks', 'mix_class_columns',
+           'degree_labels', 'degree_label_order']
 
 D_MAX_DEFAULT = {'segments': 6, 'king_seg': 4, 'king_kin': 4}
 D_DISTANT_DEFAULT = 12       # D: pairs of a higher degree are called unrelated (D-0063)
 MIN_KINSHIP_DEFAULT = 0.002  # the pre-filter's kinship threshold (`prefilter`); None: off
+SKIP_AGE_MIX_IBD1 = 0.12     # base IBD1 skip threshold for deg4..6 age mixtures (PED-A4)
 IBD2_SD_FLOOR = 5e-4         # smallest learned half-normal scale of IBD2 at zero
 _PRIORITY = ('segments', 'king_seg', 'king_kin')
 
@@ -826,26 +828,60 @@ def member_map(lib, code):
     return out
 
 
-def member_log_weights(pd, code, lib, ages):
+def _prior_member_log_weights(code, lib, ages):
+    """(M,) age-free prior-count log weights over a degree class's library members."""
+    mm = member_map(lib, code)
+    M = len(lib.members(code))
+    acc = [[] for _ in range(M)]
+    for m, cols in mm:
+        lv = math.log(P.n_relatives(m, ages.family)) - math.log(len(cols))
+        for k in cols:
+            acc[k].append(lv)
+    lw = np.array([float(special.logsumexp(a)) if a else -np.inf for a in acc], dtype=float)
+    z = float(special.logsumexp(lw))
+    return (lw - z) if np.isfinite(z) else np.full(M, -math.log(M), dtype=float)
+
+
+def member_log_weights(pd, code, lib, ages, *, rows=None):
     """(n, M) log weights of a degree class's library members for each row:
     $\\pi_{ijm} = N_m\\, g_m(\\Delta_{ij}) / \\sum_{m'} N_{m'}\\, g_{m'}(\\Delta_{ij})$ summed over
     the prior's members that take column m (`member_map`), with $N_m$ from
     `priors.n_relatives` and $g_m$ the member's birth-year gap density with unknown sexes along
     the path (`ages.Ages.log_density_pairs`, averaged over the cohort's birth years where an
     age is missing).  In a one-generation recruitment window nearly every degree-5 pair of
-    the cohort is a second cousin, and the age gap says so."""
+    the cohort is a second cousin, and the age gap says so.
+
+    When `rows` is given (index array), computes weights for those rows only without copying
+    the full `PairData`."""
     mm = member_map(lib, code)
     M = len(lib.members(code))
-    unk = np.full(pd.n, -1, dtype=np.int8)
+    if rows is None:
+        n = pd.n
+        b1, b2, ev = pd.b1, pd.b2, pd.extra_var
+    else:
+        rows = np.asarray(rows, dtype=np.int64)
+        n = int(rows.size)
+        b1, b2, ev = pd.b1[rows], pd.b2[rows], pd.extra_var[rows]
+    if n == 0:
+        return np.zeros((0, M), dtype=float)
+    if not pd.ages_known:
+        return np.broadcast_to(_prior_member_log_weights(code, lib, ages)[None, :], (n, M)).copy()
+    unk = np.full(n, -1, dtype=np.int8)
     acc = [[] for _ in range(M)]
+    # With unknown sexes along the path, g_{rev(m)}(b2 - b1) == g_m(b1 - b2), so canonicalizing
+    # m reuses the cached integer gap table in `ages` without building a duplicate for rev(m).
     for m, cols in mm:
-        s = np.full(pd.n, math.log(P.n_relatives(m, ages.family)) - math.log(len(cols)))
-        if pd.ages_known:                # else the members' expected counts alone
-            s = s + ages.log_density_pairs(m, pd.b1, pd.b2, unk, unk, pd.extra_var, pd.hist)
+        base = math.log(P.n_relatives(m, ages.family)) - math.log(len(cols))
+        cm = Lb.canonical(m)
+        if cm == m:
+            lg = ages.log_density_pairs(cm, b1, b2, unk, unk, ev, pd.hist)
+        else:
+            lg = ages.log_density_pairs(cm, b2, b1, unk, unk, ev, pd.hist)
+        s = base + lg
         s = np.where(np.isfinite(s), s, -np.inf)
         for k in cols:
             acc[k].append(s)
-    lw = np.array([special.logsumexp(np.array(a), axis=0) if a else np.full(pd.n, -np.inf)
+    lw = np.array([special.logsumexp(np.array(a), axis=0) if a else np.full(n, -np.inf)
                    for a in acc]).T
     z = special.logsumexp(lw, axis=1, keepdims=True)
     bad = ~np.isfinite(z[:, 0])
@@ -865,12 +901,49 @@ def class_member_logliks(pd, codes, lib, nuisance=None):
     return out
 
 
-def mix_class_columns(L, pd, codes, lib, ages, member_ll):
+def mix_class_columns(L, pd, codes, lib, ages, member_ll, *, skip_ibd1=SKIP_AGE_MIX_IBD1):
     """Set the degree-class columns of L (n, K) to their age-weighted member mixtures, from
-    `class_member_logliks`; in place, returns L."""
+    `class_member_logliks`; in place, returns L.
+
+    When `skip_ibd1` is positive (default `SKIP_AGE_MIX_IBD1` = 0.12, PED-A4) and `ibd1` is
+    present, rows far outside a degree class's sharing range skip the per-member age mixture
+    and use age-free prior-count member weights:
+      - deg6: skip when ibd1 + 2*ibd2 > skip_ibd1 (0.12)
+      - deg5: skip when ibd1 + 2*ibd2 > 2 * skip_ibd1 (0.24)
+      - deg4: skip when ibd1 + 2*ibd2 > 3 * skip_ibd1 (0.36) or < 0.015 (distant UKB tail).
+    Set `skip_ibd1=None` for exact age-weighted mixtures on all rows."""
+    ibd_tot = None
+    if skip_ibd1 is not None and skip_ibd1 > 0 and pd.ages_known and 'ibd1' in pd.stats:
+        ibd1 = np.asarray(pd.stats['ibd1'], float)
+        ibd2 = (np.nan_to_num(np.asarray(pd.stats['ibd2'], float), nan=0.0)
+                if 'ibd2' in pd.stats else 0.0)
+        ibd_tot = np.where(np.isfinite(ibd1), ibd1 + 2.0 * ibd2, np.nan)
     for q, Lm in member_ll.items():
-        lw = member_log_weights(pd, codes[q], lib, ages)
-        L[:, q] = special.logsumexp(Lm + lw, axis=1)
+        c = codes[q]
+        if ibd_tot is None:
+            lw = member_log_weights(pd, c, lib, ages)
+            L[:, q] = special.logsumexp(Lm + lw, axis=1)
+            continue
+        d = T.get_type(c).degree
+        if d >= 6:
+            lo, hi = 0.0, float(skip_ibd1)
+        elif d == 5:
+            lo, hi = 0.0, 2.0 * float(skip_ibd1)
+        elif d == 4:
+            lo, hi = 0.015, 3.0 * float(skip_ibd1)
+        else:
+            lo, hi = 0.0, np.inf
+        skip = np.isfinite(ibd_tot) & ((ibd_tot < lo) | (ibd_tot > hi))
+        if not skip.any():
+            lw = member_log_weights(pd, c, lib, ages)
+            L[:, q] = special.logsumexp(Lm + lw, axis=1)
+            continue
+        lw_p = _prior_member_log_weights(c, lib, ages)
+        L[skip, q] = special.logsumexp(Lm[skip] + lw_p[None, :], axis=1)
+        act = np.flatnonzero(~skip)
+        if act.size:
+            lw = member_log_weights(pd, c, lib, ages, rows=act)
+            L[act, q] = special.logsumexp(Lm[act] + lw, axis=1)
     return L
 
 

@@ -208,7 +208,7 @@ def compare_pairs(r, ref, truth):
 
 
 def coparent_posteriors(r, ids):
-    cop, _ = Mt._pedigree_coparents(r)
+    cop, _ = Mt.coparent_posteriors(r)           # pedigree tables, plus the windows'
     pos = {x: q for q, x in enumerate(ids.tolist())}
     pc = {}
     for (b, x, y), p in cop.items():

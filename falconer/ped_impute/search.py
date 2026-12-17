@@ -179,7 +179,8 @@ from . import types as T
 
 __all__ = ['Layer3', 'BlockResult', 'Hypothesis', 'ScoreParts', 'infer_pedigrees',
            'search_block', 'enumerate_block', 'blend_posterior', 'DEFAULT_DELTA', 'DEFAULT_BEAM',
-           'DEFAULT_EPS_CAND', 'DEFAULT_PAIRWISE_WEIGHT']
+           'DEFAULT_EPS_CAND', 'DEFAULT_PAIRWISE_WEIGHT', 'DEFAULT_PAIRWISE_WEIGHT_BLOCK',
+           'DEFAULT_PAIRWISE_WEIGHT_WINDOW', 'CAND_FLOOR', 'CAND_FLOOR_FAST']
 
 DEFAULT_DELTA = math.log(1000.0)
 DEFAULT_BEAM = 2000
@@ -187,7 +188,11 @@ DEFAULT_EPS_CAND = 1e-3
 DEFAULT_MAX_EXPAND = 200000
 #: Weight of layer 1 in the reported pair marginals (module notes, `blend_posterior`).
 DEFAULT_PAIRWISE_WEIGHT = 0.5
+#: Source-stratified calibration defaults (PED-A2): exact blocks vs windowed pairs.
+DEFAULT_PAIRWISE_WEIGHT_BLOCK = 0.05
+DEFAULT_PAIRWISE_WEIGHT_WINDOW = 0.4
 CAND_FLOOR = 1e-8           # candidate types of a candidate's degree need this layer-1 mass
+CAND_FLOOR_FAST = 1e-5      # fast-mode candidate floor (PED-A3)
 MAX_IMAGE_GROUPS = 6        # a state is expanded from at most 2**6 of its mirror images
 _UN, _CX = T.UNRELATED, T.COMPLEX
 
@@ -406,7 +411,7 @@ class _Model:
     """Everything the score of a hypothesis of one block needs (module notes)."""
 
     def __init__(self, L2, res, b, rows, *, temperature=1.0, eps_cand=DEFAULT_EPS_CAND,
-                 implied_gain=False,
+                 cand_floor=CAND_FLOOR, implied_gain=False,
                  depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP, birth_year_sd=None,
                  evidence=None, weights=None):
         self.block = b
@@ -479,6 +484,7 @@ class _Model:
                 continue
             unc.append((key, r))
         self.eps_cand = float(eps_cand)
+        self.cand_floor = float(cand_floor)
         self.implied_gain = bool(implied_gain)
         pre = []
         for key, r in unc:
@@ -501,7 +507,7 @@ class _Model:
             for k, c in enumerate(codes):
                 t = T.get_type(c)
                 if (c not in cand and t.explicit and t.degree in degs_c
-                        and post[k] > CAND_FLOOR):
+                        and post[k] > self.cand_floor):
                     cand.append(c)
             pre.append((key, r, post, pD, cand))
         # the multi-way evidence: its candidate relatives are fixed by the search space
@@ -568,10 +574,26 @@ class _Model:
         self.family = sp.family
         self._absent = {}
         self._V = {}
+        self._gens = {}
         self._map = {}
         self._age_cache = {}
         self.root_cx = set()
         self._setup_units()
+
+    def generators_screened(self, a, b, code):
+        """Cached generator variants for `(a, b, code)` pre-screened against static single-pair
+        sex/age feasibility on `(a, b)` alone (100% exact: variants that fail on a 2-person
+        partition with these sexes/years can never succeed in any refinement)."""
+        key = (a, b, code)
+        v = self._gens.get(key)
+        if v is None:
+            raw = self.P0.generators(a, b, code)
+            P2 = Sl.Partition(2, [self.sex[a], self.sex[b]], [self.year[a], self.year[b]],
+                              depth=self.P0.depth, min_gap=self.P0.min_gap)
+            raw2 = P2.generators(0, 1, code)
+            v = [g for g, g2 in zip(raw, raw2) if P2.with_identified(g2) is not None]
+            self._gens[key] = v
+        return v
 
     @staticmethod
     def _person_ids(L2, res, rows, reps):
@@ -1245,10 +1267,13 @@ class _Search:
             return code not in self.M.cand_set[t]
         return code == c
 
-    def child(self, st, base, P2, t, code, prior, mirror=None, ty=None):
+    def child(self, st, base, P2, t, code, prior, mirror=None, ty=None,
+              ek=None, seen=None, later=None):
         """The state after applying a generator for uncertain pair t to `base` (st's
         partition or one of its mirror images), or None.  `mirror` = (canonical key, masks,
-        group) of P2 when known; `ty` reuses a `_Typer(P2.quotient())` already built."""
+        group) of P2 when known; `ty` reuses a `_Typer(P2.quotient())` already built.
+        When `seen`/`later` are provided and `mirror` is None, canonicalization runs only
+        after pair checks succeed (skipping wasted canonicalization on invalid variants)."""
         M = self.M
         q0, q = base.quotient(), P2.quotient()
         node = q.node_of_row.tolist()
@@ -1332,7 +1357,13 @@ class _Search:
         if key_t not in done:
             return None
         if mirror is None:
-            ckey, masks, group = _mirror_and_canon(P2)
+            mi = _mirror_and_canon(P2)
+            if ek is not None:
+                self.ccache[ek] = mi
+            ckey, masks, group = mi
+            if (seen is not None and ckey in seen) or (later is not None and ckey in later):
+                self.n_dup += 1
+                return None
         else:
             ckey, masks, group = mirror
         new_comps = _components(rel, aff_people)
@@ -1434,12 +1465,41 @@ class _Search:
             self.image_cut |= cut
             st.images = images
         images = st.images
+        gens = M.generators_screened(a, b, code)
+        if not gens:
+            return []
         out = []
         exact, seen = set(), set()
         later = self.seen[t + 1] if self.seen is not None else set()
         prior = M.gen_prior(t, code)
         for base in images:
-            for v in base.generators(a, b, code):
+            qb = base.quotient()
+            bcls = qb.cls
+            bsex = qb.sex
+            brow = qb.row
+            seen_sig = set()
+            for v in gens:
+                # O(1) per-variant pre-screen against base quotient: sex, sampled, dup-merge
+                sig = []
+                bad = False
+                for s_slot, t_slot in v:
+                    cs, ct = int(bcls[s_slot]), int(bcls[t_slot])
+                    if cs == ct:
+                        continue
+                    ss, st_ = int(bsex[cs]), int(bsex[ct])
+                    if ss >= 0 and st_ >= 0 and ss != st_:
+                        bad = True
+                        break
+                    if brow[cs] >= 0 and brow[ct] >= 0:
+                        bad = True
+                        break
+                    sig.append((cs, ct) if cs < ct else (ct, cs))
+                if bad:
+                    continue
+                sig_key = tuple(sorted(set(sig)))
+                if sig_key in seen_sig:
+                    continue
+                seen_sig.add(sig_key)
                 P2 = base.with_identified(v)
                 if P2 is None:
                     continue
@@ -1447,19 +1507,17 @@ class _Search:
                 if ek in exact:
                     continue
                 exact.add(ek)
+                mi = self.ccache.get(ek)
+                if mi is not None and (mi[0] in seen or mi[0] in later):
+                    self.n_dup += 1
+                    continue
                 q2 = P2.quotient()
                 nd = q2.node_of_row
                 ty = _Typer(q2)
                 if M.mapped(ty.relationship(int(nd[a]), int(nd[b]))) != code:
                     continue                    # `child` would reject it: skip the keys
-                mi = self.ccache.get(ek)
-                if mi is None:
-                    mi = _mirror_and_canon(P2)
-                    self.ccache[ek] = mi
-                if mi[0] in seen or mi[0] in later:
-                    self.n_dup += 1
-                    continue
-                c = self.child(st, base, P2, t, code, prior, mirror=mi, ty=ty)
+                c = self.child(st, base, P2, t, code, prior, mirror=mi, ty=ty,
+                               ek=ek, seen=seen, later=later)
                 if c is not None:
                     seen.add(c.key)
                     out.append(c)
@@ -1719,10 +1777,10 @@ def _greedy_seed(S_, root, U):
 
 
 def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEAM,
-                 eps_cand=DEFAULT_EPS_CAND, temperature=1.0, max_expand=DEFAULT_MAX_EXPAND,
-                 time_limit=None, birth_year_sd=None, implied_gain=False,
-                 depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP, evidence=None,
-                 weights=None, search_delta=None):
+                 eps_cand=DEFAULT_EPS_CAND, cand_floor=CAND_FLOOR, temperature=1.0,
+                 max_expand=DEFAULT_MAX_EXPAND, time_limit=None, birth_year_sd=None,
+                 implied_gain=False, depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP,
+                 evidence=None, weights=None, search_delta=None):
     """Best-first search of block b (module notes).  Returns a `BlockResult`.
 
     rows        the layer-1 rows inside the block (default: found from L2)
@@ -1754,8 +1812,9 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
     if rows is None:
         rows = _block_rows(L2, res).get(b, [])
     stop = delta if search_delta is None else max(delta, search_delta)
-    M = _Model(L2, res, b, rows, temperature=temperature, eps_cand=eps_cand, depth=depth,
-               min_gap=min_gap, birth_year_sd=birth_year_sd, implied_gain=implied_gain,
+    M = _Model(L2, res, b, rows, temperature=temperature, eps_cand=eps_cand,
+               cand_floor=cand_floor, depth=depth, min_gap=min_gap,
+               birth_year_sd=birth_year_sd, implied_gain=implied_gain,
                evidence=evidence, weights=weights)
     S_ = _Search(M)
     root = S_.finish(S_.root())
@@ -1883,9 +1942,9 @@ def _attach_terms(M, br, completes):
 
 # ---- an independent enumeration (for checks) -----------------------------------------------
 
-def enumerate_block(L2, res, b, *, rows=None, eps_cand=DEFAULT_EPS_CAND, temperature=1.0,
-                    max_combos=200000, birth_year_sd=None, depth=Sl.DEFAULT_DEPTH,
-                    min_gap=Sl.DEFAULT_MIN_GAP):
+def enumerate_block(L2, res, b, *, rows=None, eps_cand=DEFAULT_EPS_CAND, cand_floor=CAND_FLOOR,
+                    temperature=1.0, max_combos=200000, birth_year_sd=None,
+                    depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP):
     """Every hypothesis of block b, by brute force: every combination of a choice per
     uncertain pair (distant, or a candidate type in one of its variants) is applied to the
     skeleton at once; the distinct valid results are kept, each scored from scratch with
@@ -1896,8 +1955,9 @@ def enumerate_block(L2, res, b, *, rows=None, eps_cand=DEFAULT_EPS_CAND, tempera
     t0 = time.perf_counter()
     if rows is None:
         rows = _block_rows(L2, res).get(b, [])
-    M = _Model(L2, res, b, rows, temperature=temperature, eps_cand=eps_cand, depth=depth,
-                 min_gap=min_gap, birth_year_sd=birth_year_sd)
+    M = _Model(L2, res, b, rows, temperature=temperature, eps_cand=eps_cand,
+               cand_floor=cand_floor, depth=depth, min_gap=min_gap,
+               birth_year_sd=birth_year_sd)
     roots, _ = _images(M.P0, M.P0.mirror_groups())
     opts = []
     for t, d in enumerate(M.unc):
@@ -2024,16 +2084,40 @@ def _replay(M, H, types, roots):
 
 # ---- the whole cohort ----------------------------------------------------------------------
 
-def blend_posterior(P3, P1, eps=DEFAULT_PAIRWISE_WEIGHT):
-    """The blended pair posterior (1 - eps) P3 + eps P1 (module notes): P3 the layer-3
-    marginals, P1 the layer-1 posterior, eps in [0, 1] (0: P3 unchanged)."""
-    eps = float(eps)
-    if not 0.0 <= eps <= 1.0:
+def _temper_posterior(P, temperature):
+    """Row-wise log-temperature scaling $P^{(T)}_{rc} \\propto P_{rc}^{1/T}$ ($T > 0$)."""
+    T_ = float(temperature)
+    if T_ <= 0.0:
+        raise ValueError('temperature must be positive')
+    P = np.asarray(P, float)
+    if T_ == 1.0 or P.size == 0:
+        return P
+    with np.errstate(divide='ignore'):
+        lp = np.where(P > 0.0, np.log(P) / T_, -np.inf)
+    lse = special.logsumexp(lp, axis=-1, keepdims=True)
+    ok = np.isfinite(lse)
+    out = np.where(ok, np.exp(lp - np.where(ok, lse, 0.0)), P)
+    return out
+
+
+def blend_posterior(P3, P1, eps=DEFAULT_PAIRWISE_WEIGHT, *, temperature=1.0):
+    """The blended pair posterior (1 - eps) P3^(1/T) + eps P1 (module notes, PED-A2): P3 the
+    layer-3 marginals, P1 the layer-1 posterior, eps a scalar or per-row (m,) array in [0, 1]
+    (0: P3 unchanged), temperature T > 0 (default 1.0)."""
+    P3 = _temper_posterior(P3, temperature)
+    if np.ndim(eps) == 0:
+        eps = float(eps)
+        if not 0.0 <= eps <= 1.0:
+            raise ValueError('the pairwise weight must be in [0, 1]')
+        if eps == 0.0:
+            return P3
+        return (1.0 - eps) * P3 + eps * np.asarray(P1, float)
+    w = np.asarray(eps, float)
+    if w.ndim != 1 or w.shape[0] != P3.shape[0]:
+        raise ValueError('per-row pairwise weights must have shape (%d,)' % P3.shape[0])
+    if (w < 0.0).any() or (w > 1.0).any():
         raise ValueError('the pairwise weight must be in [0, 1]')
-    P3 = np.asarray(P3, float)
-    if eps == 0.0:
-        return P3
-    return (1.0 - eps) * P3 + eps * np.asarray(P1, float)
+    return (1.0 - w[:, None]) * P3 + w[:, None] * np.asarray(P1, float)
 
 
 @dataclass
@@ -2074,18 +2158,56 @@ class Layer3:
         t = dict(t, n_pedigrees=npd, entropy=ent)
         return S.validate_table('components', t)
 
-    def blended_post(self, eps=DEFAULT_PAIRWISE_WEIGHT):
-        """(m, K) the reported pair posteriors: `blend_posterior` of `post` and layer 1."""
-        return blend_posterior(self.post, self._res.post, eps)
+    def pairwise_weights(self, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT, *,
+                         pairwise_weight_block=None, pairwise_weight_window=None,
+                         stratified=False):
+        """Resolve pairwise blending weight(s): returns a scalar float in uniform mode (default,
+        backward-compatible) or a (m,) per-row array in source-stratified mode (`stratified=True`
+        or either `pairwise_weight_block` / `pairwise_weight_window` provided)."""
+        if stratified or pairwise_weight_block is not None or pairwise_weight_window is not None:
+            eb = (DEFAULT_PAIRWISE_WEIGHT_BLOCK if pairwise_weight_block is None
+                  else float(pairwise_weight_block))
+            ew = (DEFAULT_PAIRWISE_WEIGHT_WINDOW if pairwise_weight_window is None
+                  else float(pairwise_weight_window))
+            if not (0.0 <= eb <= 1.0 and 0.0 <= ew <= 1.0):
+                raise ValueError('the pairwise weight must be in [0, 1]')
+            m = self.post.shape[0]
+            method = getattr(self, 'method', None)
+            if method is not None:
+                # DenseLayer3.method codes: 0=layer1, 1=block, 2=window, 3=fallback
+                w = np.ones(m, dtype=float)
+                w[method == 1] = eb
+                w[method == 2] = ew
+                return w
+            w = np.ones(m, dtype=float)
+            w[np.asarray(self.searched, dtype=bool)] = eb
+            return w
+        w = DEFAULT_PAIRWISE_WEIGHT if pairwise_weight is None else float(pairwise_weight)
+        if not 0.0 <= w <= 1.0:
+            raise ValueError('the pairwise weight must be in [0, 1]')
+        return w
 
-    def pairs_table(self, min_p=0.01, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT):
+    def blended_post(self, eps=DEFAULT_PAIRWISE_WEIGHT, *, pairwise_weight_block=None,
+                     pairwise_weight_window=None, stratified=False, temperature=1.0):
+        """(m, K) the reported pair posteriors: `blend_posterior` of `post` and layer 1."""
+        w = self.pairwise_weights(eps, pairwise_weight_block=pairwise_weight_block,
+                                  pairwise_weight_window=pairwise_weight_window,
+                                  stratified=stratified)
+        return blend_posterior(self.post, self._res.post, w, temperature=temperature)
+
+    def pairs_table(self, min_p=0.01, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT, *,
+                    pairwise_weight_block=None, pairwise_weight_window=None,
+                    stratified=False, temperature=1.0):
         """The schema 'pairs' table: `p` the reported (blended) marginal, `p_layer3` the
         pure pedigree marginal, `p_pairwise` layer 1.  `pairwise_weight` 0 reports the pure layer-3
-        marginal as `p`.  Rows are the types with at least `min_p` in layer 3 or layer 1, and
-        one 'other' row per pair."""
+        marginal as `p`.  Supports source-stratified weights (`stratified=True`,
+        `pairwise_weight_block`, `pairwise_weight_window`) and post-hoc `temperature`.  Rows
+        are the types with at least `min_p` in layer 3 or layer 1, and one 'other' row per pair."""
         res = self._res
         P3, P1 = self.post, res.post
-        P = blend_posterior(P3, P1, pairwise_weight)
+        P = self.blended_post(pairwise_weight, pairwise_weight_block=pairwise_weight_block,
+                              pairwise_weight_window=pairwise_weight_window,
+                              stratified=stratified, temperature=temperature)
         keep = (P3 >= min_p) | (P1 >= min_p)
         r, c = np.nonzero(keep)
         m = P.shape[0]
@@ -2123,9 +2245,9 @@ class Layer3:
 
 
 def infer_pedigrees(L2, res, *, blocks=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEAM,
-                    eps_cand=DEFAULT_EPS_CAND, temperature=1.0, max_expand=DEFAULT_MAX_EXPAND,
-                    time_limit=None, max_people=None, birth_year_sd=None, verbose=False,
-                    scorer=None):
+                    eps_cand=DEFAULT_EPS_CAND, cand_floor=CAND_FLOOR, temperature=1.0,
+                    max_expand=DEFAULT_MAX_EXPAND, time_limit=None, max_people=None,
+                    birth_year_sd=None, verbose=False, scorer=None):
     """Layer 3 over the blocks of layer 2 (module notes).
 
     L2          skeleton.Layer2;  res  the pairs.PairResult it was built from
@@ -2148,8 +2270,9 @@ def infer_pedigrees(L2, res, *, blocks=None, delta=DEFAULT_DELTA, beam=DEFAULT_B
         if max_people is not None and L2.blocks[b].reps.size > max_people:
             continue
         br = search_block(L2, res, b, rows=rows_by.get(b, []), delta=delta, beam=beam,
-                          eps_cand=eps_cand, temperature=temperature, max_expand=max_expand,
-                          time_limit=time_limit, birth_year_sd=birth_year_sd)
+                          eps_cand=eps_cand, cand_floor=cand_floor, temperature=temperature,
+                          max_expand=max_expand, time_limit=time_limit,
+                          birth_year_sd=birth_year_sd)
         if scorer is not None:
             from . import scorers as Sc
             sc = scorer(b, br) if callable(scorer) else scorer.get(b)
@@ -2166,7 +2289,8 @@ def infer_pedigrees(L2, res, *, blocks=None, delta=DEFAULT_DELTA, beam=DEFAULT_B
                              br.stats['seconds']), flush=True)
     return Layer3(blocks=out, post=post, searched=searched,
                   params={'delta': delta, 'beam': beam, 'eps_cand': eps_cand,
-                          'temperature': temperature, 'max_expand': max_expand,
-                          'time_limit': time_limit, 'max_people': max_people,
+                          'cand_floor': cand_floor, 'temperature': temperature,
+                          'max_expand': max_expand, 'time_limit': time_limit,
+                          'max_people': max_people,
                           'scorer': 'composite' if scorer is None else 'external'},
                   _res=res, _L2=L2)

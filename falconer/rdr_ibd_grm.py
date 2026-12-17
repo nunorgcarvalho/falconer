@@ -136,6 +136,23 @@ sums).  The slope of held-out on observed rates is reported too (F-weighted leas
 design's w), and all with delete-one-block jackknife standard errors over hash blocks of
 family labels (the blocks of `falconer.relreg.assign_blocks`).
 
+**The class map of the calibrated fill** (`class_map`; validation note 2.4, finding F4).  The
+class regression (`falconer.rdr_ibd.fit_classes`) regresses on the observed classes and maps
+the coefficients back with L, E[S | observed] = a + L' D (S = (D_TT, D_UT + D_TU, D_UU) the
+true class sums).  Under the calibrated fill a pair's filled classes are its observed ones plus
+4 (1 - e_k) (mu + w(E) (r - mu)), linear in the observed classes with slopes
+
+    a_x = 4 (2 - e_UT - e_TU) w(E) / E,    a_U = 4 (1 - e_UU) w(E) / E
+
+on every observed class (r is their sum over E), so the pair's map (rows D_TT, D_UT, D_TU,
+D_UU; columns theta_TT, theta_x, theta_UU) is [1, a_x, a_U], [0, 1 + a_x, a_U],
+[0, 1 + a_x, a_U], [0, a_x, 1 + a_U].  `class_map` averages a_x and a_U over the analysis
+pairs (one map), or over the pairs of each coverage band (`coverage_bands`, `banded_table`:
+one column per class and band, and one map per band stacked).  The identity map is the mean
+fill (w = 0).  With `groups=` it also gives the delete-one-block maps (the calibration's own
+delete-one-block w, and the block's pairs left out of the average) on hash blocks of the same
+labels as the fit, for `fit_classes(calibration_loo=)`.
+
 Assembly (design sections 1 and 4)
 ----------------------------------
 From the filled classes, with K0 the mean of D_TT / 4 over the analysis pairs,
@@ -197,9 +214,10 @@ from dataclasses import dataclass, field
 import numpy as np
 import scipy.sparse as sps
 
-__all__ = ['CohortMaps', 'PairSums', 'FillCalibration', 'AssembledR', 'trace_cohort',
-           'segment_pass', 'calibrate_fill', 'fill_classes', 'assemble', 'indicators',
-           'select_focal', 'people_table', 'mean_rate', 'combine', 'CLASSES']
+__all__ = ['CohortMaps', 'PairSums', 'FillCalibration', 'AssembledR', 'ClassMap', 'trace_cohort',
+           'segment_pass', 'calibrate_fill', 'fill_classes', 'class_map', 'banded_table',
+           'coverage_bands', 'assemble', 'indicators', 'select_focal', 'people_table',
+           'mean_rate', 'combine', 'CLASSES']
 
 CLASSES = ('TT', 'UT', 'TU', 'UU', 'TcT', 'TTc')
 _T, _U, _TC = 0, 1, 2
@@ -1283,13 +1301,18 @@ class FillCalibration:
     n_blocks: int = 0
     holdout_share: float = 0.0
     loo: np.ndarray = field(default=None, repr=False)
+    loo_blocks: np.ndarray = field(default=None, repr=False)   # the block of each loo row
 
     def w(self, E):
         """w(E) = tau^2 / (tau^2 + sigma^2 / E), 0 when tau^2 <= 0."""
-        E = np.asarray(E, float)
-        if self.tau2 <= 0:
-            return np.zeros_like(E)
-        return self.tau2 / (self.tau2 + self.sigma2 / np.maximum(E, 1e-300))
+        return _w(self.tau2, self.sigma2, E)
+
+
+def _w(tau2, sigma2, E):
+    E = np.asarray(E, float)
+    if not tau2 > 0:
+        return np.zeros_like(E)
+    return tau2 / (tau2 + sigma2 / np.maximum(E, 1e-300))
 
 
 def _calib_moments(ps, people_idx, keep_pair):
@@ -1377,7 +1400,144 @@ def calibrate_fill(ps, *, n_blocks=100, groups=None, people=None):
     m_nf = 0 if ps.focal is None else int((sel_people & ~ps.focal).sum())
     return FillCalibration(*full.tolist(), *se.tolist(),
                            n_pairs=m * (m - 1) // 2 - m_nf * (m_nf - 1) // 2, n_blocks=B,
-                           holdout_share=float(ps.L_part[1] / ps.L), loo=loo)
+                           holdout_share=float(ps.L_part[1] / ps.L), loo=loo,
+                           loo_blocks=used.astype(np.int64))
+
+
+# ---- the class map of the calibrated fill ------------------------------------------------------
+
+_MAP_COLUMNS = ('D_TT', 'D_UT', 'D_TU', 'D_UU')
+
+
+@dataclass
+class ClassMap:
+    """`class_map`'s result: the calibration map of `falconer.rdr_ibd.fit_classes`.
+
+    L           (4 n_bands, 3) rows: the class columns, band by band (`columns`); columns
+                theta_TT, theta_x, theta_UU
+    columns     the regressor names, D_TT .. D_UU (one band) or D_TT_b0 .. D_UU_b<k>
+                (`banded_table`)
+    a_x, a_U    (n_bands,) the mean slopes of the filled sums on the observed classes
+    n_rows      (n_bands,) pairs averaged
+    loo         (n_blocks, 4 n_bands, 3) delete-one-block maps (with groups=), else None"""
+    L: np.ndarray
+    columns: list
+    a_x: np.ndarray
+    a_U: np.ndarray
+    n_rows: np.ndarray
+    loo: np.ndarray = field(default=None, repr=False)
+
+
+def _map_of(a_x, a_u):
+    return np.array([[1.0, a_x, a_u], [0.0, 1.0 + a_x, a_u], [0.0, 1.0 + a_x, a_u],
+                     [0.0, a_x, 1.0 + a_u]])
+
+
+def _map_slopes(e, tau2, sigma2):
+    """(P, 2) per pair: a_x, a_U of the calibrated fill (module notes)."""
+    E = 4.0 * (1.0 + e.sum(1))
+    w = _w(tau2, sigma2, E)
+    return np.stack([4.0 * (2.0 - e[:, 0] - e[:, 1]) * w / E, 4.0 * (1.0 - e[:, 2]) * w / E], axis=1)
+
+
+def coverage_bands(table, coverage, cuts=(0.9,)):
+    """(P,) band of each row of the pair table by the larger coverage of its two members:
+    0 below cuts[0], 1 from cuts[0] to cuts[1], and so on (the validation's two bands: the
+    better-covered member below or at least 0.9)."""
+    c = np.asarray(coverage, float)
+    i, x = np.asarray(table['i'], np.int64), np.asarray(table['x'], np.int64)
+    return np.digitize(np.maximum(c[i], c[x]), np.asarray(cuts, float)).astype(np.int64)
+
+
+def banded_table(table, band, n_bands=None, columns=_MAP_COLUMNS):
+    """(table, columns): the pair table with each class column split by band, <class>_b<k>
+    holding the class where the row is in band k and 0 elsewhere, every other column kept;
+    the columns band by band, in the row order of `class_map(band=)`'s L."""
+    band = np.asarray(band, np.int64)
+    nb = int(band.max()) + 1 if n_bands is None else int(n_bands)
+    out = {k: table[k] for k in table}
+    cols = []
+    for k in range(nb):
+        sel = band == k
+        for c in columns:
+            name = '%s_b%d' % (c, k)
+            out[name] = np.where(sel, np.asarray(table[c], float), 0.0)
+            cols.append(name)
+    return out, cols
+
+
+def class_map(table, calibration, *, rows=None, focal=None, band=None, n_bands=None, groups=None,
+              n_blocks=100):
+    """The calibration map L of `falconer.rdr_ibd.fit_classes` for the calibrated fill
+    (module notes, The class map): a `ClassMap`.
+
+    table        the pair table (`PairSums.table`: e_UT, e_TU, e_UU, i, x, window)
+    calibration  the `FillCalibration` (`calibrate_fill`)
+    rows         (P,) bool: the pairs averaged.  Default: the pairs in different windows
+                 (window share 0), with at least one `focal` member when focal is given
+                 (the analysis pairs of D-0190 (2))
+    band         (P,) band of each row (`coverage_bands`): one map per band, stacked in the
+                 order of `banded_table`'s columns; n_bands (default max + 1)
+    groups       (n,) labels: also the delete-one-block maps on hash blocks of them
+                 (`falconer.relreg.assign_blocks`, n_blocks), the blocks of fit_classes with
+                 family=groups and of calibrate_fill with groups=: block b uses the
+                 calibration's delete-one value for b (its `loo`) and leaves out the pairs with
+                 a member in b; a block the calibration did not delete takes the full map"""
+    i, x = np.asarray(table['i'], np.int64), np.asarray(table['x'], np.int64)
+    P = i.size
+    e = np.clip(np.stack([np.asarray(table[k], float) for k in ('e_UT', 'e_TU', 'e_UU')], 1), 0, 1)
+    if rows is None:
+        rows = np.ones(P, bool)
+        if 'window' in table:
+            rows &= np.asarray(table['window'], float) == 0
+        if focal is not None:
+            f = np.asarray(focal, bool)
+            rows &= f[i] | f[x]
+    rows = np.asarray(rows, bool)
+    if rows.shape != (P,):
+        raise ValueError('rows must have one entry per row of the table (%d)' % P)
+    banded = band is not None
+    band = np.zeros(P, np.int64) if band is None else np.asarray(band, np.int64)
+    if band.shape != (P,):
+        raise ValueError('band must have one entry per row of the table (%d)' % P)
+    nb = (int(band.max()) + 1 if P else 1) if n_bands is None else int(n_bands)
+    cols = ['%s_b%d' % (c, k) for k in range(nb) for c in _MAP_COLUMNS] if banded else \
+        list(_MAP_COLUMNS)
+
+    def maps(slopes, keep, full=None):
+        L, ax, au, nr = [], [], [], []
+        for k in range(nb):
+            m = keep & (band == k)
+            if not m.any():
+                if full is None:
+                    raise ValueError('band %d has no pair to average' % k)
+                a = full[k]                              # a deletion emptied the band
+            else:
+                a = slopes[m].mean(0)
+            L.append(_map_of(a[0], a[1]))
+            ax.append(a[0])
+            au.append(a[1])
+            nr.append(int(m.sum()))
+        return np.vstack(L), np.array(ax), np.array(au), np.array(nr)
+    L, ax, au, nr = maps(_map_slopes(e, calibration.tau2, calibration.sigma2), rows)
+    loo = None
+    if groups is not None:
+        if calibration.loo is None or getattr(calibration, 'loo_blocks', None) is None:
+            raise ValueError('the calibration has no delete-one-block values by block: run '
+                             'calibrate_fill again')
+        from .relreg import assign_blocks
+        blk = assign_blocks(np.asarray(groups), n_blocks=int(n_blocks), method='hash')
+        has = {int(b): q for q, b in enumerate(np.asarray(calibration.loo_blocks).tolist())}
+        loo = np.repeat(L[None], int(n_blocks), axis=0)
+        bi, bx = blk[i], blk[x]
+        for b in range(int(n_blocks)):
+            q = has.get(b)
+            if q is None:
+                continue
+            mu_, tau2_, sigma2_ = calibration.loo[q, :3]
+            loo[b] = maps(_map_slopes(e, tau2_, sigma2_), rows & (bi != b) & (bx != b),
+                          full=np.stack([ax, au], 1))[0]
+    return ClassMap(L=L, columns=cols, a_x=ax, a_U=au, n_rows=nr, loo=loo)
 
 
 # ---- fill and assembly ------------------------------------------------------------------------

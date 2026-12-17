@@ -81,11 +81,13 @@ least-squares solution theta = (L'L)^-1 L' b (combine='ols', the default) or the
 one (L' S_b^-1 L)^-1 L' S_b^-1 b, S_b the covariance of b (combine='gls'); with three columns
 it is L^-1 b either way.  The weights are held fixed in the jackknife.  The default L (no
 calibration given) is the identity map of fully observed classes (D_TT -> theta_TT, D_UT and
-D_TU -> theta_x, D_UU -> theta_UU), right when every pair in the set is fully covered.  With
-partial coverage L must come from the calibration of design section 3 (slopes of held-out
-covered IBD on the observed classes).  One L for all pairs assumes the prediction is the
-same linear function for every pair; where coverage varies a lot between pairs, split the
-columns by coverage band (one column per band, one row of L each).  `calibration_loo`
+D_TU -> theta_x, D_UU -> theta_UU), right when every pair in the set is fully covered, and
+the map of the mean fill.  With partial coverage L must come from the calibration of design
+section 3: `falconer.rdr_ibd_grm.class_map` gives the calibrated fill's map from
+`calibrate_fill` (and its delete-one-block maps for calibration_loo).  One L for all pairs
+assumes the prediction is the same linear function for every pair; where coverage varies a
+lot between pairs, split the columns by coverage band (`rdr_ibd_grm.coverage_bands`,
+`banded_table`; class_map(band=) stacks one map per band).  `calibration_loo`
 (B, C, 3) gives the calibration's delete-one-block values on the same blocks, and its
 uncertainty is then propagated (jackknife).  The overidentification statistic
 (b - L theta)' S_b^-1 (b - L theta) ~ chi2(C - 3) tests the map.
@@ -357,7 +359,8 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
                   out (see exclude_within) and the sibships are the jackknife units
     columns       the class columns regressed on, with free coefficients
     calibration   (len(columns), 3) L with b = L theta; default IDENTITY_CALIBRATION (only
-                  for the four default columns, fully covered pairs)
+                  for the four default columns, fully covered pairs); the calibrated fill's map:
+                  `rdr_ibd_grm.class_map(table, calibrate_fill(ps)).L` (and .columns)
     calibration_loo   (B, len(columns), 3) delete-one-block values of L (same blocks), or None
     extra         {name: (n, n) matrix} extra components (sibling, household, mate pair)
     diag          self-values of the class columns (default D_TT 2, D_UT 0, D_TU 0, D_UU 2)

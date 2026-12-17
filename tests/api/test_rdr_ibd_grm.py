@@ -121,6 +121,84 @@ def test_calibrated_fill_toy():
     assert abs(slopes['calibrated'] - 1) < 0.08
 
 
+def _sums_of(F):
+    """The class sums S = (D_TT, D_UT + D_TU, D_UU) of filled classes F (P, 4)."""
+    return np.stack([F[:, 0], F[:, 1] + F[:, 2], F[:, 3]], 1)
+
+
+def test_class_map_against_the_fills():
+    """class_map is the calibrated fill's linear map: for one pair, the change of the filled
+    sums with each observed class (fill_classes is linear in the classes at fixed exposures);
+    over many pairs the mean of the pairs' maps; per band the mean over the band; the
+    identity map for w = 0 (the mean fill); delete-one-block maps on the calibration's
+    blocks."""
+    from falconer import rdr_ibd
+    ps, ii, xx, out, truth, c, rho = _toy(n=300, seed=4)
+    cal = G.calibrate_fill(ps, n_blocks=20)
+    tab = ps.table()
+    D = np.stack([tab[k] for k in ('D_TT', 'D_UT', 'D_TU', 'D_UU')], 1)
+    e = np.stack([tab[k] for k in ('e_UT', 'e_TU', 'e_UU')], 1)
+    P = D.shape[0]
+    rng = np.random.default_rng(0)
+    per = []
+    for p in rng.choice(P, 25, replace=False).tolist():
+        rows = np.zeros(P, bool)
+        rows[p] = True
+        L = G.class_map(tab, cal, rows=rows).L
+        S0 = _sums_of(G.fill_classes(D[[p]], e[[p]], 'calibrated', cal))
+        for k in range(4):
+            Dh = D[[p]].copy()
+            Dh[0, k] += 1e-3
+            dS = (_sums_of(G.fill_classes(Dh, e[[p]], 'calibrated', cal)) - S0) / 1e-3
+            assert np.allclose(dS[0], L[k], rtol=1e-8, atol=1e-10), (p, k, dS, L[k])
+        per.append(L)
+    # the mean over pairs
+    rows = np.zeros(P, bool)
+    sel = rng.choice(P, 200, replace=False)
+    rows[sel] = True
+    Ls = np.array([G.class_map(tab, cal, rows=np.isin(np.arange(P), [q])).L for q in sel])
+    cm = G.class_map(tab, cal, rows=rows)
+    assert np.allclose(cm.L, Ls.mean(0)) and cm.columns == list(rdr_ibd.CLASS_COLUMNS)
+    assert cm.n_rows.tolist() == [200]
+    # default rows: pairs in different windows (all here) with a focal member
+    foc = c >= 0.5
+    cf = G.class_map(tab, cal, focal=foc)
+    assert cf.n_rows[0] == int((foc[tab['i']] | foc[tab['x']]).sum())
+    # bands: one map per band, stacked in banded_table's column order
+    band = G.coverage_bands(tab, c, cuts=(0.9,))
+    assert np.array_equal(band, (np.maximum(c[tab['i']], c[tab['x']]) >= 0.9).astype(int))
+    cb = G.class_map(tab, cal, band=band)
+    btab, bcols = G.banded_table(tab, band)
+    assert cb.columns == bcols and cb.L.shape == (8, 3)
+    for k in range(2):
+        assert np.allclose(cb.L[4 * k:4 * k + 4], G.class_map(tab, cal, rows=band == k).L)
+        assert np.allclose(btab['D_UT_b%d' % k], np.where(band == k, tab['D_UT'], 0.0))
+    assert np.allclose(sum(btab['D_TT_b%d' % k] for k in range(2)), tab['D_TT'])
+    # w = 0: the identity map (the mean fill)
+    z = G.FillCalibration(mu=cal.mu, tau2=0.0, sigma2=cal.sigma2, slope=0, w_full=0, w_one=0, w_none=0)
+    assert np.allclose(G.class_map(tab, z).L, rdr_ibd.IDENTITY_CALIBRATION)
+    # delete-one-block maps on the calibration's blocks (hash blocks of the family labels)
+    cl = G.class_map(tab, cal, band=band, groups=ps.family, n_blocks=20)
+    assert cl.loo.shape == (20, 8, 3)
+    from falconer.relreg import assign_blocks
+    blk = assign_blocks(ps.family, n_blocks=20, method='hash')
+    q = 0
+    b = int(cal.loo_blocks[q])
+    cb_ = G.FillCalibration(mu=cal.loo[q, 0], tau2=cal.loo[q, 1], sigma2=cal.loo[q, 2], slope=0,
+                            w_full=0, w_one=0, w_none=0)
+    keep = (blk[tab['i']] != b) & (blk[tab['x']] != b)
+    assert np.allclose(cl.loo[b], G.class_map(tab, cb_, rows=keep, band=band).L)
+    for b in set(range(20)) - set(cal.loo_blocks.tolist()):
+        assert np.allclose(cl.loo[b], cl.L)
+    # the map and its delete-one values feed the class regression
+    y = rng.normal(size=ps.n)
+    res = rdr_ibd.fit_classes(btab, y, coverage=c, sibship=ps.sibship, family=ps.family,
+                              columns=cl.columns, calibration=cl.L, calibration_loo=cl.loo,
+                              n_blocks=20, diag={k: (2.0 if k.startswith(('D_TT', 'D_UU')) else 0.0)
+                                                 for k in cl.columns})
+    assert np.all(np.isfinite(res.v)) and np.all(res.v_se > 0) and res.overid_df == 5
+
+
 def test_fill_rules_on_fully_covered_pairs_change_nothing():
     D = np.array([[0.1, 0.02, 0.03, 0.01]])
     e = np.ones((1, 3))

@@ -211,6 +211,8 @@ class _LazyKeys:
 
     def __set__(self, obj, val):
         obj.__dict__['_keys'] = None if val is self else val
+        if val is not self:
+            obj.__dict__.pop('_cfg_table', None)
 
 
 @dataclass
@@ -929,6 +931,16 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
                 uexp_tail=ps['uexp_tail'], beam_k=ps['beam_k'],
                 lump_samples=ps['lump_samples'], lump_enum=ps['lump_enum'],
             )
+        else:
+            from dataclasses import replace
+            exact_co = ChainOptions()
+            is_fast = str(p_name).strip().lower() in ('fast', 'phase2')
+            upd = {}
+            for k in ('uexp_tail', 'beam_k', 'lump_samples', 'lump_enum'):
+                if is_fast and getattr(opts_in, k) == getattr(exact_co, k):
+                    upd[k] = ps[k]
+            if upd:
+                kw['opts'] = replace(opts_in, **upd)
         if 'tol_cm' not in kw and 'merge_tol_cm' not in kw:
             soft_on = kw['opts'].soft is not None
             kw['tol_cm'] = 0.0 if soft_on else ps['merge_tol_cm']

@@ -77,7 +77,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import scipy.sparse as sps
 
-from ._readout import parse_config, site_lookup
+from ._readout import ConfigStruct, parse_config, site_lookup
 
 __all__ = ['ROLES', 'MatePair', 'CarrierMap', 'WindowKinship', 'CarrierIndex', 'read_ibd',
            'read_carriers', 'window_kinship', 'couple_pairs', 'pair_targets']
@@ -151,7 +151,7 @@ class _Key:
     __slots__ = ('cs', 'n', 'members', 'subs', 'ent', 'unl')
 
     def __init__(self, key, pairs, roles, entities):
-        cs = parse_config(key)
+        cs = key if isinstance(key, ConfigStruct) else parse_config(key)
         self.cs = cs
         self.n = cs.n
         members = [[] for _ in range(cs.n)]
@@ -263,10 +263,25 @@ class _Reader:
                 for k in range(4):
                     roles.append((pi, j, k // 2, k % 2 == 0))
         self.roles = roles
-        cs0 = parse_config(ct.keys[0]) if ct.keys else None
-        obs = sorted(cs0.obs) if cs0 else []
-        tgs = sorted(cs0.targets) if cs0 else []
-        self.kinds = {} if cs0 is None else {p: cs0.obs[p][0] for p in obs}
+        tbl = getattr(ct, '_cfg_table', None)
+        self._tbl = tbl
+        nk = tbl.n_cfg if tbl is not None else len(ct.keys)
+        self.nk = nk
+        if tbl is not None:
+            if nk > 0:
+                kmap = ('u', 'l', 's')
+                obs_raw = [(pid, kmap[int(kd)])
+                           for pid, kd in zip(tbl.obs_ids, tbl.obs_kind[0].tolist()) if kd >= 0]
+                obs = sorted(pid for pid, _ in obs_raw)
+                self.kinds = dict(obs_raw)
+                tgs = sorted(pid for pid, a in zip(tbl.tgt_ids, tbl.tgt_a[0].tolist()) if a >= 0)
+            else:
+                obs, tgs, self.kinds = [], [], {}
+        else:
+            cs0 = parse_config(ct.keys[0]) if ct.keys else None
+            obs = sorted(cs0.obs) if cs0 else []
+            tgs = sorted(cs0.targets) if cs0 else []
+            self.kinds = {} if cs0 is None else {p: cs0.obs[p][0] for p in obs}
         self.entities = [str(e) for e in entities] if entities is not None else obs + tgs
         uncalled = set(ct.uncalled or [])
         self.uncalled = uncalled
@@ -292,10 +307,10 @@ class _Reader:
         self.s1 = np.r_[self.s0[1:], pos.size] - 1
         self.ival = np.cumsum(first) - 1                  # (K,) interval number of each site
         unl_callers = any(self.kinds[p] == 'u' for p in self.callers)
-        self.fast = bool(fast) and not unl_callers and not any(
-            isinstance(k, (frozenset, set)) for k in ct.keys)
+        self.fast = bool(fast) and not unl_callers and (
+            tbl is not None or not any(isinstance(k, (frozenset, set)) for k in ct.keys))
         self._keyobj = {}
-        self.slow = np.ones(len(ct.keys), bool)
+        self.slow = np.ones(nk, bool)
         if self.fast:
             self._encode(obs, tgs)
         self._cons = self._constraints() if (segments is not None and unl_callers) else None
@@ -305,12 +320,12 @@ class _Reader:
         """The per-configuration parse of configuration i (`_Key`), made on first use."""
         k = self._keyobj.get(i)
         if k is None:
-            k = self._keyobj[i] = _Key(self.ct.keys[i], self.pairs, self.roles, self.entities)
+            src = self._tbl.struct_at(i) if self._tbl is not None else self.ct.keys[i]
+            k = self._keyobj[i] = _Key(src, self.pairs, self.roles, self.entities)
         return k
 
     # ---- the vectorized encoding ------------------------------------------------------------
     def _encode(self, obs, tgs):
-        keys = self.ct.keys
         slots, base = [], {}
         for pid in obs:
             base[pid] = len(slots)
@@ -319,25 +334,48 @@ class _Reader:
             base[pid] = len(slots)
             slots += [(pid, 't', 0), (pid, 't', 1)]
         S = len(slots)
-        nk = len(keys)
-        C = np.empty((nk, S), np.int64)
-        n = np.empty(nk, np.int64)
-        for i, key in enumerate(keys):
-            r = [-1] * S
-            for q, cls in enumerate(key):
-                for kind, pid, lab in cls:
-                    b = base[pid]
-                    if lab == 0 or lab == 1:
-                        s = b + lab
-                    elif lab == 2 or lab == 3:
-                        s = b + lab - 2
-                    else:
-                        s = b if r[b] < 0 else b + 1
-                    r[s] = q
-            if -1 in r:
-                raise ValueError('configuration %d does not name every allele of the window' % i)
-            C[i] = r
-            n[i] = len(key)
+        tbl = self._tbl
+        if tbl is not None:
+            nk = tbl.n_cfg
+            C = np.empty((nk, S), np.int64)
+            if nk:
+                opos = {pid: j for j, pid in enumerate(tbl.obs_ids)}
+                tpos = {pid: t for t, pid in enumerate(tbl.tgt_ids)}
+                if obs:
+                    oidx = np.array([opos[pid] for pid in obs], np.int64)
+                    if np.any(tbl.obs_kind[:, oidx] < 0):
+                        raise ValueError('configuration does not name every allele of the window')
+                    C[:, :2 * len(obs):2] = tbl.obs_a[:, oidx]
+                    C[:, 1:2 * len(obs):2] = tbl.obs_b[:, oidx]
+                if tgs:
+                    tidx = np.array([tpos[pid] for pid in tgs], np.int64)
+                    if np.any(tbl.tgt_a[:, tidx] < 0):
+                        raise ValueError('configuration does not name every allele of the window')
+                    o0 = 2 * len(obs)
+                    C[:, o0::2] = tbl.tgt_a[:, tidx]
+                    C[:, o0 + 1::2] = tbl.tgt_b[:, tidx]
+            n = tbl.n_cls.astype(np.int64, copy=False)
+        else:
+            keys = self.ct.keys
+            nk = len(keys)
+            C = np.empty((nk, S), np.int64)
+            n = np.empty(nk, np.int64)
+            for i, key in enumerate(keys):
+                r = [-1] * S
+                for q, cls in enumerate(key):
+                    for kind, pid, lab in cls:
+                        b = base[pid]
+                        if lab == 0 or lab == 1:
+                            s = b + lab
+                        elif lab == 2 or lab == 3:
+                            s = b + lab - 2
+                        else:
+                            s = b if r[b] < 0 else b + 1
+                        r[s] = q
+                if -1 in r:
+                    raise ValueError('configuration %d does not name every allele of the window' % i)
+                C[i] = r
+                n[i] = len(key)
         self.slots, self.base, self.C, self.n = slots, base, C, n
         # roles: the classes of each proband's four parental alleles, where one order fits
         R = len(self.roles)
@@ -405,6 +443,24 @@ class _Reader:
         """(K, n_keys) sparse: each site's configuration weights, normalized."""
         ct = self.ct
         K = self.pos.size
+        nk = self.nk
+        sptr = getattr(ct, '_site_ptr', None)
+        if sptr is not None and self._tbl is not None and sptr.size == K + 1:
+            scid = np.asarray(ct._site_cid, np.int64)
+            sw = np.asarray(ct._site_w, float)
+            if sw.size == 0:
+                return sps.csr_matrix((K, nk))
+            counts = np.diff(sptr)
+            nz = counts > 0
+            tots = np.zeros(K, float)
+            if nz.any():
+                tots[nz] = np.add.reduceat(sw, sptr[:-1][nz])
+            row_tot = np.repeat(tots, counts)
+            ok = row_tot > 0
+            if ok.all():
+                return sps.csr_matrix((sw / row_tot, scid, sptr.astype(np.int64)), shape=(K, nk))
+            rows = np.repeat(np.arange(K, dtype=np.int64), counts)[ok]
+            return sps.csr_matrix((sw[ok] / row_tot[ok], scid[ok]), shape=(K, nk))
         rows, cols, vals = [], [], []
         for k in range(K):
             ix, w = ct.configs[k]
@@ -416,10 +472,10 @@ class _Reader:
             cols.append(np.asarray(ix, np.int64))
             vals.append(w / tot)
         if not rows:
-            return sps.csr_matrix((K, len(ct.keys)))
+            return sps.csr_matrix((K, nk))
         return sps.csr_matrix((np.concatenate(vals), (np.concatenate(rows),
                                                       np.concatenate(cols))),
-                              shape=(K, len(ct.keys)))
+                              shape=(K, nk))
 
     # ---- segments inside the window, per interval (unlabeled people) ----------------------
     def _constraints(self):
@@ -502,7 +558,7 @@ class _Reader:
         both_p, both_r, both_w = [], [], []
         if self._cons is None:
             W = self.W
-            nplans = len(ct.keys)
+            nplans = self.nk
             fast = np.flatnonzero(~self.slow) if self.fast else np.zeros(0, np.int64)
             if fast.size:
                 car = self._carrier_slots()[fast]
@@ -526,7 +582,7 @@ class _Reader:
                 both_p.append(fast[kb])
                 both_r.append(rb)
                 both_w.append(np.ones(kb.size))
-            slow = np.flatnonzero(self.slow) if self.fast else np.arange(len(ct.keys))
+            slow = np.flatnonzero(self.slow) if self.fast else np.arange(self.nk)
             plans = [(int(i), self._plan(int(i), _resolve(self.key(int(i)), ())))
                      for i in slow.tolist()]
         else:
@@ -627,10 +683,10 @@ class _Reader:
             col_role=np.array([t[0] for t in cl], np.int64),
             col_carrier=np.array([cidx[(t[1], t[2])] for t in cl], np.int64),
             q=Q, uncovered=unc, unresolved=unres, uncovered_both=both,
-            diagnostics=dict(configs=len(ct.keys), plans=npl, chain=ct.chain, degree=ct.degree,
+            diagnostics=dict(configs=self.nk, plans=npl, chain=ct.chain, degree=ct.degree,
                              vectorized=bool(self.fast),
                              per_configuration=int(self.slow.sum()) if self.fast else
-                             len(ct.keys),
+                             self.nk,
                              uncalled=sorted(self.uncalled), side_coded=sorted(self.side),
                              segments=self.segments is not None))
 
@@ -1086,15 +1142,22 @@ def couple_pairs(fam, couple, ct, ids=None, *, extra=True, window=None, nodes=No
         lb = getattr(fam, 'labels', None)
         ids = np.asarray(lb).astype(str) if lb is not None else \
             np.arange(fam.n_nodes).astype(str)
-    cs = parse_config(ct.keys[0])
-    members = set(cs.obs) | set(cs.targets)
+    tbl = getattr(ct, '_cfg_table', None)
+    if tbl is not None and tbl.n_cfg > 0:
+        obs_set = {pid for pid, kd in zip(tbl.obs_ids, tbl.obs_kind[0].tolist()) if kd >= 0}
+        tgt_set = {pid for pid, a in zip(tbl.tgt_ids, tbl.tgt_a[0].tolist()) if a >= 0}
+    else:
+        cs = parse_config(ct.keys[0])
+        obs_set = set(cs.obs)
+        tgt_set = set(cs.targets)
+    members = obs_set | tgt_set
     cp = fam.couples()
     gen = np.asarray(fam.genotyped, bool)
 
     def pair(c, strict):
         M, F = int(cp.mother[c]), int(cp.father[c])
         kids = cp.children_of(c)
-        pr = tuple(str(ids[v]) for v in kids[gen[kids]].tolist() if str(ids[v]) in cs.obs)
+        pr = tuple(str(ids[v]) for v in kids[gen[kids]].tolist() if str(ids[v]) in obs_set)
         if not pr:
             return None
         par = []
@@ -1120,7 +1183,7 @@ def couple_pairs(fam, couple, ct, ids=None, *, extra=True, window=None, nodes=No
         # the members' genotyped nodes, in couple order, are every candidate
         if nodes is None:
             nodes = node_index(ids)
-        ob = np.array([v for pid in cs.obs for v in ([nodes[pid]] if pid in nodes else [])],
+        ob = np.array([v for pid in obs_set for v in ([nodes[pid]] if pid in nodes else [])],
                       np.int64)
         cand = np.unique(cp.of_node[ob[gen[ob]]]) if ob.size else np.zeros(0, np.int64)
         for c in cand[(cand >= 0) & (cand != int(couple))].tolist():

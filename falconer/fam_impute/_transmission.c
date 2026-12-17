@@ -42,6 +42,7 @@
 #endif
 
 typedef int32_t i32;
+typedef uint32_t u32;
 typedef int64_t i64;
 typedef uint64_t u64;
 
@@ -1172,14 +1173,17 @@ void tm_splan_set_min_steps(splan_t *sp, i64 v) { sp->min_steps = v; }
 /* ---------------------------------------------------------------------------------------- */
 /* K4b class ids: falconer `_Classes.ids` whole (rows, np.unique per chunk, keys, the table)  */
 
+typedef struct { i32 e; u32 hi; } cslot_t;
+typedef struct { u64 hash; i64 koff; i32 klen; } cent_t;
+
 typedef struct {
     int S, nparts, nkb, m;
     i32 *slot_codes;             /* S */
     i32 *kb;
     /* key -> id */
-    i64 tcap, nent;
-    i64 *slot;
-    u64 *ehash; i64 *koff; i32 *klen;
+    i64 tcap, nent, ecap;
+    cslot_t *slot;
+    cent_t *ent;
     uint8_t *karena; i64 kn, kcap;
 } ctab_t;
 
@@ -1189,13 +1193,14 @@ ctab_t *tm_ctab_new(const plan_t *p, const i32 *slot_codes, const i32 *kb, i64 n
     t->m = t->nparts * t->S + t->nkb;
     t->slot_codes = (i32 *)xmalloc(sizeof(i32) * (t->S + 1)); memcpy(t->slot_codes, slot_codes, sizeof(i32) * t->S);
     t->kb = (i32 *)xmalloc(sizeof(i32) * (nkb + 1)); if (nkb) memcpy(t->kb, kb, sizeof(i32) * nkb);
-    t->tcap = 1024; t->slot = (i64 *)xmalloc(sizeof(i64) * t->tcap); memset(t->slot, -1, sizeof(i64) * t->tcap);
+    t->tcap = 1024; t->slot = (cslot_t *)xmalloc(sizeof(cslot_t) * t->tcap);
+    for (i64 i = 0; i < t->tcap; i++) { t->slot[i].e = -1; t->slot[i].hi = 0; }
     return t;
 }
 
 void tm_ctab_free(ctab_t *t) {
     if (!t) return;
-    free(t->slot_codes); free(t->kb); free(t->slot); free(t->ehash); free(t->koff); free(t->klen); free(t->karena);
+    free(t->slot_codes); free(t->kb); free(t->slot); free(t->ent); free(t->karena);
     free(t);
 }
 
@@ -1204,30 +1209,38 @@ i64 tm_ctab_size(const ctab_t *t) { return t->nent; }
 /* id of key (created when absent: *created) */
 static i64 ctab_get(ctab_t *t, const uint8_t *key, i32 len, int *created) {
     u64 hh = hbytes(key, len);
+    u32 hi = (u32)(hh >> 32);
     i64 mask = t->tcap - 1, q = (i64)(hh & (u64)mask);
     for (;;) {
-        i64 e = t->slot[q];
+        i32 e = t->slot[q].e;
         if (e < 0) break;
-        if (t->ehash[e] == hh && t->klen[e] == len && !memcmp(t->karena + t->koff[e], key, len)) { *created = 0; return e; }
+        if (t->slot[q].hi == hi) {
+            const cent_t *en = &t->ent[e];
+            if (en->hash == hh && en->klen == len && !memcmp(t->karena + en->koff, key, len)) {
+                *created = 0; return (i64)e;
+            }
+        }
         q = (q + 1) & mask;
     }
-    if ((t->nent & (t->nent - 1)) == 0) {          /* grow the entry arrays at powers of 2 */
-        i64 c = t->nent ? 2 * t->nent : 1;
-        t->ehash = (u64 *)realloc(t->ehash, sizeof(u64) * c); t->koff = (i64 *)realloc(t->koff, sizeof(i64) * c);
-        t->klen = (i32 *)realloc(t->klen, sizeof(i32) * c);
+    if (t->nent == t->ecap) {
+        t->ecap = t->ecap ? 2 * t->ecap : 1024;
+        t->ent = (cent_t *)realloc(t->ent, sizeof(cent_t) * (size_t)t->ecap);
     }
     if (t->kn + len > t->kcap) { t->kcap = 2 * (t->kn + len) + 4096; t->karena = (uint8_t *)realloc(t->karena, t->kcap); }
     i64 e = t->nent++;
-    t->ehash[e] = hh; t->koff[e] = t->kn; t->klen[e] = len;
+    t->ent[e].hash = hh; t->ent[e].koff = t->kn; t->ent[e].klen = len;
     memcpy(t->karena + t->kn, key, len); t->kn += len;
-    t->slot[q] = e;
+    t->slot[q].e = (i32)e; t->slot[q].hi = hi;
     if (2 * t->nent > t->tcap) {
         t->tcap <<= 1; free(t->slot);
-        t->slot = (i64 *)xmalloc(sizeof(i64) * t->tcap); memset(t->slot, -1, sizeof(i64) * t->tcap);
+        t->slot = (cslot_t *)xmalloc(sizeof(cslot_t) * t->tcap);
+        for (i64 i = 0; i < t->tcap; i++) { t->slot[i].e = -1; t->slot[i].hi = 0; }
+        i64 nm = t->tcap - 1;
         for (i64 x = 0; x < t->nent; x++) {
-            i64 r = (i64)(t->ehash[x] & (u64)(t->tcap - 1));
-            while (t->slot[r] >= 0) r = (r + 1) & (t->tcap - 1);
-            t->slot[r] = x;
+            u64 hx = t->ent[x].hash;
+            i64 r = (i64)(hx & (u64)nm);
+            while (t->slot[r].e >= 0) r = (r + 1) & nm;
+            t->slot[r].e = (i32)x; t->slot[r].hi = (u32)(hx >> 32);
         }
     }
     *created = 1;
@@ -3438,4 +3451,1854 @@ void tm_extract_configs_fetch(const cfg_ext_t *E, i64 K, i32 *cfg_ncls, int16_t 
         memcpy(site_cid, E->site_cid, sizeof(i64) * (size_t)E->total_kept);
         memcpy(site_w, E->site_w, sizeof(double) * (size_t)E->total_kept);
     }
+}
+
+/* ---------------------------------------------------------------------------------------- */
+/* K15 exact C port of `LumpedRunner` (`_lumped.py`, mode='config', no links, no WINDOW /   */
+/* MASKED transitions): class table, lazy pair codes, joint-view enumeration, neighbor      */
+/* profiling, FSP hidden moves with asymmetric uniformization (_UnifT), jumps, restarts,    */
+/* and rooted forward-backward matching Python `LumpedRunner` to ~1e-12.                    */
+
+enum { CH_LIMIT_START = 8 };
+enum { LOP_ID = 0, LOP_UNIFT = 1, LOP_COO = 2, LOP_RESTART = 3 };
+
+typedef void (*lump_sample_cb_t)(i64 n, i64 W, i64 *out_idx);
+
+typedef struct {
+    i64 n_tr;
+    double *stay;             /* Ef */
+    i64 *dc;                  /* n_tr, sorted by dc then de */
+    i32 *de;                  /* n_tr */
+    double *df;               /* n_tr */
+    double *bitmean;          /* B */
+} lprof_t;
+
+static void lprof_free(lprof_t *pr) {
+    if (!pr) return;
+    free(pr->stay); free(pr->dc); free(pr->de); free(pr->df); free(pr->bitmean);
+    free(pr);
+}
+
+typedef struct {
+    int kind;
+    i64 ns, nd;
+    /* LOP_UNIFT */
+    i64 n;
+    i64 *ptrA, *idxA, *ptrAT, *idxAT, *kept;
+    double *datA, *datAT, *L;
+    /* LOP_COO */
+    i64 ne;
+    i64 *er, *ec;
+    double *ed;
+    /* LOP_RESTART */
+    double *pi;
+} lump_op_t;
+
+static void lump_op_free(lump_op_t *op) {
+    if (!op) return;
+    if (op->kind == LOP_UNIFT) {
+        free(op->ptrA); free(op->idxA); free(op->datA);
+        free(op->ptrAT); free(op->idxAT); free(op->datAT);
+        free(op->L); free(op->kept);
+    } else if (op->kind == LOP_COO) {
+        free(op->er); free(op->ec); free(op->ed);
+    } else if (op->kind == LOP_RESTART) {
+        free(op->pi);
+    }
+    memset(op, 0, sizeof(*op));
+}
+
+static void lump_op_fwd(const lump_op_t *op, const double *v, double *out, uexp_ws_t *uws,
+                        double uexp_tail) {
+    if (op->kind == LOP_ID) {
+        if (op->nd) memcpy(out, v, sizeof(double) * (size_t)op->nd);
+    } else if (op->kind == LOP_UNIFT) {
+        uexp_io_ws(op->n, op->ptrAT, op->idxAT, op->datAT, op->L,
+                   op->ns, NULL, v, op->nd, op->kept, out, uws, uexp_tail);
+        for (i64 i = 0; i < op->nd; i++) if (out[i] < 0.0) out[i] = 0.0;
+    } else if (op->kind == LOP_COO) {
+        memset(out, 0, sizeof(double) * (size_t)op->nd);
+        for (i64 i = 0; i < op->ne; i++) out[op->ec[i]] += op->ed[i] * v[op->er[i]];
+        for (i64 i = 0; i < op->nd; i++) if (out[i] < 0.0) out[i] = 0.0;
+    } else {
+        double s = 0.0;
+        for (i64 i = 0; i < op->ns; i++) s += v[i];
+        for (i64 i = 0; i < op->nd; i++) out[i] = s * op->pi[i];
+    }
+}
+
+static void lump_op_back(const lump_op_t *op, const double *v, double *out, uexp_ws_t *uws,
+                         double uexp_tail) {
+    if (op->kind == LOP_ID) {
+        if (op->ns) memcpy(out, v, sizeof(double) * (size_t)op->ns);
+    } else if (op->kind == LOP_UNIFT) {
+        uexp_io_ws(op->n, op->ptrA, op->idxA, op->datA, op->L,
+                   op->nd, op->kept, v, op->ns, NULL, out, uws, uexp_tail);
+    } else if (op->kind == LOP_COO) {
+        memset(out, 0, sizeof(double) * (size_t)op->ns);
+        for (i64 i = 0; i < op->ne; i++) out[op->er[i]] += op->ed[i] * v[op->ec[i]];
+    } else {
+        double s = 0.0;
+        for (i64 i = 0; i < op->nd; i++) s += op->pi[i] * v[i];
+        for (i64 i = 0; i < op->ns; i++) out[i] = s;
+    }
+}
+
+static void lump_op_restrict(lump_op_t *op, const i64 *keep, i64 nk) {
+    if (op->kind == LOP_ID) {
+        op->kind = LOP_COO;
+        op->ne = nk;
+        op->er = (i64 *)xmalloc(sizeof(i64) * (size_t)(nk + 1));
+        op->ec = (i64 *)xmalloc(sizeof(i64) * (size_t)(nk + 1));
+        op->ed = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+        for (i64 i = 0; i < nk; i++) { op->er[i] = keep[i]; op->ec[i] = i; op->ed[i] = 1.0; }
+        op->nd = nk;
+    } else if (op->kind == LOP_UNIFT) {
+        i64 *nk_arr = (i64 *)xmalloc(sizeof(i64) * (size_t)(nk + 1));
+        if (op->kept) {
+            for (i64 i = 0; i < nk; i++) nk_arr[i] = op->kept[keep[i]];
+            free(op->kept);
+        } else {
+            for (i64 i = 0; i < nk; i++) nk_arr[i] = keep[i];
+        }
+        op->kept = nk_arr;
+        op->nd = nk;
+    } else if (op->kind == LOP_COO) {
+        i64 *newi = (i64 *)xmalloc(sizeof(i64) * (size_t)(op->nd + 1));
+        for (i64 i = 0; i < op->nd; i++) newi[i] = -1;
+        for (i64 i = 0; i < nk; i++) newi[keep[i]] = i;
+        i64 ne = 0;
+        for (i64 i = 0; i < op->ne; i++) {
+            i64 nc = newi[op->ec[i]];
+            if (nc < 0) continue;
+            op->er[ne] = op->er[i];
+            op->ec[ne] = nc;
+            op->ed[ne] = op->ed[i];
+            ne++;
+        }
+        op->ne = ne;
+        op->nd = nk;
+        free(newi);
+    } else {
+        double *npi = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+        for (i64 i = 0; i < nk; i++) npi[i] = op->pi[keep[i]];
+        free(op->pi);
+        op->pi = npi;
+        op->nd = nk;
+    }
+}
+
+typedef struct {
+    int status;
+    int W, B;
+    i64 K, j0, n_root;
+    i64 steps, max_live, restarts, total_states;
+    i64 n_classes, n_profiled, n_sampled, max_enum, c_steps, n_balance, n_guess;
+    int root_truncated;
+    double log_z, ls_sum, discarded, fsp_lost;
+    i64 err_int0, err_int1;
+    double err_d0, err_d1;
+    i64 *n_live;              /* K */
+    u64 **live;               /* K arrays of n_live[k] * W */
+    double **post;            /* K arrays of n_live[k] */
+    double **bitmean;         /* K arrays of n_live[k] * B */
+    double *msgL0, *msgR0;    /* n_root each */
+    i64 n_rpos, cap_rpos;
+    double *rpos;             /* 2 * n_rpos */
+    i64 n_tried, cap_tried;
+    i64 *tried;               /* 3 * n_tried: (j, size, stopped_code: 0=None,1='cap',2='steps',3='cap_cl') */
+} lump_res_t;
+
+void tm_lumped_free(lump_res_t *R) {
+    if (!R) return;
+    if (R->live) { for (i64 k = 0; k < R->K; k++) free(R->live[k]); free(R->live); }
+    if (R->post) { for (i64 k = 0; k < R->K; k++) free(R->post[k]); free(R->post); }
+    if (R->bitmean) { for (i64 k = 0; k < R->K; k++) free(R->bitmean[k]); free(R->bitmean); }
+    free(R->n_live); free(R->msgL0); free(R->msgR0); free(R->rpos); free(R->tried);
+    free(R);
+}
+
+static void lres_add_rpos(lump_res_t *R, double lo, double hi) {
+    if (R->n_rpos == R->cap_rpos) {
+        R->cap_rpos = R->cap_rpos ? 2 * R->cap_rpos : 8;
+        R->rpos = (double *)realloc(R->rpos, sizeof(double) * (size_t)(2 * R->cap_rpos));
+    }
+    R->rpos[2 * R->n_rpos] = lo;
+    R->rpos[2 * R->n_rpos + 1] = hi;
+    R->n_rpos++;
+}
+
+static void lres_add_tried(lump_res_t *R, i64 j, i64 sz, i64 stop_code) {
+    if (R->n_tried == R->cap_tried) {
+        R->cap_tried = R->cap_tried ? 2 * R->cap_tried : 16;
+        R->tried = (i64 *)realloc(R->tried, sizeof(i64) * (size_t)(3 * R->cap_tried));
+    }
+    R->tried[3 * R->n_tried] = j;
+    R->tried[3 * R->n_tried + 1] = sz;
+    R->tried[3 * R->n_tried + 2] = stop_code;
+    R->n_tried++;
+}
+
+/* Reusable enum workspace for joint-view class enumeration */
+typedef struct {
+    i32 *al, *ids;
+    int8_t *exp, *si;
+    canon_t cw;
+    i32 *fc, *fl;
+    u64 *states;
+    i32 *nxt;
+    u64 *out_x;
+    i64 out_cap;
+    /* precomputed choices template (keybits masked out, OR'd from seed per call) */
+    i32 *chp;
+    u64 *ch, *oc;
+    i64 noc;
+    u64 base_start[MAXW];
+    u64 *kb_v;                /* n * W: keybits in unit_bits[v] */
+    u64 kb_ori[MAXW];         /* keybits in orient_bits */
+    /* precomputed per-node pair checks: (jb, pair_idx, kind, second) */
+    i32 *chk_start, *chk_len, *chk;
+} lenum_ws_t;
+
+static void lenum_ws_init(lenum_ws_t *ew, const plan_t *pj, const u64 *base_fm, const u64 *base_fv,
+                          const i32 *keybits, i64 n_keybits) {
+    int n = pj->n, no = pj->no, W = pj->W;
+    memset(ew, 0, sizeof(*ew));
+    ew->al = (i32 *)xcalloc((size_t)(2 * n + 1), sizeof(i32));
+    ew->ids = (i32 *)xcalloc((size_t)(2 * no + 1), sizeof(i32));
+    ew->exp = (int8_t *)xmalloc((size_t)(pj->P + 1));
+    ew->si = (int8_t *)xmalloc((size_t)(no + 1));
+    ew->cw.gid = (i32 *)xmalloc(sizeof(i32) * (size_t)(pj->NF + 1));
+    for (int q = 0; q <= pj->NF; q++) ew->cw.gid[q] = -1;
+    ew->cw.gcodes = (i32 *)xmalloc(sizeof(i32) * (size_t)(2 * no + 1) * (size_t)(2 * no + 1));
+    ew->cw.glen = (i32 *)xmalloc(sizeof(i32) * (size_t)(2 * no + 1));
+    ew->cw.gord = (i32 *)xmalloc(sizeof(i32) * (size_t)(2 * no + 1));
+    ew->cw.used = (i32 *)xmalloc(sizeof(i32) * (size_t)(2 * no + 1));
+    ew->cw.nused = 0;
+    ew->fc = (i32 *)xmalloc(sizeof(i32) * (size_t)(2 * no + 2));
+    ew->fl = (i32 *)xmalloc(sizeof(i32) * (size_t)(2 * no + 2));
+    ew->states = (u64 *)xmalloc(sizeof(u64) * (size_t)(n + 1) * (size_t)W);
+    ew->nxt = (i32 *)xcalloc((size_t)(n + 1), sizeof(i32));
+    ew->out_cap = 256;
+    ew->out_x = (u64 *)xmalloc(sizeof(u64) * (size_t)ew->out_cap * (size_t)W);
+    /* precompute choices with all keybits fixed to 0 */
+    u64 fm[MAXW], fv[MAXW], kbm[MAXW];
+    memcpy(fm, base_fm, sizeof(u64) * (size_t)W);
+    memcpy(fv, base_fv, sizeof(u64) * (size_t)W);
+    memset(kbm, 0, sizeof(kbm));
+    for (i64 q = 0; q < n_keybits; q++) {
+        int b = keybits[q];
+        kbm[b >> 6] |= 1ULL << (b & 63);
+        fm[b >> 6] |= 1ULL << (b & 63);
+        fv[b >> 6] &= ~(1ULL << (b & 63));
+    }
+    choices_build(pj, fm, fv, &ew->chp, &ew->ch, &ew->noc, &ew->oc, ew->base_start);
+    ew->kb_v = (u64 *)xcalloc((size_t)(n * W + 1), sizeof(u64));
+    for (int v = 0; v < n; v++) {
+        for (int k = pj->f[F_UNIT_PTR][v]; k < pj->f[F_UNIT_PTR][v + 1]; k++) {
+            int b = pj->f[F_UNIT_BITS][k];
+            if ((kbm[b >> 6] >> (b & 63)) & 1ULL) ew->kb_v[(size_t)v * (size_t)W + (b >> 6)] |= 1ULL << (b & 63);
+        }
+    }
+    memset(ew->kb_ori, 0, sizeof(ew->kb_ori));
+    for (int k = 0; k < pj->nori; k++) {
+        int b = pj->f[F_ORIENT_BITS][k];
+        if ((kbm[b >> 6] >> (b & 63)) & 1ULL) ew->kb_ori[b >> 6] |= 1ULL << (b & 63);
+    }
+    /* precompute per-node pair checks */
+    ew->chk_start = (i32 *)xcalloc((size_t)(n + 1), sizeof(i32));
+    ew->chk_len = (i32 *)xcalloc((size_t)(n + 1), sizeof(i32));
+    ew->chk = (i32 *)xmalloc(sizeof(i32) * 4 * ((size_t)no * (size_t)no + 1));
+    int at = 0;
+    for (int v = 0; v < n; v++) {
+        int j = pj->f[F_OBS_POS][v];
+        if (j < 0) continue;
+        int lv = pj->f[F_SBIT][v] != -2;
+        ew->chk_start[v] = at;
+        for (int q = 0; q < pj->blen[v]; q++) {
+            int jb = pj->bpos[pj->bstart[v] + q], lb = pj->blab[pj->bstart[v] + q];
+            int pidx, second, la, lb2;
+            if (jb < j) { pidx = pj->f[F_PAIR_OF][jb * no + j]; second = 1; la = lb; lb2 = lv; }
+            else { pidx = pj->f[F_PAIR_OF][j * no + jb]; second = 0; la = lv; lb2 = lb; }
+            int kind = (la && lb2) ? 0 : (la ? 1 : (lb2 ? 2 : 3));
+            i32 *r = ew->chk + 4 * at; r[0] = jb; r[1] = pidx; r[2] = kind; r[3] = second; at++;
+        }
+        ew->chk_len[v] = at - ew->chk_start[v];
+    }
+}
+
+static void lenum_ws_free(lenum_ws_t *ew) {
+    free(ew->al); free(ew->ids); free(ew->exp); free(ew->si);
+    free(ew->cw.gid); free(ew->cw.gcodes); free(ew->cw.glen); free(ew->cw.gord); free(ew->cw.used);
+    free(ew->fc); free(ew->fl); free(ew->states); free(ew->nxt); free(ew->out_x);
+    free(ew->chp); free(ew->ch); free(ew->oc); free(ew->kb_v);
+    free(ew->chk_start); free(ew->chk_len); free(ew->chk);
+}
+
+/* Reusable neighbor workspace for lump_profile (zero per-call mallocs in steady state) */
+typedef struct {
+    i32 *al, *nal, *ids, *nids, *alt, *first, *slot;
+    i64 *d_buf; i64 d_cap;
+    i64 *code_buf; i64 code_cap;
+    u64 *xs_buf; i64 xs_cap;
+    i64 *samp_idx; i64 samp_cap;
+    u64 *new_st; i64 new_st_cap;
+    /* reusable candidate dedup & row buffers */
+    i64 cand_cap, hcap, n_touched;
+    u64 *hst;
+    i64 *hslot, *htouched;
+    int16_t *hrows;
+    i64 *inv, *ord, *uid;
+    /* reusable ids_chunk buffers */
+    i64 ch_cap, ch_hcap;
+    int16_t *crows;
+    i64 *cid, *newi, *idx, *tmp, *gid, *ch_slot, *rep, *tmp2;
+    u64 *uhash;
+    i32 *pbuf, *pgl, *pgo, *pgs;
+    uint8_t *pkey;
+} lnb_ws_t;
+
+static void lnb_ws_init(lnb_ws_t *nw, const plan_t *p, const ctab_t *ctab) {
+    memset(nw, 0, sizeof(*nw));
+    int S = ctab->S;
+    nw->al = (i32 *)xmalloc(sizeof(i32) * (size_t)(2 * p->n + 1));
+    nw->nal = (i32 *)xmalloc(sizeof(i32) * (size_t)(2 * p->n + 1));
+    nw->ids = (i32 *)xmalloc(sizeof(i32) * (size_t)(2 * p->no + 1));
+    nw->nids = (i32 *)xmalloc(sizeof(i32) * (size_t)(2 * p->no + 1));
+    nw->alt = (i32 *)xmalloc(sizeof(i32) * (size_t)(2 * p->nt + 1));
+    nw->first = (i32 *)xmalloc(sizeof(i32) * (size_t)(p->NF + 1));
+    for (int q = 0; q <= p->NF; q++) nw->first[q] = -1;
+    nw->slot = (i32 *)xmalloc(sizeof(i32) * (size_t)(S + 1));
+    nw->pbuf = (i32 *)xmalloc(sizeof(i32) * (size_t)(S + 1));
+    nw->pgl = (i32 *)xmalloc(sizeof(i32) * (size_t)(S + 1));
+    nw->pgo = (i32 *)xmalloc(sizeof(i32) * (size_t)(S + 1));
+    nw->pgs = (i32 *)xmalloc(sizeof(i32) * (size_t)(S + 1));
+    nw->pkey = (uint8_t *)xmalloc((size_t)ctab->nparts * (4 + 8 * (size_t)S) + 2 * (size_t)ctab->nkb + 8);
+}
+
+static void lnb_ws_free(lnb_ws_t *nw) {
+    free(nw->al); free(nw->nal); free(nw->ids); free(nw->nids);
+    free(nw->alt); free(nw->first); free(nw->slot);
+    free(nw->d_buf); free(nw->code_buf); free(nw->xs_buf);
+    free(nw->samp_idx); free(nw->new_st);
+    free(nw->hst); free(nw->hslot); free(nw->htouched); free(nw->hrows);
+    free(nw->inv); free(nw->ord); free(nw->uid);
+    free(nw->crows); free(nw->cid); free(nw->newi); free(nw->idx); free(nw->tmp);
+    free(nw->gid); free(nw->ch_slot); free(nw->rep); free(nw->tmp2); free(nw->uhash);
+    free(nw->pbuf); free(nw->pgl); free(nw->pgo); free(nw->pgs); free(nw->pkey);
+}
+
+typedef struct {
+    const plan_t *p;
+    const plan_t *pj;
+    splan_t *splan;
+    u64 base_fm[MAXW], base_fv[MAXW];
+    const i32 *keybits;
+    i64 n_keybits;
+    const i64 *ev;
+    i64 Ef;
+    i64 K, J, n_maps;
+    const i32 *itv;
+    const double *pos;
+    const int8_t *codes;
+    const int8_t *tr_kind;
+    const double *tr_lo, *tr_hi;
+    const double *cum, *rates;
+    const i32 *ev_base, *ev_orient;
+    const uint8_t *ev_free;
+    const i32 *evid_ptr, *evid_b, *evid_o;
+    const double *evid_pr;
+    int n_const;
+    const i32 *const_bits;
+    const double *const_tab;
+    double log_prior, exp_log_prior;
+    i64 max_live, max_steps, start_steps, closure_cap, beam_k;
+    i64 lump_seed, lump_enum, lump_enum_steps, lump_samples, lump_max_steps, lump_root_cap;
+    double lump_fsp_tol, prune, tie_rtol, tie_atol, uexp_tail;
+    int fail_on_contra;
+    lump_sample_cb_t sample_cb;
+    /* deduplicated interval codes and cached cursors */
+    i64 n_ucodes;
+    i32 *j_to_u;              /* J -> 0..n_ucodes-1 */
+    const int8_t **u_codes;   /* n_ucodes */
+    i32 *u_cp_ptr;            /* n_ucodes + 1 */
+    i32 *u_cp_idx;            /* constrained pair indices (nonzero first) */
+    int8_t *u_cp_val;         /* expected code values */
+    cursor_t **u_cur;         /* n_ucodes cached cursors */
+    /* class store */
+    ctab_t *ctab;
+    i64 n_cls, cap_cls;
+    u64 *reps;                /* cap_cls * W */
+    lprof_t **prof;           /* cap_cls */
+    double *log_size;         /* cap_cls */
+    int8_t *size_kind;        /* cap_cls: 0=None,1=exact,2=balance,3=guess */
+    i32 *pc_idx;              /* cap_cls: -1 or index in pc_arena */
+    int8_t *pc_arena;         /* cap_pc * P */
+    i64 n_pc, cap_pc;
+    /* stamp arrays grown with cap_cls */
+    i32 *st_a, *pos_a;        /* for closure / hidden S */
+    i32 *st_b, *pos_b;        /* for hidden B / jump dst */
+    i32 stamp_a, stamp_b;
+    /* scratch & workspaces */
+    scratch_t pc_sc;
+    lenum_ws_t ews;
+    lnb_ws_t nws;
+    uexp_ws_t uws;
+    prune_ws_t pws;
+    double *lens_buf, *lev_buf;
+    i64 *act_buf;
+    /* results / counters */
+    lump_res_t *R;
+    i64 **live_cids;          /* K arrays of n_live[k] class ids */
+} lctx_t;
+
+static void lump_ensure_cls(lctx_t *C, i64 need) {
+    if (need <= C->cap_cls) return;
+    i64 old = C->cap_cls;
+    i64 nc = old ? old : 256;
+    while (nc < need) nc *= 2;
+    int W = C->p->W;
+    C->reps = (u64 *)realloc(C->reps, sizeof(u64) * (size_t)nc * (size_t)W);
+    C->prof = (lprof_t **)realloc(C->prof, sizeof(lprof_t *) * (size_t)nc);
+    C->log_size = (double *)realloc(C->log_size, sizeof(double) * (size_t)nc);
+    C->size_kind = (int8_t *)realloc(C->size_kind, (size_t)nc);
+    C->pc_idx = (i32 *)realloc(C->pc_idx, sizeof(i32) * (size_t)nc);
+    C->st_a = (i32 *)realloc(C->st_a, sizeof(i32) * (size_t)nc);
+    C->pos_a = (i32 *)realloc(C->pos_a, sizeof(i32) * (size_t)nc);
+    C->st_b = (i32 *)realloc(C->st_b, sizeof(i32) * (size_t)nc);
+    C->pos_b = (i32 *)realloc(C->pos_b, sizeof(i32) * (size_t)nc);
+    for (i64 i = old; i < nc; i++) {
+        C->prof[i] = NULL;
+        C->log_size[i] = 0.0;
+        C->size_kind[i] = 0;
+        C->pc_idx[i] = -1;
+        C->st_a[i] = 0;
+        C->pos_a[i] = -1;
+        C->st_b[i] = 0;
+        C->pos_b[i] = -1;
+    }
+    C->cap_cls = nc;
+}
+
+static i64 lump_add_class(lctx_t *C, const u64 *row) {
+    i64 c = C->n_cls++;
+    lump_ensure_cls(C, C->n_cls);
+    memcpy(C->reps + c * C->p->W, row, sizeof(u64) * (size_t)C->p->W);
+    return c;
+}
+
+static int lump_compat_one(lctx_t *C, i64 c, i32 u) {
+    if (c < 0) return 0;
+    const plan_t *p = C->p;
+    if (C->pc_idx[c] < 0) {
+        if (C->n_pc == C->cap_pc) {
+            C->cap_pc = C->cap_pc ? 2 * C->cap_pc : 256;
+            C->pc_arena = (int8_t *)realloc(C->pc_arena, (size_t)C->cap_pc * (size_t)(p->P ? p->P : 1));
+        }
+        i32 pidx = (i32)(C->n_pc++);
+        C->pc_idx[c] = pidx;
+        if (p->P > 0) {
+            int8_t *o = C->pc_arena + (size_t)pidx * (size_t)p->P;
+            const u64 *s = C->reps + c * p->W;
+            alleles(p, s, NULL, C->pc_sc.al);
+            for (int j = 0; j < p->no; j++) obs_id(p, s, C->pc_sc.al, j, C->pc_sc.ids + 2 * j);
+            for (int q = 0; q < p->P; q++) {
+                const i32 *A = C->pc_sc.ids + 2 * p->f[F_PAIR_A][q];
+                const i32 *B = C->pc_sc.ids + 2 * p->f[F_PAIR_B][q];
+                o[q] = (int8_t)pair_code_kind(p->f[F_PAIR_KIND][q], A[0], A[1], B[0], B[1]);
+            }
+        }
+    }
+    i32 p0 = C->u_cp_ptr[u], p1 = C->u_cp_ptr[u + 1];
+    if (p0 == p1) return 1;
+    const int8_t *o = C->pc_arena + (size_t)C->pc_idx[c] * (size_t)p->P;
+    for (i32 t = p0; t < p1; t++) {
+        if (o[C->u_cp_idx[t]] != C->u_cp_val[t]) return 0;
+    }
+    return 1;
+}
+
+static i64 lump_active(const lctx_t *C, const double *vals, i64 *out) {
+    int E = C->p->E;
+    i64 na = 0;
+    for (int e = 0; e < E; e++) {
+        if (!C->ev_free[e]) continue;
+        int b = C->ev_base[e], o = C->ev_orient[e];
+        if (vals[b] > 0.0 || (o >= 0 && vals[b ^ 1] > 0.0)) out[na++] = e;
+    }
+    return na;
+}
+
+/* Enumerate class c's members on joint view pj into C->ews.out_x; returns nx (>= 1) or -1 on limit */
+static i64 lump_members(lctx_t *C, i64 c, int *out_complete) {
+    const plan_t *pj = C->pj;
+    int n = pj->n, W = pj->W, no = pj->no;
+    const u64 *seed = C->reps + c * W;
+    lenum_ws_t *ew = &C->ews;
+    /* build fm, fv unused now (precomputed in ew) */
+    /* compute joint-view exp, si, and final partition directly from seed */
+    alleles(pj, seed, NULL, ew->al);
+    for (int j = 0; j < no; j++) {
+        obs_id(pj, seed, ew->al, j, ew->ids + 2 * j);
+        ew->si[j] = (int8_t)(ew->ids[2 * j] == ew->ids[2 * j + 1]);
+    }
+    for (int q = 0; q < pj->P; q++) {
+        const i32 *A = ew->ids + 2 * pj->f[F_PAIR_A][q];
+        const i32 *B = ew->ids + 2 * pj->f[F_PAIR_B][q];
+        ew->exp[q] = (int8_t)pair_code_kind(pj->f[F_PAIR_KIND][q], A[0], A[1], B[0], B[1]);
+    }
+    /* build final canonical partition (same as final_check) */
+    canon_t *cw = &ew->cw;
+    cw->ng = 0;
+    for (int j = 0; j < no; j++) {
+        int v = pj->f[F_OBS_NODE][j], sb = pj->f[F_SBIT][v];
+        i32 h[2]; int code[2];
+        if (sb == -2) { h[0] = ew->al[2 * v]; h[1] = ew->al[2 * v + 1]; code[0] = code[1] = 2 * j; }
+        else {
+            if (sb == -1 || getbit(seed, sb)) { h[0] = ew->al[2 * v]; h[1] = ew->al[2 * v + 1]; }
+            else { h[0] = ew->al[2 * v + 1]; h[1] = ew->al[2 * v]; }
+            code[0] = 2 * j; code[1] = 2 * j + 1;
+        }
+        for (int u = 0; u < 2; u++) {
+            int g = cw->gid[h[u]];
+            if (g < 0) { g = cw->gid[h[u]] = cw->ng++; cw->glen[g] = 0; cw->used[cw->nused++] = h[u]; }
+            i32 *gc = cw->gcodes + (size_t)g * (size_t)(2 * no);
+            int L = cw->glen[g], x = L;
+            while (x > 0 && gc[x - 1] > code[u]) { gc[x] = gc[x - 1]; x--; }
+            gc[x] = code[u]; cw->glen[g] = L + 1;
+        }
+    }
+    for (int q = 0; q < cw->nused; q++) cw->gid[cw->used[q]] = -1;
+    cw->nused = 0;
+    for (int g = 0; g < cw->ng; g++) cw->gord[g] = g;
+    for (int a = 1; a < cw->ng; a++) {
+        int x = cw->gord[a], b = a;
+        while (b > 0 && tcmp(cw->gcodes + (size_t)cw->gord[b - 1] * (size_t)(2 * no), cw->glen[cw->gord[b - 1]],
+                             cw->gcodes + (size_t)x * (size_t)(2 * no), cw->glen[x]) > 0) {
+            cw->gord[b] = cw->gord[b - 1]; b--;
+        }
+        cw->gord[b] = x;
+    }
+    int nfl = cw->ng, fat = 0;
+    for (int q = 0; q < nfl; q++) {
+        int g = cw->gord[q];
+        ew->fl[q] = cw->glen[g];
+        memcpy(ew->fc + fat, cw->gcodes + (size_t)g * (size_t)(2 * no), sizeof(i32) * (size_t)ew->fl[q]);
+        fat += ew->fl[q];
+    }
+    /* run tm_enum logic using precomputed choices template and pair-check table */
+    i64 cap = C->lump_enum > 1 ? C->lump_enum : 1;
+    i64 max_states = cap + 1;
+    const i32 *chp = ew->chp;
+    const u64 *ch = ew->ch, *oc = ew->oc;
+    i64 noc = ew->noc;
+    u64 start[MAXW];
+    for (int w = 0; w < W; w++) start[w] = ew->base_start[w] | (seed[w] & ew->kb_ori[w]);
+    for (int d = 0; d <= n; d++) memcpy(ew->states + (size_t)d * (size_t)W, start, sizeof(u64) * (size_t)W);
+    memset(ew->nxt, 0, sizeof(i32) * (size_t)(n + 1));
+    i64 budget = C->lump_enum_steps < 0 ? -1 : C->lump_enum_steps;
+    i64 steps = 0, out_n = 0;
+    int stopped = 0, i = 0;
+    while (i >= 0) {
+        if (i == n) {
+            const u64 *st = ew->states + (size_t)n * (size_t)W;
+            if (final_check(pj, st, ew->al, cw, ew->fc, ew->fl, nfl)) {
+                for (i64 x = 0; x < noc; x++) {
+                    if (out_n >= ew->out_cap) {
+                        ew->out_cap *= 2;
+                        ew->out_x = (u64 *)realloc(ew->out_x, sizeof(u64) * (size_t)ew->out_cap * (size_t)W);
+                    }
+                    u64 *dst = ew->out_x + out_n * W;
+                    for (int w = 0; w < W; w++) dst[w] = st[w] | oc[x * W + w];
+                    out_n++;
+                    if (out_n >= max_states) { stopped = 1; goto enum_done; }
+                }
+            }
+            i--;
+            continue;
+        }
+        int v = pj->f[F_ORDER][i], k = ew->nxt[i];
+        if (k >= chp[v + 1] - chp[v]) { ew->nxt[i] = 0; i--; continue; }
+        if (budget == 0) { stopped = 2; goto enum_done; }
+        budget--; steps++;
+        ew->nxt[i] = k + 1;
+        u64 s[MAXW];
+        const u64 *base = ew->states + (size_t)i * (size_t)W;
+        const u64 *cv = ch + ((size_t)chp[v] + (size_t)k) * (size_t)W;
+        const u64 *kv = ew->kb_v + (size_t)v * (size_t)W;
+        for (int w = 0; w < W; w++) s[w] = base[w] | cv[w] | (seed[w] & kv[w]);
+        i32 a[2];
+        for (int u = 0; u < 2; u++) {
+            int kd = SRC_KIND(pj, v, u), ar = SRC_ARG(pj, v, u);
+            a[u] = kd == OWN ? ar : (kd == PIN ? ew->al[2 * ar] : ew->al[2 * ar + getbit(s, SRC_BIT(pj, v, u))]);
+        }
+        ew->al[2 * v] = a[0]; ew->al[2 * v + 1] = a[1];
+        int j = pj->f[F_OBS_POS][v];
+        if (j >= 0) {
+            int sb = pj->f[F_SBIT][v];
+            i32 h0, h1;
+            if (sb < 0 || getbit(s, sb)) { h0 = a[0]; h1 = a[1]; } else { h0 = a[1]; h1 = a[0]; }
+            if ((h0 == h1) != ew->si[j]) continue;
+            const i32 *cl = ew->chk + 4 * ew->chk_start[v];
+            int nc = ew->chk_len[v], ok = 1;
+            for (int t = 0; t < nc; t++) {
+                const i32 *r = cl + 4 * t;
+                const i32 *o = ew->ids + 2 * r[0];
+                int code = r[3] ? pair_code_kind(r[2], o[0], o[1], h0, h1)
+                                : pair_code_kind(r[2], h0, h1, o[0], o[1]);
+                if (code != ew->exp[r[1]]) { ok = 0; break; }
+            }
+            if (!ok) continue;
+            ew->ids[2 * j] = h0; ew->ids[2 * j + 1] = h1;
+        }
+        memcpy(ew->states + (size_t)(i + 1) * (size_t)W, s, sizeof(u64) * (size_t)W);
+        i++;
+    }
+enum_done:
+    C->R->c_steps += steps;
+    *out_complete = (out_n <= cap) && (stopped != 2);
+    i64 nx;
+    if (out_n > 0) {
+        nx = out_n < cap ? out_n : cap;
+    } else {
+        if (ew->out_cap < 1) {
+            ew->out_cap = 16;
+            ew->out_x = (u64 *)realloc(ew->out_x, sizeof(u64) * (size_t)ew->out_cap * (size_t)W);
+        }
+        memcpy(ew->out_x, seed, sizeof(u64) * (size_t)W);
+        nx = 1;
+    }
+    C->R->c_steps += nx;
+    if (C->R->c_steps > C->lump_max_steps) {
+        C->R->status = CH_LIMIT_STEPS;
+        C->R->err_int0 = 4;
+        C->R->err_int1 = C->R->c_steps;
+        return -1;
+    }
+    /* ensure seed is present (prepend if absent) */
+    int has_seed = 0;
+    for (i64 r = 0; r < nx; r++) {
+        const u64 *x = ew->out_x + r * W;
+        int eq = 1;
+        for (int w = 0; w < W; w++) if (x[w] != seed[w]) { eq = 0; break; }
+        if (eq) { has_seed = 1; break; }
+    }
+    if (!has_seed) {
+        if (nx + 1 > ew->out_cap) {
+            ew->out_cap = (nx + 1) * 2;
+            ew->out_x = (u64 *)realloc(ew->out_x, sizeof(u64) * (size_t)ew->out_cap * (size_t)W);
+        }
+        memmove(ew->out_x + W, ew->out_x, sizeof(u64) * (size_t)(nx * W));
+        memcpy(ew->out_x, seed, sizeof(u64) * (size_t)W);
+        nx++;
+    }
+    return nx;
+}
+
+/* Profile class c (cached in C->prof[c]); returns NULL on LimitExceeded */
+static lprof_t *lump_profile(lctx_t *C, i64 c) {
+    if (C->prof[c]) return C->prof[c];
+    const plan_t *p = C->p;
+    int W = p->W, B = p->B;
+    i64 Ef = C->Ef;
+    int complete = 0;
+    i64 n = lump_members(C, c, &complete);
+    if (n < 0) return NULL;
+    if (n > C->R->max_enum) C->R->max_enum = n;
+    if (!complete) C->R->n_sampled++;
+    i64 Ws = C->lump_samples > 1 ? C->lump_samples : 1;
+    lnb_ws_t *nw = &C->nws;
+    const u64 *Xs;
+    i64 ns;
+    if (n <= Ws) {
+        Xs = C->ews.out_x;
+        ns = n;
+    } else {
+        if (Ws > nw->samp_cap) {
+            nw->samp_cap = Ws;
+            nw->samp_idx = (i64 *)realloc(nw->samp_idx, sizeof(i64) * (size_t)Ws);
+        }
+        if (Ws > nw->xs_cap) {
+            nw->xs_cap = Ws;
+            nw->xs_buf = (u64 *)realloc(nw->xs_buf, sizeof(u64) * (size_t)Ws * (size_t)W);
+        }
+        C->sample_cb(n, Ws, nw->samp_idx);
+        for (i64 i = 0; i < Ws; i++) {
+            memcpy(nw->xs_buf + i * W, C->ews.out_x + nw->samp_idx[i] * W, sizeof(u64) * (size_t)W);
+        }
+        Xs = nw->xs_buf;
+        ns = Ws;
+    }
+    lprof_t *pr = (lprof_t *)xcalloc(1, sizeof(lprof_t));
+    pr->stay = (double *)xcalloc((size_t)(Ef + 1), sizeof(double));
+    pr->bitmean = (double *)xcalloc((size_t)(B + 1), sizeof(double));
+    double inv_ns = 1.0 / (double)ns;
+    for (int b = 0; b < B; b++) {
+        i64 cnt = 0;
+        for (i64 i = 0; i < ns; i++) cnt += getbit(Xs + i * W, b);
+        pr->bitmean[b] = (double)cnt * inv_ns;
+    }
+    if (Ef > 0) {
+        /* Workspace-reusing equivalent of tm_nb_new + tm_nb_ids (exact same order/chunking) */
+        i64 nc = ns * Ef;
+        int m_row = C->ctab->m;
+        if (nc > nw->cand_cap) {
+            nw->cand_cap = nc < 256 ? 256 : nc * 2;
+            nw->hst = (u64 *)realloc(nw->hst, sizeof(u64) * (size_t)nw->cand_cap * (size_t)W);
+            nw->hrows = (int16_t *)realloc(nw->hrows, sizeof(int16_t) * (size_t)nw->cand_cap * (size_t)m_row);
+            nw->inv = (i64 *)realloc(nw->inv, sizeof(i64) * (size_t)nw->cand_cap);
+            nw->ord = (i64 *)realloc(nw->ord, sizeof(i64) * (size_t)nw->cand_cap);
+            nw->uid = (i64 *)realloc(nw->uid, sizeof(i64) * (size_t)nw->cand_cap);
+            nw->htouched = (i64 *)realloc(nw->htouched, sizeof(i64) * (size_t)nw->cand_cap);
+        }
+        i64 need_hcap = 64;
+        while (need_hcap < 2 * nc) need_hcap <<= 1;
+        if (need_hcap > nw->hcap) {
+            free(nw->hslot);
+            nw->hcap = need_hcap;
+            nw->hslot = (i64 *)xmalloc(sizeof(i64) * (size_t)nw->hcap);
+            memset(nw->hslot, -1, sizeof(i64) * (size_t)nw->hcap);
+        }
+        i64 hmask = nw->hcap - 1, nu = 0;
+        int no = p->no, nt = p->nt, nn_p = p->n;
+        u64 tt[MAXW];
+        for (i64 i = 0; i < ns; i++) {
+            const u64 *s = Xs + i * W;
+            alleles(p, s, NULL, nw->al);
+            for (int j = 0; j < no; j++) obs_id(p, s, nw->al, j, nw->ids + 2 * j);
+            for (i64 q = 0; q < Ef; q++) {
+                int e = (int)C->ev[q];
+                const u64 *mk = p->ev + (i64)e * W;
+                for (int w = 0; w < W; w++) tt[w] = s[w] ^ mk[w];
+                i64 hq = (i64)(hstate(tt, W) & (u64)hmask);
+                i64 u = -1;
+                for (;;) {
+                    i64 cur = nw->hslot[hq];
+                    if (cur < 0) break;
+                    const u64 *xx = nw->hst + cur * W;
+                    int eq = 1;
+                    for (int w = 0; w < W; w++) if (xx[w] != tt[w]) { eq = 0; break; }
+                    if (eq) { u = cur; break; }
+                    hq = (hq + 1) & hmask;
+                }
+                if (u >= 0) {
+                    nw->inv[i * Ef + q] = u;
+                    continue;
+                }
+                u = nu++;
+                nw->hslot[hq] = u;
+                nw->htouched[u] = hq;
+                memcpy(nw->hst + u * W, tt, sizeof(u64) * (size_t)W);
+                nw->inv[i * Ef + q] = u;
+                const uint8_t *am = p->affm + (size_t)e * (size_t)nn_p;
+                const uint8_t *om = p->aobsm + (size_t)e * (size_t)no;
+                for (int x = p->aff_ptr[e]; x < p->aff_ptr[e + 1]; x++) {
+                    int v = p->aff[x];
+                    for (int uu = 0; uu < 2; uu++) {
+                        int kd = SRC_KIND(p, v, uu), ar = SRC_ARG(p, v, uu);
+                        if (kd == OWN) { nw->nal[2 * v + uu] = nw->al[2 * v + uu]; continue; }
+                        const i32 *pa = am[ar] ? nw->nal + 2 * ar : nw->al + 2 * ar;
+                        nw->nal[2 * v + uu] = kd == PIN ? pa[0] : pa[getbit(tt, SRC_BIT(p, v, uu))];
+                    }
+                }
+                for (int j = 0; j < no; j++) {
+                    if (om[j]) { int v = p->f[F_OBS_NODE][j]; obs_id(p, tt, am[v] ? nw->nal : nw->al, j, nw->nids + 2 * j); }
+                    else { nw->nids[2 * j] = nw->ids[2 * j]; nw->nids[2 * j + 1] = nw->ids[2 * j + 1]; }
+                }
+                for (int k = 0; k < nt; k++) {
+                    int v = p->f[F_TARGETS][k];
+                    const i32 *src = am[v] ? nw->nal : nw->al;
+                    nw->alt[2 * k] = src[2 * v]; nw->alt[2 * k + 1] = src[2 * v + 1];
+                }
+                key_row(p, tt, nw->nids, nw->alt, C->ctab->kb, C->ctab->nkb, nw->first, nw->slot,
+                        nw->hrows + u * m_row);
+            }
+        }
+        /* clear touched hash slots in O(nu) */
+        for (i64 u = 0; u < nu; u++) nw->hslot[nw->htouched[u]] = -1;
+        if (nu > 0) {
+            C->R->c_steps += nu;
+            if (C->R->c_steps > C->lump_max_steps) {
+                lprof_free(pr);
+                C->R->status = CH_LIMIT_STEPS;
+                C->R->err_int0 = 4;
+                C->R->err_int1 = C->R->c_steps;
+                return NULL;
+            }
+        }
+        if (nc > nw->d_cap) {
+            nw->d_cap = nc < 256 ? 256 : nc * 2;
+            nw->d_buf = (i64 *)realloc(nw->d_buf, sizeof(i64) * (size_t)nw->d_cap);
+            nw->code_buf = (i64 *)realloc(nw->code_buf, sizeof(i64) * (size_t)nw->d_cap);
+        }
+        for (i64 u = 0; u < nu; u++) nw->ord[u] = u;
+        sort_states(nw->ord, nu, nw->hst, W);
+        i64 cs = 20000 < nu ? 20000 : nu;
+        if (cs > nw->ch_cap) {
+            nw->ch_cap = cs < 256 ? 256 : cs * 2;
+            nw->crows = (int16_t *)realloc(nw->crows, sizeof(int16_t) * (size_t)nw->ch_cap * (size_t)m_row);
+            nw->cid = (i64 *)realloc(nw->cid, sizeof(i64) * (size_t)nw->ch_cap);
+            nw->newi = (i64 *)realloc(nw->newi, sizeof(i64) * (size_t)nw->ch_cap);
+            nw->idx = (i64 *)realloc(nw->idx, sizeof(i64) * (size_t)nw->ch_cap);
+            nw->tmp = (i64 *)realloc(nw->tmp, sizeof(i64) * (size_t)nw->ch_cap);
+            nw->gid = (i64 *)realloc(nw->gid, sizeof(i64) * (size_t)nw->ch_cap);
+            nw->rep = (i64 *)realloc(nw->rep, sizeof(i64) * (size_t)nw->ch_cap);
+            nw->tmp2 = (i64 *)realloc(nw->tmp2, sizeof(i64) * (size_t)nw->ch_cap);
+            nw->uhash = (u64 *)realloc(nw->uhash, sizeof(u64) * (size_t)nw->ch_cap);
+        }
+        i64 need_ch_h = 64;
+        while (need_ch_h < 2 * cs) need_ch_h <<= 1;
+        if (need_ch_h > nw->ch_hcap) {
+            free(nw->ch_slot);
+            nw->ch_hcap = need_ch_h;
+            nw->ch_slot = (i64 *)xmalloc(sizeof(i64) * (size_t)nw->ch_hcap);
+            memset(nw->ch_slot, -1, sizeof(i64) * (size_t)nw->ch_hcap);
+        }
+        ctab_t *ct = C->ctab;
+        i64 ch_hm = nw->ch_hcap - 1;
+        for (i64 a = 0; a < nu; a += 20000) {
+            i64 cn = nu - a < 20000 ? nu - a : 20000;
+            for (i64 r = 0; r < cn; r++) {
+                memcpy(nw->crows + r * m_row, nw->hrows + nw->ord[a + r] * m_row,
+                       sizeof(int16_t) * (size_t)m_row);
+            }
+            /* ids_chunk inline using reusable nw buffers (all valid = 1) */
+            i64 rnu = 0;
+            for (i64 i = 0; i < cn; i++) {
+                const int16_t *r = nw->crows + i * m_row;
+                u64 hh = hbytes((const uint8_t *)r, 2 * (i64)m_row);
+                i64 q = (i64)(hh & (u64)ch_hm);
+                for (;;) {
+                    i64 u = nw->ch_slot[q];
+                    if (u < 0) {
+                        nw->ch_slot[q] = rnu; nw->newi[rnu] = q; /* reuse newi to record touched slot */
+                        nw->uhash[rnu] = hh; nw->idx[rnu] = i; nw->rep[i] = rnu; rnu++; break;
+                    }
+                    if (nw->uhash[u] == hh && !rowcmp(nw->crows + nw->idx[u] * m_row, r, m_row)) {
+                        nw->rep[i] = u; break;
+                    }
+                    q = (q + 1) & ch_hm;
+                }
+            }
+            for (i64 u = 0; u < rnu; u++) nw->ch_slot[nw->newi[u]] = -1;
+            for (i64 u = 0; u < rnu; u++) nw->tmp2[u] = nw->idx[u];
+            sort_rows(nw->tmp2, nw->tmp, rnu, nw->crows, m_row);
+            for (i64 q = 0; q < rnu; q++) {
+                i64 i0 = nw->tmp2[q];
+                const int16_t *r = nw->crows + i0 * m_row;
+                i32 len = part_key(ct, r, nw->pbuf, nw->pgl, nw->pgo, nw->pgs, nw->pkey);
+                if (ct->nkb) {
+                    memcpy(nw->pkey + len, r + ct->S, sizeof(int16_t) * (size_t)ct->nkb);
+                    len += 2 * ct->nkb;
+                }
+                int cr;
+                i64 uid_q = ctab_get(ct, nw->pkey, len, &cr);
+                if (cr) lump_add_class(C, nw->hst + nw->ord[a + i0] * W);
+                nw->gid[nw->rep[i0]] = uid_q;
+            }
+            for (i64 r = 0; r < cn; r++) nw->uid[nw->ord[a + r]] = nw->gid[nw->rep[r]];
+        }
+        for (i64 k = 0; k < nc; k++) nw->d_buf[k] = nw->uid[nw->inv[k]];
+        /* aggregate D (ns x Ef) */
+        i64 nm = 0;
+        for (i64 i = 0; i < ns; i++) {
+            const i64 *row = nw->d_buf + i * Ef;
+            for (i64 q = 0; q < Ef; q++) {
+                i64 d = row[q];
+                if (d == c) pr->stay[q] += 1.0;
+                else if (d >= 0) nw->code_buf[nm++] = d * Ef + q;
+            }
+        }
+        for (i64 q = 0; q < Ef; q++) pr->stay[q] *= inv_ns;
+        if (nm > 0) {
+            qsort(nw->code_buf, (size_t)nm, sizeof(i64), cmp_i64);
+            i64 ntr = 1;
+            for (i64 i = 1; i < nm; i++) if (nw->code_buf[i] != nw->code_buf[i - 1]) ntr++;
+            pr->n_tr = ntr;
+            pr->dc = (i64 *)xmalloc(sizeof(i64) * (size_t)ntr);
+            pr->de = (i32 *)xmalloc(sizeof(i32) * (size_t)ntr);
+            pr->df = (double *)xmalloc(sizeof(double) * (size_t)ntr);
+            i64 out_i = 0;
+            i64 i = 0;
+            while (i < nm) {
+                i64 code = nw->code_buf[i];
+                i64 j = i + 1;
+                while (j < nm && nw->code_buf[j] == code) j++;
+                pr->dc[out_i] = code / Ef;
+                pr->de[out_i] = (i32)(code % Ef);
+                pr->df[out_i] = (double)(j - i) * inv_ns;
+                out_i++;
+                i = j;
+            }
+        }
+    }
+    C->prof[c] = pr;
+    C->R->n_profiled++;
+    if (complete) {
+        C->log_size[c] = log((double)n);
+        C->size_kind[c] = 1; /* exact */
+    }
+    return pr;
+}
+
+static int lump_log_size(lctx_t *C, i64 c, double *out) {
+    lprof_t *p = lump_profile(C, c);
+    if (!p) return 0;
+    if (C->size_kind[c] != 0) { *out = C->log_size[c]; return 1; }
+    double sum_est = 0.0;
+    i64 n_est = 0;
+    i64 t = 0;
+    while (t < p->n_tr) {
+        i64 d = p->dc[t];
+        double f = 0.0;
+        while (t < p->n_tr && p->dc[t] == d) { f += p->df[t]; t++; }
+        if (C->size_kind[d] == 0 || !C->prof[d] || !(f > 0.0)) continue;
+        const lprof_t *q = C->prof[d];
+        /* binary search for c in q->dc */
+        i64 lo = 0, hi = q->n_tr;
+        while (lo < hi) {
+            i64 mid = lo + (hi - lo) / 2;
+            if (q->dc[mid] < c) lo = mid + 1; else hi = mid;
+        }
+        double back = 0.0;
+        while (lo < q->n_tr && q->dc[lo] == c) { back += q->df[lo]; lo++; }
+        if (back > 0.0) {
+            sum_est += C->log_size[d] + log(back) - log(f);
+            n_est++;
+        }
+    }
+    if (n_est > 0) {
+        C->log_size[c] = sum_est / (double)n_est;
+        C->size_kind[c] = 2; /* balance */
+    } else {
+        i64 cap = C->lump_enum > 1 ? C->lump_enum : 1;
+        C->log_size[c] = log((double)cap);
+        C->size_kind[c] = 3; /* guess */
+    }
+    *out = C->log_size[c];
+    return 1;
+}
+
+static int lump_compute_pi(lctx_t *C, const i64 *cids, i64 n, double *out) {
+    int W = C->p->W;
+    for (i64 i = 0; i < n; i++) {
+        i64 c = cids[i];
+        double ls = 0.0;
+        if (!lump_log_size(C, c, &ls)) return 0;
+        double cw = 1.0;
+        if (C->n_const > 0) {
+            const u64 *s = C->reps + c * W;
+            int code = 0;
+            for (int q = 0; q < C->n_const; q++) code |= getbit(s, C->const_bits[q]) << q;
+            cw = C->const_tab[code];
+        }
+        out[i] = exp(C->log_prior + ls) * cw;
+    }
+    return 1;
+}
+
+static void lump_apply_emit(const lctx_t *C, i64 k, const i64 *cids, i64 n, double *v) {
+    i32 e0 = C->evid_ptr[k], e1 = C->evid_ptr[k + 1];
+    if (e0 == e1) return;
+    int W = C->p->W;
+    for (i32 e = e0; e < e1; e++) {
+        int b = C->evid_b[e], o = C->evid_o[e];
+        double pr = C->evid_pr[e], q = 1.0 - pr;
+        if (o < 0) {
+            for (i64 i = 0; i < n; i++) v[i] *= getbit(C->reps + cids[i] * W, b) ? pr : q;
+        } else {
+            for (i64 i = 0; i < n; i++) {
+                const u64 *s = C->reps + cids[i] * W;
+                v[i] *= (getbit(s, b) ^ getbit(s, o)) ? pr : q;
+            }
+        }
+    }
+}
+
+/* Class closure compatible with interval j from seed cids; returns allocated S via *out_S,
+ * length via *out_n, complete via *out_complete. Returns 0 on error/LimitExceeded. */
+static int lump_closure(lctx_t *C, const i64 *seeds, i64 n_seeds, i64 j, i64 cap,
+                        i64 **out_S, i64 *out_n, int *out_complete) {
+    i32 u = C->j_to_u[j];
+    i32 st = ++C->stamp_a;
+    i64 scap = n_seeds < 64 ? 64 : n_seeds * 2;
+    i64 *S = (i64 *)xmalloc(sizeof(i64) * (size_t)scap);
+    i64 nS = 0;
+    for (i64 i = 0; i < n_seeds; i++) {
+        i64 c = seeds[i];
+        if (C->st_a[c] != st) { C->st_a[c] = st; S[nS++] = c; }
+    }
+    i64 idx = 0;
+    while (idx < nS) {
+        if (cap >= 0 && nS > cap) {
+            *out_S = S; *out_n = nS; *out_complete = 0;
+            return 1;
+        }
+        lprof_t *p = lump_profile(C, S[idx]);
+        if (!p) { free(S); return 0; }
+        idx++;
+        i64 t = 0;
+        while (t < p->n_tr) {
+            i64 x = p->dc[t];
+            while (t < p->n_tr && p->dc[t] == x) t++;
+            if (C->st_a[x] == st) continue;
+            if (lump_compat_one(C, x, u)) {
+                if (nS == scap) { scap *= 2; S = (i64 *)realloc(S, sizeof(i64) * (size_t)scap); }
+                S[nS++] = x;
+                C->st_a[x] = st;
+            }
+        }
+        if (nS > C->closure_cap) {
+            free(S);
+            C->R->status = CH_LIMIT_LIVE;
+            C->R->err_int0 = 1;
+            C->R->err_int1 = nS;
+            return 0;
+        }
+    }
+    *out_S = S; *out_n = nS; *out_complete = 1;
+    return 1;
+}
+
+/* Interval classes of interval j; returns 1 on success, 0 on error/LimitExceeded */
+static int lump_interval_classes(lctx_t *C, i64 j, i64 max_steps, i64 cap,
+                                 i64 **out_S, i64 *out_n, int *out_stopped, int *out_complete) {
+    const plan_t *p = C->p;
+    int W = p->W;
+    i32 u = C->j_to_u[j];
+    if (!C->u_cur[u]) C->u_cur[u] = tm_cursor_new(C->splan, C->u_codes[u]);
+    i64 qinfo[2] = {0, 0};
+    i64 r = tm_query(C->u_cur[u], C->lump_seed, max_steps, qinfo);
+    i64 k = r >= 0 ? r : -1 - r;
+    int stopped = (int)qinfo[1];
+    C->R->steps += qinfo[0];
+    if (C->R->steps > C->max_steps) {
+        C->R->status = CH_LIMIT_STEPS; C->R->err_int0 = 0;
+        return 0;
+    }
+    if (k == 0) {
+        *out_S = NULL; *out_n = 0; *out_stopped = stopped; *out_complete = 1;
+        return 1;
+    }
+    u64 *raw = (u64 *)xmalloc(sizeof(u64) * (size_t)(k * W));
+    tm_fetch(C->u_cur[u], raw);
+    u64 *U = (u64 *)xmalloc(sizeof(u64) * (size_t)(k * W));
+    i64 *first = (i64 *)xmalloc(sizeof(i64) * (size_t)k);
+    i64 *inv = (i64 *)xmalloc(sizeof(i64) * (size_t)k);
+    i64 nu = tm_unique(raw, k, W, U, first, inv);
+    free(raw); free(first); free(inv);
+    /* C.ids(U) */
+    C->R->c_steps += nu;
+    if (C->R->c_steps > C->lump_max_steps) {
+        free(U);
+        C->R->status = CH_LIMIT_STEPS; C->R->err_int0 = 4; C->R->err_int1 = C->R->c_steps;
+        return 0;
+    }
+    i64 *cids = (i64 *)xmalloc(sizeof(i64) * (size_t)nu);
+    i64 *new_f = (i64 *)xmalloc(sizeof(i64) * (size_t)(nu + 1));
+    i64 nn = tm_class_ids(C->ctab, p, U, nu, 20000, cids, new_f);
+    for (i64 q = 0; q < nn; q++) lump_add_class(C, U + new_f[q] * W);
+    free(U); free(new_f);
+    /* unique cids >= 0 ascending, filtered by compat(j) */
+    i64 nv = 0;
+    for (i64 i = 0; i < nu; i++) if (cids[i] >= 0) cids[nv++] = cids[i];
+    if (nv > 1) qsort(cids, (size_t)nv, sizeof(i64), cmp_i64);
+    i64 nc = 0;
+    for (i64 i = 0; i < nv; i++) {
+        if (i > 0 && cids[i] == cids[i - 1]) continue;
+        if (lump_compat_one(C, cids[i], u)) cids[nc++] = cids[i];
+    }
+    if (nc == 0) {
+        free(cids);
+        *out_S = NULL; *out_n = 0; *out_stopped = stopped; *out_complete = 1;
+        return 1;
+    }
+    int ok = lump_closure(C, cids, nc, j, cap, out_S, out_n, out_complete);
+    free(cids);
+    *out_stopped = stopped;
+    return ok;
+}
+
+static int lump_choose_root(lctx_t *C, const i64 *root_cands, i64 n_rc,
+                            i64 *out_j0, i64 **out_S, i64 *out_n) {
+    i64 best_j = -1, best_n = 0, *best_S = NULL;
+    i64 part_j = -1, part_n = 0, *part_S = NULL;
+    int all_empty_unstopped = 1;
+    for (i64 r = 0; r < n_rc; r++) {
+        i64 j = root_cands[r];
+        i64 cap = (best_j < 0) ? C->lump_root_cap : (C->lump_root_cap < best_n ? C->lump_root_cap : best_n);
+        i64 bud = C->max_steps - C->R->steps;
+        i64 ms = C->start_steps < bud ? C->start_steps : bud;
+        if (ms < 1) ms = 1;
+        i64 *S = NULL, nS = 0;
+        int stopped = 0, complete = 0;
+        if (!lump_interval_classes(C, j, ms, cap, &S, &nS, &stopped, &complete)) {
+            free(best_S); free(part_S);
+            return 0;
+        }
+        i64 scode = complete ? stopped : 3;
+        lres_add_tried(C->R, j, nS, scode);
+        if (!(nS == 0 && scode == 0)) all_empty_unstopped = 0;
+        if (nS == 0) { free(S); continue; }
+        if (complete && nS <= C->max_live && (best_j < 0 || nS < best_n)) {
+            free(best_S); best_S = S; best_j = j; best_n = nS;
+        } else if (!complete && (part_j < 0 || nS < part_n)) {
+            free(part_S); part_S = S; part_j = j; part_n = nS;
+        } else {
+            free(S);
+        }
+    }
+    C->R->root_truncated = (best_j < 0 && part_j >= 0);
+    if (best_j < 0) { best_j = part_j; best_S = part_S; best_n = part_n; part_S = NULL; }
+    free(part_S);
+    if (best_j < 0) {
+        if (all_empty_unstopped) {
+            C->R->status = CH_ERR_IMPOSSIBLE;
+            C->R->err_int0 = -1;
+        } else {
+            C->R->status = CH_LIMIT_START;
+        }
+        return 0;
+    }
+    *out_j0 = best_j; *out_S = best_S; *out_n = best_n;
+    return 1;
+}
+
+static int lump_do_restart(lctx_t *C, i64 ns, i64 jn, double lo, double hi,
+                           lump_op_t *op, i64 **out_cids, i64 *out_np) {
+    if (C->fail_on_contra) {
+        C->R->status = CH_ERR_CONTRADICTION;
+        C->R->err_d0 = lo; C->R->err_d1 = hi;
+        return 0;
+    }
+    i64 bud = C->max_steps - C->R->steps;
+    i64 ms = C->start_steps < bud ? C->start_steps : bud;
+    if (ms < 1) ms = 1;
+    i64 *S = NULL, nS = 0;
+    int stopped = 0, complete = 0;
+    if (!lump_interval_classes(C, jn, ms, C->lump_root_cap, &S, &nS, &stopped, &complete)) return 0;
+    C->R->root_truncated = C->R->root_truncated || !complete;
+    if (nS == 0) {
+        free(S);
+        if (stopped != 0) {
+            C->R->status = CH_LIMIT_STEPS; C->R->err_int0 = 3;
+        } else {
+            C->R->status = CH_ERR_IMPOSSIBLE; C->R->err_int0 = jn;
+        }
+        return 0;
+    }
+    if (nS > C->max_live) {
+        free(S);
+        C->R->status = CH_LIMIT_LIVE; C->R->err_int0 = 3;
+        return 0;
+    }
+    C->R->restarts++;
+    lres_add_rpos(C->R, lo, hi);
+    double *pi = (double *)xmalloc(sizeof(double) * (size_t)(nS + 1));
+    if (!lump_compute_pi(C, S, nS, pi)) { free(S); free(pi); return 0; }
+    memset(op, 0, sizeof(*op));
+    op->kind = LOP_RESTART; op->ns = ns; op->nd = nS; op->pi = pi;
+    *out_cids = S; *out_np = nS;
+    return 1;
+}
+
+/* Lumped hidden step with FSP (`_lumped._hidden`) */
+static int lump_hidden(lctx_t *C, i64 lo_k, const i64 *src_cids, i64 ns, const double *alpha,
+                       lump_op_t *op, i64 **out_cids, i64 *out_np, double **out_an) {
+    i64 j = (i64)C->itv[lo_k];
+    i32 u = C->j_to_u[j];
+    for (i64 m = 0; m < C->n_maps; m++) {
+        C->lens_buf[m] = C->cum[m * C->K + lo_k + 1] - C->cum[m * C->K + lo_k];
+    }
+    if (lump_active(C, C->lens_buf, C->act_buf) == 0 || ns == 0) {
+        memset(op, 0, sizeof(*op));
+        op->kind = LOP_ID; op->ns = ns; op->nd = ns;
+        i64 *dst = (i64 *)xmalloc(sizeof(i64) * (size_t)(ns + 1));
+        if (ns) memcpy(dst, src_cids, sizeof(i64) * (size_t)ns);
+        double *an = (double *)xmalloc(sizeof(double) * (size_t)(ns + 1));
+        if (ns) memcpy(an, alpha, sizeof(double) * (size_t)ns);
+        *out_cids = dst; *out_np = ns; *out_an = an;
+        return 1;
+    }
+    int W = C->p->W;
+    i64 Ef = C->Ef;
+    double sa = 0.0;
+    for (i64 i = 0; i < ns; i++) sa += alpha[i];
+    double *a0 = (double *)xmalloc(sizeof(double) * (size_t)(ns + 1));
+    if (sa > 0.0) { for (i64 i = 0; i < ns; i++) a0[i] = alpha[i] / sa; }
+    else { memcpy(a0, alpha, sizeof(double) * (size_t)ns); }
+
+    i64 scap = ns < 64 ? 64 : ns * 2;
+    i64 *S = (i64 *)xmalloc(sizeof(i64) * (size_t)scap);
+    memcpy(S, src_cids, sizeof(i64) * (size_t)ns);
+    i64 n = ns;
+    i32 st_s = ++C->stamp_a;
+    for (i64 i = 0; i < n; i++) { C->st_a[S[i]] = st_s; C->pos_a[S[i]] = (i32)i; }
+
+    double tol = C->lump_fsp_tol < C->prune ? C->lump_fsp_tol : C->prune;
+    double lost = 0.0;
+
+    i64 *ar = NULL, *ac = NULL; double *av = NULL; i64 na_e = 0, cap_a = 0;
+    i64 *br = NULL, *bc = NULL; double *bv = NULL; i64 nb_e = 0, cap_b = 0;
+    double *L_gen = NULL; i64 cap_L = 0;
+    i64 *B = NULL; i64 cap_B = 0;
+
+    for (;;) {
+        if (n > cap_L) {
+            cap_L = n < 64 ? 64 : n * 2;
+            L_gen = (double *)realloc(L_gen, sizeof(double) * (size_t)cap_L);
+        }
+        na_e = 0; nb_e = 0;
+        for (i64 i = 0; i < n; i++) {
+            i64 c = S[i];
+            lprof_t *p = lump_profile(C, c);
+            if (!p) {
+                free(a0); free(S); free(ar); free(ac); free(av);
+                free(br); free(bc); free(bv); free(L_gen); free(B);
+                return 0;
+            }
+            const u64 *rep = C->reps + c * W;
+            double s_all = 0.0, s_stay = 0.0;
+            for (i64 q = 0; q < Ef; q++) {
+                double l = C->lens_buf[map_index(C->ev_base, C->ev_orient, rep, (int)C->ev[q])];
+                C->lev_buf[q] = l;
+                s_all += l;
+                s_stay += l * p->stay[q];
+            }
+            double lg = s_all - s_stay;
+            L_gen[i] = lg > 0.0 ? lg : 0.0;
+            i64 t = 0;
+            while (t < p->n_tr) {
+                i64 d = p->dc[t];
+                double v = 0.0;
+                while (t < p->n_tr && p->dc[t] == d) { v += C->lev_buf[p->de[t]] * p->df[t]; t++; }
+                if (C->st_a[d] == st_s) {
+                    if (na_e == cap_a) {
+                        cap_a = cap_a ? 2 * cap_a : 256;
+                        ar = (i64 *)realloc(ar, sizeof(i64) * (size_t)cap_a);
+                        ac = (i64 *)realloc(ac, sizeof(i64) * (size_t)cap_a);
+                        av = (double *)realloc(av, sizeof(double) * (size_t)cap_a);
+                    }
+                    ar[na_e] = i; ac[na_e] = C->pos_a[d]; av[na_e] = v; na_e++;
+                } else if (v > 0.0 && lump_compat_one(C, d, u)) {
+                    if (nb_e == cap_b) {
+                        cap_b = cap_b ? 2 * cap_b : 256;
+                        br = (i64 *)realloc(br, sizeof(i64) * (size_t)cap_b);
+                        bc = (i64 *)realloc(bc, sizeof(i64) * (size_t)cap_b);
+                        bv = (double *)realloc(bv, sizeof(double) * (size_t)cap_b);
+                    }
+                    br[nb_e] = i; bc[nb_e] = d; bv[nb_e] = v; nb_e++;
+                }
+            }
+        }
+        if (nb_e == 0) { lost = 0.0; break; }
+        /* unique sorted boundary classes B */
+        if (nb_e > cap_B) { cap_B = nb_e * 2; B = (i64 *)realloc(B, sizeof(i64) * (size_t)cap_B); }
+        i32 st_b = ++C->stamp_b;
+        i64 nb = 0;
+        for (i64 e = 0; e < nb_e; e++) {
+            i64 d = bc[e];
+            if (C->st_b[d] != st_b) { C->st_b[d] = st_b; B[nb++] = d; }
+        }
+        if (nb > 1) qsort(B, (size_t)nb, sizeof(i64), cmp_i64);
+        for (i64 q = 0; q < nb; q++) C->pos_b[B[q]] = (i32)q;
+        /* build CSR of Aext^T of size N = n + nb */
+        i64 N = n + nb, ne_ext = na_e + nb_e;
+        i64 *er = (i64 *)xmalloc(sizeof(i64) * (size_t)(ne_ext + 1));
+        i64 *ec = (i64 *)xmalloc(sizeof(i64) * (size_t)(ne_ext + 1));
+        double *ev_d = (double *)xmalloc(sizeof(double) * (size_t)(ne_ext + 1));
+        for (i64 e = 0; e < na_e; e++) { er[e] = ac[e]; ec[e] = ar[e]; ev_d[e] = av[e]; }
+        for (i64 e = 0; e < nb_e; e++) {
+            er[na_e + e] = n + C->pos_b[bc[e]];
+            ec[na_e + e] = br[e];
+            ev_d[na_e + e] = bv[e];
+        }
+        i64 *ptrT = (i64 *)xmalloc(sizeof(i64) * (size_t)(N + 1));
+        i64 *idxT = (i64 *)xmalloc(sizeof(i64) * (size_t)(ne_ext + 1));
+        double *datT = (double *)xmalloc(sizeof(double) * (size_t)(ne_ext + 1));
+        tm_coo_csr(N, ne_ext, er, ec, ev_d, ptrT, idxT, datT);
+        free(er); free(ec); free(ev_d);
+        double *Lext = (double *)xcalloc((size_t)(N + 1), sizeof(double));
+        memcpy(Lext, L_gen, sizeof(double) * (size_t)n);
+        double *x = (double *)xcalloc((size_t)(N + 1), sizeof(double));
+        memcpy(x, a0, sizeof(double) * (size_t)ns);
+        double *y = (double *)xmalloc(sizeof(double) * (size_t)(N + 1));
+        uexp_core(N, ptrT, idxT, datT, Lext, x, y, 1, &C->uws, C->uexp_tail);
+        free(ptrT); free(idxT); free(datT); free(Lext); free(x);
+        lost = 0.0;
+        double *yb = y + n;
+        for (i64 q = 0; q < nb; q++) {
+            if (yb[q] < 0.0) yb[q] = 0.0;
+            lost += yb[q];
+        }
+        if (lost <= tol || n >= C->closure_cap) { free(y); break; }
+        double thr = tol / (double)(nb > 1 ? nb : 1);
+        i64 added = 0;
+        for (i64 q = 0; q < nb; q++) {
+            if (yb[q] > thr) {
+                if (n == scap) { scap *= 2; S = (i64 *)realloc(S, sizeof(i64) * (size_t)scap); }
+                C->st_a[B[q]] = st_s; C->pos_a[B[q]] = (i32)n;
+                S[n++] = B[q];
+                added++;
+            }
+        }
+        if (added == 0) {
+            double ym = yb[0];
+            for (i64 q = 1; q < nb; q++) if (yb[q] > ym) ym = yb[q];
+            double cut = ym - (C->tie_rtol * ym + C->tie_atol);
+            for (i64 q = 0; q < nb; q++) {
+                if (yb[q] >= cut) {
+                    if (n == scap) { scap *= 2; S = (i64 *)realloc(S, sizeof(i64) * (size_t)scap); }
+                    C->st_a[B[q]] = st_s; C->pos_a[B[q]] = (i32)n;
+                    S[n++] = B[q];
+                    break;
+                }
+            }
+        }
+        free(y);
+        if (n > C->closure_cap) {
+            free(a0); free(S); free(ar); free(ac); free(av);
+            free(br); free(bc); free(bv); free(L_gen); free(B);
+            C->R->status = CH_LIMIT_LIVE; C->R->err_int0 = 1; C->R->err_int1 = n;
+            return 0;
+        }
+    }
+    free(a0); free(br); free(bc); free(bv); free(B);
+    C->R->discarded += lost;
+    C->R->fsp_lost += lost;
+
+    memset(op, 0, sizeof(*op));
+    op->kind = LOP_UNIFT; op->ns = ns; op->nd = n; op->n = n;
+    op->ptrA = (i64 *)xmalloc(sizeof(i64) * (size_t)(n + 1));
+    op->idxA = (i64 *)xmalloc(sizeof(i64) * (size_t)(na_e + 1));
+    op->datA = (double *)xmalloc(sizeof(double) * (size_t)(na_e + 1));
+    tm_coo_csr(n, na_e, ar, ac, av, op->ptrA, op->idxA, op->datA);
+    op->ptrAT = (i64 *)xmalloc(sizeof(i64) * (size_t)(n + 1));
+    op->idxAT = (i64 *)xmalloc(sizeof(i64) * (size_t)(na_e + 1));
+    op->datAT = (double *)xmalloc(sizeof(double) * (size_t)(na_e + 1));
+    tm_coo_csr(n, na_e, ac, ar, av, op->ptrAT, op->idxAT, op->datAT);
+    op->L = (double *)xmalloc(sizeof(double) * (size_t)(n + 1));
+    memcpy(op->L, L_gen, sizeof(double) * (size_t)n);
+    op->kept = NULL;
+    free(ar); free(ac); free(av); free(L_gen);
+
+    double *an = (double *)xmalloc(sizeof(double) * (size_t)(n + 1));
+    lump_op_fwd(op, alpha, an, &C->uws, C->uexp_tail);
+    *out_cids = S; *out_np = n; *out_an = an;
+    return 1;
+}
+
+/* Lumped point jump (`_lumped._jump`); returns 1 if jumped, 0 if no compatible target (restart),
+ * -1 on error/LimitExceeded. */
+static int lump_jump(lctx_t *C, const i64 *src_cids, i64 ns, const double *alpha,
+                     i64 j_next, const double *rt,
+                     lump_op_t *op, i64 **out_cids, i64 *out_np, double **out_an) {
+    if (ns == 0 || lump_active(C, rt, C->act_buf) == 0) return 0;
+    int W = C->p->W;
+    i64 Ef = C->Ef;
+    i32 u_next = C->j_to_u[j_next];
+    i64 ne = 0, ecap = ns * 4 + 64;
+    i64 *er = (i64 *)xmalloc(sizeof(i64) * (size_t)ecap);
+    i64 *ec = (i64 *)xmalloc(sizeof(i64) * (size_t)ecap);
+    double *ed = (double *)xmalloc(sizeof(double) * (size_t)ecap);
+    for (i64 i = 0; i < ns; i++) {
+        i64 c = src_cids[i];
+        lprof_t *p = lump_profile(C, c);
+        if (!p) { free(er); free(ec); free(ed); return -1; }
+        const u64 *rep = C->reps + c * W;
+        double st = 0.0;
+        for (i64 q = 0; q < Ef; q++) {
+            double r = rt[map_index(C->ev_base, C->ev_orient, rep, (int)C->ev[q])];
+            C->lev_buf[q] = r;
+            st += r * p->stay[q];
+        }
+        if (st > 0.0 && lump_compat_one(C, c, u_next)) {
+            if (ne == ecap) {
+                ecap *= 2;
+                er = (i64 *)realloc(er, sizeof(i64) * (size_t)ecap);
+                ec = (i64 *)realloc(ec, sizeof(i64) * (size_t)ecap);
+                ed = (double *)realloc(ed, sizeof(double) * (size_t)ecap);
+            }
+            er[ne] = i; ec[ne] = c; ed[ne] = st; ne++;
+        }
+        i64 t = 0;
+        while (t < p->n_tr) {
+            i64 d = p->dc[t];
+            double w = 0.0;
+            while (t < p->n_tr && p->dc[t] == d) { w += C->lev_buf[p->de[t]] * p->df[t]; t++; }
+            if (w > 0.0 && lump_compat_one(C, d, u_next)) {
+                if (ne == ecap) {
+                    ecap *= 2;
+                    er = (i64 *)realloc(er, sizeof(i64) * (size_t)ecap);
+                    ec = (i64 *)realloc(ec, sizeof(i64) * (size_t)ecap);
+                    ed = (double *)realloc(ed, sizeof(double) * (size_t)ecap);
+                }
+                er[ne] = i; ec[ne] = d; ed[ne] = w; ne++;
+            }
+        }
+    }
+    if (ne == 0) { free(er); free(ec); free(ed); return 0; }
+    /* unique sorted destination classes */
+    i32 st_d = ++C->stamp_b;
+    i64 *dst = (i64 *)xmalloc(sizeof(i64) * (size_t)(ne + 1));
+    i64 nd = 0;
+    for (i64 e = 0; e < ne; e++) {
+        i64 d = ec[e];
+        if (C->st_b[d] != st_d) { C->st_b[d] = st_d; dst[nd++] = d; }
+    }
+    if (nd > 1) qsort(dst, (size_t)nd, sizeof(i64), cmp_i64);
+    for (i64 q = 0; q < nd; q++) C->pos_b[dst[q]] = (i32)q;
+    for (i64 e = 0; e < ne; e++) ec[e] = C->pos_b[ec[e]];
+    memset(op, 0, sizeof(*op));
+    op->kind = LOP_COO; op->ns = ns; op->nd = nd;
+    op->ne = ne; op->er = er; op->ec = ec; op->ed = ed;
+    double *an = (double *)xmalloc(sizeof(double) * (size_t)(nd + 1));
+    lump_op_fwd(op, alpha, an, &C->uws, C->uexp_tail);
+    *out_cids = dst; *out_np = nd; *out_an = an;
+    return 1;
+}
+
+static int lump_filter_branch(lctx_t *C, i64 k0, const double *a0, int dir,
+                              lump_op_t *ops, double **alphas) {
+    lump_res_t *R = C->R;
+    i64 n0 = R->n_live[k0];
+    double s0 = 0.0;
+    for (i64 i = 0; i < n0; i++) s0 += a0[i];
+    if (!(s0 > 0.0)) { R->status = CH_ERR_ZERO_NORM; return 0; }
+    double *a = (double *)xmalloc(sizeof(double) * (size_t)(n0 + 1));
+    for (i64 i = 0; i < n0; i++) a[i] = a0[i] / s0;
+    alphas[k0] = a;
+    i64 k = k0;
+    i64 *keep = NULL, keep_cap = 0;
+    while (k + dir >= 0 && k + dir < C->K) {
+        i64 kn = k + dir;
+        i64 lo_k = k < kn ? k : kn, hi_k = k < kn ? kn : k;
+        i64 ns = R->n_live[k];
+        const i64 *src_cids = C->live_cids[k];
+        lump_op_t op; memset(&op, 0, sizeof(op));
+        i64 *dst_cids = NULL, np = 0;
+        double *an = NULL;
+        if (C->itv[lo_k] == C->itv[hi_k]) {
+            if (!lump_hidden(C, lo_k, src_cids, ns, a, &op, &dst_cids, &np, &an)) {
+                free(keep); return 0;
+            }
+        } else {
+            i64 j = (i64)C->itv[lo_k], jn = (i64)C->itv[kn];
+            if (C->tr_kind[j] == 2) { /* RESTART */
+                if (!lump_do_restart(C, ns, jn, C->tr_lo[j], C->tr_hi[j], &op, &dst_cids, &np)) {
+                    free(keep); return 0;
+                }
+                an = (double *)xmalloc(sizeof(double) * (size_t)(np + 1));
+                lump_op_fwd(&op, a, an, &C->uws, C->uexp_tail);
+            } else { /* POINT */
+                const double *rt = C->rates + j * C->n_maps;
+                int jr = lump_jump(C, src_cids, ns, a, jn, rt, &op, &dst_cids, &np, &an);
+                if (jr < 0) { free(keep); return 0; }
+                if (jr == 0) {
+                    if (!lump_do_restart(C, ns, jn, C->tr_lo[j], C->tr_hi[j], &op, &dst_cids, &np)) {
+                        free(keep); return 0;
+                    }
+                    an = (double *)xmalloc(sizeof(double) * (size_t)(np + 1));
+                    lump_op_fwd(&op, a, an, &C->uws, C->uexp_tail);
+                }
+            }
+        }
+        /* emit at kn */
+        lump_apply_emit(C, kn, dst_cids, np, an);
+        double s = 0.0;
+        for (i64 i = 0; i < np; i++) s += an[i];
+        if (!(s > 0.0)) {
+            lump_op_free(&op); free(dst_cids); free(an);
+            if (!lump_do_restart(C, ns, (i64)C->itv[kn], C->pos[lo_k], C->pos[hi_k], &op, &dst_cids, &np)) {
+                free(keep); return 0;
+            }
+            an = (double *)xmalloc(sizeof(double) * (size_t)(np + 1));
+            lump_op_fwd(&op, a, an, &C->uws, C->uexp_tail);
+            lump_apply_emit(C, kn, dst_cids, np, an);
+            s = 0.0;
+            for (i64 i = 0; i < np; i++) s += an[i];
+            if (!(s > 0.0)) {
+                lump_op_free(&op); free(dst_cids); free(an); free(keep);
+                R->status = CH_ERR_RESTART_ZERO;
+                return 0;
+            }
+        }
+        for (i64 i = 0; i < np; i++) an[i] /= s;
+        if (np > keep_cap) {
+            keep_cap = np < 64 ? 64 : np + np / 2;
+            keep = (i64 *)realloc(keep, sizeof(i64) * (size_t)keep_cap);
+        }
+        double dropped = 0.0;
+        i64 nk = prune_core(an, np, C->prune, C->beam_k, C->tie_rtol, C->tie_atol, keep, &dropped, &C->pws);
+        if (nk < np) {
+            lump_op_restrict(&op, keep, nk);
+            i64 *dk = (i64 *)xmalloc(sizeof(i64) * (size_t)(nk + 1));
+            double *ak = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+            double sk = 0.0;
+            for (i64 i = 0; i < nk; i++) {
+                dk[i] = dst_cids[keep[i]];
+                ak[i] = an[keep[i]];
+                sk += ak[i];
+            }
+            for (i64 i = 0; i < nk; i++) ak[i] /= sk;
+            free(dst_cids); free(an);
+            dst_cids = dk; an = ak; np = nk;
+            R->discarded += dropped;
+        }
+        if (np > C->max_live) {
+            lump_op_free(&op); free(dst_cids); free(an); free(keep);
+            R->status = CH_LIMIT_LIVE; R->err_int0 = 2; R->err_int1 = np; R->err_d0 = (double)kn;
+            return 0;
+        }
+        if (np > R->max_live) R->max_live = np;
+        C->live_cids[kn] = dst_cids;
+        R->n_live[kn] = np;
+        ops[k] = op;
+        alphas[kn] = an;
+        a = an;
+        k = kn;
+    }
+    free(keep);
+    return 1;
+}
+
+static double lump_backward_branch(lctx_t *C, i64 k0, int dir, const lump_op_t *ops, double **msgs) {
+    lump_res_t *R = C->R;
+    i64 kend = dir > 0 ? (C->K - 1) : 0;
+    i64 nend = R->n_live[kend];
+    msgs[kend] = (double *)xmalloc(sizeof(double) * (size_t)(nend + 1));
+    for (i64 i = 0; i < nend; i++) msgs[kend][i] = 1.0;
+    double logs = 0.0;
+    double *tmp = NULL; i64 tmp_cap = 0;
+    for (i64 k = kend - dir; dir > 0 ? (k >= k0) : (k <= k0); k -= dir) {
+        i64 kn = k + dir;
+        i64 n_kn = R->n_live[kn], n_k = R->n_live[k];
+        if (n_kn > tmp_cap) {
+            tmp_cap = n_kn < 64 ? 64 : n_kn + n_kn / 2;
+            tmp = (double *)realloc(tmp, sizeof(double) * (size_t)tmp_cap);
+        }
+        memcpy(tmp, msgs[kn], sizeof(double) * (size_t)n_kn);
+        lump_apply_emit(C, kn, C->live_cids[kn], n_kn, tmp);
+        double *v = (double *)xmalloc(sizeof(double) * (size_t)(n_k + 1));
+        lump_op_back(&ops[k], tmp, v, &C->uws, C->uexp_tail);
+        double s = 0.0;
+        for (i64 i = 0; i < n_k; i++) if (v[i] > s) s = v[i];
+        if (!(s > 0.0)) {
+            for (i64 i = 0; i < n_k; i++) v[i] = 1.0;
+            s = 1.0;
+        } else {
+            double inv = 1.0 / s;
+            for (i64 i = 0; i < n_k; i++) v[i] *= inv;
+        }
+        logs += log(s);
+        msgs[k] = v;
+    }
+    free(tmp);
+    return logs;
+}
+
+lump_res_t *tm_run_lumped(
+    const plan_t *p, const plan_t *pj, splan_t *splan,
+    const u64 *fixed_mask, const u64 *fixed_val,
+    const i32 *slot_codes, const i32 *keybits, i64 n_keybits,
+    const i64 *ev, i64 Ef,
+    i64 K, i64 J, i64 n_maps,
+    const i32 *itv, const double *pos,
+    const int8_t *codes, const int8_t *tr_kind, const double *tr_lo, const double *tr_hi,
+    const double *cum, const double *rates,
+    const i64 *root_cands, i64 n_rc,
+    const i32 *ev_base, const i32 *ev_orient, const uint8_t *ev_free,
+    const i32 *evid_ptr, const i32 *evid_b, const i32 *evid_o, const double *evid_pr,
+    i64 n_const, const i32 *const_bits, const double *const_tab, double log_prior,
+    i64 max_live, i64 max_steps, i64 start_steps, i64 closure_cap, i64 beam_k,
+    i64 lump_seed, i64 lump_enum, i64 lump_enum_steps, i64 lump_samples,
+    i64 lump_max_steps, i64 lump_root_cap,
+    double lump_fsp_tol, double prune, double tie_rtol, double tie_atol, double uexp_tail,
+    int fail_on_contra, lump_sample_cb_t sample_cb)
+{
+    int W = p->W, B = p->B;
+    lump_res_t *R = (lump_res_t *)xcalloc(1, sizeof(lump_res_t));
+    R->status = CH_OK;
+    R->W = W; R->B = B; R->K = K;
+    R->n_live = (i64 *)xcalloc((size_t)(K + 1), sizeof(i64));
+    R->live = (u64 **)xcalloc((size_t)(K + 1), sizeof(u64 *));
+    R->post = (double **)xcalloc((size_t)(K + 1), sizeof(double *));
+    R->bitmean = (double **)xcalloc((size_t)(K + 1), sizeof(double *));
+
+    lctx_t C;
+    memset(&C, 0, sizeof(C));
+    C.p = p; C.pj = pj; C.splan = splan;
+    memcpy(C.base_fm, fixed_mask, sizeof(u64) * (size_t)W);
+    memcpy(C.base_fv, fixed_val, sizeof(u64) * (size_t)W);
+    C.keybits = keybits; C.n_keybits = n_keybits;
+    C.ev = ev; C.Ef = Ef;
+    C.K = K; C.J = J; C.n_maps = n_maps;
+    C.itv = itv; C.pos = pos; C.codes = codes;
+    C.tr_kind = tr_kind; C.tr_lo = tr_lo; C.tr_hi = tr_hi;
+    C.cum = cum; C.rates = rates;
+    C.ev_base = ev_base; C.ev_orient = ev_orient; C.ev_free = ev_free;
+    C.evid_ptr = evid_ptr; C.evid_b = evid_b; C.evid_o = evid_o; C.evid_pr = evid_pr;
+    C.n_const = (int)n_const; C.const_bits = const_bits; C.const_tab = const_tab;
+    C.log_prior = log_prior; C.exp_log_prior = exp(log_prior);
+    C.max_live = max_live; C.max_steps = max_steps;
+    C.start_steps = start_steps; C.closure_cap = closure_cap; C.beam_k = beam_k;
+    C.lump_seed = lump_seed; C.lump_enum = lump_enum; C.lump_enum_steps = lump_enum_steps;
+    C.lump_samples = lump_samples; C.lump_max_steps = lump_max_steps;
+    C.lump_root_cap = lump_root_cap; C.lump_fsp_tol = lump_fsp_tol;
+    C.prune = prune; C.tie_rtol = tie_rtol; C.tie_atol = tie_atol;
+    C.uexp_tail = (uexp_tail > 0.0) ? uexp_tail : UEXP_TAIL;
+    C.fail_on_contra = fail_on_contra;
+    C.sample_cb = sample_cb;
+    C.R = R;
+
+    /* deduplicate interval codes and precompute constrained pair lists */
+    C.j_to_u = (i32 *)xmalloc(sizeof(i32) * (size_t)(J + 1));
+    C.u_codes = (const int8_t **)xmalloc(sizeof(const int8_t *) * (size_t)(J + 1));
+    C.n_ucodes = 0;
+    for (i64 j = 0; j < J; j++) {
+        const int8_t *cj = codes + j * p->P;
+        i32 hit = -1;
+        for (i64 u = 0; u < C.n_ucodes; u++) {
+            if (p->P == 0 || memcmp(C.u_codes[u], cj, (size_t)p->P) == 0) { hit = (i32)u; break; }
+        }
+        if (hit < 0) { hit = (i32)C.n_ucodes++; C.u_codes[hit] = cj; }
+        C.j_to_u[j] = hit;
+    }
+    C.u_cp_ptr = (i32 *)xcalloc((size_t)(C.n_ucodes + 1), sizeof(i32));
+    i64 tot_cp = 0;
+    for (i64 u = 0; u < C.n_ucodes; u++) {
+        for (int q = 0; q < p->P; q++) if (C.u_codes[u][q] >= 0) tot_cp++;
+    }
+    C.u_cp_idx = (i32 *)xmalloc(sizeof(i32) * (size_t)(tot_cp + 1));
+    C.u_cp_val = (int8_t *)xmalloc((size_t)(tot_cp + 1));
+    i64 at_cp = 0;
+    for (i64 u = 0; u < C.n_ucodes; u++) {
+        /* nonzero codes first for fast rejection */
+        for (int q = 0; q < p->P; q++) if (C.u_codes[u][q] > 0) {
+            C.u_cp_idx[at_cp] = q; C.u_cp_val[at_cp] = C.u_codes[u][q]; at_cp++;
+        }
+        for (int q = 0; q < p->P; q++) if (C.u_codes[u][q] == 0) {
+            C.u_cp_idx[at_cp] = q; C.u_cp_val[at_cp] = 0; at_cp++;
+        }
+        C.u_cp_ptr[u + 1] = (i32)at_cp;
+    }
+    C.u_cur = (cursor_t **)xcalloc((size_t)(C.n_ucodes + 1), sizeof(cursor_t *));
+
+    C.ctab = tm_ctab_new(p, slot_codes, keybits, n_keybits);
+    scratch_init(p, &C.pc_sc);
+    lenum_ws_init(&C.ews, pj, C.base_fm, C.base_fv, keybits, n_keybits);
+    lnb_ws_init(&C.nws, p, C.ctab);
+    uexp_ws_init(&C.uws);
+    C.lens_buf = (double *)xmalloc(sizeof(double) * (size_t)(n_maps + 1));
+    C.lev_buf = (double *)xmalloc(sizeof(double) * (size_t)(Ef + 1));
+    C.act_buf = (i64 *)xmalloc(sizeof(i64) * (size_t)(p->E + 1));
+    C.live_cids = (i64 **)xcalloc((size_t)(K + 1), sizeof(i64 *));
+
+    lump_op_t *opsL = (lump_op_t *)xcalloc((size_t)(K + 1), sizeof(lump_op_t));
+    lump_op_t *opsR = (lump_op_t *)xcalloc((size_t)(K + 1), sizeof(lump_op_t));
+    double **alphaL = (double **)xcalloc((size_t)(K + 1), sizeof(double *));
+    double **alphaR = (double **)xcalloc((size_t)(K + 1), sizeof(double *));
+    double **msgL = (double **)xcalloc((size_t)(K + 1), sizeof(double *));
+    double **msgR = (double **)xcalloc((size_t)(K + 1), sizeof(double *));
+    double *pi = NULL, *e0 = NULL, *pie0 = NULL;
+
+    /* 1. Choose root */
+    i64 j0 = -1, n_root = 0, *root_cids = NULL;
+    if (!lump_choose_root(&C, root_cands, n_rc, &j0, &root_cids, &n_root)) goto cleanup;
+    i64 k0 = 0;
+    for (i64 k = 0; k < K; k++) if (itv[k] == j0) { k0 = k; break; }
+    R->j0 = j0; R->n_root = n_root; R->max_live = n_root;
+    C.live_cids[k0] = root_cids;
+    R->n_live[k0] = n_root;
+
+    pi = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    if (!lump_compute_pi(&C, root_cids, n_root, pi)) goto cleanup;
+    e0 = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    pie0 = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    for (i64 i = 0; i < n_root; i++) e0[i] = 1.0;
+    lump_apply_emit(&C, k0, root_cids, n_root, e0);
+    for (i64 i = 0; i < n_root; i++) pie0[i] = pi[i] * e0[i];
+
+    /* 2. Left branch */
+    if (!lump_filter_branch(&C, k0, pie0, -1, opsL, alphaL)) goto cleanup;
+    double lsL = lump_backward_branch(&C, k0, -1, opsL, msgL);
+
+    /* 3. Right branch */
+    double *a0R = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    for (i64 i = 0; i < n_root; i++) a0R[i] = pie0[i] * msgL[k0][i];
+    if (!lump_filter_branch(&C, k0, a0R, +1, opsR, alphaR)) { free(a0R); goto cleanup; }
+    free(a0R);
+    double lsR = lump_backward_branch(&C, k0, +1, opsR, msgR);
+
+    /* 4. Root normalizer & log_z */
+    double *w0 = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    double z0 = 0.0;
+    for (i64 i = 0; i < n_root; i++) {
+        w0[i] = pie0[i] * msgR[k0][i] * msgL[k0][i];
+        z0 += w0[i];
+    }
+    if (!(z0 > 0.0)) { free(w0); R->status = CH_ERR_ZERO_NORM; goto cleanup; }
+    R->ls_sum = lsR + lsL;
+    R->log_z = log(z0) + R->ls_sum;
+    R->msgL0 = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    R->msgR0 = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    memcpy(R->msgL0, msgL[k0], sizeof(double) * (size_t)n_root);
+    memcpy(R->msgR0, msgR[k0], sizeof(double) * (size_t)n_root);
+
+    /* 5. Posteriors at root and right branch */
+    R->post[k0] = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+    for (i64 i = 0; i < n_root; i++) R->post[k0][i] = w0[i] / z0;
+    free(w0);
+    for (i64 k = k0 + 1; k < K; k++) {
+        i64 nk = R->n_live[k];
+        double *pk = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+        double gs = 0.0;
+        for (i64 i = 0; i < nk; i++) { pk[i] = alphaR[k][i] * msgR[k][i]; gs += pk[i]; }
+        if (gs > 0.0) { double inv = 1.0 / gs; for (i64 i = 0; i < nk; i++) pk[i] *= inv; }
+        R->post[k] = pk;
+    }
+
+    /* 6. Left branch posteriors (skip rerun when trivial) */
+    int skip_L = (n_root == 1) || (k0 == K - 1);
+    if (!skip_L) {
+        int all_eq = 1;
+        double ref_m = -1.0;
+        for (i64 i = 0; i < n_root; i++) {
+            if (!(pie0[i] > 0.0)) continue;
+            if (ref_m < 0.0) ref_m = msgR[k0][i];
+            else if (msgR[k0][i] != ref_m) { all_eq = 0; break; }
+        }
+        if (all_eq) skip_L = 1;
+    }
+    if (skip_L) {
+        for (i64 k = 0; k < k0; k++) {
+            i64 nk = R->n_live[k];
+            double *pk = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+            double gs = 0.0;
+            for (i64 i = 0; i < nk; i++) { pk[i] = alphaL[k][i] * msgL[k][i]; gs += pk[i]; }
+            if (gs > 0.0) { double inv = 1.0 / gs; for (i64 i = 0; i < nk; i++) pk[i] *= inv; }
+            R->post[k] = pk;
+        }
+    } else {
+        double *a = (double *)xmalloc(sizeof(double) * (size_t)(n_root + 1));
+        double sa = 0.0;
+        for (i64 i = 0; i < n_root; i++) { a[i] = pie0[i] * msgR[k0][i]; sa += a[i]; }
+        if (sa > 0.0) { double inv = 1.0 / sa; for (i64 i = 0; i < n_root; i++) a[i] *= inv; }
+        for (i64 k = k0; k > 0; k--) {
+            i64 kn = k - 1;
+            i64 nk = R->n_live[kn];
+            double *an = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+            lump_op_fwd(&opsL[k], a, an, &C.uws, C.uexp_tail);
+            free(a);
+            lump_apply_emit(&C, kn, C.live_cids[kn], nk, an);
+            double s = 0.0;
+            for (i64 i = 0; i < nk; i++) s += an[i];
+            if (s > 0.0) { double inv = 1.0 / s; for (i64 i = 0; i < nk; i++) an[i] *= inv; }
+            double *pk = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
+            double gs = 0.0;
+            for (i64 i = 0; i < nk; i++) { pk[i] = an[i] * msgL[kn][i]; gs += pk[i]; }
+            if (gs > 0.0) { double inv = 1.0 / gs; for (i64 i = 0; i < nk; i++) pk[i] *= inv; }
+            R->post[kn] = pk;
+            a = an;
+        }
+        free(a);
+    }
+
+    /* 7. Materialize live representative words and bitmean (calls profile on any unprofiled live class, matching _lump_extras) */
+    i64 tot = 0;
+    for (i64 k = 0; k < K; k++) {
+        i64 nk = R->n_live[k];
+        tot += nk;
+        u64 *lw = (u64 *)xmalloc(sizeof(u64) * (size_t)(nk * W + 1));
+        double *bm = (double *)xmalloc(sizeof(double) * (size_t)(nk * B + 1));
+        for (i64 i = 0; i < nk; i++) {
+            i64 cid = C.live_cids[k][i];
+            lprof_t *pr = lump_profile(&C, cid);
+            if (!pr) { free(lw); free(bm); goto cleanup; }
+            memcpy(lw + i * W, C.reps + cid * W, sizeof(u64) * (size_t)W);
+            if (B > 0) memcpy(bm + i * B, pr->bitmean, sizeof(double) * (size_t)B);
+        }
+        R->live[k] = lw;
+        R->bitmean[k] = bm;
+    }
+    R->total_states = tot;
+    R->n_classes = C.n_cls;
+    i64 n_bal = 0, n_g = 0;
+    for (i64 c = 0; c < C.n_cls; c++) {
+        if (C.size_kind[c] == 2) n_bal++;
+        else if (C.size_kind[c] == 3) n_g++;
+    }
+    R->n_balance = n_bal;
+    R->n_guess = n_g;
+
+cleanup:
+    for (i64 k = 0; k < K; k++) {
+        lump_op_free(&opsL[k]); lump_op_free(&opsR[k]);
+        free(alphaL[k]); free(alphaR[k]); free(msgL[k]); free(msgR[k]);
+        free(C.live_cids[k]);
+    }
+    free(opsL); free(opsR); free(alphaL); free(alphaR); free(msgL); free(msgR);
+    free(C.live_cids); free(pi); free(e0); free(pie0);
+    for (i64 u = 0; u < C.n_ucodes; u++) tm_cursor_free(C.u_cur[u]);
+    free(C.u_cur); free(C.j_to_u); free(C.u_codes);
+    free(C.u_cp_ptr); free(C.u_cp_idx); free(C.u_cp_val);
+    for (i64 c = 0; c < C.n_cls; c++) lprof_free(C.prof[c]);
+    free(C.prof); free(C.reps); free(C.log_size); free(C.size_kind);
+    free(C.pc_idx); free(C.pc_arena);
+    free(C.st_a); free(C.pos_a); free(C.st_b); free(C.pos_b);
+    tm_ctab_free(C.ctab);
+    scratch_free(&C.pc_sc); lenum_ws_free(&C.ews); lnb_ws_free(&C.nws);
+    uexp_ws_free(&C.uws); prune_ws_free(&C.pws);
+    free(C.lens_buf); free(C.lev_buf); free(C.act_buf);
+    return R;
+}
+
+void tm_lumped_meta(const lump_res_t *R, i64 *iinfo, double *dinfo) {
+    iinfo[0] = R->status;
+    iinfo[1] = R->steps;
+    iinfo[2] = R->max_live;
+    iinfo[3] = R->restarts;
+    iinfo[4] = R->total_states;
+    iinfo[5] = R->err_int0;
+    iinfo[6] = R->err_int1;
+    iinfo[7] = R->n_rpos;
+    iinfo[8] = R->j0;
+    iinfo[9] = R->n_root;
+    iinfo[10] = R->n_tried;
+    iinfo[11] = R->n_classes;
+    iinfo[12] = R->n_profiled;
+    iinfo[13] = R->n_sampled;
+    iinfo[14] = R->max_enum;
+    iinfo[15] = R->c_steps;
+    iinfo[16] = R->n_balance;
+    iinfo[17] = R->n_guess;
+    iinfo[18] = R->root_truncated;
+    dinfo[0] = R->log_z;
+    dinfo[1] = R->discarded;
+    dinfo[2] = R->err_d0;
+    dinfo[3] = R->err_d1;
+    dinfo[4] = R->fsp_lost;
+    dinfo[5] = R->ls_sum;
+}
+
+void tm_lumped_fetch(const lump_res_t *R, i64 *site_off, u64 *all_words, double *all_post,
+                     double *all_bitmean, double *msgL0, double *msgR0, double *rpos, i64 *tried) {
+    if (R->n_tried && tried) memcpy(tried, R->tried, sizeof(i64) * (size_t)(3 * R->n_tried));
+    if (R->status != CH_OK) return;
+    i64 off = 0;
+    int W = R->W, B = R->B;
+    site_off[0] = 0;
+    for (i64 k = 0; k < R->K; k++) {
+        i64 nk = R->n_live[k];
+        if (nk) {
+            memcpy(all_words + off * W, R->live[k], sizeof(u64) * (size_t)(nk * W));
+            memcpy(all_post + off, R->post[k], sizeof(double) * (size_t)nk);
+            if (B > 0) memcpy(all_bitmean + off * B, R->bitmean[k], sizeof(double) * (size_t)(nk * B));
+        }
+        off += nk;
+        site_off[k + 1] = off;
+    }
+    if (R->msgL0 && msgL0) memcpy(msgL0, R->msgL0, sizeof(double) * (size_t)R->n_root);
+    if (R->msgR0 && msgR0) memcpy(msgR0, R->msgR0, sizeof(double) * (size_t)R->n_root);
+    if (R->n_rpos && rpos) memcpy(rpos, R->rpos, sizeof(double) * (size_t)(2 * R->n_rpos));
 }

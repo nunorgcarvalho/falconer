@@ -29,11 +29,19 @@ from ._compile import compile_pedigree
 __all__ = ['couple_window', 'ShapeCache']
 
 
-def couple_window(fam, couple, degree):
+def couple_window(fam, couple, degree, *, max_genotyped_relatives=None):
     r"""The window of couple `couple` (index into `fam.couples()`) at degree cap `degree`
     (module notes): dict(nodes (n,) graph nodes, mother, father (n,) local parents, genotyped
     (n,) bool, sex (n,) int8, targets (local latent couple members)), or None when the couple
-    has no genotyped child or no latent member."""
+    has no genotyped child or no latent member.
+
+    max_genotyped_relatives  optional adaptive cap on the total number of genotyped people in
+                    the window (FALC-A1; default None, exact uncapped).  When set and
+                    `degree > 2`, every nuclear member (genotyped parent, genotyped children)
+                    and every degree-2 genotyped relative is always retained, and degree-3+
+                    genotyped relatives fill the remaining slots ranked by kinship to the
+                    latent parent(s) (balancing both latent parents on equal-kinship ties,
+                    then higher kinship to the couple's genotyped children, then node index)."""
     cp = fam.couples()
     M, F = int(cp.mother[couple]), int(cp.father[couple])
     gen = fam.genotyped
@@ -41,9 +49,57 @@ def couple_window(fam, couple, degree):
     gk = kids[gen[kids]]
     if not gk.size or (gen[M] and gen[F]):
         return None
-    rel = fam.relatives(gk, int(degree), min_degree=1, genotyped_only=False)
+    deg = int(degree)
+    if max_genotyped_relatives is not None:
+        cap = int(max_genotyped_relatives)
+        if cap < 0:
+            raise ValueError('max_genotyped_relatives must be >= 0')
+    else:
+        cap = None
+    rel = fam.relatives(gk, deg, min_degree=1, genotyped_only=False)
     near = np.unique(np.concatenate([gk, rel.nodes, [M, F]])).astype(np.int64)
     ev = near[gen[near]]
+    if cap is not None and deg > 2 and ev.size > cap:
+        # Retain all nuclear (couple + genotyped children) and degree-2 genotyped relatives;
+        # fill remaining slots from degree-3+ relatives ranked by kinship to latent parents.
+        rel2 = fam.relatives(gk, 2, min_degree=1, genotyped_only=False)
+        near2 = np.unique(np.concatenate([gk, rel2.nodes, [M, F]])).astype(np.int64)
+        ev_core = near2[gen[near2]]
+        slots = cap - int(ev_core.size)
+        if slots <= 0:
+            ev = ev_core
+        else:
+            core_set = set(ev_core.tolist())
+            cand = np.array([v for v in ev.tolist() if v not in core_set], dtype=np.int64)
+            lat = [p for p in (M, F) if not gen[p]]
+            all_q = np.unique(np.concatenate([np.array(lat, dtype=np.int64), gk, ev_core, cand]))
+            km = fam.kinship_matrix(all_q)
+            qpos = {int(v): i for i, v in enumerate(all_q.tolist())}
+            lat_idx = [qpos[p] for p in lat]
+            gk_idx = [qpos[int(k)] for k in gk.tolist()]
+            core_idx = [qpos[int(u)] for u in ev_core.tolist()]
+            cand_idx = [qpos[int(v)] for v in cand.tolist()]
+            k_lat = km[np.ix_(cand_idx, lat_idx)]              # (n_cand, n_lat)
+            k_lat_sum = k_lat.sum(axis=1)
+            k_gk_max = km[np.ix_(cand_idx, gk_idx)].max(axis=1)
+            side_load = km[np.ix_(core_idx, lat_idx)].sum(axis=0).astype(np.float64)
+            chosen = []
+            rem = list(range(cand.size))
+            for _ in range(min(slots, cand.size)):
+                inv_load = 1.0 / (1.0 + side_load)
+                best_pos = max(
+                    range(len(rem)),
+                    key=lambda pos: (
+                        round(float(k_lat_sum[rem[pos]]), 12),
+                        round(float(k_lat[rem[pos]] @ inv_load), 12),
+                        round(float(k_gk_max[rem[pos]]), 12),
+                        -int(cand[rem[pos]]),
+                    ),
+                )
+                ci = rem.pop(best_pos)
+                chosen.append(int(cand[ci]))
+                side_load += k_lat[ci]
+            ev = np.sort(np.concatenate([ev_core, np.array(chosen, dtype=np.int64)]))
     sub = _subpedigree(fam, np.array([M, F], dtype=np.int64), ev, set(near.tolist()))
     if sub is None:
         return None

@@ -508,3 +508,39 @@ def test_phase2_preset_accuracy_and_parity():
         assert 0.85 < _calibration_slope(s_w, r_w_fast) < 1.15
         assert r_w_fb.diagnostics['transmission']['n_chroms_fallback_cap'] == dw['n_chroms']
         assert np.allclose(r_w_fb.theta_perp, r_w_d2.theta_perp, atol=1e-3)
+
+
+def test_trace_couple_fast_merges_opts():
+    """`trace_couple(..., mode='fast', opts=...)` merges preset chain settings into caller
+    `opts` for fields left at `ChainOptions()` defaults while preserving explicit caller
+    overrides, matching `Transmission._resolve_phase2()`."""
+    from falconer.fam_impute.methods.transmission import _segment_index
+    s = tft.Sim(tft.relative_families(n=1), m=60, seed=5)
+    seg = _segment_index(s.segments(), s.fam, None)
+    maps = SexMaps.uniform({'0': tft.L_CM, '1': tft.L_CM}, 1.0)
+    ids = np.array([str(int(s.row[v])) if s.gen[v] else '~n%d' % v
+                    for v in range(s.fam.n_nodes)])
+    cp = s.fam.couples()
+    c = [i for i in range(cp.n) if s.gen[cp.children_of(i)].any()
+         and not (s.gen[cp.mother[i]] and s.gen[cp.father[i]])][0]
+
+    # Caller overrides max_live only -> preset uexp_tail/beam_k/lump_* merge in
+    ct1 = trace_couple(s.fam, c, seg, maps, 'phased', ids=ids, mode='fast',
+                       opts=ChainOptions(max_live=4000))
+    lim1 = next(iter(ct1.chroms.values())).diagnostics['limits']
+    assert lim1['max_live'] == 4000
+    assert lim1['uexp_tail'] == 1e-12
+    assert lim1['beam_k'] == 512
+
+    # Explicit non-default override (beam_k=128) is preserved while uexp_tail still merges
+    ct2 = trace_couple(s.fam, c, seg, maps, 'phased', ids=ids, mode='fast',
+                       opts=ChainOptions(max_live=4000, beam_k=128))
+    lim2 = next(iter(ct2.chroms.values())).diagnostics['limits']
+    assert lim2['max_live'] == 4000
+    assert lim2['beam_k'] == 128
+    assert lim2['uexp_tail'] == 1e-12
+
+    # Caller's original ChainOptions instance is not mutated
+    caller_opts = ChainOptions(max_live=4000)
+    trace_couple(s.fam, c, seg, maps, 'phased', ids=ids, mode='fast', opts=caller_opts)
+    assert caller_opts.beam_k is None and caller_opts.uexp_tail == 1e-18

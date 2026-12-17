@@ -372,6 +372,194 @@ def test_trace_uses_lumped_over_the_limit():
     assert done, 'no chromosome went lumped at cap 3 with max_live=20'
 
 
+def test_lumped_c_vs_python_exact_parity():
+    """Exact C port of LumpedRunner matches Python LumpedRunner to <= 1e-12 across unphased,
+    phased, switch, unoriented, evidence, restarts, sampled classes (n > lump_samples),
+    prune=0 / prune=1e-6, beam_k, limit hits, and downstream read_ibd carriers/kinships."""
+    from falconer.fam_impute.transmission import _kernel
+    from falconer.fam_impute.transmission._states import LimitExceeded
+    if not _kernel.available():
+        return
+
+    sp_tests = _load_sibling('tm2_speedup_tests_c', 'test_transmission_speedups.py')
+
+    cases = [
+        ('unphased_aunt', dict(nkids=2, mat='aunt', pat='aunt'), False, 0.0, False, 1.6,
+         ChainOptions(prune=1e-6, knot_cm=15.0)),
+        ('phased_cousin_aunt_switch', dict(nkids=2, mat='cousin', pat='aunt', lab=True),
+         True, 0.008, False, 1.6, ChainOptions(prune=1e-6, knot_cm=15.0)),
+        ('unoriented', dict(nkids=2, mat='cousin'), False, 0.0, True, 1.4,
+         ChainOptions(prune=0.0, knot_cm=20.0)),
+        ('sampled_classes_cb', dict(nkids=2, mat='aunt', pat='aunt', lab=True),
+         True, 0.005, False, 1.6,
+         ChainOptions(prune=1e-6, knot_cm=15.0, lump_samples=4, lump_enum=2000)),
+        ('beam_and_uexp', dict(nkids=2, mat='aunt_cousin', lab=True),
+         True, 0.005, False, 1.6,
+         ChainOptions(prune=1e-6, beam_k=16, uexp_tail=1e-12, knot_cm=15.0)),
+    ]
+
+    for name, kw, lab, sw, unor, ratio, opts in cases:
+        spec = family(kw, lab, switch=sw, unor=unor, ratio=ratio, L=150.0)
+        tr = path_track(spec, 11)
+        with _kernel.use_kernel(True):
+            rc = run_chain(spec, tr, opts, chain='lumped')
+        with _kernel.use_kernel(False):
+            rp = run_chain(spec, tr, opts, chain='lumped')
+
+        assert abs(rc.log_z - rp.log_z) <= 1e-12 * max(1.0, abs(rp.log_z)), (
+            name, rc.log_z, rp.log_z)
+        assert rc.diagnostics['lump']['classes'] == rp.diagnostics['lump']['classes'], name
+        assert rc.diagnostics['lump']['profiled'] == rp.diagnostics['lump']['profiled'], name
+        assert rc.diagnostics['lump']['evaluations'] == rp.diagnostics['lump']['evaluations'], name
+        assert rc.diagnostics['restarts'] == rp.diagnostics['restarts'], name
+        assert rc.diagnostics['root'] == rp.diagnostics['root'], name
+        assert rc.diagnostics['log_z_complete'] == rp.diagnostics['log_z_complete'], name
+        assert abs(rc.diagnostics['lump']['fsp_lost'] - rp.diagnostics['lump']['fsp_lost']) <= 1e-12, name
+        assert len(rc.post) == len(rp.post)
+        for k in range(len(rc.post)):
+            assert np.array_equal(rc.live[k], rp.live[k]), (name, k)
+            assert np.allclose(rc.post[k], rp.post[k], rtol=0.0, atol=1e-12), (name, k)
+            assert np.allclose(rc.bit_mean[k], rp.bit_mean[k], rtol=0.0, atol=1e-12), (name, k)
+
+    # Origin evidence + restarts (contradiction track)
+    P, tg = tc.proto(nkids=2, mat='cousin', pat='aunt', lab=True)
+    cp = tc.compiled(P, tg, True)
+    lb = sorted(cp.label_bit.values())
+    ev = [(10.0, lb[0], -1, 0.85), (90.0, lb[1], -1, 0.25)]
+    spec_ev = tc.make_spec(cp, L=200.0, switch=0.005, evidence=ev)
+    tr_ev = tc.track_from_path(spec_ev.sp,
+                               tc.simulate_path(spec_ev, 200.0, np.random.default_rng(5)), 200.0)
+    trc = sp_tests.contradiction_track(spec_ev.sp, tr_ev)
+    opts_ev = ChainOptions(prune=1e-6, lump_samples=6)
+    with _kernel.use_kernel(True):
+        rc = run_chain(spec_ev, trc, opts_ev, chain='lumped')
+    with _kernel.use_kernel(False):
+        rp = run_chain(spec_ev, trc, opts_ev, chain='lumped')
+    assert abs(rc.log_z - rp.log_z) <= 1e-12 * max(1.0, abs(rp.log_z))
+    assert rc.diagnostics['restarts'] == rp.diagnostics['restarts']
+    assert rc.diagnostics['skipped'] == rp.diagnostics['skipped']
+    for k in range(len(rc.post)):
+        assert np.array_equal(rc.live[k], rp.live[k])
+        assert np.allclose(rc.post[k], rp.post[k], rtol=0.0, atol=1e-12)
+
+    # Limit hits: live, steps, start -> same ChainLimit.what in C and Python
+    spec_lim = family(dict(nkids=2, mat='aunt', pat='aunt', lab=True), True, switch=0.005, L=150.0)
+    tr_lim = path_track(spec_lim, 13)
+    for lim_opts in (ChainOptions(max_live=2),
+                     ChainOptions(lump_max_steps=5),
+                     ChainOptions(start_steps=1)):
+        got = {}
+        for use_c in (True, False):
+            with _kernel.use_kernel(use_c):
+                try:
+                    run_chain(spec_lim, tr_lim, lim_opts, chain='lumped')
+                    got[use_c] = None
+                except LimitExceeded as ex:
+                    got[use_c] = ex.what
+        assert got[True] is not None and got[True] == got[False], (lim_opts, got)
+
+    # Downstream read_ibd carriers and kinship parity (C vs Python lumped)
+    from falconer.fam_impute.transmission import LabelModel, SexMaps, trace_pedigree
+    from falconer.fam_impute.transmission._carriers import MatePair, read_ibd
+    from falconer.ped_impute.segments import SegmentIndex
+
+    P2, tg2 = tc.proto(nkids=2, mat='cousin', pat='aunt', lab=True)
+    cp2 = tc.compiled(P2, tg2, True)
+    spec2 = tc.make_spec(cp2, L=120.0, switch=0.005)
+    pts2 = tc.simulate_path(spec2, 120.0, np.random.default_rng(19))
+    gid = ['n%d' % v for v in range(len(P2.mo))]
+    ids_obs = [gid[int(cp2.nodes[v])] for v in cp2.observed.tolist()]
+    seg2 = SegmentIndex(tc.segments_from_path(spec2.sp, ids_obs, pts2, 120.0, phased=True))
+    maps2 = SexMaps.uniform({'1': 120.0}, 1.0)
+    labels2 = LabelModel.preset('phased', ids_obs, switch_per_cm=0.005)
+    opts2 = ChainOptions(prune=1e-6, knot_cm=15.0, lump_samples=8)
+    with _kernel.use_kernel(True):
+        ct_c = trace_pedigree(cp2, gid, seg2, maps2, labels2, opts=opts2, lumped='always')['1']
+    with _kernel.use_kernel(False):
+        ct_p = trace_pedigree(cp2, gid, seg2, maps2, labels2, opts=opts2, lumped='always')['1']
+    assert abs(ct_c.log_z - ct_p.log_z) <= 1e-12 * max(1.0, abs(ct_p.log_z))
+    mo_id, fa_id = gid[int(tg2[0])], gid[int(tg2[1])]
+    kids_ids = tuple(gid[v] for v in range(len(P2.mo))
+                     if P2.mo[v] == tg2[0] and P2.fa[v] == tg2[1])
+    pairs = [MatePair(mo_id, fa_id, kids_ids)]
+    cm_c, wk_c = read_ibd(ct_c, pairs)
+    cm_p, wk_p = read_ibd(ct_p, pairs)
+    assert np.allclose(cm_c.q, cm_p.q, rtol=0.0, atol=1e-12)
+    assert np.allclose(cm_c.uncovered, cm_p.uncovered, rtol=0.0, atol=1e-12)
+    assert np.allclose(wk_c.ibd, wk_p.ibd, rtol=0.0, atol=1e-12)
+
+
+def test_lumped_thread_invariance():
+    """C LumpedRunner + read_ibd + read_chrom are invariant across OMP_NUM_THREADS=1, 2, 4."""
+    import json
+    import subprocess
+    from falconer.fam_impute.transmission import _kernel
+    if not _kernel.available():
+        return
+
+    code = r"""
+import json, os, sys
+import numpy as np
+sys.path.insert(0, os.environ['TEST_API_DIR'])
+import test_transmission_chain as tc
+from falconer.fam_impute.transmission import (
+    ChainOptions, LabelModel, SexMaps, read_chrom, trace_pedigree,
+)
+from falconer.fam_impute.transmission._carriers import MatePair, read_ibd
+from falconer.ped_impute.segments import SegmentIndex
+
+P, tg = tc.proto(nkids=2, mat='cousin', pat='aunt', lab=True)
+cp = tc.compiled(P, tg, True)
+L = 120.0
+spec = tc.make_spec(cp, L=L, switch=0.005)
+pts = tc.simulate_path(spec, L, np.random.default_rng(23))
+gid = ['n%d' % v for v in range(len(P.mo))]
+ids_obs = [gid[int(cp.nodes[v])] for v in cp.observed.tolist()]
+seg = SegmentIndex(tc.segments_from_path(spec.sp, ids_obs, pts, L, phased=True))
+maps = SexMaps.uniform({'1': L}, 1.0)
+labels = LabelModel.preset('phased', ids_obs, switch_per_cm=0.005)
+opts = ChainOptions(prune=1e-6, knot_cm=15.0, lump_samples=8)
+ct = trace_pedigree(cp, gid, seg, maps, labels, opts=opts, lumped='always')['1']
+mo_id, fa_id = gid[int(tg[0])], gid[int(tg[1])]
+kids = tuple(gid[v] for v in range(len(P.mo)) if P.mo[v] == tg[0] and P.fa[v] == tg[1])
+cm, wk = read_ibd(ct, [MatePair(mo_id, fa_id, kids)])
+rng = np.random.default_rng(29)
+M = 100
+x = np.linspace(1.0, L - 1.0, M)
+f = rng.uniform(0.1, 0.5, M)
+haps = (rng.random((len(ids_obs), M, 2)) < f[None, :, None]).astype(np.int8)
+G = haps.sum(axis=2).astype(np.int8)
+rd = read_chrom(ct, x, ids_obs, G, f, haps=haps, error=1e-3, couple=(mo_id, fa_id), probands=kids)
+out = dict(
+    log_z=float(ct.log_z),
+    q=cm.q.ravel().tolist(),
+    uncovered=cm.uncovered.ravel().tolist(),
+    ibd=wk.ibd.ravel().tolist(),
+    par_sum=rd.par_sum.ravel().tolist(),
+    par_var=rd.par_var.ravel().tolist(),
+)
+print(json.dumps(out))
+"""
+    results = {}
+    base_env = os.environ.copy()
+    base_env['TEST_API_DIR'] = os.path.dirname(os.path.abspath(__file__))
+    base_env['PYTHONPATH'] = ROOT + (':' + base_env['PYTHONPATH'] if base_env.get('PYTHONPATH') else '')
+    for nt in (1, 2, 4):
+        env = dict(base_env, OMP_NUM_THREADS=str(nt), OPENBLAS_NUM_THREADS=str(nt))
+        proc = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True,
+                              text=True, check=True)
+        results[nt] = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    ref = results[1]
+    for nt in (2, 4):
+        cur = results[nt]
+        assert abs(cur['log_z'] - ref['log_z']) <= 1e-13, (nt, cur['log_z'], ref['log_z'])
+        for k in ('q', 'uncovered', 'ibd', 'par_sum', 'par_var'):
+            a = np.asarray(ref[k], dtype=np.float64)
+            b = np.asarray(cur[k], dtype=np.float64)
+            assert np.max(np.abs(a - b)) <= 1e-13, (nt, k, float(np.max(np.abs(a - b))))
+
+
 if __name__ == '__main__':
     import time
     for k, f in list(globals().items()):

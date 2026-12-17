@@ -102,20 +102,23 @@ _SIG = {
     'tm_nb_free': (None, [VP]),
     'tm_coo_csr': (None, [I64, I64, VP, VP, VP, VP, VP, VP]),
     'tm_uexp': (I64, [I64, VP, VP, VP, VP, VP, VP, I64]),
+    'tm_uexp_tol': (I64, [I64, VP, VP, VP, VP, VP, VP, I64, C.c_double]),
     'tm_uexp_io': (None, [I64, VP, VP, VP, VP, I64, VP, VP, I64, VP, VP]),
+    'tm_uexp_io_tol': (None, [I64, VP, VP, VP, VP, I64, VP, VP, I64, VP, VP, C.c_double]),
     'tm_hidden': (VP, [VP, VP, I64, VP, VP, I64, VP, VP, VP, I64, I64, VP]),
     'tm_hidden_fetch': (None, [VP, VP, VP, VP, VP, VP, VP]),
     'tm_hidden_ne': (I64, [VP]),
     'tm_hidden_free': (None, [VP]),
     'tm_prune': (I64, [VP, I64, C.c_double, C.c_double, C.c_double, VP, VP]),
+    'tm_prune_beam': (I64, [VP, I64, C.c_double, I64, C.c_double, C.c_double, VP, VP]),
     'tm_run_chain': (VP, [VP, VP, I64, I64, I64, VP, VP, VP, VP, VP, VP, VP, VP, VP, VP, VP,
                           VP, VP, VP, VP, I64, VP, VP, C.c_double, I64, I64, VP, I64, I64, I64,
-                          I64, I64, C.c_double, C.c_double, C.c_double, C.c_int]),
+                          I64, I64, C.c_double, C.c_double, C.c_double, C.c_int, C.c_double, I64]),
     'tm_chain_meta': (None, [VP, VP, VP]),
     'tm_chain_fetch': (None, [VP, VP, VP, VP, VP, VP, VP]),
     'tm_chain_free': (None, [VP]),
     'tm_label_post': (None, [VP, VP, VP, I64, C.c_int, I64, VP, VP, VP]),
-    'tm_extract_configs': (VP, [VP, VP, VP, VP, I64, VP, C.c_double, VP, VP]),
+    'tm_extract_configs': (VP, [VP, VP, VP, VP, I64, VP, C.c_double, C.c_double, C.c_int, VP, VP]),
     'tm_extract_configs_fetch': (None, [VP, I64, VP, VP, VP, VP, VP]),
     'tm_extract_configs_free': (None, [VP]),
 }
@@ -613,8 +616,9 @@ class Generator:
     """A hidden-move generator A = O - diag(L) (O symmetric, nonnegative, from COO entries;
     L each state's total rate) whose `expm(x)` is exp(A) x by uniformization (K10)."""
 
-    def __init__(self, lib, n, rows, cols, w, L):
+    def __init__(self, lib, n, rows, cols, w, L, uexp_tail=1e-18):
         self.lib, self.n = lib, int(n)
+        self.uexp_tail = float(uexp_tail)
         rows, cols = _i64(rows), _i64(cols)
         w = np.ascontiguousarray(w, np.float64)
         ne = rows.size
@@ -627,9 +631,10 @@ class Generator:
         self._args = (_a(self.ptr), _a(self.idx), _a(self.dat), _a(self.L))
 
     @classmethod
-    def from_csr(cls, lib, ptr, idx, dat, L):
+    def from_csr(cls, lib, ptr, idx, dat, L, uexp_tail=1e-18):
         g = cls.__new__(cls)
         g.lib, g.n = lib, int(L.shape[0])
+        g.uexp_tail = float(uexp_tail)
         g.ptr, g.idx, g.dat, g.L = ptr, idx, dat, L
         g._args = (_a(ptr), _a(idx), _a(dat), _a(L))
         return g
@@ -637,19 +642,26 @@ class Generator:
     def expm(self, x):
         x = np.ascontiguousarray(x, np.float64)
         y = np.empty_like(x)
-        self.lib.tm_uexp(self.n, *self._args, _a(x), _a(y), 1)
+        if self.uexp_tail == 1e-18:
+            self.lib.tm_uexp(self.n, *self._args, _a(x), _a(y), 1)
+        else:
+            self.lib.tm_uexp_tol(self.n, *self._args, _a(x), _a(y), 1, self.uexp_tail)
         return y
 
     def expm_io(self, in_idx, v, out_idx):
         """y = exp(A) x with x zero but x[in_idx] = v; returns y[out_idx]."""
         v = np.ascontiguousarray(v, np.float64)
         out = np.empty(out_idx.size, np.float64)
-        self.lib.tm_uexp_io(self.n, *self._args, in_idx.size, _a(in_idx), _a(v), out_idx.size,
-                            _a(out_idx), _a(out))
+        if self.uexp_tail == 1e-18:
+            self.lib.tm_uexp_io(self.n, *self._args, in_idx.size, _a(in_idx), _a(v), out_idx.size,
+                                _a(out_idx), _a(out))
+        else:
+            self.lib.tm_uexp_io_tol(self.n, *self._args, in_idx.size, _a(in_idx), _a(v),
+                                    out_idx.size, _a(out_idx), _a(out), self.uexp_tail)
         return out
 
 
-def hidden(h, src, codes, act, ev_base, ev_orient, lens, budget, cap):
+def hidden(h, src, codes, act, ev_base, ev_orient, lens, budget, cap, uexp_tail=1e-18):
     """A whole hidden step (K11, `_Runner._hidden` without links): (steps, status, size,
     sorted closure (packed), its `Generator`, the sources' indices in it, any non-finite
     rate).  status as `closure`; on a nonzero status the rest is None."""
@@ -677,23 +689,28 @@ def hidden(h, src, codes, act, ev_base, ev_orient, lens, budget, cap):
         h.lib.tm_hidden_fetch(H, _a(X), _a(ptr), _a(idx), _a(dat), _a(L), _a(sidx))
     finally:
         h.lib.tm_hidden_free(H)
-    return (steps, 0, size, to_packed(X, h.nbytes), Generator.from_csr(h.lib, ptr, idx, dat, L),
+    return (steps, 0, size, to_packed(X, h.nbytes),
+            Generator.from_csr(h.lib, ptr, idx, dat, L, uexp_tail=uexp_tail),
             sidx, bool(bad))
 
 
 # ---- K12 (TM-7) --------------------------------------------------------------------------------
 
-def prune(a, level, rtol, atol):
-    """`_Runner._prune`'s decision (level > 0, a.size > 1): (kept indices, increasing; dropped
-    mass), exactly as the numpy code (the same sort, tie groups and sequential sums), or None
-    when the kernel is off."""
+def prune(a, level, rtol, atol, beam_k=None):
+    """`_Runner._prune`'s decision: (kept indices, increasing; dropped mass), matching the
+    numpy code (including optional `beam_k` live-state cap), or None when the kernel is off."""
     if not active():
         return None
     a = np.ascontiguousarray(a, np.float64)
     keep = np.empty(a.size, np.int64)
     dr = np.zeros(1)
-    nk = int(_lib().tm_prune(_a(a), a.size, float(level), float(rtol), float(atol), _a(keep),
-                             _a(dr)))
+    bk = 0 if (beam_k is None or int(beam_k) <= 0) else int(beam_k)
+    if bk:
+        nk = int(_lib().tm_prune_beam(_a(a), a.size, float(level), bk, float(rtol), float(atol),
+                                      _a(keep), _a(dr)))
+    else:
+        nk = int(_lib().tm_prune(_a(a), a.size, float(level), float(rtol), float(atol), _a(keep),
+                                 _a(dr)))
     return keep[:nk], float(dr[0])
 
 
@@ -703,7 +720,8 @@ def run_chain_c(h, splan, K, J, n_maps, itv, pos, codes, tr_kind, tr_lo, tr_hi, 
                 ev_base, ev_orient, ev_free, evid_ptr, evid_b, evid_o, evid_pr,
                 const_bits, const_tab, log_prior, k0, root_packed,
                 max_live, max_steps, start_steps, closure_cap, steps_so_far,
-                prune_level, tie_rtol, tie_atol, fail_on_contra):
+                prune_level, tie_rtol, tie_atol, fail_on_contra,
+                uexp_tail=1e-18, beam_k=None):
     """Fused no-link exact chain in C (`tm_run_chain`).  Returns a dict with status, scalars,
     and flat arrays (all_words, all_post, site_off, msgL0, msgR0, rpos) on status == 0."""
     itv = np.ascontiguousarray(itv, np.int32)
@@ -751,6 +769,7 @@ def run_chain_c(h, splan, K, J, n_maps, itv, pos, codes, tr_kind, tr_lo, tr_hi, 
         float(log_prior), int(k0), n_root, _a(root_words),
         int(max_live), int(max_steps), int(start_steps), int(closure_cap), int(steps_so_far),
         float(prune_level), float(tie_rtol), float(tie_atol), int(bool(fail_on_contra)),
+        float(uexp_tail), 0 if (beam_k is None or int(beam_k) <= 0) else int(beam_k),
     )
     try:
         iinfo = np.zeros(8, np.int64)
@@ -814,7 +833,8 @@ def label_post(all_words, all_post, site_off, W, bb, ob):
     return out
 
 
-def extract_configs(h, all_words, all_post, site_off, obs_kind, min_weight):
+def extract_configs(h, all_words, all_post, site_off, obs_kind, min_weight,
+                    max_cum_mass=1.0, renormalize=False):
     """Extract canonical integer configuration tables across all K sites directly from u64
     live states (no links): returns (cfg_ncls, cfg_slots, site_ptr, site_cid, site_w, dropped)."""
     K = int(site_off.size) - 1
@@ -827,13 +847,14 @@ def extract_configs(h, all_words, all_post, site_off, obs_kind, min_weight):
     _z8 = np.zeros(1, np.int8)
     _z64 = np.zeros(1, np.uint64)
     _zf = np.zeros(1, np.float64)
+    mcm = 1.0 if max_cum_mass is None else float(max_cum_mass)
     ptr = h.lib.tm_extract_configs(
         h.ptr,
         _a(all_words) if all_words.size else _a(_z64),
         _a(all_post) if all_post.size else _a(_zf),
         _a(site_off), K,
         _a(obs_kind) if obs_kind.size else _a(_z8),
-        float(min_weight), _a(info), _a(dropped),
+        float(min_weight), mcm, int(bool(renormalize)), _a(info), _a(dropped),
     )
     try:
         n_cfg, tot_kept = int(info[0]), int(info[1])

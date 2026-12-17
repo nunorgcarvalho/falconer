@@ -1771,7 +1771,8 @@ void tm_coo_csr(i64 n, i64 ne, const i64 *r, const i64 *c, const double *w, i64 
  * ne == 0, n == 1, and n == 2 (cancellation-free analytical 2x2 exponential), and pre-scaled
  * sdat[jj] = dat[jj] * inv for general n > 2. */
 static i64 uexp_core(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
-                     const double *x, double *y, i64 nv, uexp_ws_t *ws) {
+                     const double *x, double *y, i64 nv, uexp_ws_t *ws, double tail) {
+    double eff_tail = (tail > 0.0) ? tail : UEXP_TAIL;
     if (n <= 0 || nv <= 0) return 0;
     i64 ne = ptr[n];
     /* exact fast path: diagonal generator (includes n == 1 with no self-loop) */
@@ -1870,7 +1871,7 @@ static i64 uexp_core(i64 n, const i64 *ptr, const i64 *idx, const double *dat, c
                 }
                 double *tmp = u; u = v; v = tmp;
                 if (q == 0) prods++;
-                if ((double)k > t && p * (double)(k + 1) / ((double)(k + 1) - t) < UEXP_TAIL) break;
+                if ((double)k > t && p * (double)(k + 1) / ((double)(k + 1) - t) < eff_tail) break;
             }
         }
     }
@@ -1882,12 +1883,17 @@ static i64 uexp_core(i64 n, const i64 *ptr, const i64 *idx, const double *dat, c
  * returns the number of products by P per vector */
 i64 tm_uexp(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
             const double *x, double *y, i64 nv) {
-    return uexp_core(n, ptr, idx, dat, L, x, y, nv, NULL);
+    return uexp_core(n, ptr, idx, dat, L, x, y, nv, NULL, UEXP_TAIL);
+}
+
+i64 tm_uexp_tol(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
+                const double *x, double *y, i64 nv, double tail) {
+    return uexp_core(n, ptr, idx, dat, L, x, y, nv, NULL, tail);
 }
 
 static void uexp_io_ws(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
                        i64 nin, const i64 *in_idx, const double *v, i64 nout, const i64 *out_idx,
-                       double *out, uexp_ws_t *ws) {
+                       double *out, uexp_ws_t *ws, double tail) {
     if (n <= 0 || nout <= 0) return;
     uexp_ws_t local;
     if (!ws) { uexp_ws_init(&local); ws = &local; }
@@ -1899,7 +1905,7 @@ static void uexp_io_ws(i64 n, const i64 *ptr, const i64 *idx, const double *dat,
     } else {
         memcpy(x, v, sizeof(double) * (size_t)nin);
     }
-    uexp_core(n, ptr, idx, dat, L, x, y, 1, ws);
+    uexp_core(n, ptr, idx, dat, L, x, y, 1, ws, tail);
     if (out_idx) {
         for (i64 i = 0; i < nout; i++) out[i] = y[out_idx[i]];
     } else {
@@ -1913,7 +1919,13 @@ static void uexp_io_ws(i64 n, const i64 *ptr, const i64 *idx, const double *dat,
 void tm_uexp_io(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
                 i64 nin, const i64 *in_idx, const double *v, i64 nout, const i64 *out_idx,
                 double *out) {
-    uexp_io_ws(n, ptr, idx, dat, L, nin, in_idx, v, nout, out_idx, out, NULL);
+    uexp_io_ws(n, ptr, idx, dat, L, nin, in_idx, v, nout, out_idx, out, NULL, UEXP_TAIL);
+}
+
+void tm_uexp_io_tol(i64 n, const i64 *ptr, const i64 *idx, const double *dat, const double *L,
+                    i64 nin, const i64 *in_idx, const double *v, i64 nout, const i64 *out_idx,
+                    double *out, double tail) {
+    uexp_io_ws(n, ptr, idx, dat, L, nin, in_idx, v, nout, out_idx, out, NULL, tail);
 }
 
 /* K11 (TM-7) a whole hidden step (`_Runner._hidden`, no links): the closure of src (K2c), its
@@ -2031,14 +2043,15 @@ static int cmp_i64(const void *x, const void *y) {
 typedef struct { i64 cap; i64 *o; } prune_ws_t;
 static void prune_ws_free(prune_ws_t *ws) { free(ws->o); ws->o = NULL; ws->cap = 0; }
 
-static i64 prune_core(const double *a, i64 n, double prune, double rtol, double atol, i64 *keep,
-                      double *dropped, prune_ws_t *ws) {
-    if (prune <= 0.0 || n <= 1) {
-        if (n <= 1) {
-            for (i64 i = 0; i < n; i++) keep[i] = i;
-            *dropped = 0.0;
-            return n;
-        }
+static i64 prune_core(const double *a, i64 n, double prune, i64 beam_k, double rtol, double atol,
+                      i64 *keep, double *dropped, prune_ws_t *ws) {
+    if (n <= 1) {
+        for (i64 i = 0; i < n; i++) keep[i] = i;
+        *dropped = 0.0;
+        return n;
+    }
+    int use_beam = (beam_k > 0 && n > beam_k);
+    if (prune <= 0.0 && !use_beam) {
         i64 nk = 0; double dr = 0.0;
         for (i64 i = 0; i < n; i++) {
             if (a[i] > 0.0) keep[nk++] = i;
@@ -2072,11 +2085,22 @@ static i64 prune_core(const double *a, i64 n, double prune, double rtol, double 
     }
     double c = 0.0, last = 0.0;
     i64 nd = 0;
-    for (i64 i = 0; i < n; i++) {
-        c += a[o[i]];
-        if (c <= prune) { nd = i + 1; last = c; } else break;
+    if (prune > 0.0) {
+        for (i64 i = 0; i < n; i++) {
+            c += a[o[i]];
+            if (c <= prune) { nd = i + 1; last = c; } else break;
+        }
+    } else {
+        for (i64 i = 0; i < n; i++) {
+            if (a[o[i]] <= 0.0) { nd = i + 1; last += a[o[i]]; } else break;
+        }
     }
-    if (nd > n - 1) {
+    if (use_beam && n - nd > beam_k) {
+        nd = n - beam_k;
+        if (nd > n - 1) nd = n - 1;
+        last = 0.0;
+        for (i64 i = 0; i < nd; i++) last += a[o[i]];
+    } else if (nd > n - 1) {
         nd = n - 1;
         /* the cumulative weight at the cut, recomputed in the same order */
         last = 0.0;
@@ -2092,7 +2116,12 @@ static i64 prune_core(const double *a, i64 n, double prune, double rtol, double 
 
 i64 tm_prune(const double *a, i64 n, double prune, double rtol, double atol, i64 *keep,
              double *dropped) {
-    return prune_core(a, n, prune, rtol, atol, keep, dropped, NULL);
+    return prune_core(a, n, prune, 0, rtol, atol, keep, dropped, NULL);
+}
+
+i64 tm_prune_beam(const double *a, i64 n, double prune, i64 beam_k, double rtol, double atol,
+                  i64 *keep, double *dropped) {
+    return prune_core(a, n, prune, beam_k, rtol, atol, keep, dropped, NULL);
 }
 
 /* ---------------------------------------------------------------------------------------- */
@@ -2159,12 +2188,13 @@ static void ch_op_free(ch_op_t *op) {
     memset(op, 0, sizeof(*op));
 }
 
-static void ch_op_fwd(const ch_op_t *op, const double *v, double *out, uexp_ws_t *uws) {
+static void ch_op_fwd(const ch_op_t *op, const double *v, double *out, uexp_ws_t *uws,
+                      double uexp_tail) {
     if (op->kind == OP_ID) {
         memcpy(out, v, sizeof(double) * (size_t)op->nd);
     } else if (op->kind == OP_UNIF) {
         uexp_io_ws(op->topo->n, op->topo->ptr, op->topo->idx, op->dat, op->L,
-                   op->ns, op->sidx, v, op->nd, op->kept, out, uws);
+                   op->ns, op->sidx, v, op->nd, op->kept, out, uws, uexp_tail);
         for (i64 i = 0; i < op->nd; i++) if (out[i] < 0.0) out[i] = 0.0;
     } else if (op->kind == OP_COO) {
         memset(out, 0, sizeof(double) * (size_t)op->nd);
@@ -2177,12 +2207,13 @@ static void ch_op_fwd(const ch_op_t *op, const double *v, double *out, uexp_ws_t
     }
 }
 
-static void ch_op_back(const ch_op_t *op, const double *v, double *out, uexp_ws_t *uws) {
+static void ch_op_back(const ch_op_t *op, const double *v, double *out, uexp_ws_t *uws,
+                       double uexp_tail) {
     if (op->kind == OP_ID) {
         memcpy(out, v, sizeof(double) * (size_t)op->ns);
     } else if (op->kind == OP_UNIF) {
         uexp_io_ws(op->topo->n, op->topo->ptr, op->topo->idx, op->dat, op->L,
-                   op->nd, op->kept, v, op->ns, op->sidx, out, uws);
+                   op->nd, op->kept, v, op->ns, op->sidx, out, uws, uexp_tail);
     } else if (op->kind == OP_COO) {
         memset(out, 0, sizeof(double) * (size_t)op->ns);
         for (i64 i = 0; i < op->ne; i++) out[op->er[i]] += op->ed[i] * v[op->ec[i]];
@@ -2412,8 +2443,8 @@ typedef struct {
     const i32 *const_bits;
     const double *const_tab;
     double exp_log_prior;
-    i64 max_live, max_steps, start_steps, closure_cap;
-    double prune, tie_rtol, tie_atol;
+    i64 max_live, max_steps, start_steps, closure_cap, beam_k;
+    double prune, tie_rtol, tie_atol, uexp_tail;
     int fail_on_contra;
     /* mutable state */
     chain_res_t *R;
@@ -2599,7 +2630,7 @@ static int ch_filter_branch(ch_ctx_t *C, i64 k0, const double *a0, int dir,
                     memcpy(P, cur_topo->S, sizeof(u64) * (size_t)(n * W));
                     np = n;
                     an = (double *)xmalloc(sizeof(double) * (size_t)(n + 1));
-                    ch_op_fwd(&op, a, an, &C->uws);
+                    ch_op_fwd(&op, a, an, &C->uws, C->uexp_tail);
                     used_hoist_topo = 1;
                 } else {
                     i64 st = 0, sz = 0; int cstat = 0, bad = 0;
@@ -2637,7 +2668,7 @@ static int ch_filter_branch(ch_ctx_t *C, i64 k0, const double *a0, int dir,
                     memcpy(P, T->S, sizeof(u64) * (size_t)(T->n * W));
                     np = T->n;
                     an = (double *)xmalloc(sizeof(double) * (size_t)(T->n + 1));
-                    ch_op_fwd(&op, a, an, &C->uws);
+                    ch_op_fwd(&op, a, an, &C->uws, C->uexp_tail);
                     used_hoist_topo = 1;
                 }
             }
@@ -2651,7 +2682,7 @@ static int ch_filter_branch(ch_ctx_t *C, i64 k0, const double *a0, int dir,
                     free(cur_sidx); free(keep); return 0;
                 }
                 an = (double *)xmalloc(sizeof(double) * (size_t)(np + 1));
-                ch_op_fwd(&op, a, an, &C->uws);
+                ch_op_fwd(&op, a, an, &C->uws, C->uexp_tail);
             } else { /* POINT */
                 const double *rt = C->rates + j * C->n_maps;
                 i64 na = ch_active(C, rt, C->act_buf);
@@ -2677,7 +2708,7 @@ static int ch_filter_branch(ch_ctx_t *C, i64 k0, const double *a0, int dir,
                         op.ne = ne; op.er = er; op.ec = ec; op.ed = ed;
                         np = nok;
                         an = (double *)xmalloc(sizeof(double) * (size_t)(nok + 1));
-                        ch_op_fwd(&op, a, an, &C->uws);
+                        ch_op_fwd(&op, a, an, &C->uws, C->uexp_tail);
                         jumped = 1;
                     }
                     tm_jump_free(J);
@@ -2687,7 +2718,7 @@ static int ch_filter_branch(ch_ctx_t *C, i64 k0, const double *a0, int dir,
                         free(cur_sidx); free(keep); return 0;
                     }
                     an = (double *)xmalloc(sizeof(double) * (size_t)(np + 1));
-                    ch_op_fwd(&op, a, an, &C->uws);
+                    ch_op_fwd(&op, a, an, &C->uws, C->uexp_tail);
                 }
             }
         }
@@ -2702,7 +2733,7 @@ static int ch_filter_branch(ch_ctx_t *C, i64 k0, const double *a0, int dir,
                 free(cur_sidx); free(keep); return 0;
             }
             an = (double *)xmalloc(sizeof(double) * (size_t)(np + 1));
-            ch_op_fwd(&op, a, an, &C->uws);
+            ch_op_fwd(&op, a, an, &C->uws, C->uexp_tail);
             ch_apply_emit(kn, P, np, W, C->evid_ptr, C->evid_b, C->evid_o, C->evid_pr, an);
             s = 0.0;
             for (i64 i = 0; i < np; i++) s += an[i];
@@ -2718,7 +2749,7 @@ static int ch_filter_branch(ch_ctx_t *C, i64 k0, const double *a0, int dir,
             keep = (i64 *)realloc(keep, sizeof(i64) * (size_t)keep_cap);
         }
         double dropped = 0.0;
-        i64 nk = prune_core(an, np, C->prune, C->tie_rtol, C->tie_atol, keep, &dropped, &C->pws);
+        i64 nk = prune_core(an, np, C->prune, C->beam_k, C->tie_rtol, C->tie_atol, keep, &dropped, &C->pws);
         if (nk < np) {
             ch_op_restrict(&op, keep, nk);
             u64 *Pk = (u64 *)xmalloc(sizeof(u64) * (size_t)(nk * W + 1));
@@ -2793,7 +2824,7 @@ static double ch_backward_branch(ch_ctx_t *C, i64 k0, int dir, const ch_op_t *op
         memcpy(tmp, msgs[kn], sizeof(double) * (size_t)n_kn);
         ch_apply_emit(kn, R->live[kn], n_kn, W, C->evid_ptr, C->evid_b, C->evid_o, C->evid_pr, tmp);
         double *v = (double *)xmalloc(sizeof(double) * (size_t)(n_k + 1));
-        ch_op_back(&ops[k], tmp, v, &C->uws);
+        ch_op_back(&ops[k], tmp, v, &C->uws, C->uexp_tail);
         double s = 0.0;
         for (i64 i = 0; i < n_k; i++) if (v[i] > s) s = v[i];
         if (!(s > 0.0)) {
@@ -2821,7 +2852,8 @@ chain_res_t *tm_run_chain(
     i64 n_const, const i32 *const_bits, const double *const_tab, double log_prior,
     i64 k0, i64 n_root, const u64 *root_words,
     i64 max_live, i64 max_steps, i64 start_steps, i64 closure_cap, i64 steps_so_far,
-    double prune, double tie_rtol, double tie_atol, int fail_on_contra)
+    double prune, double tie_rtol, double tie_atol, int fail_on_contra,
+    double uexp_tail, i64 beam_k)
 {
     int W = p->W;
     chain_res_t *R = (chain_res_t *)xcalloc(1, sizeof(chain_res_t));
@@ -2844,8 +2876,9 @@ chain_res_t *tm_run_chain(
     C.n_const = (int)n_const; C.const_bits = const_bits; C.const_tab = const_tab;
     C.exp_log_prior = exp(log_prior);
     C.max_live = max_live; C.max_steps = max_steps;
-    C.start_steps = start_steps; C.closure_cap = closure_cap;
+    C.start_steps = start_steps; C.closure_cap = closure_cap; C.beam_k = beam_k;
     C.prune = prune; C.tie_rtol = tie_rtol; C.tie_atol = tie_atol;
+    C.uexp_tail = (uexp_tail > 0.0) ? uexp_tail : UEXP_TAIL;
     C.fail_on_contra = fail_on_contra;
     C.R = R;
     uexp_ws_init(&C.uws);
@@ -2939,7 +2972,7 @@ chain_res_t *tm_run_chain(
             i64 kn = k - 1;
             i64 nk = R->n_live[kn];
             double *an = (double *)xmalloc(sizeof(double) * (size_t)(nk + 1));
-            ch_op_fwd(&opsL[k], a, an, &C.uws);
+            ch_op_fwd(&opsL[k], a, an, &C.uws, C.uexp_tail);
             free(a);
             ch_apply_emit(kn, R->live[kn], nk, W, evid_ptr, evid_b, evid_o, evid_pr, an);
             double s = 0.0;
@@ -3056,6 +3089,13 @@ static int cmp_cw_pair(const void *x, const void *y) {
     i64 a = ((const cw_pair_t *)x)->cid, b = ((const cw_pair_t *)y)->cid;
     return (a > b) - (a < b);
 }
+static int cmp_cw_desc(const void *x, const void *y) {
+    double wa = ((const cw_pair_t *)x)->w, wb = ((const cw_pair_t *)y)->w;
+    if (wa > wb) return -1;
+    if (wa < wb) return 1;
+    i64 a = ((const cw_pair_t *)x)->cid, b = ((const cw_pair_t *)y)->cid;
+    return (a > b) - (a < b);
+}
 
 /* Extract canonical integer configuration tables across all K sites directly from u64 live
  * states (no links, p->G == 0).
@@ -3066,7 +3106,8 @@ static int cmp_cw_pair(const void *x, const void *y) {
  *   slots 2*no + 2*t, 2*no + 2*t + 1: (tgt_a[t], tgt_b[t]) ordered tgt_a <= tgt_b. */
 cfg_ext_t *tm_extract_configs(const plan_t *p, const u64 *all_words, const double *all_post,
                               const i64 *site_off, i64 K, const int8_t *obs_kind,
-                              double min_weight, i64 *out_info, double *out_dropped) {
+                              double min_weight, double max_cum_mass, int renormalize,
+                              i64 *out_info, double *out_dropped) {
     int no = p->no, nt = p->nt, W = p->W, S = 2 * no + 2 * nt;
     cfg_ext_t *E = (cfg_ext_t *)xcalloc(1, sizeof(cfg_ext_t));
     E->S = S;
@@ -3109,6 +3150,7 @@ cfg_ext_t *tm_extract_configs(const plan_t *p, const u64 *all_words, const doubl
     i64 *site_seen = NULL;
     i64 seen_cap = 0;
     cw_pair_t *kept_buf = NULL;
+    cw_pair_t *cand_buf = NULL;
     i64 kept_buf_cap = 0;
 
     i64 tot_kept = 0, tot_cap = 256;
@@ -3245,13 +3287,94 @@ cfg_ext_t *tm_extract_configs(const plan_t *p, const u64 *all_words, const doubl
         if (n_seen > kept_buf_cap) {
             kept_buf_cap = n_seen < 64 ? 64 : n_seen * 2;
             kept_buf = (cw_pair_t *)realloc(kept_buf, sizeof(cw_pair_t) * (size_t)kept_buf_cap);
+            cand_buf = (cw_pair_t *)realloc(cand_buf, sizeof(cw_pair_t) * (size_t)kept_buf_cap);
         }
         i64 n_kept = 0;
         double dr_k = 0.0;
-        for (i64 i = 0; i < n_seen; i++) {
-            i64 rid = site_seen[i];
-            double w = acc_w[rid];
-            if (w >= min_weight) {
+        int use_cum = (max_cum_mass > 0.0 && max_cum_mass < 1.0);
+        if (!use_cum && !renormalize) {
+            i64 best_rid = -1;
+            double best_w = -1.0;
+            for (i64 i = 0; i < n_seen; i++) {
+                i64 rid = site_seen[i];
+                double w = acc_w[rid];
+                if (w > best_w) { best_w = w; best_rid = rid; }
+                if (w >= min_weight) {
+                    cand_buf[n_kept].cid = rid;
+                    cand_buf[n_kept].w = w;
+                    n_kept++;
+                } else {
+                    dr_k += w;
+                }
+            }
+            if (n_kept == 0 && best_rid >= 0) {
+                cand_buf[0].cid = best_rid;
+                cand_buf[0].w = best_w;
+                n_kept = 1;
+                dr_k -= best_w;
+                if (dr_k < 0.0) dr_k = 0.0;
+            }
+            for (i64 i = 0; i < n_kept; i++) {
+                i64 rid = cand_buf[i].cid;
+                i64 oid = out_id[rid];
+                if (oid < 0) {
+                    if (n_out == out_cap) {
+                        out_cap *= 2;
+                        E->cfg_ncls = (i32 *)realloc(E->cfg_ncls, sizeof(i32) * (size_t)out_cap);
+                        E->cfg_slots = (int16_t *)realloc(E->cfg_slots, sizeof(int16_t) * (size_t)(out_cap * (S ? S : 1)));
+                    }
+                    oid = n_out++;
+                    out_id[rid] = oid;
+                    E->cfg_ncls[oid] = rncls[rid];
+                    if (S) memcpy(E->cfg_slots + oid * S, rslots + rid * S, sizeof(int16_t) * (size_t)S);
+                }
+                kept_buf[i].cid = oid;
+                kept_buf[i].w = cand_buf[i].w;
+            }
+        } else if (n_seen > 0) {
+            double tot_w = 0.0, max_w = -1.0;
+            for (i64 i = 0; i < n_seen; i++) {
+                double w = acc_w[site_seen[i]];
+                tot_w += w;
+                if (w > max_w) max_w = w;
+            }
+            double thr = min_weight * tot_w;
+            double eff_min = (max_w >= thr) ? thr : (0.5 * max_w);
+            i64 n_cand = 0;
+            for (i64 i = 0; i < n_seen; i++) {
+                i64 rid = site_seen[i];
+                double w = acc_w[rid];
+                if (w >= eff_min) {
+                    cand_buf[n_cand].cid = rid;
+                    cand_buf[n_cand].w = w;
+                    n_cand++;
+                }
+            }
+            if (use_cum && n_cand > 1) {
+                qsort(cand_buf, (size_t)n_cand, sizeof(cw_pair_t), cmp_cw_desc);
+                double target = max_cum_mass * tot_w;
+                double cum = cand_buf[0].w;
+                double cut_w = cand_buf[0].w;
+                i64 n_sel = 1;
+                for (i64 i = 1; i < n_cand; i++) {
+                    double wi = cand_buf[i].w;
+                    if (cum < target) {
+                        cum += wi;
+                        cut_w = wi;
+                        n_sel = i + 1;
+                    } else if (cut_w - wi <= 1e-11 * cut_w + 1e-13) {
+                        cum += wi;
+                        n_sel = i + 1;
+                    } else {
+                        break;
+                    }
+                }
+                n_cand = n_sel;
+            }
+            double kept_sum = 0.0;
+            for (i64 i = 0; i < n_cand; i++) {
+                i64 rid = cand_buf[i].cid;
+                double w = cand_buf[i].w;
                 i64 oid = out_id[rid];
                 if (oid < 0) {
                     if (n_out == out_cap) {
@@ -3266,9 +3389,14 @@ cfg_ext_t *tm_extract_configs(const plan_t *p, const u64 *all_words, const doubl
                 }
                 kept_buf[n_kept].cid = oid;
                 kept_buf[n_kept].w = w;
+                kept_sum += w;
                 n_kept++;
-            } else {
-                dr_k += w;
+            }
+            dr_k = tot_w - kept_sum;
+            if (dr_k < 0.0) dr_k = 0.0;
+            if (renormalize && kept_sum > 0.0) {
+                double inv_s = 1.0 / kept_sum;
+                for (i64 i = 0; i < n_kept; i++) kept_buf[i].w *= inv_s;
             }
         }
         if (dr_k > dropped) dropped = dr_k;
@@ -3295,7 +3423,7 @@ cfg_ext_t *tm_extract_configs(const plan_t *p, const u64 *all_words, const doubl
     free(hslot); free(rhash); free(rslots); free(rncls); free(out_id);
     free(acc_w); free(seen_stamp); free(al); free(fids); free(mcode);
     free(fid_grp); free(g_mem); free(g_len); free(g_ord); free(g_rank); free(s_grp);
-    free(crow); free(prev_rcid); free(site_seen); free(kept_buf);
+    free(crow); free(prev_rcid); free(site_seen); free(kept_buf); free(cand_buf);
     return E;
 }
 

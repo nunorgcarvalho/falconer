@@ -451,7 +451,9 @@ class _Reader:
         mode, value)] with mode 0 (caller index `value`), 1 (side-coded: side `value`, 0
         maternal) or 2 (unresolved unlabeled: half on each index); person None: uncovered.
         `fixed`: the unlabeled people whose caller index is fixed ({person: (class of index 0,
-        class of index 1)})."""
+        class of index 1)}).  Also {role: weight} of the sub-configurations in which the role
+        and its partner (role ^ 2: the same proband's allele of the same kind from the other
+        parent) both have no carrier."""
         key = self.key(i)
         best = []                                  # per class: (person, mode, value) or None
         for c in range(key.n):
@@ -469,17 +471,22 @@ class _Reader:
                 cand.append((ent[0], self.rank.get(pid, 1 << 30), pid, ent[1], ent[2]))
             best.append(min(cand)[2:] if cand else None)
         acc = {}
+        both = {}
         for w, rc in key.subs:
+            unc = [c < 0 or best[c] is None for c in rc.tolist()]
             for r, c in enumerate(rc.tolist()):
                 b = best[c] if c >= 0 else None
                 k = (r,) + (b if b is not None else (None, 0, 0))
                 acc[k] = acc.get(k, 0.0) + w
-        return [(k[0], w, k[1], k[2], k[3]) for k, w in acc.items()]
+                if unc[r] and unc[r ^ 2]:
+                    both[r] = both.get(r, 0.0) + w
+        return [(k[0], w, k[1], k[2], k[3]) for k, w in acc.items()], both
 
     def _plans(self):
         """(W (K, plans) sparse, entries): the sites' weights on carrier plans, and the plans'
         entries as arrays (plan, role, register index, weight) with the register [(role,
-        person, mode, value)].  A plan is a configuration, or with unlabeled people with calls a
+        person, mode, value)]; the uncovered roles (plan, role, weight), and the roles
+        uncovered together with their partner (role ^ 2) likewise.  A plan is a configuration, or with unlabeled people with calls a
         configuration in the context of an interval (which of them the segments fix)."""
         ct = self.ct
         reg, regs = {}, []
@@ -492,6 +499,7 @@ class _Reader:
             return x
         ep, er, ex, ew = [], [], [], []
         unc_p, unc_r, unc_w = [], [], []
+        both_p, both_r, both_w = [], [], []
         if self._cons is None:
             W = self.W
             nplans = len(ct.keys)
@@ -513,6 +521,11 @@ class _Reader:
                 unc_p.append(fast[ku])
                 unc_r.append(ru)
                 unc_w.append(np.ones(ku.size))
+                partner = np.arange(car.shape[1]) ^ 2
+                kb, rb = np.nonzero((car < 0) & (car[:, partner] < 0))
+                both_p.append(fast[kb])
+                both_r.append(rb)
+                both_w.append(np.ones(kb.size))
             slow = np.flatnonzero(self.slow) if self.fast else np.arange(len(ct.keys))
             plans = [(int(i), self._plan(int(i), _resolve(self.key(int(i)), ())))
                      for i in slow.tolist()]
@@ -538,7 +551,11 @@ class _Reader:
                     vals.append(wi)
             nplans = len(plans)
             W = sps.csr_matrix((vals, (rows, cols)), shape=(self.pos.size, nplans))
-        for p, plan in plans:
+        for p, (plan, both) in plans:
+            for r, om in both.items():
+                both_p.append([p])
+                both_r.append([r])
+                both_w.append([om])
             for r, om, pid, mode, val in plan:
                 if pid is None:
                     unc_p.append([p])
@@ -553,16 +570,18 @@ class _Reader:
             np.zeros(0, dt)                                                 # noqa: E731
         ent = (cat(ep, np.int64), cat(er, np.int64), cat(ex, np.int64), cat(ew, float))
         unc = (cat(unc_p, np.int64), cat(unc_r, np.int64), cat(unc_w, float))
-        return W, nplans, ent, unc, regs
+        both = (cat(both_p, np.int64), cat(both_r, np.int64), cat(both_w, float))
+        return W, nplans, ent, unc, both, regs
 
     def carriers(self):
         ct = self.ct
         K = self.pos.size
         R = len(self.roles)
-        W, npl, (ep, er, ex, ew), (up, ur, uw), regs = self._plans()
+        W, npl, (ep, er, ex, ew), (up, ur, uw), (bp, br, bw), regs = self._plans()
         P = sps.csr_matrix((ew, (ep, ex)), shape=(npl, len(regs)))
         V = np.asarray((W @ P).todense()) if regs else np.zeros((K, 0))
         unc = np.asarray((W @ sps.csr_matrix((uw, (up, ur)), shape=(npl, R))).todense())
+        both = np.asarray((W @ sps.csr_matrix((bw, (bp, br)), shape=(npl, R))).todense())
         unres = np.zeros((K, R))
         lp = ct.label_post or {}
         col, cols = {}, []
@@ -607,7 +626,7 @@ class _Reader:
             carrier_hap=np.array([c[1] for c in car], np.int8),
             col_role=np.array([t[0] for t in cl], np.int64),
             col_carrier=np.array([cidx[(t[1], t[2])] for t in cl], np.int64),
-            q=Q, uncovered=unc, unresolved=unres,
+            q=Q, uncovered=unc, unresolved=unres, uncovered_both=both,
             diagnostics=dict(configs=len(ct.keys), plans=npl, chain=ct.chain, degree=ct.degree,
                              vectorized=bool(self.fast),
                              per_configuration=int(self.slow.sum()) if self.fast else
@@ -733,6 +752,13 @@ class CarrierMap(_Roles):
     uncovered       (K, R) per site, P(the role's class has no genotyped carrier with calls)
     unresolved      (K, R) per site, the part of the role's carrier mass whose caller index is
                     not determined (split between the two indices; module notes)
+    uncovered_both  (K, R) per site, P(the role's class and its partner's both have no
+                    carrier), the partner being the same proband's allele of the same kind from
+                    the other parent (role ^ 2); equal for the two partners.  With `uncovered`
+                    it gives the distribution of the number of covered untransmitted alleles
+                    summed over the parents, which is known where the parental sides are not
+                    (a sibling IBD1 with the proband covers exactly one of them).  None in maps
+                    made before it was added
     Per site and role, the role's columns of `q` plus `uncovered` sum to 1."""
     chrom: str
     pairs: list
@@ -751,6 +777,7 @@ class CarrierMap(_Roles):
     q: np.ndarray
     uncovered: np.ndarray
     unresolved: np.ndarray
+    uncovered_both: np.ndarray = None
     diagnostics: dict = field(default_factory=dict)
     _by: dict = field(default=None, repr=False)
 
@@ -842,14 +869,17 @@ class CarrierMap(_Roles):
                        carrier_hap=self.carrier_hap[used],
                        col_role=new[self.col_role[cols]], col_carrier=hmap[self.col_carrier[cols]],
                        q=self.q[:, cols], uncovered=self.uncovered[:, keep],
-                       unresolved=self.unresolved[:, keep], _by=None)
+                       unresolved=self.unresolved[:, keep],
+                       uncovered_both=None if self.uncovered_both is None else
+                       self.uncovered_both[:, keep], _by=None)
 
     def compact(self, tol=1e-12):
         """The same map on fewer sites: an interior site of an interval is dropped when every
-        value there (`q`, `uncovered`, `unresolved`) is within `tol` of the linear interpolation
+        value there (`q`, `uncovered`, `unresolved`, `uncovered_both`) is within `tol` of the linear interpolation
         between the kept sites around it, so `interp` gives the same values up to `tol` (an
         interval's first and last sites are kept).  With exact segments most knots go."""
-        V = np.concatenate([self.q, self.uncovered, self.unresolved], axis=1)
+        V = np.concatenate([self.q, self.uncovered, self.unresolved] +
+                           ([] if self.uncovered_both is None else [self.uncovered_both]), axis=1)
         p = self.pos
         first = np.r_[True, self.interval[1:] != self.interval[:-1]]
         s0 = np.flatnonzero(first)
@@ -874,8 +904,24 @@ class CarrierMap(_Roles):
                        interval_start=self.interval_start[keep],
                        interval_end=self.interval_end[keep], q=self.q[keep],
                        uncovered=self.uncovered[keep], unresolved=self.unresolved[keep],
+                       uncovered_both=None if self.uncovered_both is None else
+                       self.uncovered_both[keep],
                        diagnostics=dict(self.diagnostics, sites_dropped=int((~keep).sum())),
                        _by=None)
+
+    def untransmitted_covered(self, proband, pair=None, x=None):
+        """Distribution of the number of the proband's two untransmitted alleles (one per
+        parent) that have a carrier: (K, 3) P(0), P(1), P(2) at the sites, or (m, 3) at
+        positions x (0 outside the map).  Identified where the parental sides are not: with
+        a sibling IBD1 with the proband exactly one is covered, whichever parent it is."""
+        if self.uncovered_both is None:
+            raise ValueError('this carrier map was made before uncovered_both: read it again '
+                             '(read_ibd / read_carriers)')
+        r0, r1 = self.roles_of(proband, pair)[1::2]
+        p0 = self.uncovered_both[:, r0]
+        p2 = 1.0 - self.uncovered[:, r0] - self.uncovered[:, r1] + p0
+        out = np.stack([p0, 1.0 - p0 - p2, p2], axis=1)
+        return out if x is None else self.interp(out, x)
 
     def covered_share(self, role):
         """The posterior mean share of the mapped length on which the role is covered."""

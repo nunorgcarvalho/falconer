@@ -87,6 +87,15 @@ fill over the chain's dropped spans, usually none).  The window of i's or x's ow
 used when it qualifies; otherwise the first window that does.  Such pairs have the whole of
 every class observed (`window` share in the pair table, exposure 1 there).
 
+The window's kinship is the chain's, which treats the window's ungenotyped founders (the
+latent parents) as unrelated: it leaves out background IBD between and within those founders,
+which the segment pass counts for pairs in different windows.  Window pairs therefore come out
+short by about half their parents' own IBD.  In the validation pilot (a population with a long
+history and dense background IBD, segments at 4 cM) full-sibling pairs were short on average
+by about 17 cM in D_TT and about 34 cM in D_UT, and the shortfall regressed on the parents' own
+IBD with slope about -0.4 (about -0.5 expected).  This is not corrected here; `max_window`
+(default 0) in `rdr_ibd.fit_classes` and `fit_contrast` leaves window pairs out.
+
 **Couples with both parents genotyped** have no latent member and no chain window.  Their
 children's roles are read directly from the parent-offspring segments: on a stretch where the
 child's haplotype h is IBD with the mother's haplotype g, the mother's T is the child's (child,
@@ -96,11 +105,18 @@ is known are left to the own-haplotype rule.
 Coverage and the person table
 -----------------------------
 Per person and parental side, the covered length of U is the integral of P(covered)
-(**expected** coverage) and the length on which that posterior is at least 1 - `certain_tol`
-(**certain** coverage, finding 1 of step 1: a parent's sibling or a cousin gives about 1/2
-everywhere, not half the genome for certain).  `people()` reports both as shares of the two
-U haplotypes (mean over the sides), the length each person is mapped, and sibship and family
-labels.  For a pair in different windows the observed exposure of D_UT is i's expected
+(**expected** coverage).  The **certain** coverage (finding 1 of step 1: a parent's sibling or
+a cousin gives about 1/2 everywhere, not half the genome for certain) is counted on the
+parental sum (validation decision D1): per position, the largest k in 0, 1, 2 such that at
+least k of the two untransmitted alleles are covered with posterior at least 1 - `certain_tol`
+(from `CarrierMap.uncovered_both`, the joint posterior of the two parents' U), integrated.  A
+stretch where exactly one of them is covered, whichever parent's (a sibling IBD1 with the
+person, both parents latent), counts half: a person with one genotyped full sibling comes out
+near 1/2 (1/4 from IBD0 stretches, 1/4 from IBD1 stretches), as the expected coverage does.
+Counted per parent's role instead (`coverage_certain_role`), the IBD1 stretches count only
+where the chain resolves the side (about 0.28 in the validation pilot).  `people()` reports
+these as shares of the two U haplotypes, the length each person is mapped, and sibship and
+family labels.  For a pair in different windows the observed exposure of D_UT is i's expected
 coverage (`e_UT` in the pair table), of D_UU the product of the two coverages (positions of
 two families' coverage are independent), and 1 within one window.
 
@@ -129,6 +145,23 @@ sums).  The slope of held-out on observed rates is reported too (F-weighted leas
 design's w), and all with delete-one-block jackknife standard errors over hash blocks of
 family labels (the blocks of `falconer.relreg.assign_blocks`).
 
+**The class map of the calibrated fill** (`class_map`; validation note 2.4, finding F4).  The
+class regression (`falconer.rdr_ibd.fit_classes`) regresses on the observed classes and maps
+the coefficients back with L, E[S | observed] = a + L' D (S = (D_TT, D_UT + D_TU, D_UU) the
+true class sums).  Under the calibrated fill a pair's filled classes are its observed ones plus
+4 (1 - e_k) (mu + w(E) (r - mu)), linear in the observed classes with slopes
+
+    a_x = 4 (2 - e_UT - e_TU) w(E) / E,    a_U = 4 (1 - e_UU) w(E) / E
+
+on every observed class (r is their sum over E), so the pair's map (rows D_TT, D_UT, D_TU,
+D_UU; columns theta_TT, theta_x, theta_UU) is [1, a_x, a_U], [0, 1 + a_x, a_U],
+[0, 1 + a_x, a_U], [0, a_x, 1 + a_U].  `class_map` averages a_x and a_U over the analysis
+pairs (one map), or over the pairs of each coverage band (`coverage_bands`, `banded_table`:
+one column per class and band, and one map per band stacked).  The identity map is the mean
+fill (w = 0).  With `groups=` it also gives the delete-one-block maps (the calibration's own
+delete-one-block w, and the block's pairs left out of the average) on hash blocks of the same
+labels as the fit, for `fit_classes(calibration_loo=)`.
+
 Assembly (design sections 1 and 4)
 ----------------------------------
 From the filled classes, with K0 the mean of D_TT / 4 over the analysis pairs,
@@ -149,8 +182,9 @@ One row per unordered pair of analysis people with any IBD (i < x, no duplicates
 pairs are 0): i, x (rows of `ids`); D_TT, D_UT, D_TU, D_UU, C_i, C_x as above, shares of the
 unmasked genome summed over haplotype pairs; e_UT, e_TU, e_UU the observed share of each
 class's exposure; window, the share of the genome on which the row comes from a window.  The
-person arrays come separately (`PairSums.people`): coverage (expected) and coverage_certain
-(mean covered share of the two untransmitted haplotypes), coverage by side, mapped share,
+person arrays come separately (`PairSums.people`): coverage (expected), coverage_certain
+(counted on the parental sum) and coverage_certain_role (per parent) (covered shares of the two
+untransmitted haplotypes), coverage by side, mapped share,
 sibship (the parents' couple) and family (extended family: connected components of the pairs
 that a window constrains, joined with sibships; pairs within a family are relatives whose
 classes relate differently to the unobserved parts, such as cousins).
@@ -189,9 +223,10 @@ from dataclasses import dataclass, field
 import numpy as np
 import scipy.sparse as sps
 
-__all__ = ['CohortMaps', 'PairSums', 'FillCalibration', 'AssembledR', 'trace_cohort',
-           'segment_pass', 'calibrate_fill', 'fill_classes', 'assemble', 'indicators',
-           'select_focal', 'people_table', 'mean_rate', 'combine', 'CLASSES']
+__all__ = ['CohortMaps', 'PairSums', 'FillCalibration', 'AssembledR', 'ClassMap', 'trace_cohort',
+           'segment_pass', 'calibrate_fill', 'fill_classes', 'class_map', 'banded_table',
+           'coverage_bands', 'assemble', 'indicators', 'select_focal', 'people_table',
+           'mean_rate', 'combine', 'CLASSES']
 
 CLASSES = ('TT', 'UT', 'TU', 'UU', 'TcT', 'TTc')
 _T, _U, _TC = 0, 1, 2
@@ -461,6 +496,7 @@ def _direct_map(segments, chrom, mother, father, kids):
                       col_role=np.array([c[0] for c in keys], np.int64),
                       col_carrier=np.array([c[1] for c in keys], np.int64),
                       q=q, uncovered=unc, unresolved=np.zeros((K, R)),
+                      uncovered_both=unc * unc[:, np.arange(R) ^ 2],
                       diagnostics=dict(direct=True))
 
 
@@ -587,13 +623,24 @@ def _build_units(cmaps, chrom, pindex, n, block=5.0):
             X1.append(x1[kk][ok])
             V0.append(va[kk, jj][ok])
             V1.append(vb[kk, jj][ok])
-        # coverage pieces of U per (person, side)
+        # coverage pieces of U per (person, side); per person, of the count of covered U over
+        # the two parents: P(count >= 1) (key side 2) and P(count = 2) (key side 3)
         ivs = _intervals_of(cm)
+        both = getattr(cm, 'uncovered_both', None)
         for r in range(cm.n_roles):
             if cm.role_transmitted[r] or rp[r] < 0:
                 continue
             k, x0, x1, va, vb = _site_pieces(cm, covered[:, [r]])
             cov[(int(rp[r]), int(side[r]))] = (x0, x1, va[:, 0], vb[:, 0])
+            if side[r] != 0:
+                continue
+            if both is None:
+                cov[(int(rp[r]), 2)] = None                  # a map made before the joint
+                continue
+            p2 = 1.0 - cm.uncovered[:, r] - cm.uncovered[:, r ^ 2] + both[:, r]
+            k, x0, x1, va, vb = _site_pieces(cm, np.stack([1.0 - both[:, r], p2], axis=1))
+            cov[(int(rp[r]), 2)] = (x0, x1, va[:, 0], vb[:, 0])
+            cov[(int(rp[r]), 3)] = (x0, x1, va[:, 1], vb[:, 1])
         for p in set(rp[rp >= 0].tolist()):
             mapped_iv[p] = ivs
     # own haplotypes as T outside each person's map, outside the mask
@@ -780,7 +827,12 @@ class PairSums:
                     window kinship (module notes)
     cov             (n, 2, 2) expected covered length of U (cM) by parental side and part
     certain         (n, 2) length (cM) on which U of that side is covered with posterior at
-                    least 1 - certain_tol
+                    least 1 - certain_tol (per role: `coverage('certain_role')`)
+    certain_sum     (n,) the covered untransmitted alleles known for certain, counted on the
+                    parental sum: the integral over positions of the largest k (0, 1, 2) with
+                    P(at least k of the two U alleles covered) >= 1 - certain_tol, in cM (at
+                    most 2 L; `coverage('certain')`); None for maps made before the joint
+                    posterior (`CarrierMap.uncovered_both`)
     mapped          (n,) length (cM) of each person's own map
     L, L_part       unmasked length (cM), and by part (2,)
     sibship, family (n,) labels (int)
@@ -800,6 +852,7 @@ class PairSums:
     sibship: np.ndarray
     family: np.ndarray
     focal: np.ndarray = None
+    certain_sum: np.ndarray = None
     diagnostics: dict = field(default_factory=dict)
 
     @property
@@ -816,10 +869,26 @@ class PairSums:
 
     def coverage(self, kind='expected', part=None):
         """(n,) covered share of each person's two untransmitted haplotypes (mean over the two
-        sides): 'expected' (posterior mean) or 'certain'; `part` 0/1 for one part of the
-        genome (as a share of the whole unmasked length)."""
+        sides): 'expected' (posterior mean), 'certain' (counted on the parental sum: the share
+        of the two untransmitted alleles per position whose covered status is known, so a
+        stretch where exactly one is covered, whichever parent's, counts 1/2; `certain_sum`)
+        or 'certain_role' (each parent's allele on its own, certain only where its side is
+        known); `part` 0/1 for one part of the genome (expected only; as a share of the whole
+        unmasked length).  'certain' falls back to 'certain_role', with a warning, for pair
+        sums made from carrier maps without the joint posterior."""
         if kind == 'certain':
+            if self.certain_sum is None:
+                import warnings
+                warnings.warn('these pair sums have no parental-sum coverage (carrier maps made '
+                              'before CarrierMap.uncovered_both): the certain coverage is per '
+                              'role; trace and pass again for the parental-sum figure',
+                              RuntimeWarning, stacklevel=2)
+                return self.certain.sum(1) / (2.0 * self.L)
+            return self.certain_sum / (2.0 * self.L)
+        if kind == 'certain_role':
             return self.certain.sum(1) / (2.0 * self.L)
+        if kind != 'expected':
+            raise ValueError("kind must be 'expected', 'certain' or 'certain_role', got %r" % (kind,))
         c = self.cov.sum(2) if part is None else self.cov[:, :, part]
         return c.sum(1) / (2.0 * self.L)
 
@@ -850,7 +919,8 @@ class PairSums:
         np.savez(path, ids=self.ids, keys=self.keys, sums=self.sums, window=self.window,
                  cov=self.cov, certain=self.certain, mapped=self.mapped, L=self.L,
                  L_part=self.L_part, sibship=self.sibship, family=self.family,
-                 **({} if self.focal is None else {'focal': self.focal}))
+                 **({} if self.focal is None else {'focal': self.focal}),
+                 **({} if self.certain_sum is None else {'certain_sum': self.certain_sum}))
 
     @classmethod
     def load(cls, path):
@@ -858,15 +928,19 @@ class PairSums:
         return cls(ids=z['ids'], keys=z['keys'], sums=z['sums'], window=z['window'],
                    cov=z['cov'], certain=z['certain'], mapped=z['mapped'], L=float(z['L']),
                    L_part=z['L_part'], sibship=z['sibship'], family=z['family'],
-                   focal=z['focal'] if 'focal' in z.files else None)
+                   focal=z['focal'] if 'focal' in z.files else None,
+                   certain_sum=z['certain_sum'] if 'certain_sum' in z.files else None)
 
     def people(self):
-        """Person table: id, coverage (expected), coverage_certain, coverage_side0 and
+        """Person table: id, coverage (expected), coverage_certain (counted on the parental
+        sum), coverage_certain_role (each parent's allele on its own), coverage_side0 and
         coverage_side1 (expected, by the map's parental side: the chain does not tell mother
-        from father, so the sides are only labels), mapped share, sibship, family."""
+        from father, so the sides are only labels), mapped share, sibship, family.  See
+        `coverage`."""
         cs = self.cov.sum(2) / self.L
         return dict(id=self.ids, coverage=self.coverage(),
                     coverage_certain=self.coverage('certain'),
+                    coverage_certain_role=self.coverage('certain_role'),
                     coverage_side0=cs[:, 0], coverage_side1=cs[:, 1],
                     mapped=self.mapped / self.L, sibship=self.sibship, family=self.family)
 
@@ -1004,11 +1078,12 @@ def combine(parts):
         for k, v in p.diagnostics.items():
             if isinstance(v, (int, float)):
                 diag[k] = diag.get(k, 0) + v
+    cs = None if any(p.certain_sum is None for p in parts) else sum(p.certain_sum for p in parts)
     return PairSums(ids=p0.ids, keys=uk, sums=acc[:, :12].reshape(-1, 6, 2),
                     window=acc[:, 12] / p0.L, cov=sum(p.cov for p in parts),
                     certain=sum(p.certain for p in parts), mapped=sum(p.mapped for p in parts),
                     L=p0.L, L_part=sum(p.L_part for p in parts), sibship=p0.sibship,
-                    family=p0.family, focal=p0.focal, diagnostics=diag)
+                    family=p0.family, focal=p0.focal, certain_sum=cs, diagnostics=diag)
 
 
 def _pass_chrom(cmaps, chrom, segments, anal, sib, fl, chunk, holdout, block_cm, seed,
@@ -1020,11 +1095,18 @@ def _pass_chrom(cmaps, chrom, segments, anal, sib, fl, chunk, holdout, block_cm,
     srt = anal[order]
     cov = np.zeros((n, 2, 2))
     certain = np.zeros((n, 2))
+    certain_sum = np.zeros(n)
     u = _build_units(cmaps, chrom, pindex, n, block_cm)
     for (p, s), pcs in u.cov.items():
+        if pcs is None:
+            certain_sum = None                              # maps without the joint posterior
+            continue
         e, c = _cov_lengths(pcs, chrom, block_cm, holdout, seed, certain_tol)
-        cov[p, s] += e
-        certain[p, s] += c
+        if s < 2:
+            cov[p, s] += e
+            certain[p, s] += c
+        elif certain_sum is not None:
+            certain_sum[p] += c
     Lc = cmaps.length[chrom]
     free = _complement(cmaps.mask.get(chrom, []), 0.0, Lc)
     L_part = np.zeros(2)
@@ -1092,7 +1174,7 @@ def _pass_chrom(cmaps, chrom, segments, anal, sib, fl, chunk, holdout, block_cm,
     L = cmaps.L
     return PairSums(ids=anal, keys=ck, sums=cv.reshape(-1, 6, 2), window=window / L, cov=cov,
                     certain=certain, mapped=u.mapped, L=L, L_part=L_part, sibship=sib,
-                    family=fl, focal=focal,
+                    family=fl, focal=focal, certain_sum=certain_sum,
                     diagnostics=dict(seconds=time.time() - t0, seconds_units=t_units,
                                      segments=n_seg, rows=n_rows, pairs=int(ck.size)))
 
@@ -1228,13 +1310,18 @@ class FillCalibration:
     n_blocks: int = 0
     holdout_share: float = 0.0
     loo: np.ndarray = field(default=None, repr=False)
+    loo_blocks: np.ndarray = field(default=None, repr=False)   # the block of each loo row
 
     def w(self, E):
         """w(E) = tau^2 / (tau^2 + sigma^2 / E), 0 when tau^2 <= 0."""
-        E = np.asarray(E, float)
-        if self.tau2 <= 0:
-            return np.zeros_like(E)
-        return self.tau2 / (self.tau2 + self.sigma2 / np.maximum(E, 1e-300))
+        return _w(self.tau2, self.sigma2, E)
+
+
+def _w(tau2, sigma2, E):
+    E = np.asarray(E, float)
+    if not tau2 > 0:
+        return np.zeros_like(E)
+    return tau2 / (tau2 + sigma2 / np.maximum(E, 1e-300))
 
 
 def _calib_moments(ps, people_idx, keep_pair):
@@ -1322,7 +1409,144 @@ def calibrate_fill(ps, *, n_blocks=100, groups=None, people=None):
     m_nf = 0 if ps.focal is None else int((sel_people & ~ps.focal).sum())
     return FillCalibration(*full.tolist(), *se.tolist(),
                            n_pairs=m * (m - 1) // 2 - m_nf * (m_nf - 1) // 2, n_blocks=B,
-                           holdout_share=float(ps.L_part[1] / ps.L), loo=loo)
+                           holdout_share=float(ps.L_part[1] / ps.L), loo=loo,
+                           loo_blocks=used.astype(np.int64))
+
+
+# ---- the class map of the calibrated fill ------------------------------------------------------
+
+_MAP_COLUMNS = ('D_TT', 'D_UT', 'D_TU', 'D_UU')
+
+
+@dataclass
+class ClassMap:
+    """`class_map`'s result: the calibration map of `falconer.rdr_ibd.fit_classes`.
+
+    L           (4 n_bands, 3) rows: the class columns, band by band (`columns`); columns
+                theta_TT, theta_x, theta_UU
+    columns     the regressor names, D_TT .. D_UU (one band) or D_TT_b0 .. D_UU_b<k>
+                (`banded_table`)
+    a_x, a_U    (n_bands,) the mean slopes of the filled sums on the observed classes
+    n_rows      (n_bands,) pairs averaged
+    loo         (n_blocks, 4 n_bands, 3) delete-one-block maps (with groups=), else None"""
+    L: np.ndarray
+    columns: list
+    a_x: np.ndarray
+    a_U: np.ndarray
+    n_rows: np.ndarray
+    loo: np.ndarray = field(default=None, repr=False)
+
+
+def _map_of(a_x, a_u):
+    return np.array([[1.0, a_x, a_u], [0.0, 1.0 + a_x, a_u], [0.0, 1.0 + a_x, a_u],
+                     [0.0, a_x, 1.0 + a_u]])
+
+
+def _map_slopes(e, tau2, sigma2):
+    """(P, 2) per pair: a_x, a_U of the calibrated fill (module notes)."""
+    E = 4.0 * (1.0 + e.sum(1))
+    w = _w(tau2, sigma2, E)
+    return np.stack([4.0 * (2.0 - e[:, 0] - e[:, 1]) * w / E, 4.0 * (1.0 - e[:, 2]) * w / E], axis=1)
+
+
+def coverage_bands(table, coverage, cuts=(0.9,)):
+    """(P,) band of each row of the pair table by the larger coverage of its two members:
+    0 below cuts[0], 1 from cuts[0] to cuts[1], and so on (the validation's two bands: the
+    better-covered member below or at least 0.9)."""
+    c = np.asarray(coverage, float)
+    i, x = np.asarray(table['i'], np.int64), np.asarray(table['x'], np.int64)
+    return np.digitize(np.maximum(c[i], c[x]), np.asarray(cuts, float)).astype(np.int64)
+
+
+def banded_table(table, band, n_bands=None, columns=_MAP_COLUMNS):
+    """(table, columns): the pair table with each class column split by band, <class>_b<k>
+    holding the class where the row is in band k and 0 elsewhere, every other column kept;
+    the columns band by band, in the row order of `class_map(band=)`'s L."""
+    band = np.asarray(band, np.int64)
+    nb = int(band.max()) + 1 if n_bands is None else int(n_bands)
+    out = {k: table[k] for k in table}
+    cols = []
+    for k in range(nb):
+        sel = band == k
+        for c in columns:
+            name = '%s_b%d' % (c, k)
+            out[name] = np.where(sel, np.asarray(table[c], float), 0.0)
+            cols.append(name)
+    return out, cols
+
+
+def class_map(table, calibration, *, rows=None, focal=None, band=None, n_bands=None, groups=None,
+              n_blocks=100):
+    """The calibration map L of `falconer.rdr_ibd.fit_classes` for the calibrated fill
+    (module notes, The class map): a `ClassMap`.
+
+    table        the pair table (`PairSums.table`: e_UT, e_TU, e_UU, i, x, window)
+    calibration  the `FillCalibration` (`calibrate_fill`)
+    rows         (P,) bool: the pairs averaged.  Default: the pairs in different windows
+                 (window share 0), with at least one `focal` member when focal is given
+                 (the analysis pairs of D-0190 (2))
+    band         (P,) band of each row (`coverage_bands`): one map per band, stacked in the
+                 order of `banded_table`'s columns; n_bands (default max + 1)
+    groups       (n,) labels: also the delete-one-block maps on hash blocks of them
+                 (`falconer.relreg.assign_blocks`, n_blocks), the blocks of fit_classes with
+                 family=groups and of calibrate_fill with groups=: block b uses the
+                 calibration's delete-one value for b (its `loo`) and leaves out the pairs with
+                 a member in b; a block the calibration did not delete takes the full map"""
+    i, x = np.asarray(table['i'], np.int64), np.asarray(table['x'], np.int64)
+    P = i.size
+    e = np.clip(np.stack([np.asarray(table[k], float) for k in ('e_UT', 'e_TU', 'e_UU')], 1), 0, 1)
+    if rows is None:
+        rows = np.ones(P, bool)
+        if 'window' in table:
+            rows &= np.asarray(table['window'], float) == 0
+        if focal is not None:
+            f = np.asarray(focal, bool)
+            rows &= f[i] | f[x]
+    rows = np.asarray(rows, bool)
+    if rows.shape != (P,):
+        raise ValueError('rows must have one entry per row of the table (%d)' % P)
+    banded = band is not None
+    band = np.zeros(P, np.int64) if band is None else np.asarray(band, np.int64)
+    if band.shape != (P,):
+        raise ValueError('band must have one entry per row of the table (%d)' % P)
+    nb = (int(band.max()) + 1 if P else 1) if n_bands is None else int(n_bands)
+    cols = ['%s_b%d' % (c, k) for k in range(nb) for c in _MAP_COLUMNS] if banded else \
+        list(_MAP_COLUMNS)
+
+    def maps(slopes, keep, full=None):
+        L, ax, au, nr = [], [], [], []
+        for k in range(nb):
+            m = keep & (band == k)
+            if not m.any():
+                if full is None:
+                    raise ValueError('band %d has no pair to average' % k)
+                a = full[k]                              # a deletion emptied the band
+            else:
+                a = slopes[m].mean(0)
+            L.append(_map_of(a[0], a[1]))
+            ax.append(a[0])
+            au.append(a[1])
+            nr.append(int(m.sum()))
+        return np.vstack(L), np.array(ax), np.array(au), np.array(nr)
+    L, ax, au, nr = maps(_map_slopes(e, calibration.tau2, calibration.sigma2), rows)
+    loo = None
+    if groups is not None:
+        if calibration.loo is None or getattr(calibration, 'loo_blocks', None) is None:
+            raise ValueError('the calibration has no delete-one-block values by block: run '
+                             'calibrate_fill again')
+        from .relreg import assign_blocks
+        blk = assign_blocks(np.asarray(groups), n_blocks=int(n_blocks), method='hash')
+        has = {int(b): q for q, b in enumerate(np.asarray(calibration.loo_blocks).tolist())}
+        loo = np.repeat(L[None], int(n_blocks), axis=0)
+        bi, bx = blk[i], blk[x]
+        for b in range(int(n_blocks)):
+            q = has.get(b)
+            if q is None:
+                continue
+            mu_, tau2_, sigma2_ = calibration.loo[q, :3]
+            loo[b] = maps(_map_slopes(e, tau2_, sigma2_), rows & (bi != b) & (bx != b),
+                          full=np.stack([ax, au], 1))[0]
+    return ClassMap(L=L, columns=cols, a_x=ax, a_U=au, n_rows=nr, loo=loo)
 
 
 # ---- fill and assembly ------------------------------------------------------------------------
@@ -1517,13 +1741,20 @@ def indicators(fam, anal_ids, ids=None):
 
 def select_focal(people, rule='certain', min_share=0.5):
     """(n,) focal people of D-0190 (2): the analysis pairs are those with at least one focal
-    member.  rule 'certain' (default: certain coverage of the parents at least `min_share`,
-    step 1 finding 1), 'expected' (posterior mean coverage), 'any' (expected coverage above 0),
-    'everyone' (the negative control).  `people`: `PairSums.people()` or a `PairSums`."""
+    member.  rule 'certain' (default: the certain coverage of the parents, counted on the
+    parental sum, at least `min_share`; step 1 finding 1 and validation decision D1: a person
+    with one genotyped full sibling has about 1/2, a quarter from the IBD0 stretches and a
+    quarter from the IBD1 stretches), 'certain_role' (each parent's allele certain on its own,
+    the earlier figure: about 0.28 for one genotyped sibling, since the IBD1 stretches count
+    only where the parental side is resolved), 'expected' (posterior mean coverage), 'any'
+    (expected coverage above 0), 'everyone' (the negative control).  `people`:
+    `PairSums.people()` or a `PairSums`."""
     if hasattr(people, 'people'):
         people = people.people()
     if rule == 'certain':
         return np.asarray(people['coverage_certain']) >= min_share
+    if rule == 'certain_role':
+        return np.asarray(people['coverage_certain_role']) >= min_share
     if rule == 'expected':
         return np.asarray(people['coverage']) >= min_share
     if rule == 'any':

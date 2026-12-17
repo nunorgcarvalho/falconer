@@ -345,6 +345,12 @@ previous head, after = with the window table):
 - The 4 pairs no window holds would need an extra window per pair with a shared likely
   descendant (option B): 465 such pairs in the 85 pieces over budget, about 60 CPU-s, 20% of
   layer 3's search time (301 CPU-s); those windows place all 4. Not built (over the 10% bar).
+- With the block-cut decomposition (Phase 2, default on), a block cut at a vertex returns glued
+  full-block pedigrees, so its co-parents come from the pedigree tables; the window table covers
+  only what is still windowed. On the same cohort (`check_phase2.py`, mates r0.6) the
+  latent-offspring co-parents reach mean p 0.83 (exact path, 19 of 23) and 0.87 (defaults, 20 of
+  23), against 0.39 and 0.61 without the window table. A couple split across pieces by a cut
+  vertex still gets no credit for a listed mate link (the link term applies within pieces).
 
 ## 9. Implementation
 

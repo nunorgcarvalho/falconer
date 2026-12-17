@@ -56,21 +56,25 @@ is within budget, the two give the same result.
 Public names: DenseLayer3, infer_pedigrees_dense, METHODS, DEFAULT_MAX_PEOPLE,
 DEFAULT_MAX_UNCERTAIN, DEFAULT_WINDOW_PEOPLE.
 """
+import heapq
+import math
 import multiprocessing as mp
 import time
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
 import numpy as np
+from scipy import special
 
+from . import ages as A
 from . import schema as S
 from . import search as Se
 from . import skeleton as Sk
 from . import slots as Sl
 from . import types as T
 
-__all__ = ['DenseLayer3', 'infer_pedigrees_dense', 'METHODS', 'DEFAULT_MAX_PEOPLE',
-           'DEFAULT_MAX_UNCERTAIN', 'DEFAULT_WINDOW_PEOPLE']
+__all__ = ['DenseLayer3', 'infer_pedigrees_dense', 'solve_block_cut', 'METHODS',
+           'DEFAULT_MAX_PEOPLE', 'DEFAULT_MAX_UNCERTAIN', 'DEFAULT_WINDOW_PEOPLE']
 
 DEFAULT_MAX_PEOPLE = 16
 DEFAULT_MAX_UNCERTAIN = 40
@@ -234,6 +238,911 @@ def _plan_windows(L2, res, post, b, rows, targets, window_people, depth, min_gap
     return W, list(plan.items())
 
 
+# ---- Tarjan block-cut tree BP & recombination (PED-A1) -------------------------------------
+
+_UN, _CX = T.UNRELATED, T.COMPLEX
+
+
+def _rev_raw(raw):
+    if raw in (_UN, _CX):
+        return raw
+    u, v, a = T.parse_code(raw)
+    return T.type_code(v, u, a)
+
+
+def _age_total_sub(M_full, q, rel, verts_block, n_groups, group):
+    """Exact total age log-density (including unoriented mirror-group multiplicity) of a
+    partition `q` whose local people 0..m-1 map to `verts_block` in `M_full`."""
+    m = len(verts_block)
+    if not M_full.res.data.ages_known:
+        return n_groups * math.log(2.0)
+    comps = Se._components(rel, range(m))
+    tot_a = 0.0
+    tot_k = 0
+    qm, qf, qs = q.mother, q.father, q.sex
+    nd_of_row = q.node_of_row
+    for comp in comps:
+        loc_list = sorted(comp)
+        b_persons = tuple(int(verts_block[p]) for p in loc_list)
+        # Canonicalize order by block person id for cache hits
+        order_p = sorted(range(len(loc_list)), key=lambda i: b_persons[i])
+        b_sorted = tuple(b_persons[i] for i in order_p)
+        nodes = [int(nd_of_row[loc_list[i]]) for i in order_p]
+        vid = {}
+        order = []
+        for nd in nodes:
+            if nd not in vid:
+                vid[nd] = len(order)
+                order.append(nd)
+        idx = 0
+        while idx < len(order):
+            x = order[idx]
+            idx += 1
+            mx = int(qm[x])
+            if mx >= 0:
+                fx = int(qf[x])
+                if mx not in vid:
+                    vid[mx] = len(order)
+                    order.append(mx)
+                if fx not in vid:
+                    vid[fx] = len(order)
+                    order.append(fx)
+        gmap = {}
+        sig_nodes = []
+        for x in order:
+            mx = int(qm[x])
+            if mx >= 0:
+                lm, lf = vid[mx], vid[int(qf[x])]
+            else:
+                lm = lf = -1
+            gx = int(group[x]) if group is not None else -1
+            if gx >= 0:
+                lg = gmap.get(gx)
+                if lg is None:
+                    lg = len(gmap)
+                    gmap[gx] = lg
+            else:
+                lg = -1
+            sig_nodes.append((lm, lf, int(qs[x]), lg))
+        sig = (b_sorted, tuple(vid[nd] for nd in nodes), tuple(sig_nodes))
+        cached = M_full._age_cache.get(sig)
+        if cached is None:
+            p_idx = list(b_sorted)
+            cached = A.joint_log_density(qm, qf, qs, nodes, M_full.year[p_idx],
+                                         M_full.ages, obs_var=M_full.obs_var[p_idx],
+                                         h_mean=M_full.h_mean, h_var=M_full.h_var,
+                                         group=group)
+            M_full._age_cache[sig] = cached
+        tot_a += cached[0]
+        tot_k += cached[1]
+    return tot_a + (n_groups - tot_k) * math.log(2.0)
+
+
+def _disjoint_union_partition(M_full, P1, V1, P2, V2):
+    """Disjoint union of partitions P1 (on block verts V1) and P2 (on block verts V2)."""
+    q1, q2 = P1.quotient(), P2.quotient()
+    V12 = list(V1) + list(V2)
+    cls12 = np.concatenate([q1.cls, q2.cls + q1.n_classes])
+    pin12 = np.concatenate([q1.pinned, q2.pinned])
+    P = Sl.Partition(len(V12), M_full.sex[V12], M_full.year[V12],
+                     depth=M_full.P0.depth, min_gap=M_full.P0.min_gap)
+    return P._from_classes(cls12, pinned=pin12), V12
+
+
+def _restrict_partition(M_full, P, keep_idx, verts_keep):
+    """Restrict partition `P` to local rows `keep_idx` (corresponding to block verts
+    `verts_keep`), preserving all slot classes."""
+    q = P.quotient()
+    cls = q.cls.reshape(P.n, P.S)[keep_idx].ravel()
+    P_sub = Sl.Partition(len(keep_idx), M_full.sex[verts_keep], M_full.year[verts_keep],
+                         depth=P.depth, min_gap=P.min_gap)
+    return P_sub._from_classes(cls, pinned=q.pinned)
+
+
+def _mapped_rel(M_full, h):
+    """{(a, b): mapped code} (local a < b) of hypothesis h."""
+    rel = getattr(h, '_rel', None)
+    if rel is not None:
+        return {k: M_full.mapped(c) for k, c in rel.items() if M_full.mapped(c) != _UN}
+    return dict(h.types)
+
+
+def _glue_bridge_pair(M_full, V1, h1, V2, h2, cut):
+    """Exact bridge factor between hypothesis `h1` (on `V1`) and `h2` (on `V2`) across bridge
+    `cut` (`cut.u` in `V1`, `cut.v` in `V2`).
+
+    Returns `(log_phi, log_psi_by_code, best_by_code)` where:
+      - `log_psi_by_code[c]` is the log-sum-exp of exact cross-bridge deltas (bridge evidence +
+        bridge generator prior + induced cross-bridge absent/listed pair terms + exact joint
+        age delta + optional multiway per-pair phase terms) over distinct canonical merged
+        partitions giving bridge type `c` (in block-canonical orientation `min(u,v) < max(u,v)`).
+      - `log_phi` is logsumexp over `c`.
+      - `best_by_code[c]` is `(best_delta, best_P, cross_types)` for gluing / listed cross pairs.
+    """
+    n1, n2 = len(V1), len(V2)
+    u_loc = V1.index(cut.u)
+    v_loc = n1 + V2.index(cut.v)
+    key_e = (cut.u, cut.v) if cut.u < cut.v else (cut.v, cut.u)
+    flip_e = cut.u > cut.v
+    t_e = M_full.unc_index.get(key_e)
+    cands_e = M_full.unc[t_e]['cand'] if t_e is not None else []
+
+    P_union, V12 = _disjoint_union_partition(M_full, h1.partition, V1, h2.partition, V2)
+    mrel1 = _mapped_rel(M_full, h1)
+    mrel2 = _mapped_rel(M_full, h2)
+
+    # Distant choice: disjoint union, zero cross-bridge delta.
+    by_code = {_UN: [(0.0, P_union, {})]}
+
+    if cands_e:
+        masks_u, _ = Se._mirror_info(P_union)
+        images_u, _ = Se._images(P_union, masks_u, (u_loc, v_loc), Se.MAX_IMAGE_GROUPS)
+        base_ages = h1.ages + h2.ages
+        for code_e in cands_e:
+            code_uv = T.reverse(code_e) if flip_e else code_e
+            prior_e = M_full.gen_prior(t_e, code_e)
+            seen_ck = set()
+            seen_ek = set()
+            gens = P_union.generators(u_loc, v_loc, code_uv)
+            entries = []
+            for base in images_u:
+                for v in gens:
+                    P2 = base.with_identified(v)
+                    if P2 is None:
+                        continue
+                    ek = Se._exact_key(P2)
+                    if ek in seen_ek:
+                        continue
+                    seen_ek.add(ek)
+                    q2 = P2.quotient()
+                    nd2 = q2.node_of_row
+                    ty2 = Se._Typer(q2)
+                    if M_full.mapped(ty2.relationship(int(nd2[u_loc]), int(nd2[v_loc]))) != code_uv:
+                        continue
+                    rel12 = ty2.all_pairs(nd2)
+                    # Check within-V1 and within-V2 types preserved & compute cross-bridge E/X.
+                    ok = True
+                    dE = 0.0
+                    dX = 0.0
+                    cross_types = {}
+                    w1_seen = {}
+                    w2_seen = {}
+                    for (a, c), raw in rel12.items():
+                        if c < n1:
+                            m_new = M_full.mapped(raw)
+                            if m_new == _CX and (V12[a], V12[c]) not in M_full.root_cx:
+                                ok = False
+                                break
+                            if m_new != _UN:
+                                w1_seen[(a, c)] = m_new
+                        elif a >= n1:
+                            m_new = M_full.mapped(raw)
+                            ba, bc = V12[a], V12[c]
+                            bkey = (ba, bc) if ba < bc else (bc, ba)
+                            if m_new == _CX and bkey not in M_full.root_cx:
+                                ok = False
+                                break
+                            if m_new != _UN:
+                                w2_seen[(a - n1, c - n1)] = m_new
+                        else:
+                            ba, bc = V12[a], V12[c]
+                            if ba < bc:
+                                bkey, raw_b = (ba, bc), raw
+                            else:
+                                bkey, raw_b = (bc, ba), _rev_raw(raw)
+                            m_new = M_full.mapped(raw_b)
+                            if m_new == _CX and bkey not in M_full.root_cx:
+                                ok = False
+                                break
+                            if m_new != _UN:
+                                dE += M_full.delta(bkey, m_new)
+                                if M_full.ev is not None:
+                                    dX += M_full.extra(bkey, raw_b)
+                                cross_types[bkey] = m_new
+                    if not ok or w1_seen != mrel1 or w2_seen != mrel2:
+                        continue
+                    ckey, masks2, group2 = Se._mirror_and_canon(P2)
+                    if ckey in seen_ck:
+                        continue
+                    seen_ck.add(ckey)
+                    a_tot = _age_total_sub(M_full, q2, rel12, V12, len(masks2), group2)
+                    delta = dE + prior_e + (a_tot - base_ages) + dX
+                    entries.append((delta, P2, cross_types))
+            if entries:
+                by_code[code_e] = entries
+
+    log_psi = {}
+    best_by_code = {}
+    for c, lst in by_code.items():
+        log_psi[c] = float(special.logsumexp([x[0] for x in lst]))
+        best_by_code[c] = max(lst, key=lambda x: x[0])
+    log_phi = float(special.logsumexp(list(log_psi.values())))
+    return log_phi, log_psi, best_by_code
+
+
+def _partition_class_idents(P, row_map):
+    """Slot-pair identifications `(s0, s)` encoding every equivalence class of `P`, with person
+    indices remapped by `row_map` (in a target partition with the same `P.S`)."""
+    q = P.quotient()
+    S_ = P.S
+    cls = q.cls.tolist()
+    first = {}
+    pairs = []
+    for p in range(P.n):
+        tp = row_map[p]
+        base_in = p * S_
+        base_out = tp * S_
+        for s in range(S_):
+            c = cls[base_in + s]
+            slot_out = base_out + s
+            prev = first.get(c)
+            if prev is None:
+                first[c] = slot_out
+            else:
+                pairs.append((prev, slot_out))
+    return pairs
+
+
+def _merge_at_vertex(M_full, P1, V1, P2, V2, w):
+    """Glue partitions `P1` (on `V1`) and `P2` (on `V2`) at shared vertex `w` (`V1 ∩ V2 = {w}`).
+    Returns `(P_glued, V12, loc_of_v2)` or `(None, V12, loc_of_v2)` if incompatible."""
+    n1, n2 = len(V1), len(V2)
+    w1 = V1.index(w)
+    w2 = V2.index(w)
+    V12 = list(V1) + [V2[j] for j in range(n2) if j != w2]
+    row_map1 = list(range(n1))
+    row_map2 = []
+    nxt = n1
+    for j in range(n2):
+        if j == w2:
+            row_map2.append(w1)
+        else:
+            row_map2.append(nxt)
+            nxt += 1
+    P_base = Sl.Partition(len(V12), M_full.sex[V12], M_full.year[V12],
+                          depth=M_full.P0.depth, min_gap=M_full.P0.min_gap)
+    idents = _partition_class_idents(P1, row_map1) + _partition_class_idents(P2, row_map2)
+    P_glued = P_base.with_identified(idents) if idents else P_base
+    if P_glued is None:
+        return None, V12, row_map2
+    # Preserve pinned orientations from both P1 and P2
+    S_ = P_glued.S
+    for P_src, rmap in ((P1, row_map1), (P2, row_map2)):
+        q_src = P_src.quotient()
+        if q_src.pinned.any():
+            cls_s = q_src.cls.reshape(P_src.n, S_)
+            for p_i in range(P_src.n):
+                for s_i in range(S_):
+                    if q_src.pinned[cls_s[p_i, s_i]]:
+                        P_glued.orient(rmap[p_i] * S_ + s_i)
+    return P_glued, V12, row_map2
+
+
+def _glue_cut_vertex_pair(M_full, V1, h1, V2, h2, cut):
+    """Exact cut-vertex factor between hypothesis `h1` (on `V1`) and `h2` (on `V2`) sharing
+    articulation vertex `w = cut.u`."""
+    w = cut.u
+    n1, n2 = len(V1), len(V2)
+    w2_in_2 = V2.index(w)
+    mrel1 = _mapped_rel(M_full, h1)
+    mrel2 = _mapped_rel(M_full, h2)
+    base_ages = h1.ages + h2.ages
+
+    masks2, _ = Se._mirror_info(h2.partition)
+    images2, _ = Se._images(h2.partition, masks2, (w2_in_2,), Se.MAX_IMAGE_GROUPS)
+    seen_ck = set()
+    entries = []
+    for P2_img in images2:
+        P_glued, V12, row_map2 = _merge_at_vertex(M_full, h1.partition, V1, P2_img, V2, w)
+        if P_glued is None:
+            continue
+        q = P_glued.quotient()
+        nd = q.node_of_row
+        ty = Se._Typer(q)
+        rel = ty.all_pairs(nd)
+        ok = True
+        dE = 0.0
+        dX = 0.0
+        cross_types = {}
+        v1_set = set(range(n1))
+        v2_map = {row_map2[j]: j for j in range(n2)}
+        w1_seen = {}
+        w2_seen = {}
+        for (a, c), raw in rel.items():
+            in1 = (a in v1_set) and (c in v1_set)
+            in2 = (a in v2_map) and (c in v2_map)
+            ba, bc = V12[a], V12[c]
+            bkey = (ba, bc) if ba < bc else (bc, ba)
+            raw_b = raw if ba < bc else _rev_raw(raw)
+            m_new = M_full.mapped(raw_b)
+            if m_new == _CX and bkey not in M_full.root_cx:
+                ok = False
+                break
+            if in1:
+                m_loc = M_full.mapped(raw)
+                if m_loc != _UN:
+                    w1_seen[(a, c)] = m_loc
+            elif in2:
+                j1, j2 = v2_map[a], v2_map[c]
+                if j1 < j2:
+                    m_loc = M_full.mapped(raw)
+                    if m_loc != _UN:
+                        w2_seen[(j1, j2)] = m_loc
+                else:
+                    m_loc = M_full.mapped(_rev_raw(raw))
+                    if m_loc != _UN:
+                        w2_seen[(j2, j1)] = m_loc
+            else:
+                if m_new != _UN:
+                    dE += M_full.delta(bkey, m_new)
+                    if M_full.ev is not None:
+                        dX += M_full.extra(bkey, raw_b)
+                    cross_types[bkey] = m_new
+        if not ok or w1_seen != mrel1 or w2_seen != mrel2:
+            continue
+        ckey, masks_m, group_m = Se._mirror_and_canon(P_glued)
+        if ckey in seen_ck:
+            continue
+        seen_ck.add(ckey)
+        a_tot = _age_total_sub(M_full, q, rel, V12, len(masks_m), group_m)
+        delta = dE + (a_tot - base_ages) + dX
+        entries.append((delta, P_glued, cross_types))
+
+    if not entries:
+        return -np.inf, {}, {}
+    log_phi = float(special.logsumexp([x[0] for x in entries]))
+    best = max(entries, key=lambda x: x[0])
+    return log_phi, {'__cv__': log_phi}, {'__cv__': best}
+
+
+def _glue_tree_assignment(M_full, plan, brs, assign, cut_codes, bfs_edges):
+    """Glue a complete tree assignment (`assign[pid]` = hyp index, `cut_codes[ci]` = bridge code
+    or '__cv__') along `bfs_edges` into one full-block `Partition` on `L2.blocks[b].reps`
+    ordered 0..M_full.n-1. Returns `(P_full, log_score_parts)` or None if invalid."""
+    root = bfs_edges[0][0] if bfs_edges else 0
+    P_acc = brs[root].hypotheses[assign[root]].partition
+    V_acc = list(plan.pieces[root].verts)
+
+    for par, ch, ci in bfs_edges:
+        cut = plan.cuts[ci]
+        h_ch = brs[ch].hypotheses[assign[ch]]
+        V_ch = list(plan.pieces[ch].verts)
+        code_e = cut_codes[ci]
+        if cut.kind == 'bridge':
+            u_b, v_b = (cut.u, cut.v) if cut.p1 == par else (cut.v, cut.u)
+            n_acc = len(V_acc)
+            u_loc = V_acc.index(u_b)
+            v_loc = n_acc + V_ch.index(v_b)
+            P_union, V_new = _disjoint_union_partition(M_full, P_acc, V_acc, h_ch.partition, V_ch)
+            if code_e == _UN:
+                P_acc, V_acc = P_union, V_new
+                continue
+            code_uv = T.reverse(code_e) if u_b > v_b else code_e
+            masks_u, _ = Se._mirror_info(P_union)
+            images_u, _ = Se._images(P_union, masks_u, (u_loc, v_loc), Se.MAX_IMAGE_GROUPS)
+            gens = P_union.generators(u_loc, v_loc, code_uv)
+            best_cand = None
+            seen_ek = set()
+            for base in images_u:
+                for v in gens:
+                    P2 = base.with_identified(v)
+                    if P2 is None:
+                        continue
+                    ek = Se._exact_key(P2)
+                    if ek in seen_ek:
+                        continue
+                    seen_ek.add(ek)
+                    q2 = P2.quotient()
+                    nd2 = q2.node_of_row
+                    ty2 = Se._Typer(q2)
+                    if M_full.mapped(ty2.relationship(int(nd2[u_loc]), int(nd2[v_loc]))) != code_uv:
+                        continue
+                    rel2 = ty2.all_pairs(nd2)
+                    ok = True
+                    dE = 0.0
+                    for (a, c), raw in rel2.items():
+                        if a < n_acc <= c:
+                            ba, bc = V_new[a], V_new[c]
+                            bkey = (ba, bc) if ba < bc else (bc, ba)
+                            raw_b = raw if ba < bc else _rev_raw(raw)
+                            m_new = M_full.mapped(raw_b)
+                            if m_new == _CX and bkey not in M_full.root_cx:
+                                ok = False
+                                break
+                            if m_new != _UN:
+                                dE += M_full.delta(bkey, m_new)
+                    if not ok:
+                        continue
+                    _, masks2, group2 = Se._mirror_and_canon(P2)
+                    a_tot = _age_total_sub(M_full, q2, rel2, V_new, len(masks2), group2)
+                    sc = dE + a_tot
+                    if best_cand is None or sc > best_cand[0]:
+                        best_cand = (sc, P2)
+            if best_cand is None:
+                return None
+            P_acc, V_acc = best_cand[1], V_new
+        else:
+            w = cut.u
+            n_acc = len(V_acc)
+            w2_in_ch = V_ch.index(w)
+            masks_ch, _ = Se._mirror_info(h_ch.partition)
+            images_ch, _ = Se._images(h_ch.partition, masks_ch, (w2_in_ch,), Se.MAX_IMAGE_GROUPS)
+            best_cand = None
+            for P_img in images_ch:
+                P_glued, V_new, _ = _merge_at_vertex(M_full, P_acc, V_acc, P_img, V_ch, w)
+                if P_glued is None:
+                    continue
+                q = P_glued.quotient()
+                nd = q.node_of_row
+                ty = Se._Typer(q)
+                rel = ty.all_pairs(nd)
+                ok = True
+                dE = 0.0
+                for (a, c), raw in rel.items():
+                    if (a < n_acc and c >= n_acc):
+                        ba, bc = V_new[a], V_new[c]
+                        bkey = (ba, bc) if ba < bc else (bc, ba)
+                        raw_b = raw if ba < bc else _rev_raw(raw)
+                        m_new = M_full.mapped(raw_b)
+                        if m_new == _CX and bkey not in M_full.root_cx:
+                            ok = False
+                            break
+                        if m_new != _UN:
+                            dE += M_full.delta(bkey, m_new)
+                if not ok:
+                    continue
+                _, masks_m, group_m = Se._mirror_and_canon(P_glued)
+                a_tot = _age_total_sub(M_full, q, rel, V_new, len(masks_m), group_m)
+                sc = dE + a_tot
+                if best_cand is None or sc > best_cand[0]:
+                    best_cand = (sc, P_glued, V_new)
+            if best_cand is None:
+                return None
+            P_acc, V_acc = best_cand[1], best_cand[2]
+
+    # Permute P_acc into canonical block order 0..M_full.n-1
+    pos_in_acc = {v: i for i, v in enumerate(V_acc)}
+    perm = [pos_in_acc[v] for v in range(M_full.n)]
+    P_full = _restrict_partition(M_full, P_acc, perm, list(range(M_full.n)))
+
+    # Compute exact full-block score parts on P_full
+    q = P_full.quotient()
+    nd = q.node_of_row
+    ty = Se._Typer(q)
+    rel = ty.all_pairs(nd)
+    E0 = sum(M_full.delta(k, M_full.mapped(c)) for k, c in M_full.skeleton_rel().items())
+    E = sum(M_full.delta(k, M_full.mapped(c)) for k, c in rel.items()) - E0
+    G = sum(brs[p].hypotheses[assign[p]].structure for p in range(len(plan.pieces)))
+    n_gen = sum(brs[p].hypotheses[assign[p]].generators for p in range(len(plan.pieces)))
+    for ci, cut in enumerate(plan.cuts):
+        if cut.kind == 'bridge' and cut_codes[ci] != _UN:
+            key_e = (cut.u, cut.v) if cut.u < cut.v else (cut.v, cut.u)
+            t_e = M_full.unc_index.get(key_e)
+            if t_e is not None:
+                G += M_full.gen_prior(t_e, cut_codes[ci])
+                n_gen += 1
+    ckey, masks, group = Se._mirror_and_canon(P_full)
+    A_val = _age_total_sub(M_full, q, rel, list(range(M_full.n)), len(masks), group)
+    X_val = 0.0
+    if M_full.ev is not None:
+        X_val = sum(M_full.extra(k, c) for k, c in rel.items())
+    types = {k: M_full.mapped(c) for k, c in rel.items() if M_full.mapped(c) != _UN}
+    return {
+        'partition': P_full, 'ckey': ckey, 'rel': rel, 'types': types,
+        'E': float(E), 'G': float(G), 'A': float(A_val), 'X': float(X_val),
+        'n_gen': int(n_gen), 'log_score': float(E + G + A_val + X_val),
+    }
+
+
+def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
+                    min_gap=Sl.DEFAULT_MIN_GAP, multiway=None, max_piece_hyps=32,
+                    max_joint_hyps=32, **search_kw):
+    """Solve block `b` using its Tarjan `BlockCutPlan` (all pieces within budget): solve each
+    biconnected piece independently, evaluate exact cross-bridge / cut-vertex factors
+    (including induced cross-bridge absent-pair penalties and joint ages), run exact 2-pass
+    tree belief propagation for marginals, and glue the top joint pedigrees into a full-block
+    `search.BlockResult`."""
+    t0 = time.perf_counter()
+    if rows is None:
+        rows = Se._block_rows(L2, res).get(b, [])
+    rows = list(rows)
+    W = _Windows(L2, b, depth, min_gap)
+    rep = L2.rep
+    pd = res.data
+    row_uv = {}
+    for r in rows:
+        a = W.loc[int(rep[pd.row1[r]])]
+        c = W.loc[int(rep[pd.row2[r]])]
+        if a != c:
+            row_uv[int(r)] = (a, c)
+
+    # 1. Solve each piece independently (use a wider piece_delta so secondary piece
+    #    orientations that win after cross-bridge / cut-vertex absent-pair penalties are not
+    #    prematurely pruned before tree BP recombination)
+    brs = []
+    skw = {k: v for k, v in search_kw.items() if not k.startswith('_')}
+    delta_keep = float(skw.get('delta', Se.DEFAULT_DELTA))
+    cv_deg = [0] * len(plan.pieces)
+    for cut in plan.cuts:
+        if cut.kind == 'cut_vertex':
+            cv_deg[cut.p1] += 1
+            cv_deg[cut.p2] += 1
+    for p in plan.pieces:
+        vset = set(p.verts)
+        inside = [r for r in rows if r in row_uv and row_uv[r][0] in vset
+                  and row_uv[r][1] in vset]
+        wid = W.add(p.verts, p.uncertain)
+        W.rows.append(inside)
+        piece_delta = (delta_keep if math.isinf(delta_keep)
+                       else max(delta_keep, math.log(1e6) + 8.0 * cv_deg[p.pid]))
+        skw_piece = dict(skw, delta=piece_delta)
+        if multiway is None:
+            br_p = Se.search_block(W, res, wid, rows=inside, depth=depth, min_gap=min_gap,
+                                   **skw_piece)
+        else:
+            from . import multiway as MW
+            mw_delta = max(float(multiway['delta']), piece_delta)
+            br_p = MW.layer3_block(W, res, wid, inside, multiway['mw'],
+                                   mode=multiway['mode'], delta=mw_delta,
+                                   search_delta=multiway['search_delta'],
+                                   weights=multiway['weights'], depth=depth, min_gap=min_gap,
+                                   **{k: v for k, v in skw.items() if k != 'delta'})
+        brs.append(br_p)
+
+    # 2. Build full-block scoring model for exact cross-cut factors
+    ev_full = None
+    mw_weights = None
+    if multiway is not None and multiway.get('mw') is not None:
+        ev_full = multiway['mw'].block(L2, b)
+        mw_weights = multiway.get('weights')
+    M_full = Se._Model(L2, res, b, rows,
+                       temperature=skw.get('temperature', 1.0),
+                       eps_cand=skw.get('eps_cand', Se.DEFAULT_EPS_CAND),
+                       cand_floor=skw.get('cand_floor', Se.CAND_FLOOR),
+                       depth=depth, min_gap=min_gap,
+                       birth_year_sd=skw.get('birth_year_sd'),
+                       evidence=ev_full, weights=mw_weights)
+    M_full.root_cx = {k for k, c in M_full.skeleton_rel().items() if c == _CX}
+
+    # 3. Compute exact pairwise log-factor matrices across each tree cut
+    K = len(plan.pieces)
+    hyps_kept = [br.hypotheses[:max_piece_hyps] for br in brs]
+    unary = [np.array([h.log_score for h in hs], dtype=float) for hs in hyps_kept]
+
+    cut_factors = []        # per cut ci: (log_phi (K1, K2), log_psi_mat, best_mat)
+    adj = [[] for _ in range(K)]
+    for ci, cut in enumerate(plan.cuts):
+        p1, p2 = cut.p1, cut.p2
+        adj[p1].append((p2, ci))
+        adj[p2].append((p1, ci))
+        V1, V2 = list(plan.pieces[p1].verts), list(plan.pieces[p2].verts)
+        H1, H2 = hyps_kept[p1], hyps_kept[p2]
+        mat = np.full((len(H1), len(H2)), -np.inf, dtype=float)
+        psi_mat = [[None] * len(H2) for _ in range(len(H1))]
+        best_mat = [[None] * len(H2) for _ in range(len(H1))]
+        for i1, h1 in enumerate(H1):
+            for i2, h2 in enumerate(H2):
+                if cut.kind == 'bridge':
+                    lp, lpsi, bbc = _glue_bridge_pair(M_full, V1, h1, V2, h2, cut)
+                else:
+                    lp, lpsi, bbc = _glue_cut_vertex_pair(M_full, V1, h1, V2, h2, cut)
+                mat[i1, i2] = lp
+                psi_mat[i1][i2] = lpsi
+                best_mat[i1][i2] = bbc
+        cut_factors.append((mat, psi_mat, best_mat))
+
+    # 4. Exact 2-pass Tree Belief Propagation (sum-product for marginals + max-product for MAP)
+    parent = [-1] * K
+    parent_cut = [-1] * K
+    order_bfs = [0]
+    bfs_edges = []
+    seen_v = {0}
+    idx = 0
+    while idx < len(order_bfs):
+        u = order_bfs[idx]
+        idx += 1
+        for v, ci in adj[u]:
+            if v not in seen_v:
+                seen_v.add(v)
+                parent[v] = u
+                parent_cut[v] = ci
+                order_bfs.append(v)
+                bfs_edges.append((u, v, ci))
+
+    def _edge_mat(ci, src, dst):
+        mat = cut_factors[ci][0]
+        return mat if plan.cuts[ci].p1 == src else mat.T
+
+    # Sum-product messages: msg[(src, dst)] is vector of length len(hyps_kept[dst])
+    msg = {}
+    for u in reversed(order_bfs[1:]):
+        p = parent[u]
+        ci = parent_cut[u]
+        acc = unary[u].copy()
+        for v, _ in adj[u]:
+            if v != p:
+                acc = acc + msg[(v, u)]
+        mat = _edge_mat(ci, u, p)              # (len(u), len(p))
+        # m_{u->p}[j] = logsumexp_i (acc[i] + mat[i, j])
+        tot = acc[:, None] + mat
+        m_out = np.full(mat.shape[1], -np.inf, dtype=float)
+        for j in range(mat.shape[1]):
+            col_j = tot[:, j]
+            if np.isfinite(col_j).any():
+                m_out[j] = float(special.logsumexp(col_j))
+        msg[(u, p)] = m_out
+
+    for u in order_bfs:
+        p = parent[u]
+        for v, ci in adj[u]:
+            if v == p:
+                continue
+            acc = unary[u].copy()
+            for w_, _ in adj[u]:
+                if w_ != v:
+                    acc = acc + msg[(w_, u)]
+            mat = _edge_mat(ci, u, v)
+            tot = acc[:, None] + mat
+            m_out = np.full(mat.shape[1], -np.inf, dtype=float)
+            for j in range(mat.shape[1]):
+                col_j = tot[:, j]
+                if np.isfinite(col_j).any():
+                    m_out[j] = float(special.logsumexp(col_j))
+            msg[(u, v)] = m_out
+
+    # Node beliefs
+    node_bel = []
+    for u in range(K):
+        lb = unary[u].copy()
+        for v, _ in adj[u]:
+            lb = lb + msg[(v, u)]
+        if np.isfinite(lb).any():
+            b_u = np.exp(lb - float(special.logsumexp(lb)))
+        else:
+            b_u = np.exp(unary[u] - float(special.logsumexp(unary[u])))
+        node_bel.append(b_u)
+
+    # Edge beliefs
+    edge_bel = []
+    for ci, cut in enumerate(plan.cuts):
+        p1, p2 = cut.p1, cut.p2
+        lb1 = unary[p1].copy()
+        for v, _ in adj[p1]:
+            if v != p2:
+                lb1 = lb1 + msg[(v, p1)]
+        lb2 = unary[p2].copy()
+        for v, _ in adj[p2]:
+            if v != p1:
+                lb2 = lb2 + msg[(v, p2)]
+        joint = lb1[:, None] + lb2[None, :] + cut_factors[ci][0]
+        if np.isfinite(joint).any():
+            jb = np.exp(joint - float(special.logsumexp(joint)))
+        else:
+            jb = np.outer(node_bel[p1], node_bel[p2])
+        edge_bel.append(jb)
+
+    # 5. Recombine exact tree-BP pair marginals for all listed pairs in M_full.rows_of
+    K_codes = len(M_full.codes)
+    acc_post = {key: np.zeros(K_codes, dtype=float) for key in M_full.rows_of}
+    filled = set()
+
+    # 5a. Within-piece pairs
+    for pid, p in enumerate(plan.pieces):
+        V = p.verts
+        v_to_loc = {v: i for i, v in enumerate(V)}
+        H = hyps_kept[pid]
+        bel = node_bel[pid]
+        for key in M_full.rows_of:
+            if key in filled:
+                continue
+            if key[0] in v_to_loc and key[1] in v_to_loc:
+                la, lc = v_to_loc[key[0]], v_to_loc[key[1]]
+                for hi, h in enumerate(H):
+                    w_h = float(bel[hi])
+                    if w_h == 0.0:
+                        continue
+                    m_c = h.types.get((la, lc), _UN)
+                    if m_c in (_UN, _CX):
+                        acc_post[key][M_full.dist_idx] += w_h * M_full.Dpost[key]
+                    else:
+                        acc_post[key][M_full.col[m_c]] += w_h
+                filled.add(key)
+
+    # 5b. Bridge pairs and cross-cut listed pairs
+    for ci, cut in enumerate(plan.cuts):
+        jb = edge_bel[ci]
+        mat, psi_mat, best_mat = cut_factors[ci]
+        p1, p2 = cut.p1, cut.p2
+        if cut.kind == 'bridge':
+            key_e = (cut.u, cut.v) if cut.u < cut.v else (cut.v, cut.u)
+            if key_e in acc_post and key_e not in filled:
+                for i1 in range(jb.shape[0]):
+                    for i2 in range(jb.shape[1]):
+                        wij = float(jb[i1, i2])
+                        if wij == 0.0:
+                            continue
+                        lphi = mat[i1, i2]
+                        lpsi = psi_mat[i1][i2]
+                        for c, lv in lpsi.items():
+                            pc = wij * math.exp(lv - lphi) if np.isfinite(lphi) else 0.0
+                            if c in (_UN, _CX):
+                                acc_post[key_e][M_full.dist_idx] += pc * M_full.Dpost[key_e]
+                            else:
+                                acc_post[key_e][M_full.col[c]] += pc
+                filled.add(key_e)
+        # Any other listed cross-cut pair touching p1 and p2
+        v1_set, v2_set = set(plan.pieces[p1].verts), set(plan.pieces[p2].verts)
+        cross_keys = [k for k in M_full.rows_of if k not in filled and
+                      ((k[0] in v1_set and k[1] in v2_set) or
+                       (k[1] in v1_set and k[0] in v2_set))]
+        if cross_keys:
+            for i1 in range(jb.shape[0]):
+                for i2 in range(jb.shape[1]):
+                    wij = float(jb[i1, i2])
+                    if wij == 0.0:
+                        continue
+                    lphi = mat[i1, i2]
+                    lpsi = psi_mat[i1][i2]
+                    bbc = best_mat[i1][i2]
+                    for c, lv in lpsi.items():
+                        pc = wij * math.exp(lv - lphi) if np.isfinite(lphi) else 0.0
+                        ct = bbc[c][2]
+                        for k in cross_keys:
+                            m_c = ct.get(k, _UN)
+                            if m_c in (_UN, _CX):
+                                acc_post[k][M_full.dist_idx] += pc * M_full.Dpost[k]
+                            else:
+                                acc_post[k][M_full.col[m_c]] += pc
+            filled.update(cross_keys)
+
+    # 5c. Any remaining distant cross-component listed pairs (not adjacent across one cut)
+    for k in M_full.rows_of:
+        if k not in filled:
+            acc_post[k][M_full.dist_idx] += M_full.Dpost[k]
+            filled.add(k)
+
+    # 6. Max-product BP + top-K tree assignments -> glue into full-block Partitions
+    # Compute exact max-product upward messages to extract top assignments.
+    max_msg = {}
+    for u in reversed(order_bfs[1:]):
+        p = parent[u]
+        ci = parent_cut[u]
+        acc = unary[u].copy()
+        for v, _ in adj[u]:
+            if v != p:
+                acc = acc + max_msg[(v, u)]
+        mat = _edge_mat(ci, u, p)
+        tot = acc[:, None] + mat
+        max_msg[(u, p)] = tot.max(axis=0)
+
+    # Best-first search over tree assignments (using node beliefs as exact guide for small K)
+    # Generate top candidate tree assignments via beam over BFS order.
+    beam_cap = max(int(max_joint_hyps) * 2, 32)
+    beam = [(float(unary[0][i0] + sum(max_msg[(v, 0)][i0] for v, _ in adj[0])),
+             {0: i0}, {}) for i0 in range(len(hyps_kept[0]))]
+    beam.sort(key=lambda x: -x[0])
+    beam = beam[:beam_cap]
+    for par, ch, ci in bfs_edges:
+        cut = plan.cuts[ci]
+        mat, psi_mat, best_mat = cut_factors[ci]
+        nxt_beam = []
+        for _, asg, ccodes in beam:
+            ip = asg[par]
+            for ic in range(len(hyps_kept[ch])):
+                i1, i2 = (ip, ic) if cut.p1 == par else (ic, ip)
+                if not np.isfinite(mat[i1, i2]):
+                    continue
+                bbc = best_mat[i1][i2]
+                # Consider top bridge codes for this (i1, i2)
+                for code_c, (d_c, _, _) in sorted(bbc.items(), key=lambda kv: -kv[1][0])[:4]:
+                    new_asg = dict(asg)
+                    new_asg[ch] = ic
+                    new_cc = dict(ccodes)
+                    new_cc[ci] = code_c
+                    # Exact partial score + exact max-product future bound on remaining subtrees
+                    sc = sum(unary[u][idx_u] for u, idx_u in new_asg.items())
+                    for ci2, cc2 in new_cc.items():
+                        c2 = plan.cuts[ci2]
+                        j1, j2 = new_asg[c2.p1], new_asg[c2.p2]
+                        sc += cut_factors[ci2][2][j1][j2][cc2][0]
+                    for u_vis in new_asg:
+                        for v_nb, _ in adj[u_vis]:
+                            if v_nb not in new_asg:
+                                sc += float(max_msg[(v_nb, u_vis)][new_asg[u_vis]])
+                    nxt_beam.append((sc, new_asg, new_cc))
+        if not nxt_beam:
+            break
+        nxt_beam.sort(key=lambda x: -x[0])
+        beam = nxt_beam[:beam_cap]
+
+    # Glue top distinct tree assignments into genuine full-block Hypotheses
+    glued = []
+    seen_full_ck = set()
+    for _, asg, ccodes in beam:
+        if len(asg) < K:
+            continue
+        res_g = _glue_tree_assignment(M_full, plan, brs, asg, ccodes, bfs_edges)
+        if res_g is None or res_g['ckey'] in seen_full_ck:
+            continue
+        seen_full_ck.add(res_g['ckey'])
+        glued.append(res_g)
+        if len(glued) >= max_joint_hyps:
+            break
+
+    if not glued:
+        # Fallback: skeleton hypothesis (never fails)
+        q0 = M_full.P0.quotient()
+        rel0 = M_full.skeleton_rel()
+        ckey0, masks0, group0 = Se._mirror_and_canon(M_full.P0)
+        a0 = _age_total_sub(M_full, q0, rel0, list(range(M_full.n)), len(masks0), group0)
+        glued = [{'partition': M_full.P0, 'ckey': ckey0, 'rel': rel0,
+                  'types': {k: M_full.mapped(c) for k, c in rel0.items()
+                            if M_full.mapped(c) != _UN},
+                  'E': 0.0, 'G': 0.0, 'A': float(a0), 'X': 0.0, 'n_gen': 0,
+                  'log_score': float(a0)}]
+
+    # Keep hypotheses within delta of best glued score and normalize
+    scores = [g['log_score'] for g in glued]
+    best_sc = max(scores)
+    kept_idx = sorted([i for i, x in enumerate(scores) if x >= best_sc - delta_keep],
+                      key=lambda i: -scores[i])
+    lse_kept = float(special.logsumexp([scores[i] for i in kept_idx]))
+    hyps_out = []
+    for i in kept_idx:
+        g = glued[i]
+        p_h = math.exp(g['log_score'] - lse_kept)
+        h = Se.Hypothesis(partition=g['partition'], log_score=g['log_score'], p=p_h,
+                          evidence=g['E'], structure=g['G'], ages=g['A'],
+                          generators=g['n_gen'], types=g['types'],
+                          pair_terms=M_full.pair_terms(g['rel']),
+                          extra=g['X'], ids=M_full.ids)
+        h._rel = g['rel']
+        hyps_out.append(h)
+
+    residual = 1.0 - float(np.prod([1.0 - min(max(br.residual, 0.0), 1.0) for br in brs]))
+    approximate = any(br.approximate for br in brs)
+
+    # Assemble pair_post from exact tree-BP marginals (blended with residual as _block_result)
+    kept_post, pair_post = {}, {}
+    for key, rs in M_full.rows_of.items():
+        s_acc = acc_post[key].sum()
+        kp_base = acc_post[key] / s_acc if s_acc > 0 else acc_post[key]
+        for r in rs:
+            kp = kp_base if M_full.first_lower[r] else kp_base[M_full.rev_idx]
+            kept_post[r] = kp
+            pair_post[r] = (1.0 - residual) * kp + residual * M_full.res.post[r]
+
+    unl = {}
+    for h in hyps_out:
+        for k, m_c in h.types.items():
+            if k not in M_full.rows_of:
+                d = unl.setdefault(k, {})
+                d[m_c] = d.get(m_c, 0.0) + h.p
+
+    stats = {
+        'n_people': M_full.n,
+        'n_uncertain': len(M_full.unc),
+        'expanded': int(sum(br.stats.get('expanded', 0) for br in brs)),
+        'applied': int(sum(br.stats.get('applied', 0) for br in brs)),
+        'generated': int(sum(br.stats.get('generated', 0) for br in brs)),
+        'deduplicated': int(sum(br.stats.get('deduplicated', 0) for br in brs)),
+        'complete': int(sum(br.stats.get('complete', 0) for br in brs)),
+        'kept': len(hyps_out),
+        'pruned_beam': int(sum(br.stats.get('pruned_beam', 0) for br in brs)),
+        'seconds': time.perf_counter() - t0,
+        'block_cut': True,
+        'n_pieces': K,
+        'n_bridges_split': plan.n_bridges_split,
+        'n_cut_vertices_split': plan.n_cut_vertices_split,
+    }
+    br_out = Se.BlockResult(block=M_full.block, reps=M_full.reps, hypotheses=hyps_out,
+                            residual=residual, approximate=approximate, pair_post=pair_post,
+                            unlisted=unl, stats=stats, pair_post_kept=kept_post,
+                            ids=M_full.ids, scorer='composite')
+    br_out._model = M_full
+    return br_out
+
+
 # ---- running searches (optionally in parallel) ---------------------------------------------
 
 _JOBS = {}
@@ -241,6 +1150,15 @@ _JOBS = {}
 
 def _run(job):
     kind, key = job
+    if kind == 'block_cut':
+        L2x, res, b, rows, plan, kw = _JOBS[key]
+        skw = {k: v for k, v in kw.items() if not k.startswith('_')}
+        br = solve_block_cut(L2x, res, b, plan, rows=rows,
+                             multiway=kw.get('_multiway'), **skw)
+        if kw.get('_drop_partitions'):
+            for h in br.hypotheses:
+                h.partition = None
+        return key, br
     L2x, res, b, rows, kw = _JOBS[key]
     skw = {k: v for k, v in kw.items() if not k.startswith('_')}
     mws = kw.get('_multiway')
@@ -304,8 +1222,9 @@ def _individuals(L2):
 def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                           max_uncertain=DEFAULT_MAX_UNCERTAIN,
                           window_people=DEFAULT_WINDOW_PEOPLE, cousin_fallback=True,
-                          eps_cousin=DEFAULT_EPS_COUSIN, fallback_evidence='flat', rounds=1,
-                          individuals=None, blocks=None, multiway=None, density=True,
+                          eps_cousin=DEFAULT_EPS_COUSIN, fallback_evidence='flat',
+                          block_cut=True, bridge_deg1_max=Sk.DEFAULT_BRIDGE_DEG1_MAX,
+                          rounds=1, individuals=None, blocks=None, multiway=None, density=True,
                           block_time_limit=20.0, window_time_limit=5.0, procs=1,
                           keep_partitions=True, verbose=False, depth=Sl.DEFAULT_DEPTH,
                           min_gap=Sl.DEFAULT_MIN_GAP, **search_kw):
@@ -410,6 +1329,21 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                            (L2c.blocks[b].reps.size for _, b, _ in to_window), default=0))})
         else:
             pieces_small = []
+        # Tarjan block-cut tree decomposition before falling back to 8-person windowing (PED-A1)
+        block_cut_jobs = []
+        if block_cut and to_window and max_people >= 2:
+            still_window = []
+            for (L2x, b, rows) in to_window:
+                plan = Sk.block_cut_decompose(
+                    L2x, cur_res, b, max_people=max_people, max_uncertain=max_uncertain,
+                    bridge_deg1_max=bridge_deg1_max, post=cur_res.post)
+                if plan is not None and plan.all_within_budget:
+                    block_cut_jobs.append((L2x, b, rows, plan))
+                else:
+                    still_window.append((L2x, b, rows))
+            to_window = still_window
+            st['block_cut_blocks'] = len(block_cut_jobs)
+            st['block_cut_pieces'] = int(sum(len(pl.pieces) for _, _, _, pl in block_cut_jobs))
         # windows
         jobs, targets_of = [], {}
         t_plan = time.perf_counter()
@@ -428,6 +1362,11 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                 targets_of[key] = trs
         st['seconds_plan_windows'] = time.perf_counter() - t_plan
         src = {}                           # job key -> (Layer2, block id) of the piece
+        for (L2x, b, rows, plan) in block_cut_jobs:
+            key = ('bc', rnd, len(jobs))
+            _JOBS[key] = (L2x, res_sub, b, rows, plan, kw_block)
+            src[key] = (L2x, b)
+            jobs.append(('block_cut', key))
         for (L2x, b, rows) in small:
             key = ('b', rnd, len(jobs))
             _JOBS[key] = (L2x, cur_res, b, rows, kw_block)
@@ -493,6 +1432,7 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                                'window_people': window_people,
                                'cousin_fallback': cousin_fallback, 'eps_cousin': eps_cousin,
                                'fallback_evidence': fallback_evidence,
+                               'block_cut': block_cut, 'bridge_deg1_max': bridge_deg1_max,
                                'rounds': rounds, 'block_time_limit': block_time_limit,
                                'window_time_limit': window_time_limit,
                                'seconds': time.perf_counter() - t_all,

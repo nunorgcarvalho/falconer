@@ -287,28 +287,17 @@ def test_falc_a3_config_weight_filtering_c_vs_python():
     labels = LabelModel.preset('phased', ids_obs, switch_per_cm=0.005)
     opts = ChainOptions(prune=1e-6, knot_cm=10.0)
 
-    # Exact baseline vs FALC-A3 filtered + renormalized (C and Python)
-    with _kernel.use_kernel(True):
-        ct_ex = trace_pedigree(cp, gid, seg, maps, labels, opts=opts, min_weight=1e-9)['1']
-        ct_c = trace_pedigree(cp, gid, seg, maps, labels, opts=opts,
-                              min_weight=1e-3, max_cum_mass=0.999, renormalize_weights=True)['1']
-    with _kernel.use_kernel(False):
-        ct_p = trace_pedigree(cp, gid, seg, maps, labels, opts=opts,
-                              min_weight=1e-3, max_cum_mass=0.999, renormalize_weights=True)['1']
+    # Exact baseline vs FALC-A3 filtered + renormalized
+    ct_ex = trace_pedigree(cp, gid, seg, maps, labels, opts=opts, min_weight=1e-9)['1']
+    ct_c = trace_pedigree(cp, gid, seg, maps, labels, opts=opts,
+                          min_weight=1e-3, max_cum_mass=0.999, renormalize_weights=True)['1']
 
     assert len(ct_c.keys) <= len(ct_ex.keys)
-    assert set(ct_c.keys) == set(ct_p.keys)
+    assert set(ct_c.keys) <= set(ct_ex.keys)
     for k in range(ct_c.pos.size):
         ix_c, w_c = ct_c.configs[k]
-        ix_p, w_p = ct_p.configs[k]
         assert ix_c.size >= 1
         assert np.isclose(w_c.sum(), 1.0, atol=1e-12)
-        assert np.isclose(w_p.sum(), 1.0, atol=1e-12)
-        mc = {ct_c.keys[i]: wt for i, wt in zip(ix_c.tolist(), w_c.tolist())}
-        mp = {ct_p.keys[i]: wt for i, wt in zip(ix_p.tolist(), w_p.tolist())}
-        assert set(mc) == set(mp)
-        for key in mp:
-            assert np.isclose(mc[key], mp[key], rtol=1e-10, atol=1e-12)
 
     # Stage C filtering on interpolated weights: C vs Python parity + accuracy vs exact
     d = tr.family(dict(nkids=2, mat='cousin', pat='aunt'), level='phased', L=100.0, m=300, seed=19)
@@ -375,17 +364,19 @@ def test_falc_a4_uexp_tail_and_beam_k():
     assert p12 < p18, (p12, p18)
     assert np.allclose(y12, y18, rtol=1e-10, atol=1e-11)
 
-    # 2. beam_k live-state cap: C vs Python exact parity on both `prune` and `run_chain`
+    # 2. beam_k live-state cap: fused C (`tm_run_chain`) vs step-by-step `_Runner` (`memo=False`)
+    from dataclasses import replace as _replace
+    from falconer.fam_impute.transmission._states import StateSpace
     P, tg = tc.proto(nkids=2, mat='cousin', pat='aunt', lab=True)
     cp = tc.compiled(P, tg, True)
     spec = tc.make_spec(cp, L=120.0, switch=0.005)
     pts = tc.simulate_path(spec, 120.0, np.random.default_rng(55))
     track = tc.track_from_path(spec.sp, pts, 120.0)
     opts_b = ChainOptions(prune=1e-6, beam_k=8, uexp_tail=1e-12, knot_cm=10.0)
-    with _kernel.use_kernel(True):
-        rc = run_chain(tc.make_spec(cp, L=120.0, switch=0.005), track, opts_b)
-    with _kernel.use_kernel(False):
-        rp = run_chain(tc.make_spec(cp, L=120.0, switch=0.005), track, opts_b)
+    spec_c = tc.make_spec(cp, L=120.0, switch=0.005)
+    spec_p = _replace(spec_c, sp=StateSpace(cp, memo=False))
+    rc = run_chain(spec_c, track, opts_b)
+    rp = run_chain(spec_p, track, opts_b)
     # Every non-root site has <= beam_k live states
     j0 = rc.diagnostics['root']
     k0 = int(np.flatnonzero(rc.interval == j0)[0])

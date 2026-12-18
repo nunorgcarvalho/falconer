@@ -972,26 +972,8 @@ class SoftRunner(_Runner):
         return cand[keep], w[keep], si[keep], ev[keep]
 
     def _check(self, S, si, ev, cand, pat):
-        """(unique candidates U, inverse, ok (U,), codes of the open pairs of U[ok]).  With lazy
-        links the candidates are the composite ones (`_Runner._composite`) and `ev` unused."""
+        """(unique candidates U, inverse, ok (U,), codes of the open pairs of U[ok])."""
         sp = self.sp
-        if self.has_links and sp.lazy:
-            U, first, inv = sp.unique(cand, return_index=True)
-            self._count(U.shape[0])
-            # the lazy rule depends on the whole observation, so each distinct code row is
-            # checked as it stands
-            codes = sp.pair_codes(U)
-            con = pat.fixed >= 0
-            ok = (codes[:, con] == pat.fixed[con][None, :]).all(axis=1)
-            if ok.any():
-                rows = np.flatnonzero(ok)
-                full = codes[rows].copy()
-                full[:, self.track.codes[0] < 0] = -1
-                ur, ui = unique_rows(full)
-                for r in range(ur.shape[0]):
-                    sel = rows[ui == r]
-                    ok[sel] = sp.consistent(U[sel], ur[r])
-            return U, inv, ok, codes[ok][:, pat.open]
         U, first, inv = sp.unique(cand, return_index=True)
         self._count(U.shape[0])
         ok = sp.consistent_moves(S, si[first], U, ev[first], pat.fixed, prev=pat.before)
@@ -999,10 +981,32 @@ class SoftRunner(_Runner):
             np.zeros((int(ok.sum()), 0), np.int8)
         return U, inv, ok, oc
 
+    @staticmethod
+    def _emit_open_combos(out, pat, oki, oc, n_uniq, inv, lpc, sr_all, w_all, get_states):
+        """Group valid successors by open-pair codes and label-switch person, appending weighted
+        (src_rows, dst_states, weights) tuples into `out`."""
+        if oc.shape[1]:
+            ur, ui = unique_rows(oc)
+        else:
+            ur, ui = np.zeros((1, 0), np.int8), np.zeros(oki.size, np.int64)
+        for r in range(ur.shape[0]):
+            mark = np.zeros(n_uniq, bool)
+            mark[oki[ui == r]] = True
+            m0 = mark[inv]
+            if not m0.any():
+                continue
+            for lab in np.unique(lpc[m0]).tolist():
+                combos = pat.event_combos(ur[r], lab)
+                if not combos:
+                    continue
+                m = m0 & (lpc == lab)
+                st, sr, sw = get_states(m), sr_all[m], w_all[m]
+                for nk, f in combos:
+                    out.setdefault(nk, []).append((sr, st, sw * f))
+
     def _sjump(self, src, spt, alpha, t, d, allow_u):
         """A point breakpoint (transition t, direction d): no event or one event, with edits.
         Returns (op, dst, dst patterns, propagated weights) or None."""
-        sp = self.sp
         x = float(self.track.lo[t])
         rates = np.array([m.slope(x) for m in self.spec.maps], float)
         act = self._active(rates)
@@ -1025,31 +1029,11 @@ class SoftRunner(_Runner):
             if not cand.shape[0]:
                 continue
             lpc = self._lp[ev]                      # label switch of whom, per candidate
-            if self.has_links and sp.lazy:
-                cand, w, si = self._composite(cand, w, si, ev)
-                lpc = np.full(cand.shape[0], -1, np.int64)
             U, inv, ok, oc = self._check(S, si, ev, cand, pat)
             if not ok.any():
                 continue
-            oki = np.flatnonzero(ok)
-            if oc.shape[1]:
-                ur, ui = unique_rows(oc)
-            else:
-                ur, ui = np.zeros((1, 0), np.int8), np.zeros(oki.size, np.int64)
-            for r in range(ur.shape[0]):
-                mark = np.zeros(U.shape[0], bool)
-                mark[oki[ui == r]] = True
-                m0 = mark[inv]
-                if not m0.any():
-                    continue
-                for lab in np.unique(lpc[m0]).tolist():
-                    combos = pat.event_combos(ur[r], lab)
-                    if not combos:
-                        continue
-                    m = m0 & (lpc == lab)
-                    st, sr, sw = U[inv[m]], rows[si[m]], w[m]
-                    for nk, f in combos:
-                        out.setdefault(nk, []).append((sr, st, sw * f))
+            self._emit_open_combos(out, pat, np.flatnonzero(ok), oc, U.shape[0], inv, lpc,
+                                   rows[si], w, lambda m, U=U, inv=inv: U[inv[m]])
         return self._assemble(out, src.shape[0], alpha)
 
     def _assemble(self, out, n_src, alpha):
@@ -1216,16 +1200,7 @@ class SoftRunner(_Runner):
         if not z0 > 0:
             raise ChainError('zero normalizer: the observation has probability zero')
         log_z = np.log(z0) + lsR + lsL
-        lzc = {}
-        if self.const:
-            cv = np.stack([sp.bit(root, b) for b in self.const], axis=1)
-            base = np.exp(self.log_prior) * e0 * msgR[k0] * msgL[k0]
-            for vals in {tuple(int(x) for x in r) for r in cv}:
-                m = np.all(cv == np.array(vals), axis=1)
-                zc = base[m].sum()
-                lzc[vals] = float(np.log(zc) + lsR + lsL) if zc > 0 else -np.inf
-        else:
-            lzc[()] = float(log_z)
+        lzc = self._log_z_const(root, e0, msgL[k0], msgR[k0], log_z, lsR + lsL)
         postR = self.rerun(k0, liveR, opsR, pi * e0 * msgL[k0], msgR, +1)
         postL = self.rerun(k0, liveL, opsL, pi * e0 * msgR[k0], msgL, -1)
         live, post, edits = [None] * self.K, [None] * self.K, [None] * self.K
@@ -1251,13 +1226,7 @@ class SoftRunner(_Runner):
             for e, w in tk.items():
                 t_max[e] = max(t_max.get(e, 0.0), w)
             edits[k] = ek
-        g0 = post[k0]
-        orient = {}
-        for b in sp.cp._orient_bits:
-            if b in sp.fixed:
-                orient[b] = float(sp.fixed[b])
-            else:
-                orient[b] = float(g0[sp.bit(live[k0], b) == 1].sum())
+        orient = self._orient_post(live[k0], post[k0])
         # mean posterior mass on patterns with each kind of edit, over sites
         kinds = {}
         for ek in edits:
@@ -1267,23 +1236,13 @@ class SoftRunner(_Runner):
             for kl, w in seen.items():
                 kinds[kl] = kinds.get(kl, 0.0) + w / self.K
         ends = self._end_table()
-        diag = dict(root=int(j0), root_size=int(root.shape[0]), candidates=tried,
-                    steps=int(self.steps), max_live=int(self.max_live),
-                    discarded=float(self.discarded), restarts=int(self.restarts),
-                    restart_pos=list(self.restart_pos),
-                    restart_skipped_cm=float(sum(h - l for l, h in self.restart_pos)),
-                    limits=dict(max_live=int(o.max_live), max_steps=int(o.max_steps),
-                                prune=float(o.prune)),
-                    states=int(entries), sites=int(self.K), intervals=int(tr.J),
-                    **self._mask_diag(),
-                    soft=dict(model=self.model.as_dict(), root_site=int(k0),
-                              root_patterns=len(kR), max_patterns=int(self.max_patterns),
-                              unique_states=int(sum(x.shape[0] for x in live)),
-                              lazy_u_passes=int(self.lazy_u_passes), edit_mass=kinds,
-                              ends=ends, called_ends=int(sum(e[1] for e in ends)),
-                              trunc_expected=float(sum(t_max.values()))))
-        if self.restarts or self.mask_restarts:
-            diag['log_z_pieces'] = True
+        diag = self._base_diag(j0, root.shape[0], tried, entries, include_extra_limits=False)
+        diag['soft'] = dict(model=self.model.as_dict(), root_site=int(k0),
+                            root_patterns=len(kR), max_patterns=int(self.max_patterns),
+                            unique_states=int(sum(x.shape[0] for x in live)),
+                            lazy_u_passes=int(self.lazy_u_passes), edit_mass=kinds,
+                            ends=ends, called_ends=int(sum(e[1] for e in ends)),
+                            trunc_expected=float(sum(t_max.values())))
         res = ChainResult(float(log_z), self.pos, self.itv, live, post, orient, diag, lzc,
                           list(self.const))
         res.edits = edits
@@ -1357,25 +1316,8 @@ class SoftLumpedRunner(SoftRunner, LumpedRunner):
             if not ok.any():
                 continue
             oki = np.flatnonzero(ok)
-            oc = codes[oki][:, pat.open]
-            if oc.shape[1]:
-                ur, ui = unique_rows(oc)
-            else:
-                ur, ui = np.zeros((1, 0), np.int8), np.zeros(oki.size, np.int64)
-            for r in range(ur.shape[0]):
-                mark = np.zeros(D.size, bool)
-                mark[oki[ui == r]] = True
-                m0 = mark[inv]
-                if not m0.any():
-                    continue
-                for lab in np.unique(lb[m0]).tolist():
-                    combos = pat.event_combos(ur[r], lab)
-                    if not combos:
-                        continue
-                    m = m0 & (lb == lab)
-                    st = C.rep_rows(D[inv[m]])
-                    for nk, f in combos:
-                        out.setdefault(nk, []).append((sr[m], st, w[m] * f))
+            self._emit_open_combos(out, pat, oki, codes[oki][:, pat.open], D.size, inv, lb,
+                                   sr, w, lambda m, D=D, inv=inv: C.rep_rows(D[inv[m]]))
         return self._assemble(out, src.shape[0], alpha)
 
     def run(self):

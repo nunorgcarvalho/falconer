@@ -1730,8 +1730,6 @@ def single_locus_weights(cp, ids, codes, *, max_states=200000, max_steps=5_000_0
     2.4)."""
     from ._states import StateSpace, LimitExceeded
     from ._trace import _config_key
-    if cp.links:
-        raise ValueError('single_locus_weights: links are not supported')
     sp = StateSpace(cp)
     gid = [str(x) for x in ids]
     ids_obs = [gid[int(cp.nodes[v])] for v in cp.observed.tolist()]

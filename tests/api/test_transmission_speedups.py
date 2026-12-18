@@ -44,7 +44,6 @@ def _load(name, fname):
 
 
 tc = _load('tm2_chain_tests', 'test_transmission_chain.py')
-tl = _load('tm2c_link_tests', 'test_transmission_links.py')
 
 
 def raises(exc, fn, *a, **k):
@@ -115,18 +114,9 @@ def _search_cursor_exact():
     assert hits > 0
 
 
-def test_search_cursor_links_and_fixed():
-    """The same with links (lazy or not) and with fixed bits."""
+def test_search_cursor_fixed():
+    """The memoized C cursor equals the plain search with fixed bits."""
     rng = np.random.default_rng(12)
-    for c in tl.cases():
-        cp = tl.compile_case(c)
-        for lazy in (False, True):
-            ref, fast = StateSpace(cp, lazy=lazy, memo=False), StateSpace(cp, lazy=lazy)
-            for codes in code_sets(ref, rng, 6):
-                for cap, ms in ((None, None), (1, None), (None, 5), (2, 30)):
-                    a = ref.start(codes, cap=cap, max_steps=ms)
-                    b = fast.start(codes, cap=cap, max_steps=ms)
-                    assert np.array_equal(a[0], b[0]) and a[1:] == b[1:], (c[0], lazy)
     for name, cp, _ in chain_cases():
         if not cp.label_bit:
             continue
@@ -150,7 +140,7 @@ def _moves(sp, src, rng, k=400):
 
 def check_moves(sp, rng):
     sp.incremental_min = 0
-    ref = StateSpace(sp.cp, sp.fixed, lazy=sp.lazy, incremental=False)
+    ref = StateSpace(sp.cp, sp.fixed, incremental=False)
     if not sp.event_masks.shape[0]:
         return 0
     n = 0
@@ -174,14 +164,11 @@ def check_moves(sp, rng):
 
 
 def test_incremental_moves_exact():
-    """consistent_moves equals the full check, with and without changed codes, links and
-    fixed bits."""
+    """consistent_moves equals the full check, with and without changed codes."""
     rng = np.random.default_rng(13)
     accepted = 0
     for name, cp, _ in chain_cases():
         accepted += check_moves(StateSpace(cp), rng)
-    for c in tl.cases():
-        accepted += check_moves(StateSpace(tl.compile_case(c), lazy=False), rng)
     assert accepted > 0
 
 
@@ -261,21 +248,6 @@ def test_chain_fast_paths_exact():
                     o = ChainOptions(prune=prune, knot_cm=20.0, probes=probes)
                     a, b = run_chain(ref, track, o), run_chain(fast, track, o)
                     assert same_result(a, b), (name, probes, prune)
-
-
-def test_chain_links_fast_paths_exact():
-    """The same with links (not lazy: the incremental path)."""
-    for c in tl.cases():
-        cp = tl.compile_case(c)
-        ref = tl.make_spec(cp, False)
-        ref.sp = StateSpace(cp, lazy=False, memo=False, incremental=False)
-        fast = tl.make_spec(cp, False)
-        fast.sp.incremental_min = 0
-        pts = tl.simulate(tl.make_spec(cp, False), 150.0, np.random.default_rng(3))
-        for merge in (0.0, 0.4):
-            tr = tl.track_of(ref.sp, pts, 150.0, merge)
-            o = ChainOptions(prune=0.0, knot_cm=25.0)
-            assert same_result(run_chain(ref, tr, o), run_chain(fast, tr, o)), (c[0], merge)
 
 
 # ---- lazy probes --------------------------------------------------------------------------------

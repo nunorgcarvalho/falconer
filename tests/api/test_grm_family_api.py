@@ -275,6 +275,84 @@ def test_fit_on_results():
     assert np.isfinite(he.fit(R, yr).get('h2').estimate)
 
 
+def test_rdr_target_sum_c_and_grm_oo_reuse():
+    """`_TargetSum` OpenMP C helpers (float32, uint16, identity tc, custom block reader),
+    multi-tile ssyrk+sgemm, and `grm_oo` reuse match the dense reference within float32/64 tol."""
+    d = families()
+    P, C, mo, fa = d['P'], d['C'], d['mo'], d['fa']
+    n, m = C.shape
+    c = len(P) // 2
+    bed_c = geno.Bed.from_dosage(C)
+    # Target-indexed parental sums (m, c): 3 full sibs share each target column
+    g_target_f64 = (P[:c] + P[c:]).T                                  # (m, c)
+    g_target_f32 = np.ascontiguousarray(g_target_f64, dtype=np.float32)
+    tof = mo.astype(np.int64)
+    g_dense = g_target_f32[:, tof].T.astype(np.float64)               # (n, m)
+    R_ref, M_ref = rdr_reference(C, g_dense)
+
+    # 1. float32 shared targets + multi-tile ssyrk/sgemm (force small tile T=64)
+    old_tile = grm._TILE_BYTES
+    try:
+        grm._TILE_BYTES = 1
+        S_f32 = grm.rdr(bed_c, parental_sum=(g_target_f32, tof), block_snps=64)
+        S_f32_d = grm.rdr(bed_c, parental_sum=(g_target_f32, tof), block_snps=64, double=True)
+    finally:
+        grm._TILE_BYTES = old_tile
+    check_rdr(S_f32, R_ref, M_ref, 'TargetSum float32 multi-tile')
+    check_rdr(S_f32_d, R_ref, M_ref, 'TargetSum float32 double multi-tile')
+
+    # 2. Identity target_of = np.arange(n) (e.g. true_args)
+    g_id_f32 = np.ascontiguousarray(g_dense.T, dtype=np.float32)      # (m, n)
+    S_id = grm.rdr(bed_c, parental_sum=(g_id_f32, np.arange(n, dtype=np.int64)), block_snps=80)
+    check_rdr(S_id, R_ref, M_ref, 'TargetSum identity tc')
+
+    # 3. uint16 fixed-point target sums with missing values (65535)
+    scale = grm._TargetSum._U16_SCALE
+    u16 = np.full(g_target_f32.shape, 65535, dtype=np.uint16)
+    ok = np.isfinite(g_target_f32) & (g_target_f32 >= 0)
+    u16[ok] = np.rint(np.clip(g_target_f32[ok], 0.0, 4.0) * scale).astype(np.uint16)
+    g_u16_dense = np.where(u16 == 65535, np.nan, u16.astype(np.float32) / np.float32(scale))[:, tof].T.astype(np.float64)
+    R_u16, M_u16 = rdr_reference(C, g_u16_dense)
+    S_u16 = grm.rdr(bed_c, parental_sum=(u16, tof), block_snps=77)
+    check_rdr(S_u16, R_u16, M_u16, 'TargetSum uint16')
+
+    # 4. Custom `.block(cols)` reader
+    class _BlockReader:
+        def __init__(self, arr):
+            self._a = arr
+            self.shape = arr.shape
+
+        def block(self, cols):
+            return self._a[cols]
+
+    S_blk = grm.rdr(bed_c, parental_sum=(_BlockReader(g_target_f32), tof), block_snps=64)
+    check_rdr(S_blk, R_ref, M_ref, 'TargetSum block reader')
+
+    # 5. grm_oo reuse (both cross_exact=False and cross_exact=True, plus grm.build input)
+    for ce in (False, True):
+        S_re = grm.rdr(bed_c, parental_sum=(g_id_f32, np.arange(n, dtype=np.int64)),
+                       block_snps=64, cross_exact=ce, grm_oo=S_f32)
+        check_rdr(S_re, R_ref, M_ref, 'grm_oo reuse cross_exact=%s' % ce)
+        assert np.array_equal(S_re.G[0], S_f32.G[0])
+        assert any('reusing precomputed R_oo' in msg for msg in S_re.messages)
+
+    # Safe fallback when polymorphic SNP set differs (make SNP 0 monomorphic in parents)
+    g_mono = g_target_f32.copy()
+    g_mono[0, :] = 0.0
+    S_fb = grm.rdr(bed_c, parental_sum=(g_mono, tof), grm_oo=S_f32)
+    assert any('computing R_oo' in msg for msg in S_fb.messages)
+    R_mono, M_mono = rdr_reference(C, g_mono[:, tof].T.astype(np.float64))
+    check_rdr(S_fb, R_mono, M_mono, 'grm_oo SNP-set mismatch fallback')
+
+    # Mismatched n raises ValueError
+    try:
+        grm.rdr(bed_c, parental_sum=(g_target_f32, tof), rows=np.arange(n - 2), grm_oo=S_f32)
+    except ValueError as e:
+        assert 'grm_oo' in str(e)
+    else:
+        raise AssertionError('mismatched grm_oo n must raise ValueError')
+
+
 if __name__ == '__main__':
     tests = [(k, v) for k, v in list(globals().items()) if k.startswith('test_') and callable(v)]
     for name, fn in tests:

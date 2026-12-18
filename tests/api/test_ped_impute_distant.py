@@ -20,7 +20,7 @@ from scipy import special  # noqa: E402
 
 from falconer.ped_impute import distant as Di, library as L, pairs as Pa  # noqa: E402
 from falconer.ped_impute import schema as S, skeleton as Sk, types as T  # noqa: E402
-from falconer.ped_impute import validate as V  # noqa: E402
+from falconer.ped_impute.eval import validate as V  # noqa: E402
 
 CHROM = Di.chrom_lengths(3560.0, 22)
 

@@ -22,3 +22,12 @@ about 2)."""
 from . import types, schema, slots, result, priors, ages, pairs, learn  # noqa: F401
 from . import skeleton, search, outputs  # noqa: F401
 from .result import PedImputeResult, FamilyStructure  # noqa: F401
+
+_EVAL_LAZY = frozenset(('plots', 'plot_pedigree', 'validate'))
+
+
+def __getattr__(name):
+    if name in _EVAL_LAZY:
+        import importlib
+        return importlib.import_module(f'.eval.{name}', __name__)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

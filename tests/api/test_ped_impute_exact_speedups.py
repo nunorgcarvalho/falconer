@@ -27,7 +27,7 @@ from falconer.ped_impute import ages as A
 from falconer.ped_impute import keys as K
 from falconer.ped_impute import library as Lb
 from falconer.ped_impute import multiway as Mw
-from falconer.ped_impute import plot_pedigree as PP
+from falconer.ped_impute.eval import plot_pedigree as PP
 from falconer.ped_impute import result as Res
 from falconer.ped_impute import schema as S
 from falconer.ped_impute import search as Se

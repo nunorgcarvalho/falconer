@@ -18,7 +18,8 @@ if HERE not in sys.path:
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
-from falconer.ped_impute import learn as Le, library as Lb, pairs as Pa, segments as G  # noqa: E402
+from falconer.ped_impute import library as Lb, pairs as Pa, segments as G  # noqa: E402
+from falconer.ped_impute.eval import calibration as Cal  # noqa: E402
 import test_ped_impute_search as TS  # noqa: E402
 
 PO, FS = 'u1v0a1', 'u1v1a2'
@@ -111,7 +112,7 @@ def _draw(lib, nu, n_po, n_fs, seed=0, shape=None):
 def test_fit_caller_recovers_the_parameters():
     lib = _lib()
     data, codes = _draw(lib, lib._nuis(CALLER), 800, 2000)
-    f = Le.fit_caller(lib, data, codes, trim=0)
+    f = Cal.fit_caller(lib, data, codes, trim=0)
     assert f.converged
     for k, v in CALLER.items():
         assert abs(f.values[k] - v) < 4 * f.se[k] + 0.05 * v, (k, f.values[k], f.se[k])
@@ -121,7 +122,7 @@ def test_fit_caller_recovers_the_parameters():
     d = f.to_dict()
     assert d['n'] == {PO: 800, FS: 2000} and len(d['cov']) == len(f.names)
     # trimming leaves out the stated share of each type
-    f2 = Le.fit_caller(lib, data, codes, trim=0.01)
+    f2 = Cal.fit_caller(lib, data, codes, trim=0.01)
     assert f2.n_trimmed == {PO: 8, FS: 20} and f2.n == {PO: 792, FS: 1980}
 
 
@@ -131,7 +132,7 @@ def test_fit_caller_with_varying_intensity():
     lib = _lib()
     het = dict(CALLER, caller_shape=0.7)
     data, codes = _draw(lib, lib._nuis(het), 600, 1500, seed=3, shape=0.7)
-    f = Le.fit_caller(lib, data, codes, trim=0)
+    f = Cal.fit_caller(lib, data, codes, trim=0)
     assert f.converged
     for k in ('caller_shape', 'caller_gap_rate', 'caller_trunc_cm'):
         assert abs(f.values[k] - het[k]) < 4 * f.se[k] + 0.1 * het[k], (k, f.values[k], f.se[k])

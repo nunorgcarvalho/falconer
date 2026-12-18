@@ -291,44 +291,8 @@ def _age_total_sub(M_full, q, rel, verts_block, n_groups, group):
         # Canonicalize order by block person id for cache hits
         order_p = sorted(range(len(loc_list)), key=lambda i: b_persons[i])
         b_sorted = tuple(b_persons[i] for i in order_p)
-        nodes = [int(nd_of_row[loc_list[i]]) for i in order_p]
-        vid = {}
-        order = []
-        for nd in nodes:
-            if nd not in vid:
-                vid[nd] = len(order)
-                order.append(nd)
-        idx = 0
-        while idx < len(order):
-            x = order[idx]
-            idx += 1
-            mx = int(qm[x])
-            if mx >= 0:
-                fx = int(qf[x])
-                if mx not in vid:
-                    vid[mx] = len(order)
-                    order.append(mx)
-                if fx not in vid:
-                    vid[fx] = len(order)
-                    order.append(fx)
-        gmap = {}
-        sig_nodes = []
-        for x in order:
-            mx = int(qm[x])
-            if mx >= 0:
-                lm, lf = vid[mx], vid[int(qf[x])]
-            else:
-                lm = lf = -1
-            gx = int(group[x]) if group is not None else -1
-            if gx >= 0:
-                lg = gmap.get(gx)
-                if lg is None:
-                    lg = len(gmap)
-                    gmap[gx] = lg
-            else:
-                lg = -1
-            sig_nodes.append((lm, lf, int(qs[x]), lg))
-        sig = (b_sorted, tuple(vid[nd] for nd in nodes), tuple(sig_nodes))
+        nodes = nd_of_row[[loc_list[i] for i in order_p]]
+        sig = (b_sorted, A.component_signature(qm, qf, qs, nodes, group))
         cached = M_full._age_cache.get(sig)
         if cached is None:
             p_idx = list(b_sorted)

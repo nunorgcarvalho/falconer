@@ -60,17 +60,22 @@ Gaussian stand-in for the average over $h$ of the pair form).
 
 Public names: AgeParams, Participation, Ages, gap_components, joint_log_density.
 """
+import ctypes
 import itertools
 import math
+import os
+import threading
 from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy import linalg, special, stats
 
+from .. import build as _build
 from . import priors as P
 from . import types as T
 
-__all__ = ['AgeParams', 'Participation', 'Ages', 'gap_components', 'joint_log_density']
+__all__ = ['AgeParams', 'Participation', 'Ages', 'gap_components', 'joint_log_density',
+           'MAX_EXACT_IMAGES']
 
 _SEXES = (0, 1, -1)       # female, male, unknown (schema coding)
 _INT_DELTA_MAX = 120
@@ -531,11 +536,225 @@ class Ages:
 
 # ---- joint form (layer 3) ------------------------------------------------------------------
 
-MAX_EXACT_IMAGES = 10       # joint_log_density sums 2**k mirror images up to this k
+MAX_EXACT_IMAGES = 4        # exact 2**k mirror images up to this k; cumulant approx beyond (PED-A4)
+
+_AGES_LIB = None
+_AGES_TRIED = False
+_TLS = threading.local()
+
+
+def _bind_ages_lib(lib):
+    c_i32 = ctypes.c_int32
+    c_d = ctypes.c_double
+    c_vp = ctypes.c_void_p
+
+    lib.ped_age_component_sig.argtypes = [
+        c_i32, c_vp, c_vp, c_vp, c_vp,
+        c_i32, c_vp,
+        c_vp, ctypes.POINTER(c_i32),
+    ]
+    lib.ped_age_component_sig.restype = ctypes.c_int
+
+    lib.ped_joint_log_density.argtypes = [
+        c_i32, c_vp, c_vp, c_vp,
+        c_i32, c_vp, c_vp, c_vp,
+        c_d, c_d, c_d, c_d,
+        c_i32, c_d, c_d,
+        c_vp, c_i32,
+        ctypes.POINTER(c_d), ctypes.POINTER(c_i32),
+    ]
+    lib.ped_joint_log_density.restype = ctypes.c_int
+
+
+def _ages_lib():
+    global _AGES_LIB, _AGES_TRIED
+    if not _AGES_TRIED:
+        _AGES_TRIED = True
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_ped_ages.c')
+        lib = _build.load(src)
+        if lib is not None:
+            _bind_ages_lib(lib)
+        _AGES_LIB = lib
+    return _AGES_LIB
+
+
+def _ages_scratch(sig_need, k_need):
+    buf = getattr(_TLS, 'ages_buf', None)
+    if buf is None or buf['sig_cap'] < sig_need or buf['k_cap'] < k_need:
+        sc = max(sig_need, 1024)
+        kc = max(k_need, 64)
+        sig = np.empty(sc, dtype=np.int32)
+        ov = np.empty(kc, dtype=np.float64)
+        buf = {
+            'sig_cap': sc, 'k_cap': kc,
+            'sig': sig, 'sig_p': sig.ctypes.data,
+            'ov': ov, 'ov_p': ov.ctypes.data,
+            'out_len': ctypes.c_int32(0),
+            'out_lr': ctypes.c_double(0.0),
+            'out_kg': ctypes.c_int32(0),
+        }
+        _TLS.ages_buf = buf
+    return buf
+
+
+def _as_i32_1d(a):
+    if isinstance(a, np.ndarray) and a.dtype == np.int32 and a.ndim == 1 and a.flags.c_contiguous:
+        return a
+    return np.ascontiguousarray(a, dtype=np.int32).ravel()
+
+
+def _as_i8_1d(a):
+    if isinstance(a, np.ndarray) and a.dtype == np.int8 and a.ndim == 1 and a.flags.c_contiguous:
+        return a
+    return np.ascontiguousarray(a, dtype=np.int8).ravel()
+
+
+def _as_f64_1d(a):
+    if isinstance(a, np.ndarray) and a.dtype == np.float64 and a.ndim == 1 and a.flags.c_contiguous:
+        return a
+    return np.ascontiguousarray(a, dtype=np.float64).ravel()
+
+
+def _as_i64_1d_or_none(a):
+    if a is None:
+        return None
+    if isinstance(a, np.ndarray) and a.dtype == np.int64 and a.ndim == 1 and a.flags.c_contiguous:
+        return a
+    return np.ascontiguousarray(a, dtype=np.int64).ravel()
+
+
+def component_signature(mother, father, sex, nodes, group=None):
+    """Canonical BFS topological signature of the ancestral subgraph of `nodes` in
+    `(mother, father, sex, group)` for `age_component` memoization.  Returns a hashable
+    key (`bytes` via `_ped_ages.c`, or nested tuples in pure-Python fallback)."""
+    lib = _ages_lib()
+    if lib is not None:
+        m32 = _as_i32_1d(mother)
+        f32 = _as_i32_1d(father)
+        s8 = _as_i8_1d(sex)
+        nd32 = _as_i32_1d(nodes)
+        g64 = _as_i64_1d_or_none(group)
+        nc = int(m32.size)
+        k = int(nd32.size)
+        buf = _ages_scratch(k + 4 * nc, k)
+        rc = lib.ped_age_component_sig(
+            nc, m32.ctypes.data, f32.ctypes.data, s8.ctypes.data,
+            None if g64 is None else g64.ctypes.data,
+            k, nd32.ctypes.data,
+            buf['sig_p'], ctypes.byref(buf['out_len']),
+        )
+        if rc == 0:
+            return buf['sig'][:int(buf['out_len'].value)].tobytes()
+    vid = {}
+    order = []
+    nd_list = [int(x) for x in nodes]
+    for nd in nd_list:
+        if nd not in vid:
+            vid[nd] = len(order)
+            order.append(nd)
+    i = 0
+    while i < len(order):
+        x = order[i]
+        i += 1
+        mx = int(mother[x])
+        if mx >= 0:
+            fx = int(father[x])
+            if mx not in vid:
+                vid[mx] = len(order)
+                order.append(mx)
+            if fx not in vid:
+                vid[fx] = len(order)
+                order.append(fx)
+    gmap = {}
+    sig_nodes = []
+    for x in order:
+        mx = int(mother[x])
+        if mx >= 0:
+            lm = vid[mx]
+            lf = vid[int(father[x])]
+        else:
+            lm = lf = -1
+        gx = int(group[x]) if group is not None else -1
+        if gx >= 0:
+            lg = gmap.get(gx)
+            if lg is None:
+                lg = len(gmap)
+                gmap[gx] = lg
+        else:
+            lg = -1
+        sig_nodes.append((lm, lf, int(sex[x]), lg))
+    return (tuple(vid[nd] for nd in nd_list), tuple(sig_nodes))
+
+
+def _bounded_image_logsumexp(const, q0, g_vec, Q_mat, max_exact):
+    """Exact 2**K summation over the top `K = max_exact` most-coupled mirror groups combined
+    with exact conditional `log(2 cosh)` and closed-form 1st + 2nd cumulants over the
+    remaining `k_g - K` groups (PED-A4)."""
+    k_g = g_vec.size
+    K = int(max_exact)
+    q_mid = q0 + 0.5 * float(g_vec.sum()) + 0.25 * float(Q_mat.sum())
+    h = 0.5 * (g_vec + Q_mat.sum(axis=1))
+    Q_off = Q_mat.copy()
+    np.fill_diagonal(Q_off, 0.0)
+    base = const - 0.5 * (q_mid + 0.25 * float(np.trace(Q_mat)))
+
+    in_B = [True] * k_g
+    A_idx = []
+    for _ in range(K):
+        best_u = -1
+        best_c = -1.0
+        best_h = -1.0
+        for u in range(k_g):
+            if not in_B[u]:
+                continue
+            sc = 0.0
+            for v in range(k_g):
+                if in_B[v] and v != u:
+                    sc += abs(float(Q_off[u, v]))
+            sh = abs(float(h[u]))
+            if (best_u < 0 or sc > best_c + 1e-15
+                    or (abs(sc - best_c) <= 1e-15 and sh > best_h + 1e-15)):
+                best_u = u
+                best_c = sc
+                best_h = sh
+        A_idx.append(best_u)
+        in_B[best_u] = False
+    B_idx = [u for u in range(k_g) if in_B[u]]
+
+    A_arr = np.array(A_idx, dtype=np.int64)
+    B_arr = np.array(B_idx, dtype=np.int64)
+    hA = h[A_arr]
+    hB = h[B_arr]
+    QAA = Q_off[np.ix_(A_arr, A_arr)]
+    QBA = Q_off[np.ix_(B_arr, A_arr)]
+    CBB = -0.25 * Q_off[np.ix_(B_arr, B_arr)]
+
+    nA = 1 << K
+    if K > 0:
+        sA = 2.0 * (((np.arange(nA, dtype=np.int64)[:, None]
+                      >> np.arange(K - 1, -1, -1, dtype=np.int64)[None, :]) & 1).astype(float)) - 1.0
+        eA = -0.5 * (sA @ hA) - 0.125 * ((sA @ QAA) * sA).sum(axis=1)
+        hB_eff = hB[None, :] + 0.5 * (sA @ QBA.T)
+    else:
+        eA = np.zeros(1, dtype=float)
+        hB_eff = hB[None, :]
+
+    x = 0.5 * hB_eff
+    ax = np.abs(x)
+    e2 = np.exp(-2.0 * ax)
+    zB0 = (ax + np.log1p(e2)).sum(axis=1)
+    inv_1pe = 1.0 / (1.0 + e2)
+    th = (1.0 - e2) * inv_1pe
+    m = np.where(x >= 0.0, -th, th)
+    v = 4.0 * e2 * inv_1pe * inv_1pe
+    gB = m @ CBB
+    k1 = 0.5 * (gB * m).sum(axis=1)
+    k2 = 0.5 * (((gB * gB) * v).sum(axis=1) + 0.5 * ((v @ (CBB * CBB)) * v).sum(axis=1))
+    return float(base + special.logsumexp(eA + zB0 + k1 + k2))
 
 
 def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=None,
-                      h_mean=None, h_var=None, group=None, max_exact=MAX_EXACT_IMAGES):
+                      h_mean=None, h_var=None, group=None, max_exact='default'):
     r"""Log joint density of the birth years of the sampled people of one family under the
     Gaussian model on a pedigree (module notes), summed over mirror images.
 
@@ -555,8 +774,9 @@ def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=No
     Mirror images.  `group[x]` is the index of the unoriented mirror group a parent x belongs
     to (-1 for none): in the group's mirror image every member's sex, hence its mean interval,
     is swapped.  The density is summed over the $2^k$ images of the k groups that keep a parent
-    factor after pruning (exact up to `max_exact`; beyond, each such factor takes the average
-    mean and a variance widened by $((\mu_m - \mu_f)/2)^2$, times $2^k$).
+    factor after pruning (exact up to `max_exact`, default `MAX_EXACT_IMAGES = 4`, or uncapped
+    when `max_exact=None`; beyond `max_exact`, exact over the top `max_exact` most-coupled
+    groups with conditional `log(2 cosh)` plus 1st/2nd cumulant correction over the rest).
 
     Parameters
     ----------
@@ -574,6 +794,9 @@ def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=No
     h_mean, h_var : float
         The cohort's birth-year mean and variance, for missing years.
     group : (C,) int, optional
+    max_exact : int or None, optional
+        Maximum number of mirror groups enumerated exactly (default `MAX_EXACT_IMAGES`;
+        `None` for uncapped exact summation).
 
     Returns
     -------
@@ -581,6 +804,54 @@ def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=No
     mirror groups that mattered (the caller counts every other group as a factor 2).
     """
     ap = params
+    if max_exact == 'default':
+        max_exact = MAX_EXACT_IMAGES
+    me_c = -1 if max_exact is None else int(max_exact)
+    if max_exact is not None and me_c < 0:
+        raise ValueError('max_exact must be >= 0 or None')
+
+    lib = _ages_lib()
+    if lib is not None:
+        m32 = _as_i32_1d(mother)
+        f32 = _as_i32_1d(father)
+        s8 = _as_i8_1d(sex)
+        p32 = _as_i32_1d(persons)
+        y64 = _as_f64_1d(years)
+        k_p = int(p32.size)
+        if k_p == 0:
+            return 0.0, 0
+        if obs_var is None:
+            buf = _ages_scratch(0, k_p)
+            ov64 = buf['ov'][:k_p]
+            ov64.fill(ap.rounding_var / 2.0)
+        elif (isinstance(obs_var, np.ndarray) and obs_var.dtype == np.float64
+              and obs_var.ndim == 1 and obs_var.size == k_p and obs_var.flags.c_contiguous):
+            ov64 = obs_var
+            buf = _ages_scratch(0, 0)
+        else:
+            ov_arr = np.broadcast_to(np.asarray(obs_var, dtype=np.float64), (k_p,))
+            ov64 = np.ascontiguousarray(ov_arr, dtype=np.float64)
+            buf = _ages_scratch(0, 0)
+        g64 = _as_i64_1d_or_none(group)
+        has_h = 1 if (h_mean is not None and h_var is not None) else 0
+        hm = float(h_mean) if has_h else 0.0
+        hv = float(h_var) if has_h else 0.0
+        rc = lib.ped_joint_log_density(
+            int(m32.size), m32.ctypes.data, f32.ctypes.data, s8.ctypes.data,
+            k_p, p32.ctypes.data, y64.ctypes.data, ov64.ctypes.data,
+            float(ap.mean_mother), float(ap.mean_father),
+            float(ap.sd_interval), float(ap.sd_spacing),
+            has_h, hm, hv,
+            None if g64 is None else g64.ctypes.data,
+            me_c,
+            ctypes.byref(buf['out_lr']), ctypes.byref(buf['out_kg']),
+        )
+        if rc == 0:
+            return float(buf['out_lr'].value), int(buf['out_kg'].value)
+        if rc == -1:
+            raise ValueError('missing years need the cohort moments h_mean and h_var')
+        # Fall back to Python for non-PD / >24 exact bits / out-of-range diagnostics
+
     mother = np.asarray(mother, dtype=np.int64)
     father = np.asarray(father, dtype=np.int64)
     sex = np.asarray(sex)
@@ -689,20 +960,6 @@ def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=No
     groups = sorted(set(gidx[gidx >= 0].tolist()))
     k_g = len(groups)
     mf, mm = ap.mean_mother, ap.mean_father
-    if k_g > max_exact:                     # average over the images factor by factor
-        sel = gidx >= 0
-        mu[sel] = 0.5 * (mf + mm)
-        v[sel] = v[sel] + (0.5 * (mm - mf)) ** 2
-        w = 1.0 / v
-        A = (D * w[:, None]).T @ D
-        Lc = np.linalg.cholesky(A)
-        logdet = 2.0 * np.log(np.diag(Lc)).sum()
-        c_base = c0 - mu
-        wc = c_base * w
-        z = linalg.solve_triangular(Lc, D.T @ wc, lower=True)
-        quad = float(c_base @ wc - z @ z)
-        const = -0.5 * np.log(2 * math.pi * v).sum() + 0.5 * p * math.log(2 * math.pi) - 0.5 * logdet
-        return float(const - 0.5 * quad + k_g * math.log(2.0)), k_g
     w = 1.0 / v
     A = (D * w[:, None]).T @ D
     Lc = np.linalg.cholesky(A)
@@ -731,6 +988,8 @@ def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=No
     q0 = float(M_gram[0, 0])
     g_vec = 2.0 * M_gram[1:, 0]
     Q_mat = M_gram[1:, 1:]
+    if max_exact is not None and k_g > max_exact:
+        return _bounded_image_logsumexp(const, q0, g_vec, Q_mat, max_exact), k_g
     bits = ((np.arange(1 << k_g, dtype=np.int64)[:, None]
              >> np.arange(k_g - 1, -1, -1, dtype=np.int64)[None, :]) & 1).astype(float)
     quad = q0 + bits @ g_vec + ((bits @ Q_mat) * bits).sum(axis=1)

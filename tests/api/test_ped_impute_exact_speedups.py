@@ -389,7 +389,8 @@ def test_ped_e4_affine_joint_log_density_exact():
             seen_kg.add(kg_new)
     assert max(seen_kg) >= 3
 
-    # Also test k_g == 10 explicitly (1024 mirror images)
+    # Also test k_g == 10 explicitly (1024 mirror images) with uncapped max_exact=None
+    # (PED-A4 default MAX_EXACT_IMAGES=4 is validated in test_ped_impute_c_kernels.py).
     P10 = Sl.Partition(10, sex=np.full(10, -1, dtype=np.int8))
     for i in range(9):
         s1 = 'M' if i % 2 == 0 else 'F'
@@ -400,7 +401,7 @@ def test_ped_e4_affine_joint_log_density_exact():
     _, grp10 = Se._mirror_info(P10)
     yrs10 = np.linspace(1940.0, 1990.0, 10)
     v_new, kg_new = A.joint_log_density(q10.mother, q10.father, q10.sex, q10.node_of_row, yrs10, ap,
-                                        group=grp10)
+                                        group=grp10, max_exact=None)
     v_ref, kg_ref = _ref_joint_log_density_bruteforce(
         q10.mother, q10.father, q10.sex, q10.node_of_row, yrs10, ap, group=grp10)
     assert kg_new == kg_ref == 10

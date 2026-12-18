@@ -107,15 +107,18 @@ def test_listed_link_multiplies_coparent_odds():
 
 
 def test_absence_term_only_for_listable_people():
+    # the binary absence term (the option since D-0228 made 'pattern' the default)
+    binary = Mt.MateParams(absence_model='binary')
     _, _, L2, L0, _ = _gp(listed=None)
     p0 = _p_co(L2, L0)
-    _, _, L2a, La, _ = _gp(listed=False, listable=True)
+    _, _, L2a, La, _ = _gp(listed=False, listable=True, params=binary)
     pa = _p_co(L2a, La)
     assert abs(math.log(_odds(pa)) - math.log(_odds(p0)) - math.log(0.4)) < 1e-4
-    _, _, L2b, Lb, _ = _gp(listed=False, listable=False)
+    _, _, L2b, Lb, _ = _gp(listed=False, listable=False, params=binary)
     assert abs(_p_co(L2b, Lb) - p0) < 1e-12
     for r in (0.4, 0.5):
-        _, _, L2c, Lc, _ = _gp(listed=False, listable=True, params=Mt.MateParams(recall=r))
+        _, _, L2c, Lc, _ = _gp(listed=False, listable=True,
+                               params=Mt.MateParams(recall=r, absence_model='binary'))
         pc = _p_co(L2c, Lc)
         assert abs(math.log(_odds(pc)) - math.log(_odds(p0)) - math.log(1 - r)) < 1e-4
 

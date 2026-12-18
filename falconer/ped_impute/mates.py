@@ -36,24 +36,26 @@ grandparent couple or two relatives on different sides, which the pairs give abo
 the link moves that to about 0.99.  Co-parents of a sampled offspring are settled by the two
 parent-offspring pairs (hundreds of nats either way), and the term changes nothing there.
 
-**The likelihood of a missing link (absence term).**  A pair of sampled people who are
-co-parents under $H$ and both *listable* (`individuals.mate_listable`: in UK Biobank, both
-have home coordinates and an assessment visit) but are not listed has likelihood ratio
-$P(\bar E \mid \kappa = 1) / P(\bar E \mid \kappa = 0) = 1 - r$ for the rule's recall $r$
-(default 0.60, measured against genotyped co-parent pairs), so $H$ gets $\log(1 - r) \approx
--0.92$ for each such pair.  It never applies to a latent parent or to a person who could not
-have been listed (no `mate_listable`, or outside the cohort): there the absence says nothing.
-`MateParams.recall` sets $r$; `absence=False` turns the term off.
+**The likelihood of a missing link (absence term; binary form, `absence_model='binary'`).**  A
+pair of sampled people who are co-parents under $H$ and both *listable*
+(`individuals.mate_listable`: in UK Biobank, both have home coordinates and an assessment
+visit) but are not listed has likelihood ratio $P(\bar E \mid \kappa = 1) / P(\bar E \mid
+\kappa = 0) = 1 - r$ for the rule's recall $r$ (default 0.60, measured against genotyped
+co-parent pairs), so $H$ gets $\log(1 - r) \approx -0.92$ for each such pair.  It never applies
+to a latent parent or to a person who could not have been listed (no `mate_listable`, or
+outside the cohort): there the absence says nothing. `MateParams.recall` sets $r$;
+`absence=False` turns the term off.
 
-**Match-pattern absence term (option, `MateParams(absence_model='pattern')`).**  The binary
-term treats every unlisted pair alike, although two co-parents who were not listed mostly still
-share a home (UK Biobank: of 885 co-parent pairs that came on the same day, 290 were dropped by
-the uniqueness rule; 74 more shared the home but came on another day), while two people who
-are not co-parents mostly live apart.  The option replaces $\log(1 - r)$ by the likelihood
-ratio of the pair's **match pattern** $x_{ab}$ (`pair_pattern`, from the individuals columns
-`mate_home`, `mate_area`, `mate_center`, `mate_date`): 'same_day' (the same home, area,
-center and day, but not listed: an ambiguous match), 'same_home' (the same home, area and
-center, another day), 'same_cell' (the same home key only) or 'apart'.  The ratio is
+**Match-pattern absence term (the default, `MateParams(absence_model='pattern')`; D-0228).**
+The binary term (`absence_model='binary'`, now the option) treats every unlisted pair alike,
+although two co-parents who were not listed mostly still share a home (UK Biobank: of 885
+co-parent pairs that came on the same day, 290 were dropped by the uniqueness rule; 74 more
+shared the home but came on another day), while two people who are not co-parents mostly live
+apart.  The pattern term replaces $\log(1 - r)$ by the likelihood ratio of the pair's **match
+pattern** $x_{ab}$ (`pair_pattern`, from the individuals columns `mate_home`, `mate_area`,
+`mate_center`, `mate_date`): 'same_day' (the same home, area, center and day, but not listed:
+an ambiguous match), 'same_home' (the same home, area and center, another day), 'same_cell'
+(the same home key only) or 'apart'.  The ratio is
 
 $$\mathrm{LR}(x) = \frac{P(x \mid \text{co-parents})}{P(x \mid \text{not co-parents, both
   related to a common person})},$$
@@ -179,8 +181,8 @@ class MateParams:
     recall   P(two co-parents who could have been listed are listed); UK Biobank 0.594
              against genotyped co-parent pairs (595 of 1,001), default 0.60
     absence  apply the absence term (default True)
-    absence_model  'binary' (default: log(1 - recall) for every unlisted co-parent pair of
-             listable people) or 'pattern' (the match-pattern likelihood ratio)
+    absence_model  'pattern' (default, D-0228: the match-pattern likelihood ratio) or
+             'binary' (log(1 - recall) for every unlisted co-parent pair of listable people)
     pattern_log_lr  {pattern: log LR} for 'pattern' (default PATTERN_LOG_LR)
     pattern_listed  with 'pattern', give a listed pair its pattern ratio instead of
              log Lambda (default False)
@@ -191,7 +193,7 @@ class MateParams:
     eps: float = 0.01
     recall: float = 0.60
     absence: bool = True
-    absence_model: str = 'binary'
+    absence_model: str = 'pattern'
     pattern_log_lr: dict = field(default_factory=lambda: dict(PATTERN_LOG_LR))
     pattern_listed: bool = False
     min_p: float = 0.01

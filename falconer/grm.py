@@ -73,7 +73,7 @@ import time
 
 import numpy as np
 
-from . import bedops as _bedops, build as _build
+from . import _lapack, bedops as _bedops, build as _build
 from .threads import available_cpus, blas_threads
 
 __all__ = ['allele_freq', 'build', 'dominance', 'dgrm', 'rdr', 'write', 'project_covariates',
@@ -82,7 +82,7 @@ __all__ = ['allele_freq', 'build', 'dominance', 'dgrm', 'rdr', 'write', 'project
 MISSING = ('mean', 'pairwise')
 
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_grm.c')
-_BLOCK_BYTES = 1 << 27          # decoded float32 SNPs per block: about 128 MB
+_BLOCK_BYTES = 1 << 29          # decoded float32 SNPs per block: about 512 MB
 _TILE_BYTES = 1 << 27           # one tile of the product: about 128 MB
 
 # dosage per 2-bit code (copies of A1): 00 -> 2, 01 -> missing, 10 -> 1, 11 -> 0
@@ -94,6 +94,10 @@ def _lib():
     if lib is not None and not getattr(lib, '_fsg_ready', False):
         import ctypes
         p, i64, ci, d = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.c_double
+        lib.fsg_grm_set_blas.argtypes = [p, p]
+        lib.fsg_grm_set_blas.restype = None
+        lib.fsg_grm_sym_tile.argtypes = [p, i64, i64, i64, i64, i64, p, i64]
+        lib.fsg_grm_sym_tile.restype = ci
         lib.fsg_grm_counts.argtypes = [p, i64, p, i64, p, i64, p, ci]
         lib.fsg_grm_counts.restype = None
         lib.fsg_grm_decode.argtypes = [p, i64, p, i64, p, i64, p, p, i64, ci]
@@ -101,10 +105,25 @@ def _lib():
         for f in (lib.fsg_grm_addtile_f, lib.fsg_grm_addtile_d):
             f.argtypes = [p, i64, i64, i64, p, i64, ci]
             f.restype = None
+        for f in (lib.fsg_grm_addtile_rdr_f, lib.fsg_grm_addtile_rdr_d):
+            f.argtypes = [p, p, p, i64, i64, i64, p, p, p, i64, ci]
+            f.restype = None
+        for f in (lib.fsg_target_called_f32, lib.fsg_target_called_u16):
+            f.argtypes = [p, i64, p, i64, p, p, i64, p, p, ci]
+            f.restype = None
+        for f in (lib.fsg_target_decode_f32, lib.fsg_target_decode_u16):
+            f.argtypes = [p, i64, p, i64, p, i64, p, p, i64, p, i64, p, i64, ci]
+            f.restype = None
+        lib.fsg_add_f32.argtypes = [p, p, p, i64, ci]
+        lib.fsg_add_f32.restype = None
         lib.fsg_grm_rows.argtypes = [p, i64, i64, i64, d, p, ci]
         lib.fsg_grm_rows.restype = None
         lib.fsg_grm_pairwise.argtypes = [p, p, p, i64, d, p, ci]
         lib.fsg_grm_pairwise.restype = i64
+        try:
+            lib.fsg_grm_set_blas(_lapack.c_ptr('sgemm'), _lapack.c_ptr('ssyrk'))
+        except Exception:
+            pass
         lib._fsg_ready = True
     return lib
 
@@ -299,19 +318,36 @@ class _Product(object):
                 o = _colstart(j, n)
                 acc[o:o + n - j] += t[c, c:]
 
+    def _sym_tile(self, Z, j0, j1, tile):
+        """Lower-triangle tile of Z' Z for columns j0:j1, rows j0:n (uses ssyrk on the
+        diagonal block and sgemm below when the C kernel and BLAS pointers are active)."""
+        if self.lib is not None and Z.flags.c_contiguous and Z.dtype == np.float32:
+            if self.lib.fsg_grm_sym_tile(
+                _build.ptr(Z), Z.strides[0] // 4, Z.shape[0], self.n,
+                j0, j1 - j0, _build.ptr(tile), self.n - j0,
+            ):
+                return
+        np.matmul(Z[:, j0:j1].T, Z[:, j0:], out=tile)
+
     def add(self, acc, Z, Z2=None):
         """acc += lower(Z' Z), or with Z2 lower(Z' Z2 + Z2' Z) (the symmetric cross term)."""
         n, T = self.n, self.T
         for j0 in range(0, n, T):
             j1 = min(n, j0 + T)
             t = self.buf[:(j1 - j0) * (n - j0)].reshape(j1 - j0, n - j0)
-            np.matmul(Z[:, j0:j1].T, Z[:, j0:] if Z2 is None else Z2[:, j0:], out=t)
-            if Z2 is not None:
+            if Z2 is None:
+                self._sym_tile(Z, j0, j1, t)
+            else:
+                np.matmul(Z[:, j0:j1].T, Z2[:, j0:], out=t)
                 t += Z2[:, j0:j1].T @ Z[:, j0:]
             self._scatter(acc, t, j0, j1)
 
     def add_rdr(self, acc_o, acc_p, acc_op, Zo, Zp, Zs=None):
         """acc_o += lower(Zo' Zo), acc_p += lower(Zp' Zp), acc_op += lower(Zo' Zp + Zp' Zo).
+
+        When acc_o is None (precomputed R_oo reuse), skips Zo' Zo and accumulates Zp' Zp into
+        acc_p and either Zo' Zp + Zp' Zo (Zs is None) or Zs' Zs (Zs given, caller subtracts
+        R_oo and R_pp once after the block loop) into acc_op.
 
         With Zs = Zo + Zp given (a (p, n) float32 block) the cross term is the identity
         (Zo + Zp)'(Zo + Zp) - Zo' Zo - Zp' Zp, reusing the two products just computed: 3 tile
@@ -325,21 +361,41 @@ class _Product(object):
             j1 = min(n, j0 + T)
             shp = (j1 - j0, n - j0)
             sz = shp[0] * shp[1]
-            to = self.buf[:sz].reshape(shp)
             tp = self.buf2[:sz].reshape(shp)
             tx = self.buf3[:sz].reshape(shp)
-            np.matmul(Zo[:, j0:j1].T, Zo[:, j0:], out=to)
-            np.matmul(Zp[:, j0:j1].T, Zp[:, j0:], out=tp)
+            self._sym_tile(Zp, j0, j1, tp)
+            if acc_o is None:
+                if Zs is None:
+                    np.matmul(Zo[:, j0:j1].T, Zp[:, j0:], out=tx)
+                    tx += Zp[:, j0:j1].T @ Zo[:, j0:]
+                else:
+                    self._sym_tile(Zs, j0, j1, tx)
+                self._scatter(acc_p, tp, j0, j1)
+                self._scatter(acc_op, tx, j0, j1)
+                continue
+            to = self.buf[:sz].reshape(shp)
+            self._sym_tile(Zo, j0, j1, to)
             if Zs is None:
                 np.matmul(Zo[:, j0:j1].T, Zp[:, j0:], out=tx)
                 tx += Zp[:, j0:j1].T @ Zo[:, j0:]
+                self._scatter(acc_o, to, j0, j1)
+                self._scatter(acc_p, tp, j0, j1)
+                self._scatter(acc_op, tx, j0, j1)
             else:
-                np.matmul(Zs[:, j0:j1].T, Zs[:, j0:], out=tx)
-                tx -= to
-                tx -= tp
-            self._scatter(acc_o, to, j0, j1)
-            self._scatter(acc_p, tp, j0, j1)
-            self._scatter(acc_op, tx, j0, j1)
+                self._sym_tile(Zs, j0, j1, tx)
+                if self.lib is not None:
+                    add_rdr = (self.lib.fsg_grm_addtile_rdr_f
+                               if acc_o.dtype == np.float32
+                               else self.lib.fsg_grm_addtile_rdr_d)
+                    add_rdr(_build.ptr(acc_o), _build.ptr(acc_p), _build.ptr(acc_op),
+                            n, j0, j1 - j0, _build.ptr(to), _build.ptr(tp), _build.ptr(tx),
+                            n - j0, self.nt)
+                else:
+                    tx -= to
+                    tx -= tp
+                    self._scatter(acc_o, to, j0, j1)
+                    self._scatter(acc_p, tp, j0, j1)
+                    self._scatter(acc_op, tx, j0, j1)
 
 
 def _pairwise(G, M, r, D, lib, nt):
@@ -741,8 +797,9 @@ class _TargetSum(object):
     _U16_SCALE = 65534.0 / 4.0
     _U16_MISSING = 65535
 
-    def __init__(self, values_mt, target_of):
+    def __init__(self, values_mt, target_of, lib=None):
         self.v = values_mt
+        self.lib = lib
         self.tof = np.asarray(target_of)
         if self.tof.ndim != 1 or self.tof.dtype.kind not in 'iu':
             raise ValueError('parental_sum: target_of must be an (n,) integer array')
@@ -755,6 +812,13 @@ class _TargetSum(object):
             raise ValueError('parental_sum: target_of has a column beyond the %d target(s)' % self.t)
         if not hasattr(values_mt, 'block') and np.asarray(values_mt[:0]).dtype.kind not in 'fu':
             raise ValueError('parental_sum: values_mt must be float or uint16 fixed point')
+        self._all_id = (self.n == self.t and np.array_equal(self.tof, np.arange(self.t)))
+
+    def _raw_c_array(self):
+        if (not hasattr(self.v, 'block') and isinstance(self.v, np.ndarray)
+                and self.v.flags.c_contiguous and self.v.dtype in (np.float32, np.uint16)):
+            return self.v
+        return None
 
     def _block(self, cols, targets=None):
         """float32 (len(cols), len(targets)) values (all targets when None), NaN = missing."""
@@ -779,34 +843,109 @@ class _TargetSum(object):
             raise ValueError('parental_sum: an offspring used has no target (target_of < 0)')
         return tc
 
+    def _tcol_opt(self, rows):
+        """(tc, is_identity): is_identity is True when tc == np.arange(self.t)."""
+        if rows is None and self._all_id:
+            return None, True
+        tc = self._tcol(rows)
+        if (tc.size == self.t
+                and (self.t == 0 or (tc[0] == 0 and tc[-1] == self.t - 1
+                                     and np.array_equal(tc, np.arange(self.t))))):
+            return None, True
+        return tc, False
+
     def called(self, rows, cols, nt):
         """(sum of the called dosages, number of calls) of SNPs cols over rows, each target
         counted once per offspring row that uses it."""
         tc = self._tcol(rows)
         use, inv = np.unique(tc, return_inverse=True)
-        w = np.bincount(inv, minlength=len(use)).astype(np.float64)
-        cols = np.asarray(cols, dtype=np.int64)
-        s, nobs = np.empty(len(cols)), np.empty(len(cols), dtype=np.int64)
-        step = max(1, _BLOCK_BYTES // (8 * max(len(use), 1)))
+        w_i64 = np.ascontiguousarray(np.bincount(inv, minlength=len(use)), dtype=np.int64)
+        use_id = len(use) == self.t
+        cols = np.ascontiguousarray(cols, dtype=np.int64)
+        s = np.empty(len(cols), dtype=np.float64)
+        nobs = np.empty(len(cols), dtype=np.int64)
+        if not len(cols):
+            return s, nobs
+        if self.lib is not None:
+            raw = self._raw_c_array()
+            if raw is not None:
+                fn = (self.lib.fsg_target_called_f32
+                      if raw.dtype == np.float32 else self.lib.fsg_target_called_u16)
+                all_cols = (len(cols) == self.m and cols[0] == 0 and cols[-1] == self.m - 1
+                            and np.array_equal(cols, np.arange(self.m)))
+                c_ptr = None if all_cols else _build.ptr(cols)
+                u_arr = None if use_id else np.ascontiguousarray(use, dtype=np.int64)
+                fn(_build.ptr(raw), raw.strides[0] // raw.itemsize, c_ptr, len(cols),
+                   _build.ptr(u_arr), _build.ptr(w_i64), len(use),
+                   _build.ptr(s), _build.ptr(nobs), nt)
+                return s, nobs
+            if hasattr(self.v, 'block') or np.asarray(self.v[:0]).dtype == np.float32:
+                step = min(len(cols), max(1, _BLOCK_BYTES // (4 * max(self.t, 1))))
+                u_arr = None if use_id else np.ascontiguousarray(use, dtype=np.int64)
+                for a in range(0, len(cols), step):
+                    b = np.ascontiguousarray(self._block(cols[a:a + step], None), dtype=np.float32)
+                    p_ = b.shape[0]
+                    self.lib.fsg_target_called_f32(
+                        _build.ptr(b), b.strides[0] // 4, None, p_,
+                        _build.ptr(u_arr), _build.ptr(w_i64), len(use),
+                        _build.ptr(s[a:a + p_]), _build.ptr(nobs[a:a + p_]), nt,
+                    )
+                return s, nobs
+        w = w_i64.astype(np.float64)
+        tgt = None if use_id else use
+        step = min(len(cols), max(1, _BLOCK_BYTES // (8 * max(len(use), 1))))
         for a in range(0, len(cols), step):
-            X = np.asarray(self._block(cols[a:a + step], use), dtype=np.float64)
+            X = np.asarray(self._block(cols[a:a + step], tgt), dtype=np.float64)
             ok = X >= 0
             s[a:a + step] = np.where(ok, X, 0.0) @ w
             nobs[a:a + step] = np.rint(ok @ w).astype(np.int64)
         return s, nobs
 
-    def decode(self, rows, cols, lut, out, nt):
+    def decode(self, rows, cols, lut, out, nt, Zo=None, Zs=None):
         """out[k, :] = (value - lut[k, 0]) * lut[k, 1] of each offspring row at SNP cols[k]
-        (lut[k, 2] where missing), float32 (p, n)."""
-        tc = self._tcol(rows)
+        (lut[k, 2] where missing), float32 (p, n).  When Zo and Zs are given, also writes
+        Zs = Zo + out in the same pass."""
+        tc, is_id = self._tcol_opt(rows)
+        cols = np.ascontiguousarray(cols, dtype=np.int64)
+        p, n = len(cols), out.shape[1]
+        if p == 0 or n == 0:
+            return out
         dt = out.dtype
-        X = np.asarray(self._block(np.asarray(cols, dtype=np.int64), tc), dtype=dt)
+        fuse = Zo is not None and Zs is not None
+        if self.lib is not None and dt == np.float32:
+            lut32 = np.ascontiguousarray(lut, dtype=np.float32)
+            tc_c = None if is_id else np.ascontiguousarray(tc, dtype=np.int64)
+            zo_p = _build.ptr(Zo) if fuse else None
+            zs_p = _build.ptr(Zs) if fuse else None
+            ldzo = (Zo.strides[0] // 4) if fuse else 0
+            ldzs = (Zs.strides[0] // 4) if fuse else 0
+            raw = self._raw_c_array()
+            if raw is not None:
+                fn = (self.lib.fsg_target_decode_f32
+                      if raw.dtype == np.float32 else self.lib.fsg_target_decode_u16)
+                fn(_build.ptr(raw), raw.strides[0] // raw.itemsize, _build.ptr(cols), p,
+                   _build.ptr(tc_c), n, _build.ptr(lut32),
+                   _build.ptr(out), out.strides[0] // 4,
+                   zo_p, ldzo, zs_p, ldzs, nt)
+                return out
+            if hasattr(self.v, 'block') or np.asarray(self.v[:0]).dtype == np.float32:
+                b = np.ascontiguousarray(self._block(cols, None), dtype=np.float32)
+                self.lib.fsg_target_decode_f32(
+                    _build.ptr(b), b.strides[0] // 4, None, p,
+                    _build.ptr(tc_c), n, _build.ptr(lut32),
+                    _build.ptr(out), out.strides[0] // 4,
+                    zo_p, ldzo, zs_p, ldzs, nt,
+                )
+                return out
+        X = np.asarray(self._block(cols, None if is_id else tc), dtype=dt)
         miss = ~(X >= 0)
         lut_d = np.asarray(lut, dtype=dt)
         np.subtract(X, lut_d[:, 0:1], out=out)
         out *= lut_d[:, 1:2]
         if miss.any():
             out[miss] = np.broadcast_to(lut_d[:, 2:3], miss.shape)[miss]
+        if fuse:
+            np.add(Zo, out, out=Zs)
         return out
 
 
@@ -817,7 +956,7 @@ def _parent_sources(mother, father, parental_sum, n, m, lib):
             raise ValueError('give mother and father, or parental_sum, not both')
         if (isinstance(parental_sum, tuple) and len(parental_sum) == 2
                 and np.ndim(parental_sum[1]) == 1):          # (values_mt, target_of)
-            s = _TargetSum(*parental_sum)
+            s = _TargetSum(*parental_sum, lib=lib)
             if (s.n, s.m) != (n, m):
                 raise ValueError('parental_sum=(values_mt, target_of): target_of must have one '
                                  'entry per row of geno (%d) and values_mt one row per SNP (%d); '
@@ -857,7 +996,7 @@ def _parent_sources(mother, father, parental_sum, n, m, lib):
 
 def rdr(geno, mother=None, father=None, *, parental_sum=None, rows=None, freq=None,
         names=('o', 'p', 'op'), double=False, block_snps=None, ids=None, log=None, n_threads=1,
-        cross_exact=False):
+        cross_exact=False, grm_oo=None):
     """The three relationship matrices of relatedness disequilibrium regression (RDR; Young et
     al. 2018), from one pass over the genotypes.
 
@@ -1001,20 +1140,54 @@ def rdr(geno, mother=None, father=None, *, parental_sum=None, rows=None, freq=No
 
     acc_t = np.float64 if double else np.float32
     npk = n * (n + 1) // 2
+    reused_oo = False
+    if grm_oo is not None:
+        if getattr(grm_oo, 'n', None) != n or not getattr(grm_oo, 'G', None):
+            raise ValueError('grm_oo must be a GRMSet for the same %d offspring' % n)
+        exp_ind = np.arange(n_all) if orows is None else orows
+        if (getattr(grm_oo, 'individuals', None) is not None
+                and not np.array_equal(grm_oo.individuals, exp_ind)):
+            raise ValueError('grm_oo individuals do not match the offspring rows of this rdr call')
+        if getattr(grm_oo, 'alpha', -1.0) != -1.0 or getattr(grm_oo, 'missing', 'mean') != 'mean':
+            raise ValueError("grm_oo must use alpha=-1.0 and missing='mean'")
+        compat = int(round(float(grm_oo.wt[0]))) == M
+        gf = getattr(grm_oo, 'freq', None)
+        if compat and gf is not None:
+            gf = np.asarray(gf, dtype=np.float64)
+            if gf.shape != (m,):
+                compat = False
+            else:
+                prev_use = np.isfinite(gf) & (gf > 0) & (gf < 1)
+                gfp = getattr(grm_oo, 'freq_parents', None)
+                if gfp is not None:
+                    gfp = np.asarray(gfp, dtype=np.float64)
+                    prev_use &= np.isfinite(gfp) & (gfp > 0) & (gfp < 1)
+                compat = (np.array_equal(prev_use, use)
+                          and np.allclose(gf[use], p_o[use], rtol=0.0, atol=1e-12))
+        if compat:
+            reused_oo = True
+            say('reusing precomputed R_oo from grm_oo (%d SNPs)' % M)
+        else:
+            say('grm_oo SNP set or frequencies differ from this rdr call; computing R_oo')
     say('RDR GRMs: %d offspring, %d SNPs (%s parents); %.2f GB of triangles'
         % (n, M, {'index': 'parent rows of geno', 'pair': 'aligned parental genotypes',
                   'sum': 'aligned parental sums',
                   'target': 'parental sums by target'}[par[0]], 3 * npk * np.dtype(acc_t).itemsize / 1e9))
-    acc = [np.zeros(npk, dtype=acc_t) for _ in range(3)]
+    if reused_oo:
+        acc = [grm_oo.G[0].astype(acc_t, copy=True),
+               np.zeros(npk, dtype=acc_t), np.zeros(npk, dtype=acc_t)]
+    else:
+        acc = [np.zeros(npk, dtype=acc_t) for _ in range(3)]
     idx = np.flatnonzero(use)
     w = int(block_snps) if block_snps else int(min(8192, max(64, _BLOCK_BYTES // (4 * n))))
-    w = max(1, w)
+    w = min(M, max(1, w))
     Zo_buf = np.empty((w, n), dtype=np.float32)
     Zp_buf = np.empty((w, n), dtype=np.float32)
     tmp = np.empty((w, n), dtype=np.float32) if len(luts) == 2 else None
     Zs_buf = None if cross_exact else np.empty((w, n), dtype=np.float32)
     prod = _Product(n, lib, nt)
     t_dec = t_mul = 0.0
+    fuse_target = (par[0] == 'target' and not cross_exact)
     with blas_threads(n_threads):
         for a in range(0, M, w):
             cols = idx[a:a + w]
@@ -1022,19 +1195,31 @@ def rdr(geno, mother=None, father=None, *, parental_sum=None, rows=None, freq=No
             ta = time.time()
             Zo = src.decode(orows, cols, lut_o[cols], Zo_buf[:p], nt)
             s0, r0, l0 = luts[0]
-            Zp = s0.decode(r0, cols, l0[cols], Zp_buf[:p], nt)
-            if tmp is not None:
-                s1, r1, l1 = luts[1]
-                Zp += s1.decode(r1, cols, l1[cols], tmp[:p], nt)
-            tb = time.time()
-            if cross_exact:
-                prod.add_rdr(acc[0], acc[1], acc[2], Zo, Zp)
+            if fuse_target:
+                Zp = s0.decode(r0, cols, l0[cols], Zp_buf[:p], nt, Zo=Zo, Zs=Zs_buf[:p])
             else:
-                np.add(Zo, Zp, out=Zs_buf[:p])
-                prod.add_rdr(acc[0], acc[1], acc[2], Zo, Zp, Zs_buf[:p])
+                Zp = s0.decode(r0, cols, l0[cols], Zp_buf[:p], nt)
+                if tmp is not None:
+                    s1, r1, l1 = luts[1]
+                    Zp += s1.decode(r1, cols, l1[cols], tmp[:p], nt)
+            tb = time.time()
+            acc_o = None if reused_oo else acc[0]
+            if cross_exact:
+                prod.add_rdr(acc_o, acc[1], acc[2], Zo, Zp)
+            else:
+                if not fuse_target:
+                    if lib is not None and Zo.flags.c_contiguous and Zp.flags.c_contiguous:
+                        lib.fsg_add_f32(_build.ptr(Zo), _build.ptr(Zp),
+                                        _build.ptr(Zs_buf[:p]), p * n, nt)
+                    else:
+                        np.add(Zo, Zp, out=Zs_buf[:p])
+                prod.add_rdr(acc_o, acc[1], acc[2], Zo, Zp, Zs_buf[:p])
             t_dec += tb - ta
             t_mul += time.time() - tb
         del Zo_buf, Zp_buf, Zs_buf, tmp, prod
+    if reused_oo and not cross_exact:
+        acc[2] -= acc[0]
+        acc[2] -= acc[1]
     timing.update(decode=t_dec, product=t_mul)
     acc[1] *= 0.5
     acc[2] *= 0.5

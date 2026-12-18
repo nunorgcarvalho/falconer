@@ -74,6 +74,18 @@ _D2[1, 0, 1] = _D2[1, 1, 0] = 0.5
 _D2[2, 1, 1] = 1.0
 _CLIP = 1e-6                         # F5's clip of f inside (0, 1) for the enumerated tables
 
+# Constant moment contraction matrices over ordered parental genotypes (a, c) -> idx = 3*a + c
+_S_AC = np.array([a + c for a in range(3) for c in range(3)], dtype=np.float64)
+_S2_AC = _S_AC * _S_AC
+_M_AC = np.array([a for a in range(3) for c in range(3)], dtype=np.float64)
+_MOM2 = np.ascontiguousarray(np.column_stack([np.ones(9), _S_AC, _S2_AC, _M_AC]))       # (9, 4)
+_MOM2_33 = _MOM2.reshape(3, 3, 4)                                                        # (3, 3, 4)
+_MOM1 = np.array([[1.0, 0.0, 0.0],
+                  [1.0, 1.0, 1.0],
+                  [1.0, 2.0, 4.0]], dtype=np.float64)                                    # (3, 3)
+_TRANS_G = np.ascontiguousarray(_TRANS.transpose(2, 0, 1))                               # (3_g, 3_a, 3_c)
+_TRANS_P = np.ascontiguousarray(_TRANS.transpose(0, 2, 1))                               # (3_gp, 3_g, 3_c)
+
 
 @functools.lru_cache(maxsize=None)
 def lik_tables():
@@ -130,41 +142,103 @@ def _wfun(prior, ndim2):
     return lambda c: p[..., c]
 
 
-def moments2(lik, prior):
-    r"""Posterior moments over ordered (G_M, G_F) = (a, c): `lik(a, c)` and the prior weight
-    (callable or (..., 3, 3) array) broadcast together.  Returns (E[S], Var(S), E[G_M], ok),
-    S = a + c, ok = the data have positive probability under the prior."""
-    w = _wfun(prior, True)
-    Z = s1 = s2 = em = 0.0
-    for a in range(3):
-        for c in range(3):
-            q = lik(a, c) * w(a, c)
-            Z = Z + q
-            s1 = s1 + (a + c) * q
-            s2 = s2 + (a + c) ** 2 * q
-            em = em + a * q
-    Z = np.asarray(Z)
+def _moments2_from_raw(M):
+    Z = M[..., 0]
     ok = Z > 0
     Zs = np.where(ok, Z, 1.0)
-    mu = s1 / Zs
-    return mu, np.maximum(s2 / Zs - mu * mu, 0.0), em / Zs, ok
+    mu = M[..., 1] / Zs
+    return mu, np.maximum(M[..., 2] / Zs - mu * mu, 0.0), M[..., 3] / Zs, ok
+
+
+def _moments1_from_raw(M):
+    Z = M[..., 0]
+    ok = Z > 0
+    Zs = np.where(ok, Z, 1.0)
+    mu = M[..., 1] / Zs
+    return mu, np.maximum(M[..., 2] / Zs - mu * mu, 0.0), ok
+
+
+def _agg_sparse2(F, b, fi, bi, mu, var, em):
+    """Aggregate (mu, var, em) over active pairs (fi, bi) into (F, b) arrays (m, v, d, e, K),
+    matching `_agg` exactly without allocating (F, P, b) float64 arrays."""
+    idx = fi * b + bi
+    fb = F * b
+    K = np.bincount(idx, minlength=fb)
+    Ks = np.maximum(K, 1)
+    m = np.bincount(idx, weights=mu, minlength=fb) / Ks
+    v = np.bincount(idx, weights=var, minlength=fb) / Ks
+    e = np.bincount(idx, weights=em, minlength=fb) / Ks
+    d = np.bincount(idx, weights=(mu - m[idx]) ** 2, minlength=fb) / Ks
+    return m.reshape(F, b), v.reshape(F, b), d.reshape(F, b), e.reshape(F, b), K.reshape(F, b)
+
+
+def _agg_sparse1(F, b, fi, bi, mu, var):
+    """Aggregate (mu, var) over active pairs (fi, bi) into (F, b) arrays (m, v, d, K)."""
+    idx = fi * b + bi
+    fb = F * b
+    K = np.bincount(idx, minlength=fb)
+    Ks = np.maximum(K, 1)
+    m = np.bincount(idx, weights=mu, minlength=fb) / Ks
+    v = np.bincount(idx, weights=var, minlength=fb) / Ks
+    d = np.bincount(idx, weights=(mu - m[idx]) ** 2, minlength=fb) / Ks
+    return m.reshape(F, b), v.reshape(F, b), d.reshape(F, b), K.reshape(F, b)
+
+
+@functools.lru_cache(maxsize=None)
+def _phased_lik_tables():
+    """Flattened likelihood tables for phased branches:
+    'sib_ibd1': (8, 9), 'par_distinct': (4, 3), 'par_transmitted': (2, 3)."""
+    Lph = np.zeros((8, 3, 3), dtype=np.float64)
+    for x in (0, 1):
+        for y1 in (0, 1):
+            for y2 in (0, 1):
+                code = (x << 2) | (y1 << 1) | y2
+                for a in range(3):
+                    for c in range(3):
+                        Lph[code, a, c] = 0.5 * (_T1[a, x] * _D2[c, y1, y2] + _T1[c, x] * _D2[a, y1, y2])
+    Ld = np.zeros((4, 3), dtype=np.float64)
+    for y1 in (0, 1):
+        for y2 in (0, 1):
+            Ld[(y1 << 1) | y2] = _D2[:, y1, y2]
+    return {
+        'sib_ibd1': np.ascontiguousarray(Lph.reshape(8, 9)),
+        'par_distinct': np.ascontiguousarray(Ld),
+        'par_transmitted': np.ascontiguousarray(_T1.T),
+    }
+
+
+def moments2(lik, prior):
+    r"""Posterior moments over ordered (G_M, G_F) = (a, c): `lik` (callable `(a, c) -> arr` or
+    `(..., 3, 3)` array) and `prior` (callable or `(..., 3, 3)` array) broadcast together.
+    Returns (E[S], Var(S), E[G_M], ok), S = a + c, ok = the data have positive probability
+    under the prior."""
+    if callable(lik):
+        L = np.stack([np.stack([np.asarray(lik(a, c), dtype=np.float64) for c in range(3)], axis=-1)
+                      for a in range(3)], axis=-2)
+    else:
+        L = np.asarray(lik, dtype=np.float64)
+    if callable(prior):
+        P = np.stack([np.stack([np.asarray(prior(a, c), dtype=np.float64) for c in range(3)], axis=-1)
+                      for a in range(3)], axis=-2)
+    else:
+        P = np.asarray(prior, dtype=np.float64)
+    M = np.einsum('...ij,...ij,ijm->...m', L, P, _MOM2_33)
+    return _moments2_from_raw(M)
 
 
 def moments1(lik, prior):
-    r"""Posterior moments of the missing parent's genotype c: `lik(c)` and the prior weight
-    (callable or (..., 3) array).  Returns (E[G], Var(G), ok)."""
-    w = _wfun(prior, False)
-    Z = s1 = s2 = 0.0
-    for c in range(3):
-        q = lik(c) * w(c)
-        Z = Z + q
-        s1 = s1 + c * q
-        s2 = s2 + c * c * q
-    Z = np.asarray(Z)
-    ok = Z > 0
-    Zs = np.where(ok, Z, 1.0)
-    mu = s1 / Zs
-    return mu, np.maximum(s2 / Zs - mu * mu, 0.0), ok
+    r"""Posterior moments of the missing parent's genotype c: `lik` (callable `c -> arr` or
+    `(..., 3)` array) and `prior` (callable or `(..., 3)` array).  Returns (E[G], Var(G), ok)."""
+    if callable(lik):
+        L = np.stack([np.asarray(lik(c), dtype=np.float64) for c in range(3)], axis=-1)
+    else:
+        L = np.asarray(lik, dtype=np.float64)
+    if callable(prior):
+        P = np.stack([np.asarray(prior(c), dtype=np.float64) for c in range(3)], axis=-1)
+    else:
+        P = np.asarray(prior, dtype=np.float64)
+    M = np.einsum('...i,...i,im->...m', L, P, _MOM1)
+    return _moments1_from_raw(M)
 
 
 # ---- the pair posteriors, one per branch of the core ---------------------------------------------
@@ -174,7 +248,7 @@ def sib_pair(state, g1, g2, prior):
     state 2).  Returns (E[S], Var(S), E[G_M], ok), broadcast over the inputs."""
     L = lik_tables()[('sib', int(state))]
     code = np.asarray(g1) * 3 + np.asarray(g2)
-    return moments2(lambda a, c: L[:, a, c][code], prior)
+    return moments2(L[code], prior)
 
 
 def sib_phased_ibd1(x, y1, y2, prior):
@@ -191,10 +265,8 @@ def sib_backup(gk, called, prior):
     gk (..., k, b) calls (anything where not called), called (..., k, b) bool, prior weights
     broadcast to (..., b).  Returns (E[S], Var(S), E[G_M], ok); ok also needs a called child."""
     g0 = np.where(called, gk, 0)
-
-    def lik(a, c):
-        return np.prod(np.where(called, _TRANS[a, c][g0], 1.0), axis=-2)
-    mu, var, em, ok = moments2(lik, prior)
+    L = np.prod(np.where(called[..., None, None], _TRANS_G[g0], 1.0), axis=-4)
+    mu, var, em, ok = moments2(L, prior)
     return mu, var, em, ok & called.any(-2)
 
 
@@ -203,7 +275,7 @@ def par_pair(state, gp, g1, g2, prior):
     g1 = g2, state 2); prior over the missing parent.  Returns (E[G_mis], Var(G_mis), ok)."""
     L = lik_tables()[('par', int(state))]
     code = np.asarray(gp) * 9 + np.asarray(g1) * 3 + np.asarray(g2)
-    return moments1(lambda c: L[:, c][code], prior)
+    return moments1(L[code], prior)
 
 
 def par_distinct(y1, y2, prior):
@@ -225,7 +297,8 @@ def par_backup(gp, gk, prior):
     parent's call gp (..., b) and all children gk (..., k, b) (every call present; the core
     makes the cell NaN otherwise).  Returns (E[G_mis], Var(G_mis), ok)."""
     gp = np.asarray(gp)[..., None, :]
-    return moments1(lambda c: np.prod(_TRANS[gp, c, gk], axis=-2), prior)
+    L = np.prod(_TRANS_P[gp, gk], axis=-3)
+    return moments1(L, prior)
 
 
 # ---- priors --------------------------------------------------------------------------------------
@@ -295,38 +368,43 @@ class _GroupPrior:
         self.obs_m = obs_is_mother
 
     def pair(self, a, c):
-        """(F, b) weight of (G_M, G_F) = (a, c)."""
-        if self.pm is not None and self.pf is not None:
-            w = self.pm[..., a] * self.pf[..., c]
-        else:
-            w = np.zeros((self.F, self.jv.shape[1]))
-        if self.jl is not None:
-            w = np.array(np.broadcast_to(w, (self.F,) + w.shape[1:]))
-            w[self.jl] = self.jv[..., a, c]
-        return w
+        """(F or 1, b) weight of (G_M, G_F) = (a, c)."""
+        return self.pair_array()[..., 3 * a + c]
 
     def missing(self, gp):
         """The missing parent's weights (callable c -> (F, b)) given the genotyped parent's
-        calls gp (F, b) (clipped to 0..2; cells with a missing call are not used)."""
-        om = np.asarray(self.obs_m, dtype=bool)[:, None]
-        mis = None
+        calls gp (F, b)."""
+        arr = self.missing_array(gp)
+        return lambda c: arr[..., c]
+
+    def pair_array(self):
+        """(F or 1, b, 9) float64 prior weights for ordered (G_M, G_F) = (a, c)."""
         if self.pm is not None and self.pf is not None:
-            mis = np.where(om[..., None], self.pf, self.pm)            # (F, b, 3)
-        J = None
+            b = self.pm.shape[1]
+            W = (self.pm[:, :, :, None] * self.pf[:, :, None, :]).reshape(self.pm.shape[0], b, 9)
+        else:
+            b = self.jv.shape[1]
+            W = np.zeros((self.F, b, 9), dtype=np.float64)
+        if self.jl is not None:
+            if W.shape[0] == 1:
+                W = np.broadcast_to(W, (self.F, b, 9)).copy()
+            W[self.jl] = self.jv.reshape(self.jl.size, b, 9)
+        return W
+
+    def missing_array(self, gp):
+        """(F, b, 3) float64 prior weights of the missing parent given genotyped parent calls gp."""
+        om = np.asarray(self.obs_m, dtype=bool)[:, None]
+        if self.pm is not None and self.pf is not None:
+            out = np.where(om[..., None], self.pf, self.pm)
+        else:
+            out = np.zeros((self.F, gp.shape[1], 3), dtype=np.float64)
         if self.jl is not None:
             g = np.clip(gp[self.jl], 0, 2)
             Fi = np.arange(self.jl.size)[:, None]
             Bi = np.arange(g.shape[1])[None, :]
             jm = om[self.jl]
-            J = np.where(jm[..., None], self.jv[Fi, Bi, g, :], self.jv[Fi, Bi, :, g])
-
-        def w(c):
-            out = mis[..., c] if mis is not None else np.zeros(gp.shape)
-            if J is not None:
-                out = np.array(np.broadcast_to(out, gp.shape))
-                out[self.jl] = J[..., c]
-            return out
-        return w
+            out[self.jl] = np.where(jm[..., None], self.jv[Fi, Bi, g, :], self.jv[Fi, Bi, :, g])
+        return out
 
 
 class _HWEGroup:
@@ -344,13 +422,19 @@ class _HWEGroup:
     def backup(self, a, c):
         return self.pdb[..., a] * self.pdb[..., c]
 
+    def pair_array(self):
+        return (self.p32[:, :, :, None] * self.p32[:, :, None, :]).reshape(self.p32.shape[0], -1, 9)
+
+    def backup_array(self):
+        return (self.pdb[:, :, :, None] * self.pdb[:, :, None, :]).reshape(self.pdb.shape[0], -1, 9)
+
 
 # ---- the branches --------------------------------------------------------------------------------
 
-def _sib_branch(gI, gJ, in0, in1, in2, selfs, gk, mk, use_backup, phased, wpair, wback):
+def _sib_branch(gI, gJ, in0, in1, in2, selfs, gk, mk, use_backup, phased, W_pair, W_back):
     """No-parent imputation of S: (S, V, D, EM) each (F, b), NaN = none; EM = E[G_M].
-    `wpair(a, c)` and `wback(a, c)` give (F or 1, b) prior weights for the pair branches and
-    the backup.  The branch order and the pair rules are F5's `_sib_branch` (the core's)."""
+    `W_pair` and `W_back` are (F or 1, b, 9) prior weights for the pair branches and the backup.
+    Evaluates moments only on active cells/pairs via BLAS contraction `_MOM2`."""
     F, b = gk.shape[0], gk.shape[2]
     S = np.full((F, b), np.nan)
     V = np.full((F, b), np.nan)
@@ -359,34 +443,52 @@ def _sib_branch(gI, gJ, in0, in1, in2, selfs, gk, mk, use_backup, phased, wpair,
     n0, n1 = in0.sum(1), in1.sum(1)
     n2 = in2.sum(1) + sum(m.sum(1) for m, _ in selfs)
     done = np.zeros((F, b), dtype=bool)
-    wp3 = lambda a, c: wpair(a, c)[:, None, :]          # noqa: E731  (F, 1, b)
+    lt = lik_tables()
+    w1 = W_pair.shape[0] == 1
 
     def put(sel, m, v, d, e):
         S[sel], V[sel], D[sel], EM[sel] = m[sel], v[sel], d[sel], e[sel]
 
     if phased is not None and in1.shape[1]:
         flags, ph1, ph2 = phased                         # (F, P, 4, b), (F, P, b, 2) x2
-        cons = in1 & (flags.sum(2) == 1)
-        sh1 = flags[:, :, 2] | flags[:, :, 3]            # sib 1's shared haplotype is 1
-        sh2 = flags[:, :, 1] | flags[:, :, 3]
-        c1 = np.clip(ph1, 0, 1)
-        c2 = np.clip(ph2, 0, 1)
-        x = np.where(sh1, c1[..., 1], c1[..., 0])
-        y1 = np.where(sh1, c1[..., 0], c1[..., 1])
-        y2 = np.where(sh2, c2[..., 0], c2[..., 1])
-        mu, var, em, ok = sib_phased_ibd1(x, y1, y2, wp3)
-        use = cons & ok
-        m, v, d, K = _agg(use, mu, var)
-        e = _agg(use, em, em)[0]
-        sel = (n0 == 0) & (n1 > 0) & (K > 0)
-        put(sel, m, v, d, e)
-        done |= sel
+        sel_ph = (n0 == 0) & (n1 > 0)
+        if sel_ph.any():
+            cons = in1 & (flags.sum(2) == 1) & sel_ph[:, None, :]
+            fi, pi, bi = np.nonzero(cons)
+            if fi.size:
+                f2 = flags[fi, pi, 2, bi]
+                f3 = flags[fi, pi, 3, bi]
+                f1 = flags[fi, pi, 1, bi]
+                sh1 = f2 | f3
+                sh2 = f1 | f3
+                c1 = np.clip(ph1[fi, pi, bi], 0, 1)
+                c2 = np.clip(ph2[fi, pi, bi], 0, 1)
+                x = np.where(sh1, c1[:, 1], c1[:, 0])
+                y1 = np.where(sh1, c1[:, 0], c1[:, 1])
+                y2 = np.where(sh2, c2[:, 0], c2[:, 1])
+                code = (x << 2) | (y1 << 1) | y2
+                w = W_pair[0, bi] if w1 else W_pair[fi, bi]
+                Lph = _phased_lik_tables()['sib_ibd1']
+                mu, var, em, ok = _moments2_from_raw((Lph[code] * w) @ _MOM2)
+                if ok.any():
+                    m, v, d, e, K = _agg_sparse2(F, b, fi[ok], bi[ok], mu[ok], var[ok], em[ok])
+                    hit = sel_ph & (K > 0)
+                    put(hit, m, v, d, e)
+                    done |= hit
     if use_backup:
         sel = ~done & (n0 == 0) & (n1 == 0) & (n2 == 0)
         if sel.any():
-            mu, var, em, ok = sib_backup(gk, ~mk, wback)
-            ok = sel & ok & (mu >= 0) & (mu <= 4)
-            put(ok, mu, var, np.zeros_like(mu), em)
+            fi, bi = np.nonzero(sel)
+            gk_s = gk[fi, :, bi]                                   # (N, k)
+            called_s = ~mk[fi, :, bi]                              # (N, k)
+            g0_s = np.where(called_s, gk_s, 0)
+            L_s = np.prod(np.where(called_s[..., None, None], _TRANS_G[g0_s], 1.0), axis=1)
+            w_s = W_back[0, bi] if W_back.shape[0] == 1 else W_back[fi, bi]
+            mu, var, em, ok = _moments2_from_raw((L_s.reshape(-1, 9) * w_s) @ _MOM2)
+            ok &= called_s.any(1) & (mu >= 0) & (mu <= 4)
+            if ok.any():
+                fo, bo = fi[ok], bi[ok]
+                S[fo, bo], V[fo, bo], D[fo, bo], EM[fo, bo] = mu[ok], var[ok], 0.0, em[ok]
             done |= sel
     for state in (0, 1, 2):
         sel = ~done & ((n0, n1, n2)[state] > 0)
@@ -398,22 +500,28 @@ def _sib_branch(gI, gJ, in0, in1, in2, selfs, gk, mk, use_backup, phased, wpair,
             mask = np.concatenate([in2] + [ms for ms, _ in selfs], axis=1)
             g1 = np.concatenate([gI] + [g for _, g in selfs], axis=1)
             g2 = np.concatenate([gJ] + [g for _, g in selfs], axis=1)
-        mu, var, em, ok = sib_pair(state, g1, g2, wp3)
-        bad = (mask & ~ok).any(1)
-        m, v, d, _ = _agg(mask, mu, var)
-        e = _agg(mask, em, em)[0]
-        put(sel & ~bad, m, v, d, e)
+        active = mask & sel[:, None, :]
+        fi, pi, bi = np.nonzero(active)
+        if fi.size:
+            L9 = lt[('sib', state)].reshape(9, 9)
+            code = g1[fi, pi, bi] * 3 + g2[fi, pi, bi]
+            w = W_pair[0, bi] if w1 else W_pair[fi, bi]
+            mu, var, em, ok = _moments2_from_raw((L9[code] * w) @ _MOM2)
+            bad = np.zeros(F * b, dtype=bool)
+            if not ok.all():
+                bad[(fi * b + bi)[~ok]] = True
+            m, v, d, e, _ = _agg_sparse2(F, b, fi, bi, mu, var, em)
+            put(sel & ~bad.reshape(F, b), m, v, d, e)
         done |= sel
     return S, V, D, EM
 
 
-def _par_branch(gp, gI, gJ, in0, in1, in2, selfs, gk, mk, use_backup, phased, wmis, wback,
+def _par_branch(gp, gI, gJ, in0, in1, in2, selfs, gk, mk, use_backup, phased, W_mis, W_back,
                 edge, core_hap_read):
     """One-parent imputation of the missing parent where the parent's call is present:
-    (M, V, D), (F, b), NaN = none.  `wmis(c)` and `wback(c)` give (F or 1, b) prior weights of
-    the missing parent for the pair branches and the backup; `edge` None or (f_exact (F or 1,
-    b)) for the core's NaN at a frequency of exactly 0 or 1 in its ratio formulas (parity
-    mode).  Branch order and rules are F5's `_par_branch` (the core's)."""
+    (M, V, D), (F, b), NaN = none.  `W_mis` and `W_back` are (F or 1, b, 3) prior weights of
+    the missing parent for the pair branches and the backup.  Evaluates moments only on active
+    cells/pairs via BLAS contraction `_MOM1`."""
     F, b = gk.shape[0], gk.shape[2]
     M = np.full((F, b), np.nan)
     V = np.full((F, b), np.nan)
@@ -423,61 +531,87 @@ def _par_branch(gp, gI, gJ, in0, in1, in2, selfs, gk, mk, use_backup, phased, wm
     n0, n1 = in0.sum(1), in1.sum(1)
     n2 = in2.sum(1) + sum(s[0].sum(1) for s in selfs)
     done = err.copy()
-    wm3 = lambda c: wmis(c)[:, None, :]          # noqa: E731
+    lt = lik_tables()
+    w1 = W_mis.shape[0] == 1
     if phased is not None:
+        ptab = _phased_lik_tables()
         sflags, pflags, ph, I, J = phased
         ph = np.clip(ph, 0, 1)
         pcons = pflags.sum(2) == 1                                     # (F, k, b)
         po_off = pflags[:, :, 1] | pflags[:, :, 3]          # the child's hap shared with the parent
         if in1.shape[1]:
-            scons = sflags.sum(2) == 1
-            sh1 = sflags[:, :, 2] | sflags[:, :, 3]
-            sh2 = sflags[:, :, 1] | sflags[:, :, 3]
-            pc1, pc2 = pcons[:, I], pcons[:, J]
-            o1, o2 = po_off[:, I], po_off[:, J]
-            ok = in1 & scons & pc1 & pc2
-            caseA = ok & (o1 == sh1) & (o2 == sh2)
-            caseB = ok & (o1 != sh1) & (o2 != sh2)
-            ph1, ph2 = ph[:, I], ph[:, J]                               # (F, P, b, 2)
-            ya = np.where(o1, ph1[..., 0], ph1[..., 1])
-            yb = np.where(o2, ph2[..., 0], ph2[..., 1])
-            if core_hap_read:
-                xb = np.where(sh1, ph2[..., 1], ph2[..., 0])            # the earlier core's read
-            else:
-                xb = np.where(sh1, ph1[..., 1], ph1[..., 0])            # the shared haplotype
-            muA, vA, okA = par_distinct(ya, yb, wm3)
-            muB, vB, okB = par_transmitted(xb, wm3)
-            use = (caseA & okA) | (caseB & okB)
-            mu = np.where(caseA, muA, muB)
-            var = np.where(caseA, vA, vB)
-            m, v, d, K = _agg(use, mu, var)
-            sel = ~done & (n0 == 0) & (n1 > 0) & (K > 0)
-            M[sel], V[sel], D[sel] = m[sel], v[sel], d[sel]
-            done |= sel
-        masks = [in2] + [s[0] for s in selfs]
-        sib1 = [np.broadcast_to(I[None, :, None], in2.shape)] + [
-            np.broadcast_to(np.asarray(s[2]).reshape((1, -1, 1)) if np.ndim(s[2]) else
-                            np.full((1, 1, 1), int(s[2])), s[0].shape) for s in selfs]
-        mask = np.concatenate(masks, axis=1)
-        kid = np.concatenate(sib1, axis=1)                              # (F, Q, b) sib 1 index
-        Fi = np.arange(F)[:, None, None]
-        Bi = np.arange(b)[None, None, :]
-        pc = pcons[Fi, kid, Bi]
-        off = po_off[Fi, kid, Bi]
-        y = np.where(off, ph[Fi, kid, Bi, 0], ph[Fi, kid, Bi, 1])
-        mu, var, okt = par_transmitted(y, wm3)
-        use = mask & pc & okt
-        m, v, d, K = _agg(use, mu, var)
-        sel = ~done & (n0 == 0) & (n1 == 0) & (n2 > 0) & (K > 0)
-        good = sel & (m >= 0) & (m <= 2)
-        M[good], V[good], D[good] = m[good], v[good], d[good]
-        done |= sel
+            sel_p1 = ~done & (n0 == 0) & (n1 > 0)
+            if sel_p1.any():
+                scons = sflags.sum(2) == 1
+                sh1 = sflags[:, :, 2] | sflags[:, :, 3]
+                sh2 = sflags[:, :, 1] | sflags[:, :, 3]
+                pc1, pc2 = pcons[:, I], pcons[:, J]
+                o1, o2 = po_off[:, I], po_off[:, J]
+                okp = in1 & scons & pc1 & pc2 & sel_p1[:, None, :]
+                caseA = okp & (o1 == sh1) & (o2 == sh2)
+                caseB = okp & (o1 != sh1) & (o2 != sh2)
+                fi, pi, bi = np.nonzero(caseA | caseB)
+                if fi.size:
+                    isA = caseA[fi, pi, bi]
+                    ki, kj = I[pi], J[pi]
+                    ph1 = ph[fi, ki, bi]
+                    ph2 = ph[fi, kj, bi]
+                    o1s = o1[fi, pi, bi]
+                    o2s = o2[fi, pi, bi]
+                    sh1s = sh1[fi, pi, bi]
+                    ya = np.where(o1s, ph1[:, 0], ph1[:, 1])
+                    yb = np.where(o2s, ph2[:, 0], ph2[:, 1])
+                    if core_hap_read:
+                        xb = np.where(sh1s, ph2[:, 1], ph2[:, 0])
+                    else:
+                        xb = np.where(sh1s, ph1[:, 1], ph1[:, 0])
+                    w = W_mis[0, bi] if w1 else W_mis[fi, bi]
+                    L_use = np.where(isA[:, None], ptab['par_distinct'][(ya << 1) | yb],
+                                     ptab['par_transmitted'][xb])
+                    mu, var, ok = _moments1_from_raw((L_use * w) @ _MOM1)
+                    if ok.any():
+                        m, v, d, K = _agg_sparse1(F, b, fi[ok], bi[ok], mu[ok], var[ok])
+                        hit = sel_p1 & (K > 0)
+                        M[hit], V[hit], D[hit] = m[hit], v[hit], d[hit]
+                        done |= hit
+        sel_p2 = ~done & (n0 == 0) & (n1 == 0) & (n2 > 0)
+        if sel_p2.any():
+            masks = [in2] + [s[0] for s in selfs]
+            sib1 = [np.broadcast_to(I[None, :, None], in2.shape)] + [
+                np.broadcast_to(np.asarray(s[2]).reshape((1, -1, 1)) if np.ndim(s[2]) else
+                                np.full((1, 1, 1), int(s[2])), s[0].shape) for s in selfs]
+            mask = np.concatenate(masks, axis=1)
+            kid = np.concatenate(sib1, axis=1)
+            active = mask & sel_p2[:, None, :]
+            fi, pi, bi = np.nonzero(active)
+            if fi.size:
+                ks = kid[fi, pi, bi]
+                pc = pcons[fi, ks, bi]
+                if pc.any():
+                    fi, ks, bi = fi[pc], ks[pc], bi[pc]
+                    off = po_off[fi, ks, bi]
+                    phs = ph[fi, ks, bi]
+                    y = np.where(off, phs[:, 0], phs[:, 1])
+                    w = W_mis[0, bi] if w1 else W_mis[fi, bi]
+                    mu, var, okt = _moments1_from_raw((ptab['par_transmitted'][y] * w) @ _MOM1)
+                    if okt.any():
+                        m, v, d, K = _agg_sparse1(F, b, fi[okt], bi[okt], mu[okt], var[okt])
+                        hit = sel_p2 & (K > 0)
+                        good = hit & (m >= 0) & (m <= 2)
+                        M[good], V[good], D[good] = m[good], v[good], d[good]
+                        done |= hit
     if use_backup:
         sel = ~done & (n0 == 0) & (n1 == 0) & (n2 == 0)
         if sel.any():
-            m, v, ok = par_backup(gp, np.where(mk, 0, gk), wback)
-            ok = sel & ok
-            M[ok], V[ok] = m[ok], v[ok]
+            fi, bi = np.nonzero(sel)
+            gp_s = gp[fi, bi]
+            gk_s = np.where(mk[fi, :, bi], 0, gk[fi, :, bi])
+            L_s = np.prod(_TRANS_P[gp_s[:, None], gk_s], axis=1)
+            w_s = W_back[0, bi] if W_back.shape[0] == 1 else W_back[fi, bi]
+            m, v, ok = _moments1_from_raw((L_s * w_s) @ _MOM1)
+            if ok.any():
+                fo, bo = fi[ok], bi[ok]
+                M[fo, bo], V[fo, bo] = m[ok], v[ok]
             done |= sel
     for state in (0, 1, 2):
         sel = ~done & ((n0, n1, n2)[state] > 0)
@@ -489,21 +623,27 @@ def _par_branch(gp, gI, gJ, in0, in1, in2, selfs, gk, mk, use_backup, phased, wm
             mask = np.concatenate([in2] + [s[0] for s in selfs], axis=1)
             g1 = np.concatenate([gI] + [s[1] for s in selfs], axis=1)
             g2 = np.concatenate([gJ] + [s[1] for s in selfs], axis=1)
-        gpp = np.broadcast_to(gp[:, None, :], g1.shape)
-        mu, var, ok = par_pair(state, gpp, g1, g2, wm3)
-        if edge is not None and state > 0:
-            fe = edge[:, None, :]
-            at = (fe <= 0) | (fe >= 1)
-            if np.any(at):
-                Lt = lik_tables()[('par', state)]
-                code = gpp * 9 + g1 * 3 + g2
-                pe = hwe(np.clip(fe, 0, 1))
-                B0 = sum(Lt[:, c][code] * pe[..., c] for c in range(3))
-                ok = ok & ~(at & _ratio_mask('par', state)[code] & ~(B0 > 0))
-        bad = (mask & ~ok).any(1)
-        m, v, d, _ = _agg(mask, mu, var)
-        s = sel & ~bad
-        M[s], V[s], D[s] = m[s], v[s], d[s]
+        active = mask & sel[:, None, :]
+        fi, pi, bi = np.nonzero(active)
+        if fi.size:
+            Lt = lt[('par', state)]
+            code = gp[fi, bi] * 9 + g1[fi, pi, bi] * 3 + g2[fi, pi, bi]
+            w = W_mis[0, bi] if w1 else W_mis[fi, bi]
+            mu, var, ok = _moments1_from_raw((Lt[code] * w) @ _MOM1)
+            if edge is not None and state > 0:
+                fe = edge[0, bi] if edge.shape[0] == 1 else edge[fi, bi]
+                at = (fe <= 0) | (fe >= 1)
+                if np.any(at):
+                    pe = hwe(np.clip(fe[at], 0, 1))
+                    B0 = np.einsum('nc,nc->n', Lt[code[at]], pe)
+                    bad_e = _ratio_mask('par', state)[code[at]] & ~(B0 > 0)
+                    ok[at] &= ~bad_e
+            bad = np.zeros(F * b, dtype=bool)
+            if not ok.all():
+                bad[(fi * b + bi)[~ok]] = True
+            m, v, d, _ = _agg_sparse1(F, b, fi, bi, mu, var)
+            s = sel & ~bad.reshape(F, b)
+            M[s], V[s], D[s] = m[s], v[s], d[s]
         done |= sel
     return M, V, D
 
@@ -570,10 +710,10 @@ def block_posterior(fams, G, freqs, ibd, pos, *, prior=None, core=None, PH=None,
             fk = freqs[core][None, :] if freqs.ndim == 1 else freqs[kids][:, :, core].mean(1)
             fk32 = fk.astype(np.float32).astype(np.float64)
             hg = _HWEGroup(fk32, fk)
-            wpair, wback = hg.pair, hg.backup
+            W_pair, W_back = hg.pair_array(), hg.backup_array()
         else:
             gpr = prior.view(rows, obs_m[rows])
-            wpair = wback = gpr.pair
+            W_pair = W_back = gpr.pair_array()
         st = st_all[gr['pid']] if I.size else np.zeros((Fk, 0, b), dtype=np.int8)
         gI, gJ = g0[:, I], g0[:, J]
         mI, mJ = mk[:, I], mk[:, J]
@@ -593,7 +733,7 @@ def block_posterior(fams, G, freqs, ibd, pos, *, prior=None, core=None, PH=None,
                                    for a, c in _HAPS], axis=2)[..., core]
         ph_sib = None if sflags is None else (sflags, phk[:, I], phk[:, J])
         Ss, Vs, Ds, EMs = _sib_branch(gI, gJ, in0, in1, in2, [s[:2] for s in selfs], gk, mk,
-                                      use_backup, ph_sib, wpair, wback)
+                                      use_backup, ph_sib, W_pair, W_back)
         if not gr['single']:
             out['h'][rows], out['S'][rows], out['V'][rows], out['D'][rows] = Ss / 2.0, Ss, Vs, Ds
             out['mother'][rows], out['father'][rows] = EMs, Ss - EMs
@@ -610,13 +750,11 @@ def block_posterior(fams, G, freqs, ibd, pos, *, prior=None, core=None, PH=None,
             fp = freqs[core][None, :] if freqs.ndim == 1 else freqs[prow][:, core]
             fm = np.clip(np.where(np.isfinite(fm), fm, 2 * fk - fp), 0.0, 1.0)
             fm32 = fm.astype(np.float32).astype(np.float64)
-            pm32 = hwe(np.clip(fm32, _CLIP, 1 - _CLIP))
-            pkb = hwe(fk)
-            wmis = lambda c, p=pm32: p[..., c]                  # noqa: E731
-            wmb = lambda c, p=pkb: p[..., c]                    # noqa: E731
+            W_mis = hwe(np.clip(fm32, _CLIP, 1 - _CLIP))
+            W_mback = hwe(fk)
             edge = fm32
         else:
-            wmis = wmb = gpr.missing(gp)
+            W_mis = W_mback = gpr.missing_array(gp)
             edge = None
         ph_par = None
         if PH is not None:
@@ -627,7 +765,7 @@ def block_posterior(fams, G, freqs, ibd, pos, *, prior=None, core=None, PH=None,
             ph_par = (sflags if sflags is not None else np.zeros((Fk, 0, 4, b), dtype=bool),
                       pflags, phk, I, J)
         Mp, Vp, Dp = _par_branch(np.where(pcall, gp, NAN_INT), gI, gJ, in0, in1, in2, selfs, gk,
-                                 mk, use_backup, ph_par, wmis, wmb, edge, core_hap_read)
+                                 mk, use_backup, ph_par, W_mis, W_mback, edge, core_hap_read)
         gpf = np.where(pcall, gp, 0).astype(np.float64)
         om = obs_m[rows][:, None]
         out['h'][rows] = np.where(pcall, Mp, Ss / 2.0)

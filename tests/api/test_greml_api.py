@@ -585,6 +585,52 @@ def test_collapsed_trust_region_returns():
     assert np.all(np.isfinite(r.var))
 
 
+def test_chol_refactor_heuristic_and_evaluate_at():
+    """Priority 2B: `choose_solver` keeps 'chol' default up to 45k (PCG opt-in); `PCGSolver`
+    uses 2.2 * cg_expect * t_solve > t_chol with dynamic cg_expect, and `evaluate_at` avoids
+    redundant spotrf when L is already valid at theta or compute_loglik=False."""
+    from fastgreml import analysis as fg_analysis, reml as fg_reml
+    assert fg_analysis.choose_solver('auto', 30000, 1) == 'chol'
+    assert fg_analysis.choose_solver('auto', 45000, 1) == 'chol'
+    assert fg_analysis.choose_solver('auto', 46000, 1) == 'pcg'
+
+    d = smoke_data()
+    ok = d['ph'].y2.notna().values
+    K = d['G32'][0].astype(np.float64)[np.ix_(ok, ok)] / d['m']
+    y = d['ph'].y2.values[ok]
+    X = d['cov'][['age', 'sex']].values[ok]
+    G = greml.GRMSet.from_arrays([K], n_threads=1)
+    y_std = (y - y.mean()) / y.std()
+    X_full = np.column_stack([np.ones(len(y)), X])
+    Q, _ = np.linalg.qr(X_full, mode='reduced')
+    M = fg_reml.Model(G, y_std[:, None], Q, solver='chol', seed=0, log=lambda *a: None)
+    sv = M.solver
+    theta0 = np.array([0.2, 0.8])
+    ev0 = M.evaluate(theta0)
+    assert ev0 is not None and sv.n_factor == 1
+    # Simulate large-n regime where t_chol >> t_solve (e.g. ratio 15: 2.2*3=6.6 < 15 < 4*5=20)
+    sv.t_chol = 15.0
+    sv.t_solve = 1.0
+    theta1 = np.array([0.35, 0.65])
+    ev1 = M.evaluate(theta1)
+    assert ev1 is not None and sv.n_factor == 1, 'should refine with CG rather than refactor'
+    assert len(sv.n_cg) >= 1 and sv.cg_expect == max(1, sv.n_cg[0])
+    # evaluate_at with compute_loglik=False must NOT force spotrf
+    M.theta, M.ev, M.AI, M.history = theta1, ev1, M.average_information(ev1), []
+    assert M.evaluate_at(theta1, compute_loglik=False)
+    assert sv.n_factor == 1
+    # evaluate_at with compute_loglik=True at theta0 (already factored) must NOT refactor
+    assert M.evaluate_at(theta0, compute_loglik=True)
+    assert sv.n_factor == 1 and M.logL_at_estimates is not None
+    # evaluate_at with compute_loglik=True at theta1 (not factored there) refactors once for exact logL
+    assert M.evaluate_at(theta1, compute_loglik=True)
+    assert sv.n_factor == 2 and M.logL_at_estimates is not None
+    # A second evaluate_at at the same theta1 reuses the fresh factor (zero extra spotrf)
+    ll1 = M.logL_at_estimates
+    assert M.evaluate_at(theta1, compute_loglik=True)
+    assert sv.n_factor == 2 and M.logL_at_estimates == ll1
+
+
 if __name__ == '__main__':
     import time
     tests = [(k, v) for k, v in list(globals().items()) if k.startswith('test_') and callable(v)]

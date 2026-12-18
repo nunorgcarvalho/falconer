@@ -376,10 +376,70 @@ class SniparRel(Snipar):
             return _pc_freq_arrays(plan.state, block)
         return super()._freq_arrays(plan, block)
 
+    @staticmethod
+    def _ibd_direct(plan, block):
+        """Build/cache the IBD dictionary for a chromosome run directly from `st.segs`
+        without invoking snipar's Cython core."""
+        st = plan.state
+        if st.ibd_mode is None:
+            return {}
+        key = (block.run.start, block.run.stop)
+        if st.cache_key == key:
+            return st.cache_ibd
+        seg = st.segs.get(block.chrom if st.chrom is not None else '*')
+        ibd = {}
+        if seg is not None:
+            id1, id2, s0, e0, v0 = seg
+            for a, b, ss, ee, vv in zip(id1.tolist(), id2.tolist(),
+                                        s0.tolist(), e0.tolist(), v0.tolist()):
+                k = (a, b) if a <= b else (b, a)
+                ibd.setdefault(k, []).append((ss, ee, vv))
+        st.cache_key, st.cache_ibd = key, ibd
+        return ibd
+
     def impute_block(self, plan, block):
         from .._snipar_lik import block_posterior
         from .._snipar_pcov import SniparFamilies, NAN_INT
         st, opt = plan.state, plan.state.options
+        if st.ibd_mode != 'infer':
+            if st.lin is None:
+                offspring = [[] for _ in range(st.n_targets)]
+                for loc, t in zip(st.kid_loc.tolist(), st.kid_t.tolist()):
+                    offspring[t].append(loc)
+                parent = np.full(st.n_targets, -1, dtype=np.int64)
+                mo_ok = st.mo_row >= 0
+                fa_ok = (~mo_ok) & (st.fa_row >= 0)
+                if mo_ok.any():
+                    parent[mo_ok] = np.searchsorted(st.rows, st.mo_row[mo_ok])
+                if fa_ok.any():
+                    parent[fa_ok] = np.searchsorted(st.rows, st.fa_row[fa_ok])
+                st.fam_t = np.arange(st.n_targets, dtype=np.int64)
+                st.parent = parent
+                st.fam_of_t = st.fam_t
+                st.rel_f = np.zeros(st.n_targets, dtype=bool)
+                st.rel_f[st.rel_t] = True
+                st.lin = SniparFamilies(offspring, parent, st.iid)
+            g = np.asarray(block.g)[st.core_loc]
+            ph = (None if st.phased is None
+                  else st.phased[st.rows[:, None], block.ext_cols[None, :]])
+            freqs, _ = self._freq_arrays(plan, block)
+            pos = st.pos[block.ext_cols] if st.pos is not None else block.ext_cols + 1
+            ibd = self._ibd_direct(plan, block)
+            G8 = np.where((g >= 0) & (g <= 2), g, NAN_INT).astype(np.int8)
+            PH8 = None
+            if ph is not None:
+                pa = np.asarray(ph)
+                PH8 = np.where((pa >= 0) & (pa <= 1), pa, NAN_INT).astype(np.int8)
+            post = block_posterior(st.lin, G8, freqs, ibd, pos, prior=self._prior(plan, block),
+                                   core=block.core, PH=PH8, use_backup=bool(opt['backup']),
+                                   half_window=int(opt['half_window']),
+                                   ibd_threshold=float(opt['ibd_threshold']),
+                                   obs_is_mother=st.obs_is_mother[st.fam_t])
+            if plan.pcov_sums is not None:
+                self._pcov_add(plan, block, post.S, post.S, post.V, post.D)
+            if not block.per_parent:
+                return self._to_targets(plan, post.S)
+            return self._to_targets(plan, post.S, post.mother, post.father)
         c = self._call_core(plan, block)
         if st.lin is None:
             st.lin = SniparFamilies(c.res['offspring'], c.res['parent'], st.iid)

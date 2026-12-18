@@ -94,6 +94,7 @@ from .._registry import Coverage, Method, register  # noqa: F401
 from .snipar import Snipar, _bool, _ibd_kind
 
 _FALLBACK_MAX_STATES = 200000
+_RESCUE_ERROR = 1e-9
 
 # the kinship tilt's default: off, available as an option (D-0177, which supersedes D-0168)
 TILT_DEFAULT = False
@@ -623,6 +624,7 @@ class Transmission(Method):
         st.fallback_cache = {}
         st.counts = {'cells': 0, 'cells_chain': 0, 'cells_fallback_window': 0,
                      'cells_fallback_nuclear': 0, 'cells_nan': 0, 'cells_impossible': 0,
+                     'cells_fallback_impossible': 0, 'cells_impossible_rescued': 0,
                      'fallback_window_over_limit': 0}
         # the same per target (couple), for the provenance table of `finish`
         st.target_cells = {k: np.zeros(T, np.int64) for k in
@@ -675,9 +677,14 @@ class Transmission(Method):
 
     def _ibd_codes(self, st, kid_ids, chrom, x):
         """(b, n_kid_pairs) IBD counts (0, 1, 2) of the children's pairs at positions x (cM),
-        from the segments (overlapping segments on distinct haplotype pairs count twice)."""
+        from the segments.  When phased haplotype indices are present, computes the exact
+        maximum 1-to-1 haplotype matching (matching `_track._codes_for_pair`), so background
+        sharing on `(0,0)` + `(0,1)` is coded IBD=1 rather than double-counted as IBD=2."""
         segs = st.segs
-        k = np.flatnonzero(segs.chroms == chrom)
+        chrom_s = str(chrom)
+        k = np.flatnonzero(np.asarray(segs.chroms).astype(str) == chrom_s)
+        L = (st.maps.length(chrom_s)
+             if (st.maps is not None and chrom_s in st.maps.maps) else None)
         out = []
         called = None if st.options['called'] is None else \
             set(str(v) for v in st.options['called'])
@@ -687,13 +694,34 @@ class Transmission(Method):
                 if called is not None and (a not in called or b not in called):
                     out.append(np.full(x.size, -1, np.int64))
                     continue
+                if not k.size:
+                    out.append(np.zeros(x.size, np.int64))
+                    continue
                 ps = segs.pair(a, b)
-                cnt = np.zeros(x.size, np.int64)
-                if k.size:
-                    sel = ps.chrom == k[0]
-                    for s, e in zip(ps.start[sel].tolist(), ps.end[sel].tolist()):
-                        cnt += (x >= s) & (x < e)
-                out.append(np.minimum(cnt, 2))
+                sel = ps.chrom == k[0]
+                if not sel.any():
+                    out.append(np.zeros(x.size, np.int64))
+                    continue
+                s = ps.start[sel]
+                e = ps.end[sel]
+                ha = ps.hap_x[sel].astype(np.int64)
+                hb = ps.hap_y[sel].astype(np.int64)
+                act = (x[None, :] >= s[:, None]) & (x[None, :] < e[:, None])
+                if L is not None:
+                    at_end = (e >= L) & (e > s)
+                    if at_end.any():
+                        act |= at_end[:, None] & (x[None, :] == L)
+                if (ha >= 0).all() and (hb >= 0).all():
+                    e_ = np.zeros((2, 2, x.size), bool)
+                    for q in range(s.size):
+                        e_[ha[q], hb[q]] |= act[q]
+                    two = (e_[0, 0] & e_[1, 1]) | (e_[0, 1] & e_[1, 0])
+                    out.append(np.where(two, 2, e_.reshape(4, x.size).any(axis=0).astype(np.int64)))
+                else:
+                    sl = segs._slice(str(a), str(b))
+                    ty = (segs._t[sl[0]:sl[1]][sel].astype(np.int64)
+                          if sl is not None else np.ones(s.size, np.int64))
+                    out.append(np.minimum(2, (act * ty[:, None]).sum(axis=0)))
         return np.stack(out, 1) if out else np.zeros((x.size, 0), np.int64)
 
     def _fallback_read(self, st, t, chrom, x, G_of, f, kw):
@@ -836,7 +864,22 @@ class Transmission(Method):
                 okc = rd.status == 0
                 res['chain'] = (rd, okc)
                 need = rd.status == 1
-                cnt['cells_impossible'] += int((rd.status == 2).sum())
+                imp_c = rd.status == 2
+                cnt['cells_impossible'] += int((imp_c & ~inv).sum())
+                if st.error == 0.0 and imp_c.any():
+                    imp_idx = np.flatnonzero(imp_c)
+                    rd_r = read_chrom_prepared(
+                        prep, x[imp_idx], G_obs[:, imp_idx], f[imp_idx],
+                        haps_obs=None if H_obs is None else H_obs[:, imp_idx],
+                        site_error=site_err, error=_RESCUE_ERROR,
+                        parent_tilt=None if ptilt is None else ptilt[imp_idx],
+                        couple_calls={pid: arr[imp_idx] for pid, arr in couple_calls.items()},
+                        min_weight=st.readout_min_weight, max_cum_mass=st.readout_max_cum_mass,
+                        geno_int8=True, haps_int8=True,
+                    )
+                    okr = rd_r.status == 0
+                    if okr.any():
+                        res['chain_rescue'] = (rd_r, imp_idx, okr)
             if need.any():
                 sel = np.flatnonzero(need)
                 kw = dict(error=st.error, couple=(mid, fid), probands=kids_use, targets=tg,
@@ -875,6 +918,13 @@ class Transmission(Method):
                 k_ = int((okc & ~inv).sum())
                 cnt['cells_chain'] += k_
                 tc['chain'][t] += k_
+            if 'chain_rescue' in res:
+                rd_r, imp_idx, okr = res['chain_rescue']
+                put(rd_r, imp_idx, okr)
+                k_ = int((okr & ~inv[imp_idx]).sum())
+                cnt['cells_chain'] += k_
+                tc['chain'][t] += k_
+                cnt['cells_impossible_rescued'] += k_
             if 'fb' in res:
                 rd2, sel, how = res['fb']
                 ok2 = rd2.status == 0
@@ -882,6 +932,25 @@ class Transmission(Method):
                 k_ = int((ok2 & ~inv[sel]).sum())
                 cnt['cells_fallback_' + how] += k_
                 tc['fallback_' + how][t] += k_
+                imp2 = rd2.status == 2
+                cnt['cells_fallback_impossible'] += int((imp2 & ~inv[sel]).sum())
+                if st.error == 0.0 and imp2.any():
+                    imp2_sel = sel[np.flatnonzero(imp2)]
+                    kw_r = dict(error=_RESCUE_ERROR, couple=(mid, fid),
+                                probands=kids_use, targets=tg, site_error=site_err)
+                    rd2_r, how_r = self._fallback_read(
+                        st, t, chrom_s, x[imp2_sel],
+                        lambda o: g_raw[st.row_of_id[o], imp2_sel].astype(np.float64),
+                        f[imp2_sel], kw_r,
+                    )
+                    if rd2_r is not None:
+                        okr2 = rd2_r.status == 0
+                        if okr2.any():
+                            put(rd2_r, imp2_sel, okr2)
+                            kr_ = int((okr2 & ~inv[imp2_sel]).sum())
+                            cnt['cells_fallback_' + how_r] += kr_
+                            tc['fallback_' + how_r][t] += kr_
+                            cnt['cells_impossible_rescued'] += kr_
             for k in out:
                 out[k][inv] = np.nan
             k_ = int((~np.isfinite(out['S']) & ~inv).sum())

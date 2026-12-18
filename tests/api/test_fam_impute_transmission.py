@@ -456,6 +456,168 @@ def test_kinship_tilt():
     assert off.diagnostics['transmission']['tilt']['on'] is False
 
 
+def test_ibd_codes_one_to_one_matching_and_endpoints():
+    """`_ibd_codes` uses exact maximum 1-to-1 haplotype matching (matching `_track._codes_for_pair`):
+    `(0,0)+(0,1)` background sharing is IBD=1 (not double-counted as IBD=2), terminal SNPs at
+    chromosome end `x == L` are included without double-counting interior boundaries, and
+    unphased `ibd_type=2` segments yield IBD=2."""
+    from types import SimpleNamespace
+    from falconer.ped_impute.segments import SegmentIndex
+    from falconer.fam_impute.transmission import SexMaps
+
+    t = Transmission('transmission', labels='unphased', error=0.0)
+    # Phased segments between '0' and '1' on chrom '0' (length 100.0 cM):
+    #   [0, 20):   (0,0) + (0,1) -> background sharing on one hap of '0' -> IBD=1
+    #   [20, 40):  (0,0) + (1,0) -> background sharing on one hap of '1' -> IBD=1
+    #   [40, 60):  (0,0) + (1,1) -> true 1-to-1 matching -> IBD=2
+    #   [60, 80):  (0,1) + (1,0) + (0,0) -> has matching (0,1)+(1,0) -> IBD=2
+    #   [80, 100]: (1,1) only -> IBD=1 including right endpoint x == 100.0;
+    #              also check interior boundary x == 80.0 doesn't overlap [60, 80) + [80, 100].
+    tab = {
+        'id1': ['0'] * 8,
+        'id2': ['1'] * 8,
+        'hap1': [0, 0, 0, 1, 0, 1, 0, 1],
+        'hap2': [0, 1, 0, 0, 0, 1, 1, 1],
+        'chrom': ['0'] * 8,
+        'start_cm': [0.0, 0.0, 20.0, 20.0, 40.0, 40.0, 60.0, 80.0],
+        'end_cm':   [20.0, 20.0, 40.0, 40.0, 60.0, 60.0, 80.0, 100.0],
+    }
+    # Add (1,0) on [60, 80) and duplicate (0,0) on [0, 20)
+    for k, v in [('id1', '0'), ('id2', '1'), ('hap1', 1), ('hap2', 0),
+                 ('chrom', '0'), ('start_cm', 60.0), ('end_cm', 80.0)]:
+        tab[k].append(v)
+    for k, v in [('id1', '0'), ('id2', '1'), ('hap1', 0), ('hap2', 0),
+                 ('chrom', '0'), ('start_cm', 0.0), ('end_cm', 20.0)]:
+        tab[k].append(v)
+    segs = SegmentIndex({k: np.asarray(v) for k, v in tab.items()})
+    st = SimpleNamespace(segs=segs, maps=SexMaps.uniform({'0': 100.0}),
+                         options={'called': None})
+    x = np.array([10.0, 30.0, 50.0, 70.0, 80.0, 90.0, 100.0])
+    codes = t._ibd_codes(st, ['0', '1'], '0', x)
+    assert codes.shape == (x.size, 1)
+    assert codes[:, 0].tolist() == [1, 1, 2, 2, 1, 1, 1], codes[:, 0].tolist()
+
+    # Unphased segments with ibd_type=2
+    utab = {
+        'id1': np.array(['0', '0']),
+        'id2': np.array(['1', '1']),
+        'chrom': np.array(['0', '0']),
+        'start_cm': np.array([0.0, 50.0]),
+        'end_cm': np.array([50.0, 100.0]),
+        'ibd_type': np.array([1, 2]),
+    }
+    st_u = SimpleNamespace(segs=SegmentIndex(utab), maps=SexMaps.uniform({'0': 100.0}),
+                           options={'called': None})
+    xc = np.array([25.0, 75.0, 100.0])
+    assert t._ibd_codes(st_u, ['0', '1'], '0', xc)[:, 0].tolist() == [1, 2, 2]
+
+
+def test_fallback_background_sharing_and_zero_shift_rescue():
+    """End-to-end regression for Priority 1:
+    (a) In fallback mode with `(0,0)+(0,1)` background sharing on [0, 50) cM and `G_k1 != G_k2`,
+        1-to-1 matching codes IBD=1 -> zero impossible/NaN cells and exact match to IBD=1 snipar,
+        with 0.0 shift on all unaffected SNPs in [50, 100) cM.
+    (b) On genuine `status == 2` impossible cells under `error=0.0` (both chain and fallback),
+        only the impossible cell is retried at `error=1e-9`: `cells_impossible_rescued` tracks it,
+        `cells_nan == 0`, and all valid cells have bit-exact 0.0 shift."""
+    # Single 2-sib nuclear family on 1 chrom of 100 cM, 40 SNPs
+    m = 40
+    cm = np.linspace(1.0, 99.0, m)
+    chrom = np.full(m, '0')
+    pos = np.round(cm * 1e6).astype(np.int64) + 1
+    mother = np.array([-1, -1, 0, 0], dtype=np.int64)
+    father = np.array([-1, -1, 1, 1], dtype=np.int64)
+    sex = np.array([0, 1, 0, 1], dtype=np.int8)
+    row = np.array([-1, -1, 0, 1], dtype=np.int64)
+    fam = FamilyGraph.from_pedigree(mother, father, row, sex)
+
+    rng = np.random.default_rng(123)
+    # Genotypes for the 2 sibs: on [0, 50) (SNPs 0..19), make G_0 != G_1 at several SNPs
+    # while compatible with IBD=1 (e.g., (0,1), (1,2), (1,1)); on [50, 100) (SNPs 20..39),
+    # make G_0 == G_1 (compatible with IBD=2).
+    g = np.zeros((2, m), dtype=np.float64)
+    # Mix of (0,1), (1,2), (0,0), (1,1), (2,2) on first half -> incompatible with IBD=2 where g0 != g1
+    g[0, :20] = np.tile([0, 1, 1, 2, 0], 4)
+    g[1, :20] = np.tile([1, 2, 1, 1, 0], 4)
+    # Second half: IBD=2 compatible (identical genotypes)
+    g[0, 20:] = np.tile([0, 1, 2, 1], 5)
+    g[1, 20:] = g[0, 20:].copy()
+    # Add 20 unrelated extra rows so MAF is well-behaved and non-trivial
+    n_extra = 40
+    g_extra = rng.binomial(2, 0.35, size=(n_extra, m)).astype(np.float64)
+    geno = np.vstack([g, g_extra])
+    # Extend family graph with extra unrelated rows
+    mother_all = np.r_[mother, np.full(n_extra, -1, dtype=np.int64)]
+    father_all = np.r_[father, np.full(n_extra, -1, dtype=np.int64)]
+    sex_all = np.r_[sex, np.zeros(n_extra, dtype=np.int8)]
+    row_all = np.r_[row, np.arange(2, 2 + n_extra, dtype=np.int64)]
+    fam = FamilyGraph.from_pedigree(mother_all, father_all, row_all, sex_all)
+
+    # Segments: background sharing (0,0) + (0,1) on [0, 50), true IBD=2 (0,0)+(1,1) on [50, 100]
+    seg_bg = {
+        'row1': np.array([0, 0, 0, 0]),
+        'row2': np.array([1, 1, 1, 1]),
+        'hap1': np.array([0, 0, 0, 1]),
+        'hap2': np.array([0, 1, 0, 1]),
+        'chrom': np.array(['0', '0', '0', '0']),
+        'start_cm': np.array([0.0, 0.0, 50.0, 50.0]),
+        'end_cm': np.array([50.0, 50.0, 100.0, 100.0]),
+    }
+    # Clean IBD=1 segment (0,0) only on [0, 50), same IBD=2 on [50, 100]
+    seg_clean = {
+        'row1': np.array([0, 0, 0]),
+        'row2': np.array([1, 1, 1]),
+        'hap1': np.array([0, 0, 1]),
+        'hap2': np.array([0, 0, 1]),
+        'chrom': np.array(['0', '0', '0']),
+        'start_cm': np.array([0.0, 50.0, 50.0]),
+        'end_cm': np.array([50.0, 100.0, 100.0]),
+    }
+    t_fb = Transmission('transmission', labels='unphased', error=0.0,
+                        opts=ChainOptions(max_live=1))
+    r_bg = impute(geno, fam, t_fb, ibd=seg_bg, chrom=chrom, cm=cm, pos=pos, neff=False)
+    r_cl = impute(geno, fam, t_fb, ibd=seg_clean, chrom=chrom, cm=cm, pos=pos, neff=False)
+    d_bg = r_bg.diagnostics['transmission']['cells']
+    assert d_bg['cells_fallback_impossible'] == 0
+    assert d_bg['cells_nan'] == 0
+    assert d_bg['cells_fallback_window'] + d_bg['cells_fallback_nuclear'] == m
+    # Exact 0.0 difference across ALL SNPs (both [0, 50) IBD=1 and [50, 100) IBD=2)
+    assert np.array_equal(r_bg.par_sum, r_cl.par_sum)
+
+    # (b) Genuine contradiction at SNP 25 (in IBD=2 region [50, 100)): G_0=0, G_1=2
+    geno_bad = geno.copy()
+    geno_bad[0, 25] = 0.0
+    geno_bad[1, 25] = 2.0
+    # Test both chain mode and fallback mode under error=0.0
+    for mode, t_m in [
+        ('chain', Transmission('transmission', labels='unphased', error=0.0)),
+        ('fallback', Transmission('transmission', labels='unphased', error=0.0,
+                                  opts=ChainOptions(max_live=1))),
+    ]:
+        r_ok = impute(geno, fam, t_m, ibd=seg_clean, chrom=chrom, cm=cm, pos=pos, neff=False)
+        r_bad = impute(geno_bad, fam, t_m, ibd=seg_clean, chrom=chrom, cm=cm, pos=pos, neff=False)
+        t_eps = Transmission('transmission', labels='unphased', error=1e-9,
+                             opts=ChainOptions(max_live=1) if mode == 'fallback' else None)
+        r_eps = impute(geno_bad, fam, t_eps, ibd=seg_clean, chrom=chrom, cm=cm, pos=pos, neff=False)
+        dc = r_bad.diagnostics['transmission']['cells']
+        if mode == 'chain':
+            assert dc['cells_impossible'] == 1, dc
+            assert dc['cells_fallback_impossible'] == 0, dc
+        else:
+            assert dc['cells_fallback_impossible'] == 1, dc
+        assert dc['cells_impossible_rescued'] == 1, dc
+        assert dc['cells_nan'] == 0, dc
+        tab = r_bad.transmission['targets']
+        assert (tab['cells_chain'] + tab['cells_fallback_window']
+                + tab['cells_fallback_nuclear'] + tab['cells_nan'] == tab['cells']).all()
+        # Unaffected SNPs: bit-exact 0.0 shift vs clean error=0.0 run
+        unaffected = np.arange(m) != 25
+        assert np.array_equal(r_bad.par_sum[:, unaffected], r_ok.par_sum[:, unaffected])
+        # Rescued SNP 25: finite and exact match to error=1e-9 readout
+        assert np.isfinite(r_bad.par_sum[:, 25]).all()
+        assert np.array_equal(r_bad.par_sum[:, 25], r_eps.par_sum[:, 25])
+
+
 if __name__ == '__main__':
     for name, fn in sorted(globals().items()):
         if name.startswith('test_') and callable(fn):

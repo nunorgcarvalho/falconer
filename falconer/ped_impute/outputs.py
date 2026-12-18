@@ -161,57 +161,149 @@ def average_moments(P0, hyps, row_person, *, iids=None, block=0, pedigrees=False
     row_couple = couple_of_person[rp]
     n_rows = rp.size
     acc = {'couples': np.zeros((C, 3)), 'oriented': np.ones(C, dtype=bool)}
-    cr_k, cr_v, cc_k, cc_v, ke_k, ke_v = [], [], [], [], [], []
     peds, latent = [], defaultdict(float)
-    for k, ((part, _), wk) in enumerate(zip(hyps, w)):
-        Q = part.canonical()
-        qt = Q.quotient()
-        nq = qt.node_of_row
-        cm, cf = qt.mother[nq[first]], qt.father[nq[first]]
-        flag = {(c.mother, c.father): c.oriented for c in Q.couples()}
-        ori = np.array([flag.get((a, b), False) for a, b in zip(cm.tolist(), cf.tolist())],
-                       dtype=bool)
-        t = moment_tables(qt.mother, qt.father, nq[rp], cm, cf, row_couple=row_couple,
-                          couple_oriented=ori, validate=False)
-        acc['oriented'] &= ori
-        acc['couples'] += wk * np.column_stack([t['couples']['phi_mm'], t['couples']['phi_ff'],
-                                                t['couples']['phi_mf']])
-        c = t['couple_relative']
-        cr_k.append(c['couple_id'] * n_rows + c['genotyped_row'])
-        cr_v.append((wk * c['phi_mother'], wk * c['phi_father']))
-        c = t['couple_couple']
-        cc_k.append(c['couple_id1'] * C + c['couple_id2'])
-        cc_v.append(tuple(wk * c[x] for x in ('phi_mm', 'phi_mf', 'phi_fm', 'phi_ff')))
-        c = t['kinship_expected']
-        ke_k.append(c['row1'] * n_rows + c['row2'])
-        ke_v.append((wk * c['phi'],))
-        if pedigrees:
-            if iids is None:
-                raise ValueError('pedigrees needs iids')
-            tab = Q.pedigree_table(iids, block=block, pedigree=k, validate=validate)
-            peds.append(tab)
-            for name, sampled in zip(tab['iid'].tolist(), tab['sampled'].tolist()):
-                if not sampled:
-                    latent[name] += wk
+    use_dense_acc = (C <= 64 and n_rows <= 64 and (w > 0).all())
+    if use_dense_acc:
+        acc_cr_m = np.zeros((C, n_rows), dtype=np.float64)
+        acc_cr_f = np.zeros((C, n_rows), dtype=np.float64)
+        acc_cc_mm = np.zeros((C, C), dtype=np.float64) if C > 1 else None
+        acc_cc_mf = np.zeros((C, C), dtype=np.float64) if C > 1 else None
+        acc_cc_fm = np.zeros((C, C), dtype=np.float64) if C > 1 else None
+        acc_cc_ff = np.zeros((C, C), dtype=np.float64) if C > 1 else None
+        acc_ke = np.zeros((n_rows, n_rows), dtype=np.float64)
+        for k, ((part, _), wk) in enumerate(zip(hyps, w)):
+            Q = part.canonical()
+            qt = Q.quotient()
+            nq = qt.node_of_row
+            cm, cf = qt.mother[nq[first]], qt.father[nq[first]]
+            ori = Q._couples_oriented(cm, cf)
+            acc['oriented'] &= ori
+            rn = nq[rp]
+            all_q = np.concatenate([rn, cm, cf])
+            Q_nodes, inv_q = np.unique(all_q, return_inverse=True)
+            inv_q = inv_q.ravel()
+            pr = inv_q[:n_rows]
+            pm = inv_q[n_rows:n_rows + C]
+            pf = inv_q[n_rows + C:]
+            Phi = (Sl._henderson_dense_fast(qt.mother, qt.father, Q_nodes)
+                   if Q_nodes.size else np.zeros((0, 0), dtype=np.float64))
+            if C:
+                acc['couples'][:, 0] += wk * Phi[pm, pm]
+                acc['couples'][:, 1] += wk * Phi[pf, pf]
+                acc['couples'][:, 2] += wk * Phi[pm, pf]
+            if C and n_rows:
+                Pm_all = Phi[pm]
+                Pf_all = Phi[pf]
+                acc_cr_m += wk * Pm_all[:, pr]
+                acc_cr_f += wk * Pf_all[:, pr]
+                if C > 1:
+                    acc_cc_mm += wk * Pm_all[:, pm]
+                    acc_cc_mf += wk * Pm_all[:, pf]
+                    acc_cc_fm += wk * Pf_all[:, pm]
+                    acc_cc_ff += wk * Pf_all[:, pf]
+            elif C > 1:
+                Pm_all = Phi[pm]
+                Pf_all = Phi[pf]
+                acc_cc_mm += wk * Pm_all[:, pm]
+                acc_cc_mf += wk * Pm_all[:, pf]
+                acc_cc_fm += wk * Pf_all[:, pm]
+                acc_cc_ff += wk * Pf_all[:, pf]
+            if n_rows:
+                acc_ke += wk * Phi[pr][:, pr]
+            if pedigrees:
+                if iids is None:
+                    raise ValueError('pedigrees needs iids')
+                tab = Q.pedigree_table(iids, block=block, pedigree=k, validate=validate)
+                peds.append(tab)
+                for name, sampled in zip(tab['iid'].tolist(), tab['sampled'].tolist()):
+                    if not sampled:
+                        latent[name] += wk
+        tables = {'couples': {'couple_id': np.arange(C), 'oriented': acc['oriented'],
+                              'phi_mm': acc['couples'][:, 0], 'phi_ff': acc['couples'][:, 1],
+                              'phi_mf': acc['couples'][:, 2]},
+                  'proband_couple': {'row': np.arange(n_rows), 'couple_id': row_couple}}
+        if C and n_rows:
+            cr_c, cr_r = np.nonzero((acc_cr_m != 0) | (acc_cr_f != 0))
+            tables['couple_relative'] = {'couple_id': cr_c.astype(_I64),
+                                         'genotyped_row': cr_r.astype(_I64),
+                                         'phi_mother': acc_cr_m[cr_c, cr_r],
+                                         'phi_father': acc_cr_f[cr_c, cr_r]}
+        else:
+            tables['couple_relative'] = {'couple_id': np.zeros(0, dtype=_I64),
+                                         'genotyped_row': np.zeros(0, dtype=_I64),
+                                         'phi_mother': np.zeros(0), 'phi_father': np.zeros(0)}
+        if C > 1:
+            nz = (acc_cc_mm != 0) | (acc_cc_mf != 0) | (acc_cc_fm != 0) | (acc_cc_ff != 0)
+            c1, c2 = np.nonzero(np.triu(nz, k=1))
+            tables['couple_couple'] = {'couple_id1': c1.astype(_I64),
+                                       'couple_id2': c2.astype(_I64),
+                                       'phi_mm': acc_cc_mm[c1, c2], 'phi_mf': acc_cc_mf[c1, c2],
+                                       'phi_fm': acc_cc_fm[c1, c2], 'phi_ff': acc_cc_ff[c1, c2]}
+        else:
+            tables['couple_couple'] = {'couple_id1': np.zeros(0, dtype=_I64),
+                                       'couple_id2': np.zeros(0, dtype=_I64),
+                                       'phi_mm': np.zeros(0), 'phi_mf': np.zeros(0),
+                                       'phi_fm': np.zeros(0), 'phi_ff': np.zeros(0)}
+        if n_rows:
+            mask = np.triu(acc_ke != 0, k=1)
+            mask[np.arange(n_rows), np.arange(n_rows)] = True
+            r1, r2 = np.nonzero(mask)
+            tables['kinship_expected'] = {'row1': r1.astype(_I64), 'row2': r2.astype(_I64),
+                                          'phi': acc_ke[r1, r2]}
+        else:
+            tables['kinship_expected'] = {'row1': np.zeros(0, dtype=_I64),
+                                          'row2': np.zeros(0, dtype=_I64), 'phi': np.zeros(0)}
+    else:
+        cr_k, cr_v, cc_k, cc_v, ke_k, ke_v = [], [], [], [], [], []
+        for k, ((part, _), wk) in enumerate(zip(hyps, w)):
+            Q = part.canonical()
+            qt = Q.quotient()
+            nq = qt.node_of_row
+            cm, cf = qt.mother[nq[first]], qt.father[nq[first]]
+            flag = {(c.mother, c.father): c.oriented for c in Q.couples()}
+            ori = np.array([flag.get((a, b), False) for a, b in zip(cm.tolist(), cf.tolist())],
+                           dtype=bool)
+            t = moment_tables(qt.mother, qt.father, nq[rp], cm, cf, row_couple=row_couple,
+                              couple_oriented=ori, validate=False)
+            acc['oriented'] &= ori
+            acc['couples'] += wk * np.column_stack([t['couples']['phi_mm'], t['couples']['phi_ff'],
+                                                    t['couples']['phi_mf']])
+            c = t['couple_relative']
+            cr_k.append(c['couple_id'] * n_rows + c['genotyped_row'])
+            cr_v.append((wk * c['phi_mother'], wk * c['phi_father']))
+            c = t['couple_couple']
+            cc_k.append(c['couple_id1'] * C + c['couple_id2'])
+            cc_v.append(tuple(wk * c[x] for x in ('phi_mm', 'phi_mf', 'phi_fm', 'phi_ff')))
+            c = t['kinship_expected']
+            ke_k.append(c['row1'] * n_rows + c['row2'])
+            ke_v.append((wk * c['phi'],))
+            if pedigrees:
+                if iids is None:
+                    raise ValueError('pedigrees needs iids')
+                tab = Q.pedigree_table(iids, block=block, pedigree=k, validate=validate)
+                peds.append(tab)
+                for name, sampled in zip(tab['iid'].tolist(), tab['sampled'].tolist()):
+                    if not sampled:
+                        latent[name] += wk
 
-    def cat(keys, vals):
-        keys = np.concatenate(keys) if keys else np.zeros(0, dtype=_I64)
-        cols = [np.concatenate([v[i] for v in vals]) if vals else np.zeros(0)
-                for i in range(len(vals[0]) if vals else 0)]
-        return _sum_by_key(keys, *cols)
+        def cat(keys, vals):
+            keys = np.concatenate(keys) if keys else np.zeros(0, dtype=_I64)
+            cols = [np.concatenate([v[i] for v in vals]) if vals else np.zeros(0)
+                    for i in range(len(vals[0]) if vals else 0)]
+            return _sum_by_key(keys, *cols)
 
-    tables = {'couples': {'couple_id': np.arange(C), 'oriented': acc['oriented'],
-                          'phi_mm': acc['couples'][:, 0], 'phi_ff': acc['couples'][:, 1],
-                          'phi_mf': acc['couples'][:, 2]},
-              'proband_couple': {'row': np.arange(n_rows), 'couple_id': row_couple}}
-    u, pm, pf = cat(cr_k, cr_v)
-    tables['couple_relative'] = {'couple_id': u // n_rows, 'genotyped_row': u % n_rows,
-                                 'phi_mother': pm, 'phi_father': pf}
-    u, a, b, c_, d = cat(cc_k, cc_v)
-    tables['couple_couple'] = {'couple_id1': u // C, 'couple_id2': u % C, 'phi_mm': a,
-                               'phi_mf': b, 'phi_fm': c_, 'phi_ff': d}
-    u, ph = cat(ke_k, ke_v)
-    tables['kinship_expected'] = {'row1': u // n_rows, 'row2': u % n_rows, 'phi': ph}
+        tables = {'couples': {'couple_id': np.arange(C), 'oriented': acc['oriented'],
+                              'phi_mm': acc['couples'][:, 0], 'phi_ff': acc['couples'][:, 1],
+                              'phi_mf': acc['couples'][:, 2]},
+                  'proband_couple': {'row': np.arange(n_rows), 'couple_id': row_couple}}
+        u, pm, pf = cat(cr_k, cr_v)
+        tables['couple_relative'] = {'couple_id': u // n_rows, 'genotyped_row': u % n_rows,
+                                     'phi_mother': pm, 'phi_father': pf}
+        u, a, b, c_, d = cat(cc_k, cc_v)
+        tables['couple_couple'] = {'couple_id1': u // C, 'couple_id2': u % C, 'phi_mm': a,
+                                   'phi_mf': b, 'phi_fm': c_, 'phi_ff': d}
+        u, ph = cat(ke_k, ke_v)
+        tables['kinship_expected'] = {'row1': u // n_rows, 'row2': u % n_rows, 'phi': ph}
     out = {'tables': tables, 'couple_person': first.astype(_I64), 'row_couple': row_couple}
     if pedigrees:
         out['pedigrees'] = peds
@@ -311,6 +403,8 @@ def _pad_names(names):
 def _block_pedigree_rows(L2, rows, reps, tabs, iids):
     """Add the non-representative twin rows among `rows` (whose people are `reps`) to the
     pedigree tables `tabs`: each appears as a sibling of its twin, with the same parents."""
+    if rows.size == reps.size:
+        return tabs
     extra = np.setdiff1d(rows, reps)
     if not extra.size:
         return tabs
@@ -430,25 +524,34 @@ def _block_groups(L2, L3):
     d = L3._res.data
     rep = np.asarray(L2.rep)
     a, c = rep[d.row1], rep[d.row2]
-    win = np.flatnonzero(L3.method == METHODS.index('window'))
+    win_code = METHODS.index('window')
+    win = np.flatnonzero(L3.method == win_code)
     fb = L3.method == METHODS.index('fallback')
-    todo = set(out) | {int(x) for x in L2.block_of[a[win]].tolist()}
+    blk_of = np.asarray(L2.block_of)
+    todo = set(out) | {int(x) for x in blk_of[a[win]].tolist()}
+    todo_rest = []
+    rest_mask = np.zeros(L2.n, dtype=bool)
     for b in sorted(todo):
         blk = L2.blocks[b]
         rest = blk.reps[~covered[blk.reps]]
-        if not rest.size:
-            continue
-        inside = np.isin(a, rest) & np.isin(c, rest) & (a != c)
-        unc = np.zeros(d.row1.size, dtype=bool)
-        unc[np.asarray(blk.uncertain, dtype=np.int64)] = True
-        if (inside & (L3.method == METHODS.index('window'))).any():
-            kind, r_, ap = 'windowed', 1.0, True
-        elif (inside & unc & ~fb).any():
-            kind, r_, ap = 'unsearched', 1.0, True
-        else:
-            kind, r_, ap = 'skeleton', 0.0, False
-        P, reps = _restricted_skeleton(L2, b, rest)
-        out[b].append(_Group(P, reps, [(P, 1.0, 0.0)], r_, ap, kind))
+        if rest.size:
+            rest_mask[rest] = True
+            todo_rest.append((b, blk, rest))
+    if todo_rest:
+        win_in = win[rest_mask[a[win]] & rest_mask[c[win]] & (a[win] != c[win])
+                     & (blk_of[a[win]] == blk_of[c[win]])]
+        win_blocks = set(blk_of[a[win_in]].tolist())
+        for b, blk, rest in todo_rest:
+            if b in win_blocks:
+                kind, r_, ap = 'windowed', 1.0, True
+            else:
+                u = np.asarray(blk.uncertain, dtype=_I64)
+                if u.size and (rest_mask[a[u]] & rest_mask[c[u]] & (a[u] != c[u]) & ~fb[u]).any():
+                    kind, r_, ap = 'unsearched', 1.0, True
+                else:
+                    kind, r_, ap = 'skeleton', 0.0, False
+            P, reps = _restricted_skeleton(L2, b, rest)
+            out[b].append(_Group(P, reps, [(P, 1.0, 0.0)], r_, ap, kind))
     return dict(out)
 
 
@@ -611,10 +714,11 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
         n_windowed += int('windowed' in kinds)
         g_tabs, g_w, g_ls, g_ent = [], [], [], []
         brow = blk.rows.astype(_I64)
+        single_group = len(groups) == 1
         for g in groups:
-            rows = brow[np.isin(rep[brow], g.reps)]
+            rows = brow if single_group else brow[np.isin(rep[brow], g.reps)]
             loc = {int(r): q for q, r in enumerate(g.reps.tolist())}
-            row_person = np.array([loc[int(rep[r])] for r in rows], dtype=_I64)
+            row_person = np.array([loc[int(rep[r])] for r in rows.tolist()], dtype=_I64)
             hyps = [(h[0], h[1]) for h in g.hyps]
             av = average_moments(g.P0, hyps, row_person, iids=iids[g.reps], block=b,
                                  pedigrees=True, validate=False)
@@ -642,27 +746,35 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
             g_ent.append(float(-(w[w > 0] * np.log(w[w > 0])).sum()))
             for name, p in av['latent'].items():
                 latent_rows.append((b, name, min(p, 1.0)))
-        if len(groups) == 1:
-            joint = [((k,), float(x)) for k, x in enumerate(g_w[0])]
+        if single_group:
+            w0 = g_w[0]
+            ls0 = g_ls[0]
+            tabs0 = g_tabs[0]
+            listed = float(w0.sum())
+            for j in range(w0.size):
+                ped_tabs.append(tabs0[j])
+                w_rows.append((b, j, ls0[j], float(w0[j]) / listed))
+            n_joint = int(w0.size)
         else:
             joint = _joint_pedigrees(g_w, max_joint_pedigrees)
-        listed = sum(x for _, x in joint)
-        if len(groups) > 1 and listed < 1.0 - 1e-12:
-            n_truncated += 1
-            listed_min = min(listed_min, listed)
-        for j, (idx, x) in enumerate(joint):
-            tabs = [g_tabs[gi][k] for gi, k in enumerate(idx)]
-            tab = _concat(tabs, tabs[0].keys())
-            tab['pedigree'] = np.full(tab['iid'].size, j, dtype=_I64)
-            ped_tabs.append(tab)
-            w_rows.append((b, j, sum(g_ls[gi][k] for gi, k in enumerate(idx)), x / listed))
+            listed = sum(x for _, x in joint)
+            if listed < 1.0 - 1e-12:
+                n_truncated += 1
+                listed_min = min(listed_min, listed)
+            for j, (idx, x) in enumerate(joint):
+                tabs = [g_tabs[gi][k] for gi, k in enumerate(idx)]
+                tab = _concat(tabs, tabs[0].keys())
+                tab['pedigree'] = np.full(tab['iid'].size, j, dtype=_I64)
+                ped_tabs.append(tab)
+                w_rows.append((b, j, sum(g_ls[gi][k] for gi, k in enumerate(idx)), x / listed))
+            n_joint = len(joint)
         res_b = 1.0 - float(np.prod([1.0 - g.residual for g in groups]))
         appr_b = any(g.approximate for g in groups)
         blk_rows['block'].append(b)
         blk_rows['residual'].append(min(max(res_b, 0.0), 1.0))
         blk_rows['approximate'].append(appr_b)
         q = cpos[b]
-        c_npd[q] = len(joint)
+        c_npd[q] = n_joint
         c_ent[q] = float(sum(g_ent))
         extra = ['split'] * ('piece' in kinds) + ['windowed'] * ('windowed' in kinds)
         if 'unsearched' in kinds and groups_of.get(b) is not None:
@@ -677,6 +789,7 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
             parts[name].append(t[name])
         offset += no_block.size
     moments = _sorted_tables(parts, validate=False)
+    del parts
     if use_stratified:
         pw_eff = L3.pairwise_weights(pairwise_weight_block=eps_block,
                                      pairwise_weight_window=eps_window, stratified=True)
@@ -687,21 +800,25 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
         moments['kinship_expected'] = blend_kinship(moments['kinship_expected'], res, L3.post,
                                                     pairwise_weight, n, validate=False)
     pedigrees = (_concat(ped_tabs, ped_tabs[0].keys()) if ped_tabs else None)
+    del ped_tabs
     weights = ({
         'block': np.array([r[0] for r in w_rows], dtype=_I64),
         'pedigree': np.array([r[1] for r in w_rows], dtype=_I64),
         'log_score': np.array([r[2] for r in w_rows], dtype=float),
         'p': np.array([r[3] for r in w_rows], dtype=float)} if w_rows else None)
+    del w_rows
     blocks = {
         'block': np.array(blk_rows['block'], dtype=_I64),
         'residual': np.array(blk_rows['residual'], dtype=float),
         'approximate': np.array(blk_rows['approximate'], dtype=bool)}
+    del blk_rows
     for b in unsearched:
         c_flags[cpos[b]] = c_flags[cpos[b]] + ';unsearched'
     comp = dict(comp, n_pedigrees=c_npd, entropy=c_ent, flags=c_flags.astype(str))
     latent = {'block': np.array([r[0] for r in latent_rows], dtype=_I64),
               'iid': _pad_names([r[1] for r in latent_rows]),
               'p': np.array([r[2] for r in latent_rows], dtype=float)}
+    del latent_rows
     p = dict(L3.params)
     p.update(params or {})
     p['moment_weights'] = ('kept pedigrees, normalized (the residual mass is not averaged '

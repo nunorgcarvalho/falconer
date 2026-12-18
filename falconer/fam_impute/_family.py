@@ -174,7 +174,7 @@ def _sex_array(sex, n):
     s = np.ascontiguousarray(s.ravel())
     if s.size != n:
         raise ValueError('sex must have %d entries, got %d' % (n, s.size))
-    if not np.isin(s, (SEX_FEMALE, SEX_MALE, SEX_UNKNOWN)).all():
+    if s.size and (int(s.min()) < -1 or int(s.max()) > 1):
         raise ValueError('sex codes must be 0 (female), 1 (male) or -1 (unknown)')
     return s.copy()
 
@@ -234,20 +234,21 @@ class FamilyGraph:
             labels = np.asarray(labels).astype(str).ravel()
             if labels.size != n:
                 raise ValueError('labels must have %d entries' % n)
-            if np.unique(labels).size != n:
+            if (len(set(labels.tolist())) != n) if n <= 64 else (np.unique(labels).size != n):
                 raise ValueError('labels must be distinct')
         for name, par in (('mother', mother), ('father', father)):
-            if np.any((par < -1) | (par >= n)):
+            if n and (int(par.min()) < -1 or int(par.max()) >= n):
                 raise ValueError('%s must hold -1 or a node index in [0, %d)' % (name, n))
-        if np.any(row < -1):
+        if n and int(row.min()) < -1:
             raise ValueError('row must hold -1 (latent) or a genotype row')
         geno = row[row >= 0]
-        if np.unique(geno).size != geno.size:
+        if geno.size and ((len(set(geno.tolist())) != geno.size) if geno.size <= 64
+                          else (np.unique(geno).size != geno.size)):
             raise ValueError('two nodes have the same genotype row (give MZ twins and '
                              'duplicates as mz groups instead)')
         if n_rows is None:
             n_rows = int(geno.max()) + 1 if geno.size else 0
-        elif geno.size and geno.max() >= n_rows:
+        elif geno.size and int(geno.max()) >= n_rows:
             raise ValueError('row holds a genotype row >= n_rows')
         self.n_rows = int(n_rows)
 
@@ -266,22 +267,38 @@ class FamilyGraph:
 
         _kinship._parents(mother, father)       # self-parent, mother == father
         # sexes: parents must fit their role; unknown sex is set from the role
-        for par, want, other, word in ((mother, SEX_FEMALE, SEX_MALE, 'mother'),
-                                       (father, SEX_MALE, SEX_FEMALE, 'father')):
-            p = np.unique(par[par >= 0])
-            if np.any(sex[p] == other):
-                raise ValueError('a node of the wrong sex is used as a %s' % word)
-            sex[p[sex[p] == SEX_UNKNOWN]] = want
-        if np.intersect1d(mother[mother >= 0], father[father >= 0]).size:
-            raise ValueError('a node is used both as a mother and as a father')
+        m_pos = mother[mother >= 0]
+        f_pos = father[father >= 0]
+        for p_arr, want, other, word in ((m_pos, SEX_FEMALE, SEX_MALE, 'mother'),
+                                         (f_pos, SEX_MALE, SEX_FEMALE, 'father')):
+            if p_arr.size:
+                if np.any(sex[p_arr] == other):
+                    raise ValueError('a node of the wrong sex is used as a %s' % word)
+                sex[p_arr[sex[p_arr] == SEX_UNKNOWN]] = want
+        if m_pos.size and f_pos.size:
+            if n <= 64:
+                if not set(m_pos.tolist()).isdisjoint(f_pos.tolist()):
+                    raise ValueError('a node is used both as a mother and as a father')
+            elif np.intersect1d(m_pos, f_pos).size:
+                raise ValueError('a node is used both as a mother and as a father')
 
         self.mother, self.father, self.sex, self.labels = mother, father, sex, labels
         self.member_indptr, self.member_rows = m_indptr, m_rows
         cnt = np.diff(m_indptr)
         self.row = np.full(n, -1, dtype=np.int64)
         self.row[cnt > 0] = m_rows[m_indptr[:-1][cnt > 0]]
-        self.row_node = np.full(self.n_rows, -1, dtype=np.int64)
-        self.row_node[m_rows] = np.repeat(np.arange(n, dtype=np.int64), cnt)
+        m_nodes = np.repeat(np.arange(n, dtype=np.int64), cnt)
+        if self.n_rows > 4096 and m_rows.size * 8 < self.n_rows:
+            self._row_node = None
+            o_mr = np.argsort(m_rows, kind='stable')
+            self._m_rows_sorted = m_rows[o_mr]
+            self._m_nodes_sorted = m_nodes[o_mr]
+        else:
+            rn = np.full(self.n_rows, -1, dtype=np.int64)
+            rn[m_rows] = m_nodes
+            self._row_node = rn
+            self._m_rows_sorted = None
+            self._m_nodes_sorted = None
         self.depth = _kinship.depth(mother, father)
         self.order = np.lexsort((np.arange(n), self.depth)).astype(np.int64)
         self._hend = None
@@ -569,12 +586,49 @@ class FamilyGraph:
         """Genotype rows of node v (several for an MZ group, none for a latent node)."""
         return self.member_rows[self.member_indptr[v]:self.member_indptr[v + 1]]
 
+    @property
+    def row_node(self):
+        """(n_rows,) int64 node of each genotype row (-1 when not in the graph).  Materialized
+        on demand for sparse small-block graphs so ensembles do not allocate O(n_members * n_rows)."""
+        if self._row_node is not None:
+            return self._row_node
+        rn = np.full(self.n_rows, -1, dtype=np.int64)
+        if self._m_rows_sorted is not None and self._m_rows_sorted.size:
+            rn[self._m_rows_sorted] = self._m_nodes_sorted
+        return rn
+
+    @row_node.setter
+    def row_node(self, value):
+        self._row_node = value
+
+    def _node_of_int(self, r):
+        """Node of a single genotype row `r` (-1 when not in the graph), without materializing
+        dense `row_node`."""
+        r = int(r)
+        if self._row_node is not None:
+            return int(self._row_node[r])
+        mr = self._m_rows_sorted
+        if mr is None or mr.size == 0:
+            return -1
+        pos = int(np.searchsorted(mr, r))
+        if pos < mr.size and int(mr[pos]) == r:
+            return int(self._m_nodes_sorted[pos])
+        return -1
+
     def node_of(self, rows):
         """Node of each genotype row (-1 when not in the graph)."""
         rows = _int_array(rows, 'rows')
-        if np.any((rows < 0) | (rows >= self.n_rows)):
+        if rows.size and (int(rows.min()) < 0 or int(rows.max()) >= self.n_rows):
             raise ValueError('rows must be in [0, %d)' % self.n_rows)
-        return self.row_node[rows]
+        if self._row_node is not None:
+            return self._row_node[rows]
+        mr = self._m_rows_sorted
+        if mr is None or mr.size == 0 or rows.size == 0:
+            return np.full(rows.size, -1, dtype=np.int64)
+        pos = np.searchsorted(mr, rows)
+        pos_c = np.minimum(pos, mr.size - 1)
+        hit = (pos < mr.size) & (mr[pos_c] == rows)
+        return np.where(hit, self._m_nodes_sorted[pos_c], -1)
 
     def __repr__(self):
         return ('FamilyGraph(%d nodes: %d genotyped, %d latent; %d genotype rows; depth %d)'
@@ -609,7 +663,9 @@ class FamilyGraph:
         """Parents of the probands at genotype `rows` (default every row in the graph, in
         row order); see `ProbandParents`."""
         if rows is None:
-            rows = np.flatnonzero(self.row_node >= 0)
+            rows = (np.flatnonzero(self._row_node >= 0) if self._row_node is not None
+                    else (self._m_rows_sorted.copy() if self._m_rows_sorted is not None
+                          else np.zeros(0, dtype=np.int64)))
         node = self.node_of(rows)
         ok = node >= 0
         nn = np.maximum(node, 0)

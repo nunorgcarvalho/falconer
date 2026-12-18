@@ -183,6 +183,9 @@ TYPES[COMPLEX] = RelType(COMPLEX, 'CX', None, None, None, None, math.nan,
 # explicit codes in the order of the table above (degree, then listing order)
 EXPLICIT_CODES = tuple(type_code(t[0], t[1], t[2]) for t in _EXPLICIT)
 _BY_LABEL = {t.label: t.code for t in TYPES.values()}
+_TYPE_CACHE = dict(TYPES)
+for _lab, _code in _BY_LABEL.items():
+    _TYPE_CACHE[_lab] = TYPES[_code]
 
 
 def _degree_type(d):
@@ -193,15 +196,18 @@ def _degree_type(d):
 def get_type(code):
     """The `RelType` of a code ('u1v1a2', 'deg4', 'DS', 'UN', 'CX') or label ('FS', ...).  Any
     degree class 'deg{d}' with d >= 1 is accepted.  KeyError for anything else."""
-    code = str(code)
-    if code in TYPES:
-        return TYPES[code]
-    if code in _BY_LABEL:
-        return TYPES[_BY_LABEL[code]]
-    m = _DEG.match(code)
-    if m and int(m.group(1)) >= 1:
-        return _degree_type(int(m.group(1)))
-    raise KeyError('unknown relationship type %r' % (code,))
+    s = code if type(code) is str else str(code)
+    t = _TYPE_CACHE.get(s)
+    if t is not None:
+        return t
+    m = _DEG.match(s)
+    if m:
+        d = int(m.group(1))
+        if d >= 1:
+            t = _degree_type(d)
+            _TYPE_CACHE[s] = t
+            return t
+    raise KeyError('unknown relationship type %r' % (s,))
 
 
 def label(code):
@@ -250,16 +256,29 @@ def type_space(d_max=4, *, include_other=True, distant=False):
 
 def kinship_array(codes):
     """Kinship of each code in a sequence, as a float array."""
+    if isinstance(codes, np.ndarray) and codes.ndim == 1 and codes.size > 64:
+        u, inv = np.unique(codes, return_inverse=True)
+        vals = np.array([get_type(c).kinship for c in u.tolist()], dtype=np.float64)
+        return vals[inv.ravel()]
     return np.array([get_type(c).kinship for c in codes], dtype=np.float64)
 
 
 def degree_array(codes):
     """Degree of each code in a sequence, as an int array (NO_DEGREE = -1 for 'DS', 'UN',
     'CX')."""
+    if isinstance(codes, np.ndarray) and codes.ndim == 1 and codes.size > 64:
+        u, inv = np.unique(codes, return_inverse=True)
+        vals = np.array([NO_DEGREE if get_type(c).degree is None else get_type(c).degree
+                         for c in u.tolist()], dtype=np.int64)
+        return vals[inv.ravel()]
     return np.array([NO_DEGREE if get_type(c).degree is None else get_type(c).degree
                      for c in codes], dtype=np.int64)
 
 
 def reverse_array(codes):
     """Reverse of each code in a sequence, as a str array."""
+    if isinstance(codes, np.ndarray) and codes.ndim == 1 and codes.size > 64:
+        u, inv = np.unique(codes, return_inverse=True)
+        vals = np.array([reverse(c) for c in u.tolist()], dtype=str)
+        return vals[inv.ravel()]
     return np.array([reverse(c) for c in codes], dtype=str)

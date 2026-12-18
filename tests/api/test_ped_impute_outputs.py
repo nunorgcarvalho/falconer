@@ -426,6 +426,205 @@ def test_end_to_end_certain_block_equals_the_pedigree():
             assert np.allclose(pa[ia.index(i)], pc_[ic.index(i)], atol=1e-5, equal_nan=True), (key, i)
 
 
+def test_assemble_and_mates_scaling_and_parity():
+    """High block count + large split blocks + mates assemble in bounded time and RAM with
+    exact parity between the dense moment accumulator, sparse moment_tables, and C/Python
+    Henderson kinship."""
+    import time
+    import tracemalloc
+    from types import SimpleNamespace
+    from falconer.ped_impute import dense as D, library as Lb, mates as Mt, pairs as Pa
+    from falconer.ped_impute import schema as S, search as Se, skeleton as Sk, slots as Sl
+
+    rng = np.random.default_rng(77)
+    n_people = 2000
+    iids = np.array(['P%05d' % i for i in range(n_people)], dtype=str)
+    sex_i8 = rng.integers(0, 2, size=n_people, dtype=np.int8)
+    birth_year = rng.uniform(1945.0, 1975.0, size=n_people)
+    listable = np.ones(n_people, dtype=bool)
+    codes = ['u0v0a1', 'u1v0a1', 'u0v1a1', 'u1v1a2', 'u1v1a1', 'u2v2a2', 'deg4', 'DS', 'UN']
+    col = {c: i for i, c in enumerate(codes)}
+    K = len(codes)
+
+    r1_l, r2_l, c1_l, c2_l, p1_l = [], [], [], [], []
+    seen = set()
+
+    def add(a, b, c1, p1, c2='UN'):
+        if a > b:
+            a, b = b, a
+        if (a, b) in seen:
+            return
+        seen.add((a, b))
+        r1_l.append(a)
+        r2_l.append(b)
+        c1_l.append(col[c1])
+        c2_l.append(col[c2])
+        p1_l.append(p1)
+
+    cur = 0
+    # Two large 25-person split blocks
+    for _ in range(2):
+        for k in range(24):
+            a, b = cur + k, cur + k + 1
+            birth_year[a] = 1945.0 + (k % 2) * 25.0
+            birth_year[b] = 1945.0 + ((k + 1) % 2) * 25.0
+            if k % 3 == 0:
+                add(a, b, 'u1v1a2', 0.99995, 'u1v1a1')
+            elif k % 3 == 1:
+                birth_year[a] = 1945.0
+                birth_year[b] = 1972.0
+                add(a, b, 'u0v1a1', 0.99995, 'u1v1a2')
+            else:
+                add(a, b, 'u2v2a2', 0.65, 'u1v1a1')
+        cur += 25
+    # 600 small blocks of size 3 (parent + child + uncertain relative)
+    for _ in range(600):
+        a, b, c = cur, cur + 1, cur + 2
+        birth_year[a], birth_year[b], birth_year[c] = 1945.0, 1972.0, 1971.0
+        add(a, b, 'u0v1a1', 0.99995, 'u1v1a2')
+        add(b, c, 'u2v2a2', 0.65, 'u1v1a1')
+        cur += 3
+    # 2,000 background pairs
+    ba = rng.integers(0, n_people, size=2500)
+    bb = rng.integers(0, n_people, size=2500)
+    for a, b in zip(ba.tolist(), bb.tolist()):
+        if len(r1_l) >= 4000:
+            break
+        if a != b:
+            add(a, b, 'UN', 0.70, 'DS')
+
+    m = len(r1_l)
+    row1 = np.array(r1_l, dtype=np.int64)
+    row2 = np.array(r2_l, dtype=np.int64)
+    post = np.zeros((m, K), dtype=np.float64)
+    for idx in range(m):
+        post[idx, c1_l[idx]] = p1_l[idx]
+        post[idx, c2_l[idx]] = 1.0 - p1_l[idx]
+
+    individuals = {'iid': iids, 'sex': np.where(sex_i8 == 0, 'female', 'male').astype(str),
+                   'birth_year': birth_year, 'mate_listable': listable}
+    prof = S.EvidenceProfile(tool='hap-ibd', mode='segments', min_cm=4.0)
+    pd = Pa.PairData(id1=iids[row1], id2=iids[row2], row1=row1, row2=row2, stats={},
+                     b1=birth_year[row1], b2=birth_year[row2], sex1=sex_i8[row1], sex2=sex_i8[row2],
+                     extra_var=np.zeros(m), key='', profile=prof, kind='segments',
+                     hist=(np.array([1960.0]), np.array([1.0])), window=(1940.0, 1980.0),
+                     n_people=n_people, ages_known=True)
+    res = Pa.PairResult(codes=codes, data=pd, post=post, loglik=np.zeros((1, 1)),
+                        logprior=np.zeros((1, 1)), params=SimpleNamespace(nuisance=None),
+                        library=Lb.load(prof))
+    L2 = Sk.build(res, individuals)
+
+    blocks_d, pieces, piece_block, piece_round = {}, [], [], []
+    method = np.zeros(m, dtype=np.int8)
+    searched = np.zeros(m, dtype=bool)
+    for blk in L2.blocks:
+        if not blk.uncertain.size:
+            continue
+        if blk.reps.size <= 16:
+            P0, reps = L2.block_partition(blk.block)
+            hyps = [Se.Hypothesis(partition=P0, log_score=-1.0, p=0.7, evidence=0.0,
+                                  structure=0.0, ages=0.0, generators=0, types={})]
+            r0 = int(blk.uncertain[0])
+            loc = {int(r): q for q, r in enumerate(reps.tolist())}
+            a0, b0 = loc[int(L2.rep[row1[r0]])], loc[int(L2.rep[row2[r0]])]
+            for v in P0.generators(a0, b0, 'u2v2a2'):
+                P1 = P0.with_identified(v)
+                if P1 is not None:
+                    hyps.append(Se.Hypothesis(partition=P1, log_score=-2.0, p=0.3, evidence=0.0,
+                                              structure=0.0, ages=0.0, generators=1, types={}))
+                    break
+            tot = sum(h.p for h in hyps)
+            for h in hyps:
+                h.p /= tot
+            pid = len(pieces)
+            pieces.append((L2, blk.block))
+            piece_block.append(blk.block)
+            piece_round.append(0)
+            blocks_d[pid] = Se.BlockResult(block=blk.block, reps=reps, hypotheses=hyps,
+                                           residual=0.0, approximate=False, pair_post={},
+                                           unlisted={}, stats={'n_people': int(reps.size),
+                                                               'n_uncertain': int(blk.uncertain.size),
+                                                               'expanded': 2, 'seconds': 0.001})
+            method[blk.uncertain] = 1
+            searched[blk.uncertain] = True
+        else:
+            unc = blk.uncertain
+            L2s = L2.reblock(unc[: max(1, unc.size // 2)])
+            for sblk in L2s.blocks:
+                if L2.block_of[sblk.reps[0]] == blk.block and 2 <= sblk.reps.size <= 16:
+                    P0, reps = L2s.block_partition(sblk.block)
+                    pid = len(pieces)
+                    pieces.append((L2s, sblk.block))
+                    piece_block.append(blk.block)
+                    piece_round.append(0)
+                    blocks_d[pid] = Se.BlockResult(
+                        block=sblk.block, reps=reps,
+                        hypotheses=[Se.Hypothesis(partition=P0, log_score=-1.0, p=1.0,
+                                                  evidence=0.0, structure=0.0, ages=0.0,
+                                                  generators=0, types={})],
+                        residual=0.0, approximate=False, pair_post={}, unlisted={},
+                        stats={'n_people': int(reps.size), 'n_uncertain': int(sblk.uncertain.size),
+                               'expanded': 1, 'seconds': 0.001})
+            method[unc[max(1, unc.size // 2):]] = 3
+
+    L3 = D.DenseLayer3(blocks=blocks_d, post=post.copy(), searched=searched,
+                       params={'mode': 'rescore', 'driver': 'dense'}, _res=res, _L2=L2,
+                       method=method, pieces=pieces, piece_block=np.array(piece_block, dtype=np.int64),
+                       piece_round=np.array(piece_round, dtype=np.int64), windows=[], rounds=[],
+                       density={'R3': 0.4, 'regime': 'sparse'}, coparents={}, coparent_summary={})
+
+    # 800 listed mate pairs (including inside + outside)
+    m1, m2 = [], []
+    for k in range(400):
+        a, b = 50 + 3 * k, 50 + 3 * k + 2
+        if b < n_people:
+            m1.append(iids[a])
+            m2.append(iids[b])
+    for k in range(400):
+        m1.append(iids[k])
+        m2.append('ZOUT%05d' % k)
+    me = Mt.MateEvidence(iids, {'id1': np.array(m1), 'id2': np.array(m2),
+                                'p_mate': np.full(len(m1), 0.95)}, listable=listable)
+
+    tracemalloc.start()
+    t0 = time.perf_counter()
+    out = O.assemble(res, L2, L3, individuals=individuals, mates=me)
+    dt = time.perf_counter() - t0
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert dt < 30.0, 'assemble+mates too slow: %.2fs' % dt
+    assert peak < 250_000_000, 'assemble+mates peak RAM too high: %.1f MB' % (peak / 1e6)
+    assert out.diagnostics['n_split_blocks'] == 2
+    out_pure = O.assemble(res, L2, L3, individuals=individuals, pairwise_weight=0.0)
+    assert O.check_joint_psd(out_pure.for_fam_impute())['n_violations'] == 0
+
+    # Exact parity: dense accumulator path vs sparse moment_tables path (including zero-weight hyp)
+    pid_multi = next(k for k, br in blocks_d.items() if len(br.hypotheses) >= 2)
+    L2_p, b_p = pieces[pid_multi]
+    P0, reps = L2_p.block_partition(b_p)
+    hyps_test = [(h.partition, h.p) for h in blocks_d[pid_multi].hypotheses]
+    av_dense = O.average_moments(P0, hyps_test, np.arange(reps.size), iids=iids[reps],
+                                 block=0, pedigrees=True, validate=False)
+    # Compare against zero-weight appended hypothesis which forces the sparse path
+    av_sparse = O.average_moments(P0, hyps_test + [(P0, 0.0)], np.arange(reps.size),
+                                  iids=iids[reps], block=0, pedigrees=False, validate=False)
+    for tbl_name in ('couples', 'proband_couple', 'couple_relative', 'couple_couple',
+                     'kinship_expected'):
+        td, ts = av_dense['tables'][tbl_name], av_sparse['tables'][tbl_name]
+        for col_name in td:
+            if td[col_name].dtype.kind == 'f':
+                assert np.allclose(td[col_name], ts[col_name], atol=1e-12), (tbl_name, col_name)
+            else:
+                assert np.array_equal(td[col_name], ts[col_name]), (tbl_name, col_name)
+    # Verify C/Python Henderson helper matches _Henderson exactly
+    q0 = P0.quotient()
+    Q_all = np.arange(q0.n_classes, dtype=np.int64)
+    phi_fast = Sl._henderson_dense_fast(q0.mother, q0.father, Q_all)
+    phi_ref = Sl._Henderson(q0.mother, q0.father, Q_all).dense_matrix(Q_all)
+    assert np.allclose(phi_fast, phi_ref, atol=1e-12)
+
+
 def main():
     fns = [v for k, v in sorted(globals().items()) if k.startswith('test_') and callable(v)]
     for f in fns:

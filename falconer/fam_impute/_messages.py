@@ -939,21 +939,24 @@ def _ensemble_plan(ens, couples, degree, max_relatives, kappa, missing):
         side = np.full((tk.size, 2), SIDE_NONE, dtype=np.int8)
         excl = []
         for j, i in enumerate(tk.tolist()):
-            v = g.row_node[rep_row[i]]
+            v = g._node_of_int(rep_row[i])
             par = (g.mother[v], g.father[v]) if v >= 0 else (-1, -1)
             for s in (0, 1):
                 if tg0.side[i, s] == SIDE_GIVEN:
-                    slots[j, s] = g.row_node[given_rows[i, s]]
+                    slots[j, s] = g._node_of_int(given_rows[i, s])
                     side[j, s] = SIDE_GIVEN if slots[j, s] >= 0 else SIDE_NONE
                 elif par[s] >= 0:
                     slots[j, s] = par[s]
                     side[j, s] = SIDE_OBSERVED if gen[par[s]] else SIDE_MESSAGE
-            kn = g.row_node[kid_rows[i]]
+            kn = g.node_of(kid_rows[i])
             kn = kn[kn >= 0]
             excl.append(_closure(ch, kn) if kn.size else np.zeros(0, np.int64))
             n_none += int(np.sum(side[j] == SIDE_NONE))
         # a GIVEN side whose row is missing from the member stays NONE; keep the MAP's kind
-        kids_k = [g.row_node[kid_rows[i]][g.row_node[kid_rows[i]] >= 0] for i in tk.tolist()]
+        kids_k = []
+        for i in tk.tolist():
+            kn_i = g.node_of(kid_rows[i])
+            kids_k.append(kn_i[kn_i >= 0])
         tgk = _Targets(slots=slots, side=side, kids=kids_k, excl=excl)
         pk = _plan_targets(g, tgk, couples[tk], 'covariance', degree, max_relatives, kappa,
                            missing)

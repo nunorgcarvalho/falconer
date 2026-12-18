@@ -274,11 +274,27 @@ class StructureGraph(FamilyGraph):
         self._phi_csr.sort_indices()
         self.realized = realized
         self.pair_dist = pair_dist
-        self.ensemble = ensemble
+        self._ensemble = ensemble
+        self._ensemble_built = (ensemble is not None or iids is None
+                                or fs.pedigrees is None or fs.pedigree_weights is None)
         self.couple_id = couple_id
         self.oriented = oriented
         self.moments = True
         self._components = None
+
+    @property
+    def ensemble(self):
+        """The pedigree sets as a FamilyEnsemble, built lazily on first access (None without
+        pedigrees, pedigree_weights, or iids)."""
+        if not self._ensemble_built:
+            self._ensemble = _ensemble_of_sets(self.structure, self.iids, self.n_rows)
+            self._ensemble_built = True
+        return self._ensemble
+
+    @ensemble.setter
+    def ensemble(self, value):
+        self._ensemble = value
+        self._ensemble_built = True
 
     @property
     def henderson(self):
@@ -472,16 +488,33 @@ def _pair_dist(pairs, ids_sorted, order):
     ty, p = ty[keep].astype(str), p[keep].astype(np.float64)
     ok = (r1 >= 0) & (r2 >= 0)
     r1, r2, ty, p = r1[ok], r2[ok], ty[ok], p[ok]
-    ty = np.array([_types.get_type(c).code for c in ty], dtype=str) if ty.size else ty
-    rev = _types.reverse_array(ty) if ty.size else ty
-    q = np.concatenate([r1, r2])
-    l_ = np.concatenate([r2, r1])
-    code = np.concatenate([ty, np.asarray(rev).astype(str)])
-    pp = np.concatenate([p, p])
-    deg = _types.degree_array(code) if code.size else np.zeros(0, np.int64)
+    if ty.size:
+        u_ty, inv_ty = np.unique(ty, return_inverse=True)
+        inv_ty = inv_ty.ravel()
+        u_code = np.array([_types.get_type(c).code for c in u_ty.tolist()], dtype=str)
+        u_rev = np.array([_types.reverse(c) for c in u_code.tolist()], dtype=str)
+        u_deg = np.array([_types.NO_DEGREE if _types.get_type(c).degree is None
+                          else _types.get_type(c).degree for c in u_code.tolist()],
+                         dtype=np.int64)
+        ty_c = u_code[inv_ty]
+        rev_c = u_rev[inv_ty]
+        deg_c = u_deg[inv_ty]
+        q = np.concatenate([r1, r2])
+        l_ = np.concatenate([r2, r1])
+        code = np.concatenate([ty_c, rev_c])
+        pp = np.concatenate([p, p])
+        deg = np.concatenate([deg_c, deg_c])
+    else:
+        q = l_ = np.zeros(0, np.int64)
+        code = ty
+        pp = np.zeros(0, np.float64)
+        deg = np.zeros(0, np.int64)
     o = np.lexsort((l_, q))
     return {'q': q[o].astype(np.int64), 'l': l_[o].astype(np.int64), 'code': code[o],
-            'deg': np.asarray(deg, dtype=np.int64)[o], 'p': pp[o]}
+            'deg': deg[o], 'p': pp[o]}
+
+
+_SEX_NAME_MAP = {'female': 0, 'male': 1, 'unknown': -1}
 
 
 def _ensemble_of_sets(fs, ids, n_rows):
@@ -493,16 +526,69 @@ def _ensemble_of_sets(fs, ids, n_rows):
     blk, pdg, iid, fa, mo, sx = _table(ped, 'block', 'pedigree', 'iid', 'father', 'mother', 'sex')
     wb, wp, wv = _table(w, 'block', 'pedigree', 'p')
     members, comp, covered = [], [], np.zeros(n_rows, dtype=bool)
-    keys = sorted(set(zip(blk.tolist(), pdg.tolist())))
-    weight = {(int(b), int(k)): float(v) for b, k, v in zip(wb, wp, wv)}
-    for b, k in keys:
-        m = (blk == b) & (pdg == k)
-        tab = {'IID': iid[m].astype(str), 'FATHER_ID': fa[m].astype(str),
-               'MOTHER_ID': mo[m].astype(str), 'SEX': sx[m].astype(str)}
-        g = FamilyGraph.from_table(tab, ids, sex_coding='names')
-        members.append((g, weight[(int(b), int(k))]))
-        comp.append(int(b))
-        covered[g.member_rows] = True
+    weight = {(int(b), int(k)): float(v) for b, k, v in zip(wb.tolist(), wp.tolist(), wv.tolist())}
+    n_ped_rows = blk.size
+    if n_ped_rows:
+        sorted_ok = (n_ped_rows == 1) or bool(
+            ((blk[1:] > blk[:-1]) | ((blk[1:] == blk[:-1]) & (pdg[1:] >= pdg[:-1]))).all()
+        )
+        if sorted_ok:
+            sb, sp_ = blk, pdg
+            si = iid.astype(str).tolist()
+            sf = fa.astype(str).tolist()
+            sm = mo.astype(str).tolist()
+            ss = sx.astype(str).tolist()
+        else:
+            o = np.lexsort((pdg, blk))
+            sb, sp_ = blk[o], pdg[o]
+            si = iid[o].astype(str).tolist()
+            sf = fa[o].astype(str).tolist()
+            sm = mo[o].astype(str).tolist()
+            ss = sx[o].astype(str).tolist()
+        starts = np.empty(n_ped_rows, dtype=np.bool_)
+        starts[0] = True
+        if n_ped_rows > 1:
+            starts[1:] = (sb[1:] != sb[:-1]) | (sp_[1:] != sp_[:-1])
+        cuts = np.flatnonzero(starts).tolist()
+        ends = cuts[1:] + [n_ped_rows]
+        id_to_row = {x: i for i, x in enumerate(ids.tolist())}
+        sex_map = _SEX_NAME_MAP
+        for lo, hi in zip(cuts, ends):
+            b = int(sb[lo])
+            k = int(sp_[lo])
+            s_iid = si[lo:hi]
+            s_fa = sf[lo:hi]
+            s_mo = sm[lo:hi]
+            s_sx = ss[lo:hi]
+            pos_in = {x: idx for idx, x in enumerate(s_iid)}
+            extra_set = set()
+            for p_id in s_fa:
+                if p_id != '' and p_id != '0' and p_id not in pos_in:
+                    extra_set.add(p_id)
+            for p_id in s_mo:
+                if p_id != '' and p_id != '0' and p_id not in pos_in:
+                    extra_set.add(p_id)
+            if extra_set:
+                extra = sorted(extra_set)
+                base_n = len(s_iid)
+                for j, p_id in enumerate(extra):
+                    pos_in[p_id] = base_n + j
+                all_ids = s_iid + extra
+                n_ex = len(extra)
+                mother_l = [pos_in[m] if (m != '' and m != '0') else -1 for m in s_mo] + [-1] * n_ex
+                father_l = [pos_in[f] if (f != '' and f != '0') else -1 for f in s_fa] + [-1] * n_ex
+                sex_l = [sex_map[s] for s in s_sx] + [-1] * n_ex
+            else:
+                all_ids = s_iid
+                mother_l = [pos_in[m] if (m != '' and m != '0') else -1 for m in s_mo]
+                father_l = [pos_in[f] if (f != '' and f != '0') else -1 for f in s_fa]
+                sex_l = [sex_map[s] for s in s_sx]
+            row_l = [id_to_row.get(x, -1) for x in all_ids]
+            g = FamilyGraph(mother_l, father_l, row_l, np.array(sex_l, dtype=np.int8),
+                            np.array(all_ids, dtype=str), n_rows=n_rows)
+            members.append((g, weight[(b, k)]))
+            comp.append(b)
+            covered[g.member_rows] = True
     lone = np.flatnonzero(~covered)
     if lone.size:
         # each lone row with its own two latent parents, one component
@@ -629,8 +715,7 @@ def from_structure(fs, *, iids=None, realized=None):
     pair_dist = None
     if fs.pairs is not None and ids is not None:
         pair_dist = _pair_dist(fs.pairs, ids_sorted, order)
-    ens = _ensemble_of_sets(fs, ids, n) if ids is not None else None
-    g._attach(fs, (a[nz], b[nz], v[nz]), _realized_lookup(realized, n), pair_dist, ens, couple_id,
+    g._attach(fs, (a[nz], b[nz], v[nz]), _realized_lookup(realized, n), pair_dist, None, couple_id,
               oriented_c, ids)
     return g
 

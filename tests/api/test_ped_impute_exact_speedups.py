@@ -24,7 +24,6 @@ import pytest
 from scipy import special, stats
 
 from falconer.ped_impute import ages as A
-from falconer.ped_impute import keys as K
 from falconer.ped_impute import library as Lb
 from falconer.ped_impute import multiway as Mw
 from falconer.ped_impute.eval import plot_pedigree as PP
@@ -495,21 +494,19 @@ def test_ped_e5_component_factored_mirror_canonicalization_exact():
         assert P.canonical().canonical() is P.canonical()  # cached
         assert P.multiplicity() == ref_mult
         smasks, _ = Se._mirror_info(P)
-        assert Se._canonical_key(P, smasks) == ref_key
+        assert P.canonical_key(smasks) == ref_key
 
-        # Permuted string IDs + subset restriction in keys.pedigree_key
-        ids = [f'id_{x}' for x in rng.permutation(n).tolist()]
-        full_order = np.array(sorted(range(n), key=lambda p: ids[p]), dtype=np.int64)
+        # Permuted people_order + subset restriction against brute-force oracle
+        full_order = rng.permutation(n).astype(np.int64)
         ref_perm, _ = _brute_canonical_key(P, masks, full_order)
-        assert K.pedigree_key(P, ids=ids) == (int(P.depth), tuple(ids[p] for p in full_order), ref_perm)
+        flip_full = P._component_canonical_flip(masks=masks, people_order=full_order)
+        assert Sl._rgs_key(P._image_people(flip_full, full_order)) == ref_perm
 
         sub_n = int(rng.integers(2, n + 1))
-        sub = sorted(rng.choice(n, sub_n, replace=False).tolist())
-        sub_order = np.array(sorted(sub, key=lambda p: ids[p]), dtype=np.int64)
-        sub_masks = K._masks(P, sub_order)
-        ref_sub, _ = _brute_canonical_key(P, sub_masks, sub_order)
-        assert K.pedigree_key(P, ids=ids, people=sub) == (
-            int(P.depth), tuple(ids[p] for p in sub_order), ref_sub)
+        sub_order = np.sort(rng.choice(n, sub_n, replace=False)).astype(np.int64)
+        ref_sub, _ = _brute_canonical_key(P, masks, sub_order)
+        flip_sub = P._component_canonical_flip(masks=masks, people_order=sub_order)
+        assert Sl._rgs_key(P._image_people(flip_sub, sub_order)) == ref_sub
     assert n_checked >= 60
 
     # Also verify > MAX_EXACT_GROUPS total groups across independent components is exact!

@@ -8,9 +8,11 @@ the default sample values.  The check on popstatgensim cohorts is
 
     python3 tests/api/test_ped_impute_search.py        (or: pytest tests/api)
 """
+import itertools
 import math
 import os
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT not in sys.path:
@@ -187,6 +189,138 @@ def test_relatives_on_opposite_sides():
     assert side[0] and side[1] and side[0] != side[1]
 
 
+def _all_pairs(n):
+    return [(a, b) for a in range(n) for b in range(a + 1, n)]
+
+
+def _types_of(M, P):
+    """{(a, b): type-space code} of every pair, from `Partition.pair_type`."""
+    return {k: (P.pair_type(k[0], k[1], M.d_max) if P.relationship(*k)[0] != Se._CX else Se._CX)
+            for k in _all_pairs(M.n)}
+
+
+def _replay(M, H, types, roots):
+    """(sum of generator priors, number of generators) of hypothesis H by the search order,
+    or None when the search cannot reach H."""
+    qh = H.quotient()
+    st = None
+    for R in roots:
+        qr = R.quotient()
+        pair = np.unique(qr.cls * qh.n_classes + qh.cls)
+        if np.unique(pair // qh.n_classes).size == qr.n_classes:
+            st = R
+            break
+    if st is None:
+        return None
+    G, ngen = 0.0, 0
+    decided = []
+    for t, d in enumerate(M.unc):
+        key = d['key']
+        ht = types[key]
+        cur = st.pair_type(key[0], key[1], M.d_max) \
+            if st.relationship(*key)[0] != Se._CX else Se._CX
+        if cur != Se._UN and ht == cur:
+            decided.append(('i', cur))
+        elif cur != Se._UN and (ht not in M.cand_set[t] or cur == Se._CX):
+            return None
+        elif ht in M.cand_set[t]:
+            var = [v for v in st.generators(key[0], key[1], ht)
+                   if all(H.same(s, u) for s, u in v)]
+            ok = None
+            for v in var:
+                P2 = st.with_identified(v)
+                if P2 is not None and P2.pair_type(key[0], key[1], M.d_max) == ht:
+                    ok = P2
+                    break
+            if ok is None:
+                return None
+            st = ok
+            G += M.gen_prior(t, ht)
+            ngen += 1
+            decided.append(('x', ht))
+        else:
+            decided.append(('d', None))
+        for u, (kind, c) in enumerate(decided):
+            k2 = M.unc[u]['key']
+            now = st.pair_type(k2[0], k2[1], M.d_max) \
+                if st.relationship(*k2)[0] != Se._CX else Se._CX
+            if kind == 'd':
+                if now in M.cand_set[u]:
+                    return None
+            elif now != c:
+                return None
+    if st.canonical_key() != H.canonical_key():
+        return None
+    return G, ngen
+
+
+def enumerate_block(L2, res, b, *, rows=None, eps_cand=Se.DEFAULT_EPS_CAND,
+                    cand_floor=Se.CAND_FLOOR, temperature=1.0, max_combos=200000,
+                    birth_year_sd=None, depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP):
+    """Test-only brute-force enumeration oracle matching `search.search_block`."""
+    t0 = time.perf_counter()
+    if rows is None:
+        rows = Se._block_rows(L2, res).get(b, [])
+    M = Se._Model(L2, res, b, rows, temperature=temperature, eps_cand=eps_cand,
+                  cand_floor=cand_floor, depth=depth, min_gap=min_gap,
+                  birth_year_sd=birth_year_sd)
+    roots, _ = Se._images(M.P0, M.P0.mirror_groups())
+    opts = []
+    for t, d in enumerate(M.unc):
+        a, c = d['key']
+        o = [None]
+        for code in d['cand']:
+            o.extend((code, k) for k in range(len(M.P0.generators(a, c, code))))
+        opts.append(o)
+    total = len(roots) * math.prod(len(o) for o in opts)
+    if total > max_combos:
+        raise ValueError('%d combinations (max_combos %d)' % (total, max_combos))
+    root_types = _types_of(M, M.P0)
+    root_cx = {k for k, c in root_types.items() if c == Se._CX}
+    E0 = sum(M.delta(k, c) for k, c in root_types.items() if c != Se._UN)
+    found = {}
+    for R in roots:
+        for combo in itertools.product(*opts):
+            idents = []
+            for t, ch in enumerate(combo):
+                if ch is not None:
+                    a, c = M.unc[t]['key']
+                    idents.extend(R.generators(a, c, ch[0])[ch[1]])
+            P = R.with_identified(idents) if idents else R
+            if P is None:
+                continue
+            masks, group = Se._mirror_info(P)
+            key = P.canonical_key(masks)
+            if key in found:
+                continue
+            found[key] = None
+            types = _types_of(M, P)
+            if any(c == Se._CX and k not in root_cx for k, c in types.items()):
+                continue
+            G = _replay(M, P, types, roots)
+            if G is None:
+                continue
+            found[key] = (P, types, G[0], G[1], masks, group)
+    completes = []
+    for key, v in found.items():
+        if v is None:
+            continue
+        P, types, G, ngen, masks, group = v
+        q = P.quotient()
+        E = sum(M.delta(k, c) for k, c in types.items() if c != Se._UN) - E0
+        rel_raw = {k: P.relationship(*k)[0] for k in _all_pairs(M.n)}
+        rel_raw = {k: c for k, c in rel_raw.items() if c != Se._UN}
+        ages = {comp: M.age_component(q, comp, group)
+                for comp in Se._components(rel_raw, range(M.n))}
+        st = Se._State(P=P, depth=len(M.unc), rel=rel_raw, E=E, G=G, ages=ages,
+                       n_groups=len(masks), decided=(), key=key, n_gen=ngen)
+        st.score = st.E + st.G + st.A
+        completes.append(st)
+    stats = {'n_people': M.n, 'n_uncertain': len(M.unc), 'combinations': total,
+             'complete': len(completes), 'seconds': time.perf_counter() - t0}
+    return Se._assemble(M, completes, -np.inf, False, stats, np.inf)
+
+
 def test_implied_type_is_refined():
     # 0 is a first cousin of 1 and of 2 (certain), and 1 and 2 are half siblings (less
     # certain, so decided last).  After the two cousin pairs, 1 and 2 share grandparents and
@@ -198,7 +332,7 @@ def test_implied_type_is_refined():
     assert M.unc[-1]['key'] == (1, 2)
     br = Se.search_block(L2, res, b, delta=np.inf, beam=None)
     assert p_of(res, br.pair_post, 1, 2, HS) > 0.9
-    en = Se.enumerate_block(L2, res, b)
+    en = enumerate_block(L2, res, b)
     assert {h.partition.canonical_key() for h in en.hypotheses} == \
         {h.partition.canonical_key() for h in br.hypotheses}
 
@@ -265,7 +399,7 @@ def test_search_equals_enumeration():
     for sex, year, pairs, eps in cases:
         res, L2, b = case(sex, year, pairs)
         ex = Se.search_block(L2, res, b, delta=np.inf, beam=None, eps_cand=eps)
-        en = Se.enumerate_block(L2, res, b, eps_cand=eps)
+        en = enumerate_block(L2, res, b, eps_cand=eps)
         a = {h.partition.canonical_key(): h.log_score for h in ex.hypotheses}
         c = {h.partition.canonical_key(): h.log_score for h in en.hypotheses}
         assert set(a) == set(c), (len(a), len(c))
@@ -288,7 +422,7 @@ def test_residual_close_to_the_missing_mass():
                       [(0, 1, FS), (0, 2, FS), (1, 2, FS), (0, 3, SECOND), (1, 3, SECOND),
                        (2, 3, SECOND)])
     de = Se.search_block(L2, res, b)
-    en = Se.enumerate_block(L2, res, b)
+    en = enumerate_block(L2, res, b)
     kept = {h.partition.canonical_key() for h in de.hypotheses}
     best = max(en.hypotheses, key=lambda h: h.log_score)
     assert best.partition.canonical_key() in kept
@@ -300,16 +434,25 @@ def test_residual_close_to_the_missing_mass():
 def test_enumeration_counts_on_three_and_four_people():
     # every hypothesis of three people with two open pairs, sexes unknown or known
     res, L2, b = case([-1, -1, -1], [1990, 1960, 1962], [(0, 1, SECOND), (0, 2, SECOND)])
-    en = Se.enumerate_block(L2, res, b, eps_cand=0.0)
+    en = enumerate_block(L2, res, b, eps_cand=0.0)
     assert len(en.hypotheses) == 179
     res, L2, b = case([1, 0, 1], [1990, 1960, 1962], [(0, 1, SECOND), (0, 2, SECOND)])
-    assert len(Se.enumerate_block(L2, res, b, eps_cand=0.0).hypotheses) == 179
+    assert len(enumerate_block(L2, res, b, eps_cand=0.0).hypotheses) == 179
     # four people (a fixed full-sib pair, an aunt or uncle of both, and that person's
     # niece or nephew): candidates holding 1 - 1e-3 of the mass, closed over degrees
     res, L2, b = case([1, 0, 1, 0], [1990, 1992, 1965, 1975],
                       [(0, 1, FS), (0, 2, SECOND), (1, 2, SECOND), (2, 3, 'u1v2a2')])
-    n = len(Se.enumerate_block(L2, res, b).hypotheses)
-    assert n == N_FOUR, n
+    en4 = enumerate_block(L2, res, b)
+    assert len(en4.hypotheses) == N_FOUR
+    # score is sum of parts
+    for h in en4.hypotheses:
+        assert abs(h.evidence - h.genetic()) < 1e-9
+        assert abs(h.log_score - (h.structure + h.ages + h.evidence + h.extra)) < 1e-9
+    try:
+        enumerate_block(L2, res, b, max_combos=1)
+        raise AssertionError('expected ValueError')
+    except ValueError:
+        pass
 
 
 # ---- pieces -----------------------------------------------------------------------------

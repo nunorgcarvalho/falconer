@@ -92,7 +92,7 @@ from .. import build as _build
 from . import types as _types
 from . import schema as _schema
 
-__all__ = ['PartitionConflict', 'Partition', 'Quotient', 'Couple', 'DEFAULT_DEPTH',
+__all__ = ['PartitionConflict', 'Partition', 'Quotient', 'Couple', 'Typer', 'DEFAULT_DEPTH',
            'DEFAULT_MIN_GAP', 'MAX_EXACT_GROUPS', 'n_slots', 'slot_depth', 'slot_path',
            'path_index', 'relationship', 'to_type_space', 'kinship_pairs', 'kinship_matrix',
            'inbreeding']
@@ -288,6 +288,145 @@ def _scratch(N, n):
         }
         _TLS.slots_buf = buf
     return buf
+
+
+def _relabel_rows(L):
+    """Renumber each row of an (I, N) label array by first appearance."""
+    I, N = L.shape
+    C = int(L.max()) + 1
+    key = (np.arange(I, dtype=np.int64)[:, None] * C + L).ravel()
+    uk, first, inv = np.unique(key, return_index=True, return_inverse=True)
+    row_u = uk // C
+    order = np.argsort(first, kind='stable')
+    rank = np.empty(uk.size, dtype=np.int64)
+    rank[order] = np.arange(uk.size)
+    start = np.searchsorted(np.sort(row_u), np.arange(I))
+    return (rank - start[row_u])[inv.ravel()].reshape(I, N)
+
+
+class Typer:
+    """Pair relationship and ancestral-line typer on a `Quotient`, with C bitmask acceleration
+    (`_BitmaskTyper`) or pure-Python memoized routes when `FSG_NO_KERNEL=1`."""
+
+    def __new__(cls, q):
+        if _slots_lib() is not None:
+            return _BitmaskTyper(q)
+        return super().__new__(cls)
+
+    def __init__(self, q):
+        self.q = q
+        self.m = q.mother.tolist()
+        self.f = q.father.tolist()
+        self._R = {}
+        self._kids = None
+        self._desc = {}
+
+    def is_ancestor_or_self(self, x, y):
+        return y in self.routes(x)
+
+    def ancestors(self, x):
+        return set(self.routes(x))
+
+    def all_pairs(self, nodes):
+        nd = np.asarray(nodes, dtype=np.int64).tolist()
+        n = len(nd)
+        rel = {}
+        for a in range(n):
+            for b in range(a + 1, n):
+                c = self.relationship(nd[a], nd[b])
+                if c != _types.UNRELATED:
+                    rel[(a, b)] = c
+        return rel
+
+    def routes(self, x):
+        """{ancestor: [route, ...]} of node x, x itself with route ''; routes read outward."""
+        R = self._R.get(x)
+        if R is not None:
+            return R
+        R = {x: ['']}
+        for par, c in ((self.m[x], 'm'), (self.f[x], 'f')):
+            if par >= 0:
+                for a, ps in self.routes(par).items():
+                    R.setdefault(a, []).extend([c + p for p in ps])
+        self._R[x] = R
+        return R
+
+    def descendants(self, x):
+        """Set of nodes at or below x."""
+        d = self._desc.get(x)
+        if d is not None:
+            return d
+        if self._kids is None:
+            kids = [[] for _ in self.m]
+            for c, (a, b) in enumerate(zip(self.m, self.f)):
+                if a >= 0:
+                    kids[a].append(c)
+                    kids[b].append(c)
+            self._kids = kids
+        d = {x}
+        for c in self._kids[x]:
+            d |= self.descendants(c)
+        self._desc[x] = d
+        return d
+
+    def relationship(self, i, j):
+        """Raw code of nodes (i, j) from i's point of view ('u{u}v{v}a{a}', 'UN' or 'CX')."""
+        m, f = self.m, self.f
+        if i == j:
+            return _type_code_fast(0, 0, 1)
+        Ri, Rj = self.routes(i), self.routes(j)
+        common = set(Ri) & set(Rj)
+        if not common:
+            return _types.UNRELATED
+        Rc = {c: self.routes(c) for c in common}
+        mrca = [c for c in common if not any(c in Rc[d] for d in common if d != c)]
+        for R in (Ri, Rj):
+            for s in common:
+                through = 0
+                for c in mrca:
+                    if s in Rc[c]:
+                        through += len(R[c]) * len(Rc[c][s])
+                if through != len(R[s]):
+                    return _types.COMPLEX
+        if any(len(Ri[c]) != 1 or len(Rj[c]) != 1 for c in mrca):
+            return _types.COMPLEX
+        if len(mrca) == 1:
+            u, v, a = len(Ri[mrca[0]][0]), len(Rj[mrca[0]][0]), 1
+        else:
+            by_child = {}
+            for c in mrca:
+                p, q_ = Ri[c][0], Rj[c][0]
+                if not p or not q_:
+                    return _types.COMPLEX
+                by_child.setdefault((p[:-1], q_[:-1]), []).append((p[-1], q_[-1]))
+            for ends in by_child.values():
+                if sorted(ends) != [('f', 'f'), ('m', 'm')]:
+                    return _types.COMPLEX
+            keys = list(by_child)
+            if len(keys) == 1:
+                p, q_ = keys[0]
+                u, v, a = len(p) + 1, len(q_) + 1, 2
+            elif len(keys) == 2 and all(len(p) == 1 and len(q_) == 1 for p, q_ in keys):
+                u, v, a = 2, 2, 4
+            else:
+                return _types.COMPLEX
+        if _n_wright_paths(m, f, i, j, Ri, Rj, common) != a:
+            return _types.COMPLEX
+        return _type_code_fast(u, v, a)
+
+    def lines(self, i, j):
+        """(most recent common ancestors, first step of i, first step of j) of related nodes:
+        a first step is 'm' or 'f' when every route to the ancestors leaves through that
+        parent (the relative is *sided*, `multiway.Structure`), else None."""
+        Ri, Rj = self.routes(i), self.routes(j)
+        common = set(Ri) & set(Rj)
+        mrca = frozenset(c for c in common
+                         if not any(c in self.routes(o) for o in common if o != c))
+        out = []
+        for R in (Ri, Rj):
+            first = {r[0] if r else '' for c in mrca for r in R[c]}
+            out.append(first.pop() if (len(first) == 1 and '' not in first) else None)
+        return mrca, out[0], out[1]
 
 
 class _BitmaskTyper:
@@ -2048,7 +2187,6 @@ class Partition:
             r = comp_of[nor[p]]
             if r in comp_masks:
                 comp_people.setdefault(r, []).append(p)
-        from . import keys as _keys
         mult = 1
         for r, cmasks in comp_masks.items():
             k_r = len(cmasks)
@@ -2059,7 +2197,7 @@ class Partition:
                 bits = ((np.arange(1 << k_r, dtype=np.int64)[:, None]
                          >> np.arange(k_r - 1, -1, -1, dtype=np.int64)[None, :]) & 1)
                 flips = (bits @ np.array(cmasks, dtype=np.int64)) % 2 == 1
-                lab = _keys.relabel_rows(self._image_people_batch(flips, p_arr)).astype('>i4')
+                lab = _relabel_rows(self._image_people_batch(flips, p_arr)).astype('>i4')
                 mult *= len({row.tobytes() for row in lab})
             else:
                 mult *= 2 ** k_r
@@ -2068,9 +2206,21 @@ class Partition:
     def _canonical_flip(self):
         return self._component_canonical_flip()
 
-    def canonical_key(self):
+    def canonical_key(self, masks=None):
         """Key shared by all mirror images of this hypothesis: the smallest image key,
-        computed exactly via component-factored incremental RGS branch-and-bound."""
+        computed exactly via component-factored incremental RGS branch-and-bound.  Precomputed
+        `masks` (from `mirror_groups()`) may be passed to avoid recomputing them."""
+        if masks is not None:
+            q = self.quotient()
+            if not masks:
+                return q.cls.astype('>i4').tobytes()
+            if _slots_lib() is not None:
+                cg = np.full(q.n_classes, -1, dtype=np.int32)
+                for g, mk in enumerate(masks):
+                    cg[mk] = g
+                return self._canonical_flip_and_key_c(cg, len(masks), want_key=True)[1]
+            flip = self._component_canonical_flip(masks=masks)
+            return _rgs_key(self._image(flip))
         if _slots_lib() is not None:
             cg, _, ng = self._mirror_info_c()
             if ng == 0:

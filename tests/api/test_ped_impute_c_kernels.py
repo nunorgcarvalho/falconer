@@ -12,7 +12,6 @@ import numpy as np
 import pytest
 
 from falconer.ped_impute import ages as A
-from falconer.ped_impute import keys as K
 from falconer.ped_impute import library as Lb
 from falconer.ped_impute import multiway as Mw
 from falconer.ped_impute import pairs as Pa
@@ -239,14 +238,20 @@ def test_exact_canonical_key_beyond_max_exact_groups_single_component():
         with _no_kernel():
             assert P_mir.canonical_key() == ck_c
 
-    # Also verify keys.pedigree_key with permuted IDs & subset restriction matches C vs Python
-    ids = [f'x{i:02d}' for i in rng.permutation(k_grp).tolist()]
-    pk_c = K.pedigree_key(P, ids=ids)
-    sub = sorted(rng.choice(k_grp, 7, replace=False).tolist())
-    pks_c = K.pedigree_key(P, ids=ids, people=sub)
-    with _no_kernel():
-        assert K.pedigree_key(P, ids=ids) == pk_c
-        assert K.pedigree_key(P, ids=ids, people=sub) == pks_c
+    # Also verify C vs Python canonicalization with permuted people_order & subset
+    if Sl._slots_lib() is not None:
+        order = rng.permutation(k_grp).astype(np.int64)
+        cg = np.full(q.n_classes, -1, dtype=np.int32)
+        for g, mk in enumerate(masks_c):
+            cg[mk] = g
+        _, pk_c = P._canonical_flip_and_key_c(cg, len(masks_c), people_order=order, want_key=True)
+        sub = np.sort(rng.choice(k_grp, 7, replace=False)).astype(np.int64)
+        _, pks_c = P._canonical_flip_and_key_c(cg, len(masks_c), people_order=sub, want_key=True)
+        with _no_kernel():
+            f_full = P._component_canonical_flip(masks=masks_c, people_order=order)
+            assert Sl._rgs_key(P._image_people(f_full, order)) == pk_c
+            f_sub = P._component_canonical_flip(masks=masks_c, people_order=sub)
+            assert Sl._rgs_key(P._image_people(f_sub, sub)) == pks_c
 
 
 # ---- _ped_segments.c & compact SegmentIndex exact equivalence --------------------------------
@@ -409,25 +414,30 @@ def test_hmm_forward_scaled_c_vs_logspace_python():
 
 
 def test_end_to_end_search_and_multiway_c_vs_python():
-    """End-to-end Layer 3 search_block (pairwise and with multi-way evidence) + rescore_block
-    must produce identical pedigrees, log scores, posteriors, and residuals between C and
-    FSG_NO_KERNEL=1."""
+    """End-to-end Layer 3 search_block + rescore_block must produce identical pedigrees, log
+    scores, posteriors, and residuals between C and FSG_NO_KERNEL=1."""
     try:
-        from tests.api import test_ped_impute_multiway_search as TMS
+        from tests.api import test_ped_impute_multiway as TM
     except ImportError:
-        import test_ped_impute_multiway_search as TMS
+        import test_ped_impute_multiway as TM
 
-    res, L2, b, mw = TMS._rich_case(switch_per_cm=0.01)
+    seg = []
+    for c in range(1, 11):
+        seg += [(2, 0, 0, 0, c, 0.0, 50.0), (2, 1, 0, 0, c, 25.0, 75.0),
+                (3, 0, 0, 1, c, 60.0, 110.0), (3, 1, 0, 1, c, 80.0, 130.0)]
+    pairs = [(0, 1, TM.FS_NOSEG), (0, 2, TM.SECOND), (1, 2, TM.SECOND), (0, 3, TM.SECOND),
+             (1, 3, TM.SECOND)]
+    res, L2, b, mw = TM.make_case([1, 0, 1, 0], [1990, 1992, np.nan, np.nan], pairs, seg)
+    mw.params = Mw.MultiwayParams(switch_per_cm=0.01)
+
     br_c = Se.search_block(L2, res, b)
     rs_c = Mw.rescore_block(L2, res, br_c, mw.block(L2, b))
-    ms_c = Se.search_block(L2, res, b, evidence=mw.block(L2, b))
 
     with _no_kernel():
         br_p = Se.search_block(L2, res, b)
         rs_p = Mw.rescore_block(L2, res, br_p, mw.block(L2, b))
-        ms_p = Se.search_block(L2, res, b, evidence=mw.block(L2, b))
 
-    for a, c in ((br_c, br_p), (rs_c, rs_p), (ms_c, ms_p)):
+    for a, c in ((br_c, br_p), (rs_c, rs_p)):
         ka = {h.partition.canonical_key(): h for h in a.hypotheses}
         kc = {h.partition.canonical_key(): h for h in c.hypotheses}
         assert set(ka) == set(kc)

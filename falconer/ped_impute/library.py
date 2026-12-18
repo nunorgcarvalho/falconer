@@ -139,6 +139,7 @@ Public names: Library, load, available, theory_k, theory_mean, ersa_count, count
 canonical, zero_logpdf, FORMAT, ZERO_EPS, ZERO_BG_CM, CALLER_PARAMS, CALLER_NODES.
 (Offline `fit_profile` and `pit` live in `falconer.ped_impute.eval.calibration`.)
 """
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -149,8 +150,8 @@ from scipy import special, stats
 
 from . import types as T
 
-__all__ = ['Library', 'load', 'available', 'theory_k', 'theory_mean', 'ersa_count',
-           'count_var_factor', 'canonical', 'zero_logpdf', 'FORMAT',
+__all__ = ['Library', 'CountGammaModel', 'load', 'available', 'theory_k', 'theory_mean',
+           'ersa_count', 'count_var_factor', 'canonical', 'zero_logpdf', 'FORMAT',
            'DATA_DIR', 'ZERO_EPS', 'ZERO_BG_CM', 'CALLER_PARAMS', 'CALLER_NODES']
 
 FORMAT = 'falconer.ped_impute.library/1'
@@ -386,6 +387,121 @@ def _count_log_sf0(lam, extra):
 def _gamma_logpdf(x, a, scale):
     """Exact log PDF of Gamma(shape=a, scale=scale) at x > 0, a > 0."""
     return (a - 1.0) * np.log(x) - x / scale - special.gammaln(a) - a * math.log(scale)
+
+
+@dataclass(frozen=True)
+class CountGammaModel:
+    """Compound Poisson/Negative-Binomial count + Gamma excess-length model shared by
+    `library.Library`, `pairs.Background`, and `distant.realized_cells`:
+
+    - Count $N \\sim \\mathrm{Poisson}(\\lambda)$ when $\\varphi \\le 0$, else Negative Binomial
+      with mean $\\lambda$ and variance $\\lambda(1 + \\varphi)$ ($r = \\lambda / \\varphi$).
+    - Excess length $L - N t_{\\min} \\mid N = k \\ge 1 \\sim \\mathrm{Gamma}(\\kappa k, \\theta)$
+      in cM, reported in genome fractions $\\mathrm{ibd1} = L / G$.
+    """
+    lam: float
+    shape_mult: float
+    scale_cm: float
+    min_cm: float = 0.0
+    genome_cm: float = 3560.0
+    phi: float = 0.0
+
+    @classmethod
+    def from_extra(cls, lam, extra, shape_mult, scale_cm, *, min_cm=0.0, genome_cm=3560.0):
+        lam = float(lam)
+        phi = float(extra) / lam if (lam > 0.0 and extra > 0.0) else 0.0
+        return cls(lam=lam, shape_mult=float(shape_mult), scale_cm=float(scale_cm),
+                   min_cm=float(min_cm), genome_cm=float(genome_cm), phi=phi)
+
+    @property
+    def extra(self):
+        return self.lam * self.phi if self.phi > 1e-9 else 0.0
+
+    def _upper_k(self, pad=30):
+        return int(self.lam + 12.0 * math.sqrt(max(self.lam + self.extra, 0.0)) + pad)
+
+    def count_logpmf(self, k, gammaln_k1=None):
+        return _count_logpmf(k, self.lam, self.extra, gammaln_k1=gammaln_k1)
+
+    def log_p0(self):
+        return _count_logpmf0(self.lam, self.extra)
+
+    def log_sf0(self):
+        return _count_log_sf0(self.lam, self.extra)
+
+    def zt_count_logpmf(self, k, gammaln_k1=None):
+        """$\\log P(N = k \\mid N \\ge 1)$ for integer-valued $k \\ge 1$."""
+        lam = max(self.lam, 1e-9)
+        extra = lam * self.phi if self.phi >= 1e-6 else 0.0
+        return _count_logpmf(k, lam, extra, gammaln_k1=gammaln_k1) - _count_log_sf0(lam, extra)
+
+    def count_pmf(self, k):
+        return np.exp(self.count_logpmf(k))
+
+    def length_logpdf(self, k, ibd1, *, floor=-np.inf):
+        """Log density in ibd1 units of total length given $N = k \\ge 1$ segments."""
+        g = self.genome_cm
+        ex = g * ibd1 - k * self.min_cm
+        out = np.full(np.broadcast(k, ibd1).shape, floor, dtype=float)
+        ok = (k >= 1) & (ex > 0)
+        if np.any(ok):
+            kk = np.broadcast_to(k, out.shape)[ok]
+            out[ok] = _gamma_logpdf(ex[ok], self.shape_mult * kk, self.scale_cm) + math.log(g)
+        return out
+
+    def log_pass(self, cut, *, pad=40):
+        """$\\log P(\\mathrm{ibd1} \\ge \\text{cut} \\mid N \\ge 1)$."""
+        lam = max(self.lam, 1e-9)
+        hi = int(lam + 12.0 * math.sqrt(lam * (1.0 + max(self.phi, 0.0))) + pad)
+        k = np.arange(1, hi + 1, dtype=float)
+        lp = self.zt_count_logpmf(k)
+        ls = stats.gamma.logsf(np.maximum(self.genome_cm * cut - k * self.min_cm, 0.0),
+                               self.shape_mult * k, scale=self.scale_cm)
+        return max(float(special.logsumexp(lp + ls)), -700.0)
+
+    def sf_given_listed(self, y):
+        """$P(\\mathrm{ibd1} > y \\mid N \\ge 1)$."""
+        hi = self._upper_k(30)
+        k = np.arange(1, hi + 1, dtype=float)
+        sf = stats.gamma.sf(np.maximum(self.genome_cm * y - k * self.min_cm, 0.0),
+                            self.shape_mult * k, scale=self.scale_cm)
+        p_pos = float(np.exp(self.log_sf0()))
+        num = float((self.count_pmf(k) * sf).sum())
+        return min(max(num / max(p_pos, 1e-300), 0.0), 1.0)
+
+    def joint_logpdf_zt(self, nn, ibd1, has_n, has_l, *, max_k=40, cut=0.0):
+        """Zero-truncated log density $\\log P(N = n, \\mathrm{ibd1} \\mid N \\ge 1)$ with
+        marginalization of absent count or length and optional left-truncation at `cut`."""
+        out = np.zeros(nn.size)
+        both = has_n & has_l
+        if both.any():
+            k = np.maximum(np.rint(nn[both]), 1.0)
+            out[both] = (self.zt_count_logpmf(k)
+                         + self.length_logpdf(k, ibd1[both], floor=-50.0))
+        only_l = has_l & ~has_n
+        if only_l.any():
+            ks = np.arange(1, max_k, dtype=float)
+            lp = self.zt_count_logpmf(ks)
+            lg = self.length_logpdf(ks[None, :], ibd1[only_l][:, None], floor=-np.inf)
+            out[only_l] = special.logsumexp(lp[None, :] + lg, axis=1)
+        only_n = has_n & ~has_l
+        if only_n.any():
+            k = np.maximum(np.rint(nn[only_n]), 1.0)
+            out[only_n] = self.zt_count_logpmf(k)
+        if cut > 0:
+            out -= self.log_pass(cut)
+        return out
+
+    def realized_cdf_cells(self, edges):
+        """$(p_0, \\text{mass})$: probability of $N = 0$ and probability mass of realized ibd1
+        in each cell `[edges[i], edges[i + 1])`."""
+        hi = self._upper_k(30)
+        ns = np.arange(0, hi + 1, dtype=float)
+        pn = self.count_pmf(ns)
+        cdf = stats.gamma.cdf(np.maximum(edges[None, :] * self.genome_cm
+                                         - ns[1:, None] * self.min_cm, 0.0),
+                              self.shape_mult * ns[1:, None], scale=self.scale_cm)
+        return float(pn[0]), (pn[1:, None] * np.diff(cdf, axis=1)).sum(axis=0)
 
 
 def zero_logpdf(x, sd, eps=0.0, mean=None):
@@ -732,16 +848,12 @@ class Library:
             y = 4.0 * (x - 0.5 * max(ibd2, 0.0))
         else:
             y = x
-        g, t = self.genome_cm, cm['min_cm']
         num = den = 0.0
         for c in self._components(cm, nu):
-            dist = self._comp_dist(c, nu)
-            hi = int(c['mean'] + 12 * math.sqrt(c['mean'] + self._comp_extra_var(c, nu)) + 30)
-            k = np.arange(1, hi + 1, dtype=float)
-            sf = stats.gamma.sf(np.maximum(g * y - k * t, 0.0), c['shape_mult'] * k,
-                                scale=c['scale_cm'])
-            num += c['weight'] * float((dist.pmf(k) * sf).sum())
-            den += c['weight'] * float(dist.sf(0.0))
+            m = self._comp_model(cm, c, nu)
+            p_pos = math.exp(m.log_sf0())
+            num += c['weight'] * p_pos * m.sf_given_listed(y)
+            den += c['weight'] * p_pos
         return min(max(num / max(den, 1e-300), 0.0), 1.0)
 
     def _linear_moments(self, code, stat, nuisance):
@@ -802,16 +914,15 @@ class Library:
         n = np.asarray(n, dtype=float)
         return sum(c['weight'] * self._comp_dist(c, nu).cdf(n) for c in self._components(cm, nu))
 
+    def _comp_model(self, cm, c, nu):
+        return CountGammaModel.from_extra(
+            c['mean'], self._comp_extra_var(c, nu), c['shape_mult'], c['scale_cm'],
+            min_cm=cm['min_cm'], genome_cm=self.genome_cm)
+
     def _comp_length_logpdf(self, cm, c, n, ibd1):
         """log density, in ibd1 units, of the total length given n >= 1 segments."""
-        g = self.genome_cm
-        ex = g * ibd1 - n * cm['min_cm']
-        out = np.full(np.shape(n), -np.inf)
-        ok = (n >= 1) & (ex > 0)
-        if ok.any():
-            out[ok] = (_gamma_logpdf(ex[ok], c['shape_mult'] * n[ok], c['scale_cm'])
-                       + math.log(g))
-        return out
+        return CountGammaModel(c['mean'], c['shape_mult'], c['scale_cm'],
+                               cm['min_cm'], self.genome_cm).length_logpdf(n, ibd1)
 
     def loglik(self, data, codes=None, nuisance=None):
         """Log likelihood of each pair under each type.

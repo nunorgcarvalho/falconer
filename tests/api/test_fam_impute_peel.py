@@ -269,10 +269,15 @@ def test_peel_equals_snipar_without_relatives():
     mask = np.random.default_rng(3).random((n, m)) < 0.03
     a = ts.run_wrapper(sim, 'snipar_rel:prior=mendelian', mask=mask, block_snps=110)
     b = ts.run_wrapper(sim, 'snipar:backup=true', mask=mask, block_snps=110)
+    # The vectorized snipar_rel likelihood rounds in a different order from snipar's per-call
+    # path, so the float32 outputs agree to a few float32 ULPs (observed <= 2.4e-7), not bitwise.
     A, B = (np.asarray(x.target_par_sum, dtype=np.float64) for x in (a, b))
-    assert np.array_equal(A, B, equal_nan=True)
+    assert np.array_equal(np.isnan(A), np.isnan(B))
+    assert np.allclose(A, B, rtol=0, atol=1e-6, equal_nan=True)
     for x, y in ((a.target_mother, b.target_mother), (a.target_father, b.target_father)):
-        assert np.array_equal(np.asarray(x), np.asarray(y), equal_nan=True)
+        x, y = np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
+        assert np.array_equal(np.isnan(x), np.isnan(y))
+        assert np.allclose(x, y, rtol=0, atol=1e-6, equal_nan=True)
     assert np.allclose(a.pcov.diagonal(), b.pcov.diagonal(), atol=1e-7)
     d = a.diagnostics['snipar_rel']
     assert d['prior'] == 'mendelian' and d['mendelian']['n_exact'] == 0

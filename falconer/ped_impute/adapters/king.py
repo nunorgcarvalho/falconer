@@ -49,6 +49,9 @@ import numpy as np
 import pandas as pd
 
 from .. import schema as S
+from . import _common as C
+
+read_fam = C.read_fam
 
 __all__ = ['read', 'read_kin', 'read_seg', 'read_segments', 'read_fam', 'KIN0_COLUMNS',
            'KIN_COLUMNS', 'RELATED_KIN0_COLUMNS', 'RELATED_KIN_COLUMNS', 'SEG_COLUMNS',
@@ -117,11 +120,8 @@ def _num(s):
 def _canon(df, a='id1', b='id2'):
     """Swap rows so that df[a] < df[b] as strings (in place on a copy)."""
     df = df.copy()
-    sw = (df[a] > df[b]).to_numpy()
-    if sw.any():
-        x = df.loc[sw, a].copy()
-        df.loc[sw, a] = df.loc[sw, b]
-        df.loc[sw, b] = x
+    x, y, _ = C.canon_ids(df[a], df[b])
+    df[a], df[b] = x, y
     return df
 
 
@@ -173,32 +173,6 @@ def read_seg(path):
     return _canon(out)
 
 
-def _plink_map(path):
-    """{chrom: (bp, cM)} from a PLINK .map/.bim (chrom, id, cM, bp, ...)."""
-    df = pd.read_csv(path, sep=r'\s+', header=None, dtype=str, usecols=[0, 2, 3])
-    df.columns = ['chrom', 'cm', 'bp']
-    df['cm'] = pd.to_numeric(df['cm'])
-    df['bp'] = pd.to_numeric(df['bp'])
-    out = {}
-    for ch, g in df.groupby('chrom'):
-        g = g.sort_values('bp')
-        out[str(ch)] = (g['bp'].to_numpy(float), g['cm'].to_numpy(float))
-    return out
-
-
-def _map_function(m):
-    if callable(m):
-        return m
-    tab = _plink_map(m)
-
-    def f(chrom, bp):
-        if str(chrom) not in tab:
-            raise S.SchemaError('map has no chromosome %r' % chrom)
-        x, y = tab[str(chrom)]
-        return np.interp(bp, x, y)
-    return f
-
-
 def read_segments(path, map=None):
     """A KING .segments.gz file as a `segments` table (dict of arrays; ids canonical)."""
     head = _header(path)
@@ -211,10 +185,6 @@ def read_segments(path, map=None):
     df = pd.read_csv(path, sep=r'\s+', dtype=str, keep_default_na=False)
     if len(df) and df.shape[1] != len(need):
         raise S.SchemaError('%s: unexpected number of columns' % path)
-    df = df.rename(columns={'ID1': 'id1', 'ID2': 'id2'})
-    sw = (df['id1'] > df['id2']).to_numpy()
-    id1 = np.where(sw, df['id2'], df['id1']).astype(str)
-    id2 = np.where(sw, df['id1'], df['id2']).astype(str)
     ty = df['IBDType'].map({'IBD1': 1, 'IBD2': 2})
     if ty.isna().any():
         raise S.SchemaError('%s: IBDType must be IBD1 or IBD2' % path)
@@ -222,47 +192,11 @@ def read_segments(path, map=None):
     chrom = df['Chr'].to_numpy().astype(str)
     start = np.rint(_num(df['StartMB']) * 1e6).astype(np.int64)
     stop = np.rint(_num(df['StopMB']) * 1e6).astype(np.int64)
-    t = {'id1': id1, 'hap1': np.full(n, -1, dtype=np.int64),
-         'id2': id2, 'hap2': np.full(n, -1, dtype=np.int64),
-         'chrom': chrom, 'start_bp': start, 'end_bp': stop,
-         'ibd_type': ty.to_numpy(dtype=np.int64), 'p_ibd': np.ones(n)}
-    if map is not None:
-        f = _map_function(map)
-        sc, ec = np.full(n, np.nan), np.full(n, np.nan)
-        for ch in np.unique(chrom):
-            k = chrom == ch
-            sc[k] = f(ch, start[k])
-            ec[k] = f(ch, stop[k])
-        t['start_cm'], t['end_cm'] = sc, ec
-    return t
-
-
-def read_fam(path):
-    """A PLINK .fam or .psam as (iid, sex int8, father, mother); parents '' when absent.
-
-    .psam has a header line starting '#' (or 'IID' ...) naming IID and optionally SEX, PAT, MAT;
-    columns not named are absent."""
-    if str(path).endswith('.psam'):
-        df = pd.read_csv(path, sep=r'\s+', dtype=str, keep_default_na=False)
-        df.columns = [c.lstrip('#') for c in df.columns]
-        if 'IID' not in df.columns:
-            raise S.SchemaError('%s: no IID column' % path)
-        iid = df['IID'].to_numpy().astype(str)
-        sex = pd.to_numeric(df['SEX'], errors='coerce').to_numpy() if 'SEX' in df.columns \
-            else np.zeros(len(df))
-        fa = df['PAT'].to_numpy().astype(str) if 'PAT' in df.columns else np.full(len(df), '0')
-        mo = df['MAT'].to_numpy().astype(str) if 'MAT' in df.columns else np.full(len(df), '0')
-    else:
-        df = pd.read_csv(path, sep=r'\s+', header=None, dtype=str, keep_default_na=False)
-        if df.shape[1] < 5:
-            raise S.SchemaError('%s: a .fam has six columns' % path)
-        iid = df[1].to_numpy().astype(str)
-        sex = pd.to_numeric(df[4], errors='coerce').to_numpy()
-        fa, mo = df[2].to_numpy().astype(str), df[3].to_numpy().astype(str)
-    sex = np.nan_to_num(np.asarray(sex, dtype=np.float64), nan=0.0)
-    fa = np.where(np.isin(fa, ('0', 'NA', '.')), '', fa)
-    mo = np.where(np.isin(mo, ('0', 'NA', '.')), '', mo)
-    return iid, S.sex_from_plink(sex), fa, mo
+    sc, ec = C.interpolate_cm(chrom, start, stop, map)
+    unphased = np.full(n, -1, dtype=np.int64)
+    return C.segment_table(
+        df['ID1'], unphased, df['ID2'], unphased, chrom, start, stop,
+        ty.to_numpy(dtype=np.int64), sc, ec)
 
 
 def _inclusion_rule(degree, log):
@@ -357,36 +291,7 @@ def read(prefix, *, fam=None, map=None, degree=None, log=None):
     for t in (pair_summary, segments):
         if t is not None:
             ids |= set(t['id1'].tolist()) | set(t['id2'].tolist())
-    universe, links = None, None
-    if fam is not None:
-        iid, sex, fa, mo = read_fam(fam)
-        if len(set(iid.tolist())) != len(iid):
-            raise S.SchemaError('%s: IIDs are not unique (KING pairs are keyed by IID)' % fam)
-        universe = {'iid': iid}
-        known = set(iid.tolist())
-        extra_ids, extra_sex = [], []
-        child, parent, role = [], [], []
-        for i, f, m in zip(iid.tolist(), fa.tolist(), mo.tolist()):
-            for p, r, sx in ((f, 'father', S.SEX_MALE), (m, 'mother', S.SEX_FEMALE)):
-                if p:
-                    child.append(i), parent.append(p), role.append(r)
-                    if p not in known:
-                        known.add(p)
-                        extra_ids.append(p), extra_sex.append(sx)
-        missing = ids - set(iid.tolist())
-        if missing:
-            raise S.SchemaError('KING files name %d ids that are not in %s' % (len(missing), fam))
-        genotyped = np.r_[np.ones(len(iid), bool), np.zeros(len(extra_ids), bool)]
-        individuals = {'iid': np.r_[iid, np.array(extra_ids, dtype=str)],
-                       'sex': S.sex_int8_to_names(
-                           np.r_[sex, np.array(extra_sex, dtype=np.int8)]),
-                       'genotyped': genotyped}
-        if child:
-            links = {'child': np.array(child, dtype=str), 'parent': np.array(parent, dtype=str),
-                     'role': np.array(role, dtype=str)}
-    else:
-        order = np.array(sorted(ids), dtype=str)
-        individuals = {'iid': order, 'sex': np.full(len(order), 'unknown')}
+    individuals, universe, links = C.individuals_from(fam, ids)
 
     return S.PedInput(individuals=individuals, pair_summary=pair_summary, profiles=profiles,
                       universe=universe, segments=segments, known_links=links).validate()

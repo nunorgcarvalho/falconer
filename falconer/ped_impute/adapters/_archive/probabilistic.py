@@ -20,7 +20,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from .. import schema as S
+from ... import schema as S
 
 __all__ = ['with_p_male', 'with_p_ibd', 'with_link_weights', 'channels', 'hard_calls']
 

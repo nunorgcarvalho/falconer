@@ -121,33 +121,13 @@ def test_psgs_export_is_shifted_to_zero_one():
         assert not G.SegmentIndex(t).phased
 
 
-# ---- the library and the term ----------------------------------------------------------------
-
-def test_library_term_prefers_the_type_the_scores_say():
-    lib = MW.HapLibrary.load(3.0)
-    rho = 0.0
-    # both scores near 1: half-siblings; younger near 1 and older low: grandparent or aunt,
-    # oriented; both low: neither
-    assert lib.term(HS, 1.0, 1.0, rho) > 0.5 and lib.term(GP, 1.0, 1.0, rho) < -2
-    assert lib.term(GP, 1.0, 0.82, rho) > 0.5 and lib.term(HS, 1.0, 0.82, rho) < -2
-    # orientation: the same scores read from the grandparent's side prefer the reversed code
-    assert lib.term('u0v2a1', 0.82, 1.0, rho) > 0.5 and lib.term(GP, 0.82, 1.0, rho) < -2
-    # the mixture reference: a term never exceeds log of the number of types of the degree
-    assert lib.term(HS, 1.0, 1.0, rho) <= math.log(len(lib.by_degree[2])) + 1e-9
-    assert lib.term('u2v2a4', 0.9, 0.9, rho) == 0.0       # not in the library
-    # with switch errors at the highest rate the scores lose their power
-    hi = lib.rho[-1]
-    assert abs(lib.term(HS, 1.0, 1.0, hi)) < abs(lib.term(HS, 1.0, 1.0, rho))
-    # the density is interpolated between the grid's rates
-    mid = 0.5 * (lib.rho[1] + lib.rho[2])
-    a, b = lib.logpdf(HS, 0.97, 0.97, lib.rho[1]), lib.logpdf(HS, 0.97, 0.97, lib.rho[2])
-    assert min(a, b) - 1e-9 <= lib.logpdf(HS, 0.97, 0.97, mid) <= max(a, b) + 1e-9
-
+# ---- single-relative phase term (`hapseq`) ---------------------------------------------------
 
 def _hs_or_gp_case(hy):
     """Person 0 and a second-degree relative 1 sharing 10 chromosomes: 0's sharing on one
-    haplotype throughout; 1's on one haplotype (hy = 'one': half-sibling) or moving between two haplotypes along
-    the chromosomes (82/18) (hy = 'mix': 1 is an older relative, as a grandparent)."""
+    haplotype throughout; 1's on one haplotype (hy = 'one': half-sibling) or moving between
+    two haplotypes along the chromosomes (82/18) (hy = 'mix': 1 is an older relative, as a
+    grandparent)."""
     seg = []
     for c in range(1, 11):
         if hy == 'one':
@@ -156,30 +136,8 @@ def _hs_or_gp_case(hy):
             seg.append((0, 1, 0, 0, c, 0.0, 82.0))
             seg.append((0, 1, 0, 1, c, 82.0, 100.0))
     res, L2, b, mw = make_case([1, 0], [1990, NAN], [(0, 1, SECOND)], seg)
-    # every term computed ('hap' is not among the default terms)
     return res, L2, b, MW.Multiway(mw.index, mw.iids, MW.MultiwayParams(terms=MW.TERMS),
                                    min_cm=3.0)
-
-
-def test_term_separates_half_sibling_from_grandparent():
-    out = {}
-    for hy in ('one', 'mix'):
-        res, L2, b, mw = _hs_or_gp_case(hy)
-        assert mw.hap_library is not None
-        wide = Se.search_block(L2, res, b, delta=MW.DEFAULT_SEARCH_DELTA)
-        base = MW.rescore_block(L2, res, wide, None)
-        w = {'side': 0.0, 'overlap': 0.0, 'sibship': 0.0, 'hapseq': 0.0}
-        got = MW.rescore_block(L2, res, wide, mw.block(L2, b), weights=w)
-        assert all('hap' in h.multiway for h in got.hypotheses)
-        r = int(np.flatnonzero(((res.data.row1 == 0) & (res.data.row2 == 1)))[0])
-        k_hs, k_gp = res.codes.index(HS), res.codes.index('u2v0a1')
-        out[hy] = (base.pair_post[r][k_hs], got.pair_post[r][k_hs], got.pair_post[r][k_gp])
-        # the degree is the pairs' business
-        from falconer.ped_impute import types as T
-        d2 = [q for q, c in enumerate(res.codes) if T.get_type(c).degree == 2]
-        assert abs(base.pair_post[r][d2].sum() - got.pair_post[r][d2].sum()) < 1e-3
-    assert out['one'][1] > max(0.9, out['one'][0])           # both scores 1: half-sibling
-    assert out['mix'][1] < 0.05 and out['mix'][2] > out['mix'][0] - 0.05   # 0 younger: grandparent
 
 
 def test_unphased_segments_add_nothing():
@@ -191,14 +149,13 @@ def test_unphased_segments_add_nothing():
                                        'start_cm': np.zeros(10), 'end_cm': np.full(10, 100.0),
                                        'ibd_type': np.ones(10, int)}.items()})
     m2 = MW.Multiway(idx, mw.iids, MW.MultiwayParams(terms=MW.TERMS), min_cm=3.0)
-    assert m2.hap_library is None
     wide = Se.search_block(L2, res, b, delta=MW.DEFAULT_SEARCH_DELTA)
     got = MW.rescore_block(L2, res, wide, m2.block(L2, b))
-    assert all(h.multiway[t] == 0.0 for h in got.hypotheses for t in ('side', 'hap', 'hapseq'))
+    assert all(h.multiway[t] == 0.0 for h in got.hypotheses for t in ('side', 'hapseq'))
 
 
 def test_default_terms_use_one_single_relative_factor():
-    """The defaults hold the side term with hapseq (one likelihood), never hap with hapseq."""
+    """The defaults hold the side term with hapseq (one likelihood), without retired `hap`."""
     d = MW.MultiwayParams().terms
     assert d == MW.DEFAULT_TERMS and 'side' in d and 'hapseq' in d and 'hap' not in d
 

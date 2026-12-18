@@ -47,7 +47,7 @@ from . import schema as S
 from . import slots as Sl
 from . import types as T
 
-__all__ = ['Layer2', 'Block', 'build', 'BlockCutTree', 'BlockCutPiece', 'BlockCutEdge',
+__all__ = ['Layer2', 'Block', 'DSU', 'build', 'BlockCutTree', 'BlockCutPiece', 'BlockCutEdge',
            'BlockCutPlan', 'tarjan_block_cut', 'block_cut_decompose']
 
 PAR, CHI, FS, TW = 'u1v0a1', 'u0v1a1', 'u1v1a2', 'u0v0a1'
@@ -233,7 +233,9 @@ class Layer2:
 
 # ---- helpers --------------------------------------------------------------------------------
 
-class _DSU:
+class DSU:
+    """Disjoint-set union with path halving and min-root union."""
+
     def __init__(self, n):
         self.p = list(range(n))
 
@@ -252,6 +254,9 @@ class _DSU:
             else:
                 self.p[ra] = rb
         return ra != rb
+
+
+_DSU = DSU
 
 
 def _try(P, variants):

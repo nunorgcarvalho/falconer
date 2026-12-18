@@ -136,9 +136,10 @@ interference (Haldane); no genotyping error, no phasing, no linkage disequilibri
 KING training data; `segments` is fitted on exact segments, not on a real caller's.
 
 Public names: Library, load, available, theory_k, theory_mean, ersa_count, count_var_factor,
-fit_profile, pit, canonical, zero_logpdf, FORMAT, ZERO_EPS, ZERO_BG_CM, CALLER_PARAMS,
-CALLER_NODES.
+canonical, zero_logpdf, FORMAT, ZERO_EPS, ZERO_BG_CM, CALLER_PARAMS, CALLER_NODES.
+(Offline `fit_profile` and `pit` live in `falconer.ped_impute.eval.calibration`.)
 """
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -149,8 +150,8 @@ from scipy import special, stats
 
 from . import types as T
 
-__all__ = ['Library', 'load', 'available', 'theory_k', 'theory_mean', 'ersa_count',
-           'count_var_factor', 'fit_profile', 'pit', 'canonical', 'zero_logpdf', 'FORMAT',
+__all__ = ['Library', 'CountGammaModel', 'load', 'available', 'theory_k', 'theory_mean',
+           'ersa_count', 'count_var_factor', 'canonical', 'zero_logpdf', 'FORMAT',
            'DATA_DIR', 'ZERO_EPS', 'ZERO_BG_CM', 'CALLER_PARAMS', 'CALLER_NODES']
 
 FORMAT = 'falconer.ped_impute.library/1'
@@ -386,6 +387,121 @@ def _count_log_sf0(lam, extra):
 def _gamma_logpdf(x, a, scale):
     """Exact log PDF of Gamma(shape=a, scale=scale) at x > 0, a > 0."""
     return (a - 1.0) * np.log(x) - x / scale - special.gammaln(a) - a * math.log(scale)
+
+
+@dataclass(frozen=True)
+class CountGammaModel:
+    """Compound Poisson/Negative-Binomial count + Gamma excess-length model shared by
+    `library.Library`, `pairs.Background`, and `distant.realized_cells`:
+
+    - Count $N \\sim \\mathrm{Poisson}(\\lambda)$ when $\\varphi \\le 0$, else Negative Binomial
+      with mean $\\lambda$ and variance $\\lambda(1 + \\varphi)$ ($r = \\lambda / \\varphi$).
+    - Excess length $L - N t_{\\min} \\mid N = k \\ge 1 \\sim \\mathrm{Gamma}(\\kappa k, \\theta)$
+      in cM, reported in genome fractions $\\mathrm{ibd1} = L / G$.
+    """
+    lam: float
+    shape_mult: float
+    scale_cm: float
+    min_cm: float = 0.0
+    genome_cm: float = 3560.0
+    phi: float = 0.0
+
+    @classmethod
+    def from_extra(cls, lam, extra, shape_mult, scale_cm, *, min_cm=0.0, genome_cm=3560.0):
+        lam = float(lam)
+        phi = float(extra) / lam if (lam > 0.0 and extra > 0.0) else 0.0
+        return cls(lam=lam, shape_mult=float(shape_mult), scale_cm=float(scale_cm),
+                   min_cm=float(min_cm), genome_cm=float(genome_cm), phi=phi)
+
+    @property
+    def extra(self):
+        return self.lam * self.phi if self.phi > 1e-9 else 0.0
+
+    def _upper_k(self, pad=30):
+        return int(self.lam + 12.0 * math.sqrt(max(self.lam + self.extra, 0.0)) + pad)
+
+    def count_logpmf(self, k, gammaln_k1=None):
+        return _count_logpmf(k, self.lam, self.extra, gammaln_k1=gammaln_k1)
+
+    def log_p0(self):
+        return _count_logpmf0(self.lam, self.extra)
+
+    def log_sf0(self):
+        return _count_log_sf0(self.lam, self.extra)
+
+    def zt_count_logpmf(self, k, gammaln_k1=None):
+        """$\\log P(N = k \\mid N \\ge 1)$ for integer-valued $k \\ge 1$."""
+        lam = max(self.lam, 1e-9)
+        extra = lam * self.phi if self.phi >= 1e-6 else 0.0
+        return _count_logpmf(k, lam, extra, gammaln_k1=gammaln_k1) - _count_log_sf0(lam, extra)
+
+    def count_pmf(self, k):
+        return np.exp(self.count_logpmf(k))
+
+    def length_logpdf(self, k, ibd1, *, floor=-np.inf):
+        """Log density in ibd1 units of total length given $N = k \\ge 1$ segments."""
+        g = self.genome_cm
+        ex = g * ibd1 - k * self.min_cm
+        out = np.full(np.broadcast(k, ibd1).shape, floor, dtype=float)
+        ok = (k >= 1) & (ex > 0)
+        if np.any(ok):
+            kk = np.broadcast_to(k, out.shape)[ok]
+            out[ok] = _gamma_logpdf(ex[ok], self.shape_mult * kk, self.scale_cm) + math.log(g)
+        return out
+
+    def log_pass(self, cut, *, pad=40):
+        """$\\log P(\\mathrm{ibd1} \\ge \\text{cut} \\mid N \\ge 1)$."""
+        lam = max(self.lam, 1e-9)
+        hi = int(lam + 12.0 * math.sqrt(lam * (1.0 + max(self.phi, 0.0))) + pad)
+        k = np.arange(1, hi + 1, dtype=float)
+        lp = self.zt_count_logpmf(k)
+        ls = stats.gamma.logsf(np.maximum(self.genome_cm * cut - k * self.min_cm, 0.0),
+                               self.shape_mult * k, scale=self.scale_cm)
+        return max(float(special.logsumexp(lp + ls)), -700.0)
+
+    def sf_given_listed(self, y):
+        """$P(\\mathrm{ibd1} > y \\mid N \\ge 1)$."""
+        hi = self._upper_k(30)
+        k = np.arange(1, hi + 1, dtype=float)
+        sf = stats.gamma.sf(np.maximum(self.genome_cm * y - k * self.min_cm, 0.0),
+                            self.shape_mult * k, scale=self.scale_cm)
+        p_pos = float(np.exp(self.log_sf0()))
+        num = float((self.count_pmf(k) * sf).sum())
+        return min(max(num / max(p_pos, 1e-300), 0.0), 1.0)
+
+    def joint_logpdf_zt(self, nn, ibd1, has_n, has_l, *, max_k=40, cut=0.0):
+        """Zero-truncated log density $\\log P(N = n, \\mathrm{ibd1} \\mid N \\ge 1)$ with
+        marginalization of absent count or length and optional left-truncation at `cut`."""
+        out = np.zeros(nn.size)
+        both = has_n & has_l
+        if both.any():
+            k = np.maximum(np.rint(nn[both]), 1.0)
+            out[both] = (self.zt_count_logpmf(k)
+                         + self.length_logpdf(k, ibd1[both], floor=-50.0))
+        only_l = has_l & ~has_n
+        if only_l.any():
+            ks = np.arange(1, max_k, dtype=float)
+            lp = self.zt_count_logpmf(ks)
+            lg = self.length_logpdf(ks[None, :], ibd1[only_l][:, None], floor=-np.inf)
+            out[only_l] = special.logsumexp(lp[None, :] + lg, axis=1)
+        only_n = has_n & ~has_l
+        if only_n.any():
+            k = np.maximum(np.rint(nn[only_n]), 1.0)
+            out[only_n] = self.zt_count_logpmf(k)
+        if cut > 0:
+            out -= self.log_pass(cut)
+        return out
+
+    def realized_cdf_cells(self, edges):
+        """$(p_0, \\text{mass})$: probability of $N = 0$ and probability mass of realized ibd1
+        in each cell `[edges[i], edges[i + 1])`."""
+        hi = self._upper_k(30)
+        ns = np.arange(0, hi + 1, dtype=float)
+        pn = self.count_pmf(ns)
+        cdf = stats.gamma.cdf(np.maximum(edges[None, :] * self.genome_cm
+                                         - ns[1:, None] * self.min_cm, 0.0),
+                              self.shape_mult * ns[1:, None], scale=self.scale_cm)
+        return float(pn[0]), (pn[1:, None] * np.diff(cdf, axis=1)).sum(axis=0)
 
 
 def zero_logpdf(x, sd, eps=0.0, mean=None):
@@ -732,16 +848,12 @@ class Library:
             y = 4.0 * (x - 0.5 * max(ibd2, 0.0))
         else:
             y = x
-        g, t = self.genome_cm, cm['min_cm']
         num = den = 0.0
         for c in self._components(cm, nu):
-            dist = self._comp_dist(c, nu)
-            hi = int(c['mean'] + 12 * math.sqrt(c['mean'] + self._comp_extra_var(c, nu)) + 30)
-            k = np.arange(1, hi + 1, dtype=float)
-            sf = stats.gamma.sf(np.maximum(g * y - k * t, 0.0), c['shape_mult'] * k,
-                                scale=c['scale_cm'])
-            num += c['weight'] * float((dist.pmf(k) * sf).sum())
-            den += c['weight'] * float(dist.sf(0.0))
+            m = self._comp_model(cm, c, nu)
+            p_pos = math.exp(m.log_sf0())
+            num += c['weight'] * p_pos * m.sf_given_listed(y)
+            den += c['weight'] * p_pos
         return min(max(num / max(den, 1e-300), 0.0), 1.0)
 
     def _linear_moments(self, code, stat, nuisance):
@@ -802,16 +914,15 @@ class Library:
         n = np.asarray(n, dtype=float)
         return sum(c['weight'] * self._comp_dist(c, nu).cdf(n) for c in self._components(cm, nu))
 
+    def _comp_model(self, cm, c, nu):
+        return CountGammaModel.from_extra(
+            c['mean'], self._comp_extra_var(c, nu), c['shape_mult'], c['scale_cm'],
+            min_cm=cm['min_cm'], genome_cm=self.genome_cm)
+
     def _comp_length_logpdf(self, cm, c, n, ibd1):
         """log density, in ibd1 units, of the total length given n >= 1 segments."""
-        g = self.genome_cm
-        ex = g * ibd1 - n * cm['min_cm']
-        out = np.full(np.shape(n), -np.inf)
-        ok = (n >= 1) & (ex > 0)
-        if ok.any():
-            out[ok] = (_gamma_logpdf(ex[ok], c['shape_mult'] * n[ok], c['scale_cm'])
-                       + math.log(g))
-        return out
+        return CountGammaModel(c['mean'], c['shape_mult'], c['scale_cm'],
+                               cm['min_cm'], self.genome_cm).length_logpdf(n, ibd1)
 
     def loglik(self, data, codes=None, nuisance=None):
         """Log likelihood of each pair under each type.
@@ -1016,270 +1127,9 @@ class Library:
             acc = acc + z[None, :]
         return self.members(code), acc.T
 
-    # -- probability integral transforms ------------------------------------------------------
 
-    def pit(self, data, code, *, rng=None, nuisance=None, floor=False):
-        """Probability integral transforms of pairs of one true type (all statistics present),
-        by the Rosenblatt transform: each statistic's CDF given the ones before it in the
-        normal block (randomized for counts), the count model's count (conditional on being
-        listed) and length given the count (the mixture over components weighted by
-        $P(m \\mid n)$).  Under the model each column is uniform.  Statistics the type
-        predicts to be zero and statistics whose simulated spread is below the SD floor are
-        skipped.  The SD floors (a real-data safeguard) are left out unless `floor`.
-        Returns {stat: (n,) array}."""
-        rng = np.random.default_rng(0) if rng is None else rng
-        e, nu = self._entry(code), self._nuis(nuisance)
-        out = {}
-        cm = e.get('count_model')
-        if cm:
-            nn = np.rint(np.asarray(data[cm['stat']], dtype=float))
-            ll = np.asarray(data[cm['length']], dtype=float)
-            f0 = self._count_cdf(cm, 0.0, nu)
-            lo = (self._count_cdf(cm, nn - 1, nu) - f0) / (1 - f0)
-            hi = (self._count_cdf(cm, nn, nu) - f0) / (1 - f0)
-            out[cm['stat']] = lo + rng.random(nn.size) * (hi - lo)
-            comps = self._components(cm, nu)
-            lw = np.array([math.log(c['weight']) + self._comp_dist(c, nu).logpmf(nn)
-                           for c in comps])
-            post = np.exp(lw - special.logsumexp(lw, axis=0))
-            ex = self.genome_cm * ll - nn * cm['min_cm']
-            cdf = np.array([stats.gamma.cdf(ex, c['shape_mult'] * np.maximum(nn, 1),
-                                            scale=c['scale_cm']) for c in comps])
-            out[cm['length']] = (post * cdf).sum(axis=0)
-        st, mu, cov = self._gauss(e, nu, floor=floor)
-        skip = set(e.get('degenerate', ()))
-        keep = [q for q, s in enumerate(st) if s not in skip]   # condition on spread stats only
-        st, mu, cov = tuple(st[q] for q in keep), mu[keep], cov[np.ix_(keep, keep)]
-        for q, s in enumerate(st):
-            x = np.asarray(data[s], dtype=float)
-            prev = list(range(q))
-            if prev:
-                s12 = cov[q, prev]
-                s22 = cov[np.ix_(prev, prev)]
-                w = np.linalg.solve(s22, s12)
-                xp = np.column_stack([np.asarray(data[st[p]], dtype=float) for p in prev])
-                m = mu[q] + (xp - mu[prev]) @ w
-                sd = math.sqrt(max(cov[q, q] - s12 @ w, 1e-300))
-            else:
-                m, sd = np.full(x.size, mu[q]), math.sqrt(cov[q, q])
-            if s in skip:
-                continue
-            if s in COUNT_STATS:
-                lo = stats.norm.cdf(x - 0.5, m, sd)
-                hi = stats.norm.cdf(x + 0.5, m, sd)
-                out[s] = lo + rng.random(x.size) * (hi - lo)
-            else:
-                out[s] = stats.norm.cdf(x, m, sd)
-        return out
-
-
-# ---- fitting (used by the generator) --------------------------------------------------------
-
-def _weighted_cov(x, mean, w):
-    d = x - mean
-    return (d * w[:, None]).T @ d / w.sum()
-
-
-def fit_profile(name, data, codes, *, members, provenance, profile, nuisance, sd_floor,
-                min_cm=0.0, realized=None, listed=None, unrelated=None):
-    """Fit a library from simulated pairs (the generator's step; no popstatgensim needed).
-
-    Parameters
-    ----------
-    name : 'segments', 'king_seg' or 'king_kin'
-    data : dict {stat: (n,) array} of training pairs (zeros where a pair has no segments)
-    codes : (n,) canonical code of each pair's true type (members of degree classes too)
-    members : dict {library code: [member codes]}; explicit types map to themselves, a
-        degree class to its equally weighted members
-    provenance, profile, nuisance, sd_floor : stored as given (nuisance values that are
-        fitted here are filled in)
-    min_cm : segment threshold (segments)
-    realized : dict {stat: (n,) array} of realized relatedness (king_kin: 'kinship' and
-        'ibd0' from exact segments)
-    listed : (n,) bool, whether the tool listed each pair (default all)
-    unrelated : dict {stat: array} of unrelated pairs (king_kin: fits the bias and the
-        IBS0 scale, and the 'UN' type)
-
-    Returns the library as a dict (the JSON content), without checks.
-    """
-    codes = np.asarray(codes)
-    stats_all = PROFILE_STATS[name]
-    n = codes.size
-    listed = np.ones(n, dtype=bool) if listed is None else np.asarray(listed, dtype=bool)
-    X = {s: np.asarray(data[s], dtype=float) for s in stats_all}
-    nuisance = dict(nuisance)
-    if name == 'king_kin':
-        un = {s: np.asarray(unrelated[s], dtype=float) for s in ('kinship', 'ibs0')}
-        nuisance['kinship_bias'] = float(np.mean(un['kinship']))
-        nuisance['ibs0_scale'] = float(np.mean(un['ibs0']))
-    out_types = {}
-    genome_cm = float(provenance['genome_cm'])
-    for lib_code, mem in members.items():
-        mem = list(mem)
-        sel = np.isin(codes, mem)
-        if not sel.any():
-            continue
-        # equal weight per member type
-        w = np.zeros(n)
-        for m in mem:
-            k = (codes == m)
-            if k.any():
-                w[k] = 1.0 / k.sum()
-        w = w[sel]
-        lis = listed[sel]
-        t = T.get_type(lib_code)
-        k = theory_k(lib_code)
-        e = {'code': lib_code, 'label': t.label, 'degree': t.degree, 'k': list(k),
-             'members': mem if mem != [lib_code] else None,
-             'n_fit': int(sel.sum()), 'n_listed': int(lis.sum()),
-             'p_listed': float((np.sum(w * lis) + 0.5 / sel.sum()) / (w.sum() + 1.0 / sel.sum()))}
-        ws = w[lis]
-        xs = {s: X[s][sel][lis] for s in stats_all}
-        zero = []
-        if name in ('segments', 'king_seg') and k[2] == 0:
-            zero.append('ibd2')
-        if name == 'king_kin' and k[0] == 0:
-            zero.append('ibs0')
-        e['sim'] = {'mean': {s: float(np.average(xs[s], weights=ws)) for s in stats_all},
-                    'sd': {s: float(math.sqrt(np.average((xs[s] - np.average(xs[s], weights=ws)) ** 2,
-                                                         weights=ws))) for s in stats_all}}
-        theory = {}
-        for s in stats_all:
-            theory[s] = theory_mean(lib_code, s, kinship_bias=nuisance.get('kinship_bias', 0.0),
-                                    ibs0_scale=nuisance.get('ibs0_scale'))
-        if 'n_seg_merged' in stats_all:
-            if t.explicit:
-                theory['n_seg_merged'] = ersa_count(lib_code, genome_cm, provenance['n_chrom'], min_cm)
-            else:
-                v = [ersa_count(m, genome_cm, provenance['n_chrom'], min_cm) for m in mem]
-                theory['n_seg_merged'] = float(np.mean(v))
-        e['theory'] = theory
-        gstats = [s for s in stats_all if s not in zero]
-        if name == 'segments' and not t.explicit:
-            # degree class: an equal mixture over member types of a Poisson / negative
-            # binomial count and a gamma excess length
-            comps = []
-            for m in mem:
-                km = codes[sel] == m
-                if not km.any():
-                    continue
-                nall = X['n_seg_merged'][sel][km]
-                lam, var = float(nall.mean()), float(nall.var())
-                lk = km[lis]
-                nn, ll = xs['n_seg_merged'][lk], xs['ibd1'][lk] * genome_cm
-                pos = nn >= 1
-                ex = ll[pos] - nn[pos] * min_cm
-                kt = float(ex.sum() / nn[pos].sum())                     # kappa * theta
-                kt2 = float(np.mean((ex - kt * nn[pos]) ** 2 / nn[pos]))   # kappa * theta^2
-                theta = kt2 / kt
-                comps.append({'member': m, 'weight': None, 'mean': lam,
-                              'family': 'poisson' if var <= lam else 'negbin',
-                              'size': None if var <= lam else lam ** 2 / (var - lam),
-                              'shape_mult': kt / theta, 'scale_cm': theta, 'n_fit': int(km.sum())})
-            for c in comps:
-                c['weight'] = 1.0 / len(comps)
-            cm = {'stat': 'n_seg_merged', 'length': 'ibd1', 'min_cm': float(min_cm),
-                  'components': comps}
-            e['count_model'] = cm
-            e['gauss'] = None
-            e['zero'] = zero
-            e['degenerate'] = []
-            out_types[lib_code] = e
-            continue
-        mean = []
-        source = []
-        for s in gstats:
-            if name == 'segments' and s in ('ibd1', 'ibd2'):
-                mean.append(theory[s])
-                source.append('theory')
-            elif name == 'king_kin':
-                mean.append(theory[s])
-                source.append('theory')
-            else:
-                mean.append(e['sim']['mean'][s])
-                source.append('fit')
-        mean = np.array(mean)
-        xm = np.column_stack([xs[s] for s in gstats])
-        g = {'stats': gstats, 'mean': mean.tolist(), 'mean_source': source}
-        if name == 'king_kin':
-            rk = np.asarray(realized['kinship'], dtype=float)[sel][lis]
-            r0 = np.asarray(realized['ibd0'], dtype=float)[sel][lis]
-            rz = {'kinship': rk, 'ibs0': nuisance['ibs0_scale'] * r0}
-            rm = np.column_stack([rz[s] for s in gstats])
-            c_real = _weighted_cov(rm, np.average(rm, axis=0, weights=ws), ws)
-            # the total spread around the theory mean, split into the realized part and the
-            # estimation noise (everything else, kept positive semidefinite)
-            c_tot = _weighted_cov(xm, mean, ws)
-            c_noise = c_tot - c_real
-            ev, evec = np.linalg.eigh(c_noise)
-            c_noise = (evec * np.maximum(ev, 0.0)) @ evec.T
-            g['cov_realized'] = c_real.tolist()
-            g['cov_noise'] = c_noise.tolist()
-        else:
-            g['cov'] = _weighted_cov(xm, mean, ws).tolist()
-        e['gauss'] = g
-        e['zero'] = zero
-        # spread below the real-data floor: the floor governs, no PIT is taken
-        e['degenerate'] = [s for s in gstats if e['sim']['sd'][s] < sd_floor.get(s, 1e-6)]
-        e['count_model'] = None
-        out_types[lib_code] = e
-    if name == 'king_kin' and unrelated is not None:
-        xm = np.column_stack([un['kinship'], un['ibs0']])
-        mean = np.array([nuisance['kinship_bias'], nuisance['ibs0_scale']])
-        c_noise = np.cov(xm.T)
-        out_types['UN'] = {
-            'code': 'UN', 'label': 'UN', 'degree': None, 'k': [1.0, 0.0, 0.0], 'members': None,
-            'n_fit': int(xm.shape[0]), 'n_listed': int(xm.shape[0]), 'p_listed': 1.0,
-            'sim': {'mean': {'kinship': float(xm[:, 0].mean()), 'ibs0': float(xm[:, 1].mean())},
-                    'sd': {'kinship': float(xm[:, 0].std()), 'ibs0': float(xm[:, 1].std())}},
-            'theory': {'kinship': nuisance['kinship_bias'], 'ibs0': nuisance['ibs0_scale']},
-            'gauss': {'stats': ['kinship', 'ibs0'], 'mean': mean.tolist(),
-                      'mean_source': ['theory', 'theory'],
-                      'cov_realized': [[0.0, 0.0], [0.0, 0.0]], 'cov_noise': c_noise.tolist()},
-            'zero': [], 'degenerate': [], 'count_model': None}
-    # twins and duplicates cannot be simulated by meiosis: theory means, spread from the floors
-    tw = {'segments': {'ibd1': 0.0, 'ibd2': 1.0, 'n_seg_merged': float(provenance['n_chrom'])},
-          'king_seg': {'ibd1': 0.0, 'ibd2': 1.0},
-          'king_kin': {'kinship': 0.5}}[name]
-    out_types['u0v0a1'] = {
-        'code': 'u0v0a1', 'label': 'TW', 'degree': 0, 'k': [0.0, 0.0, 1.0], 'members': None,
-        'n_fit': 0, 'n_listed': 0, 'p_listed': 1.0, 'sim': None, 'source': 'theory only',
-        'theory': dict(tw, **({'ibs0': 0.0} if name == 'king_kin' else {})),
-        'gauss': ({'stats': list(tw), 'mean': list(tw.values()),
-                   'mean_source': ['theory'] * len(tw)} |
-                  ({'cov_realized': [[0.0]], 'cov_noise': [[0.0]]} if name == 'king_kin'
-                   else {'cov': np.zeros((len(tw), len(tw))).tolist()})),
-        'zero': ['ibs0'] if name == 'king_kin' else [], 'degenerate': list(tw),
-        'count_model': None}
-    return {'format': FORMAT, 'name': name, 'profile': dict(profile), 'stats': list(stats_all),
-            'nuisance': nuisance, 'sd_floor': dict(sd_floor), 'provenance': dict(provenance),
-            'types': out_types}
-
-
-def pit(lib, data, codes, *, rng=None, nuisance=None, balance=True):
-    """PITs of held-out pairs: {library code: {stat: array}} for each type in the library
-    that has listed pairs, using `Library.pit` (pairs of degree-class members are scored under
-    their class).  `codes` are the pairs' canonical codes; pairs whose type the library lacks
-    are ignored.  `data` must hold only listed pairs; `nuisance` overrides nuisance values
-    (sample-level ones such as KING's bias and IBS0 scale, estimated in the held-out sample).
-    A degree class is an equal mixture of its members, so with `balance` its held-out pairs
-    are subsampled to equal numbers per member before the transform."""
-    rng = np.random.default_rng(1) if rng is None else rng
-    codes = np.asarray(codes)
-    out = {}
-    for c in lib.codes:
-        e = lib.entry(c)
-        mem = e.get('members') or [c]
-        sel = np.isin(codes, mem)
-        if not sel.any():
-            continue
-        if balance and len(mem) > 1:
-            groups = [np.flatnonzero(codes == m) for m in mem]
-            groups = [g for g in groups if g.size]
-            k = min(g.size for g in groups)
-            sel = np.zeros(codes.size, dtype=bool)
-            for g in groups:
-                sel[rng.choice(g, size=k, replace=False)] = True
-        out[c] = lib.pit({s: np.asarray(v)[sel] for s, v in data.items()}, c, rng=rng,
-                         nuisance=nuisance)
-    return out
+def __getattr__(name):
+    if name in ('fit_profile', 'pit'):
+        from .eval import calibration
+        return getattr(calibration, name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

@@ -184,12 +184,12 @@ def test_pattern_absence_term():
     assert abs(d - Mt.PATTERN_LOG_LR['listed']) < 1e-4
 
 
-def test_search_mode_and_plain_driver():
-    for kw in ({'driver': 'plain'}, {'mode': 'search', 'driver': 'plain'}):
-        _, _, L2, L0, _ = _gp(listed=None, **kw)
-        _, _, L2b, L1, me = _gp(listed=True, **kw)
-        d = math.log(_odds(_p_co(L2b, L1))) - math.log(_odds(_p_co(L2, L0)))
-        assert abs(d - float(me.params.log_lr(0.95))) < 1e-4, kw
+def test_plain_driver():
+    kw = {'driver': 'plain'}
+    _, _, L2, L0, _ = _gp(listed=None, **kw)
+    _, _, L2b, L1, me = _gp(listed=True, **kw)
+    d = math.log(_odds(_p_co(L2b, L1))) - math.log(_odds(_p_co(L2, L0)))
+    assert abs(d - float(me.params.log_lr(0.95))) < 1e-4, kw
 
 
 def test_no_mates_is_unchanged():

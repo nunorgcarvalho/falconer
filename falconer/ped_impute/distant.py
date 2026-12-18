@@ -210,13 +210,6 @@ def degree_weights(d, family=None):
     return list(zip(mem, (n / n.sum()).tolist())), float(n.sum())
 
 
-def _count_pmf(lam, phi, n):
-    if phi < 1e-9:
-        return stats.poisson.pmf(n, lam)
-    r = lam / phi
-    return stats.nbinom.pmf(n, r, r / (r + lam))
-
-
 def realized_cells(d, chrom_cm, edges, family=None):
     """(p0, mass): the probability that a degree-d relative shares nothing ($N = 0$), and the
     probability of its realized IBD1 proportion in each cell [edges[i], edges[i + 1]), for the
@@ -232,14 +225,9 @@ def realized_cells(d, chrom_cm, edges, family=None):
         if key in seen:                       # members with the same model (same m and a)
             q0, qm = seen[key]
         else:
-            lam, phi = sh['lam'], sh['phi']
-            hi = int(lam + 12.0 * math.sqrt(lam * (1.0 + phi)) + 30)
-            ns = np.arange(0, hi + 1)
-            pn = _count_pmf(lam, phi, ns)
-            cdf = stats.gamma.cdf(edges[None, :] * g, sh['shape'] * ns[1:, None],
-                                  scale=sh['scale_cm'])
-            qm = (pn[1:, None] * np.diff(cdf, axis=1)).sum(axis=0)
-            q0 = float(pn[0])
+            q0, qm = Lb.CountGammaModel(
+                sh['lam'], sh['shape'], sh['scale_cm'], min_cm=0.0, genome_cm=g,
+                phi=sh['phi']).realized_cdf_cells(edges)
             seen[key] = (q0, qm)
         p0 += w * q0
         mass += w * qm

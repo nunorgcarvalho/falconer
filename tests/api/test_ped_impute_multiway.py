@@ -302,17 +302,27 @@ def test_no_evidence_reproduces_the_search():
 
 
 def test_side_model_counts_concordant_chromosomes():
-    # two relatives on one haplotype of 5 chromosomes: log 2 per chromosome beyond the first
-    # relative's, minus the segment-error cost
+    # two relatives on one haplotype of a chromosome: log 2 minus the segment-error cost
     e = 0.01
-    pos = np.array([10.0, 50.0])
-    one = MW.side_loglik(pos[:1], np.array([0]), e, 0.0)
-    both = MW.side_loglik(pos, np.array([0, 0]), e, 0.0)
-    assert abs((both - 2 * one) - math.log(2 * ((1 - e) ** 2 + e ** 2) / 1.0)) < 1e-12
+    st1, en1 = np.array([10.0]), np.array([10.0])
+    st2, en2 = np.array([10.0, 50.0]), np.array([10.0, 50.0])
+    st_far, en_far = np.array([10.0, 400.0]), np.array([10.0, 400.0])
+    same2 = np.array([True, False])
+    one = float(MW._forward(st1, en1, np.array([[0]]), np.array([True]), e, 0.0, 0.0, 0.01, 0.0)[0])
+    both = float(MW._forward(st2, en2, np.array([[0, 0]]), same2, e, 0.0, 0.0, 0.01, 0.0)[0])
+    assert abs((both - 2 * one) - math.log(2 * ((1 - e) ** 2 + e ** 2))) < 1e-12
     # with switch errors the information decays with distance
-    near = MW.side_loglik(pos, np.array([0, 0]), e, 0.01) - 2 * one
-    far = MW.side_loglik(np.array([10.0, 400.0]), np.array([0, 0]), e, 0.01) - 2 * one
+    near = float(MW._forward(st2, en2, np.array([[0, 0]]), same2, e, 0.01, 0.01, 0.02, 0.0)[0]) - 2 * one
+    far = float(MW._forward(st_far, en_far, np.array([[0, 0]]), same2, e, 0.01, 0.01, 0.02, 0.0)[0]) - 2 * one
     assert 0 < far < near < math.log(2)
+    # retired 'search' mode raises ValueError; sided_code checks
+    assert MW.sided_code('u1v1a1') and MW.sided_code('u2v0a1') and not MW.sided_code('u0v2a1')
+    res, L2, b, mw = _two_relatives(0)
+    try:
+        MW.infer_pedigrees(L2, res, mw, blocks=[b], mode='search')
+        raise AssertionError('expected ValueError')
+    except ValueError:
+        pass
 
 
 if __name__ == '__main__':

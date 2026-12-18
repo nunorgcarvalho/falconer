@@ -16,7 +16,7 @@ import os
 
 import numpy as np
 
-from . import types as T
+from .. import types as T
 
 __all__ = ['fig_reliability', 'fig_confusion', 'fig_counts', 'fig_splits', 'fig_ages',
            'fig_landscape', 'fig_population', 'fig_pairs', 'fig_em', 'save_all',

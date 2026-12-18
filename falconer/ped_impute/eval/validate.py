@@ -29,8 +29,8 @@ within_degree, TYPE_GROUPS.
 """
 import numpy as np
 
-from . import pairs as Pa
-from . import types as T
+from .. import pairs as Pa
+from .. import types as T
 
 __all__ = ['evaluate', 'metrics', 'reliability_by_class', 'confusion', 'metrics_table',
            'degree_table', 'truth_classes', 'align_truth', 'scored_truth', 'oracle_ages',
@@ -130,7 +130,7 @@ def oracle_ages(res, truth, d_max):
     pair types are known, so a gap from the realized values that remains here is the
     simulator's, not the inference's."""
     from dataclasses import replace
-    from . import ages as A, learn as Le
+    from .. import ages as A, learn as Le
     tc = truth_classes(align_truth(res, truth), d_max)
     col = {c: q for q, c in enumerate(res.codes)}
     gamma = np.zeros((tc.size, len(res.codes)))

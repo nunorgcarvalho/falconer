@@ -25,8 +25,8 @@ import gzip
 import numpy as np
 import pandas as pd
 
-from .. import schema as S
-from . import _common as C
+from ... import schema as S
+from .. import _common as C
 
 __all__ = ['read', 'read_kinship', 'KINSHIP_COLUMNS', 'PROFILE']
 

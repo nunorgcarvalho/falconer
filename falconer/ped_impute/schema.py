@@ -705,10 +705,10 @@ def _parse_series(col, s, name):
     return s.to_numpy(dtype=str)
 
 
-def read_table(name, path, *, extra='keep', strict_ids=False):
+def read_table(name, path, *, extra='keep', strict_ids=False, validate=True):
     """Read a tab-separated file written by `write_table` (or by hand: same header, 'NA' or an
-    empty field for a missing number) and validate it.  Columns not in the spec are read as
-    strings."""
+    empty field for a missing number) and validate it (unless `validate=False`).  Columns not
+    in the spec are read as strings."""
     spec = _spec(name)
     try:
         df = pd.read_csv(path, sep='\t', dtype=str, keep_default_na=False, na_filter=False,
@@ -724,7 +724,7 @@ def read_table(name, path, *, extra='keep', strict_ids=False):
     for h in df.columns:
         s = df[h]
         t[h] = _parse_series(spec.column(h), s, name) if h in spec_names else s.to_numpy(dtype=str)
-    return validate_table(name, t, extra=extra, strict_ids=strict_ids)
+    return validate_table(name, t, extra=extra, strict_ids=strict_ids) if validate else t
 
 
 # ---- evidence profile and the input bundle -----------------------------------------------

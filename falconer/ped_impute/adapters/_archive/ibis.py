@@ -35,8 +35,8 @@ import gzip
 import numpy as np
 import pandas as pd
 
-from .. import schema as S
-from . import _common as C
+from ... import schema as S
+from .. import _common as C
 
 __all__ = ['read', 'read_seg', 'read_coef', 'SEG_COLUMNS', 'COEF_COLUMNS', 'PROFILE_SEGMENTS',
            'PROFILE_COEF']

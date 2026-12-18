@@ -22,9 +22,6 @@ from .. import schema as S
 
 __all__ = ['read_segments', 'shift_haplotypes']
 
-_NA = ('NA', 'NaN', 'nan', '')
-
-
 def shift_haplotypes(table):
     """A copy of a `segments` table whose `hap1` and `hap2` are shifted from the 1/2 numbering to
     the 0/1 one (-1 stays -1, an unphased row).  Raises `SchemaError` when a value is not in
@@ -44,23 +41,5 @@ def shift_haplotypes(table):
 def read_segments(path, *, validate=True):
     """Read a popstatgensim `ibd.segments` file (module notes) as a `segments` table (dict of
     arrays), haplotypes shifted to 0/1."""
-    with S._open(path, 'r') as f:
-        lines = f.read().split('\n')
-    if lines and lines[-1] == '':
-        lines.pop()
-    if not lines:
-        raise S.SchemaError('segments: empty file %s' % path)
-    head = lines[0].split('\t')
-    rows = [ln.split('\t') for ln in lines[1:]]
-    for r in rows:
-        if len(r) != len(head):
-            raise S.SchemaError('segments: a row has %d fields, the header %d'
-                                % (len(r), len(head)))
-    spec = S._spec('segments')
-    t = {}
-    for j, h in enumerate(head):
-        vals = [r[j] for r in rows]
-        t[h] = S._parse(spec.column(h), vals, 'segments') if h in spec.names \
-            else np.array(vals, dtype=str)
-    t = shift_haplotypes(t)
+    t = shift_haplotypes(S.read_table('segments', path, validate=False))
     return S.validate_table('segments', t) if validate else t

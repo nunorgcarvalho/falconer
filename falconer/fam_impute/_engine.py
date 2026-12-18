@@ -286,20 +286,27 @@ def _assemble_pcov(items, offsets, aux, aux_rel, n_extra, n_unc, R_s, R_f, R_d, 
 def _maf_sites(src, sites, min_maf, freq, freq_rows, nt, say):
     """The `sites` whose minor allele frequency is at least `min_maf`: from `freq` (one entry
     per SNP of geno) when given, else in-sample over `freq_rows`.  Sites with no usable
-    frequency are dropped."""
+    frequency are dropped.  Returns `(sites_kept, pop_mean)` where `pop_mean` is the already-
+    computed `MeanModel('pop', ...)` on `sites_kept` when `freq is None` (reused by
+    `make_mean_model` to avoid scanning packed genotypes twice), else None."""
     from ._freq import MeanModel
     if not (0.0 <= min_maf < 0.5):
         raise ValueError('min_maf must be in [0, 0.5), got %r' % (min_maf,))
     if freq is not None:
-        f = MeanModel.given(freq, sites, src.m).freq
+        mm = MeanModel.given(freq, sites, src.m)
+        f = mm.freq
     else:
-        f = MeanModel.pop(src, sites, freq_rows, nt).freq
+        mm = MeanModel.pop(src, sites, freq_rows, nt)
+        f = mm.freq
     with np.errstate(invalid='ignore'):
         keep = np.isfinite(f) & (np.minimum(f, 1.0 - f) >= min_maf)
     say('min_maf %g: %d of %d sites kept' % (min_maf, int(keep.sum()), int(sites.size)))
     if not keep.any():
         raise ValueError('min_maf=%g leaves no site' % min_maf)
-    return np.ascontiguousarray(sites[keep])
+    kept = np.ascontiguousarray(sites[keep])
+    pop_mm = (MeanModel('pop', f[keep], None if mm.n_obs is None else mm.n_obs[keep])
+              if freq is None else None)
+    return kept, pop_mm
 
 
 def _block_accuracy(fam, pp, target, isblk, null_t, pcov, theta, theta_perp, tau2):
@@ -718,8 +725,9 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
              else np.ascontiguousarray(np.asarray(sites, dtype=np.int64).reshape(-1)))
     if sites.size and (sites.min() < 0 or sites.max() >= m_all):
         raise ValueError('sites out of range [0, %d)' % m_all)
+    maf_pop = None
     if min_maf is not None:
-        sites = _maf_sites(src, sites, float(min_maf), freq, freq_rows, nt, say)
+        sites, maf_pop = _maf_sites(src, sites, float(min_maf), freq, freq_rows, nt, say)
     m = int(sites.size)
     if dtype not in ('float32', 'uint16'):
         raise ValueError("dtype must be 'float32' or 'uint16'")
@@ -743,8 +751,11 @@ def impute(geno, fam, method='best', *, targets=None, freq=None, mean=None, freq
             'pcs' in m.requires for m in (casc.methods if isinstance(casc, Cascade) else [casc])
     ) and not (isinstance(casc, Cascade) and casc.pcs_on_request and pcs is None):
         mean = 'pc'
-    mu = make_mean_model(mean, freq, src, sites, freq_rows, nt, fam=fam, pcs=pcs,
-                         options=mean_options, log=say)
+    if maf_pop is not None and freq is None and (mean is None or mean == 'pop'):
+        mu = maf_pop
+    else:
+        mu = make_mean_model(mean, freq, src, sites, freq_rows, nt, fam=fam, pcs=pcs,
+                             options=mean_options, log=say)
     if src.bim is not None:
         if chrom is None and 'CHR' in src.bim:
             chrom = src.bim['CHR'].to_numpy()

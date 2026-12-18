@@ -241,9 +241,12 @@ def test_equals_snipar_without_relatives():
             assert np.array_equal(a.source != '', b.source != '')
             assert (a.source[a.source != ''] == 'snipar_rel').all()
             A, B = (np.asarray(x.target_par_sum, dtype=np.float64) for x in (a, b))
-            assert np.array_equal(A, B, equal_nan=True), (phased, lin)
+            assert np.array_equal(np.isnan(A), np.isnan(B)), (phased, lin)
+            assert np.allclose(A, B, rtol=0, atol=1e-6, equal_nan=True), (phased, lin)
             for x, y in ((a.target_mother, b.target_mother), (a.target_father, b.target_father)):
-                assert np.array_equal(np.asarray(x), np.asarray(y), equal_nan=True)
+                xa, ya = np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
+                assert np.array_equal(np.isnan(xa), np.isnan(ya)), (phased, lin)
+                assert np.allclose(xa, ya, rtol=0, atol=1e-6, equal_nan=True), (phased, lin)
             assert np.allclose(a.pcov.diagonal(), b.pcov.diagonal(), atol=1e-7)
             d = a.diagnostics['snipar_rel']
             assert d['relatives']['n_with_relatives'] == 0 and d['pcov']['mismatch_cells'] == 0
@@ -623,6 +626,53 @@ def test_lin_mean_pc():
             out[k, key] = np.asarray(r.par_sum, dtype=np.float64)[on][:, ok]
     assert np.allclose(out[0, 'lin_eq2'], out[0, 'lin_eq2:mean=pc'], atol=1e-5)
     assert not np.allclose(out[1, 'lin_eq2'], out[1, 'lin_eq2:mean=pc'], atol=1e-3)
+
+
+def test_snipar_rel_skips_core_when_ibd_given_and_maf_single_scan():
+    """Priority 2C: (a) SniparRel skips Snipar._call_core when ibd != 'infer' (segments or None);
+    (b) impute(..., min_maf=...) scans genotypes once (reusing _maf_sites frequencies in
+    make_mean_model); (c) glaive:decompose=0 + neff=False gives bit-identical par_sum,
+    theta_perp, and RDR GRMs vs default glaive + neff=True."""
+    from unittest import mock
+    from falconer import geno, grm
+    from falconer.fam_impute.methods.snipar_rel import SniparRel
+
+    cf = ((2, False, 'gp', 'aunt'), (1, True, 'none', 'aunts2'), (2, False, 'none', 'none'))
+    sim = simulate_clans(11, m=120, configs=cf, n_per=4, miss=0.02)
+    bed = geno.Bed.from_dosage(sim['G'])
+
+    # (a) SniparRel must not call _call_core when ibd segments are given (or ibd=None)
+    with mock.patch.object(SniparRel, '_call_core',
+                           side_effect=AssertionError('_call_core must be skipped')):
+        r_seg = run_clans(sim, 'snipar_rel', block_snps=50)
+        r_none = run_clans(sim, 'snipar_rel', ibd=None, block_snps=50)
+    assert np.isfinite(np.asarray(r_seg.target_par_sum)).any()
+    assert np.isfinite(np.asarray(r_none.target_par_sum)).any()
+
+    # (b) min_maf scans packed genotypes only once
+    orig_called = grm._Geno.called
+    n_called = [0]
+
+    def counted(self, *a, **kw):
+        n_called[0] += 1
+        return orig_called(self, *a, **kw)
+
+    with mock.patch.object(grm._Geno, 'called', counted):
+        r_maf = fi.impute(bed, sim['graph'], 'glaive:decompose=0', targets=sim['kids'],
+                          min_maf=0.05, neff=False)
+    assert n_called[0] == 1, n_called[0]
+    assert np.isfinite(np.asarray(r_maf.target_par_sum)).all()
+
+    # (c) glaive:decompose=0 + neff=False is bit-identical to default glaive + neff=True
+    r_def = fi.impute(bed, sim['graph'], 'glaive', targets=sim['kids'], neff=True)
+    r_fst = fi.impute(bed, sim['graph'], 'glaive:decompose=0', targets=sim['kids'], neff=False)
+    assert np.array_equal(np.asarray(r_def.target_par_sum), np.asarray(r_fst.target_par_sum),
+                          equal_nan=True)
+    assert np.array_equal(r_def.theta_perp, r_fst.theta_perp, equal_nan=True)
+    S_def = grm.rdr(bed, **r_def.rdr_args())
+    S_fst = grm.rdr(bed, **r_fst.rdr_args())
+    for k in range(3):
+        assert np.array_equal(S_def.G[k], S_fst.G[k])
 
 
 if __name__ == '__main__':

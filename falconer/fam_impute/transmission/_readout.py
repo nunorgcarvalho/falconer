@@ -252,26 +252,25 @@ class ConfigTable:
             keys.append(tuple(sorted(tuple(sorted(mem)) for mem in classes)))
         return keys
 
+    def struct_at(self, c):
+        """Return a single `ConfigStruct` for configuration `c` without materializing keys."""
+        c = int(c)
+        kmap = ('u', 'l', 's')
+        obs = {}
+        for j, pid in enumerate(self.obs_ids):
+            kd = int(self.obs_kind[c, j])
+            if kd >= 0:
+                obs[pid] = (kmap[kd], int(self.obs_a[c, j]), int(self.obs_b[c, j]))
+        tg = {}
+        for t, pid in enumerate(self.tgt_ids):
+            a = int(self.tgt_a[c, t])
+            if a >= 0:
+                tg[pid] = (a, int(self.tgt_b[c, t]))
+        return ConfigStruct(int(self.n_cls[c]), obs, tg)
+
     def to_structs(self):
         """Convert to a list of `ConfigStruct` objects (for the Python readout fallback)."""
-        nc = self.n_cfg
-        obs_ids, tgt_ids = self.obs_ids, self.tgt_ids
-        no, nt = len(obs_ids), len(tgt_ids)
-        kmap = ('u', 'l', 's')
-        out = []
-        for c in range(nc):
-            obs = {}
-            for j in range(no):
-                kd = int(self.obs_kind[c, j])
-                if kd >= 0:
-                    obs[obs_ids[j]] = (kmap[kd], int(self.obs_a[c, j]), int(self.obs_b[c, j]))
-            tg = {}
-            for t in range(nt):
-                a = int(self.tgt_a[c, t])
-                if a >= 0:
-                    tg[tgt_ids[t]] = (a, int(self.tgt_b[c, t]))
-            out.append(ConfigStruct(int(self.n_cls[c]), obs, tg))
-        return out
+        return [self.struct_at(c) for c in range(self.n_cfg)]
 
 @dataclass
 class ConfigStruct:

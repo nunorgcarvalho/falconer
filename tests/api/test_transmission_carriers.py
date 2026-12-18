@@ -714,6 +714,40 @@ def test_couple_pairs_and_targets_equal_the_full_scan():
         assert n_checked > 0
 
 
+def test_read_ibd_skips_lazy_keys():
+    """When `ct._cfg_table` is present, `couple_pairs` and `read_ibd` avoid materializing
+    `ct.keys` (`to_keys()`), while producing identical carriers and kinships to `fast=False`."""
+    from falconer.fam_impute.transmission import _kernel, trace_couple, couple_pairs
+    if not _kernel.active():
+        return
+    sim = Sim(dict(nkids=2, mat='cousin'), seed=7, L=120.0)
+    fam, ids = _graph(sim.P)
+    cps = fam.couples()
+    c = int(np.flatnonzero((cps.mother == 2) & (cps.father == 6))[0])
+    maps = SexMaps.uniform({'1': 120.0}, 1.0)
+    ct = trace_couple(fam, c, sim.segments, maps, ids=ids,
+                      opts=ChainOptions(prune=1e-6)).chroms['1']
+    assert getattr(ct, '_cfg_table', None) is not None
+    assert ct.__dict__.get('_keys') is None
+    pairs = couple_pairs(fam, c, ct, ids)
+    assert ct.__dict__.get('_keys') is None
+    cm_fast, wk_fast = read_ibd(ct, pairs, compact=False)
+    assert ct.__dict__.get('_keys') is None
+    cm_slow, wk_slow = read_ibd(ct, pairs, compact=False, fast=False)
+    assert ct.__dict__.get('_keys') is None
+    # Materialize keys and force legacy string-key path (_cfg_table=None) to check bit parity
+    _ = ct.keys
+    assert ct.__dict__.get('_keys') is not None
+    ct.__dict__['_cfg_table'] = None
+    cm_ref, wk_ref = read_ibd(ct, pairs, compact=False, fast=False)
+    for cm_cur, wk_cur in ((cm_fast, wk_fast), (cm_slow, wk_slow)):
+        da, db = _as_dict(cm_cur), _as_dict(cm_ref)
+        assert set(da) == set(db) and all(abs(da[k] - db[k]) < 1e-12 for k in da)
+        assert np.allclose(cm_cur.unresolved, cm_ref.unresolved, atol=1e-12)
+        assert np.allclose(cm_cur.uncovered_both, cm_ref.uncovered_both, atol=1e-12)
+        assert np.allclose(wk_cur.ibd, wk_ref.ibd, atol=1e-12)
+
+
 if __name__ == '__main__':
     import inspect
     for name, fn in sorted(globals().items()):

@@ -121,6 +121,15 @@ _SIG = {
     'tm_extract_configs': (VP, [VP, VP, VP, VP, I64, VP, C.c_double, C.c_double, C.c_int, VP, VP]),
     'tm_extract_configs_fetch': (None, [VP, I64, VP, VP, VP, VP, VP]),
     'tm_extract_configs_free': (None, [VP]),
+    'tm_run_lumped': (VP, [VP, VP, VP, VP, VP, VP, VP, I64, VP, I64,
+                           I64, I64, I64, VP, VP, VP, VP, VP, VP, VP, VP, VP, I64,
+                           VP, VP, VP, VP, VP, VP, VP, I64, VP, VP, C.c_double,
+                           I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64,
+                           C.c_double, C.c_double, C.c_double, C.c_double, C.c_double,
+                           C.c_int, VP]),
+    'tm_lumped_meta': (None, [VP, VP, VP]),
+    'tm_lumped_fetch': (None, [VP, VP, VP, VP, VP, VP, VP, VP, VP]),
+    'tm_lumped_free': (None, [VP]),
 }
 
 # the plan's int32 fields, in the order of the C side's F_* enum
@@ -878,3 +887,158 @@ def extract_configs(h, all_words, all_post, site_off, obs_kind, min_weight,
         return cfg_ncls, cfg_slots, site_ptr, site_cid, site_w, float(dropped[0])
     finally:
         h.lib.tm_extract_configs_free(ptr)
+
+
+# ---- K15 exact C port of LumpedRunner ----------------------------------------------------------
+
+_SAMPLE_CB_TYPE = C.CFUNCTYPE(None, C.c_int64, C.c_int64, C.POINTER(C.c_int64))
+
+
+def run_lumped_c(h, hj, splan, fixed, slot_codes, keybits, ev,
+                 K, J, n_maps, itv, pos, codes, tr_kind, tr_lo, tr_hi, cum, rates,
+                 root_cands, ev_base, ev_orient, ev_free,
+                 evid_ptr, evid_b, evid_o, evid_pr,
+                 const_bits, const_tab, log_prior,
+                 max_live, max_steps, start_steps, closure_cap, beam_k,
+                 lump_seed, lump_enum, lump_enum_steps, lump_samples,
+                 lump_max_steps, lump_root_cap,
+                 lump_fsp_tol, prune_level, tie_rtol, tie_atol, uexp_tail,
+                 fail_on_contra, rng, B):
+    """Exact C port of `LumpedRunner.run()` (mode='config', no links, no WINDOW/MASKED)."""
+    fm, fv = fixed_words(fixed, h.W)
+    sc = np.ascontiguousarray(slot_codes, np.int32)
+    kb = np.ascontiguousarray(keybits, np.int32)
+    ev = np.ascontiguousarray(ev, np.int64)
+    itv = np.ascontiguousarray(itv, np.int32)
+    pos = np.ascontiguousarray(pos, np.float64)
+    codes = np.ascontiguousarray(codes, np.int8)
+    tr_kind = np.ascontiguousarray(tr_kind, np.int8)
+    tr_lo = np.ascontiguousarray(tr_lo, np.float64)
+    tr_hi = np.ascontiguousarray(tr_hi, np.float64)
+    cum = np.ascontiguousarray(cum, np.float64)
+    rates = np.ascontiguousarray(rates, np.float64)
+    root_cands = np.ascontiguousarray(root_cands, np.int64)
+    ev_base = np.ascontiguousarray(ev_base, np.int32)
+    ev_orient = np.ascontiguousarray(ev_orient, np.int32)
+    ev_free = np.ascontiguousarray(ev_free, np.uint8)
+    evid_ptr = np.ascontiguousarray(evid_ptr, np.int32)
+    evid_b = np.ascontiguousarray(evid_b, np.int32)
+    evid_o = np.ascontiguousarray(evid_o, np.int32)
+    evid_pr = np.ascontiguousarray(evid_pr, np.float64)
+    const_bits = np.ascontiguousarray(const_bits, np.int32)
+    const_tab = np.ascontiguousarray(const_tab, np.float64)
+    _z8 = np.zeros(1, np.int8)
+    _z32 = np.zeros(1, np.int32)
+    _z64 = np.zeros(1, np.int64)
+    _zf = np.zeros(1, np.float64)
+
+    def _sample_cb(n, w, out_p):
+        idx = np.ascontiguousarray(np.sort(rng.choice(int(n), int(w), replace=False)), dtype=np.int64)
+        C.memmove(out_p, idx.ctypes.data, int(w) * 8)
+
+    cb = _SAMPLE_CB_TYPE(_sample_cb)
+    cb_ptr = C.cast(cb, VP)
+    ptr = h.lib.tm_run_lumped(
+        h.ptr, hj.ptr, splan.ptr, _a(fm), _a(fv),
+        _a(sc) if sc.size else _a(_z32),
+        _a(kb) if kb.size else _a(_z32), int(kb.size),
+        _a(ev) if ev.size else _a(_z64), int(ev.size),
+        int(K), int(J), int(n_maps),
+        _a(itv), _a(pos),
+        _a(codes) if codes.size else _a(_z8),
+        _a(tr_kind) if tr_kind.size else _a(_z8),
+        _a(tr_lo) if tr_lo.size else _a(_zf),
+        _a(tr_hi) if tr_hi.size else _a(_zf),
+        _a(cum) if cum.size else _a(_zf),
+        _a(rates) if rates.size else _a(_zf),
+        _a(root_cands) if root_cands.size else _a(_z64), int(root_cands.size),
+        _a(ev_base) if ev_base.size else _a(_z32),
+        _a(ev_orient) if ev_orient.size else _a(_z32),
+        _a(ev_free) if ev_free.size else _a(_z8),
+        _a(evid_ptr),
+        _a(evid_b) if evid_b.size else _a(_z32),
+        _a(evid_o) if evid_o.size else _a(_z32),
+        _a(evid_pr) if evid_pr.size else _a(_zf),
+        int(const_bits.size),
+        _a(const_bits) if const_bits.size else _a(_z32),
+        _a(const_tab) if const_tab.size else _a(_zf),
+        float(log_prior),
+        int(max_live), int(max_steps), int(start_steps), int(closure_cap),
+        0 if (beam_k is None or int(beam_k) <= 0) else int(beam_k),
+        int(lump_seed), int(lump_enum), int(lump_enum_steps), int(lump_samples),
+        int(lump_max_steps), int(lump_root_cap),
+        float(lump_fsp_tol), float(prune_level), float(tie_rtol), float(tie_atol),
+        float(uexp_tail), int(bool(fail_on_contra)), cb_ptr,
+    )
+    try:
+        iinfo = np.zeros(19, np.int64)
+        dinfo = np.zeros(6, np.float64)
+        h.lib.tm_lumped_meta(ptr, _a(iinfo), _a(dinfo))
+        status = int(iinfo[0])
+        ntried = int(iinfo[10])
+        tried_arr = np.empty((ntried, 3), np.int64)
+        stop_map = (None, 'cap', 'steps', 'cap')
+        out = dict(
+            status=status,
+            steps=int(iinfo[1]),
+            max_live=int(iinfo[2]),
+            restarts=int(iinfo[3]),
+            total_states=int(iinfo[4]),
+            err_int0=int(iinfo[5]),
+            err_int1=int(iinfo[6]),
+            n_rpos=int(iinfo[7]),
+            j0=int(iinfo[8]),
+            n_root=int(iinfo[9]),
+            n_classes=int(iinfo[11]),
+            n_profiled=int(iinfo[12]),
+            n_sampled=int(iinfo[13]),
+            max_enum=int(iinfo[14]),
+            c_steps=int(iinfo[15]),
+            n_balance=int(iinfo[16]),
+            n_guess=int(iinfo[17]),
+            root_truncated=bool(iinfo[18]),
+            log_z=float(dinfo[0]),
+            discarded=float(dinfo[1]),
+            err_d0=float(dinfo[2]),
+            err_d1=float(dinfo[3]),
+            fsp_lost=float(dinfo[4]),
+            ls_sum=float(dinfo[5]),
+        )
+        if status == 0:
+            tot = out['total_states']
+            n_root = out['n_root']
+            nrp = out['n_rpos']
+            site_off = np.empty(int(K) + 1, np.int64)
+            all_words = np.empty((tot, h.W), np.uint64)
+            all_post = np.empty(tot, np.float64)
+            all_bm = np.empty((tot, int(B)), np.float64)
+            msgL0 = np.empty(n_root, np.float64)
+            msgR0 = np.empty(n_root, np.float64)
+            rpos = np.empty((nrp, 2), np.float64)
+            h.lib.tm_lumped_fetch(
+                ptr, _a(site_off),
+                _a(all_words) if tot else _a(_z64),
+                _a(all_post) if tot else _a(_zf),
+                _a(all_bm) if (tot and B) else _a(_zf),
+                _a(msgL0) if n_root else _a(_zf),
+                _a(msgR0) if n_root else _a(_zf),
+                _a(rpos) if nrp else _a(_zf),
+                _a(tried_arr) if ntried else _a(_z64),
+            )
+            out['site_off'] = site_off
+            out['all_words'] = all_words
+            out['all_post'] = all_post
+            out['all_bm'] = all_bm
+            out['msgL0'] = msgL0
+            out['msgR0'] = msgR0
+            out['rpos'] = [(float(rpos[i, 0]), float(rpos[i, 1])) for i in range(nrp)]
+        elif ntried:
+            h.lib.tm_lumped_fetch(
+                ptr, _a(_z64), _a(_z64), _a(_zf), _a(_zf), _a(_zf), _a(_zf), _a(_zf),
+                _a(tried_arr),
+            )
+        out['tried'] = [(int(tried_arr[i, 0]), int(tried_arr[i, 1]), stop_map[int(tried_arr[i, 2])])
+                        for i in range(ntried)]
+        return out
+    finally:
+        h.lib.tm_lumped_free(ptr)

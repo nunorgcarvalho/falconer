@@ -68,7 +68,9 @@ from ._states import LimitExceeded
 from . import _kernel
 from ._rows import unique_rows
 from ._chain import (_Runner, _Op, _Mat, _Dense, _Sparse, _Restart, ChainError, _Impossible,
+                     ChainResult, _BASE_FILTER, _BASE_BACKWARD, _BASE_RERUN,
                      _TIE_RTOL, _TIE_ATOL)
+from ._track import WINDOW, MASKED
 
 __all__ = ['LumpedRunner']
 
@@ -788,7 +790,167 @@ class LumpedRunner(_Runner):
 
     # -- run ----------------------------------------------------------------------------------
 
+    def _run_c(self, h):
+        """Exact C port of `LumpedRunner.run()` via `tm_run_lumped`."""
+        tr, o, sp, spec, C = self.track, self.o, self.sp, self.spec, self.C
+        if sp._kplan[1] is None:
+            sp._kplan[1] = _kernel.SearchPlan(h, sp.fixed)
+        splan = sp._kplan[1]
+        if C._kj is None:
+            C._kj = _kernel.plan(C.cpj)
+        hj = C._kj
+        J = int(tr.J)
+        n_maps = len(spec.maps)
+        if J > 1:
+            X = np.asarray(tr.lo, dtype=np.float64)
+            rates = np.ascontiguousarray(
+                np.array([m.slope(X) for m in spec.maps], dtype=np.float64).reshape(n_maps, J - 1).T
+            )
+        else:
+            rates = np.zeros((0, n_maps), dtype=np.float64)
+        evid_ptr = np.zeros(self.K + 1, dtype=np.int32)
+        eb_l, eo_l, epr_l = [], [], []
+        for k, evs in enumerate(self.site_ev):
+            for b, ob, pr in evs:
+                eb_l.append(int(b))
+                eo_l.append(int(ob))
+                epr_l.append(float(pr))
+            evid_ptr[k + 1] = len(eb_l)
+        evid_b = np.array(eb_l, dtype=np.int32)
+        evid_o = np.array(eo_l, dtype=np.int32)
+        evid_pr = np.array(epr_l, dtype=np.float64)
+        const_bits = np.array(self.const, dtype=np.int32)
+        const_tab = self._const_tab()
+        root_cands = np.array(self._root_candidates(), dtype=np.int64)
+        rc = _kernel.run_lumped_c(
+            h, hj, splan, sp.fixed, C.slot_codes, C.keybits, C.ev,
+            self.K, J, n_maps, self.itv, self.pos, tr.codes, tr.kind, tr.lo, tr.hi,
+            self.cum, rates, root_cands, spec.ev_base, spec.ev_orient, self.free,
+            evid_ptr, evid_b, evid_o, evid_pr,
+            const_bits, const_tab, self.log_prior,
+            o.max_live, o.max_steps, o.start_steps, o.closure_cap, o.beam_k,
+            o.lump_seed, o.lump_enum, o.lump_enum_steps, o.lump_samples,
+            o.lump_max_steps, o.lump_root_cap,
+            o.lump_fsp_tol, o.prune, _TIE_RTOL, _TIE_ATOL, o.uexp_tail,
+            o.on_contradiction == 'fail', C.rng, sp.B,
+        )
+        self.steps = rc['steps']
+        st = rc['status']
+        if st != 0:
+            if st == 1:
+                if rc['err_int0'] == 1:
+                    raise LimitExceeded('live', 'class closure of %d classes' % rc['err_int1'])
+                if rc['err_int0'] == 2:
+                    raise LimitExceeded('live', '%d states at site %d'
+                                        % (rc['err_int1'], int(rc['err_d0'])))
+                raise LimitExceeded('live', 'lumped restart')
+            if st == 2:
+                if rc['err_int0'] == 4:
+                    raise LimitExceeded('steps', 'lumped chain: %d class evaluations'
+                                        % rc['err_int1'])
+                if rc['err_int0'] == 3:
+                    raise LimitExceeded('steps', 'lumped restart')
+                raise LimitExceeded('steps')
+            if st == 8:
+                raise LimitExceeded('start', 'lumped: ' + str(rc['tried']))
+            if st == 3:
+                raise ChainError('no compatible state is reached at %s'
+                                 % ((rc['err_d0'], rc['err_d1']),))
+            if st == 4:
+                jn = rc['err_int0']
+                if jn < 0:
+                    raise _Impossible('no state matches the observation at the start',
+                                      [t[0] for t in rc['tried']])
+                raise _Impossible('no state matches the observation of interval %d' % jn, [jn])
+            if st == 5:
+                raise ChainError('zero normalizer: the observation has probability zero')
+            raise ChainError('no weight after a restart')
+        j0 = rc['j0']
+        k0 = int(np.flatnonzero(self.itv == j0)[0])
+        self.max_live = rc['max_live']
+        self.discarded = rc['discarded']
+        self.fsp_lost = rc['fsp_lost']
+        self.restarts = rc['restarts']
+        self.restart_pos = rc['rpos']
+        self.root_truncated = rc['root_truncated']
+        log_z = rc['log_z']
+        ls_sum = rc['ls_sum']
+        site_off = rc['site_off']
+        all_words = rc['all_words']
+        all_post = rc['all_post']
+        all_bm = rc['all_bm']
+        all_packed = _kernel.to_packed(all_words, sp.nbytes)
+        live = [all_packed[site_off[k]:site_off[k + 1]] for k in range(self.K)]
+        post = [all_post[site_off[k]:site_off[k + 1]] for k in range(self.K)]
+        bit_mean = [all_bm[site_off[k]:site_off[k + 1]]
+                    if site_off[k + 1] > site_off[k] else np.zeros((0, sp.B))
+                    for k in range(self.K)]
+        root = live[k0]
+        lzc = {}
+        if self.const:
+            e0 = self._emit(k0, root)
+            msgL0, msgR0 = rc['msgL0'], rc['msgR0']
+            cv = np.stack([sp.bit(root, b) for b in self.const], axis=1)
+            base = np.exp(self.log_prior) * e0 * msgR0 * msgL0
+            for vals in {tuple(int(x) for x in r) for r in cv}:
+                m = np.all(cv == np.array(vals), axis=1)
+                zc = float(base[m].sum())
+                lzc[vals] = float(np.log(zc) + ls_sum) if zc > 0 else -np.inf
+        else:
+            lzc[()] = float(log_z)
+        g0 = post[k0]
+        orient = {}
+        for b in sp.cp._orient_bits:
+            if b in sp.fixed:
+                orient[b] = float(sp.fixed[b])
+            else:
+                orient[b] = float(g0[sp.bit(root, b) == 1].sum())
+        lim = dict(max_live=int(o.max_live), max_steps=int(o.max_steps), prune=float(o.prune))
+        if o.beam_k is not None:
+            lim['beam_k'] = int(o.beam_k)
+        if o.uexp_tail != 1e-18:
+            lim['uexp_tail'] = float(o.uexp_tail)
+        diag = dict(root=int(j0), root_size=int(root.shape[0]), candidates=rc['tried'],
+                    steps=int(self.steps), max_live=int(self.max_live),
+                    discarded=float(self.discarded), restarts=int(self.restarts),
+                    restart_pos=list(self.restart_pos),
+                    restart_skipped_cm=float(sum(h_ - l_ for l_, h_ in self.restart_pos)),
+                    limits=lim,
+                    states=int(rc['total_states']), sites=int(self.K),
+                    intervals=int(tr.J))
+        diag.update(self._mask_diag())
+        if self.restarts or self.mask_restarts:
+            diag['log_z_pieces'] = True
+        diag['lump'] = dict(mode=C.mode, classes=rc['n_classes'],
+                            profiled=rc['n_profiled'],
+                            sampled=rc['n_sampled'], incomplete=rc['n_sampled'],
+                            max_enum=rc['max_enum'],
+                            evaluations=rc['c_steps'],
+                            size_balance=rc['n_balance'], size_guess=rc['n_guess'],
+                            root_truncated=bool(self.root_truncated),
+                            fsp_lost=float(self.fsp_lost))
+        diag['log_z_complete'] = rc['n_guess'] == 0 and rc['n_balance'] == 0 \
+            and not self.root_truncated
+        diag['log_z_for_scoring'] = False
+        res = ChainResult(float(log_z), self.pos, self.itv, live, post, orient, diag, lzc,
+                          list(self.const))
+        res.bit_mean = bit_mean
+        res._c_words = all_words
+        res._c_post = all_post
+        res._c_off = site_off
+        return res
+
     def run(self):
+        tr, sp = self.track, self.sp
+        h = sp._kernel()
+        if (type(self) is LumpedRunner and self.C.mode == 'config'
+                and h is not None and not self.has_links
+                and sp.memo and len(self.const) <= 16
+                and _kernel.fits(self.C.cpj)
+                and _Runner.filter is _BASE_FILTER and _Runner.backward is _BASE_BACKWARD
+                and _Runner.rerun is _BASE_RERUN
+                and not (tr.kind.size and np.any((tr.kind == WINDOW) | (tr.kind == MASKED)))):
+            return self._run_c(h)
         return self._lump_extras(super().run())
 
     def _lump_extras(self, res):

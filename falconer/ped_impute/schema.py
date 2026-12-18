@@ -38,7 +38,6 @@ OTHER, validate_table, empty_table, read_table, write_table, canonical_pair, che
 EvidenceProfile, PedInput.
 """
 import csv
-import gzip
 import json
 import math
 import os
@@ -628,16 +627,7 @@ def empty_table(name):
 
 # ---- text files --------------------------------------------------------------------------
 
-def _fmt(kind, v):
-    if kind == 'float':
-        return 'NA' if math.isnan(v) else repr(float(v))
-    if kind == 'bool':
-        return 'True' if v else 'False'
-    return str(v)
-
-
-def _open(path, mode):
-    return gzip.open(path, mode + 't') if str(path).endswith('.gz') else open(path, mode)
+_INT_NA = ('hap1', 'hap2', 'ibd_type')     # integer columns whose -1 is read as NA
 
 
 def write_table(name, table, path):
@@ -647,37 +637,22 @@ def write_table(name, table, path):
     t = validate_table(name, table)
     spec = _spec(name)
     cols = [c for c in spec.columns if c.name in t]
-    n = len(t[cols[0].name]) if cols else 0
+    out = {}
     for c in cols:
-        if c.kind in ('str', 'enum') and (np.char.find(t[c.name], '\t') >= 0).any() \
-                or c.kind in ('str', 'enum') and (np.char.find(t[c.name], '\n') >= 0).any():
-            raise SchemaError('%s.%s: a tab or newline in a value' % (name, c.name))
-    with _open(path, 'w') as f:
-        f.write('\t'.join(c.name for c in cols) + '\n')
-        data = [t[c.name].tolist() for c in cols]
-        for i in range(n):
-            f.write('\t'.join('NA' if c.name == 'ibd_type' and data[j][i] == -1
-                              else _fmt(c.kind, data[j][i]) for j, c in enumerate(cols)) + '\n')
-
-
-_INT_NA = ('hap1', 'hap2', 'ibd_type')     # integer columns whose -1 is written and read as NA
-
-
-def _parse(col, vals, name):
-    try:
-        if col.kind == 'float':
-            return np.array([math.nan if v in ('NA', 'NaN', 'nan', '') else float(v)
-                             for v in vals], dtype=np.float64)
-        if col.kind == 'int':
-            na = -1 if col.name in _INT_NA else None      # a missing value reads as -1
-            return np.array([na if (na is not None and v in ('NA', '')) else int(v)
-                             for v in vals], dtype=np.int64)
-        if col.kind == 'bool':
-            m = {'True': True, 'true': True, '1': True, 'False': False, 'false': False, '0': False}
-            return np.array([m[v] for v in vals], dtype=np.bool_)
-    except (ValueError, KeyError) as e:
-        raise SchemaError('%s.%s: cannot read a value (%s)' % (name, col.name, e))
-    return np.array(vals, dtype=str)
+        arr = t[c.name]
+        if c.kind in ('str', 'enum'):
+            if arr.size and ((np.char.find(arr, '\t') >= 0).any()
+                             or (np.char.find(arr, '\n') >= 0).any()):
+                raise SchemaError('%s.%s: a tab or newline in a value' % (name, c.name))
+            out[c.name] = arr
+        elif c.name == 'ibd_type':
+            s = arr.astype(str)
+            out[c.name] = np.where(arr == -1, 'NA', s)
+        else:
+            out[c.name] = arr
+    pd.DataFrame(out).to_csv(
+        path, sep='\t', index=False, na_rep='NA', quoting=csv.QUOTE_NONE,
+        compression='gzip' if str(path).endswith('.gz') else None)
 
 
 _BOOL_MAP = {'True': True, 'true': True, '1': True,

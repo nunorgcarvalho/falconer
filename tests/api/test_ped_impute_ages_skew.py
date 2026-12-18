@@ -139,3 +139,64 @@ def test_pair_density_integrates_to_one():
     k3 = float(w @ ((m - mu) ** 3 + 3 * (m - mu) * v))
     assert k3 > 0
     assert T.get_type('u0v1a1') is not None
+
+
+def _selected_po_skew(rng, ap, part, n=120000):
+    """Parent-offspring pairs from the skewed model, both sampled with probability
+    proportional to the participation at their age at a visit in 2006-2010."""
+    bp = rng.uniform(1936, 1952, n)
+    sexp = rng.integers(0, 2, n)
+    mu = np.where(sexp == 1, ap.mean_father, ap.mean_mother)
+    late = rng.random(n) < ap.late_weight
+    off = np.where(late, (1 - ap.late_weight) * ap.late_shift, -ap.late_weight * ap.late_shift)
+    bc = bp + mu + off + rng.normal(0, ap.sd_interval, n) + rng.normal(0, ap.sd_spacing, n)
+    vp, vc = rng.uniform(2006, 2010.5, n), rng.uniform(2006, 2010.5, n)
+    wmax = max(part.weights)
+    keep = ((rng.random(n) < part.weight_at(vp - bp) / wmax)
+            & (rng.random(n) < part.weight_at(vc - bc) / wmax) & (bc - bp >= ap.min_parent_age))
+    return bp[keep], bc[keep], sexp[keep].astype(np.int8), vp[keep], vc[keep]
+
+
+def test_skewed_truth_recovered_and_gaussian_misreads_insample_gaps():
+    """Truth: a UK Biobank-like skewed interval under the participation gradient.  With the
+    shape (late_weight, late_shift, SDs) held at the truth, the participation-weighted
+    likelihood recovers both means; a Gaussian with the truth's means and total SD predicts
+    in-sample parent-offspring gaps that are too short and too wide (the real-data pattern),
+    while the skewed model predicts them."""
+    from types import SimpleNamespace
+    from falconer.ped_impute import learn as Le
+    from falconer.ped_impute import priors as P
+    rng = np.random.default_rng(17)
+    truth = A.AgeParams(28.4, 31.3, 1.0, 4.6, late_weight=0.22, late_shift=9.5)
+    gauss = A.AgeParams(28.4, 31.3, math.sqrt(truth.sd_interval_total ** 2), 4.6)
+    part = A.Participation((40, 45, 50, 55, 60, 70), (0.03, 0.045, 0.06, 0.075, 0.09))
+    bp, bc, sexp, vp, vc = _selected_po_skew(rng, truth, part)
+    n = bp.size
+    assert n > 500
+    pd = SimpleNamespace(b1=bp, b2=bc, sex1=sexp, sex2=np.full(n, -1, np.int8),
+                         extra_var=np.zeros(n), v1=vp, v2=vc,
+                         window=(math.floor(min(bp.min(), bc.min())) - 0.5,
+                                 math.floor(max(bp.max(), bc.max())) + 0.5))
+    fixed = {'ages.sd_interval', 'ages.sd_spacing'}
+    sp = Le.SampleParams(rates={}, enrich={}, ages=truth.replace(mean_mother=25.0,
+                                                                 mean_father=28.0),
+                         family=P.FamilyModel.default(), nuisance={}, recruitment=part)
+    sp, n_po, _ = Le._update_ages(sp, pd, ['u0v1a1'], np.ones((n, 1)), fixed, age_pseudo=0.0)
+    assert n_po == n
+    for k in ('mean_mother', 'mean_father'):
+        assert abs(getattr(sp.ages, k) - getattr(truth, k)) < 4 * sp.ages_se[k] + 0.1, k
+    # predicted vs observed in-sample gaps
+    grid = np.arange(truth.min_parent_age, 70.0, 0.1)
+    obs = bc - bp
+    for s in (0, 1):
+        k = sexp == s
+        res = {}
+        for lab, ap in (('skew', truth), ('gauss', gauss)):
+            lg = A.Ages(ap).log_density('u0v1a1', grid, sex_i=s)
+            dens = np.exp(lg)[None, :] * part.weight_at(vc[k][:, None] - (bp[k][:, None] + grid))
+            dens /= dens.sum(1, keepdims=True)
+            mu = dens @ grid
+            res[lab] = (mu.mean(), math.sqrt((dens @ grid ** 2).mean() - mu.mean() ** 2))
+        om, osd = obs[k].mean(), obs[k].std()
+        assert abs(res['skew'][0] - om) < 0.15 and abs(res['skew'][1] - osd) < 0.15, (res, om, osd)
+        assert res['gauss'][0] < om - 0.2 and res['gauss'][1] > osd + 0.2, (res, om, osd)

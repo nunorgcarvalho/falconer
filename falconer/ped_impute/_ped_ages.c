@@ -15,6 +15,14 @@
  * for exact 2^{max_exact} summation, and integrates the remaining k_g - max_exact spins via
  * exact conditional log(2 cosh) plus closed-form 1st and 2nd cumulants of the residual B-B
  * couplings.
+ *
+ * Skewed interval (skew_w > 0, skew_d > 0): every surviving parent factor's interval is a
+ * two-part normal mixture (early part at mean - w d, late part d later, weight w, common SD
+ * sd_interval).  Each such factor adds one affine "part" bit (column -d, log weight
+ * log(w / (1 - w)) folded into the linear term, log(1 - w) into the constant), enumerated with
+ * the mirror bits.  Exact when k_g <= max_exact and n_parts <= max_exact_parts (each < 0 for
+ * uncapped); otherwise the bounded approximation runs over all bits with
+ * K = min(k_g, max_exact) + min(n_parts, max_exact_parts) exact ones.
  */
 #include <math.h>
 #include <stdint.h>
@@ -206,11 +214,14 @@ int ped_joint_log_density(
     double mean_father,
     double sd_interval,
     double sd_spacing,
+    double skew_w,
+    double skew_d,
     int32_t has_h,
     double h_mean,
     double h_var,
     const int64_t *group,
     int32_t max_exact,
+    int32_t max_exact_parts,
     double *out_logsum,
     int32_t *out_kg
 ) {
@@ -347,6 +358,8 @@ int ped_joint_log_density(
     }
 
     double var_int = sd_interval * sd_interval;
+    const int skewed = (skew_w > 0.0 && skew_d > 0.0);
+    const double early_off = skewed ? -skew_w * skew_d : 0.0;
     double var_spc = sd_spacing * sd_spacing;
     int32_t n_centers = 0;
     int32_t ne = 0;
@@ -372,11 +385,11 @@ int ped_joint_log_density(
             ht_val[slot] = cv;
             /* Parent edges: m -> cv, f -> cv */
             e_frm[ne] = idx[m]; e_to[ne] = cv; e_fix[ne] = 0.0;
-            e_mean[ne] = (sex[m] == 1) ? mean_father : mean_mother;
+            e_mean[ne] = ((sex[m] == 1) ? mean_father : mean_mother) + early_off;
             e_var[ne] = var_int; e_par[ne] = m; ne++;
 
             e_frm[ne] = idx[f]; e_to[ne] = cv; e_fix[ne] = 0.0;
-            e_mean[ne] = (sex[f] == 1) ? mean_father : mean_mother;
+            e_mean[ne] = ((sex[f] == 1) ? mean_father : mean_mother) + early_off;
             e_var[ne] = var_int; e_par[ne] = f; ne++;
         }
         /* Child edge: cv -> vx */
@@ -531,8 +544,17 @@ int ped_joint_log_density(
         edge_gpos[k] = gp;
     }
 
+    /* Interval-part bits: one per surviving parent factor when skewed */
+    int32_t n_c = 0;
+    if (skewed) {
+        for (int32_t k = 0; k < m_e; k++) {
+            if (e_par[surv_e[k]] >= 0) n_c++;
+        }
+    }
+    int32_t n_bits = k_g + n_c;
+
     /* Step 5: Sparse assembly of A = D^T W D, B = D^T W R, G0 = R^T W R */
-    int32_t ncols = k_g + 1;
+    int32_t ncols = n_bits + 1;
     if (p <= 64 && ncols <= 17) {
         A_mat = s_A;
         B_mat = s_B;
@@ -556,6 +578,7 @@ int ped_joint_log_density(
     double sum_log_2pi_v = 0.0;
     const double two_pi = 2.0 * M_PI;
     const double dm = mean_father - mean_mother;
+    int32_t part_next = 0;
 
     for (int32_t k = 0; k < m_e; k++) {
         int32_t e = surv_e[k];
@@ -595,6 +618,28 @@ int ped_joint_log_density(
             if (v >= 0) Bc[v] += wuk;
             if (u >= 0) Bc[u] -= wuk;
         }
+
+        /* Part column (late part: the factor's mean + d) */
+        if (skewed && e_par[e] >= 0) {
+            int32_t col = k_g + 1 + part_next++;
+            double uk = -skew_d;
+            double wuk = we * uk;
+            double g0c = uk * wc;
+            G0[(size_t)col * ncols] += g0c;
+            G0[col] += g0c;
+            G0[(size_t)col * ncols + col] += uk * wuk;
+            /* cross terms with this edge's group column */
+            if (gp >= 0) {
+                int32_t gcol = gp + 1;
+                double ug = (sex[e_par[e]] == 1) ? dm : -dm;
+                double x = ug * wuk;
+                G0[(size_t)col * ncols + gcol] += x;
+                G0[(size_t)gcol * ncols + col] += x;
+            }
+            double *Bc = B_mat + (size_t)col * p;
+            if (v >= 0) Bc[v] += wuk;
+            if (u >= 0) Bc[u] -= wuk;
+        }
     }
 
     /* Step 6: Dense lower Cholesky A = L L^T */
@@ -625,6 +670,7 @@ int ped_joint_log_density(
     }
     logdet *= 2.0;
     double const_term = -0.5 * sum_log_2pi_v + 0.5 * (double)p * log(two_pi) - 0.5 * logdet;
+    if (n_c > 0) const_term += (double)n_c * log1p(-skew_w);
 
     /* Step 7: Forward triangular solve L Z = B in-place */
     for (int32_t col = 0; col < ncols; col++) {
@@ -639,7 +685,7 @@ int ped_joint_log_density(
         }
     }
 
-    if (k_g == 0) {
+    if (n_bits == 0) {
         double z2 = 0.0;
         for (int32_t i = 0; i < p; i++) z2 += B_mat[i] * B_mat[i];
         double quad = G0[0] - z2;
@@ -662,11 +708,22 @@ int ped_joint_log_density(
         }
     }
 
+    /* Part bits: fold the log weight log(w / (1 - w)) into the linear term g = 2 M[i, 0] */
+    if (n_c > 0) {
+        double lr_w = log(skew_w) - log1p(-skew_w);
+        for (int32_t i = k_g; i < n_bits; i++) {
+            M_gram[(size_t)(i + 1) * ncols] -= lr_w;
+            M_gram[i + 1] -= lr_w;
+        }
+    }
     double q0 = M_gram[0];
 
     /* Step 9: Mirror-image summation */
-    if (max_exact < 0 || k_g <= max_exact) {
-        /* Exact 2^{k_g} enumeration */
+    if ((max_exact < 0 || k_g <= max_exact) && (max_exact_parts < 0 || n_c <= max_exact_parts)) {
+        /* Exact 2^{n_bits} enumeration */
+        const int32_t k_g_img = k_g;
+        const int32_t k_g = n_bits;   /* all bits below */
+        (void)k_g_img;
         if (k_g > 24) {
             rc = -5;
             goto cleanup;
@@ -709,7 +766,7 @@ int ped_joint_log_density(
             }
         }
         *out_logsum = max_lr + log(sum_exp);
-        *out_kg = k_g;
+        *out_kg = k_g_img;
         rc = 0;
         goto cleanup;
     }
@@ -717,7 +774,10 @@ int ped_joint_log_density(
     /* Bounded approximation (PED-A4): exact over top K = max_exact most-coupled spins,
      * plus exact conditional log(2 cosh) and 1st + 2nd cumulant correction over remaining nB spins. */
     {
-        int32_t K = max_exact;
+        const int32_t k_g_img = k_g;
+        int32_t K = ((max_exact < 0 || k_g < max_exact) ? k_g : max_exact)
+                  + ((max_exact_parts < 0 || n_c < max_exact_parts) ? n_c : max_exact_parts);
+        const int32_t k_g = n_bits;   /* all bits below */
         if (K > 20) {
             rc = -5;
             goto cleanup;
@@ -802,8 +862,11 @@ int ped_joint_log_density(
                     if (in_B[v] && v != u) sc += fabs(Qrow[v]);
                 }
                 double sh = fabs(h_vec[u]);
-                if (best_u < 0 || sc > best_c + 1e-15 ||
-                    (fabs(sc - best_c) <= 1e-15 && sh > best_h + 1e-15)) {
+                /* relative tie tolerance (see ages._bounded_image_logsumexp) */
+                double tc = 1e-9 * fmax(1.0, fmax(fabs(sc), fabs(best_c)));
+                double th = 1e-9 * fmax(1.0, fmax(sh, best_h));
+                if (best_u < 0 || sc > best_c + tc ||
+                    (fabs(sc - best_c) <= tc && sh > best_h + th)) {
                     best_u = u;
                     best_c = sc;
                     best_h = sh;
@@ -899,7 +962,7 @@ int ped_joint_log_density(
             }
         }
         *out_logsum = base + max_val + log(sum_exp);
-        *out_kg = k_g;
+        *out_kg = k_g_img;
         rc = 0;
     }
 

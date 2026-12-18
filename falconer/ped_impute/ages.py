@@ -28,6 +28,15 @@ member's own density is available too (`pairs.member_log_weights` uses them).  E
 adds the rounding variance of its two recorded years (`rounding_var`, 1/6 for two years of
 birth) and the people's `birth_year_sd`.
 
+Skewed interval (`AgeParams.late_weight`, `late_shift`).  Real parents' ages at a birth are
+right-skewed, so $G$ may be a two-part normal mixture: with probability $1 - w$ the early part
+$\\mathcal N(\\mu_s - w d, \\sigma_G^2)$, with probability $w$ the late part $d$ years later; the
+mean stays $\\mu_s$ and the variance is $\\sigma_G^2 + w(1 - w)d^2$.  The parts share one SD and
+differ only in mean, so every form above stays a finite normal mixture (one Binomial$(n, w)$ count
+of late parts per side of a path with $n$ interval steps), and in the joint form a part is one
+more affine bit beside the mirror images, on one Cholesky factor (`joint_log_density`).  The
+default $w = 0$ is the Gaussian model, unchanged.
+
 Missing ages.  When one age is missing $g_R$ is averaged over the cohort's birth-year
 distribution $h$ for the missing person; when both are, over $h \\times h$ (the $W_R$ of the
 design).  This is where the recruitment design enters.
@@ -75,7 +84,7 @@ from . import priors as P
 from . import types as T
 
 __all__ = ['AgeParams', 'Participation', 'Ages', 'gap_components', 'joint_log_density',
-           'MAX_EXACT_IMAGES']
+           'MAX_EXACT_IMAGES', 'MAX_EXACT_PARTS']
 
 _SEXES = (0, 1, -1)       # female, male, unknown (schema coding)
 _INT_DELTA_MAX = 120
@@ -93,6 +102,11 @@ class AgeParams:
     min_parent_age             parent and child are at least this far apart
     rounding_var               variance added to every pair's difference (two years of birth
                                rounded down: 2/12)
+    late_weight, late_shift    right skew of the generation interval (module notes, "Skewed
+                               interval"): a parent's age at the couple's center is a two-part
+                               normal mixture, the late part (probability late_weight) late_shift
+                               years after the early one, each with SD sd_interval, the mixture
+                               mean still mean_mother / mean_father.  0, 0 (default): Gaussian.
     """
     mean_mother: float = 27.3
     mean_father: float = 30.8
@@ -100,6 +114,14 @@ class AgeParams:
     sd_spacing: float = 3.0
     min_parent_age: float = 13.0
     rounding_var: float = 1.0 / 6.0
+    late_weight: float = 0.0
+    late_shift: float = 0.0
+
+    def __post_init__(self):
+        if not (0.0 <= self.late_weight < 1.0):
+            raise ValueError('AgeParams: late_weight must be in [0, 1)')
+        if not (self.late_shift >= 0.0 and math.isfinite(self.late_shift)):
+            raise ValueError('AgeParams: late_shift must be finite and >= 0')
 
     @classmethod
     def default(cls, **overrides):
@@ -115,12 +137,32 @@ class AgeParams:
 
     @property
     def step_var(self):
+        """Within-part variance of one step (a parent's age at a child's birth)."""
         return self.sd_interval ** 2 + self.sd_spacing ** 2
+
+    @property
+    def skewed(self):
+        return self.late_weight > 0.0 and self.late_shift > 0.0
+
+    def interval_parts(self):
+        """[(weight, offset)] of the interval mixture around the sex's mean: early part at
+        $-w d$, late part at $(1 - w) d$ (one part, offset 0, when not skewed)."""
+        if not self.skewed:
+            return [(1.0, 0.0)]
+        w, d = self.late_weight, self.late_shift
+        return [(1.0 - w, -w * d), (w, (1.0 - w) * d)]
+
+    @property
+    def sd_interval_total(self):
+        """SD of a parent's age at the couple's center (mixture SD)."""
+        w, d = (self.late_weight, self.late_shift) if self.skewed else (0.0, 0.0)
+        return math.sqrt(self.sd_interval ** 2 + w * (1.0 - w) * d * d)
 
     def to_dict(self):
         return {'mean_mother': self.mean_mother, 'mean_father': self.mean_father,
                 'sd_interval': self.sd_interval, 'sd_spacing': self.sd_spacing,
-                'min_parent_age': self.min_parent_age, 'rounding_var': self.rounding_var}
+                'min_parent_age': self.min_parent_age, 'rounding_var': self.rounding_var,
+                'late_weight': self.late_weight, 'late_shift': self.late_shift}
 
     def replace(self, **kw):
         return replace(self, **kw)
@@ -200,10 +242,43 @@ def _end_steps(sex, ap):
     return [(0.5, ap.mean_mother), (0.5, ap.mean_father)]
 
 
+def _skew_steps(n_i, n_j, ap):
+    """[(weight, shift)] of the skew part of $\\Delta$ for n_i interval steps on i's side
+    (subtracted) and n_j on j's side (added): the number of late parts on each side is
+    Binomial(n, late_weight), each late part adding late_shift and the whole centered."""
+    if not ap.skewed or n_i + n_j == 0:
+        return [(1.0, 0.0)]
+    w, d = ap.late_weight, ap.late_shift
+    pi = [(math.comb(n_i, k) * w ** k * (1.0 - w) ** (n_i - k), k) for k in range(n_i + 1)]
+    pj = [(math.comb(n_j, k) * w ** k * (1.0 - w) ** (n_j - k), k) for k in range(n_j + 1)]
+    out = {}
+    for wi, ki in pi:
+        for wj, kj in pj:
+            sh = ((kj - n_j * w) - (ki - n_i * w)) * d
+            key = round(sh, 9)
+            out[key] = out.get(key, 0.0) + wi * wj
+    return [(wt, sh) for sh, wt in out.items()]
+
+
+def _with_skew(comps, n_i, n_j, ap):
+    """Convolve components [(weight, mean, var)] with the skew part (`_skew_steps`)."""
+    sk = _skew_steps(n_i, n_j, ap)
+    if len(sk) == 1:
+        return comps
+    return [(w * ws, m + sh, v) for w, m, v in comps for ws, sh in sk]
+
+
 def gap_components(code, ap, sex_i=-1, sex_j=-1):
     """Mixture components [(weight, mean, var)] of $\\Delta = b_j - b_i$ under an explicit type
     (u, v, a), without rounding, truncation or degree-class mixing.  Sexes are the schema's
-    int codes (0 female, 1 male, -1 unknown)."""
+    int codes (0 female, 1 male, -1 unknown).  With a skewed interval (`AgeParams.late_weight`)
+    every interval step is itself a two-part mixture (`_skew_steps`)."""
+    if not ap.skewed:
+        return _gap_components_gauss(code, ap, sex_i, sex_j, skew=False)
+    return _merge_keep(_gap_components_gauss(code, ap, sex_i, sex_j, skew=True))
+
+
+def _gap_components_gauss(code, ap, sex_i, sex_j, skew):
     u, v, a = T.parse_code(code)
     sv = ap.step_var
     if (u, v) == (0, 0):
@@ -215,19 +290,33 @@ def gap_components(code, ap, sex_i=-1, sex_j=-1):
         for w1, m1 in _end_steps(sex_j, ap):
             for w2, m2 in _binom_steps(u - 1, ap):
                 out.append((w1 * w2, -(m1 + m2), u * sv))
-        return out
+        return _with_skew(out, u, 0, ap) if skew else out
     if u == 0:                                        # i is j's ancestor
         out = []
         for w1, m1 in _end_steps(sex_i, ap):
             for w2, m2 in _binom_steps(v - 1, ap):
                 out.append((w1 * w2, m1 + m2, v * sv))
-        return out
+        return _with_skew(out, 0, v, ap) if skew else out
     var = (2.0 * ap.sd_spacing ** 2 + (u + v - 2) * sv) if a == 2 else (u + v) * sv
     out = []
     for wi, mi in _binom_steps(u - 1, ap):
         for wj, mj in _binom_steps(v - 1, ap):
             out.append((wi * wj, mj - mi, var))
-    return out
+    if not skew:
+        return out
+    return _with_skew(out, u - 1, v - 1, ap) if a == 2 else _with_skew(out, u, v, ap)
+
+
+def _merge_keep(comps):
+    """Merge components with equal (mean, var), keeping the first-seen order."""
+    d = {}
+    for w, m, v in comps:
+        key = (round(m, 9), round(v, 9))
+        if key in d:
+            d[key][0] += w
+        else:
+            d[key] = [w, m, v]
+    return [tuple(x) for x in d.values()]
 
 
 def _member_or_type(code):
@@ -537,6 +626,7 @@ class Ages:
 # ---- joint form (layer 3) ------------------------------------------------------------------
 
 MAX_EXACT_IMAGES = 4        # exact 2**k mirror images up to this k; cumulant approx beyond (PED-A4)
+MAX_EXACT_PARTS = 8         # skewed interval: exact over up to this many interval-part bits
 
 _AGES_LIB = None
 _AGES_TRIED = False
@@ -559,8 +649,9 @@ def _bind_ages_lib(lib):
         c_i32, c_vp, c_vp, c_vp,
         c_i32, c_vp, c_vp, c_vp,
         c_d, c_d, c_d, c_d,
+        c_d, c_d,
         c_i32, c_d, c_d,
-        c_vp, c_i32,
+        c_vp, c_i32, c_i32,
         ctypes.POINTER(c_d), ctypes.POINTER(c_i32),
     ]
     lib.ped_joint_log_density.restype = ctypes.c_int
@@ -712,8 +803,12 @@ def _bounded_image_logsumexp(const, q0, g_vec, Q_mat, max_exact):
                 if in_B[v] and v != u:
                     sc += abs(float(Q_off[u, v]))
             sh = abs(float(h[u]))
-            if (best_u < 0 or sc > best_c + 1e-15
-                    or (abs(sc - best_c) <= 1e-15 and sh > best_h + 1e-15)):
+            # ties within a relative 1e-9 go to the larger |h|, then the lower index, so that
+            # C and Python pick the same bits despite rounding (symmetric parent factors)
+            tc = 1e-9 * max(1.0, abs(sc), abs(best_c))
+            th_ = 1e-9 * max(1.0, sh, best_h)
+            if (best_u < 0 or sc > best_c + tc
+                    or (abs(sc - best_c) <= tc and sh > best_h + th_)):
                 best_u = u
                 best_c = sc
                 best_h = sh
@@ -754,7 +849,8 @@ def _bounded_image_logsumexp(const, q0, g_vec, Q_mat, max_exact):
 
 
 def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=None,
-                      h_mean=None, h_var=None, group=None, max_exact='default'):
+                      h_mean=None, h_var=None, group=None, max_exact='default',
+                      max_exact_parts='default'):
     r"""Log joint density of the birth years of the sampled people of one family under the
     Gaussian model on a pedigree (module notes), summed over mirror images.
 
@@ -797,6 +893,19 @@ def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=No
     max_exact : int or None, optional
         Maximum number of mirror groups enumerated exactly (default `MAX_EXACT_IMAGES`;
         `None` for uncapped exact summation).
+    max_exact_parts : int or None, optional
+        With a skewed interval (`AgeParams.late_weight`), the maximum number of interval-part
+        bits (one per parent factor left after pruning) enumerated exactly (default
+        `MAX_EXACT_PARTS`; `None` uncapped).  The sum is exact when both counts are within
+        their limits; otherwise the bounded approximation enumerates exactly
+        min(k, max_exact) + min(n_parts, max_exact_parts) of the most-coupled bits.
+
+    Skewed interval.  Each parent factor's interval is the two-part mixture of
+    `AgeParams.interval_parts` (common SD sd_interval).  The part only moves the factor's mean,
+    so, like a mirror image, it is one more bit in the affine quadratic form, with the log
+    weight $\log(w / (1 - w))$ added per late part and $\log(1 - w)$ per factor; the precision
+    matrix and its Cholesky factor are shared by all parts and images.  The parts are a
+    mixture (weights summing to one), not images: they do not count in k.
 
     Returns
     -------
@@ -806,9 +915,16 @@ def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=No
     ap = params
     if max_exact == 'default':
         max_exact = MAX_EXACT_IMAGES
+    if max_exact_parts == 'default':
+        max_exact_parts = MAX_EXACT_PARTS
     me_c = -1 if max_exact is None else int(max_exact)
     if max_exact is not None and me_c < 0:
         raise ValueError('max_exact must be >= 0 or None')
+    mp_c = -1 if max_exact_parts is None else int(max_exact_parts)
+    if max_exact_parts is not None and mp_c < 0:
+        raise ValueError('max_exact_parts must be >= 0 or None')
+    skew_w = float(ap.late_weight) if ap.skewed else 0.0
+    skew_d = float(ap.late_shift) if ap.skewed else 0.0
 
     lib = _ages_lib()
     if lib is not None:
@@ -841,9 +957,10 @@ def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=No
             k_p, p32.ctypes.data, y64.ctypes.data, ov64.ctypes.data,
             float(ap.mean_mother), float(ap.mean_father),
             float(ap.sd_interval), float(ap.sd_spacing),
+            skew_w, skew_d,
             has_h, hm, hv,
             None if g64 is None else g64.ctypes.data,
-            me_c,
+            me_c, mp_c,
             ctypes.byref(buf['out_lr']), ctypes.byref(buf['out_kg']),
         )
         if rc == 0:
@@ -889,7 +1006,8 @@ def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=No
             cv = centers[key]
             for p in (m, f):
                 frm.append(idx[p]); to.append(cv); fix.append(0.0); par.append(p)
-                mean.append(ap.mean(int(sex[p]))); var.append(ap.sd_interval ** 2)
+                mean.append(ap.mean(int(sex[p])) - skew_w * skew_d)
+                var.append(ap.sd_interval ** 2)
         frm.append(centers[key]); to.append(vx); fix.append(0.0); par.append(-1)
         mean.append(0.0); var.append(ap.sd_spacing ** 2)
     fin_y = np.isfinite(years)
@@ -966,19 +1084,28 @@ def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=No
     logdet = 2.0 * np.log(np.diag(Lc)).sum()
     const = -0.5 * np.log(2 * math.pi * v).sum() + 0.5 * p * math.log(2 * math.pi) - 0.5 * logdet
     c_base = c0 - mu
-    if k_g == 0:
+    # interval-part bits: one per surviving parent factor when the interval is skewed
+    part_rows = np.flatnonzero(np.array([par[e] >= 0 for e in E])) if skew_w > 0.0 \
+        else np.zeros(0, dtype=np.int64)
+    n_c = int(part_rows.size)
+    if n_c:
+        const += n_c * math.log1p(-skew_w)
+    n_bits = k_g + n_c
+    if n_bits == 0:
         wc = c_base * w
         z = linalg.solve_triangular(Lc, D.T @ wc, lower=True)
         quad = float(c_base @ wc - z @ z)
         return float(const - 0.5 * quad), 0
-    # C(bits) = c_base + U @ bits is affine in the k_g flip bits, so solving Lc for k_g + 1
-    # RHS columns yields exact quadratic form values for all 2**k_g mirror images.
+    # C(bits) = c_base + U @ bits is affine in the flip and part bits, so solving Lc for
+    # n_bits + 1 RHS columns yields exact quadratic form values for all 2**n_bits choices.
     gpos = {g: q for q, g in enumerate(groups)}
-    U = np.zeros((len(E), k_g), dtype=float)
+    U = np.zeros((len(E), n_bits), dtype=float)
     dm = mm - mf
     for k in np.flatnonzero(gidx >= 0).tolist():
         U[k, gpos[int(gidx[k])]] = dm if psex[k] == 1 else -dm
-    R = np.empty((len(E), k_g + 1), dtype=float)
+    for q, k in enumerate(part_rows.tolist()):
+        U[k, k_g + q] = -skew_d                 # the late part: the factor's mean + d
+    R = np.empty((len(E), n_bits + 1), dtype=float)
     R[:, 0] = c_base
     R[:, 1:] = U
     WR = R * w[:, None]
@@ -987,11 +1114,17 @@ def joint_log_density(mother, father, sex, persons, years, params, *, obs_var=No
     M_gram = R.T @ WR - Z_basis.T @ Z_basis
     q0 = float(M_gram[0, 0])
     g_vec = 2.0 * M_gram[1:, 0]
+    if n_c:
+        g_vec[k_g:] -= 2.0 * (math.log(skew_w) - math.log1p(-skew_w))
     Q_mat = M_gram[1:, 1:]
-    if max_exact is not None and k_g > max_exact:
-        return _bounded_image_logsumexp(const, q0, g_vec, Q_mat, max_exact), k_g
-    bits = ((np.arange(1 << k_g, dtype=np.int64)[:, None]
-             >> np.arange(k_g - 1, -1, -1, dtype=np.int64)[None, :]) & 1).astype(float)
+    over_g = max_exact is not None and k_g > max_exact
+    over_c = max_exact_parts is not None and n_c > max_exact_parts
+    if over_g or over_c:
+        K = (min(k_g, max_exact) if max_exact is not None else k_g) + \
+            (min(n_c, max_exact_parts) if max_exact_parts is not None else n_c)
+        return _bounded_image_logsumexp(const, q0, g_vec, Q_mat, K), k_g
+    bits = ((np.arange(1 << n_bits, dtype=np.int64)[:, None]
+             >> np.arange(n_bits - 1, -1, -1, dtype=np.int64)[None, :]) & 1).astype(float)
     quad = q0 + bits @ g_vec + ((bits @ Q_mat) * bits).sum(axis=1)
     lr = const - 0.5 * quad
     return float(special.logsumexp(lr)), k_g

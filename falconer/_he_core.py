@@ -53,16 +53,17 @@ def jackknife_cov(Z):
         return ((B - 1) / B) * (D.T @ D)
 
 
-def jackknife_se(L, nan_policy='propagate'):
-    """Delete-one-block jackknife standard errors of leave-one-out array `L` (axis 0 = blocks)."""
-    B = L.shape[0]
+def jackknife_se(L, axis=0, nan_policy='propagate'):
+    """Delete-one-block jackknife standard errors of leave-one-out array `L` along `axis`."""
+    L = np.asarray(L, dtype=np.float64)
+    B = L.shape[axis]
     with np.errstate(invalid='ignore'):
         if nan_policy == 'propagate':
-            return np.sqrt((B - 1) / B * ((L - L.mean(axis=0)) ** 2).sum(axis=0))
+            return np.sqrt((B - 1) / B * ((L - L.mean(axis=axis, keepdims=True)) ** 2).sum(axis=axis))
         ok = np.isfinite(L)
-        cnt = ok.sum(axis=0)
-        mean = np.where(cnt > 0, np.where(ok, L, 0.0).sum(axis=0) / np.maximum(cnt, 1), np.nan)
-        ss = np.where(ok, (L - mean) ** 2, 0.0).sum(axis=0)
+        cnt = ok.sum(axis=axis)
+        mean = np.where(cnt > 0, np.where(ok, L, 0.0).sum(axis=axis) / np.maximum(cnt, 1), np.nan)
+        ss = np.where(ok, (L - np.expand_dims(mean, axis)) ** 2, 0.0).sum(axis=axis)
         return np.where(cnt >= 2, np.sqrt((cnt - 1.0) / np.maximum(cnt, 1) * ss), np.nan)
 
 

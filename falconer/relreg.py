@@ -214,10 +214,12 @@ that class's pair rules.
 import math
 import time
 import zlib
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 import numpy as np
 
+from ._he_core import jackknife_cov as _jk_cov, jackknife_se as _jk_se_arr, make_logger
 from .results import Result
 
 __all__ = [
@@ -302,18 +304,23 @@ def center(x, strata=None):
 def jackknife_se(loo):
     """Delete-one-block jackknife standard error from the leave-one-block-out values:
     sqrt((B - 1) / B sum (loo - mean)^2) over all B values (NaN if any is NaN)."""
-    loo = np.asarray(loo, dtype=float)
-    n = len(loo)
-    return float(np.sqrt((n - 1) / n * ((loo - loo.mean()) ** 2).sum()))
+    return float(_jk_se_arr(loo, axis=0))
 
 
 def jackknife_cov(loo):
     """Jackknife covariance matrix of several quantities from their leave-one-block-out values,
     loo (B, k): (B - 1) / B D'D with D the deviations from the column means."""
+    return _jk_cov(np.asarray(loo, dtype=float))
+
+
+def _jk_finite(full, loo, min_blocks):
+    """(float(full), jackknife_se(finite loo)) if `full` is finite and at least `min_blocks`
+    deletions are finite, else (NaN, NaN)."""
     loo = np.asarray(loo, dtype=float)
-    B = loo.shape[0]
-    D = loo - loo.mean(axis=0)
-    return (B - 1) / B * D.T @ D
+    loo = loo[np.isfinite(loo)]
+    if not np.isfinite(full) or len(loo) < min_blocks:
+        return _NAN, _NAN
+    return float(full), jackknife_se(loo)
 
 
 def slope_loo(x, z, strata, block, n_blocks):
@@ -344,10 +351,7 @@ def jackknife_statistic(stat, block, n_blocks=100):
     block = np.asarray(block)
     full = stat(np.ones(len(block), dtype=bool))
     loo = np.array([stat(block != b) for b in range(n_blocks)], dtype=float)
-    loo = loo[np.isfinite(loo)]
-    if not np.isfinite(full) or len(loo) < n_blocks // 2:
-        return _NAN, _NAN
-    return float(full), float(np.sqrt((len(loo) - 1) / len(loo) * ((loo - loo.mean()) ** 2).sum()))
+    return _jk_finite(full, loo, n_blocks // 2)
 
 
 def jackknife_change(value, loo, reference, loo_reference):
@@ -709,10 +713,32 @@ def _standardize(Y1, Y2, valid, g, S):
     return Y1, Y2, scale
 
 
-def _jk_cols(L):
-    """Jackknife SEs of the columns of L (B, k), each as jackknife_se."""
-    B = L.shape[0]
-    return np.sqrt((B - 1) / B * ((L - L.mean(axis=0)) ** 2).sum(axis=0))
+def _mask_eval(P, ok, cache, max_cache=16):
+    """Evaluate a pair mask `ok` once (cached by bit-packed mask) for `fit` and `fit_cross`.
+    Returns `(n_ok, meta)` where `meta` is None if `n_ok < max(P.min_pairs, 3)`, else
+    `(p, s, blk, n_fam, n_clu, st_n, x, has_var, mean_pi, pre)`."""
+    key = np.packbits(ok).tobytes()
+    entry = cache.get(key)
+    if entry is not None:
+        cache.move_to_end(key)
+        return entry
+    n_ok = int(ok.sum())
+    if n_ok < max(P.min_pairs, 3):
+        entry = (n_ok, None)
+    else:
+        p, s, blk = P.pi[ok], P.g[ok], P.block[ok]
+        nf_v = len(np.unique(P.fam_code[ok])) if P.fam_code is not None else 0
+        nc_v = len(np.unique(P.unit_code[ok]))
+        sn_v = np.bincount(s, minlength=P.S)
+        x = _center_codes(p, s, P.S)
+        has_var = bool(np.any(x * x > 0))
+        mp = float(p.mean())
+        pre = _core_pre(p, x, s, blk, P.S, P.B) if has_var else None
+        entry = (n_ok, (p, s, blk, nf_v, nc_v, sn_v, x, has_var, mp, pre))
+    cache[key] = entry
+    if len(cache) > max_cache:
+        cache.popitem(last=False)
+    return entry
 
 
 def fit(pi, y1, y2, *, family=None, strata=None, relationship=None, expected=None, cluster=None,
@@ -745,12 +771,11 @@ def fit(pi, y1, y2, *, family=None, strata=None, relationship=None, expected=Non
     Pairs with missing sharing, stratum or relationship are left out; a trait uses the pairs
     with both values present."""
     t_start = time.time()
-    msgs = []
-    say = _sayer(msgs, log)
+    msgs, say = make_logger(log)
     P = _prepare(pi, y1, y2, family, strata, relationship, expected, cluster, blocks, n_blocks, standardize,
                  min_pairs, traits, say)
     n, T, B, S, names = P.n, P.T, P.B, P.S, P.names
-    pi, Y1, Y2, g, block, valid = P.pi, P.Y1, P.Y2, P.g, P.block, P.valid
+    Y1, Y2, block, valid = P.Y1, P.Y2, P.block, P.valid
 
     R = 4
     out = {k: np.full(T, _NAN) for k in ('weight', 'var_p', 'var_p_se', 'pair_r', 'pair_r_se', 'sd_pi')}
@@ -766,29 +791,27 @@ def fit(pi, y1, y2, *, family=None, strata=None, relationship=None, expected=Non
     n_fam, n_clu, n_bu = (np.zeros(T, dtype=np.int64) for _ in range(3))
     used = np.zeros((n, T), dtype=bool)
     one_pair = 0
+    mask_cache = OrderedDict()
 
     for t in range(T):
         ok = valid & np.isfinite(Y1[:, t]) & np.isfinite(Y2[:, t])
-        n_t = int(ok.sum())
+        n_t, meta = _mask_eval(P, ok, mask_cache)
         n_pairs[t] = n_t
-        if n_t < max(P.min_pairs, 3):
+        if meta is None:
             say('%s: %d pairs (fewer than %d): no estimate' % (names[t], n_t, max(P.min_pairs, 3)))
             continue
-        a, b, p, s, blk = Y1[ok, t], Y2[ok, t], pi[ok], g[ok], block[ok]
-        n_fam[t] = len(np.unique(P.fam_code[ok])) if P.fam_code is not None else 0
-        n_clu[t] = len(np.unique(P.unit_code[ok]))
-        cnt_s = np.bincount(s, minlength=S)
-        st_n[t] = cnt_s
+        p, s, blk, nf_v, nc_v, cnt_s, x, has_var, _, pre = meta
+        n_fam[t], n_clu[t], st_n[t] = nf_v, nc_v, cnt_s
         one_pair = max(one_pair, int(((cnt_s > 0) & (cnt_s < 2)).sum()))
         if not np.isfinite(P.scale[t]):
             say('%s: no variation: no estimate' % names[t])
             continue
-        x = _center_codes(p, s, S)
-        if not np.any(x * x > 0):
+        if not has_var:
             say('%s: sharing does not vary within any stratum on the pairs with this trait: no estimate' % names[t])
             continue
         used[:, t] = ok
-        c = _core(a, b, a, b, p, x, s, blk, S, B)
+        a, b = Y1[ok, t], Y2[ok, t]
+        c = _core(a, b, a, b, p, x, s, blk, S, B, _pre=pre)
         var_a[t], loo_va[t], var_a_se[t], var_a_cov[t] = c['est'], c['loo'], c['se'], c['cov']
         out['weight'][t], out['sd_pi'][t] = c['weight'], c['sd_pi']
         st_mean[t], st_sd[t] = c['stratum_mean_pi'], c['stratum_sd_pi']
@@ -799,7 +822,7 @@ def fit(pi, y1, y2, *, family=None, strata=None, relationship=None, expected=Non
         with np.errstate(invalid='ignore', divide='ignore'):
             h2[t] = var_a[t] / vp
             loo_h2[t] = loo_va[t] / lvp[None, :]
-            h2_se[t] = _jk_cols(loo_h2[t].T)
+            h2_se[t] = _jk_se_arr(loo_h2[t], axis=-1)
         out['pair_r'][t], loo_r[t], out['pair_r_se'][t] = c['pair_r'], c['loo_pair_r'], c['pair_r_se']
         n_bu[t] = c['n_blocks_used']
 
@@ -829,15 +852,6 @@ def fit(pi, y1, y2, *, family=None, strata=None, relationship=None, expected=Non
             say('  %-34s %12.6g  (se %.4g)' % (e.name, e.estimate, e.se))
     res.timing = dict(total=time.time() - t_start)
     return res
-
-
-def _sayer(msgs, log):
-    def say(*a):
-        line = ' '.join(str(x) for x in a)
-        msgs.append(line)
-        if log is not None:
-            log(line)
-    return say
 
 
 def _prepare(pi, y1, y2, family, strata, relationship, expected, cluster, blocks, n_blocks, standardize, min_pairs,
@@ -1003,8 +1017,8 @@ def _core(a1, a2, b1, b2, p, x, s, blk, S, B, _pre=None):
     w = js / (js + jd) if js + jd > 0 else 0.5
     lcomb = w * ld + (1 - w) * ls
     L = np.column_stack([ld, ls, lc, lcomb])
-    out = dict(est=np.array([vd, vs, vc, w * vd + (1 - w) * vs]), loo=L.T, se=_jk_cols(L), cov=jackknife_cov(L),
-               weight=w, sd_pi=pre['sd_pi'])
+    out = dict(est=np.array([vd, vs, vc, w * vd + (1 - w) * vs]), loo=L.T, se=_jk_se_arr(L, axis=0),
+               cov=jackknife_cov(L), weight=w, sd_pi=pre['sd_pi'])
     # per stratum and block sums
     idx, SB = pre['idx'], pre['SB']
 
@@ -1022,11 +1036,11 @@ def _core(a1, a2, b1, b2, p, x, s, blk, S, B, _pre=None):
             mz = zsb.sum(axis=1) / n_s
             lz = (zsb.sum(axis=1)[:, None] - zsb) / n_loo
             icpt[r], loo_ic[r] = mz, lz
-            icpt_se[r] = [jackknife_se(row) for row in lz]
+            icpt_se[r] = _jk_se_arr(lz, axis=-1)
             sl = slopes[r]
             icpt0[r] = mz - sl * mean_pi_s
             l0 = lz - loos[r][None, :] * loo_mpi
-            icpt0_se[r] = [jackknife_se(row) for row in l0]
+            icpt0_se[r] = _jk_se_arr(l0, axis=-1)
         out.update(intercept=icpt, loo_intercept=loo_ic, intercept_se=icpt_se, intercept_at_zero=icpt0,
                    intercept_at_zero_se=icpt0_se)
         # within-person covariance over members, pooled within strata, and its leave-one-block-out values
@@ -1076,7 +1090,7 @@ def _class_sharing(p, code, C, blk, B, expected):
         mean = psb.sum(axis=1) / n_c
         loo = (psb.sum(axis=1)[:, None] - psb) / (n_c[:, None] - nsb)
         sd = np.sqrt(np.bincount(code, weights=(p - mean[code]) ** 2, minlength=C) / n_c)
-    se = np.array([jackknife_se(row) for row in loo])
+    se = _jk_se_arr(loo, axis=-1)
     exp = np.asarray(expected, dtype=float)
     offset = mean - exp
     off_se = np.where(np.isfinite(exp), se, _NAN)
@@ -1354,12 +1368,6 @@ class CrossResult(Result):
         return self.n_pairs, np.isfinite(self.cov_a[..., 3])
 
 
-def _jk_last(x):
-    """Jackknife SE along the last axis (blocks) of x: sqrt((B - 1) var), var over the blocks."""
-    x = np.asarray(x, dtype=float)
-    return np.sqrt((x.shape[-1] - 1) * x.var(axis=-1))
-
-
 def _rg_arrays(g, ha, hb, lg, la, lb, least):
     """Elementwise rg = g / sqrt(ha hb) for arrays whose leave-one-block-out versions carry the
     blocks on their last axis.  An element is NaN unless ha and hb both exceed `least`.  In a
@@ -1374,7 +1382,7 @@ def _rg_arrays(g, ha, hb, lg, la, lb, least):
         per_block = lg / np.sqrt(denominator)
     per_block = np.where(np.isfinite(per_block), per_block, np.expand_dims(rg, -1))
     per_block = np.where(np.expand_dims(defined, -1), per_block, np.nan)
-    return rg, _jk_last(per_block), per_block
+    return rg, _jk_se_arr(per_block, axis=-1), per_block
 
 
 def genetic_correlation(cov, var_1, var_2, loo_cov, loo_1, loo_2, *, least=0.0):
@@ -1495,8 +1503,7 @@ def fit_cross(pi, y1, y2, *, family=None, strata=None, relationship=None, expect
     n_traits = 2).  Reference: relreg_lib.cross_regression (one pair) and
     ukbext_lib.cross_trait_table (all pairs) of the PI's round-2 package."""
     t_start = time.time()
-    msgs = []
-    say = _sayer(msgs, log)
+    msgs, say = make_logger(log)
     if variances not in ('own', 'common'):
         raise ValueError("variances must be 'own' or 'common', got %r" % (variances,))
     P = _prepare(pi, y1, y2, family, strata, relationship, expected, cluster, blocks, n_blocks, standardize,
@@ -1504,7 +1511,7 @@ def fit_cross(pi, y1, y2, *, family=None, strata=None, relationship=None, expect
     n, T, B, S, names = P.n, P.T, P.B, P.S, P.names
     if T < 2:
         raise ValueError('fit_cross needs at least two traits (y1, y2 of shape (n_pairs, n_traits)); use fit for one')
-    pi, Y1, Y2, g, block, valid = P.pi, P.Y1, P.Y2, P.g, P.block, P.valid
+    Y1, Y2, block, valid = P.Y1, P.Y2, P.block, P.valid
     fin = np.isfinite(Y1) & np.isfinite(Y2)
     R = 4
 
@@ -1529,38 +1536,12 @@ def fit_cross(pi, y1, y2, *, family=None, strata=None, relationship=None, expect
     def tag(i, j):
         return names[i] if i == j else '%s x %s' % (names[i], names[j])
 
-    from collections import OrderedDict
     mask_cache = OrderedDict()
-    _CACHE_MAX = 16
-
-    def _mask_entry(ok):
-        key = np.packbits(ok).tobytes()
-        entry = mask_cache.get(key)
-        if entry is not None:
-            mask_cache.move_to_end(key)
-            return entry
-        n_ij = int(ok.sum())
-        if n_ij < max(P.min_pairs, 3):
-            entry = (n_ij, None)
-        else:
-            p, s, blk = pi[ok], g[ok], block[ok]
-            nf_v = len(np.unique(P.fam_code[ok])) if P.fam_code is not None else 0
-            nc_v = len(np.unique(P.unit_code[ok]))
-            sn_v = np.bincount(s, minlength=S)
-            x = _center_codes(p, s, S)
-            has_var = bool(np.any(x * x > 0))
-            mp = float(p.mean())
-            pre = _core_pre(p, x, s, blk, S, B) if has_var else None
-            entry = (n_ij, (p, s, blk, nf_v, nc_v, sn_v, x, has_var, mp, pre))
-        mask_cache[key] = entry
-        if len(mask_cache) > _CACHE_MAX:
-            mask_cache.popitem(last=False)
-        return entry
 
     for i in range(T):
         for j in range(i, T):
             ok = valid & fin[:, i] & fin[:, j]
-            n_ij, meta = _mask_entry(ok)
+            n_ij, meta = _mask_eval(P, ok, mask_cache)
             n_pairs[i, j] = n_pairs[j, i] = n_ij
             if meta is None:
                 say('%s: %d pairs (fewer than %d): no estimate' % (tag(i, j), n_ij, max(P.min_pairs, 3)))
@@ -1611,7 +1592,7 @@ def fit_cross(pi, y1, y2, *, family=None, strata=None, relationship=None, expect
         den = np.sqrt(var_p[:, None] * var_p[None, :])
         cov_a_std = cov_a / den[:, :, None]
         loo_std = loo_cov_a / np.sqrt(loo_vp[:, None, :] * loo_vp[None, :, :])[:, :, None, :]
-        cov_a_std_se = np.sqrt((B - 1) / B * ((loo_std - loo_std.mean(axis=-1, keepdims=True)) ** 2).sum(axis=-1))
+        cov_a_std_se = _jk_se_arr(loo_std, axis=-1)
     if common:
         ha, hb, la, lb = vc, np.swapaxes(vc, 0, 1), loo_vc, np.swapaxes(loo_vc, 0, 1)
     else:
@@ -1782,8 +1763,7 @@ def gxe(pi, y1, y2, moderators, *, family=None, strata=None, relationship=None, 
     values).  Other arguments are as in `fit`; with several traits in y1, y2 each trait is fitted
     on its own.  Reference: ukbext_lib.moderated_regression of the PI's round-2 package."""
     t_start = time.time()
-    msgs = []
-    say = _sayer(msgs, log)
+    msgs, say = make_logger(log)
     pi = np.asarray(pi, dtype=float)
     n = len(pi)
     if hasattr(moderators, 'columns'):
@@ -1836,12 +1816,12 @@ def gxe(pi, y1, y2, moderators, *, family=None, strata=None, relationship=None, 
             h = Xtz_b.sum(0)
             coef[t, q] = np.linalg.solve(G, h)
             loo_coef[t, q] = np.array([np.linalg.solve(G - G_b[k], h - Xtz_b[k]) for k in range(B)]).T
-            coef_se[t, q] = _jk_cols(loo_coef[t, q].T)
+            coef_se[t, q] = _jk_se_arr(loo_coef[t, q], axis=-1)
         # rows: V_A, then one trend per moderator; converted to V_A units per response
         to_va = np.array([-0.5, 0.5, 1.0])[:, None]
         per = coef[t, :, K:] * to_va                                  # (3, K + 1)
         per_loo = loo_coef[t, :, K:, :] * to_va[..., None]            # (3, K + 1, B)
-        v_diff, v_sum = _jk_last(per_loo[0]) ** 2, _jk_last(per_loo[1]) ** 2
+        v_diff, v_sum = _jk_se_arr(per_loo[0], axis=-1) ** 2, _jk_se_arr(per_loo[1], axis=-1) ** 2
         tot = v_diff + v_sum
         w = np.divide(v_sum, tot, out=np.full(K + 1, 0.5), where=tot > 0)
         weight[t] = w
@@ -1849,7 +1829,7 @@ def gxe(pi, y1, y2, moderators, *, family=None, strata=None, relationship=None, 
         comb_loo = w[:, None] * per_loo[0] + (1 - w[:, None]) * per_loo[1]
         est = np.concatenate([per, comb[None]])                       # (4, K + 1)
         L = np.concatenate([per_loo, comb_loo[None]])                 # (4, K + 1, B)
-        se = _jk_last(L)
+        se = _jk_se_arr(L, axis=-1)
         var_a[t], loo_va[t], var_a_se[t] = est[:, 0], L[:, 0], se[:, 0]
         trend[t], loo_tr[t], trend_se[t] = est[:, 1:].T, L[:, 1:].transpose(1, 0, 2), se[:, 1:].T
     res = GxEResult(
@@ -1970,8 +1950,7 @@ def _pool_stack(parts):
         none = W == 0
         value = np.where(none, np.nan, value)
         lv = np.where(none[..., None], np.nan, lv)
-        B = lv.shape[-1]
-        jse = np.sqrt((B - 1) / B * ((lv - lv.mean(axis=-1, keepdims=True)) ** 2).sum(axis=-1))
+        jse = _jk_se_arr(lv, axis=-1)
         mse = np.where(none, np.nan, np.sqrt(1 / np.where(none, 1.0, W)))
     return value, jse, mse, lv, use.sum(axis=0), wn
 
@@ -2054,10 +2033,9 @@ def pool(fits, *, groups=None, reference=None, all_label='all'):
     for prm in params:
         filled = np.where(np.isfinite(loo[prm]), loo[prm], est[prm][..., None])
         dl = filled - filled[r][None]
-        B = dl.shape[-1]
         with np.errstate(invalid='ignore'):
             diff[prm] = est[prm] - est[prm][r][None]
-            dse[prm] = np.sqrt((B - 1) / B * ((dl - dl.mean(axis=-1, keepdims=True)) ** 2).sum(axis=-1))
+            dse[prm] = _jk_se_arr(dl, axis=-1)
         dloo[prm] = dl
     counts = np.stack([fits[k]._pool_count()[0] for k in reltypes])
     finite = np.stack([fits[k]._pool_count()[1] for k in reltypes])
@@ -2229,7 +2207,7 @@ def regression_over_estimates(values, X, loos, terms=None):
     solution = np.linalg.lstsq(design[rows], responses, rcond=None)[0]       # (P, 1 + B)
     beta, loo = solution[:, 0], solution[:, 1:]
     return _stats('regression_over_estimates',
-                  [('coef', t, b_, s_) for t, b_, s_ in zip(names, beta, _jk_last(loo))], 0,
+                  [('coef', t, b_, s_) for t, b_, s_ in zip(names, beta, _jk_se_arr(loo, axis=-1))], 0,
                   dict(loo=loo, n_rows=len(rows)))
 
 
@@ -2287,69 +2265,8 @@ def block_composite(result, members, *, regression='combined'):
     return _stats('block_composite', rows, 0, extra)
 
 
-def slope_within_and_between(pi, outcome, stratum, family, *, n_blocks=100):
-    """Within- and between-stratum parts of the regression of a pair-level outcome on
-    sharing.
-
-    With S_xx and S_xy the centered sums of squares and products of sharing and the outcome over
-    all pairs, and W_xx, W_xy the same after centering within each stratum,
-
-        slope = S_xy / S_xx = W_xy / S_xx + (S_xy - W_xy) / S_xx,
-
-    the two terms being the within and between contributions.  The within slope is W_xy / W_xx
-    and its weight w = W_xx / S_xx; the between slope is (S_xy - W_xy) / (S_xx - W_xx), the slope
-    of the strata means.  Example: the outcome 'both live in the same area' and strata from
-    who moved; the between part then holds any tendency of closer relatives to make the same
-    moving decision.  With few strata the between slope is very noisy, while its contribution
-    is not.  SEs are delete-one-block jackknife SEs, with blocks hashed from `family`.
-
-    Returns Statistics: slope[all pairs | within strata | between strata], weight[within
-    strata], contribution[within strata | between strata]; extra['loo'] (B, 4) holds the
-    leave-one-block-out total slope, within slope, between slope and w.
-    Reference: ukbext_lib.slope_within_and_between (which leaves the between slope blank)."""
-    x = np.asarray(pi, dtype=float)
-    y = np.asarray(outcome, dtype=float)
-    code, _ = _factorize(stratum)
-    keep = np.isfinite(x) & np.isfinite(y) & (code >= 0)
-    x, y, code = x[keep], y[keep], code[keep]
-    blk = assign_blocks(np.asarray(family, dtype=object)[keep], n_blocks=n_blocks)
-    x, y = x - x.mean(), y - y.mean()           # shifts change no slope; they keep the sums accurate
-    n_codes = int(code.max()) + 1 if len(code) else 0
-    cell = blk * n_codes + code
-    size = n_blocks * n_codes
-    # per (block, stratum) cell: count and raw sums
-    sums = np.stack([np.bincount(cell, weights=w, minlength=size).reshape(n_blocks, n_codes)
-                     for w in (np.ones_like(x), x, y, x * x, x * y)])               # (5, B, C)
-    full = sums.sum(axis=1)                                                       # (5, C)
-    drop = full[:, None, :] - sums                                                # (5, B, C)
-
-    def decompose(s):
-        """s: (5, ..., C) cell sums -> total, within, between, w (each (...))."""
-        n_c, sx_c, sy_c, sxx_c, sxy_c = s
-        n_t, sx_t, sy_t = n_c.sum(-1), sx_c.sum(-1), sy_c.sum(-1)
-        with np.errstate(all='ignore'):
-            sxx = sxx_c.sum(-1) - sx_t ** 2 / n_t
-            sxy = sxy_c.sum(-1) - sx_t * sy_t / n_t
-            safe = np.where(n_c > 0, n_c, 1.0)
-            wxx = (sxx_c - sx_c ** 2 / safe).sum(-1)
-            wxy = (sxy_c - sx_c * sy_c / safe).sum(-1)
-            return np.stack([sxy / sxx, wxy / wxx, (sxy - wxy) / (sxx - wxx), wxx / sxx], axis=-1)
-
-    est = decompose(full)
-    loo = decompose(drop)                                                         # (B, 4)
-    within_c, between_c = est[1] * est[3], est[0] - est[1] * est[3]
-    loo_within_c = loo[:, 1] * loo[:, 3]
-    loo_between_c = loo[:, 0] - loo_within_c
-    se = _jk_last(loo.T)
-    rows = [('slope', 'all pairs', est[0], se[0]), ('slope', 'within strata', est[1], se[1]),
-            ('slope', 'between strata', est[2], se[2]), ('weight', 'within strata', est[3], se[3]),
-            ('contribution', 'within strata', within_c, jackknife_se(loo_within_c)),
-            ('contribution', 'between strata', between_c, jackknife_se(loo_between_c))]
-    return _stats('slope_within_and_between', rows, int(keep.sum()), dict(loo=loo))
-
-
 # ---------------------------------------------------------------------------------------------
-# fits on subsets: by stratum, by class of trait, across traits
+# fits on subsets: by stratum, across traits
 # ---------------------------------------------------------------------------------------------
 
 def by_stratum(pi, stratum, y1, y2, family=None, *, reference=None, strata=None, cluster=None, blocks='hash',
@@ -2444,17 +2361,11 @@ def by_stratum(pi, stratum, y1, y2, family=None, *, reference=None, strata=None,
         if flag_mode:
             loo_con[k] = f1.loo_var_a - f0.loo_var_a
             loo_con_h2[k] = f1.loo_h2[:, 3, :] - f0.loo_h2[:, 3, :]
-            for t in range(T):
-                for r in range(4):
-                    if np.isfinite(loo_con[k, t, r]).all():
-                        con_se[k, t, r] = jackknife_se(loo_con[k, t, r])
-                if np.isfinite(loo_con_h2[k, t]).all():
-                    con_h2_se[k, t] = jackknife_se(loo_con_h2[k, t])
         else:
             loo_con[k] = filled(f1.loo_var_a, f1.var_a) - filled(f0.loo_var_a, f0.var_a)
             loo_con_h2[k] = filled(f1.loo_h2[:, 3, :], f1.h2[:, 3]) - filled(f0.loo_h2[:, 3, :], f0.h2[:, 3])
-            con_se[k] = _jk_cols(loo_con[k].reshape(-1, B).T).reshape(T, 4)
-            con_h2_se[k] = _jk_cols(loo_con_h2[k].T)
+        con_se[k] = _jk_se_arr(loo_con[k], axis=-1)
+        con_h2_se[k] = _jk_se_arr(loo_con_h2[k], axis=-1)
     msgs = []
     for lab in labels:
         msgs += ['[%s] %s' % (lab, m) for m in fits[lab].messages]
@@ -2518,126 +2429,6 @@ def mean_over_traits(fits, *, regression='combined', param='var_a', weights=None
     return mean_with_jackknife({t: v[t]['loo'][r] for t in use}, {t: float(v[t]['est'][r]) for t in use}, weights)
 
 
-def _halves(v, weights):
-    """Traits with both halves estimated (and a positive weight)."""
-    return [t for t, f in v.items() if np.isfinite(f['est'][1]) and np.isfinite(f['est'][0])
-            and (weights is None or weights.get(t, 0) > 0)]
-
-
-def halves_summary(fits, weights=None, *, param='var_a'):
-    """Squared-sum and squared-difference estimates averaged over traits, and their gap
-    (sq_sum - sq_diff), each with a between-trait-aware jackknife SE (`mean_with_jackknife`).
-
-    Under the model both regressions estimate V_A, so the expected gap is zero; a positive gap
-    points to something that makes pairs sharing more differ in their pair mean.  fits: a
-    multi-trait RelRegResult or {name: RelRegResult}; param 'var_a' or 'h2'.  Returns
-    dict(n_traits, mean_sq_sum, se_sq_sum, mean_sq_diff, se_sq_diff, gap, se_gap, z_gap).
-    Reference: sibibd_lib.halves_summary (keys sums / differences there)."""
-    v = _trait_views(fits, param)
-    out = dict(n_traits=0, mean_sq_sum=_NAN, se_sq_sum=_NAN, mean_sq_diff=_NAN, se_sq_diff=_NAN, gap=_NAN,
-               se_gap=_NAN, z_gap=_NAN)
-    traits = _halves(v, weights)
-    if not traits:
-        return out
-    w = None if weights is None else {t: weights[t] for t in traits}
-
-    def filled(loo, value):
-        return np.where(np.isfinite(loo), loo, value)
-    ms, ss, k = mean_with_jackknife({t: v[t]['loo'][1] for t in traits}, {t: float(v[t]['est'][1]) for t in traits}, w)
-    md, sd, _ = mean_with_jackknife({t: v[t]['loo'][0] for t in traits}, {t: float(v[t]['est'][0]) for t in traits}, w)
-    g, sg, _ = mean_with_jackknife({t: filled(v[t]['loo'][1], v[t]['est'][1]) - filled(v[t]['loo'][0], v[t]['est'][0]) for t in traits},
-                                   {t: float(v[t]['est'][1] - v[t]['est'][0]) for t in traits}, w)
-    out.update(n_traits=k, mean_sq_sum=ms, se_sq_sum=ss, mean_sq_diff=md, se_sq_diff=sd, gap=g, se_gap=sg,
-               z_gap=g / sg if sg > 0 else _NAN)
-    return out
-
-
-def halves_loo(fits, weights=None, *, param='var_a'):
-    """The weighted means of `halves_summary` with their leave-one-block-out arrays, for
-    comparing two sets of fits on the same blocks with `jackknife_change`.  Returns {'sq_sum':
-    (mean, loo), 'sq_diff': (mean, loo), 'gap': (mean, loo), 'traits': [...]}, or None when no
-    trait has both estimates.  Reference: sibibd_lib.halves_loo."""
-    v = _trait_views(fits, param)
-    traits = _halves(v, weights)
-    if not traits:
-        return None
-    w = np.array([1.0 if weights is None else float(weights[t]) for t in traits])
-    w = w / w.sum()
-    out = {'traits': traits}
-    for half, r in (('sq_sum', 1), ('sq_diff', 0)):
-        est = np.array([v[t]['est'][r] for t in traits])
-        out[half] = (float(w @ est), w @ np.array([np.where(np.isfinite(v[t]['loo'][r]), v[t]['loo'][r], v[t]['est'][r]) for t in traits]))
-    out['gap'] = (out['sq_sum'][0] - out['sq_diff'][0], out['sq_sum'][1] - out['sq_diff'][1])
-    return out
-
-
-def halves_by_class(fits, classes, *, param='var_a'):
-    """Per class of traits: mean squared-sum and squared-difference estimates, their gap and
-    their average (= the cross-product estimate), with SEs from the block-wise mean of the traits'
-    leave-one-block-out arrays (NaN entries are not filled here, unlike `halves_summary`).
-
-    fits: a multi-trait RelRegResult or {name: RelRegResult}; classes: {trait: class}.  Returns a
-    DataFrame with class, n_traits, sq_sum, se_sq_sum, sq_diff, se_sq_diff, gap, se_gap, z_gap,
-    cross_product, se_cross_product.  Reference: zipmech_lib.halves_by_class."""
-    import pandas as pd
-    v = _trait_views(fits, param)
-    rows = []
-    for c in list(dict.fromkeys(classes.values())):
-        have = [t for t in v if classes.get(t) == c and v[t]['est'][3] == v[t]['est'][3]]
-        if not have:
-            continue
-        s = np.mean([v[t]['loo'][1] for t in have], axis=0)
-        d = np.mean([v[t]['loo'][0] for t in have], axis=0)
-        ms, md = float(np.mean([v[t]['est'][1] for t in have])), float(np.mean([v[t]['est'][0] for t in have]))
-        se_gap = jackknife_se(s - d)
-        rows.append(dict(**{'class': c}, n_traits=len(have), sq_sum=ms, se_sq_sum=jackknife_se(s), sq_diff=md,
-                         se_sq_diff=jackknife_se(d), gap=ms - md, se_gap=se_gap,
-                         z_gap=(ms - md) / se_gap if se_gap > 0 else _NAN, cross_product=(ms + md) / 2,
-                         se_cross_product=jackknife_se((s + d) / 2)))
-    return pd.DataFrame(rows, columns=['class', 'n_traits', 'sq_sum', 'se_sq_sum', 'sq_diff', 'se_sq_diff', 'gap',
-                                       'se_gap', 'z_gap', 'cross_product', 'se_cross_product'])
-
-
-def class_summary(fits, classes, *, regression='combined', param='var_a'):
-    """Per class of traits: one regression's estimate averaged over the class's traits in the
-    flag = 1 fit and in the flag = 0 fit (for any two-level `by_stratum`: the non-reference and
-    the reference level), and their difference; SEs from the block-wise mean of the traits'
-    leave-one-block-out arrays.
-
-    fits: a multi-trait ByStratumResult or {trait: ByStratumResult}; classes: {trait: class}.  A
-    trait enters only if both fits have a finite estimate and finite leave-one-block-out arrays.
-    Returns a DataFrame with class, n_traits, estimate_1, se_1, estimate_0, se_0, difference, se, z.
-    Reference: zipmech_lib.strata_by_class."""
-    import pandas as pd
-    r = REGRESSIONS.index(regression)
-    if isinstance(fits, ByStratumResult):
-        items = {name: (fits, t) for t, name in enumerate(fits.traits)}
-    else:
-        items = {name: (f, 0) for name, f in fits.items()}
-
-    def view(f, t):
-        lab1, lab0 = f._pair()
-        out = {}
-        for key, lab in (('1', lab1), ('0', lab0)):
-            g = f.fits[lab]
-            out[key] = (float((g.var_a if param == 'var_a' else g.h2)[t, r]),
-                        (g.loo_var_a if param == 'var_a' else g.loo_h2)[t, r])
-        out['d'] = (out['1'][0] - out['0'][0], out['1'][1] - out['0'][1])
-        return out
-    views = {name: view(f, t) for name, (f, t) in items.items()}
-    rows = []
-    for c in dict.fromkeys(classes.values()):
-        have = [t for t in views if classes.get(t) == c and all(np.isfinite(views[t][k][1]).all() and views[t][k][0] == views[t][k][0]
-                                                                for k in ('1', '0'))]
-        if not have:
-            continue
-        mean = {k: float(np.mean([views[t][k][0] for t in have])) for k in ('1', '0', 'd')}
-        se = {k: jackknife_se(np.mean([views[t][k][1] for t in have], axis=0)) for k in mean}
-        rows.append(dict(**{'class': c}, n_traits=len(have), estimate_1=mean['1'], se_1=se['1'], estimate_0=mean['0'],
-                         se_0=se['0'], difference=mean['d'], se=se['d'], z=mean['d'] / se['d'] if se['d'] > 0 else _NAN))
-    return pd.DataFrame(rows, columns=['class', 'n_traits', 'estimate_1', 'se_1', 'estimate_0', 'se_0', 'difference', 'se', 'z'])
-
-
 def pair_correlation(y1, y2, family=None, *, blocks='hash', n_blocks=None, min_pairs=200):
     """Intraclass correlation of the two members (pairs entered in both orders), with
     leave-one-block-out values over `family`.  Returns (r, se, n_pairs, loo).  Reference:
@@ -2653,630 +2444,12 @@ def pair_correlation(y1, y2, family=None, *, blocks='hash', n_blocks=None, min_p
     return r, jackknife_se(loo), int(ok.sum()), loo
 
 
-# ---------------------------------------------------------------------------------------------
-# companion analyses: what goes with sharing besides the genome
-# ---------------------------------------------------------------------------------------------
 
-def _grp(strata, ok):
-    """Stratum labels of the rows `ok` (one stratum if None), as the package's `group`."""
-    if strata is None:
-        return np.zeros(int(np.sum(ok)), dtype=object)
-    return np.asarray(strata, dtype=object)[ok]
-
-
-def _mean_products(y1, y2, n):
-    """The members' cross-product averaged over the traits observed for that pair (pairs x traits input)."""
-    y1, y2 = np.asarray(y1, dtype=float).reshape(n, -1), np.asarray(y2, dtype=float).reshape(n, -1)
-    both = np.isfinite(y1) & np.isfinite(y2)
-    count = both.sum(axis=1)
-    with np.errstate(invalid='ignore', divide='ignore'):
-        return np.where(both, y1 * y2, 0.0).sum(axis=1) / np.where(count > 0, count, np.nan)
-
-
-def placebo(pi, label_1, label_2, *, strata=None, n_scores=5, n_draws=300, seed=1, min_pairs=200):
-    """Placebo trait: independent normal scores per cluster, redrawn n_draws times.
-
-    Each draw assigns every cluster label n_scores N(0, 1) scores, standardizes each score over
-    the 2 n members, and regresses the members' cross-product (averaged over scores) on sharing
-    (centered within stratum).  The mean slope over draws estimates the bias that a pure
-    cluster-level trait picks up through sharing differences between same-cluster and
-    different-cluster pairs; the SD over draws is the sampling spread of one such slope.  Among
-    pairs in one cluster, sharing is also centered within same/different, so the expected slope
-    is zero.  The random stream equals the reference's for the same seed.
-
-    label_1, label_2: each member's cluster.  Returns Statistics with mean_over_draws[<pairs>]
-    (se = Monte Carlo SE) and sd_over_draws[<pairs>] for 'all pairs' and 'pairs in one cluster'
-    (the latter when at least min_pairs such pairs exist); extra['slopes'] is (n_draws, 2).  Empty
-    with fewer than min_pairs pairs.  Reference: zipmech_lib.placebo_by_simulation."""
-    pi = np.asarray(pi, dtype=float)
-    has = np.array([a is not None and a == a and b is not None and b == b for a, b in zip(label_1, label_2)], dtype=bool)
-    ok = np.isfinite(pi) & has
-    if ok.sum() < min_pairs:
-        return _stats('placebo', [], int(ok.sum()), dict(slopes=np.zeros((0, 2))))
-    grp = _grp(strata, ok)
-    z1, z2 = np.asarray(label_1, dtype=object)[ok].astype(str), np.asarray(label_2, dtype=object)[ok].astype(str)
-    codes = np.unique(np.concatenate([z1, z2]), return_inverse=True)[1]
-    c1, c2 = codes[:len(z1)], codes[len(z1):]
-    same = c1 == c2
-    x_all = center(pi[ok], grp)
-    inside = np.array(['%s|%s' % (g, k) for g, k in zip(grp, same)], dtype=object)
-    x_in = center(pi[ok], inside)
-    rng = np.random.default_rng(seed)
-    slopes = np.full((n_draws, 2), np.nan)
-    for r in range(n_draws):
-        score = rng.normal(size=(codes.max() + 1, n_scores))
-        a, b = score[c1], score[c2]
-        people = np.concatenate([a, b])
-        a, b = (a - people.mean(0)) / people.std(0), (b - people.mean(0)) / people.std(0)
-        cp = (a * b).mean(axis=1)
-        z_all, z_in = center(cp, grp), center(cp, inside)
-        slopes[r, 0] = (x_all * z_all).sum() / (x_all ** 2).sum()
-        if same.sum() >= min_pairs:
-            slopes[r, 1] = (x_in[same] * z_in[same]).sum() / (x_in[same] ** 2).sum()
-    rows = [('mean_over_draws', 'all pairs', slopes[:, 0].mean(), slopes[:, 0].std(ddof=1) / math.sqrt(n_draws)),
-            ('sd_over_draws', 'all pairs', slopes[:, 0].std(ddof=1), _NAN)]
-    if np.isfinite(slopes[:, 1]).all():
-        rows += [('mean_over_draws', 'pairs in one cluster', slopes[:, 1].mean(), slopes[:, 1].std(ddof=1) / math.sqrt(n_draws)),
-                 ('sd_over_draws', 'pairs in one cluster', slopes[:, 1].std(ddof=1), _NAN)]
-    return _stats('placebo', rows, int(ok.sum()), dict(slopes=slopes, n_same=int(same.sum()), n_scores=n_scores,
-                                                       n_draws=n_draws, seed=seed))
-
-
-def _between_share(x, cluster):
-    """Intraclass correlation of x within clusters from a one-way ANOVA (unbalanced n0);
-    can be negative."""
-    codes = np.unique(cluster, return_inverse=True)[1]
-    counts = np.bincount(codes).astype(float)
-    k, n = len(counts), float(len(x))
-    if k < 2 or n <= k:
-        return _NAN
-    means = np.bincount(codes, weights=x) / counts
-    ssb = float((counts * (means - x.mean()) ** 2).sum())
-    ssw = float(((x - means[codes]) ** 2).sum())
-    msb, msw = ssb / (k - 1), ssw / (n - k)
-    n0 = (n - (counts ** 2).sum() / n) / (k - 1)
-    between = (msb - msw) / n0
-    return float(between / (between + msw)) if between + msw > 0 else _NAN
-
-
-def cluster_variance_of_sharing(pi, cluster, family, *, strata=None, n_perm=1000, seed=1, min_pairs=200):
-    """Share of the variance of sharing (stratum-centered) between clusters, with a permutation
-    null.  The null permutes the cluster labels of family-by-cluster units within stratum, so
-    pairs of one family in one cluster move together.
-
-    Returns Statistics: share_between_clusters, sd_between_clusters (in sharing units),
-    by_chance_mean, by_chance_95th, p (one-sided, with the +1 correction),
-    share_of_pairs_in_clusters_with_several_families (rounded to 0.01); extra['null'].  None
-    with fewer than min_pairs pairs.  The random stream equals the reference's for the same seed.
-    Reference: zipmech_lib.zip_variance_of_sharing."""
-    import pandas as pd
-    pi = np.asarray(pi, dtype=float)
-    ok = np.isfinite(pi) & np.array([z is not None and z == z for z in cluster], dtype=bool)
-    if ok.sum() < min_pairs:
-        return None
-    grp = _grp(strata, ok)
-    x = center(pi[ok], grp)
-    zc = np.unique(np.asarray(cluster, dtype=object)[ok].astype(str), return_inverse=True)[1]
-    unit = np.array(['%s|%s' % (f, z) for f, z in zip(np.asarray(family, dtype=object)[ok], zc)], dtype=object)
-    unit_code = np.unique(unit, return_inverse=True)[1]
-    first = np.unique(unit_code, return_index=True)[1]
-    unit_zip, unit_grp = zc[first], grp[first]
-    observed = _between_share(x, zc)
-    rng = np.random.default_rng(seed)
-    null = np.empty(n_perm)
-    for r in range(n_perm):
-        dealt = unit_zip.copy()
-        for g in pd.unique(unit_grp):
-            here = np.flatnonzero(unit_grp == g)
-            dealt[here] = unit_zip[rng.permutation(here)]
-        null[r] = _between_share(x, dealt[unit_code])
-    per = np.bincount(unit_zip)
-    several = np.isin(zc, np.flatnonzero(per >= 2))
-    rows = [('share_between_clusters', None, observed, _NAN),
-            ('sd_between_clusters', None, float(np.sqrt(max(observed, 0.0)) * x.std()), _NAN),
-            ('by_chance_mean', None, float(np.nanmean(null)), _NAN),
-            ('by_chance_95th', None, float(np.nanpercentile(null, 95)), _NAN),
-            ('p', None, float((1 + (null >= observed).sum()) / (1 + n_perm)), _NAN),
-            ('share_of_pairs_in_clusters_with_several_families', None, round(float(several.mean()), 2), _NAN)]
-    return _stats('cluster_variance_of_sharing', rows, int(ok.sum()), dict(null=null, seed=seed))
-
-
-_FIXED_NAMES = ('cp_plain', 'cp_cluster_fixed_effects', 'cp_between_clusters', 'fixed_effects_minus_plain')
-
-
-def cluster_fixed_effects(pi, cluster, y1, y2, family, *, strata=None, n_blocks=100, min_pairs=200):
-    """Cross-product slope on sharing among the pairs given (typically pairs in one cluster):
-    plain, within clusters (cluster fixed effects), and between cluster means (weighted by
-    pairs).
-
-    y1, y2: pairs x traits; the cross-product is averaged over the traits observed for that
-    pair.  Returns
-    Statistics: cp_plain, cp_cluster_fixed_effects, cp_between_clusters,
-    fixed_effects_minus_plain (SEs: jackknife over hash blocks of the cluster label, NaN unless
-    more than half of the deletions are finite) and se_family_jackknife (cp_plain's SE over
-    family blocks).  None with fewer than min_pairs pairs.  Reference:
-    zipmech_lib.zip_fixed_effects."""
-    pi = np.asarray(pi, dtype=float)
-    prods = _mean_products(y1, y2, len(pi))
-    ok = np.isfinite(pi) & np.isfinite(prods) & np.array([z is not None and z == z for z in cluster], dtype=bool)
-    if ok.sum() < min_pairs:
-        return None
-    grp = _grp(strata, ok)
-    zc = np.asarray(cluster, dtype=object)[ok].astype(str)
-    x, z = center(pi[ok], grp), center(prods[ok], grp)
-    code = np.unique(zc, return_inverse=True)[1]
-    n_cl = int(code.max()) + 1
-    zip_block = assign_blocks(zc, n_blocks=n_blocks)
-    # Deleting a zip_block drops whole clusters (each cluster label hashes to one block),
-    # so per-cluster means and within-cluster sums are invariant across deletions.
-    cl_blk = np.empty(n_cl, dtype=np.int64)
-    cl_blk[code] = zip_block
-    nc = np.bincount(code, minlength=n_cl).astype(float)
-    sxc = np.bincount(code, weights=x, minlength=n_cl)
-    szc = np.bincount(code, weights=z, minlength=n_cl)
-    den_c = np.where(nc > 0, nc, 1.0)
-    mxc, mzc = sxc / den_c, szc / den_c
-    xi, zi = x - mxc[code], z - mzc[code]
-    bn = np.bincount(zip_block, minlength=n_blocks).astype(float)
-    bsx = np.bincount(zip_block, weights=x, minlength=n_blocks)
-    bsz = np.bincount(zip_block, weights=z, minlength=n_blocks)
-    bsxx = np.bincount(zip_block, weights=x * x, minlength=n_blocks)
-    bsxz = np.bincount(zip_block, weights=x * z, minlength=n_blocks)
-    bin_xx = np.bincount(zip_block, weights=xi * xi, minlength=n_blocks)
-    bin_xz = np.bincount(zip_block, weights=xi * zi, minlength=n_blocks)
-    bac_xx = np.bincount(cl_blk, weights=nc * mxc * mxc, minlength=n_blocks)
-    bac_xz = np.bincount(cl_blk, weights=nc * mxc * mzc, minlength=n_blocks)
-
-    def _cfe_from_sums(kn, sx, sz, sxx, sxz, in_xx, in_xz, ac_xx, ac_xz):
-        with np.errstate(invalid='ignore', divide='ignore'):
-            xx = sxx - (sx * sx) / kn
-            xz = sxz - (sx * sz) / kn
-            valid_k = (kn >= min_pairs) & (xx > 0)
-            plain = np.where(valid_k, xz / xx, _NAN)
-            inside = np.where(valid_k & (in_xx > 0), in_xz / in_xx, _NAN)
-            b_xx = ac_xx - (sx * sx) / kn
-            b_xz = ac_xz - (sx * sz) / kn
-            across = np.where(valid_k & (b_xx > 0), b_xz / b_xx, _NAN)
-            diff = np.where(valid_k, inside - plain, _NAN)
-        return np.stack([plain, inside, across, diff], axis=-1)
-
-    t_n, t_sx, t_sz = bn.sum(), bsx.sum(), bsz.sum()
-    t_sxx, t_sxz = bsxx.sum(), bsxz.sum()
-    t_in_xx, t_in_xz = bin_xx.sum(), bin_xz.sum()
-    t_ac_xx, t_ac_xz = bac_xx.sum(), bac_xz.sum()
-    full = _cfe_from_sums(t_n, t_sx, t_sz, t_sxx, t_sxz, t_in_xx, t_in_xz, t_ac_xx, t_ac_xz)
-    loo = _cfe_from_sums(t_n - bn, t_sx - bsx, t_sz - bsz, t_sxx - bsxx, t_sxz - bsxz,
-                         t_in_xx - bin_xx, t_in_xz - bin_xz, t_ac_xx - bac_xx, t_ac_xz - bac_xz)
-    rows = []
-    for k, name in enumerate(_FIXED_NAMES):
-        fin = np.isfinite(loo[:, k])
-        rows.append((name, None, full[k], jackknife_se(loo[fin, k]) if fin.sum() > n_blocks // 2 else _NAN))
-    fam_block = assign_blocks(np.asarray(family, dtype=object)[ok], n_blocks=n_blocks)
-    fn = np.bincount(fam_block, minlength=n_blocks).astype(float)
-    fsx = np.bincount(fam_block, weights=x, minlength=n_blocks)
-    fsz = np.bincount(fam_block, weights=z, minlength=n_blocks)
-    fsxx = np.bincount(fam_block, weights=x * x, minlength=n_blocks)
-    fsxz = np.bincount(fam_block, weights=x * z, minlength=n_blocks)
-    kn = t_n - fn
-    kx, kz = t_sx - fsx, t_sz - fsz
-    with np.errstate(invalid='ignore', divide='ignore'):
-        kxx = (t_sxx - fsxx) - (kx * kx) / kn
-        kxz = (t_sxz - fsxz) - (kx * kz) / kn
-        loo_f = np.where((kn >= min_pairs) & (kxx > 0), kxz / kxx, _NAN)
-    rows.append(('se_family_jackknife', None, jackknife_se(loo_f), _NAN))
-    return _stats('cluster_fixed_effects', rows, int(ok.sum()), dict(loo=loo, loo_family=loo_f))
-
-
-def sharing_gap(pi, flag, family, *, strata=None, n_blocks=100, min_pairs=200):
-    """Difference in mean sharing between flag = 1 and flag = 0 pairs (within stratum), and the
-    reverse regression of the flag on sharing.
-
-    The second slope is the cross-product estimate of V_A for a 0/1 pair trait that equals the
-    flag (identical members when flag = 1).  Family-block jackknife.  Returns Statistics: gap, z,
-    share (fraction flagged), slope; extra holds the leave-one-block-out arrays.  Reference:
-    sibibd_lib.relatedness_gap (slope = reads_as_h2 there)."""
-    pi, flag = np.asarray(pi, dtype=float), np.asarray(flag, dtype=float)
-    ok = ~(np.isnan(pi) | np.isnan(flag))
-    rows_nan = [('gap', None, _NAN, _NAN), ('z', None, _NAN, _NAN), ('share', None, _NAN, _NAN), ('slope', None, _NAN, _NAN)]
-    if ok.sum() < min_pairs or flag[ok].std() == 0:
-        return _stats('sharing_gap', rows_nan, int(ok.sum()))
-    grp = _grp(strata, ok)
-    block = assign_blocks(np.asarray(family, dtype=object)[ok], n_blocks=n_blocks)
-    gap, loo_gap = slope_loo(flag[ok], pi[ok], grp, block, n_blocks)
-    h2, loo_h2 = slope_loo(pi[ok], flag[ok], grp, block, n_blocks)
-    se = jackknife_se(loo_gap)
-    rows = [('gap', None, gap, se), ('z', None, gap / se if se > 0 else _NAN, _NAN),
-            ('share', None, float(flag[ok].mean()), _NAN), ('slope', None, h2, jackknife_se(loo_h2))]
-    return _stats('sharing_gap', rows, int(ok.sum()), dict(loo_gap=loo_gap, loo_slope=loo_h2))
-
-
-def sharing_gap_given(pi, flag, other, family, *, strata=None, n_blocks=100, min_pairs=200):
-    """Sharing regressed on two pair flags jointly (all stratum-centered), family-block
-    jackknife.  Returns Statistics: gap and z for `flag`, gap_other and z_other for `other`; NaN
-    when either flag is constant or the two are almost collinear.  Reference:
-    sibibd_lib.gap_given."""
-    pi, flag, other = (np.asarray(v, dtype=float) for v in (pi, flag, other))
-    ok = np.isfinite(pi) & np.isfinite(flag) & np.isfinite(other)
-    nan_rows = [('gap', None, _NAN, _NAN), ('z', None, _NAN, _NAN), ('gap_other', None, _NAN, _NAN), ('z_other', None, _NAN, _NAN)]
-    if ok.sum() < min_pairs:
-        return _stats('sharing_gap_given', nan_rows, int(ok.sum()))
-    grp = _grp(strata, ok)
-    X = np.column_stack([center(flag[ok], grp), center(other[ok], grp)])
-    y = center(pi[ok], grp)
-    if X.std(axis=0).min() == 0 or abs(np.corrcoef(X.T)[0, 1]) > 0.999:
-        return _stats('sharing_gap_given', nan_rows, int(ok.sum()))
-    block = assign_blocks(np.asarray(family, dtype=object)[ok], n_blocks=n_blocks)
-    xtx, xty = np.zeros((n_blocks, 2, 2)), np.zeros((n_blocks, 2))
-    for b in np.unique(block):
-        m = block == b
-        xtx[b], xty[b] = X[m].T @ X[m], X[m].T @ y[m]
-    beta = np.linalg.solve(xtx.sum(0), xty.sum(0))
-    loo = np.array([np.linalg.solve(xtx.sum(0) - xtx[b], xty.sum(0) - xty[b]) for b in range(n_blocks)])
-    se = np.sqrt((n_blocks - 1) / n_blocks * ((loo - loo.mean(0)) ** 2).sum(0))
-    rows = [('gap', None, beta[0], se[0]), ('z', None, beta[0] / se[0] if se[0] > 0 else _NAN, _NAN),
-            ('gap_other', None, beta[1], se[1]), ('z_other', None, beta[1] / se[1] if se[1] > 0 else _NAN, _NAN)]
-    return _stats('sharing_gap_given', rows, int(ok.sum()), dict(loo=loo))
-
-
-def sharing_slope(pi, z, family, *, strata=None, keep=None, n_blocks=100, min_pairs=200):
-    """Slope of a pair-level quantity z on sharing with stratum intercepts and a family-block
-    jackknife, on the pairs in `keep` (default all).  A placebo for pair properties sharing
-    cannot cause.  Returns Statistics with `slope`; extra['loo'].  Reference:
-    sibibd_lib.expected_multiplier."""
-    x, t = np.asarray(pi, dtype=float), np.asarray(z, dtype=float)
-    ok = np.isfinite(x) & np.isfinite(t)
-    if keep is not None:
-        ok &= np.asarray(keep, dtype=bool)
-    if ok.sum() < min_pairs:
-        return _stats('sharing_slope', [('slope', None, _NAN, _NAN)], int(ok.sum()))
-    grp = _grp(strata, ok)
-    b, loo = slope_loo(x[ok], t[ok], grp, assign_blocks(np.asarray(family, dtype=object)[ok], n_blocks=n_blocks), n_blocks)
-    return _stats('sharing_slope', [('slope', None, b, jackknife_se(loo))], int(ok.sum()), dict(loo=loo))
-
-
-_BIAS_NAMES = ('slope_flag_on_sharing', 'extra_cross_product_flag', 'implied_bias', 'cp_pooled', 'cp_adjusted_for_flag',
-               'cp_within_flag_1', 'cp_within_flag_0', 'flag_1_minus_flag_0')
-
-
-def flag_bias(pi, flag, y1, y2, family, *, strata=None, n_blocks=100, min_pairs=200):
-    """Decomposition of the cross-product slope by a pair flag.
-
-    With all variables stratum-centered: gamma = slope of the flag on sharing, delta = the flag's
-    coefficient beside sharing in the regression of the cross-product, so that cp_pooled -
-    cp_adjusted_for_flag = gamma * delta exactly; plus the cross-product slope within each flag
-    value (needs min_pairs pairs of that value).  y1, y2: pairs x traits, cross-product averaged
-    over the traits observed for that pair.  Family-block jackknife SEs.  Returns Statistics with
-    slope_flag_on_sharing, extra_cross_product_flag, implied_bias, cp_pooled,
-    cp_adjusted_for_flag, cp_within_flag_1, cp_within_flag_0, flag_1_minus_flag_0; None with
-    fewer than min_pairs pairs.  Reference: zipmech_lib.coresidence_bias."""
-    pi = np.asarray(pi, dtype=float)
-    prods = _mean_products(y1, y2, len(pi))
-    flag = np.asarray(flag, dtype=float)
-    ok = np.isfinite(pi) & np.isfinite(flag) & np.isfinite(prods)
-    if ok.sum() < min_pairs:
-        return None
-    grp = _grp(strata, ok)
-    x, s, z = center(pi[ok], grp), center(flag[ok], grp), center(prods[ok], grp)
-    kind = flag[ok] == 1
-    inside = np.array(['%s|%s' % (g, k) for g, k in zip(grp, kind)], dtype=object)
-    xw, zw = center(pi[ok], inside), center(prods[ok], inside)
-    block = assign_blocks(np.asarray(family, dtype=object)[ok], n_blocks=n_blocks)
-    s_xx = np.bincount(block, weights=x * x, minlength=n_blocks)
-    s_xs = np.bincount(block, weights=x * s, minlength=n_blocks)
-    s_ss = np.bincount(block, weights=s * s, minlength=n_blocks)
-    s_xz = np.bincount(block, weights=x * z, minlength=n_blocks)
-    s_sz = np.bincount(block, weights=s * z, minlength=n_blocks)
-    k1 = kind.astype(float)
-    k0 = (~kind).astype(float)
-    n1 = np.bincount(block, weights=k1, minlength=n_blocks)
-    n0 = np.bincount(block, weights=k0, minlength=n_blocks)
-    w1_xx = np.bincount(block, weights=k1 * xw * xw, minlength=n_blocks)
-    w1_xz = np.bincount(block, weights=k1 * xw * zw, minlength=n_blocks)
-    w0_xx = np.bincount(block, weights=k0 * xw * xw, minlength=n_blocks)
-    w0_xz = np.bincount(block, weights=k0 * xw * zw, minlength=n_blocks)
-
-    def _bias_from_sums(xx, xs, ss, xz, sz, c1, v1, xz1, c0, v0, xz0, drop_b=None):
-        if xx <= 0:
-            return np.full(len(_BIAS_NAMES), np.nan)
-        gamma, pooled = float(xs / xx), float(xz / xx)
-        det = xx * ss - xs * xs
-        if det > 1e-24 * max(xx * ss, 1e-300):
-            adjusted = float((ss * xz - xs * sz) / det)
-            delta = float((xx * sz - xs * xz) / det)
-        else:
-            keep = np.ones(len(x), dtype=bool) if drop_b is None else (block != drop_b)
-            adjusted, delta = (float(v) for v in np.linalg.lstsq(
-                np.column_stack([x[keep], s[keep]]), z[keep], rcond=None)[0])
-        w1 = float(xz1 / v1) if c1 >= min_pairs and v1 > 0 else _NAN
-        w0 = float(xz0 / v0) if c0 >= min_pairs and v0 > 0 else _NAN
-        return np.array([gamma, delta, gamma * delta, pooled, adjusted, w1, w0, w1 - w0])
-
-    t = (s_xx.sum(), s_xs.sum(), s_ss.sum(), s_xz.sum(), s_sz.sum(),
-         n1.sum(), w1_xx.sum(), w1_xz.sum(), n0.sum(), w0_xx.sum(), w0_xz.sum())
-    full = _bias_from_sums(*t)
-    loo = np.array([_bias_from_sums(
-        t[0] - s_xx[b], t[1] - s_xs[b], t[2] - s_ss[b], t[3] - s_xz[b], t[4] - s_sz[b],
-        t[5] - n1[b], t[6] - w1_xx[b], t[7] - w1_xz[b], t[8] - n0[b], t[9] - w0_xx[b], t[10] - w0_xz[b],
-        drop_b=b) for b in range(n_blocks)])
-    rows = [(name, None, full[k], jackknife_se(loo[:, k]) if np.isfinite(loo[:, k]).all() else _NAN)
-            for k, name in enumerate(_BIAS_NAMES)]
-    return _stats('flag_bias', rows, int(ok.sum()), dict(loo=loo))
-
-
-def held_fixed_regression(pi, y1, y2, covariate, family, *, strata=None, keep=None, n_blocks=100, min_pairs=200):
-    """The three regressions on a subset of pairs (`keep`), with the squared sum, squared
-    difference and cross-product each averaged over the traits observed for that pair, plus the
-    cross-product and squared-difference slopes with a pair covariate (e.g. log distance) added
-    beside sharing.
-
-    Returns Statistics: var_a (precision-weighted, as in `fit`), var_a_sq_sum, var_a_sq_diff,
-    var_a_cross_product, extremeness (sq_sum - sq_diff), var_a_cross_product_held_fixed,
-    var_a_sq_diff_held_fixed (NaN without a covariate).  Family-block jackknife.  Reference:
-    zipmech_lib.apart_regression."""
-    pi = np.asarray(pi, dtype=float)
-    n = len(pi)
-    y1, y2 = (np.asarray(a, dtype=float).reshape(n, -1) for a in (y1, y2))
-    keep = np.ones(n, dtype=bool) if keep is None else np.asarray(keep, dtype=bool)
-    grp = np.asarray(strata, dtype=object) if strata is not None else np.zeros(n, dtype=object)
-    fam = np.asarray(family, dtype=object)
-    both = np.isfinite(y1) & np.isfinite(y2)
-    count = both.sum(axis=1)
-    with np.errstate(invalid='ignore', divide='ignore'):
-        sums = np.where(both, (y1 + y2) ** 2, 0.0).sum(axis=1) / np.where(count > 0, count, np.nan)
-        diffs = np.where(both, (y1 - y2) ** 2, 0.0).sum(axis=1) / np.where(count > 0, count, np.nan)
-        prods = np.where(both, y1 * y2, 0.0).sum(axis=1) / np.where(count > 0, count, np.nan)
-    names = ('var_a', 'var_a_sq_sum', 'var_a_sq_diff', 'var_a_cross_product', 'extremeness',
-             'var_a_cross_product_held_fixed', 'var_a_sq_diff_held_fixed')
-    vals = {k: (_NAN, _NAN) for k in names}
-    ok = keep & np.isfinite(pi) & np.isfinite(sums)
-    extra = {}
-    if ok.sum() >= min_pairs:
-        block = assign_blocks(fam[ok], n_blocks=n_blocks)
-        bs, loo_s = slope_loo(pi[ok], sums[ok], grp[ok], block, n_blocks)
-        bd, loo_d = slope_loo(pi[ok], diffs[ok], grp[ok], block, n_blocks)
-        hs, hd, loo_s, loo_d = bs / 2, -bd / 2, loo_s / 2, -loo_d / 2
-        vs, vd = jackknife_se(loo_s) ** 2, jackknife_se(loo_d) ** 2
-        w = vs / (vs + vd) if vs + vd > 0 else 0.5
-        vals.update(var_a=(w * hd + (1 - w) * hs, jackknife_se(w * loo_d + (1 - w) * loo_s)),
-                    var_a_sq_sum=(hs, math.sqrt(vs)), var_a_sq_diff=(hd, math.sqrt(vd)),
-                    var_a_cross_product=((hs + hd) / 2, jackknife_se((loo_s + loo_d) / 2)),
-                    extremeness=(hs - hd, jackknife_se(loo_s - loo_d)))
-        extra.update(weight=w, loo_sq_sum=loo_s, loo_sq_diff=loo_d)
-        if covariate is not None:
-            d = np.asarray(covariate, dtype=float)
-            okd = ok & np.isfinite(d)
-            if okd.sum() >= min_pairs:
-                x, k = center(pi[okd], grp[okd]), center(d[okd], grp[okd])
-                block_d = assign_blocks(fam[okd], n_blocks=n_blocks)
-                nb_ = np.bincount(block_d, minlength=n_blocks)
-                s_xx = np.bincount(block_d, weights=x * x, minlength=n_blocks)
-                s_xk = np.bincount(block_d, weights=x * k, minlength=n_blocks)
-                s_kk = np.bincount(block_d, weights=k * k, minlength=n_blocks)
-                t_n, t_xx, t_xk, t_kk = int(nb_.sum()), float(s_xx.sum()), float(s_xk.sum()), float(s_kk.sum())
-
-                def _held_jk(target, sc):
-                    zz = center(target[okd], grp[okd])
-                    s_xz = np.bincount(block_d, weights=x * zz, minlength=n_blocks)
-                    s_kz = np.bincount(block_d, weights=k * zz, minlength=n_blocks)
-                    t_xz, t_kz = float(s_xz.sum()), float(s_kz.sum())
-
-                    def _one(cnt, xx, xk, kk, xz, kz, drop_b=None):
-                        if cnt < min_pairs:
-                            return _NAN
-                        det = xx * kk - xk * xk
-                        if det > 1e-24 * max(xx * kk, 1e-300):
-                            return float(sc * (kk * xz - xk * kz) / det)
-                        use = np.ones(len(x), dtype=bool) if drop_b is None else (block_d != drop_b)
-                        return float(sc * np.linalg.lstsq(
-                            np.column_stack([x[use], k[use]]), zz[use], rcond=None)[0][0])
-
-                    full = _one(t_n, t_xx, t_xk, t_kk, t_xz, t_kz)
-                    loo = np.array([_one(t_n - int(nb_[b]), t_xx - s_xx[b], t_xk - s_xk[b], t_kk - s_kk[b],
-                                         t_xz - s_xz[b], t_kz - s_kz[b], drop_b=b)
-                                    for b in range(n_blocks)], dtype=float)
-                    loo = loo[np.isfinite(loo)]
-                    if not np.isfinite(full) or len(loo) < n_blocks // 2:
-                        return _NAN, _NAN
-                    return float(full), float(np.sqrt((len(loo) - 1) / len(loo) * ((loo - loo.mean()) ** 2).sum()))
-
-                vals['var_a_sq_diff_held_fixed'] = _held_jk(diffs, -0.5)
-                vals['var_a_cross_product_held_fixed'] = _held_jk(prods, 1.0)
-    return _stats('held_fixed_regression', [(k, None, vals[k][0], vals[k][1]) for k in names], int(ok.sum()), extra)
-
-
-def sharing_predictors(pi, predictors, family, *, strata=None, n_blocks=100, joint_coverage=0.9, min_pairs=200):
-    """Standardized regressions of sharing on pair properties, one at a time and jointly.
-
-    Everything is stratum-centered and scaled to SD 1.  `alone`: each predictor on the pairs
-    that have it.  `joint`: all predictors observed in at least joint_coverage of the pairs with
-    sharing, on the complete cases (tiny ridge for collinear columns).  Family-block jackknife
-    SEs.  predictors: a DataFrame or dict of columns.  Returns (DataFrame with predictor,
-    coverage, coef_alone, se_alone, z_alone, coef_joint, se_joint, z_joint; dict(r2_joint,
-    n_joint)).  Reference: sibibd_lib.relatedness_predictors."""
-    import pandas as pd
-    if not isinstance(predictors, pd.DataFrame):
-        predictors = pd.DataFrame(predictors)
-    pi = np.asarray(pi, dtype=float)
-    fam = np.asarray(family, dtype=object)
-    grp = np.asarray(strata, dtype=object) if strata is not None else np.zeros(len(pi), dtype=object)
-    have = np.isfinite(pi)
-    rows = {}
-    for col in predictors.columns:
-        x = pd.to_numeric(predictors[col], errors='coerce').to_numpy(dtype=float)
-        ok = have & np.isfinite(x)
-        row = dict(predictor=col, coverage=float(ok.sum() / max(have.sum(), 1)), coef_alone=np.nan, se_alone=np.nan,
-                   z_alone=np.nan, coef_joint=np.nan, se_joint=np.nan, z_joint=np.nan)
-        if ok.sum() >= min_pairs:
-            xc, yc = center(x[ok], grp[ok]), center(pi[ok], grp[ok])
-            if xc.std() > 0 and yc.std() > 0:
-                b, loo = slope_loo(xc / xc.std(), yc / yc.std(), np.zeros(int(ok.sum()), dtype=object),
-                                   assign_blocks(fam[ok], n_blocks=n_blocks), n_blocks)
-                se = jackknife_se(loo)
-                row.update(coef_alone=float(b), se_alone=se, z_alone=float(b / se) if se > 0 else np.nan)
-        rows[col] = row
-    info = dict(r2_joint=_NAN, n_joint=0)
-    cols = [c for c in predictors.columns
-            if predictors[c].notna().to_numpy()[have].mean() >= joint_coverage and predictors[c].std() > 0]
-    X = predictors[cols].apply(pd.to_numeric, errors='coerce').to_numpy(dtype=float) if cols else np.zeros((len(pi), 0))
-    ok = have & np.isfinite(X).all(axis=1)
-    if cols and ok.sum() >= max(min_pairs, 5 * len(cols)):
-        Xc = np.column_stack([center(X[ok, j], grp[ok]) for j in range(len(cols))])
-        sd = Xc.std(axis=0)
-        kp = sd > 0
-        Xc, used = Xc[:, kp] / sd[kp], [c for c, k in zip(cols, kp) if k]
-        y = center(pi[ok], grp[ok])
-        y = y / y.std()
-        block = assign_blocks(fam[ok], n_blocks=n_blocks)
-        k = Xc.shape[1]
-        xtx, xty = np.zeros((n_blocks, k, k)), np.zeros((n_blocks, k))
-        for b in range(n_blocks):
-            m = block == b
-            xtx[b], xty[b] = Xc[m].T @ Xc[m], Xc[m].T @ y[m]
-        ridge = 1e-9 * np.eye(k)
-        beta = np.linalg.solve(xtx.sum(0) + ridge, xty.sum(0))
-        loo = np.array([np.linalg.solve(xtx.sum(0) - xtx[b] + ridge, xty.sum(0) - xty[b]) for b in range(n_blocks)])
-        se = np.sqrt((n_blocks - 1) / n_blocks * ((loo - loo.mean(0)) ** 2).sum(0))
-        for j, col in enumerate(used):
-            rows[col].update(coef_joint=float(beta[j]), se_joint=float(se[j]),
-                             z_joint=float(beta[j] / se[j]) if se[j] > 0 else np.nan)
-        info = dict(r2_joint=float(1 - ((y - Xc @ beta) ** 2).sum() / (y ** 2).sum()), n_joint=k)
-    return pd.DataFrame(list(rows.values())), info
-
-
-def split_correlation(a, b, family, *, whole=None, strata=None, n_blocks=100, trim=None, min_pairs=200):
-    """Correlation between sharing measured on two independently segregating genome halves
-    (e.g. odd and even chromosomes), stratum-centered.  Segregation alone gives zero; a positive
-    correlation measures family-level variance in sharing.
-
-    Returns Statistics: r (jackknife SE), z, family_sd (sqrt of the covariance), share (the
-    covariance over the variance of `whole`, default the mean of the halves; jackknife SE).
-    trim: first drop pairs with either half beyond trim SDs of its stratum mean.  Reference:
-    sibibd_lib.split_correlation."""
-    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
-    w = (a + b) / 2 if whole is None else np.asarray(whole, dtype=float)
-    ok = np.isfinite(a) & np.isfinite(b) & np.isfinite(w)
-    names = ('r', 'z', 'family_sd', 'share')
-    nan_rows = [(k, None, _NAN, _NAN) for k in names]
-    if ok.sum() < min_pairs:
-        return _stats('split_correlation', nan_rows, int(ok.sum()))
-    grp = np.asarray(strata, dtype=object) if strata is not None else np.zeros(len(a), dtype=object)
-    fam = np.asarray(family, dtype=object)
-    if trim is not None:
-        ac, bc = center(a[ok], grp[ok]), center(b[ok], grp[ok])
-        inside = (np.abs(ac) <= trim * ac.std()) & (np.abs(bc) <= trim * bc.std())
-        ok[np.flatnonzero(ok)[~inside]] = False
-        if ok.sum() < min_pairs:
-            return _stats('split_correlation', nan_rows, int(ok.sum()))
-    ac, bc, wc = center(a[ok], grp[ok]), center(b[ok], grp[ok]), center(w[ok], grp[ok])
-    block = assign_blocks(fam[ok], n_blocks=n_blocks)
-    sums = [np.bincount(block, weights=v, minlength=n_blocks) for v in (ac * bc, ac * ac, bc * bc, wc * wc, np.ones(len(ac)))]
-    tot = [v.sum() for v in sums]
-    r = tot[0] / np.sqrt(tot[1] * tot[2])
-    share = tot[0] / tot[3]
-    with np.errstate(invalid='ignore', divide='ignore'):
-        rest = [t - v for t, v in zip(tot, sums)]
-        loo_r, loo_share = rest[0] / np.sqrt(rest[1] * rest[2]), rest[0] / rest[3]
-    cov = tot[0] / tot[4]
-    se_r = jackknife_se(loo_r)
-    rows = [('r', None, r, se_r), ('z', None, r / se_r if se_r > 0 else _NAN, _NAN),
-            ('family_sd', None, float(np.sqrt(max(cov, 0.0))), _NAN), ('share', None, share, jackknife_se(loo_share))]
-    return _stats('split_correlation', rows, int(ok.sum()), dict(loo_r=loo_r, loo_share=loo_share))
-
-
-# ---------------------------------------------------------------------------------------------
-# links between pair properties (chain_lib)
-# ---------------------------------------------------------------------------------------------
-
-def rank_link(x, y, block, n_blocks=100, min_pairs=200, group=None):
-    """Spearman-type correlation of two pair properties on the pairs with both, with a
-    jackknife SE.  With `group`, each property is ranked within group as a fraction and
-    group-centered.  Returns (estimate, se).  Reference: chain_lib.rank_link."""
-    import pandas as pd
-    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
-    group = None if group is None else np.asarray(group, dtype=object)
-
-    def ranks(v, g):
-        if g is None:
-            return pd.Series(v).rank().to_numpy()
-        r = pd.Series(v).groupby(g).rank(pct=True)
-        return (r - r.groupby(g).transform('mean')).to_numpy()
-
-    def stat(keep):
-        ok = keep & np.isfinite(x) & np.isfinite(y)
-        if ok.sum() < min_pairs:
-            return _NAN
-        g = None if group is None else group[ok]
-        a, b = ranks(x[ok], g), ranks(y[ok], g)
-        return float(np.corrcoef(a, b)[0, 1]) if a.std() > 0 and b.std() > 0 else _NAN
-    return jackknife_statistic(stat, block, n_blocks)
-
-
-def _flag_gap_value(flag, y, ok, min_side, hold=None):
-    yes, no = ok & (flag == 1), ok & (flag == 0)
-    if min(int(yes.sum()), int(no.sum())) < min_side:
-        return _NAN
-    if hold is None:
-        return float(y[yes].mean() - y[no].mean())
-    use = yes | no
-    A = np.column_stack([np.ones(int(use.sum())), flag[use], hold[use]])
-    return float(np.linalg.lstsq(A, y[use], rcond=None)[0][1])
-
-
-def flag_gap(flag, y, block, n_blocks=100, min_side=100, hold=None):
-    """Mean of y among flag = 1 pairs minus flag = 0 pairs (or, with `hold`, the flag's
-    coefficient in an OLS with the held columns), jackknifed over `block`; NaN when either side
-    has fewer than min_side pairs.  Returns (estimate, se).  Reference: chain_lib.flag_gap."""
-    flag, y = np.asarray(flag, dtype=float), np.asarray(y, dtype=float)
-    block = np.asarray(block)
-    base = np.isfinite(flag) & np.isfinite(y)
-    if hold is not None:
-        hold = np.asarray(hold, dtype=float).reshape(len(y), -1)
-        base &= np.isfinite(hold).all(axis=1)
-    use = base & ((flag == 1) | (flag == 0))
-    f_u, y_u = flag[use], y[use]
-    blk_raw = block[use]
-    if blk_raw.dtype.kind in 'iu':
-        blk = np.where((blk_raw >= 0) & (blk_raw < n_blocks), blk_raw, n_blocks).astype(np.int64)
-    else:
-        blk = np.full(len(blk_raw), n_blocks, dtype=np.int64)
-        for b in range(n_blocks):
-            blk[blk_raw == b] = b
-    B1 = n_blocks + 1
-    is1 = f_u == 1
-    n1_b = np.bincount(blk, weights=is1.astype(float), minlength=B1)
-    n0_b = np.bincount(blk, weights=(~is1).astype(float), minlength=B1)
-    t_n1, t_n0 = float(n1_b.sum()), float(n0_b.sum())
-    if hold is None:
-        y1_b = np.bincount(blk, weights=np.where(is1, y_u, 0.0), minlength=B1)
-        y0_b = np.bincount(blk, weights=np.where(~is1, y_u, 0.0), minlength=B1)
-        t_y1, t_y0 = float(y1_b.sum()), float(y0_b.sum())
-        full = float(t_y1 / t_n1 - t_y0 / t_n0) if min(t_n1, t_n0) >= min_side else _NAN
-        kn1, kn0 = t_n1 - n1_b[:n_blocks], t_n0 - n0_b[:n_blocks]
-        with np.errstate(invalid='ignore', divide='ignore'):
-            loo = np.where(np.minimum(kn1, kn0) >= min_side,
-                           (t_y1 - y1_b[:n_blocks]) / kn1 - (t_y0 - y0_b[:n_blocks]) / kn0, _NAN)
-    else:
-        A = np.column_stack([np.ones(len(y_u)), f_u, hold[use]])
-        G_b = _block_xtx(A, blk, B1)
-        h_b = _block_xtz(A, y_u, blk, B1)
-        G_tot, h_tot = G_b.sum(0), h_b.sum(0)
-
-        def _solve_gap(G, h, c1, c0, drop_b=None):
-            if min(c1, c0) < min_side:
-                return _NAN
-            ev = np.linalg.eigvalsh(G)
-            if ev[-1] > 0 and ev[0] > 1e-12 * ev[-1]:
-                try:
-                    return float(np.linalg.solve(G, h)[1])
-                except np.linalg.LinAlgError:
-                    pass
-            m_u = np.ones(len(y_u), dtype=bool) if drop_b is None else (blk != drop_b)
-            return float(np.linalg.lstsq(A[m_u], y_u[m_u], rcond=None)[0][1])
-
-        full = _solve_gap(G_tot, h_tot, t_n1, t_n0)
-        loo = np.array([_solve_gap(G_tot - G_b[b], h_tot - h_b[b], t_n1 - n1_b[b], t_n0 - n0_b[b], drop_b=b)
-                        for b in range(n_blocks)], dtype=float)
-    loo = loo[np.isfinite(loo)]
-    if not np.isfinite(full) or len(loo) < n_blocks // 2:
-        return _NAN, _NAN
-    return float(full), float(np.sqrt((len(loo) - 1) / len(loo) * ((loo - loo.mean()) ** 2).sum()))
+# Paper-specific UKB zip-code, co-residence, and companion diagnostics (defined in relreg_diag)
+from .relreg_diag import (  # noqa: E402, F401
+    _BIAS_NAMES, _FIXED_NAMES, _flag_gap_value, _grp, _mean_products,
+    class_summary, cluster_fixed_effects, cluster_variance_of_sharing, flag_bias, flag_gap,
+    halves_by_class, halves_loo, halves_summary, held_fixed_regression, placebo, rank_link,
+    sharing_gap, sharing_gap_given, sharing_predictors, sharing_slope, slope_within_and_between,
+    split_correlation,
+)

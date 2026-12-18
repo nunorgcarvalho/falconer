@@ -50,7 +50,7 @@ from falconer.fam_impute.transmission._chain import ChainOptions  # noqa: E402
 from falconer.fam_impute.transmission._trace import trace_pedigree  # noqa: E402
 from falconer.fam_impute.transmission._window import couple_window  # noqa: E402
 from falconer.fam_impute._snipar_lik import block_posterior, ParentPrior  # noqa: E402
-from falconer.fam_impute._snipar_pcov import SniparFamilies, NAN_INT, hap_ibd  # noqa: E402
+from falconer.fam_impute._snipar_lik import SniparFamilies, NAN_INT, hap_ibd  # noqa: E402
 from falconer.ped_impute.segments import SegmentIndex  # noqa: E402
 
 

@@ -403,9 +403,9 @@ class Snipar(Method):
         return freqs, mate
 
     def _pcov_block(self, plan, block, c):
-        r"""snipar's per-cell posterior (F5's recomputation, `_snipar_pcov`) added to
+        r"""snipar's per-cell posterior (`_snipar_lik.block_posterior` under HWE priors) added to
         `plan.pcov_sums`: see `_pcov_add`."""
-        from .._snipar_pcov import SniparFamilies, block_posterior, NAN_INT
+        from .._snipar_lik import SniparFamilies, block_posterior, NAN_INT
         st = plan.state
         opt = st.options
         if st.var is None:
@@ -415,12 +415,11 @@ class Snipar(Method):
         if c.ph is not None:
             pa = np.asarray(c.ph)
             PH8 = np.where((pa >= 0) & (pa <= 1), pa, NAN_INT).astype(np.int8)
-        hm, V, D = block_posterior(st.var, G8, c.freqs, c.ibd, c.pos, core=block.core, PH=PH8,
-                                   mate=c.mate, use_backup=bool(opt['backup']),
-                                   half_window=int(opt['half_window']),
-                                   ibd_threshold=float(opt['ibd_threshold']))
-        Sm = np.where(c.called, c.gp + hm, 2.0 * hm)
-        self._pcov_add(plan, block, c.S, Sm, V, D)
+        lp = block_posterior(st.var, G8, c.freqs, c.ibd, c.pos, core=block.core, PH=PH8,
+                             mate=c.mate, use_backup=bool(opt['backup']),
+                             half_window=int(opt['half_window']),
+                             ibd_threshold=float(opt['ibd_threshold']))
+        self._pcov_add(plan, block, c.S, lp.S, lp.V, lp.D)
 
     _v_freq32 = True       # V (`_snipar_pcov`) uses the core's float32 frequency
 

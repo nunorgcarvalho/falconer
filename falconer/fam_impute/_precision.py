@@ -753,31 +753,23 @@ def precision_plan(fam, probands, *, pcov=True, key='glaive', max_batch=MAX_BATC
     idx, rows, w = node_entries(fam, en, ew[keep])
     rows_u, W = assemble(t, et[keep][idx], rows, w)
     # accuracies
+    from ._blup import build_gaussian_plan
     var_t, tau2_self, _ = parent_moments(fam, tg.slots[:, 0], tg.slots[:, 1])
     tau2 = np.maximum(tau2, 0.0)
-    theta, theta_perp = accuracy(tau2, var_t, tau2_self)
     used = np.abs(Wn.data) > _N_REL_EPS
     n_rel = np.bincount(et[used], minlength=t).astype(np.float64)
     s1 = np.bincount(et, weights=Wn.data, minlength=t)
     s2 = np.bincount(et, weights=Wn.data ** 2, minlength=t)
     eff_n = np.where(n_rel > 0, s1 ** 2 / (s2 + 1e-30), 0.0)
-    sl = tg.slots[tg.target]
-    status = np.where((sl >= 0) & fam.genotyped[np.maximum(sl, 0)], 0, 1).astype(np.int8)
-    rep_row = fam.row[tg.rep]
-    tid = np.where(tg.couple >= 0, np.char.add('c', rep_row.astype(str)),
-                   np.char.add('p', rep_row.astype(str)))
     clab = fam.components().label[tg.rep]
     group = np.unique(clab, return_inverse=True)[1].astype(np.int64).ravel()
     diag = {'form': 'precision', 'n_latent': sys_.n_latent, 'n_observed': sys_.n_observed,
             'n_latent_components': int(sys_.component.max()) + 1 if sys_.n_latent else 0,
             'n_batches': len(sys_.batches), 'factor_nnz': sys_.factor_nnz,
             'n_targets_phantom_parent': int(np.unique(ph_t).size), 'degree': None}
-    return GaussianPlan(
-        key=key, rows=rows_u, W=W, probands=probands, target=tg.target, theta=theta,
-        theta_perp=theta_perp, tau2=tau2, status=status, var_target=var_t,
-        n_relatives=n_rel, eff_n_relatives=eff_n, target_ids=tid, weights='blup', pcov=pc,
-        diagnostics=diag, slots=tg.slots, rep=tg.rep, rep_row=rep_row, group=group,
-        solver=np.full(t, 'precision'), tau2_self=tau2_self, theta_perp_by=None, classes=None)
+    return build_gaussian_plan(
+        GaussianPlan, fam, probands, tg, rows_u, W, tau2, var_t, tau2_self,
+        n_rel, eff_n, group, np.full(t, 'precision'), key=key, pcov=pc, diag=diag)
 
 
 # ---- node targets (design section 6) ---------------------------------------------------------------

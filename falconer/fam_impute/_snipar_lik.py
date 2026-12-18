@@ -60,7 +60,136 @@ from collections import namedtuple
 
 import numpy as np
 
-from ._snipar_pcov import NAN_INT, _HAPS, _TRANS, _agg, _possible, _ratio_mask, hap_ibd
+NAN_INT = -11                      # snipar.config.nan_integer
+_HAPS = ((0, 0), (0, 1), (1, 0), (1, 1))          # the core's haplotype pair order h00..h11
+# prob_offspring_on_parent[i, j, k] of the core
+_TRANS = np.array([[[1.0, 0.0, 0.0], [0.5, 0.5, 0.0], [0.0, 1.0, 0.0]],
+                   [[0.5, 0.5, 0.0], [0.25, 0.5, 0.25], [0.0, 0.5, 0.5]],
+                   [[0.0, 1.0, 0.0], [0.0, 0.5, 0.5], [0.0, 0.0, 1.0]]])
+# one-parent cases the core writes as a constant (no ratio in f): gp=0 with children (0,1);
+# gp=1 with (0,0) or (2,2); gp=2 with (1,2), at IBD1.
+_PAR1_CONST = frozenset([0 * 9 + 0 * 3 + 1, 0 * 9 + 1 * 3 + 0, 1 * 9 + 0, 1 * 9 + 2 * 3 + 2,
+                         2 * 9 + 1 * 3 + 2, 2 * 9 + 2 * 3 + 1])
+
+
+def _ratio_mask(kind, state):
+    """(n_codes,) bool: the core's formula for the code is a ratio in f."""
+    if kind == 'sib' or state == 0:
+        return np.zeros(27 if kind == 'par' else 9, dtype=bool)
+    r = np.ones(27, dtype=bool)
+    if state == 1:
+        r[list(_PAR1_CONST)] = False
+    return r
+
+
+def hap_ibd(h1, h2, half_window, threshold):
+    """The core's haplotype IBD along the last axis: the share of agreeing sites in the window
+    [i - half_window, i + half_window] (clipped to the array) above `threshold`, and the two
+    alleles equal at i.  Missing codes compare like values, as in the core."""
+    eq = (h1 == h2)
+    L = eq.shape[-1]
+    cum = np.concatenate([np.zeros(eq.shape[:-1] + (1,), dtype=np.int64),
+                          np.cumsum(eq, axis=-1, dtype=np.int64)], axis=-1)
+    i = np.arange(L)
+    lo, hi = np.maximum(0, i - half_window), np.minimum(L, i + half_window + 1)
+    pct = (cum[..., hi] - cum[..., lo]) / (hi - lo).astype(np.float64)
+    return (pct > threshold) & eq
+
+
+class SniparFamilies:
+    """The core's families grouped by number of children and kind, from `impute_arrays`'
+    output: `offspring[f]` the local rows of family f's children (the core's order), `parent[f]`
+    the local row of its genotyped parent (-1 none).  `iid` labels the local rows (the ids in
+    the IBD dictionary)."""
+
+    def __init__(self, offspring, parent, iid):
+        parent = np.asarray(parent, dtype=np.int64)
+        self.n = parent.size
+        self.iid = np.asarray(iid).astype(str)
+        self.groups = []
+        k_of = np.array([len(o) for o in offspring], dtype=np.int64)
+        keys = []
+        for k in np.unique(k_of):
+            for single in (False, True):
+                fams = np.flatnonzero((k_of == k) & ((parent >= 0) == single))
+                if not fams.size:
+                    continue
+                kids = np.array([offspring[f] for f in fams], dtype=np.int64).reshape(fams.size, k)
+                I, J = [], []
+                for i in range(1, k):
+                    for j in range(i):
+                        I.append(i)
+                        J.append(j)
+                I, J = np.array(I, dtype=np.int64), np.array(J, dtype=np.int64)
+                pid = np.arange(len(keys), len(keys) + fams.size * I.size).reshape(fams.size, I.size)
+                for r in range(fams.size):
+                    for i, j in zip(I, J):
+                        keys.append((self.iid[kids[r, i]], self.iid[kids[r, j]]))
+                self.groups.append(dict(k=int(k), single=single, fam=fams, kids=kids,
+                                        parent=parent[fams], I=I, J=J, pid=pid))
+        self.pair_keys = keys
+        self._seg_key, self._seg = None, None
+
+    def _segments(self, ibd):
+        if self._seg_key is ibd:
+            return self._seg
+        st, en, sv, ptr = [], [], [], [0]
+        for a, b in self.pair_keys:
+            s = ibd.get((a, b))
+            if s is None:
+                s = ibd.get((b, a))
+            if s:
+                s = np.asarray(s, dtype=np.int64).reshape(-1, 3)
+                o = np.argsort(s[:, 0], kind='stable')
+                st.append(s[o, 0])
+                en.append(s[o, 1])
+                sv.append(s[o, 2])
+                ptr.append(ptr[-1] + s.shape[0])
+            else:
+                ptr.append(ptr[-1])
+        cat = (lambda x: np.concatenate(x) if x else np.zeros(0, dtype=np.int64))
+        self._seg = (cat(st), cat(en), cat(sv), np.asarray(ptr, dtype=np.int64))
+        self._seg_key = ibd
+        return self._seg
+
+    def states(self, ibd, pos):
+        """(n_pairs, b) int8 IBD state of each pair at `pos`, -1 where no segment covers it."""
+        npair = len(self.pair_keys)
+        pos = np.asarray(pos, dtype=np.int64)
+        out = np.full((npair, pos.size), -1, dtype=np.int8)
+        if not npair or not pos.size or not ibd:
+            return out
+        st, en, sv, ptr = self._segments(ibd)
+        if not st.size:
+            return out
+        base = int(max(st.max(), en.max(), pos.max())) + 2
+        key = np.repeat(np.arange(npair, dtype=np.int64), np.diff(ptr)) * base + st
+        step = max(1, (1 << 21) // max(pos.size, 1))
+        for a in range(0, npair, step):
+            p = np.arange(a, min(npair, a + step), dtype=np.int64)
+            q = p[:, None] * base + pos[None, :]
+            g = np.searchsorted(key, q, side='right') - 1
+            ok = (g >= ptr[p][:, None]) & (g >= 0)
+            gs = np.maximum(g, 0)
+            ok &= en[gs] >= pos[None, :]
+            out[p] = np.where(ok, sv[gs], -1).astype(np.int8)
+        return out
+
+
+def _agg(mask, mu, V):
+    """(mean, mean V, spread, K) over the axis-1 entries selected by `mask`."""
+    K = mask.sum(1)
+    Ks = np.maximum(K, 1)
+    m = np.where(mask, mu, 0.0).sum(1) / Ks
+    v = np.where(mask, V, 0.0).sum(1) / Ks
+    d = np.where(mask, (mu - m[:, None]) ** 2, 0.0).sum(1) / Ks
+    return m, v, d, K
+
+
+def _possible(child, parent):
+    """The core's is_possible_child (False where either call is missing)."""
+    return (((parent == 2) & (child >= 1) & (child <= 2)) | ((parent == 1) & (child >= 0) & (child <= 2))
+            | ((parent == 0) & (child >= 0) & (child <= 1)))
 
 # ordered allele pairs of a genotype
 _ORD = {0: ((0, 0),), 1: ((0, 1), (1, 0)), 2: ((1, 1),)}

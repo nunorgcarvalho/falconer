@@ -398,8 +398,7 @@ class SniparRel(Snipar):
         return ibd
 
     def impute_block(self, plan, block):
-        from .._snipar_lik import block_posterior
-        from .._snipar_pcov import SniparFamilies, NAN_INT
+        from .._snipar_lik import SniparFamilies, block_posterior, NAN_INT
         st, opt = plan.state, plan.state.options
         if st.ibd_mode != 'infer':
             if st.lin is None:

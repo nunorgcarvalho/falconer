@@ -214,46 +214,11 @@ class GWASResult(Result):
 # --------------------------------------------------------------------------
 # genotype sources
 # --------------------------------------------------------------------------
-class _Source(object):
+from .geno import GenoSource as _GenoSource
+
+
+class _Source(_GenoSource):
     """Genotypes as given: 2-bit packed (Bed, (packed, n)) or a dense (n, m) matrix."""
-
-    def __init__(self, geno, what='geno'):
-        self.packed = None
-        if isinstance(geno, tuple):
-            if len(geno) != 2:
-                raise ValueError('%s: a tuple must be (packed, n)' % what)
-            self.packed = np.ascontiguousarray(geno[0], dtype=np.uint8)
-            self.n = int(geno[1])
-        elif hasattr(geno, 'packed') and hasattr(geno, 'n'):          # falconer.geno.Bed
-            self.packed = np.ascontiguousarray(geno.packed, dtype=np.uint8)
-            self.n = int(geno.n)
-        else:
-            self.dense = np.asarray(geno)
-            if self.dense.ndim != 2:
-                raise ValueError('%s must be an (n, m) dosage matrix, a falconer.geno.Bed, or a '
-                                 '(packed, n) tuple' % what)
-            if self.dense.dtype.kind not in 'biuf':
-                raise ValueError('%s: dosages must be numbers' % what)
-            self.n, self.m = self.dense.shape
-            return
-        if self.packed.ndim != 2 or self.packed.shape[1] != (self.n + 3) // 4:
-            raise ValueError('%s: packed genotypes must be (m, ceil(n/4)) = (m, %d), got %s'
-                             % (what, (self.n + 3) // 4, self.packed.shape))
-        self.m = self.packed.shape[0]
-        self.bps = self.packed.shape[1]
-
-    def raw(self, rows, lo, hi, out):
-        """(hi-lo, n) float64 raw dosages (NaN or negative = missing)."""
-        w = hi - lo
-        n = self.n if rows is None else len(rows)
-        X = out[:w * n].reshape(w, n)
-        if self.packed is not None:
-            g = _LUT[self.packed[lo:hi]].reshape(w, -1)[:, :self.n]
-            X[...] = g if rows is None else g[:, rows]
-        else:
-            g = self.dense[:, lo:hi] if rows is None else self.dense[rows, lo:hi]
-            X[...] = g.T
-        return X
 
     def centered(self, rows, lo, hi, starts, out):
         X = self.raw(rows, lo, hi, out)

@@ -80,9 +80,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ._tools import import_tool
+from ._he_core import (jackknife_cov, make_logger, orthonormalize_covariates,
+                       prep_y_X as _prep_y_X, sd_from_cov as _sd, shares as _shares,
+                       shares_cov_delta)
+from .geno import geno_n_rows as _n_rows, geno_slicer
 from .grm import DGRMOperator, DominanceOperator
-from .he import HEResult, _sd, _shares
+from .he import HEResult
 from .pca import Standardized
 from .threads import available_cpus, blas_threads
 
@@ -416,34 +419,13 @@ def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jac
 def _blocks_of(geno, keep, n_blocks, n_threads, op_cls=Standardized):
     """Per-block operators (`pca.Standardized` or `grm.DominanceOperator`) over contiguous site
     blocks of one genotype input (Bed, (packed, n) tuple or dense (n, m) dosages), rows `keep`."""
-    if isinstance(geno, tuple):
-        packed, n_all = geno
-        packed = np.asarray(packed)
-        m, sub = packed.shape[0], (lambda lo, hi: (packed[lo:hi], int(n_all)))
-    elif hasattr(geno, 'packed') and hasattr(geno, 'n'):
-        packed, n_all = geno.packed, int(geno.n)
-        m, sub = packed.shape[0], (lambda lo, hi: (packed[lo:hi], n_all))
-    else:
-        G = np.asarray(geno)
-        if G.ndim != 2:
-            raise ValueError('geno must be an (n, m) dosage matrix, a falconer.geno.Bed, or a '
-                             '(packed, n) tuple')
-        n_all, m = G.shape
-        sub = (lambda lo, hi: G[:, lo:hi])
+    n_all, m, sub = geno_slicer(geno, what='geno')
     if m < n_blocks:
         raise ValueError('n_blocks (%d) exceeds the number of sites (%d)' % (n_blocks, m))
     edges = np.linspace(0, m, n_blocks + 1).round().astype(np.int64)
     ops = [op_cls(sub(edges[b], edges[b + 1]), individuals=keep, n_threads=n_threads)
            for b in range(n_blocks)]
     return ops, int(n_all), int(m)
-
-
-def _n_rows(geno):
-    if isinstance(geno, tuple):
-        return int(geno[1])
-    if hasattr(geno, 'packed') and hasattr(geno, 'n'):
-        return int(geno.n)
-    return int(np.shape(geno)[0])
 
 
 def fit_streaming(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=50, seed=0,
@@ -481,13 +463,7 @@ def fit_streaming(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=5
     standardized (frequencies from the individuals used); HEStreamResult.individuals gives
     the rows used."""
     t_start = time.time()
-    msgs = []
-
-    def say(*a):
-        line = ' '.join(str(x) for x in a)
-        msgs.append(line)
-        if log is not None:
-            log(line)
+    msgs, say = make_logger(log)
 
     if se not in ('jackknife', 'sandwich', None, 'none'):
         raise ValueError("se must be 'jackknife', 'sandwich' or None, got %r" % (se,))
@@ -505,34 +481,7 @@ def fit_streaming(geno, y, X=None, *, grm_names=None, diagonal=False, n_probes=5
     n_all = _n_rows(genos[0])
     if any(_n_rows(g) != n_all for g in genos):
         raise ValueError('every genotype input must have the same individuals')
-    y = np.asarray(y, dtype=np.float64)
-    if y.ndim == 2 and y.shape[1] == 1:
-        y = y[:, 0]
-    if y.ndim != 1 or y.shape[0] != n_all:
-        raise ValueError('y must be (n,) with one value per individual (%d), got shape %s'
-                         % (n_all, y.shape))
-    if X is None:
-        X = np.zeros((n_all, 0))
-        cnames = []
-    else:
-        X = np.asarray(X, dtype=np.float64)
-        X = X[:, None] if X.ndim == 1 else X
-        if X.shape[0] != n_all:
-            raise ValueError('X must have one row per individual (%d), got %s' % (n_all, X.shape))
-        cnames = list(covariate_names) if covariate_names is not None else \
-            ['x%d' % (j + 1) for j in range(X.shape[1])]
-        if len(cnames) != X.shape[1]:
-            raise ValueError('covariate_names must name each column of X')
-    if add_intercept:
-        X = np.column_stack([np.ones(n_all), X])
-        cnames = ['intercept'] + cnames
-    if X.shape[1] == 0:
-        raise ValueError('no fixed effects: add_intercept=False needs covariates in X')
-    keep = np.flatnonzero(np.isfinite(y) & np.all(np.isfinite(X), axis=1))
-    if len(keep) < n_all:
-        say('%d of %d individuals have the phenotype and every covariate observed' % (len(keep), n_all))
-    if len(keep) < 10:
-        raise ValueError('there are <10 individuals in analysis.')
+    keep, y, X, cnames = _prep_y_X(n_all, y, X, add_intercept, covariate_names, say)
     n_blocks = int(n_blocks)
     if n_blocks < (2 if jackknife else 1):
         raise ValueError('n_blocks must be at least 2 for the jackknife')
@@ -561,13 +510,9 @@ def _fit_ops(ops, terms, comps, yk, Xk, cnames, individuals, *, diagonal, n_prob
     (with jackknife=False): standard errors from the randomized Gaussian sandwich
     (`_sandwich_streaming`) plus the Monte Carlo variance of the random traces."""
     K = len(comps)
-    inout = import_tool('fastgreml', 'inout')
-    from scipy.linalg import qr
-
     t0 = time.time()
     n = len(yk)
-    Xk, cnames = inout.independent_columns(Xk, cnames, say)
-    Q, _ = qr(Xk, mode='economic')
+    Q, cnames = orthonormalize_covariates(Xk, cnames, say)
     timing = dict(timing or {})
     timing['setup'] = timing.get('setup', 0.0) + time.time() - t0
     # the dense steps are small next to the passes over the genotypes; BLAS threads spinning
@@ -581,20 +526,10 @@ def _fit_ops(ops, terms, comps, yk, Xk, cnames, individuals, *, diagonal, n_prob
     shares = _shares(theta)
     n_se = int(n_probes) if se_probes is None else int(min(max(1, se_probes), n_probes))
     if jackknife:
-        f = (n_blocks - 1) / n_blocks
-
-        def jcov(Zj):
-            D = Zj - Zj.mean(axis=0)
-            return f * D.T @ D
-
-        cov, scov = jcov(jk), jcov(_shares(jk))
+        cov, scov = jackknife_cov(jk), jackknife_cov(_shares(jk))
     elif sandwich:
         cov = out['cov_sandwich'] + out['cov_mc']
-        tot = theta.sum()
-        J = np.zeros((K + 2, K + 1))                      # d(shares, h2) / d(theta)
-        J[:K + 1] = (np.eye(K + 1) - shares[:K + 1, None]) / tot
-        J[K + 1] = (np.r_[np.ones(K), 0.0] - shares[K + 1]) / tot
-        scov = J @ cov @ J.T
+        scov = shares_cov_delta(theta, cov, shares)
     else:
         cov, scov = np.full((K + 1, K + 1), np.nan), np.full((K + 2, K + 2), np.nan)
     shares_se = _sd(scov)
@@ -626,39 +561,6 @@ def _fit_ops(ops, terms, comps, yk, Xk, cnames, individuals, *, diagonal, n_prob
     return res
 
 
-def _prep_y_X(n_all, y, X, add_intercept, covariate_names, say):
-    """Validate y and X, prepend intercept if requested, and return (keep, y, X, cnames)."""
-    y = np.asarray(y, dtype=np.float64)
-    if y.ndim == 2 and y.shape[1] == 1:
-        y = y[:, 0]
-    if y.ndim != 1 or y.shape[0] != n_all:
-        raise ValueError('y must be (n,) with one value per individual (%d), got shape %s'
-                         % (n_all, y.shape))
-    if X is None:
-        X = np.zeros((n_all, 0))
-        cnames = []
-    else:
-        X = np.asarray(X, dtype=np.float64)
-        X = X[:, None] if X.ndim == 1 else X
-        if X.shape[0] != n_all:
-            raise ValueError('X must have one row per individual (%d), got %s' % (n_all, X.shape))
-        cnames = list(covariate_names) if covariate_names is not None else \
-            ['x%d' % (j + 1) for j in range(X.shape[1])]
-        if len(cnames) != X.shape[1]:
-            raise ValueError('covariate_names must name each column of X')
-    if add_intercept:
-        X = np.column_stack([np.ones(n_all), X])
-        cnames = ['intercept'] + cnames
-    if X.shape[1] == 0:
-        raise ValueError('no fixed effects: add_intercept=False needs covariates in X')
-    keep = np.flatnonzero(np.isfinite(y) & np.all(np.isfinite(X), axis=1))
-    if len(keep) < n_all:
-        say('%d of %d individuals have the phenotype and every covariate observed' % (len(keep), n_all))
-    if len(keep) < 10:
-        raise ValueError('there are <10 individuals in analysis.')
-    return keep, y, X, cnames
-
-
 def fit_dominance(geno, y, X=None, *, with_additive=True, grm_names=None, diagonal=False,
                   n_probes=50, seed=0, se='jackknife', n_blocks=100, add_intercept=True,
                   covariate_names=None, max_memory_gb=1.0, log=None, n_threads=1, se_probes=20):
@@ -674,13 +576,7 @@ def fit_dominance(geno, y, X=None, *, with_additive=True, grm_names=None, diagon
 
     Returns an HEStreamResult with component names ['add', 'dom'] (or ['dom']) by default."""
     t_start = time.time()
-    msgs = []
-
-    def say(*a):
-        line = ' '.join(str(x) for x in a)
-        msgs.append(line)
-        if log is not None:
-            log(line)
+    msgs, say = make_logger(log)
 
     if se not in ('jackknife', 'sandwich', None, 'none'):
         raise ValueError("se must be 'jackknife', 'sandwich' or None, got %r" % (se,))
@@ -750,15 +646,8 @@ def fit_dgrm(geno, y, X=None, *, method='between_chroms', chrom=None, with_grm=T
     se_probes    probes used for the sandwich traces (default 20, capped at n_probes)
 
     Returns an HEStreamResult."""
-    from scipy.linalg import qr
     t_start = time.time()
-    msgs = []
-
-    def say(*a):
-        line = ' '.join(str(x) for x in a)
-        msgs.append(line)
-        if log is not None:
-            log(line)
+    msgs, say = make_logger(log)
 
     if se not in ('sandwich', None, 'none'):
         raise ValueError("fit_dgrm: se must be 'sandwich' or None, got %r" % (se,))
@@ -782,10 +671,8 @@ def fit_dgrm(geno, y, X=None, *, method='between_chroms', chrom=None, with_grm=T
     keep, y, X, cnames = _prep_y_X(n_all, y, X, add_intercept, covariate_names, say)
     t0 = time.time()
     op = DGRMOperator(geno, method=method, chrom=chrom, individuals=keep, n_threads=nt)
-    inout = import_tool('fastgreml', 'inout')
     yk = y[keep]
-    Xk, cnames = inout.independent_columns(X[keep], cnames, say)
-    Q, _ = qr(Xk, mode='economic')
+    Q, cnames = orthonormalize_covariates(X[keep], cnames, say)
     n, c = len(yk), Q.shape[1]
     timing = dict(setup=time.time() - t0)
 
@@ -861,11 +748,7 @@ def fit_dgrm(geno, y, X=None, *, method='between_chroms', chrom=None, with_grm=T
     n_se = int(B) if se_probes is None else int(min(max(1, se_probes), B))
     if sandwich:
         cov = cov_sw + cov_mc
-        tot = theta.sum()
-        J = np.zeros((K + 2, K + 1))
-        J[:K + 1] = (np.eye(K + 1) - shares[:K + 1, None]) / tot
-        J[K + 1] = (np.r_[np.ones(K), 0.0] - shares[K + 1]) / tot
-        scov = J @ cov @ J.T
+        scov = shares_cov_delta(theta, cov, shares)
     else:
         cov = np.full((K + 1, K + 1), np.nan)
         scov = np.full((K + 2, K + 2), np.nan)

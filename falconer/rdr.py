@@ -213,6 +213,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ._he_core import make_logger, prep_covariates
 from .results import Result
 
 __all__ = ['RDRResult', 'fit', 'fixed_effect_variance', 'parental_pcs', 'within_family_share',
@@ -849,13 +850,7 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
                          "Haseman-Elston), got %r" % (method,))
     if stream and pc_effect != 'fixed':
         raise ValueError("RDR operators (rdr.operators) need pc_effect='fixed'")
-    msgs = []
-
-    def say(*a):
-        line = ' '.join(str(x) for x in a)
-        msgs.append(line)
-        if log is not None:
-            log(line)
+    msgs, say = make_logger(log)
 
     from .he_pairs import SparseGRMs, _issparse
     sparse_in = isinstance(grms, SparseGRMs) or _issparse(grms) or \
@@ -917,15 +912,11 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
                              'individual (%d)' % n_all)
         wfu = PCWithinFamilyUnits(exact=arrs[0], sibships=arrs[1], usable=arrs[2],
                                 min_units=int(wfu.min_units))
-    Xo = None if X is None else np.asarray(X, dtype=np.float64)
-    if Xo is not None:
-        Xo = Xo[:, None] if Xo.ndim == 1 else Xo
-        if Xo.shape[0] != n_all:
-            raise ValueError('X must have one row per individual (%d), got %s' % (n_all, Xo.shape))
-    xnames = [] if Xo is None else (list(covariate_names) if covariate_names is not None
-                                     else ['x%d' % (j + 1) for j in range(Xo.shape[1])])
-    if Xo is not None and len(xnames) != Xo.shape[1]:
-        raise ValueError('covariate_names must name each column of X')
+    if X is None:
+        Xo, xnames = None, []
+    else:
+        Xo, xnames = prep_covariates(n_all, X, add_intercept=False, covariate_names=covariate_names,
+                                     require_nonempty=False)
     ok = np.isfinite(y)
     if Xo is not None:
         ok &= np.all(np.isfinite(Xo), axis=1)

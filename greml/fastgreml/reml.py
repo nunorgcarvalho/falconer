@@ -238,7 +238,9 @@ class PCGSolver(_Base):
         self.n_factor = 0
         self.t_chol = self.t_solve = None
         self.logdet = None
-        self.cg_expect = 5
+        self._theta_factored = None
+        self._logdet_factored = None
+        self.cg_expect = 3
         self.ny = None
 
     def _store_params(self, theta):
@@ -261,17 +263,25 @@ class PCGSolver(_Base):
         self.direct_now = False
         self.logdet = None
         if self.kind == 'chol':
-            if self.t_chol is not None and self.t_solve is not None:
-                # refine only if ~2 solves (main + AI) x cg_expect steps x (precondition +
-                # product ~ 2 direct solves) is cheaper than factorising again
-                self.refactor = self.refactor or (4.0 * self.cg_expect * self.t_solve > self.t_chol)
-            if not self.refactor:
+            if (self._theta_factored is not None and not self.refactor
+                    and np.array_equal(theta, self._theta_factored)):
+                self.direct_now = True
+                self.logdet = self._logdet_factored
+                return True
+            need_refactor = self.refactor
+            if not need_refactor and self.t_chol is not None and self.t_solve is not None:
+                # refine only if ~1 main solve (+ minor AI solve) x cg_expect steps x
+                # (precondition + product ~ 2 direct solves) is cheaper than factorising again
+                need_refactor = (2.2 * self.cg_expect * self.t_solve > self.t_chol)
+            if not need_refactor:
                 self._store_params(theta)            # products with the new H, old factor
                 return True
             t0 = time.time()
             N = n * T
             if self.L is None:
                 self.L = np.empty((N, N), dtype=np.float32, order='F')
+            self._theta_factored = None
+            self._logdet_factored = None
             for l, (g, k) in enumerate(m.blocks):    # H is formed in place, then factorised
                 c, e = self._coef(theta, l)
                 if m.dsc is None:
@@ -286,8 +296,11 @@ class PCGSolver(_Base):
                 self.logdet = 2.0 * np.sum(np.log(np.diag(self.L).astype(np.float64)))
                 if m.dsc is not None:
                     self.logdet -= m.n_pad * np.log(theta[m.n_vcs - 1])
+            self._theta_factored = np.array(theta, dtype=np.float64, copy=True)
+            self._logdet_factored = self.logdet
             self.direct_now = True
             self.refactor = False
+            self.cg_expect = 3
             self.n_factor += 1
             self.t_chol = time.time() - t0
             return True
@@ -463,9 +476,9 @@ class PCGSolver(_Base):
             rz = rz_new
             it += 1
         self.n_cg.append(it)
-        if self.kind == 'chol':
-            self.cg_expect = max(self.cg_expect, it)
-            if nrhs >= 8 and time.time() - t0 > self.t_chol:
+        if self.kind == 'chol' and nrhs >= 8:
+            self.cg_expect = max(1, it)
+            if time.time() - t0 > self.t_chol:
                 self.refactor = True
         return X
 
@@ -1370,7 +1383,7 @@ class Model(object):
             mc_cov = cov @ np.diag(self.ev['grad_mc_sd'] ** 2) @ cov
             self.mc_rel = np.sqrt(np.diag(mc_cov) / np.diag(cov))
 
-    def evaluate_at(self, theta):
+    def evaluate_at(self, theta, compute_loglik=True):
         '''One more evaluation of the model, and of AI, at theta (the returned estimates),
         so that the sampling covariance inv(AI), the Monte-Carlo SD of the stochastic traces,
         P y and the fixed effects all belong to them.  The probes are the model's own (the
@@ -1379,14 +1392,19 @@ class Model(object):
         definite at theta (possible in principle: the last step was never checked), the
         last evaluated iterate is kept, with a warning.  Also sets logL_at_estimates, the
         REML log-likelihood there (None if log|H| is not available), and
-        history_at_estimates, the entry for it.  The 'chol' preconditioner is factorized
-        afresh for this evaluation (which gives log|H|; the iterations may have refined an
-        older factor).  Returns whether it was replaced.'''
+        history_at_estimates, the entry for it.  When compute_loglik is True and the model is
+        unweighted, the 'chol' preconditioner is factorized at theta if its current factor was
+        built at a different parameter value (giving exact log|H|); when the factor is already
+        valid at theta (or in weighted models / compute_loglik=False), it is reused without
+        forcing a refactorization.  Returns whether it was replaced.'''
         t0 = time.time()
         steps = dict(self.timing)
         sv = self.solver
         if getattr(sv, 'kind', None) == 'chol':
-            sv.refactor = True        # a fresh Cholesky factor also gives log|H| (the log-likelihood)
+            already_valid = (getattr(sv, '_theta_factored', None) is not None
+                             and np.array_equal(theta, sv._theta_factored))
+            if compute_loglik and not self.wmode and not already_valid:
+                sv.refactor = True        # a fresh Cholesky factor also gives log|H| (the log-likelihood)
         ev = self.evaluate(theta)
         AI = None
         if ev is not None:

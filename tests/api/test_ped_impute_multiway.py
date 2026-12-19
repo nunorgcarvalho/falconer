@@ -330,3 +330,25 @@ if __name__ == '__main__':
         if name.startswith('test_'):
             f()
             print('ok', name)
+
+
+def test_block_cut_scores_glued_pedigrees_with_the_set_level_terms():
+    """Person 0 and two unrelated second-degree relatives, split at 0 by
+    `dense.solve_block_cut`: the side term, which needs both relatives at once, is in the
+    glued pedigrees' scores, which equal those of the block searched whole (`rescore_block`),
+    pedigree by pedigree, and phase places the two relatives as it does there."""
+    for hap2, want in ((0, 0), (1, 1)):
+        res, L2, b, mw = _two_relatives(hap2)
+        kw = dict(delta=MW.DEFAULT_SEARCH_DELTA, switch_per_cm=0.0)
+        L3x = MW.infer_pedigrees(L2, res, mw, **kw)
+        L3b = MW.infer_pedigrees(L2, res, mw, dense_kw={
+            'max_people': 2, 'max_uncertain': 10, 'cousin_fallback': False,
+            'block_cut': True}, **kw)
+        brx, brb = L3x.blocks[b], L3b.blocks[b]
+        assert brb.stats.get('block_cut') and not brx.stats.get('block_cut')
+        ex = {h.partition.canonical_key(): h.log_score for h in brx.hypotheses}
+        for h in brb.hypotheses:
+            k = h.partition.canonical_key()
+            assert k in ex and abs(h.log_score - ex[k]) < 1e-6, (hap2, h.log_score, ex.get(k))
+            assert 'side' in h.multiway
+        assert MW.side_probabilities(brb, 0, 1, 2)[want] > 0.999

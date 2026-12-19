@@ -583,9 +583,28 @@ class PedImputeResult(Result):
     def for_fam_impute(self):
         """The hand-over of section 7.1 as a `FamilyStructure` by genotype row: the skeleton
         arrays, the pair table, the pedigree sets and the five moment tables (ids of the rows:
-        `self.iids`, which the pair table and the pedigree sets use)."""
+        `self.iids`, which the pair table and the pedigree sets use).
+
+        The kinship among genotyped rows handed over is the pedigree average (`phi_layer3` of
+        `moments['kinship_expected']`) wherever the kept pedigrees give a nonzero kinship, so
+        that it agrees with the four pedigree-only tables (couples, couple_relative, ...), and
+        the layer-1 blend (`phi`) only where they give 0: relatives known from layer 1 alone,
+        such as pairs across the pieces of a split block or in windows.  Blending an entry the
+        pedigrees give breaks the joint matrix's positive semidefiniteness (a genotyped parent
+        is both a slot and a row, so the two must have the same kinship with the child).  The
+        entries the pedigrees give are exact averages of pedigree kinships; the layer-1-only
+        entries are approximate, and with them the joint matrix can still be indefinite in rare
+        cases, which fam_impute's repairs handle and count (`diagnostics['repairs']`).
+        `moments` itself keeps the blend."""
         if self.moments is None:
             raise ValueError('the result has no moment tables (build it with outputs.assemble)')
+        moments = dict(self.moments)
+        ke = moments.get('kinship_expected')
+        if ke is not None and 'phi_layer3' in ke:
+            ke = dict(ke)
+            ph3 = np.asarray(ke['phi_layer3'], float)
+            ke['phi'] = np.where(ph3 != 0, ph3, np.asarray(ke['phi'], float))
+            moments['kinship_expected'] = ke
         n = len(self.skeleton['family'])
         sex = self.sex if self.sex is not None else np.full(n, schema.SEX_UNKNOWN, np.int8)
         sk = self.skeleton
@@ -594,4 +613,4 @@ class PedImputeResult(Result):
             sex=sex, family=sk['family'], mother_row=sk['mother_row'],
             father_row=sk['father_row'], pairs=self.pairs, pedigrees=self.pedigrees,
             pedigree_weights=self.pedigree_weights, blocks=self.blocks, twin_of=tw,
-            **self.moments).validate()
+            **moments).validate()

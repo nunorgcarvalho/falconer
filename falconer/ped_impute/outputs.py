@@ -23,7 +23,9 @@ r"""The outputs of pedImpute: pedigree sets, marginals and the hand-over to fam_
   $\phi_{\rm layer 1}(i,j)=\sum_c P_1(c)\phi_c$ over the pair's classes), the pure values in
   `phi_layer3` and `phi_pairwise`.  The other four tables involve a latent parent (a couple)
   and have no layer-1 counterpart: they stay pedigree-only (`params['moment_pairwise_weight']` and
-  `params['moment_tables_blended']` record what was done);
+  `params['moment_tables_blended']` record what was done).  The hand-over to fam_impute
+  (`PedImputeResult.for_fam_impute`) takes `phi_layer3` wherever it is nonzero, so that it agrees
+  with those tables, and the blend only for the layer-1-only relatives;
 * `diagnostics['density']`: the cohort's density headline (`density.DensityResult.headline`),
   R3 first, the headline measure of how densely related the sample is (sparse below about 1,
   dense above about 2), with its regime; `params['pairwise_weight']` the pairwise weight used.
@@ -55,7 +57,9 @@ has the couple oriented.
 
 *Positive semidefiniteness (section 7.2).*  For one pedigree the matrix of $\phi_H$ over all
 parent slots and genotyped rows is a Gram matrix; the average with non-negative weights is
-positive semidefinite, whatever the pairs listed.  `joint_matrix` builds that matrix from the
+positive semidefinite, whatever the pairs listed (the blend of `kinship_expected` is not, which
+is why the hand-over uses the pedigree average wherever it is nonzero; the layer-1-only entries
+it keeps are approximate).  `joint_matrix` builds that matrix from the
 tables and `check_joint_psd` tests it block by block.  Blocks searched only partly are covered
 as well (the weights are normalized over the kept pedigrees); a block that was not searched at
 all (`max_people`, see `Layer3`) contributes its skeleton as the single pedigree and is flagged

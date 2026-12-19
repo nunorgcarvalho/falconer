@@ -111,8 +111,9 @@ library's map length,
 $$n_c = n + r L + \\epsilon_n, \\quad L_c = (1 - g)L - 2\\tau k + \\epsilon_L, \\quad
 L_{2,c} = (1 - q_2)(1 - g) L_2,$$
 
-with $\\mathrm{Var}\\,\\epsilon_n = rL(1 + \\phi)$, $\\mathrm{Var}\\,\\epsilon_L = 2 r L l_g^2 +
-2 k \\tau^2$ and $\\mathrm{Cov}(\\epsilon_n, \\epsilon_L) = -r L l_g$ evaluated at the type's
+with $\\mathrm{Var}\\,\\epsilon_n = rL(1 + \\phi)$, $\\mathrm{Var}\\,\\epsilon_L = (2 + \\phi) r L l_g^2 +
+2 k \\tau^2$ and $\\mathrm{Cov}(\\epsilon_n, \\epsilon_L) = -(1 + \\phi) r L l_g$ (the gaps' total
+length is a compound sum over an overdispersed count) evaluated at the type's
 means, and $\\mathrm{ibd1}_c = (L_c - L_{2,c}) / G$ (`_caller_gauss`).  For a degree class's
 count model each true segment ($t_{\\min}$ plus a gamma excess) keeps
 $(1 - g)\\,l - 2\\tau$ cM and is called only if that is at least $t_{\\min}$: the count is thinned
@@ -712,8 +713,10 @@ class Library:
         D = np.zeros((p, p))
         D[iN, iN] = r * L * (1.0 + phi)
         if i1 is not None:
-            D[i1, i1] = (2.0 * r * L * lg * lg + 2.0 * k * tau * tau) / (G * G)
-            D[i1, iN] = D[iN, i1] = -r * L * lg / G
+            # the gaps' total length is a compound sum: Var = (2 + phi) r L l_g^2 and
+            # Cov(count, length) = (1 + phi) r L l_g, both with the count's overdispersion
+            D[i1, i1] = ((2.0 + phi) * r * L * lg * lg + 2.0 * k * tau * tau) / (G * G)
+            D[i1, iN] = D[iN, i1] = -(1.0 + phi) * r * L * lg / G
         return m, A @ cov @ A.T + D
 
     def _components(self, cm, nu):

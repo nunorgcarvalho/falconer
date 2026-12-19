@@ -349,3 +349,24 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+
+def test_block_cut_scores_glued_pedigrees_with_the_mate_terms():
+    """A block split by `dense.solve_block_cut` at the grandchild (a cut vertex between the
+    two grandparent pieces): the glued pedigrees carry the whole block's mate terms, so their
+    log scores equal those of the block searched whole, pedigree by pedigree, and the
+    co-parent pedigree keeps its weight."""
+    inp, res, L2, L3x, me = _gp(listed=True)
+    dkw = {'max_people': 2, 'max_uncertain': 10, 'cousin_fallback': False, 'block_cut': True}
+    L3b = MW.infer_pedigrees(L2, res, None, mates=me, delta=MW.DEFAULT_SEARCH_DELTA,
+                             dense_kw=dkw)
+    b = int(L2.block_of[0])
+    brb, brx = L3b.blocks[b], L3x.blocks[b]
+    assert brb.stats.get('block_cut') and brb.stats['n_pieces'] == 2
+    ex = {h.partition.canonical_key(): h.log_score for h in brx.hypotheses}
+    assert brb.hypotheses[0].partition.canonical_key() == brx.hypotheses[0].partition.canonical_key()
+    for h in brb.hypotheses:
+        k = h.partition.canonical_key()
+        assert k in ex and abs(h.log_score - ex[k]) < 1e-6
+        assert 'mates' in h.multiway
+    assert abs(_p_co(L2, L3b) - _p_co(L2, L3x)) < 0.01

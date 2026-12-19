@@ -274,12 +274,14 @@ def _rev_raw(raw):
     return T.type_code(v, u, a)
 
 
-def _age_total_sub(M_full, q, rel, verts_block, n_groups, group):
+def _age_total_sub(M_full, q, rel, verts_block, n_groups, group, P, ckey=None):
     """Exact total age log-density (including unoriented mirror-group multiplicity) of a
-    partition `q` whose local people 0..m-1 map to `verts_block` in `M_full`."""
+    partition `q` (of `P`) whose local people 0..m-1 map to `verts_block` in `M_full`; flips
+    of the mirror groups that coincide are counted once (`search._log_stabilizer`)."""
     m = len(verts_block)
+    stab = Se._log_stabilizer(M_full, P, n_groups, ckey)
     if not M_full.res.data.ages_known:
-        return n_groups * math.log(2.0)
+        return n_groups * math.log(2.0) - stab
     comps = Se._components(rel, range(m))
     tot_a = 0.0
     tot_k = 0
@@ -303,7 +305,7 @@ def _age_total_sub(M_full, q, rel, verts_block, n_groups, group):
             M_full._age_cache[sig] = cached
         tot_a += cached[0]
         tot_k += cached[1]
-    return tot_a + (n_groups - tot_k) * math.log(2.0)
+    return tot_a + (n_groups - tot_k) * math.log(2.0) - stab
 
 
 def _disjoint_union_partition(M_full, P1, V1, P2, V2):
@@ -433,7 +435,7 @@ def _glue_bridge_pair(M_full, V1, h1, V2, h2, cut):
                     if ckey in seen_ck:
                         continue
                     seen_ck.add(ckey)
-                    a_tot = _age_total_sub(M_full, q2, rel12, V12, len(masks2), group2)
+                    a_tot = _age_total_sub(M_full, q2, rel12, V12, len(masks2), group2, P2, ckey)
                     delta = dE + prior_e + (a_tot - base_ages) + dX
                     entries.append((delta, P2, cross_types))
             if entries:
@@ -572,7 +574,7 @@ def _glue_cut_vertex_pair(M_full, V1, h1, V2, h2, cut):
         if ckey in seen_ck:
             continue
         seen_ck.add(ckey)
-        a_tot = _age_total_sub(M_full, q, rel, V12, len(masks_m), group_m)
+        a_tot = _age_total_sub(M_full, q, rel, V12, len(masks_m), group_m, P_glued, ckey)
         delta = dE + (a_tot - base_ages) + dX
         entries.append((delta, P_glued, cross_types))
 
@@ -642,7 +644,7 @@ def _glue_tree_assignment(M_full, plan, brs, assign, cut_codes, bfs_edges):
                     if not ok:
                         continue
                     _, masks2, group2 = Se._mirror_and_canon(P2)
-                    a_tot = _age_total_sub(M_full, q2, rel2, V_new, len(masks2), group2)
+                    a_tot = _age_total_sub(M_full, q2, rel2, V_new, len(masks2), group2, P2)
                     sc = dE + a_tot
                     if best_cand is None or sc > best_cand[0]:
                         best_cand = (sc, P2)
@@ -680,7 +682,7 @@ def _glue_tree_assignment(M_full, plan, brs, assign, cut_codes, bfs_edges):
                 if not ok:
                     continue
                 _, masks_m, group_m = Se._mirror_and_canon(P_glued)
-                a_tot = _age_total_sub(M_full, q, rel, V_new, len(masks_m), group_m)
+                a_tot = _age_total_sub(M_full, q, rel, V_new, len(masks_m), group_m, P_glued)
                 sc = dE + a_tot
                 if best_cand is None or sc > best_cand[0]:
                     best_cand = (sc, P_glued, V_new)
@@ -710,7 +712,8 @@ def _glue_tree_assignment(M_full, plan, brs, assign, cut_codes, bfs_edges):
                 G += M_full.gen_prior(t_e, cut_codes[ci])
                 n_gen += 1
     ckey, masks, group = Se._mirror_and_canon(P_full)
-    A_val = _age_total_sub(M_full, q, rel, list(range(M_full.n)), len(masks), group)
+    A_val = _age_total_sub(M_full, q, rel, list(range(M_full.n)), len(masks), group,
+                           P_full, ckey)
     X_val = 0.0
     if M_full.ev is not None:
         X_val = sum(M_full.extra(k, c) for k, c in rel.items())
@@ -731,11 +734,15 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
     tree belief propagation for marginals, and glue the top joint pedigrees into a full-block
     `search.BlockResult`.
 
-    Mate terms (`multiway['mates']`) score each piece's own hypotheses, as in a window: a
-    listed or listable pair whose two people fall in different pieces gets no mate term (the
-    cross-cut factors are pairwise, multi-way and ages only).  Two mates related to a common
-    person by different routes (the grandparent couple of a sampled grandchild) are split by
-    that person when it is a cut vertex, so their co-parent link is not credited here."""
+    Mate terms (`multiway['mates']`) score each piece's own hypotheses, as in a window: in
+    the tree belief propagation (the pair marginals `pair_post`), a listed or listable pair
+    whose two people fall in different pieces gets no mate term (the cross-cut factors are
+    pairwise, multi-way and ages only).  Two mates related to a common person by different
+    routes (the grandparent couple of a sampled grandchild) are split by that person when it
+    is a cut vertex, so their co-parent link is not credited there.  The glued full-block
+    pedigrees (`hypotheses`, their weights) are scored with the full model: the per-pair
+    terms, the block's set-level multi-way terms (side, overlap, sibship) and its mate terms,
+    as a block searched whole (`multiway.rescore_block`)."""
     t0 = time.perf_counter()
     if rows is None:
         rows = Se._block_rows(L2, res).get(b, [])
@@ -1069,17 +1076,43 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
         q0 = M_full.P0.quotient()
         rel0 = M_full.skeleton_rel()
         ckey0, masks0, group0 = Se._mirror_and_canon(M_full.P0)
-        a0 = _age_total_sub(M_full, q0, rel0, list(range(M_full.n)), len(masks0), group0)
+        a0 = _age_total_sub(M_full, q0, rel0, list(range(M_full.n)), len(masks0), group0,
+                            M_full.P0, ckey0)
         glued = [{'partition': M_full.P0, 'ckey': ckey0, 'rel': rel0,
                   'types': {k: M_full.mapped(c) for k, c in rel0.items()
                             if M_full.mapped(c) != _UN},
                   'E': 0.0, 'G': 0.0, 'A': float(a0), 'X': 0.0, 'n_gen': 0,
                   'log_score': float(a0)}]
 
+    # The glued scores so far are E + G + A + the per-pair phase terms (hapseq, in X).  Add
+    # the set-level multi-way terms (side, overlap, sibship) and the mate terms of the whole
+    # block, as `multiway.rescore_block` scores a block searched whole: the pieces' own
+    # set-level and mate terms do not carry over to the glued pedigree.
+    mates_ev = multiway.get('mates') if multiway is not None else None
+    if ev_full is not None or mates_ev is not None:
+        from . import multiway as MW
+        w_mw = mw_weights or {}
+        sts = [MW.Structure(g['partition'], rel=g['rel']) for g in glued]
+        if ev_full is not None:
+            ev_full.prepare(sts)
+        for g, st in zip(glued, sts):
+            tv = dict(ev_full.terms(g['partition'], st)[0]) if ev_full is not None else {}
+            if mates_ev is not None:
+                tv['mates'] = mates_ev.term(g['partition'], M_full.reps)[0]
+            x = sum(w_mw.get(k, 1.0) * v for k, v in tv.items() if k != 'hapseq')
+            g['multiway'] = tv
+            g['log_score_pairwise'] = g['log_score'] - g['X']
+            g['X'] += x
+            g['log_score'] += x
+
     # Keep hypotheses within delta of best glued score and normalize
     scores = [g['log_score'] for g in glued]
     best_sc = max(scores)
-    kept_idx = sorted([i for i, x in enumerate(scores) if x >= best_sc - delta_keep],
+    # with the multi-way terms, keep what a block searched whole keeps (`delta` of
+    # `multiway.layer3_block`); else the search's delta
+    trim = float(multiway['delta']) if multiway is not None and 'delta' in multiway \
+        else delta_keep
+    kept_idx = sorted([i for i, x in enumerate(scores) if x >= best_sc - trim],
                       key=lambda i: -scores[i])
     lse_kept = float(special.logsumexp([scores[i] for i in kept_idx]))
     hyps_out = []
@@ -1092,6 +1125,9 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
                           pair_terms=M_full.pair_terms(g['rel']),
                           extra=g['X'], ids=M_full.ids)
         h._rel = g['rel']
+        if 'multiway' in g:
+            h.multiway = g['multiway']
+            h.log_score_pairwise = g['log_score_pairwise']
         hyps_out.append(h)
 
     residual = 1.0 - float(np.prod([1.0 - min(max(br.residual, 0.0), 1.0) for br in brs]))

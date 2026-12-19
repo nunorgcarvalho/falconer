@@ -178,3 +178,33 @@ def test_crude_adapter():
     assert b['ibd1'][0] == pytest.approx(0.17 / 0.95)
     c = G.summarize_pairs(t, 17.5, **G.CRUDE_ADAPTER)        # 17/16.6 > 1: capped
     assert c['ibd1'][0] == 1.0
+
+
+def test_normal_block_noise_includes_the_overdispersion():
+    """The added noise of the normal block (`_caller_gauss`, zero input covariance) matches a
+    Monte Carlo of the caller model's gaps: a negative-binomial count of mean $rL$ and variance
+    $(1 + \\phi) rL$, each gap exponential of mean $l_g$, plus $2k$ exponential end losses of
+    mean $\\tau$. Var of the removed length is $(2 + \\phi) r L l_g^2 + 2 k \\tau^2$ and its
+    covariance with the added count is $-(1 + \\phi) r L l_g$."""
+    lib = _lib()
+    G_ = lib.genome_cm
+    nu = lib._nuis(dict(caller_gap_rate=2.0, caller_gap_cm=3.0, caller_trunc_cm=1.5,
+                        caller_count_od=2.0))
+    st = ('ibd1', 'n_seg_merged')
+    u, k = 0.5, 20.0
+    _, C = lib._caller_gauss(st, np.array([u, k]), np.zeros((2, 2)), nu)
+    r, lg, tau, phi = 0.02, 3.0, 1.5, 2.0
+    L = u * G_
+    rng = np.random.default_rng(1)
+    n_mc = 400_000
+    mu = r * L                          # negative binomial: mean mu, variance (1 + phi) mu
+    lam = rng.gamma(mu / phi, phi, size=n_mc)
+    N = rng.poisson(lam)
+    S = rng.gamma(np.maximum(N, 1e-300), lg) * (N > 0)    # sum of N exponentials of mean lg
+    T = rng.gamma(2 * k, tau, size=n_mc)                  # 2k end losses of mean tau
+    ibd1 = -(S + T) / G_
+    assert C[0, 0] == pytest.approx(np.var(ibd1), rel=0.02)
+    assert C[1, 1] == pytest.approx(np.var(N), rel=0.02)
+    assert C[0, 1] == pytest.approx(np.cov(ibd1, N)[0, 1], rel=0.03)
+    assert C[0, 0] == pytest.approx(((2 + phi) * r * L * lg * lg + 2 * k * tau * tau) / G_ ** 2)
+    assert C[0, 1] == pytest.approx(-(1 + phi) * r * L * lg / G_)

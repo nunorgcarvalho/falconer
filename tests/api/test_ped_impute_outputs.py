@@ -635,3 +635,38 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+
+def test_hand_over_kinship_agrees_with_the_couple_tables():
+    """A child and two genotyped parents (the audit's parent-offspring case): a layer-1 blend
+    that moves a parent-offspring kinship off 1/4 (here to 0.249) breaks the joint matrix,
+    since the genotyped parent is both a slot and a row.  The hand-over takes the pedigree
+    average wherever it is nonzero, so it agrees with the couple tables and the joint matrix
+    is PSD when no layer-1-only entries are present; `moments` keeps the blend."""
+    inp = TP.make_input([1, 0, 1], [1990, 1962, 1960], [(0, 1, TP.PAR), (0, 2, TP.PAR)],
+                        n_extra=10)
+    res = TP.Pa.infer_pairs(inp, learn=False)
+    L2 = TP.Sk.build(res, inp.individuals)
+    r = O.assemble(res, L2, Se.infer_pedigrees(L2, res), individuals=inp.individuals)
+    ke = r.moments['kinship_expected']
+    k = int(np.flatnonzero((ke['row1'] == 0) & (ke['row2'] == 1))[0])
+    assert ke['phi_layer3'][k] == 0.25
+    ke['phi'][k] = 0.5 * 0.25 + 0.5 * 0.248          # a layer-1 kinship of 0.248, blended
+    assert not ((ke['phi_layer3'] == 0) & (ke['phi'] != 0)).any()    # no layer-1-only entry
+    fs = r.for_fam_impute()
+    assert r.moments['kinship_expected']['phi'][k] == 0.249
+    fk = fs.kinship_expected
+    nz = fk['phi_layer3'] != 0
+    assert np.array_equal(fk['phi'][nz], fk['phi_layer3'][nz])
+    # the child's kinship with its parent as a row equals that with the parent's slot
+    cr = fs.couple_relative
+    pc = dict(zip(fs.proband_couple['row'].tolist(), fs.proband_couple['couple_id'].tolist()))
+    sel = (cr['couple_id'] == pc[0]) & (cr['genotyped_row'] == 0)
+    slot_phi = {float(cr['phi_mother'][sel][0]), float(cr['phi_father'][sel][0])}
+    assert fk['phi'][k] in slot_phi
+    chk = O.check_joint_psd(fs)
+    assert chk['n_violations'] == 0, chk
+    # before the hand-over rule the blended entry made it indefinite
+    fs_blend = FamilyStructure(**{**{f: getattr(fs, f) for f in fs.__dataclass_fields__},
+                                  'kinship_expected': dict(fk, phi=ke['phi'])})
+    assert O.check_joint_psd(fs_blend)['n_violations'] == 1

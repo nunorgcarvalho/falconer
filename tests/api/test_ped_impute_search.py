@@ -116,6 +116,40 @@ def test_two_people_reproduce_layer1():
     assert np.abs(br.pair_post[r] - res.post[r]).max() < 0.01
 
 
+
+def test_symmetric_structures_count_distinct_mirror_images():
+    """Double first cousins have two mirror groups whose joint flip gives the same pedigree
+    (2 distinct images, not 4): two people between first and double first cousins, in a
+    cohort without birth years, get layer 1's posterior (the age term is the number of
+    distinct images, log 2 for both types), with no $\\log 2$ excess for the double cousins."""
+    x = {'ibd1': 0.32, 'ibd2': 0.035, 'n_seg_merged': NAN}
+    res, L2, b = case([1, 0], [NAN, NAN], [(0, 1, x)], cohort_years=False)
+    br = Se.search_block(L2, res, b, eps_cand=0.0, delta=np.inf)
+    r = row_of(res, 0, 1)[0]
+    assert p_of(res, res.post, 0, 1, 'u2v2a4') > 0.1 and p_of(res, res.post, 0, 1, 'u2v2a2') > 0.01
+    assert np.allclose(br.pair_post[r], res.post[r], atol=1e-9)
+    for h in br.hypotheses:
+        if h.types.get((0, 1)) in ('u2v2a4', 'u2v2a2'):
+            assert abs(h.ages - np.log(h.partition.multiplicity())) < 1e-12
+
+
+
+def test_early_stop_keeps_the_greedy_seed():
+    """The greedy seed sets the pruning floor; a search stopped early (`max_expand`, `beam`)
+    after completing only worse pedigrees still keeps it, so the best kept pedigree scores at
+    least the seed's."""
+    res, L2, b = case([0, 1, 1, 0, 0], [1945, 1953, 1986, 1994, 1973],
+                      [(0, 2, FS_NOSEG), (0, 3, SECOND), (1, 2, FS_NOSEG), (1, 3, FS_NOSEG),
+                       (2, 4, SECOND)], n_extra=10)
+    M = Se._Model(L2, res, b, Se._block_rows(L2, res).get(b, []))
+    S_ = Se._Search(M)
+    seed = Se._greedy_seed(S_, S_.finish(S_.root()), len(M.unc))
+    br = Se.search_block(L2, res, b, max_expand=7, beam=2)
+    assert br.approximate
+    assert br.hypotheses[0].log_score >= seed.score - 1e-9
+    assert seed.key in {h.partition.canonical_key() for h in br.hypotheses}
+
+
 # ---- the fixed small cases of design section 9 -----------------------------------------------
 
 def test_trio_orients_parent_offspring_without_ages():
@@ -312,8 +346,12 @@ def enumerate_block(L2, res, b, *, rows=None, eps_cand=Se.DEFAULT_EPS_CAND,
         rel_raw = {k: c for k, c in rel_raw.items() if c != Se._UN}
         ages = {comp: M.age_component(q, comp, group)
                 for comp in Se._components(rel_raw, range(M.n))}
+        # a hypothesis is weighed by its distinct mirror images: the age term sums over the
+        # 2^k flips of the k groups, so divide by 2^k / multiplicity
+        log_stab = len(masks) * math.log(2.0) - math.log(P.multiplicity())
         st = Se._State(P=P, depth=len(M.unc), rel=rel_raw, E=E, G=G, ages=ages,
-                       n_groups=len(masks), decided=(), key=key, n_gen=ngen)
+                       n_groups=len(masks), decided=(), key=key, n_gen=ngen,
+                       log_stab=log_stab)
         st.score = st.E + st.G + st.A
         completes.append(st)
     stats = {'n_people': M.n, 'n_uncertain': len(M.unc), 'combinations': total,

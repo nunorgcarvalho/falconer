@@ -739,17 +739,24 @@ class _Model:
         """Precompute integer-indexed flat delta lookup table over all (a, b) pairs and codes."""
         codes = self.codes
         cid = {_UN: 0, _CX: 1}
+        cid_list = [_UN, _CX]
+        col_for_cid = []
         for i, c in enumerate(codes):
-            cid[c] = i + 2
+            if c in cid:
+                continue
+            cid[c] = len(cid_list)
+            cid_list.append(c)
+            col_for_cid.append(i)
         self._cid = cid
-        self._cid_list = [_UN, _CX] + list(codes)
-        m_c = len(self._cid_list)
+        self._cid_list = cid_list
+        m_c = len(cid_list)
         self._absent_row = [0.0, 0.0] + [None] * (m_c - 2)
         n = self.n
         rows = [self._absent_row] * (n * n)
+        col_idx = np.array(col_for_cid, dtype=np.int64)
         for (a, b), lrow in self.ell.items():
             ed = self.ellD[(a, b)]
-            r = [0.0, 0.0] + (lrow - ed).tolist()
+            r = [0.0, 0.0] + (lrow[col_idx] - ed).tolist()
             rows[a * n + b] = r
             rows[b * n + a] = r
         self._delta_rows = rows

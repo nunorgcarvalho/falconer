@@ -668,3 +668,19 @@ def test_predict_se_calibrated_with_weak_relatedness():
     sd = np.std([r.estimates[0] for r in out], ddof=1)
     pred = predict_se([G], var_y=1.0)['se'][0]
     assert 0.7 < sd / pred < 1.4, sd / pred
+
+
+def test_dense_validation():
+    """The dense path refuses a matrix that is not symmetric or not finite, as the sparse one."""
+    d = _dense_case(n=90)
+    y = d['Y'][:, 0]
+    bad = d['Ks'][0].copy()
+    bad[3, 70] += 1.0
+    with pytest.raises(ValueError, match='not symmetric'):
+        he.fit_pairs({'a': bad}, y, dense=True)
+    bad = d['Ks'][0].copy()
+    bad[5, 5] = np.inf
+    with pytest.raises(ValueError, match='finite'):
+        he.fit_pairs({'a': bad}, y, dense=True)
+    with pytest.raises(ValueError, match='must be'):
+        he.fit_pairs({'a': d['Ks'][0][:50, :50]}, y, dense=True)

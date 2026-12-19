@@ -1715,7 +1715,31 @@ def _dense_choice(dense, items, n_all, pairs, exclude_within, exclude_pairs, low
     return any(_spec_share(spec, n_all) >= _DENSE_AUTO_SHARE for _, spec in items)
 
 
-def _dense_matrix(spec, name, n_all, used, diag_given):
+def _dense_check(M, n_threads=1, tile=1024):
+    """(finite, max |M_ij|, max |M_ij - M_ji|) of a square array, over tiles (no (n, n)
+    temporary), in threads."""
+    from concurrent.futures import ThreadPoolExecutor
+    n = M.shape[0]
+    cuts = list(range(0, n, tile)) + [n]
+    jobs = [(a, b) for a in range(len(cuts) - 1) for b in range(a, len(cuts) - 1)]
+
+    def work(ab):
+        a, b = ab
+        S = M[cuts[a]:cuts[a + 1], cuts[b]:cuts[b + 1]]
+        St = M[cuts[b]:cuts[b + 1], cuts[a]:cuts[a + 1]].T
+        if not (np.all(np.isfinite(S)) and np.all(np.isfinite(St))):
+            return False, 0.0, 0.0
+        return True, float(max(np.abs(S).max(), np.abs(St).max())), float(np.abs(S - St).max())
+    fin, scale, asym = True, 0.0, 0.0
+    with ThreadPoolExecutor(max_workers=max(1, int(n_threads or 1))) as ex:
+        for f, sc, ay in ex.map(work, jobs):
+            fin &= f
+            scale = max(scale, sc)
+            asym = max(asym, ay)
+    return fin, scale, asym
+
+
+def _dense_matrix(spec, name, n_all, used, diag_given, n_threads=1):
     """(dense (n, n) float64 matrix with its diagonal set, diagonal (n,), had_diagonal) of one
     component for the individuals used.  A C-contiguous float64 array over every individual is
     used as given (not copied); it must not change during the fit."""
@@ -1753,17 +1777,11 @@ def _dense_matrix(spec, name, n_all, used, diag_given):
         raise ValueError('%s: the matrix must be (%d, %d), got %s' % (name, n_all, n_all, np.shape(M)))
     if M.dtype != np.float64:
         M = M.astype(np.float64)
-    # symmetry and finiteness in row strips (no (n, n) temporary)
-    step = max(1, (1 << 24) // max(n_all, 1))
-    scale = 0.0
-    for r0 in range(0, n_all, step):
-        S = M[r0:r0 + step]
-        if not np.all(np.isfinite(S)):
-            raise ValueError('%s: the matrix must be finite' % name)
-        scale = max(scale, float(np.abs(S).max()) if S.size else 0.0)
-    for r0 in range(0, n_all, step):
-        if np.abs(M[r0:r0 + step] - M[:, r0:r0 + step].T).max() > 1e-6 * max(scale, 1e-300):
-            raise ValueError('%s: the matrix is not symmetric' % name)
+    finite, scale, asym = _dense_check(M, n_threads)
+    if not finite:
+        raise ValueError('%s: the matrix must be finite' % name)
+    if asym > 1e-6 * max(scale, 1e-300):
+        raise ValueError('%s: the matrix is not symmetric' % name)
     if whole:
         D = M if M.flags.c_contiguous else np.ascontiguousarray(M)
     else:
@@ -2105,7 +2123,7 @@ def _fit_dense(models, y, X, *, diag, groups, blocks, n_blocks, se, n_probes, se
         for nm, spec in items:
             key = (id(spec), nm) if _is_triple(spec) else id(spec)   # a table's diag goes by name
             if key not in uid:
-                Dx, dx, had = _dense_matrix(spec, nm, n_all, used, darg[nm])
+                Dx, dx, had = _dense_matrix(spec, nm, n_all, used, darg[nm], nthr)
                 uid[key] = len(mats)
                 mats.append(Dx)
                 dvec.append(dx)

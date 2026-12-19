@@ -378,3 +378,30 @@ def test_ldsc_partitioned_irwls_update_uses_all_annotations(monkeypatch):
     hsq, icpt = seen[-1]
     assert float(np.ravel(hsq)[0]) == pytest.approx(M.sum() * 3.0 / Nbar)
     assert float(np.ravel(icpt)[0]) == pytest.approx(1.1)
+
+
+# --- PRS-CS toy --------------------------------------------------------------------------------
+def _prscs_toy(sizes=(30, 30), n=2000, seed=0):
+    rng = np.random.default_rng(seed)
+    blocks = []
+    for m in sizes:
+        f = rng.normal(size=(n, 5))
+        X = f @ rng.normal(size=(5, m)) + rng.normal(size=(n, m)) * 1.5
+        X = (X - X.mean(0)) / X.std(0)
+        blocks.append(X.T @ X / n)
+    p = sum(sizes)
+    beta = np.zeros(p)
+    beta[[3, p - 20]] = [0.3, -0.2]
+    return blocks, beta + rng.normal(size=p) / np.sqrt(n), n
+
+
+# --- #5 PRS-CS exact linear algebra with Rao-Blackwellization ---------------------------------
+def test_prscs_exact_rao_blackwell_not_zero():
+    from falconer import prscs as P
+    blocks, bm, n = _prscs_toy()
+    rb = np.ravel(P.fit(blocks, bm, n, n_iter=400, n_burnin=200, seed=1, linalg='exact',
+                        rao_blackwell=True).beta_std)
+    ref = np.ravel(P.fit(blocks, bm, n, n_iter=400, n_burnin=200, seed=1, linalg='exact').beta_std)
+    assert np.linalg.norm(rb) > 0                         # was all zeros
+    assert np.corrcoef(rb, ref)[0, 1] > 0.9
+    assert abs(np.linalg.norm(rb) / np.linalg.norm(ref) - 1) < 0.3

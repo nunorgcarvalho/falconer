@@ -1198,14 +1198,20 @@ static int do_block(chain_t *c, int64_t k, work_t *w, double sc) {
     L_potrf(&U, &mi, F, &mi, &info);
     if (info != 0) { c->err = 1; c->err_blk = k; c->err_info = info; return 1; }
 
+    /* Rao-Blackwellization: the conditional mean mu = F^{-1} F^{-T} beta_mrg is solved with the
+     * draw as a second right-hand side (it was left unset here, so RB returned zeros) */
+    const int want_rb = c->rao_blackwell && (c->itr > c->n_burnin && c->itr % c->thin == 0);
     double *t = w->t;
     memcpy(t, bm, (size_t)m * sizeof(double));
     L_trtrs(&U, &T, &N, &mi, &one, F, &mi, t, &mi, &info);
     if (info != 0) { c->err = 2; c->err_blk = k; c->err_info = info; return 1; }
+    if (want_rb) memcpy(t + m, t, (size_t)m * sizeof(double));
     for (int64_t i = 0; i < m; i++) t[i] = t[i] + sc * z[i];
-    L_trtrs(&U, &N, &N, &mi, &one, F, &mi, t, &mi, &info);
+    int nrhs = want_rb ? 2 : 1;
+    L_trtrs(&U, &N, &N, &mi, &nrhs, F, &mi, t, &mi, &info);
     if (info != 0) { c->err = 2; c->err_blk = k; c->err_info = info; return 1; }
     memcpy(beta, t, (size_t)m * sizeof(double));
+    if (want_rb) memcpy(c->mu + off, t + m, (size_t)m * sizeof(double));
 
     if (m == 1) {
         c->quadk[k] = (beta[0] * (d0[0] + 1.0 / psi[0])) * beta[0];

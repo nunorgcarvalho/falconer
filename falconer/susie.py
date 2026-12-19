@@ -99,8 +99,14 @@ def _priors(prior_weights, null_weight, p):
     if add_null:
         if null_weight < 0 or null_weight >= 1:
             raise ValueError('Null weight must be between 0 and 1.')
-        pw = np.full(p, (1.0 - null_weight) / p) if prior_weights is None else \
-            np.asarray(prior_weights, dtype=np.float64) * (1.0 - null_weight)
+        if prior_weights is None:
+            pw = np.full(p, (1.0 - null_weight) / p)
+        else:
+            # normalize first, so the null variable gets exactly null_weight of the prior mass
+            pw = np.asarray(prior_weights, dtype=np.float64)
+            if pw.sum() > 0:
+                pw = pw / pw.sum()
+            pw = pw * (1.0 - null_weight)
         pw = np.append(pw, null_weight)
         p += 1
     else:
@@ -350,7 +356,8 @@ def get_cs(fit, X=None, Xcorr=None, coverage=0.95, min_abs_corr=0.5, dedup=True,
         key = cs[l].tobytes()
         if len(cs[l]) == 0 or (null_index >= 0 and null_index in cs[l]) or (dedup and key in seen):
             include[l] = False
-        seen.add(key)
+        if include[l]:              # a dropped (dead) component must not shadow a live one
+            seen.add(key)
     idx = np.flatnonzero(include)
     empty = Sets([], None, np.zeros(0, dtype=np.int64), np.zeros(0), coverage, squared)
     if len(idx) == 0:
@@ -505,6 +512,8 @@ def susie_ss(XtX, Xty, yty, n, L=10, X_colmeans=None, y_mean=None, maf=None, maf
         XtX = np.ascontiguousarray(XtX[np.ix_(idx, idx)])
         Xty = Xty[idx]
         prior_weights = None if prior_weights is None else np.asarray(prior_weights)[idx]
+        if X_colmeans is not None and np.ndim(X_colmeans) > 0:
+            X_colmeans = np.asarray(X_colmeans, dtype=np.float64)[idx]
         names = None if names is None else np.asarray(names, dtype=object)[idx]
     if np.isnan(XtX).any():
         raise ValueError('Input XtX matrix contains NAs.')
@@ -623,8 +632,10 @@ def susie_rss(z=None, R=None, n=None, X=None, bhat=None, shat=None, var_y=None, 
         Xty = var_y * z * np.sqrt(adj) / shat
         yty, nn, mult, g0 = (n - 1.0) * var_y, n, np.ones(T), np.sqrt(XtXdiag)
     else:
+        # z (without shat) is on the unit-variance scale: var_y has no effect-size scale to
+        # set here and is ignored, as in susieR (it used to rescale yty alone)
         Xty = np.sqrt(n - 1.0) * z
-        yty = (n - 1.0) * (var_y if var_y is not None else 1.0)
+        yty = (n - 1.0) * np.ones(T)
         nn, mult, g0 = n, n - 1.0, g_base
     return _ss_core(A, kind, g0, cm, mult, diagA, Xty, np.resize(yty, T).astype(np.float64), nn, multi, names,
                     None, None, min(L, p), standardize, scaled_prior_variance, residual_variance,
@@ -697,7 +708,7 @@ def susie(X, y, L=10, scaled_prior_variance=0.2, residual_variance=None, prior_w
     Xp = A if kind == 'factor' else X
 
     def cs_fun(fit):
-        if coverage is None or min_abs_corr is None:
+        if coverage is None or (min_abs_corr is None and median_abs_corr is None):
             return None
         return get_cs(fit, X=Xp, coverage=coverage, min_abs_corr=min_abs_corr,
                       median_abs_corr=median_abs_corr, n_purity=n_purity, seed=seed)

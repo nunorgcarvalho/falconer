@@ -109,12 +109,16 @@ double fm_wchisq_sf1(const double *lam, int n, double q, double tol, double *a, 
     *status = 0;
     if (n <= 0 || !(q == q)) { *status = 2; return NAN; }
     if (q <= 0.0) return 1.0;
-    double lmax = 0.0, mu = 0.0, v2 = 0.0;
+    double lmax = 0.0, lmin = INFINITY, mu = 0.0, v2 = 0.0;
     for (int i = 0; i < n; i++) {
         if (!(lam[i] > 0.0)) { *status = 2; return NAN; }
         if (lam[i] > lmax) lmax = lam[i];
+        if (lam[i] < lmin) lmin = lam[i];
         mu += lam[i]; v2 += 2.0 * lam[i] * lam[i];
     }
+    /* tiny q: P(S <= q) <= P(lmin chi2_n <= q) < q / lmin is below double resolution, and the
+     * saddle point would underflow (NaN for q below ~1e-110) */
+    if (n >= 2 && q <= 1e-30 * lmin) return 1.0;
     double sigma = sqrt(v2);
     /* saddle point: K'(s) = sum lam / (1 - 2 lam s) = q, increasing in s on (-inf, 1 / (2 lmax)) */
     double lo, hi, s;

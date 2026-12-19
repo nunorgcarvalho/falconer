@@ -214,7 +214,11 @@ class Standardized(object):
         with np.errstate(divide='ignore', invalid='ignore'):
             p = s / (2.0 * nobs)
         self.freq, self.n_obs = p, nobs
-        poly = (nobs > 0) & (p > 0) & (p < 1)
+        # a SNP heterozygous in every individual has p = 0.5 but a zero centered column: it is
+        # not counted as polymorphic (it inflated m_poly, the scaling of the GRM)
+        with np.errstate(invalid='ignore'):
+            q0 = ss - 4.0 * p * p * nobs
+        poly = (nobs > 0) & (p > 0) & (p < 1) & (q0 > 1e-8 * np.maximum(nobs, 1))
         self.polymorphic = poly
         self.m_poly = int(poly.sum())
         sd = np.sqrt(2.0 * p * (1.0 - p), where=poly, out=np.zeros(m))
@@ -509,19 +513,23 @@ def _exact(Z, k, side, say):
 
 def _orth(W, Qb, rng):
     """Orthonormal basis of W after removing its projection on the columns of Qb (twice);
-    columns that vanish are replaced by random directions orthogonal to everything."""
+    directions W lacks (numerical rank below its width) are filled with random directions
+    orthogonal to everything.  A column-pivoted QR finds the rank: with plain QR, a
+    rank-deficient W gave columns that were neither orthogonal to Qb nor inside span(W)."""
+    from scipy.linalg import qr as _qr
     nrm = np.linalg.norm(W, axis=0)
     for _ in range(2):
         if Qb is not None:
             W -= Qb @ (Qb.T @ W)
-    Q, R = np.linalg.qr(W)
-    bad = np.abs(np.diag(R)) <= 1e-10 * np.maximum(nrm, 1e-300)
-    if bad.any():
-        X = rng.standard_normal((W.shape[0], int(bad.sum())))
-        B = Q[:, ~bad] if Qb is None else np.hstack([Qb, Q[:, ~bad]])
+    Q, R, _piv = _qr(W, mode='economic', pivoting=True)
+    d = np.abs(np.diag(R))
+    r = int(np.sum(d > 1e-10 * max(float(nrm.max()) if nrm.size else 0.0, 1e-300)))
+    if r < W.shape[1]:
+        X = rng.standard_normal((W.shape[0], W.shape[1] - r))
+        B = Q[:, :r] if Qb is None else np.hstack([Qb, Q[:, :r]])
         for _ in range(2):
             X -= B @ (B.T @ X)
-        Q[:, bad] = np.linalg.qr(X)[0]
+        Q = np.hstack([Q[:, :r], np.linalg.qr(X)[0]])
     return Q
 
 
@@ -544,12 +552,13 @@ def _randomized(Z, k, side, block, tol, max_iter, rng, say):
         KQs.append(W)
         Qb = np.hstack(Qs)
         s = Qb.shape[1]
+        lb = Qs[-1].shape[1]                     # width of the newest block (the last may be narrower)
         Tn = np.zeros((s, s))
-        Tn[:s - l, :s - l] = T
+        Tn[:s - lb, :s - lb] = T
         C = Qb.T @ W
-        Tn[:, s - l:] = C
-        Tn[s - l:, :] = C.T
-        Tn[s - l:, s - l:] = 0.5 * (C[s - l:] + C[s - l:].T)
+        Tn[:, s - lb:] = C
+        Tn[s - lb:, :] = C.T
+        Tn[s - lb:, s - lb:] = 0.5 * (C[s - lb:] + C[s - lb:].T)
         T = Tn
         th, Y = np.linalg.eigh(T)
         th, Y = th[::-1][:k], Y[:, ::-1][:, :k]
@@ -558,13 +567,14 @@ def _randomized(Z, k, side, block, tol, max_iter, rng, say):
         R = KQb @ Y - U * th
         res = np.linalg.norm(R, axis=0) / np.maximum(np.abs(th), 1e-300)
         say('randomized: block %d, %d vectors, largest relative residual %.2e' % (it, s, res.max()))
-        if res.max() <= tol:
+        if res.max() <= tol and len(th) >= k:
             conv = True
             break
-        if it >= max_iter or s + l > d:
-            conv = s >= d
+        if it >= max_iter or s >= d:
+            conv = s >= d                        # a basis of the whole space is exact
             break
-        Qs.append(_orth(W.copy(), Qb, rng))
+        # the last block is shrunk to the directions left (it used to stop one block short)
+        Qs.append(_orth(W.copy(), Qb, rng)[:, :min(l, d - s)])
     t1 = time.time()
     s_ = np.sqrt(np.maximum(th, 0.0))
     O = back(U)

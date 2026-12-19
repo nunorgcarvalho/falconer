@@ -5,8 +5,9 @@ Under the null the Z-scores of a region are multivariate normal with the LD matr
 covariance, so the Z-scores of untyped SNPs (m) given the typed ones (o) have conditional
 mean and explained variance
 
-    mu  = C_mo P z_o            R2 = diag(C_mo P C_om)          P = (C_oo + ridge I)^+
+    mu  = C_mo P z_o            R2 = Cov(z_m, mu)^2 / Var(mu)   P = (C_oo + ridge I)^+
 
+(R2 = diag(C_mo P C_om) when there is no ridge or shrinkage)
 where ^+ is a pseudo-inverse that drops the eigen-directions whose eigenvalue is below
 `eigen_threshold` times the largest one (RAISS's regularisation: its defaults are ridge 0.1
 and threshold 0.1).  Optionally the correlations are first shrunk towards the identity,
@@ -21,7 +22,8 @@ What is done differently from the published programs:
     (same non-zero eigenvalues; eigenvectors V = X_o U / sqrt((n - 1) s)).  Dense GWAS
     with thousands of typed SNPs per window therefore cost n^2 p_o, not p_o^3.
   * mu and R2 are written in the eigenbasis: with A = C_mo V and f_k = 1 / (s_k + ridge) on
-    the kept directions,  mu = A (f * V' z_o)  and  R2 = (A * A) f.  The decomposition does
+    the kept directions,  mu = A (f * V' z_o), and Var(mu), Cov(z_m, mu) are weighted sums
+    of A * A (see `_null_moments`).  The decomposition does
     not depend on the trait, so for T traits typed at the same SNPs the cost per extra trait
     is one small matrix product: V' Z_o is p_o x T and mu is p_m x T.
   * Traits typed at different SNPs are grouped by their pattern of typed SNPs in the window;
@@ -41,7 +43,8 @@ class Operator(object):
     f      1 / (s + ridge) for those
     A      C_mo V           (p_m x r)
     VtX    how V' is applied to typed Z-scores: ('snp', V') or ('sample', U' / sqrt((n-1) s), X_o)
-    r2     explained variance of every untyped SNP (clipped to [0, 1])
+    r2     explained variance of every untyped SNP, Cov(z_m, mu)^2 / Var(mu) (clipped to [0, 1])
+    var    null variance of mu (mu / sqrt(var) has unit null variance); cov  Cov(z_m, mu)
     ld     LD score of every untyped SNP with the typed ones (sum of squared correlations)
     """
 
@@ -56,6 +59,24 @@ class Operator(object):
             proj = self.Ut_scaled @ (self.Xo.T @ Z2)
         mu = self.A @ (self.f[:, None] * proj)
         return mu[:, 0] if one else mu
+
+
+def _null_moments(op, shrink):
+    """Exact null moments of mu under the panel LD (before shrinkage):  Var(mu) and
+    Cov(z_m, mu) per untyped SNP, and r2 = Cov^2 / Var.
+
+    With c = 1 - shrink the shrunk typed-typed matrix is c C_oo + shrink I, so in its eigenbasis
+    the panel matrix is diagonal with (s - shrink) / c, and the panel C_mo V is A / c:
+        Var(mu) = sum_k A_k^2 f_k^2 (s_k - shrink) / c,   Cov = sum_k A_k^2 f_k / c.
+    (diag(C_mo P C_om) = sum A^2 f, reported before, equals both only without ridge and
+    shrinkage; with them the unit-scaled Z-scores had null variance 0.97 or 1.04.)"""
+    c = 1.0 - shrink
+    A2 = op.A * op.A
+    op.cov = (A2 @ op.f) / c
+    op.var = (A2 @ (op.f * op.f * np.maximum(op.s - shrink, 0.0))) / c
+    with np.errstate(invalid='ignore', divide='ignore'):
+        r2 = np.where(op.var > 0, op.cov * op.cov / op.var, 0.0)
+    op.r2 = np.clip(r2, 0.0, 1.0)
 
 
 def shrink_value(shrink, n):
@@ -103,7 +124,7 @@ def operator(Xo, Xm, ridge=0.1, eigen_threshold=0.1, shrink=0.0, w_oo=None, d_o=
         op.A = B * (c * np.sqrt(s0 / (n - 1)))
     op.s = s
     op.f = 1.0 / (s + ridge)
-    op.r2 = np.clip((op.A * op.A) @ op.f, 0.0, 1.0)
+    _null_moments(op, shrink)
     return op
 
 
@@ -128,7 +149,7 @@ def from_blocks(Coo, Cmo, ridge=0.1, eigen_threshold=0.1, shrink=0.0, w_oo=None,
     op.ld = np.einsum('ij,ij->i', Cmo, Cmo)
     op.s = s
     op.f = 1.0 / (s + ridge)
-    op.r2 = np.clip((op.A * op.A) @ op.f, 0.0, 1.0)
+    _null_moments(op, shrink)
     return op
 
 
@@ -168,5 +189,11 @@ def dense(C, typed, untyped, Zo, ridge=0.1, eigen_threshold=0.1, shrink=0.0, w_o
     keep = s >= eigen_threshold * s[-1]
     P = (V[:, keep] / s[keep]) @ V[:, keep].T
     mu = Cmo @ (P @ Zo)
-    r2 = np.clip(np.einsum('ij,jk,ik->i', Cmo, P, Cmo), 0.0, 1.0)
+    # null moments under the panel LD before shrinkage (weights kept)
+    c = 1.0 - shrink
+    Too = (Coo - shrink * np.eye(len(typed))) / c
+    Tmo = Cmo / c
+    var = np.einsum('ij,jk,ik->i', Cmo @ P, Too, Cmo @ P)
+    cov = np.einsum('ij,ij->i', Tmo @ P, Cmo)
+    r2 = np.clip(np.where(var > 0, cov * cov / np.where(var > 0, var, 1.0), 0.0), 0.0, 1.0)
     return mu, r2, np.einsum('ij,ij->i', Cmo, Cmo)

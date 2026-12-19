@@ -461,7 +461,7 @@ static double ser_lbf_model(double V, ser_ctx *c, double *lbf_out, double *alpha
         /* all s_j equal: lbf_j = c0 + k bhat_j^2.  The log-sum-exp is taken relative to the
          * upper bound c0 + k max(bhat^2) + max(lpi), so one fused pass suffices. */
         double s = c->sh[0];
-        if (s < DBL_EPSILON) s = DBL_EPSILON;
+        if (!(s > 0.0)) s = DBL_MIN;          /* guard s = 0 only: an absolute floor breaks small-scale y */
         const double c0 = -0.5 * log(1.0 + V / s), k = 0.5 * V / (s * (V + s));
         if (!lbf_out && !alpha_out)
             return log(fm_sumexp_lin(c->bh2, c->lpis, p, k, c->bh2max)) + c0 + k * c->bh2max + c->lpimax;
@@ -477,7 +477,7 @@ static double ser_lbf_model(double V, ser_ctx *c, double *lbf_out, double *alpha
             double lbf = 0.0;
             if (!c->noinfo[j]) {
                 double s = c->sh[j];
-                if (s < DBL_EPSILON) s = DBL_EPSILON;
+                if (!(s > 0.0)) s = DBL_MIN;
                 lbf = -0.5 * log(1.0 + V / s) + 0.5 * c->bh2[j] * V / (s * (V + s));
             }
             if (lbf_out) lbf_out[j] = lbf;

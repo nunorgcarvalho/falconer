@@ -494,7 +494,8 @@ def _solve_pop(sxx, sxy, yy, n_g, df_g):
     se = np.full((wb, kt), np.nan)
     if good.any():
         b = sxy[good] / sxx[good, None]
-        s2 = (yy[None, :] - b * sxy[good]) / df_g
+        # residual variance; a perfect fit can round to a tiny negative value (-> NaN se)
+        s2 = np.maximum((yy[None, :] - b * sxy[good]) / df_g, 0.0)
         beta[good] = b
         with np.errstate(invalid='ignore'):
             se[good] = np.sqrt(s2 / sxx[good, None])
@@ -508,7 +509,7 @@ def _solve_trio(sxx, stt, sxt, sxy, sty, yy, n_g, df_g):
         inv = np.where(good, 1.0 / det, np.nan)[:, None]
         bd = (stt[:, None] * sxy - sxt[:, None] * sty) * inv
         bp = (sxx[:, None] * sty - sxt[:, None] * sxy) * inv
-        s2 = (yy[None, :] - bd * sxy - bp * sty) / df_g
+        s2 = np.maximum((yy[None, :] - bd * sxy - bp * sty) / df_g, 0.0)
         sed = np.sqrt(s2 * stt[:, None] * inv)
         sep = np.sqrt(s2 * sxx[:, None] * inv)
         cov = -s2 * sxt[:, None] * inv
@@ -714,6 +715,7 @@ def assoc(geno, Y, X=None, *, design='population', family=None, mother=None, fat
             n_trait = np.zeros(k, dtype=np.int64)
             df_trait = np.zeros(k, dtype=np.int64)
             groups_info = []
+            kept_any = set()
             for g_idx, t_cols in enumerate(group_traits):
                 in_g = eff_masks[rows, t_cols[0]]
                 obs_g = np.flatnonzero(in_g)
@@ -731,7 +733,8 @@ def assoc(geno, Y, X=None, *, design='population', family=None, mother=None, fat
                     gid_g = gid_g[ord_g]
                     G_g = int(gid_g[-1]) + 1
                     starts_g = np.r_[0, np.flatnonzero(np.diff(gid_g)) + 1, n_g].astype(np.int64)
-                    Q_g_sub, _ = _basis(_reduce(X[rows[obs_g]], starts_g), cnames, None, 'family means')
+                    Q_g_sub, kept_g = _basis(_reduce(X[rows[obs_g]], starts_g), cnames, None, 'family means')
+                    kept_any.update(kept_g)
                     r_g = Q_g_sub.shape[1]
                     qbar_g = T_g = None
                 else:
@@ -771,6 +774,10 @@ def assoc(geno, Y, X=None, *, design='population', family=None, mother=None, fat
                     use_miss=use_miss, sub_idx=sub_idx, rows_sub=rows_sub, prow_sub=prow_sub,
                 ))
             df = int(df_trait[0]) if k > 0 else 0
+            if sib:
+                # Q0 is only intercept-centered; report what some group's family-centered
+                # basis actually kept
+                cnames_kept = [c for c in cnames if c in kept_any]
             V = np.ascontiguousarray(Yr if sib else np.column_stack([Q0, Yr]))
 
         if kernel:

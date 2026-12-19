@@ -19,11 +19,12 @@ from falconer import geno, pca  # noqa: E402
 
 
 def standardized(G, rows=None):
-    """Dense reference: (x - 2p) / sqrt(2p(1-p)), missing 0, monomorphic 0; and m_poly."""
+    """Dense reference: (x - 2p) / sqrt(2p(1-p)), missing 0, monomorphic (or heterozygous in
+    every individual) 0; and m_poly."""
     X = (G if rows is None else G[rows]).astype(np.float64)
     X[~(X >= 0)] = np.nan
     p = np.nanmean(X, axis=0) / 2
-    ok = (p > 0) & (p < 1)
+    ok = (p > 0) & (p < 1) & (np.nansum((X - 2 * p) ** 2, axis=0) > 1e-8)
     Z = np.where(ok, (X - 2 * p) / np.sqrt(np.where(ok, 2 * p * (1 - p), 1.0)), 0.0)
     Z[np.isnan(Z)] = 0.0
     return Z, int(ok.sum())

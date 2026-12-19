@@ -220,7 +220,8 @@ double fsg_smr_pchisqsum(double x, const double *lam, int n, double *aux) {
     memcpy(w, lam, sizeof(double) * (size_t)n);
     double p = psadd(x, w, n);
     if (w != buf) free(w);
-    if (p > 1.0) {
+    /* a NaN saddle point (x = 0, extreme x) is "not usable" too: !(p <= 1) catches it */
+    if (!(p <= 1.0)) {
         double sum = 0.0, sq = 0.0;
         for (int i = 0; i < n; i++) { sum += lam[i]; sq += lam[i] * lam[i]; }
         if (fabs(sum - 0.0) < 2.220446049250313e-16) { aux[0] = NAN; aux[1] = NAN; }

@@ -222,8 +222,11 @@ def parse_sumstats(ref, vld, sst, n_subj, chrom):
     eff = eff * sgn_of[use] if len(use) else eff
 
     # output in reference order with the .bim's alleles; the reference frequency and FLP
-    # follow from how the reference alleles relate to them (PRS-CS's order of tests)
-    swapped = (~rb.same[use]) & (rb.swap[use] | (~rb.same_strand[use]))
+    # follow from how the reference alleles relate to them.  The test order is the one used
+    # for the summary statistics above (unswapped, on either strand, before swapped): PRS-CS
+    # tests the reference swapped before complemented, so for a strand-ambiguous SNP (A/T,
+    # C/G) listed swapped in the .bim it flipped the LD but not BETA.
+    swapped = rb.swapped[use] & ~rb.unswapped[use]
     maf = np.array(ref_dict['MAF'], dtype=np.float64)[use]
     bp = np.array(ref_dict['BP'])[use]
     out = {'CHR': [chrom] * len(use), 'SNP': rsnp[use].tolist(), 'BP': bp.tolist(),

@@ -80,11 +80,13 @@ def reml_ratio(ts, y):
 
 def blup(X, ts, y, rm):
     """ridge / BLUP effects of the standardised genotypes X[:, idx] (p x n_t) at the REML
-    variance ratio rm = (lambda, mean):  beta = X' (K + I / lambda)^-1 (y - mu) / p."""
-    p = X.shape[0]
+    variance ratio rm = (lambda, mean):  beta = X' (K + I / lambda)^-1 (y - mu) / p, with p
+    the number of polymorphic SNPs, the count K = XX' / p is normalized by (monomorphic SNPs
+    have zero rows; dividing by all SNPs shrank the weights by npoly / p)."""
     lam, mu = rm
     if not lam > 0:
-        return np.zeros(p)
+        return np.zeros(X.shape[0])
+    p = getattr(ts.K, 'npoly', None) or max(int((X != 0).any(axis=1).sum()), 1)
     S, U = ts.eig()
     r = U @ ((U.T @ (y - mu)) * (lam / (lam * S + 1.0)))
     Xt = X if ts.idx is None else X[:, ts.idx]

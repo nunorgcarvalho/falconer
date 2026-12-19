@@ -11,10 +11,12 @@ that each tool keeps its rule but there is one implementation of the allele alge
     LDSC      upper-case         both pairs non-ambiguous SNPs and they    swapped (either strand)
                                  match in one of the 4 orientations
     FOCUS     as given           as LDSC                                   as LDSC
-    FUSION    upper-case         GWAS alleles are A/C/G/T and not strand   swapped (either strand)
-                                 ambiguous (no match required)
-    PRSCS     as given           the pairs match in one of the 4           swapped, unless they also
-                                 orientations (ambiguous SNPs kept)        match unswapped
+    FUSION    upper-case         GWAS alleles are two different A/C/G/T    swapped (either strand)
+                                 bases, not strand ambiguous (no match
+                                 required)
+    PRSCS     as given           both pairs are two different A/C/G/T      swapped, unless they also
+                                 bases and match in one of the 4           match unswapped
+                                 orientations (ambiguous SNPs kept)
 
 Alleles are handled as small integer codes: A, C, G, T -> 0..3, anything else -> 4; the
 complement of code c is 3 - c.
@@ -45,7 +47,8 @@ class Coder(object):
             if not self.distinct:
                 ids[k] = _CODE.get(u.upper() if self.upper else u, OTHER) if isinstance(u, str) else OTHER
                 continue
-            key = (u.upper() if self.upper else u) if isinstance(u, str) else ('\0NA', k)
+            # every missing value gets one id (it used to depend on its position in each call)
+            key = (u.upper() if self.upper else u) if isinstance(u, str) else ('\0NA',)
             v = self.ids.get(key)
             if v is None:
                 v = self.ids[key] = len(self.ids)
@@ -107,9 +110,11 @@ class Relation(object):
 class Policy(object):
     """An alignment rule (see the module docstring)."""
 
-    def __init__(self, name, upper=True, need_valid=True, need_match=True, unswapped_first=False):
+    def __init__(self, name, upper=True, need_valid=True, need_match=True, unswapped_first=False,
+                 need_acgt=False):
         self.name, self.upper = name, upper
         self.need_valid, self.need_match, self.unswapped_first = need_valid, need_match, unswapped_first
+        self.need_acgt = need_acgt
 
     def encode(self, arr):
         return CODER.encode(arr) if self.name == 'FUSION' else encode(arr, self.upper)
@@ -118,11 +123,15 @@ class Policy(object):
         """(keep, flip) for allele codes a1, a2 of the data and r1, r2 of the reference"""
         rel = Relation(a1, a2, r1, r2)
         if self.name == 'FUSION':
-            keep = is_acgt(a1, a2) & (a2 != complement(a1))
+            keep = is_acgt(a1, a2) & (a2 != complement(a1)) & (a1 != a2)
         elif self.need_valid:
             keep = valid_snp(a1, a2) & valid_snp(r1, r2) & rel.any
         else:
             keep = rel.any if self.need_match else np.ones(len(a1), dtype=bool)
+        if self.need_acgt:
+            # non-ACGT alleles all share one code, so two indels would 'match'; PRS-CS reads
+            # only single A/C/G/T letters
+            keep = keep & is_acgt(a1, a2) & is_acgt(r1, r2) & (a1 != a2) & (r1 != r2)
         flip = rel.swapped & ~rel.unswapped if self.unswapped_first else rel.swapped
         return keep, flip
 
@@ -130,7 +139,7 @@ class Policy(object):
 LDSC = Policy('LDSC')
 FOCUS = Policy('FOCUS', upper=False)
 FUSION = Policy('FUSION', need_valid=False, need_match=False)
-PRSCS = Policy('PRSCS', upper=False, need_valid=False, unswapped_first=True)
+PRSCS = Policy('PRSCS', upper=False, need_valid=False, unswapped_first=True, need_acgt=True)
 POLICIES = {p.name: p for p in (LDSC, FOCUS, FUSION, PRSCS)}
 
 

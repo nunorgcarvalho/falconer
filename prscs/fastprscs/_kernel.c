@@ -429,7 +429,13 @@ typedef struct {
     double alpha, t, sv, eta, zeta, theta, xi, p, r, td, sd, q, c1, c2, fin1, fin2;
 } gigs_t;
 
+/* Below this b (a Gamma draw that underflowed, or b = 0) the rejection constants are 0/0 and
+ * every draw was NaN; GIG is continuous in b, so b is floored here (the b -> 0 limit is a
+ * Gamma for p > 0 and a point mass at 0 for p < 0, both matched by the floored sampler). */
+#define GIG_B_MIN 1e-300
+
 static inline void gig_setup(const gigc_t *g, double a, double b, gigs_t *o) {
+    if (!(b > GIG_B_MIN)) b = GIG_B_MIN;
     const double lam = g->lam;
     const double omega = sqrt(a * b);
     const double alpha = sqrt(omega * omega + g->lam2) - lam;
@@ -842,6 +848,7 @@ static int do_block_fast_f64(chain_t *c, int64_t k, work_t *w, double sc, int wa
     double *beta = c->beta + off;
     double *F = w->F, *t = w->t;
 
+    if (D == NULL) { c->err = 1; c->err_blk = k; c->err_info = -1; return 1; }   /* low-rank only */
     for (int64_t j = 0; j < m; j++) {
         memcpy(F + j + j * m, D + j * m + j, (size_t)(m - j) * sizeof(double));
         F[j + j * m] = d0[j] + 1.0 / psi[j];
@@ -1123,8 +1130,10 @@ static int do_block_woodbury(chain_t *c, int64_t k, work_t *w, double sc, int wa
         /* col 0: B' (Psi_eff bm), col 1: B' (Psi_eff^{1/2} u1) + u2 */
         L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, g_mu, &one, &be0, vr, &one);
         for (int64_t j = 0; j < r; j++) rf[j] = (float)vr[j];
-        L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, g_et, &one, &be1, u2, &one);
-        for (int64_t j = 0; j < r; j++) rf[r + j] = (float)u2[j];
+        /* accumulate into vr, not u2 itself: the float64 fallback below needs u2 unchanged */
+        memcpy(vr, u2, (size_t)r * sizeof(double));
+        L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, g_et, &one, &be1, vr, &one);
+        for (int64_t j = 0; j < r; j++) rf[r + j] = (float)vr[j];
         int two = 2;
         L_strtrs(&Lo, &No, &No, &ri, &two, Mf, &ri, rf, &ri, &info);
         if (info == 0) L_strtrs(&Lo, &Tr, &No, &ri, &two, Mf, &ri, rf, &ri, &info);
@@ -1198,14 +1207,20 @@ static int do_block(chain_t *c, int64_t k, work_t *w, double sc) {
     L_potrf(&U, &mi, F, &mi, &info);
     if (info != 0) { c->err = 1; c->err_blk = k; c->err_info = info; return 1; }
 
+    /* Rao-Blackwellization: the conditional mean mu = F^{-1} F^{-T} beta_mrg is solved with the
+     * draw as a second right-hand side (it was left unset here, so RB returned zeros) */
+    const int want_rb = c->rao_blackwell && (c->itr > c->n_burnin && c->itr % c->thin == 0);
     double *t = w->t;
     memcpy(t, bm, (size_t)m * sizeof(double));
     L_trtrs(&U, &T, &N, &mi, &one, F, &mi, t, &mi, &info);
     if (info != 0) { c->err = 2; c->err_blk = k; c->err_info = info; return 1; }
+    if (want_rb) memcpy(t + m, t, (size_t)m * sizeof(double));
     for (int64_t i = 0; i < m; i++) t[i] = t[i] + sc * z[i];
-    L_trtrs(&U, &N, &N, &mi, &one, F, &mi, t, &mi, &info);
+    int nrhs = want_rb ? 2 : 1;
+    L_trtrs(&U, &N, &N, &mi, &nrhs, F, &mi, t, &mi, &info);
     if (info != 0) { c->err = 2; c->err_blk = k; c->err_info = info; return 1; }
     memcpy(beta, t, (size_t)m * sizeof(double));
+    if (want_rb) memcpy(c->mu + off, t + m, (size_t)m * sizeof(double));
 
     if (m == 1) {
         c->quadk[k] = (beta[0] * (d0[0] + 1.0 / psi[0])) * beta[0];

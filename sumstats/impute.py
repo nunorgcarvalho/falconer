@@ -116,7 +116,7 @@ def _window(job):
             op = I.operator(X[o], X[m], ridge=opt.ridge, eigen_threshold=opt.eigen_threshold, shrink=_S['shrink'],
                             w_oo=w, d_o=d)
         Zo = Zr[np.ix_(o, ts)]
-        out.append((cols[m], np.array(ts), op.apply(Zo), op.r2, op.ld, No.max(axis=0)))
+        out.append((cols[m], np.array(ts), op.apply(Zo), op.r2, op.ld, No.max(axis=0), op.var))
     return out
 
 
@@ -149,6 +149,12 @@ def main(argv=None):
             df = df.assign(N=opt.n[k % len(opt.n)])
         elif 'N' not in df.columns:
             raise SystemExit('%s has no N column: give --n' % path)
+        nv = pd.to_numeric(df['N'], errors='coerce').to_numpy(dtype=float)
+        okn = np.isfinite(nv) & (nv > 0)
+        if not okn.all():
+            # a missing N would make the imputed N of its whole window NaN
+            print('%s: %d SNPs without a positive sample size were dropped' % (path, int((~okn).sum())), flush=True)
+            df = df[okn]
         traits.append(dict(index=pd.Index(df['SNP'].values), a1=policy.encode(df['A1'].values),
                            a2=policy.encode(df['A2'].values), z=df['Z'].values.astype(float),
                            n=df['N'].values.astype(float)))
@@ -204,10 +210,12 @@ def main(argv=None):
         R2 = np.full((M, T), np.nan)
         LD = np.full((M, T), np.nan)
         Ni = np.full((M, T), np.nan)
+        VAR = np.full((M, T), np.nan)
         for wres in res:
-            for idx, ts, mu, r2v, ld, nmax in wres:
+            for idx, ts, mu, r2v, ld, nmax, var in wres:
                 Zi[np.ix_(idx, ts)] = mu
                 R2[np.ix_(idx, ts)] = r2v[:, None]
+                VAR[np.ix_(idx, ts)] = var[:, None]
                 LD[np.ix_(idx, ts)] = ld[:, None]
                 Ni[np.ix_(idx, ts)] = nmax[None, :]
         a1, a2, chr_col = bim['A1'].values, bim['A2'].values, bim['CHR'].values
@@ -219,7 +227,8 @@ def main(argv=None):
             nn = np.where(typed, N[:, t], np.nan)
             if opt.scale == 'unit':
                 with np.errstate(invalid='ignore', divide='ignore'):
-                    zz[good] = (Zi[:, t] / np.sqrt(R2[:, t]))[good]
+                    # divided by the null SD of mu, so the imputed Z has unit null variance
+                    zz[good] = (Zi[:, t] / np.sqrt(VAR[:, t]))[good]
                 nn[good] = (Ni[:, t] * R2[:, t])[good]
             else:
                 zz[good] = Zi[good, t]

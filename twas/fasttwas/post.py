@@ -92,8 +92,14 @@ def _predicted(ref, wts, wl, model_col, name_of):
         mod = [k for k, c in enumerate(g.models) if c == want]
         if not mod:
             continue
-        X = ref.bed.standardized(idx)          # p x n
-        ge[:, i] = W[:, mod[0]] @ X
+        w = W[:, mod[0]]
+        if want[:4] == 'top1' and len(w):
+            # the top1 column holds the marginal eQTL Z-scores: the model is the lead SNP alone
+            # (as assoc does)
+            k = int(np.argmax(w ** 2))
+            w = np.where(np.arange(len(w)) == k, w, 0.0)
+        X = ref.bed.standardized(idx, zero_mono=True)          # p x n
+        ge[:, i] = w @ X
     return ge, used
 
 
@@ -281,7 +287,7 @@ def run_chr(opt, log, chrom, input_path, sumstats_path, out):
         dinv = np.linalg.inv(ld[np.ix_(jk, jk)])
         cur = np.nonzero((bp > cs[i]) & (bp < ce[i]))[0]
         snp_z = Z[cur]
-        X = ref.bed.standardized(cur)                      # p_loc x n
+        X = ref.bed.standardized(cur, zero_mono=True)                      # p_loc x n
         sgl = (X @ ge[:, jk]) / (n - 1)                    # SNP x selected-feature correlation
         cb = snp_z - sgl @ (dinv @ z[jk])
         with np.errstate(invalid='ignore'):

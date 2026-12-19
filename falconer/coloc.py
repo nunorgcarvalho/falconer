@@ -35,7 +35,8 @@ def _logsum(x):
 
 def _logdiff(x, y):
     m = max(x, y)
-    return m + np.log(np.exp(x - m) - np.exp(y - m))
+    # x >= y in exact arithmetic; clamp a rounding-negative difference to log(0) = -inf
+    return m + np.log(max(np.exp(x - m) - np.exp(y - m), 0.0))
 
 
 def combine(l1, l2, p1=1e-4, p2=1e-4, p12=1e-5):
@@ -147,14 +148,16 @@ def bf_bf(bf1, bf2, snps1=None, snps2=None, p1=1e-4, p2=1e-4, p12=5e-6, overlap_
             if np.any(np.isnan(w)) or np.any(w <= 0):
                 raise ValueError(nm + ' must contain positive weights.')
 
-    def null_last(bf, snps):
+    def null_last(bf, snps, w):
         k = np.flatnonzero(snps == 'null')
         if len(k) == 0:
-            return bf, snps, False
+            return bf, snps, w, False
         o = np.append(np.delete(np.arange(len(snps)), k[0]), k[0])
-        return bf[:, o] - bf[:, k[:1]], snps[o], True
-    bf1, snps1, null1 = null_last(bf1, snps1)
-    bf2, snps2, null2 = null_last(bf2, snps2)
+        # the prior weights follow the columns they belong to
+        w = None if w is None else np.asarray(w, dtype=np.float64)[o]
+        return bf[:, o] - bf[:, k[:1]], snps[o], w, True
+    bf1, snps1, prior_weights1, null1 = null_last(bf1, snps1, prior_weights1)
+    bf2, snps2, prior_weights2, null2 = null_last(bf2, snps2, prior_weights2)
     n1, n2 = bf1.shape[1] - null1, bf2.shape[1] - null2
     if same or (n1 == n2 and np.array_equal(snps1[:n1], snps2[:n2])):
         k1 = k2 = np.arange(n1)
@@ -173,8 +176,10 @@ def bf_bf(bf1, bf2, snps1=None, snps2=None, p1=1e-4, p2=1e-4, p12=5e-6, overlap_
     if trim_by_posterior:
         keep = ~((prop1[ti] < overlap_min) | (prop2[tj] < overlap_min))
         if not keep.any():
-            ph0_1 = pp1[:, -1] if null1 else 1.0 - pp1.sum(1)
-            ph0_2 = pp2[:, -1] if null2 else 1.0 - pp2.sum(1)
+            # without a null column the null has no prior mass: PP.H0 is 0 (1 - sum(pp) is
+            # only that up to rounding, and can come out negative)
+            ph0_1 = pp1[:, -1] if null1 else np.zeros(pp1.shape[0])
+            ph0_2 = pp2[:, -1] if null2 else np.zeros(pp2.shape[0])
             s = pd.DataFrame({'nsnps': len(isnps), 'hit1': snps1[pp1.argmax(1)][ti], 'hit2': snps2[pp2.argmax(1)][tj],
                               'PP.H0.abf': np.minimum(ph0_1[ti], ph0_2[tj])})
             for c in PP_COLS[1:]:
@@ -207,7 +212,11 @@ def bf_bf(bf1, bf2, snps1=None, snps2=None, p1=1e-4, p2=1e-4, p12=5e-6, overlap_
                                  m + np.log(np.maximum(np.exp(s - m) - np.exp(l12w - m), 0.0)), l4])
         pp = np.exp(h - _rowlogsum(h)[:, None])
     with np.errstate(invalid='ignore', over='ignore'):
-        PP = np.exp(A[ti] + B[tj] - ls12[:, None])
+        if w1 is None and w2 is None:
+            PP = np.exp(A[ti] + B[tj] - ls12[:, None])
+        else:
+            # posterior of each shared variant under H4 includes its prior p12_k
+            PP = np.exp(A[ti] + B[tj] + np.log(p12v)[None, :] - l4[:, None])
     bad = np.isnan(PP).all(1)
     pp[bad] = [1.0, 0.0, 0.0, 0.0, 0.0]
     s = pd.DataFrame({'nsnps': len(isnps), 'hit1': isnps[A.argmax(1)][ti], 'hit2': isnps[B.argmax(1)][tj]})

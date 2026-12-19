@@ -245,3 +245,18 @@ def test_susie_rss_z_ignores_var_y():
     pips = [S.susie_rss(z=z, R=R, n=n, var_y=vy, L=1).pip for vy in (None, 1.0, 100.0)]
     assert pips[0][3] > 0.99
     assert np.allclose(pips[2], pips[0]) and np.allclose(pips[1], pips[0])   # var_y 100 gave PIP 0
+
+
+# --- #21 SuSiE: the s_j floor in the Bayes factors ---------------------------------------------
+def test_susie_small_scale_phenotype_not_floored():
+    """The SER Bayes factors floored s_j = sigma2 / d_j at DBL_EPSILON (the posterior did not),
+    so a phenotype of tiny scale lost its signal.  prior_tol is an absolute threshold on V (as in
+    susieR) and is set to 0 here to isolate the floor."""
+    from falconer import susie as S
+    rng = np.random.default_rng(0)
+    n, p = 400, 30
+    X = rng.normal(size=(n, p))
+    X[:, 5] = X[:, 4] * 0.95 + 0.3 * rng.normal(size=n)
+    y = X[:, 4] * 0.6 + rng.normal(size=n)
+    pip = S.susie(X, y * 1e-9, L=2, prior_tol=0).pip
+    assert pip[4] + pip[5] > 0.99                        # was 0 (nothing found)

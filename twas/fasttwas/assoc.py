@@ -294,6 +294,10 @@ def assoc_chr(panel, sel, ref, traits, opt, log, wdir_prefix):
                                 ' '.join(map(str, row.values)), p))
                 fail0 = True
             model_name = cv_cols[mod_best] if (mod_best is not None and mod_best < len(cv_cols)) else None
+            eq = [k for k, c in enumerate(g.models) if c == 'top1']
+            # the eQTL Z-scores for COLOC, kept before the top1 column is zeroed below (FUSION
+            # reads the zeroed column, so its COLOC saw a single SNP whenever top1 was chosen)
+            ez_full = Wm[:, eq[0]].copy() if eq else None
             if mod_best is not None and model_name is not None and model_name[:4] == 'top1' and p > 0:
                 k = int(np.argmax(Wm[:, mod_best] ** 2))
                 keepv = Wm[k, mod_best]
@@ -303,7 +307,6 @@ def assoc_chr(panel, sel, ref, traits, opt, log, wdir_prefix):
             if mod_best is not None and cv is not None:
                 cvr2 = ','.join(rformat.format_real(cv[row_rsq, mod_best], 2, trim=True))
                 cvpv = ','.join(rformat.format_real(cv[row_pval, mod_best], 2, trim=True))
-            eq = [k for k, c in enumerate(g.models) if c == 'top1']
             topeqtl = _which_max_sq(Wm[:, eq[0]]) if eq else None
             X = xw = None
             r2w = None
@@ -418,7 +421,7 @@ def assoc_chr(panel, sel, ref, traits, opt, log, wdir_prefix):
                             glog('WARNING : %s missing N.tot in weight file, skipping COLOC.' %
                                  ' '.join(map(str, row.values)))
                         else:
-                            ez = Wm[:, eq[0]]
+                            ez = ez_full
                             tr = traits[t]
                             if tr.has_beta_se:
                                 gb, gv = tr.BETA[idx], tr.SE[idx] ** 2

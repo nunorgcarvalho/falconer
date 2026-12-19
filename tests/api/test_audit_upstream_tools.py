@@ -46,3 +46,77 @@ def test_sldp_signflip_p_over_populated_draws(fallback, monkeypatch):
     np.random.seed(1)
     p0, z0 = S.signflip(q0, 1000)
     assert p0 == 1.0 and z0 == 0.0
+
+
+# --- TWAS toy: a reference panel, one gene's weight file and one GWAS -------------------------
+def _twas_toy(d, W, models, cv_rsq, ze_gwas, G=None, n=300, seed=5, nmiss=0):
+    """Write a one-gene FUSION-style TWAS input under d; returns the CLI arguments of assoc.
+    W: p x M weights (columns `models`); ze_gwas: GWAS Z of the p SNPs (NaN = absent)."""
+    from collections import OrderedDict
+    import pandas as pd
+    twas = os.path.join(ROOT, 'twas')
+    if twas not in sys.path:
+        sys.path.insert(0, twas)
+    from fasttwas import rdata
+    from fasttwas.bedwrite import write_bed
+    p = W.shape[0]
+    rng = np.random.default_rng(seed)
+    if G is None:
+        G = rng.binomial(2, rng.uniform(0.1, 0.5, size=p)[:, None], size=(p, n)).astype(float)
+    snp = ['rs%d' % (k + 1) for k in range(p)]
+    bim = pd.DataFrame(dict(CHR=1, SNP=snp, CM=0.0, BP=1000 + 10 * np.arange(p), A1='A', A2='G'))
+    fam = pd.DataFrame(dict(FID=['f%d' % i for i in range(G.shape[1])],
+                            IID=['i%d' % i for i in range(G.shape[1])], P=0, M=0, S=0, Y=-9))
+    write_bed(os.path.join(d, 'ref.1'), G, bim, fam)
+    obj = OrderedDict()
+    obj['wgt.matrix'] = rdata.matrix(np.asarray(W, float), snp, list(models))
+    obj['snps'] = rdata.RFrame(OrderedDict(
+        V1=np.ones(p, dtype=np.int32), V2=np.array(snp, dtype=object), V3=np.zeros(p),
+        V4=np.asarray(bim.BP, dtype=np.int32), V5=np.array(['A'] * p, dtype=object),
+        V6=np.array(['G'] * p, dtype=object)))
+    obj['cv.performance'] = rdata.matrix(np.array([cv_rsq, [1e-10] * len(models)], float),
+                                         ['rsq', 'pval'], list(models))
+    obj['hsq'] = np.array([0.2, 0.01])
+    obj['hsq.pv'] = np.array([1e-10])
+    obj['N.tot'] = np.array([500], dtype=np.int32)
+    rdata.save(os.path.join(d, 'G1.wgt.RDat'), obj)
+    with open(os.path.join(d, 'w.pos'), 'w') as f:
+        f.write('WGT\tID\tCHR\tP0\tP1\tN\nG1.wgt.RDat\tG1\t1\t1000\t%d\t500\n' % (1000 + 10 * p))
+    ok = ~np.isnan(ze_gwas)
+    pd.DataFrame(dict(SNP=np.array(snp)[ok], A1='A', A2='G', Z=np.asarray(ze_gwas)[ok])).to_csv(
+        os.path.join(d, 'gwas.txt'), sep='\t', index=False)
+    return ['assoc', '--sumstats', os.path.join(d, 'gwas.txt'), '--weights', os.path.join(d, 'w.pos'),
+            '--weights_dir', d, '--ref_ld_chr', os.path.join(d, 'ref.'), '--chr', '1',
+            '--out', os.path.join(d, 'out.dat')]
+
+
+def _twas_run(args):
+    import subprocess
+    import pandas as pd
+    r = subprocess.run([sys.executable, os.path.join(ROOT, 'twas', 'fasttwas.py')] + args,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+    out = args[args.index('--out') + 1]
+    return pd.read_csv(out, sep='\t')
+
+
+# --- #13 TWAS COLOC uses the eQTL Z-scores, not the zeroed top1 weights ----------------------
+def test_twas_coloc_uses_full_eqtl_z_when_top1_wins(tmp_path):
+    from falconer import coloc as gcoloc
+    p = 30
+    rng = np.random.default_rng(13)
+    ze = rng.normal(size=p)
+    ze[[4, 5, 6]] = [6.0, 5.8, 5.5]           # an eQTL signal over three SNPs
+    zg = rng.normal(size=p)
+    zg[[5, 6]] = [7.0, 6.5]                   # GWAS lead at another SNP of the same signal
+    W = np.column_stack([ze, 0.01 * ze])
+    args = _twas_toy(str(tmp_path), W, ['top1', 'lasso'], [0.3, 0.01], zg)
+    tb = _twas_run(args + ['--coloc_P', '1', '--GWASN', '50000'])
+    assert tb.MODEL[0] == 'top1'
+    n_e, N = 500.0, 50000.0
+    want = gcoloc.abf(ze / np.sqrt(n_e), np.full(p, 1 / n_e), zg / np.sqrt(N), np.full(p, 1 / N))[1]
+    ez0 = np.zeros(p)
+    ez0[4] = ze[4]
+    zeroed = gcoloc.abf(ez0 / np.sqrt(n_e), np.full(p, 1 / n_e), zg / np.sqrt(N), np.full(p, 1 / N))[1]
+    assert abs(want[4] - zeroed[4]) > 0.05     # the toy separates the two
+    assert abs(tb['COLOC.PP4'][0] - round(float(want[4]), 3)) < 1e-9

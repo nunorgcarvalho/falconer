@@ -161,26 +161,38 @@ in each replicate, as `falconer.relreg.pool` does for pooled estimates.
 Caveats
 -------
 * Linkage across a coverage boundary: a segment of x with i's parent that runs from a covered
-  into an uncovered stretch has the same transmission on both sides, so the uncovered parts of
+  into an uncovered stretch can keep its transmission on both sides, so the uncovered parts of
   D_TT and D_UT move with C_i.  At a covered position write the parent's two haplotypes H1
-  (transmitted) and H2, A and B their IBD with T_x, and e = +-1 the coin toss, which stays the
-  same along the stretch until a crossover; then C_i holds e (A - B) on covered positions,
-  S_TT holds (A + B) / 2 + e (A - B) / 2 everywhere and S_UT (A + B) / 2 - e (A - B) / 2.  So
-  Cov(S_TT, C) = (1 + kappa) Var(C) and Cov(S_UT, C) = -(1 + kappa) Var(C) with the same kappa,
-  and the slope is (theta_TT - theta_x) (1 + kappa) + delta (theta_x - theta_UU), where delta
-  Var(C) = Cov(D_TU, C) = -Cov(D_UU, C) comes from IBD between x's transmitted and
-  untransmitted haplotypes at one position (x's parents related to each other; zero in an
-  outbred sample).  D_TT is fully observed, so kappa = Cov(D_TT, C) / Var(C) - 1 is measured
-  from the data, without phenotypes (`ContrastResult.kappa`); `linkage=True` divides the slope
-  by 1 + kappa.  Validation (popstatgensim, 20 cohorts of 3,000, 4 cM; note section 9 and
-  task-level numbers): kappa 0.014 / 0.021 / 0.033 (SD 0.004 over cohorts) for the default
-  (certain coverage >= 0.5), expected-coverage >= 0.5 and 'any' samples; the low-coverage
-  sides carry most of it (their covered stretches are short).  The contrast error
-  (2 v_o + v_op, sandwich, no environment by deme) was +0.011 (0.014), +0.021 (0.013), +0.036
-  (0.010) uncorrected and -0.003 (0.014), +0.001 (0.012), +0.005 (0.009) divided by 1 + kappa;
-  the paired any-minus-default difference went from +0.026 (0.007) to +0.008 (0.007).  The
-  default stays uncorrected until the derivation is reviewed.  The simulations in tests/api
-  treat loci as unlinked (kappa about 0).
+  (transmitted) and H2, A and B their IBD with T_x, and e = +-1 the coin toss; then C_i holds
+  e (A - B) on covered positions, S_TT holds (A + B) / 2 + e (A - B) / 2 and S_UT
+  (A + B) / 2 - e (A - B) / 2.  So Cov(S_TT, C) = (1 + kappa) Var(C), and the slope is
+  (theta_TT - theta_x) (1 + kappa) + delta (theta_x - theta_UU), where delta Var(C) =
+  Cov(D_TU, C) = -Cov(D_UU, C) comes from IBD between x's transmitted and untransmitted
+  haplotypes at one position (x's parents related to each other; zero in an outbred sample;
+  delta (theta_x - theta_UU) = delta v_op / 4).  ([M52-design]) e holds beyond a boundary made by
+  a crossover in the carrier's lineage, but flips beyond one made by the proband's own gamete,
+  so a boundary's sign depends on what covers the side (full siblings: both kinds equally).
+  The kappa that matters is the slope of the IBD that drives the phenotype, which is all IBD,
+  not the called segments.
+  - kappa_obs = Cov(D_TT, C) / Var(C) - 1 from the called D_TT (`ContrastResult.kappa`,
+    always reported).
+  - kappa_ibs = Cov(2 R^IBS_oo, C) / Var(C) - 1 from SNP relatedness (fit_contrast(grm=)),
+    whose noise is independent of C.
+  With a grm, the estimates are divided by 1 + kappa_ibs by default (linkage='auto').
+  Phenotype-free check (popstatgensim validation cohort, 3,000 people, 4 cM calls, default
+  sample, delete-one-block SEs): slopes on C of the all-IBD true D_TT 1.035 (0.006), of the
+  called D_TT (1 + kappa_obs) 1.019 (0.004) and of 2 R^IBS_oo (1 + kappa_ibs) 1.029 (0.006),
+  which is exactly the slope of the SNP class sum the phenotypes follow.  The all-IBD slope
+  minus the called one was +0.016 (0.002), and with the chosen side covered by full siblings
+  only the all-IBD slope was still 1.028 (0.007).  The short IBD (below the threshold) of the
+  transmitted and untransmitted haplotypes with x follows their long IBD, so it adds to the
+  linkage term.  kappa_obs therefore understates the correction, and the uncorrected and
+  kappa_obs versions (`ContrastResult.versions`, reported either way) are NOT a bracket of the
+  truth.  With SNP classes as the truth the implied contrast error was +0.044 uncorrected,
+  +0.025 with kappa_obs and +0.016 with kappa_ibs.  The rest is the delta term, the same in
+  every focal sample; kappa_ibs also removed the gap between the samples.  Where only IBD
+  exists, read the uncorrected and kappa_obs versions as both too high.  The simulations in
+  tests/api treat loci as unlinked (kappa about 0).
 * The jackknife of a pair statistic tends to overstate the SE where pair-level noise
   dominates; the Gaussian sandwich does not (see falconer.he_pairs) when the covariance model
   is right.  In the validation without population structure the contrast's sandwich SE was
@@ -739,10 +751,13 @@ class ContrastResult(Result):
         contrast                2 v_o + v_op = 4 slope
         var[o]                  v_o from sibling regression
         var[op]                 v_op = 4 slope - 2 v_o
-    kappa                       Cov(D_TT, C) / Var(C) - 1 over the contrast's pairs: the linkage
-                                term (module notes, Caveats); the slope is divided by 1 + kappa
-                                only with fit_contrast(linkage=True)
-    linkage                     whether it was
+    kappa                       kappa_obs = Cov(D_TT, C) / Var(C) - 1 over the contrast's pairs,
+                                from the called D_TT (module notes, Caveats)
+    kappa_ibs                   Cov(2 grm, C) / Var(C) - 1 from SNP relatedness (with grm=)
+    linkage                     the divisor the estimates use: 'none', 'obs' or 'ibs'
+    versions                    {'none' | 'obs' | 'ibs': {kappa, contrast, v_op}}: the
+                                estimates under each divisor (v_o unchanged); 'none' and 'obs'
+                                are the bracket of the module notes where only IBD exists
     """
     n: int
     n_pairs: int
@@ -761,7 +776,9 @@ class ContrastResult(Result):
     k0: float = 0.0
     n_blocks: int = 0
     kappa: float = np.nan
-    linkage: bool = False
+    kappa_ibs: float = np.nan
+    linkage: str = 'none'
+    versions: dict = None
     loo_slope: np.ndarray = field(default=None, repr=False)
     loo_v_o: np.ndarray = field(default=None, repr=False)
     loo_v_op: np.ndarray = field(default=None, repr=False)
@@ -780,7 +797,7 @@ class ContrastResult(Result):
 def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, max_window=0.0, min_coverage=0.5, focal=None,
                  k0=0.0,
                  sib_regression='combined', n_blocks=100, se='jackknife', n_probes=200, seed=0,
-                 add_intercept=True, covariate_names=None, min_sib_pairs=200, linkage=False, log=None):
+                 add_intercept=True, covariate_names=None, min_sib_pairs=200, grm=None, linkage='auto', log=None):
     """Estimator 2 of design D-0190: the Mendelian contrast, slope of y_i y_x on C / 2 over pairs
     in different families (theta_TT - theta_x = (2 v_o + v_op) / 4), with sibling regression
     for v_o, so v_op = 4 slope - 2 v_o.  Returns a ContrastResult (see the module docstring).
@@ -809,9 +826,15 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, max_window
                   'cross_product', 'sq_diff' or 'sq_sum'
     se            'jackknife' (default: the joint jackknife of both fits) or 'sandwich' (the
                   slope's Gaussian sandwich; v_o and the covariance from the jackknife)
-    linkage       True: divide the slope by 1 + kappa (`kappa`, module notes, Caveats), the
-                  linkage term measured from the data; kappa is held fixed (it depends on the
-                  IBD data only).  Default False (not corrected; kappa is reported either way)
+    grm           (n, n) dense SNP relationship matrix of the people (unit diagonal, e.g.
+                  `falconer.grm`): also measures the linkage term from SNP relatedness,
+                  kappa_ibs = Cov(2 grm, C) / Var(C) - 1 over the same pairs (module notes,
+                  Caveats)
+    linkage       which linkage divisor the estimates use (module notes, Caveats): 'auto'
+                  (default) kappa_ibs where grm is given, else none; 'ibs'; 'obs' (or True):
+                  kappa from the called D_TT (an overstated correction for sibling coverage);
+                  False: none.  The divisor is held fixed (it depends on the relatedness data
+                  only); every version is reported (`ContrastResult.versions`)
     """
     from . import sibreg
     from .he_pairs import _labels_codes, fit_pairs
@@ -842,9 +865,21 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, max_window
                     covariate_names=covariate_names, log=log)
     ress = res if multi else [res]
     kappa = _linkage_kappa(i, x, c, dtt, f, fam, table, max_window, ress[0].n_pairs, n)
-    lscale = 1.0 / (1.0 + kappa) if linkage else 1.0
-    if linkage and not np.isfinite(lscale):
-        raise ValueError('linkage=True: kappa is not defined (no contrast variance among the pairs)')
+    kappa_ibs = np.nan
+    if grm is not None:
+        kappa_ibs = _linkage_kappa_ibs(grm, i, x, c, f, fam, table, max_window, ress[0].n_pairs, n)
+    if linkage is True:
+        linkage = 'obs'
+    if linkage == 'auto':
+        linkage = 'ibs' if grm is not None else False
+    if linkage not in (False, 'obs', 'ibs'):
+        raise ValueError("linkage must be 'auto', 'ibs', 'obs' (True) or False, got %r" % (linkage,))
+    if linkage == 'ibs' and grm is None:
+        raise ValueError("linkage='ibs' needs grm=")
+    kap = {False: 0.0, 'obs': kappa, 'ibs': kappa_ibs}[linkage]
+    lscale = 1.0 / (1.0 + kap)
+    if not np.isfinite(lscale):
+        raise ValueError('linkage=%r: kappa is not defined (no contrast variance among the pairs)' % (linkage,))
     B = ress[0].n_blocks
     # sibling regression on the residuals, the same blocks (relreg fits trait by trait)
     r = _residuals(y, X, add_intercept)
@@ -859,8 +894,74 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, max_window
            for t, res_ in enumerate(ress)]
     for o in out:
         o.kappa = kappa
-        o.linkage = bool(linkage)
+        o.kappa_ibs = kappa_ibs
+        o.linkage = linkage if linkage else 'none'
+        raw = o.contrast / lscale
+        vers = {'none': 0.0, 'obs': kappa}
+        if np.isfinite(kappa_ibs):
+            vers['ibs'] = kappa_ibs
+        o.versions = {nm: dict(kappa=float(kv), contrast=float(raw / (1.0 + kv)),
+                               v_op=float(raw / (1.0 + kv) - 2.0 * o.v_o)) for nm, kv in vers.items()}
     return out if multi else out[0]
+
+
+def _set_pairs_sum(R, f, fc, ex, n):
+    """Sum of R_ij over the pairs i < j with a focal member (f; None: all), in different
+    families (fc codes), less the pairs ex = (i, x) (window pairs; counted once, only those in
+    the set)."""
+    tot = (R.sum() - np.trace(R)) / 2.0
+    if f is not None and (~f).any():
+        g = np.flatnonzero(~f)
+        Rg = R[np.ix_(g, g)]
+        tot -= (Rg.sum() - np.trace(Rg)) / 2.0
+    order = np.argsort(fc, kind='stable')
+    ls = fc[order]
+    starts = np.flatnonzero(np.r_[True, ls[1:] != ls[:-1]])
+    ends = np.r_[starts[1:], len(ls)]
+    for a_, b_ in zip(starts, ends):
+        if b_ - a_ < 2:
+            continue
+        m = order[a_:b_]
+        Rm = R[np.ix_(m, m)]
+        within = np.triu(Rm, 1)
+        if f is not None:
+            fm = f[m]
+            within = within * (fm[:, None] | fm[None, :])
+        tot -= within.sum()
+    if ex is not None and len(ex[0]):
+        ei, exx = ex
+        ok = fc[ei] != fc[exx]
+        if f is not None:
+            ok &= f[ei] | f[exx]
+        tot -= R[ei[ok], exx[ok]].sum()
+    return float(tot)
+
+
+def _linkage_kappa_ibs(grm, i, x, c, f, fam, table, max_window, n_pairs, n):
+    """kappa_ibs = Cov(2 grm, C) / Var(C) - 1 over the contrast's pairs (C = 0 on the pairs the
+    table does not list): the linkage term from SNP relatedness (module notes, Caveats)."""
+    from .he_pairs import _labels_codes
+    R = np.asarray(grm, dtype=np.float64)
+    if R.shape != (n, n):
+        raise ValueError('grm must be (%d, %d), got %s' % (n, n, R.shape))
+    fc, _ = _labels_codes(fam, n, 'family')
+    keep = np.ones(i.size, bool) if f is None else (f[i] | f[x])
+    keep &= fc[i] != fc[x]
+    w = _col(table, 'window', required=False)
+    ex = None
+    if max_window is not None and w is not None:
+        wd = np.asarray(w, dtype=np.float64) > float(max_window)
+        keep &= ~wd
+        ex = (i[wd], x[wd])
+    N = float(n_pairs)
+    if not keep.any() or N <= 1:
+        return np.nan
+    cc = c[keep]
+    rr = 2.0 * R[i[keep], x[keep]]
+    Sr = 2.0 * _set_pairs_sum(R, f, fc, ex, n)
+    num = (cc * rr).sum() - cc.sum() * Sr / N
+    den = (cc * cc).sum() - cc.sum() ** 2 / N
+    return float(num / den - 1.0) if den > 0 else np.nan
 
 
 def _linkage_kappa(i, x, c, dtt, f, fam, table, max_window, n_pairs, n):

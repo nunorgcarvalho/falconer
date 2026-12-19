@@ -126,11 +126,17 @@ def test_contrast_linkage_kappa(sim):
     a share k of it uncovered), kappa = k and the slope is (theta_TT - theta_x) (1 + kappa)."""
     res = rdr_ibd.fit_contrast(sim['table'], sim['y'], coverage=sim['coverage'], sibship=sim['sibship'],
                                n_blocks=40)
-    assert abs(res.kappa) < 0.02 and not res.linkage
-    # linkage=True divides the slope (and its SE and delete-one values) by 1 + kappa
+    assert abs(res.kappa) < 0.02 and res.linkage == 'none' and np.isnan(res.kappa_ibs)
+    # linkage=True ('obs') divides the slope (and its SE and delete-one values) by 1 + kappa
     rl = rdr_ibd.fit_contrast(sim['table'], sim['y'], coverage=sim['coverage'], sibship=sim['sibship'],
                               n_blocks=40, linkage=True)
-    assert rl.linkage and rl.kappa == res.kappa
+    assert rl.linkage == 'obs' and rl.kappa == res.kappa
+    # every version is reported, whichever is used: the bracket (none, obs) without a grm
+    for r_ in (res, rl):
+        assert set(r_.versions) == {'none', 'obs'}
+        assert r_.versions['none']['contrast'] == pytest.approx(res.contrast, rel=1e-12)
+        assert r_.versions['obs']['contrast'] == pytest.approx(rl.contrast, rel=1e-12)
+        assert r_.versions['obs']['v_op'] == pytest.approx(rl.v_op, rel=1e-12)
     assert rl.slope == pytest.approx(res.slope / (1 + res.kappa), rel=1e-12)
     assert rl.slope_se == pytest.approx(res.slope_se / (1 + res.kappa), rel=1e-12)
     np.testing.assert_allclose(rl.loo_slope, res.loo_slope / (1 + res.kappa), rtol=1e-12)
@@ -426,6 +432,44 @@ def test_overid_calibrated_under_ols_combine():
                               'sandwich', 0.0)
     H = np.linalg.solve(Lc.T @ Lc, Lc.T)
     np.testing.assert_allclose(r.theta, H @ res.estimates[:C])
+
+
+def test_contrast_kappa_ibs(sim):
+    """kappa_ibs = Cov(2 grm, C) / Var(C) - 1 over the contrast's pairs: with 2 grm = D_TT exactly
+    it equals kappa (the pairs the table does not list have D_TT = 0 in both), and a constant
+    added to the grm (its centering) does not change it.  grm= makes it the default divisor."""
+    n = sim['n']
+    tab = sim['table']
+    Dtt = np.zeros((n, n))
+    Dtt[tab['i'], tab['x']] = tab['D_TT']
+    Dtt += Dtt.T
+    np.fill_diagonal(Dtt, 2.0)
+    kw = dict(coverage=sim['coverage'], sibship=sim['sibship'], n_blocks=40)
+    r0 = rdr_ibd.fit_contrast(tab, sim['y'], **kw)
+    for shift in (0.0, -0.013):
+        g = Dtt / 2 + shift
+        r1 = rdr_ibd.fit_contrast(tab, sim['y'], grm=g, **kw)
+        assert r1.kappa_ibs == pytest.approx(r0.kappa, abs=1e-10)
+        assert r1.linkage == 'ibs' and set(r1.versions) == {'none', 'obs', 'ibs'}
+        assert r1.slope == pytest.approx(r0.slope / (1 + r1.kappa_ibs), rel=1e-10)
+    # the set sum over every pair of the set (focal member, different families, window pairs out)
+    from falconer.he_pairs import _labels_codes
+    rng = np.random.default_rng(2)
+    A = rng.normal(size=(n, n))
+    A = A + A.T
+    f = rng.random(n) < 0.4
+    fc, _ = _labels_codes(sim['sibship'], n, 'family')
+    ex = (np.array([0, 1, 2]), np.array([5, 9, 40]))
+    iu, xu = np.triu_indices(n, 1)
+    m = (f[iu] | f[xu]) & (fc[iu] != fc[xu])
+    exm = np.zeros((n, n), bool)
+    exm[ex[0], ex[1]] = exm[ex[1], ex[0]] = True
+    m &= ~exm[iu, xu]
+    assert rdr_ibd._set_pairs_sum(A, f, fc, ex, n) == pytest.approx(A[iu, xu][m].sum(), rel=1e-10)
+    r_none = rdr_ibd.fit_contrast(tab, sim['y'], grm=Dtt / 2, linkage=False, **kw)
+    assert r_none.linkage == 'none' and r_none.slope == pytest.approx(r0.slope, rel=1e-12)
+    with pytest.raises(ValueError, match='grm'):
+        rdr_ibd.fit_contrast(tab, sim['y'], linkage='ibs', **kw)
 
 
 class _OracleMap(object):

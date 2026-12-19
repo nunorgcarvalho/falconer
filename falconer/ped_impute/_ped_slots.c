@@ -1882,6 +1882,148 @@ int32_t ped_child_affected_rels(
     return npairs;
 }
 
+/*
+ * Fused typer-init + target pair check + child_affected_rels directly on scratch arrays.
+ * Returns:
+ *   >= 0 : npairs written to out_pa..out_aa
+ *   -3   : target pair (ta, tb) did not match (target_kind, target_u, target_v, target_aa)
+ *   -1   : cycle in ped_typer_init
+ *   -2   : OOM
+ */
+int32_t ped_probe_typer_affected(
+    int32_t N, int32_t C, int32_t W,
+    const int32_t *q_cls, const int32_t *q0_cls,
+    const int32_t *mother, const int32_t *father,
+    const int32_t *nodes, int32_t np,
+    int32_t ta, int32_t tb,
+    int32_t check_target, int8_t target_kind,
+    int32_t target_u, int32_t target_v, int32_t target_aa,
+    int32_t *topo, int32_t *topo_pos, uint64_t *anc, uint64_t *desc,
+    int8_t *out_ab_kind, int32_t *out_ab_u, int32_t *out_ab_v, int32_t *out_ab_aa,
+    int32_t *out_aff_people, int32_t *out_naff,
+    int32_t *out_pa, int32_t *out_pb,
+    int8_t *out_kind, int32_t *out_u, int32_t *out_v, int32_t *out_aa
+) {
+    int rc_init = ped_typer_init(C, W, mother, father, topo, topo_pos, anc, desc);
+    if (rc_init != 0) return rc_init;
+
+    int32_t u_ab = 0, v_ab = 0, aa_ab = 0;
+    int rc_ab = ped_typer_rel(C, W, mother, father, topo, topo_pos, anc, desc,
+                              nodes[ta], nodes[tb], &u_ab, &v_ab, &aa_ab, NULL, 0, NULL);
+    *out_ab_kind = (int8_t)rc_ab;
+    *out_ab_u = u_ab;
+    *out_ab_v = v_ab;
+    *out_ab_aa = aa_ab;
+    if (check_target && (rc_ab != target_kind || u_ab != target_u ||
+                         v_ab != target_v || aa_ab != target_aa)) {
+        return -3;
+    }
+
+    return ped_child_affected_rels(
+        N, C, W, q_cls, q0_cls, mother, father,
+        topo, topo_pos, anc, desc, nodes, np,
+        out_aff_people, out_naff,
+        out_pa, out_pb, out_kind, out_u, out_v, out_aa
+    );
+}
+
+/*
+ * Apply a mirror-image flip mask `flip[nc]` to an existing valid quotient, producing the
+ * flat union-find arrays and full Quotient directly into scratch in one pass.
+ * Returns 0 on success, 1 sampled conflict, 2 sex conflict, 3 cycle, 4 age, -2 OOM.
+ */
+int ped_apply_flip(
+    int32_t n, int32_t S, int32_t nc,
+    const int32_t *in_mother, const int32_t *in_father, const int32_t *in_nor,
+    const uint8_t *in_qpin, const int8_t *in_sex,
+    const double *birth_year, int32_t has_ages, double min_gap,
+    const uint8_t *flip,
+    int32_t *out_parent, int32_t *out_size, int8_t *out_csex,
+    int32_t *out_row, int32_t *out_up, uint8_t *out_pin,
+    int32_t *out_cls, int32_t *out_mother, int32_t *out_father,
+    int8_t *out_qsex, int32_t *out_qrow, uint8_t *out_qpin,
+    int32_t *out_level, int32_t *out_nor,
+    int32_t *out_nc
+) {
+    int32_t N = n * S;
+    int32_t stack_img[512], stack_first[512];
+    int32_t *img = (N <= 512) ? stack_img : (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    int32_t *first_slot = (nc <= 512) ? stack_first : (int32_t *)malloc((size_t)nc * sizeof(int32_t));
+    if (!img || !first_slot) {
+        if (N > 512) free(img);
+        if (nc > 512) free(first_slot);
+        return -2;
+    }
+
+    int32_t n_inner_k = (S - 1) >> 1;
+    for (int32_t i = 0; i < n; i++) {
+        int32_t base = i * S;
+        img[base] = in_nor[i];
+        for (int32_t k = 0; k < n_inner_k; k++) {
+            int32_t c = img[base + k];
+            uint8_t fl = flip[c];
+            img[base + 2 * k + 1] = fl ? in_father[c] : in_mother[c];
+            img[base + 2 * k + 2] = fl ? in_mother[c] : in_father[c];
+        }
+    }
+
+    for (int32_t c = 0; c < nc; c++) first_slot[c] = -1;
+    for (int32_t s = 0; s < N; s++) {
+        out_size[s] = 0;
+        out_csex[s] = -1;
+        out_row[s] = -1;
+        out_up[s] = -1;
+        out_pin[s] = 0;
+    }
+
+    int rc_err = 0;
+    for (int32_t i = 0; i < n; i++) {
+        int32_t base = i * S;
+        int8_t sex_i = in_sex[i];
+        for (int32_t k = 0; k < S; k++) {
+            int32_t s = base + k;
+            int32_t c = img[s];
+            int32_t rep = first_slot[c];
+            if (rep < 0) {
+                rep = s;
+                first_slot[c] = s;
+                if (in_qpin) out_pin[s] = in_qpin[c];
+            }
+            out_parent[s] = rep;
+            out_size[rep]++;
+            int8_t rs = (k == 0) ? sex_i : ((k & 1) ? 0 : 1);
+            if (rs >= 0) {
+                if (out_csex[rep] >= 0 && out_csex[rep] != rs) {
+                    rc_err = 2;
+                    goto done_err;
+                }
+                out_csex[rep] = rs;
+            }
+            if (k == 0) {
+                if (out_row[rep] >= 0) {
+                    rc_err = 1;
+                    goto done_err;
+                }
+                out_row[rep] = i;
+            }
+            if (k < n_inner_k) out_up[rep] = s;
+        }
+    }
+
+done_err:
+    if (N > 512) free(img);
+    if (nc > 512) free(first_slot);
+    if (rc_err != 0) return rc_err;
+
+    return ped_build_quotient_and_check(
+        n, S, out_parent, out_csex, out_row, out_pin,
+        birth_year, has_ages, min_gap,
+        out_cls, out_mother, out_father,
+        out_qsex, out_qrow, out_qpin,
+        out_level, out_nor, out_nc
+    );
+}
+
 /* ---- exact dense Henderson kinship matrix for small/medium ancestral closures -------------- */
 
 /*

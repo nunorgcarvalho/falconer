@@ -163,6 +163,7 @@ Public names: Layer3, BlockResult, Hypothesis, ScoreParts, infer_pedigrees, sear
 enumerate_block, blend_posterior, DEFAULT_DELTA, DEFAULT_BEAM, DEFAULT_EPS_CAND,
 DEFAULT_PAIRWISE_WEIGHT.
 """
+import ctypes
 import heapq
 import itertools
 import math
@@ -379,14 +380,23 @@ def _images(P, masks, people=None, max_groups=None):
         if cut:
             rel = rel[:max_groups]
     out = [P]
+    use_c = Sl._slots_lib() is not None
+    nc = q.n_classes
     for bits in itertools.product((False, True), repeat=len(rel)):
         if not any(bits):
             continue
-        flip = np.zeros(q.n_classes, dtype=bool)
-        for b, mk in zip(bits, rel):
-            if b:
-                flip ^= mk
-        out.append(P._from_classes(P._image(flip), q.pinned))
+        if use_c:
+            flip = np.zeros(nc, dtype=np.uint8)
+            for b, mk in zip(bits, rel):
+                if b:
+                    flip[mk] ^= 1
+            out.append(P._apply_flip_c(flip))
+        else:
+            flip = np.zeros(nc, dtype=bool)
+            for b, mk in zip(bits, rel):
+                if b:
+                    flip ^= mk
+            out.append(P._from_classes(P._image(flip), q.pinned))
     return out, cut
 
 
@@ -1259,25 +1269,28 @@ class _Search:
         gens = M.generators_screened(a, b, code)
         if not gens:
             return []
+        lib = Sl._slots_lib()
+        if lib is not None:
+            return self._expand_code_c(st, code, a, b, images, gens, lib)
         out = []
         exact, seen = set(), set()
         later = self.seen[t + 1] if self.seen is not None else set()
         prior = M.gen_prior(t, code)
         for base in images:
             qb = base.quotient()
-            bcls = qb.cls
-            bsex = qb.sex
-            brow = qb.row
+            bcls = qb.cls.tolist()
+            bsex = qb.sex.tolist()
+            brow = qb.row.tolist()
             seen_sig = set()
             for v in gens:
                 # O(1) per-variant pre-screen against base quotient: sex, sampled, dup-merge
                 sig = []
                 bad = False
                 for s_slot, t_slot in v:
-                    cs, ct = int(bcls[s_slot]), int(bcls[t_slot])
+                    cs, ct = bcls[s_slot], bcls[t_slot]
                     if cs == ct:
                         continue
-                    ss, st_ = int(bsex[cs]), int(bsex[ct])
+                    ss, st_ = bsex[cs], bsex[ct]
                     if ss >= 0 and st_ >= 0 and ss != st_:
                         bad = True
                         break
@@ -1312,6 +1325,348 @@ class _Search:
                 if c is not None:
                     seen.add(c.key)
                     out.append(c)
+        return out
+
+    def _expand_code_c(self, st, code, a, b, images, gens, lib):
+        """Fused C scratch probe for `expand_code`: runs identify + exact_key + typer +
+        target-pair check + child_affected_rels + earlier-decision checks + mirror/canonical
+        duplicate check entirely in thread-local scratch buffers, materializing a `Partition`
+        and `Quotient` only for surviving states."""
+        M = self.M
+        t = st.depth
+        key_t = (a, b)
+        out = []
+        exact, seen = set(), set()
+        later = self.seen[t + 1] if self.seen is not None else set()
+        prior = M.gen_prior(t, code)
+        ccache = self.ccache
+        n_p = M.n
+        N = st.P._L.N
+        S_slots = st.P.S
+        has_ages = 1 if st.P._has_ages else 0
+        min_gap = st.P.min_gap
+        buf = Sl._scratch(N, n_p)
+        byref = ctypes.byref
+        out_nc_ref = byref(buf['out_nc'])
+        out_ng_ref = byref(buf['out_ng'])
+        out_naff_ref = byref(buf['out_naff'])
+        out_ab_k_ref = byref(buf['out_ab_kind'])
+        out_ab_u_ref = byref(buf['out_ab_u'])
+        out_ab_v_ref = byref(buf['out_ab_v'])
+        out_ab_a_ref = byref(buf['out_ab_aa'])
+        out_mult_ref = byref(buf['out_mult'])
+        out_ov_ref = byref(buf['out_ov'])
+
+        t_obj = T.TYPES.get(code)
+        if t_obj is not None and t_obj.explicit:
+            check_target, tk, tu, tv, taa = 1, 1, t_obj.u, t_obj.v, t_obj.a
+        else:
+            check_target, tk, tu, tv, taa = 0, 0, 0, 0, 0
+
+        delta_rows = M._delta_rows
+        mapped_cid = M._mapped_cid
+        unc_index = M.unc_index
+        root_cx = M.root_cx
+        ev = M.ev
+        decided = st.decided
+        cand_set = M.cand_set
+        type_code_fast = Sl._type_code_fast
+        stab_cache = M.__dict__.setdefault('_stab', {})
+        next_decided = decided + (('x', code),)
+        next_depth = t + 1
+        next_G = st.G + prior
+        next_n_gen = st.n_gen + 1
+
+        c_ident = lib.ped_identify_and_quotient
+        c_probe = lib.ped_probe_typer_affected
+        c_mgrp = lib.ped_mirror_groups
+        c_canon = lib.ped_canonical_flip
+        c_mult = lib.ped_multiplicity
+
+        par_out_p = buf['parent_p']
+        sz_out_p = buf['size_p']
+        csex_out_p = buf['csex_p']
+        row_out_p = buf['row_p']
+        up_out_p = buf['up_p']
+        pin_out_p = buf['pin_p']
+        cls_out_p = buf['cls_p']
+        mo_out_p = buf['mother_p']
+        fa_out_p = buf['father_p']
+        qsex_out_p = buf['qsex_p']
+        qrow_out_p = buf['qrow_p']
+        qpin_out_p = buf['qpin_p']
+        lvl_out_p = buf['level_p']
+        nor_out_p = buf['nor_p']
+        info_out_p = buf['info_p']
+        topo_p = buf['topo_p']
+        tpos_p = buf['tpos_p']
+        anc_p = buf['anc_p']
+        desc_p = buf['desc_p']
+        aff_p_p = buf['aff_p_p']
+        pa_p = buf['pa_p']
+        pb_p = buf['pb_p']
+        pkind_p = buf['pkind_p']
+        pu_p = buf['pu_p']
+        pv_p = buf['pv_p']
+        paa_p = buf['paa_p']
+        cg_p = buf['cg_p']
+        pg_p = buf['pg_p']
+        flip_p = buf['flip_p']
+        rgs_p = buf['rgs_p']
+
+        cls_buf = buf['cls']
+        rgs_buf = buf['rgs']
+        aff_buf = buf['aff_p']
+        pa_buf = buf['pa']
+        pb_buf = buf['pb']
+        pkind_buf = buf['pkind']
+        pu_buf = buf['pu']
+        pv_buf = buf['pv']
+        paa_buf = buf['paa']
+
+        for base in images:
+            qb = base.quotient()
+            bcls = qb.cls.tolist()
+            bsex = qb.sex.tolist()
+            brow = qb.row.tolist()
+            par_p, sz_p, csex_p, row_p, up_p, pin_p, sex_p, by_p = base._p_ptrs()
+            q0_cls_p = qb._c_ptrs()[0]
+            seen_sig = set()
+            for v in gens:
+                sig = []
+                bad = False
+                for s_slot, t_slot in v:
+                    cs, ct = bcls[s_slot], bcls[t_slot]
+                    if cs == ct:
+                        continue
+                    ss, st_ = bsex[cs], bsex[ct]
+                    if ss >= 0 and st_ >= 0 and ss != st_:
+                        bad = True
+                        break
+                    if brow[cs] >= 0 and brow[ct] >= 0:
+                        bad = True
+                        break
+                    sig.append((cs, ct) if cs < ct else (ct, cs))
+                if bad:
+                    continue
+                sig_key = tuple(sorted(set(sig)))
+                if sig_key in seen_sig:
+                    continue
+                seen_sig.add(sig_key)
+
+                m = len(v)
+                if m * 2 > buf['pairs'].size:
+                    buf['pairs'] = np.empty(max(m * 2, buf['pairs'].size * 2), dtype=np.int32)
+                    buf['pairs_p'] = buf['pairs'].ctypes.data
+                p_arr = buf['pairs']
+                for idx, (s_slot, t_slot) in enumerate(v):
+                    p_arr[2 * idx] = s_slot
+                    p_arr[2 * idx + 1] = t_slot
+                p_ptr = buf['pairs_p'] if m else None
+
+                # 1. Identify + build quotient directly in scratch (zero Python allocations)
+                rc = c_ident(
+                    n_p, S_slots,
+                    par_p, sz_p, csex_p, row_p, up_p, pin_p,
+                    by_p, has_ages, min_gap,
+                    p_ptr, m,
+                    par_out_p, sz_out_p, csex_out_p, row_out_p, up_out_p, pin_out_p,
+                    cls_out_p, mo_out_p, fa_out_p, qsex_out_p, qrow_out_p, qpin_out_p,
+                    lvl_out_p, nor_out_p, out_nc_ref, info_out_p,
+                )
+                if rc != 0:
+                    continue
+
+                # 2. Exact key dedup directly on scratch cls buffer
+                ek = cls_buf[:N].tobytes()
+                if ek in exact:
+                    continue
+                exact.add(ek)
+                mi = ccache.get(ek)
+                if mi is not None:
+                    if mi[0] in seen or mi[0] in later:
+                        self.n_dup += 1
+                        continue
+                    if len(mi) == 1:
+                        mi = None  # previously seen duplicate at another depth; compute full
+
+                nc = int(buf['out_nc'].value)
+                W = max((nc + 63) >> 6, 1)
+
+                # 3. Fused typer init + target pair check + child_affected_rels in C
+                npairs = int(c_probe(
+                    N, nc, W,
+                    cls_out_p, q0_cls_p, mo_out_p, fa_out_p,
+                    nor_out_p, n_p, a, b,
+                    check_target, tk, tu, tv, taa,
+                    topo_p, tpos_p, anc_p, desc_p,
+                    out_ab_k_ref, out_ab_u_ref, out_ab_v_ref, out_ab_a_ref,
+                    aff_p_p, out_naff_ref,
+                    pa_p, pb_p, pkind_p, pu_p, pv_p, paa_p,
+                ))
+                if npairs == -3:
+                    continue
+                if npairs < 0:
+                    if npairs == -1:
+                        continue
+                    raise MemoryError('ped_probe_typer_affected failed')
+                if not check_target:
+                    ab_k = int(buf['out_ab_kind'].value)
+                    if ab_k > 0:
+                        ab_raw = type_code_fast(int(buf['out_ab_u'].value),
+                                                int(buf['out_ab_v'].value),
+                                                int(buf['out_ab_aa'].value))
+                    elif ab_k < 0:
+                        ab_raw = _CX
+                    else:
+                        ab_raw = _UN
+                    if M.mapped(ab_raw) != code:
+                        continue
+
+                # 4. Validate all affected pairs BEFORE copying st.rel or allocating Partition
+                found_t = False
+                rejected = False
+                parsed = []
+                if npairs > 0:
+                    pa_l = pa_buf[:npairs].tolist()
+                    pb_l = pb_buf[:npairs].tolist()
+                    pk_l = pkind_buf[:npairs].tolist()
+                    pu_l = pu_buf[:npairs].tolist()
+                    pv_l = pv_buf[:npairs].tolist()
+                    paa_l = paa_buf[:npairs].tolist()
+                    for idx in range(npairs):
+                        pa_i = pa_l[idx]
+                        pb_i = pb_l[idx]
+                        k = (pa_i, pb_i)
+                        if k == key_t:
+                            found_t = True
+                        kv = pk_l[idx]
+                        if kv > 0:
+                            raw = type_code_fast(pu_l[idx], pv_l[idx], paa_l[idx])
+                        elif kv < 0:
+                            raw = _CX
+                        else:
+                            raw = _UN
+                        mc = mapped_cid.get(raw)
+                        if mc is None:
+                            mc = M.mapped_cid(raw)
+                        m_new, cid_new = mc
+                        if m_new == _CX and k not in root_cx:
+                            rejected = True
+                            break
+                        u = unc_index.get(k)
+                        if u is not None:
+                            if u < t:
+                                d_kind, d_c = decided[u]
+                                if d_kind == 'd':
+                                    if m_new in cand_set[u]:
+                                        rejected = True
+                                        break
+                                elif m_new != d_c:
+                                    rejected = True
+                                    break
+                            elif u == t and m_new != code:
+                                rejected = True
+                                break
+                        parsed.append((pa_i, pb_i, k, raw, cid_new))
+                if rejected or not found_t:
+                    continue
+
+                # 5. Mirror groups + canonical key directly on scratch (skip alloc on ~81% dups!)
+                fresh_mirror = mi is None
+                if fresh_mirror:
+                    rc_m = c_mgrp(
+                        n_p, S_slots, nc,
+                        cls_out_p, mo_out_p, fa_out_p, qrow_out_p, qpin_out_p, sex_p, nor_out_p,
+                        cg_p, pg_p, out_ng_ref,
+                    )
+                    if rc_m != 0:
+                        raise MemoryError('ped_mirror_groups failed')
+                    ng = int(buf['out_ng'].value)
+                    if ng == 0:
+                        ckey = cls_buf[:N].astype('>i4').tobytes()
+                    else:
+                        rc_c = c_canon(
+                            n_p, S_slots, nc,
+                            mo_out_p, fa_out_p, nor_out_p,
+                            None, n_p, cg_p, ng, flip_p, rgs_p,
+                        )
+                        if rc_c != 0:
+                            raise MemoryError('ped_canonical_flip failed')
+                        ckey = rgs_buf[:N].tobytes()
+                    if ckey in seen or ckey in later:
+                        self.n_dup += 1
+                        ccache[ek] = (ckey,)
+                        continue
+                    # Surviving state: compute stabilizer multiplicity directly from scratch cg_p
+                    if ng < 2:
+                        log_stab = 0.0
+                    else:
+                        log_stab = stab_cache.get(ckey)
+                        if log_stab is None:
+                            rc_mu = c_mult(
+                                n_p, S_slots, nc,
+                                mo_out_p, fa_out_p, nor_out_p,
+                                cg_p, ng, Sl.MAX_EXACT_GROUPS,
+                                out_mult_ref, out_ov_ref,
+                            )
+                            if rc_mu != 0:
+                                raise MemoryError('ped_multiplicity failed')
+                            if not buf['out_ov'].value:
+                                m_val = int(buf['out_mult'].value)
+                                log_stab = max(ng * math.log(2.0) - math.log(m_val), 0.0)
+                                stab_cache[ckey] = log_stab
+                    compact = (buf['cg'][:nc].copy(), ng) if ng else (None, 0)
+                    group = buf['pg'][:nc].astype(np.int64)
+                    ccache[ek] = (ckey, compact, ng, group)
+                    n_groups = ng
+                else:
+                    ckey, compact, n_groups, group = mi
+                    log_stab = 0.0 if n_groups < 2 else stab_cache.get(ckey)
+
+                # 6. Surviving state (~8%): materialize Partition + Quotient and score!
+                naff = int(buf['out_naff'].value)
+                aff_people = aff_buf[:naff].tolist()
+                P2 = base._materialize_from_scratch(buf, nc)
+                q2 = P2._q
+                if log_stab is None:
+                    cg_arr = compact[0] if isinstance(compact, tuple) else None
+                    log_stab = _log_stabilizer(M, P2, n_groups, ckey, cg=cg_arr)
+
+                rel = dict(st.rel)
+                E = st.E
+                X = st.X
+                for pa_i, pb_i, k, raw, cid_new in parsed:
+                    drow = delta_rows[pa_i * n_p + pb_i]
+                    old = rel.get(k)
+                    if old is not None:
+                        omc = mapped_cid.get(old)
+                        if omc is None:
+                            omc = M.mapped_cid(old)
+                        ov = drow[omc[1]]
+                        if ov is None:
+                            ov = M.delta_by_idx(pa_i, pb_i, omc[1])
+                        E -= ov
+                    rel[k] = raw
+                    nv = drow[cid_new]
+                    if nv is None:
+                        nv = M.delta_by_idx(pa_i, pb_i, cid_new)
+                    E += nv
+                    if ev is not None and old != raw:
+                        X += M.extra(k, raw) - (M.extra(k, old) if old is not None else 0.0)
+
+                new_comps = _components(rel, aff_people)
+                ages = {c: v for c, v in st.ages.items()
+                        if not any(c & nc_ for nc_ in new_comps)}
+                for comp in new_comps:
+                    ages[comp] = M.age_component(q2, comp, group)
+                nst = _State(P=P2, depth=next_depth, rel=rel, E=E, G=next_G, ages=ages,
+                             n_groups=n_groups, decided=next_decided, key=ckey,
+                             masks=compact, n_gen=next_n_gen, X=X, log_stab=log_stab)
+                nst.score = nst.E + nst.G + nst.A + nst.X
+                self.finish(nst)
+                seen.add(ckey)
+                out.append(nst)
         return out
 
 

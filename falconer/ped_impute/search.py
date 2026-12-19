@@ -199,6 +199,53 @@ MAX_IMAGE_GROUPS = 6        # a state is expanded from at most 2**6 of its mirro
 _UN, _CX = T.UNRELATED, T.COMPLEX
 
 
+def _lse1d(vals):
+    """Exact log-sum-exp for a 1-D sequence or array without SciPy array-API dispatch."""
+    if isinstance(vals, np.ndarray):
+        if vals.ndim != 1:
+            vals = vals.ravel()
+        n = vals.size
+        if n == 0:
+            return -math.inf
+        if n == 1:
+            return float(vals[0])
+        if n > 64:
+            m = float(vals.max())
+            if math.isnan(m):
+                return math.nan
+            if math.isinf(m):
+                return m
+            return m + math.log(float(np.exp(vals - m).sum()))
+        seq = vals.tolist()
+    else:
+        seq = vals
+        n = len(seq)
+        if n == 0:
+            return -math.inf
+        if n == 1:
+            return float(seq[0])
+        if n > 64:
+            arr = np.asarray(seq, dtype=np.float64)
+            m = float(arr.max())
+            if math.isnan(m):
+                return math.nan
+            if math.isinf(m):
+                return m
+            return m + math.log(float(np.exp(arr - m).sum()))
+    m = -math.inf
+    for x in seq:
+        if x != x:
+            return math.nan
+        if x > m:
+            m = x
+    if math.isinf(m):
+        return m
+    s = 0.0
+    for x in seq:
+        s += math.exp(x - m)
+    return m + math.log(s)
+
+
 # ---- pair types on a quotient (authoritative implementation in `slots.Typer`) ---------------
 
 _Typer = Sl.Typer
@@ -357,8 +404,9 @@ class _Model:
                 lrow, prow = lrow[self.rev_idx], prow[self.rev_idx]
             self.ell[key] = lrow
             z = prow[Di] + lrow[Di]
-            self.ellD[key] = float(special.logsumexp(z) - special.logsumexp(prow[Di]))
-            self.Dpost[key] = np.exp(z - special.logsumexp(z))
+            lse_z = _lse1d(z)
+            self.ellD[key] = lse_z - _lse1d(prow[Di])
+            self.Dpost[key] = np.exp(z - lse_z)
         # uncertain pairs: order and candidates (codes in the view of the lower person)
         unc = []
         for r in np.asarray(L2.blocks[b].uncertain, dtype=np.int64).tolist():
@@ -420,15 +468,14 @@ class _Model:
             maxterm = max(0.0, choose, float(ev_c.max(initial=0.0)))
             massterm = float(np.logaddexp(
                 math.log(max(pD + float((pc * np.exp(x_c)).sum()), 1e-300)) - lpD,
-                special.logsumexp(ev_c) if ev_c.size else -np.inf))
+                _lse1d(ev_c)))
             dmax = dmass = 0.0
             if self.implied_gain:
+                lse_gnc = _lse1d(gain_nc)
                 maxterm = max(maxterm, float(gain_nc.max(initial=0.0)))
-                massterm = float(np.logaddexp(massterm, special.logsumexp(gain_nc)
-                                              if gain_nc.size else -np.inf))
+                massterm = float(np.logaddexp(massterm, lse_gnc))
                 dmax = max(0.0, float(gain_nc.max(initial=0.0)))
-                dmass = float(np.logaddexp(0.0, special.logsumexp(gain_nc) if gain_nc.size
-                                           else -np.inf))
+                dmass = float(np.logaddexp(0.0, lse_gnc))
             info.append({'key': key, 'row': int(r), 'cand': cand, 'top': top,
                          'maxterm': maxterm, 'massterm': massterm, 'dmax': dmax,
                          'dmass': dmass, 'est': est, 'est_mass': est_mass})
@@ -643,7 +690,7 @@ class _Model:
             if not ks:
                 return 0.0
             v = self.ell[key][ks]
-            return float(special.logsumexp(v) - math.log(len(ks)) - self.ellD[key])
+            return _lse1d(v) - math.log(len(ks)) - self.ellD[key]
         v = self._absent.get(code)
         if v is None:
             v = float(self.res.absent_logp(code)) / self.T
@@ -669,7 +716,7 @@ class _Model:
         c_row = T.reverse(code) if self.flip[key] else code
         lp = self.res.logprior[r]
         logZ = self._lr[_UN] - lp[self.col[_UN]]
-        logD = float(special.logsumexp(lp[self.dist_idx])) + logZ
+        logD = _lse1d(lp[self.dist_idx]) + logZ
         base = self._lr[c_row] + math.log(Pr.n_relatives(c_row, self.family))
         a, b = key
         V = max(self.n_variants(code, self.sex[a], self.sex[b]), 1)
@@ -821,7 +868,7 @@ class _Search:
         g = [d['est'][c] - have for c in M.reach_cands(t, cur)]
         gm = [d['est_mass'][c] - have for c in d['cand'] if c != cur]
         g.append(M.reach_best(d['key'], cur, t) - have)
-        return max([0.0] + g), float(np.logaddexp(0.0, special.logsumexp(gm))) if gm else 0.0
+        return max([0.0] + g), float(np.logaddexp(0.0, _lse1d(gm))) if gm else 0.0
 
     def implied(self, st):
         """The most that the evidence of the listed pairs which are not undecided can still
@@ -1223,9 +1270,9 @@ def _split(scores, residual_lse, delta):
     kept = sorted([i for i, x in enumerate(scores) if x >= best - delta],
                   key=lambda i: -scores[i])
     dropped = [x for x in scores if x < best - delta]
-    lse_kept = float(special.logsumexp([scores[i] for i in kept]))
-    lse_out = float(special.logsumexp([residual_lse] + dropped)) if (dropped or
-                                                                     residual_lse > -np.inf) \
+    lse_kept = _lse1d([scores[i] for i in kept])
+    lse_out = _lse1d([residual_lse] + dropped) if (dropped or
+                                                   residual_lse > -np.inf) \
         else -np.inf
     residual = float(math.exp(lse_out - np.logaddexp(lse_kept, lse_out))) \
         if lse_out > -np.inf else 0.0
@@ -1439,7 +1486,7 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
     stats['image_cut'] = S_.image_cut
     stats['deduplicated'] += S_.n_dup
     approximate |= S_.image_cut
-    lse = float(special.logsumexp(out_mass)) if out_mass else -np.inf
+    lse = _lse1d(out_mass) if out_mass else -np.inf
     stats['seconds'] = time.perf_counter() - t0
     return _assemble(M, completes, lse, approximate, stats, delta)
 

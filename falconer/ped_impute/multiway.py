@@ -173,7 +173,7 @@ from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
 import numpy as np
-from scipy import special, stats
+from scipy import stats
 
 from . import search as Se
 from . import segments as G
@@ -313,7 +313,7 @@ class SibshipLibrary:
         d = _raw_degree(code)
         mix = [self.logpdf(c, k, psi, sd_floor) for c in self.by_degree.get(d, [])]
         mix = [x for x in mix if x is not None]
-        return float(lr - (special.logsumexp(mix) - math.log(len(mix))))
+        return float(lr - (Se._lse1d(mix) - math.log(len(mix))))
 
 
 _subtract = G.subtract
@@ -1291,7 +1291,7 @@ class BlockEvidence:
                 L = {p: self.seq_loglik(a, b, p[0]) + self.seq_loglik(b, a, p[1])
                      for p in set(types.values())}
                 mix = [L[p] for p in types.values()]
-                v = float(L[types[code]] - (special.logsumexp(mix) - math.log(len(mix))))
+                v = float(L[types[code]] - (Se._lse1d(mix) - math.log(len(mix))))
             self._seqt[key] = v
         return v
 
@@ -1356,7 +1356,7 @@ def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, tempera
     # the discarded mass: its pairwise bound, times the largest factor of a kept hypothesis
     r = min(max(br.residual, 0.0), 1.0)
     if r > 0 and br.hypotheses:
-        lse_kept = float(special.logsumexp([h.log_score for h in br.hypotheses]))
+        lse_kept = Se._lse1d([h.log_score for h in br.hypotheses])
         lse_out = lse_kept + (math.log(r) - math.log1p(-r) if r < 1 else 50.0)
         lse_out += max(t[1] for t in terms)
     else:

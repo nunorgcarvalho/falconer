@@ -79,7 +79,6 @@ from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
 import numpy as np
-from scipy import special
 
 from . import ages as A
 from . import schema as S
@@ -444,9 +443,9 @@ def _glue_bridge_pair(M_full, V1, h1, V2, h2, cut):
     log_psi = {}
     best_by_code = {}
     for c, lst in by_code.items():
-        log_psi[c] = float(special.logsumexp([x[0] for x in lst]))
+        log_psi[c] = Se._lse1d([x[0] for x in lst])
         best_by_code[c] = max(lst, key=lambda x: x[0])
-    log_phi = float(special.logsumexp(list(log_psi.values())))
+    log_phi = Se._lse1d(list(log_psi.values()))
     return log_phi, log_psi, best_by_code
 
 
@@ -580,7 +579,7 @@ def _glue_cut_vertex_pair(M_full, V1, h1, V2, h2, cut):
 
     if not entries:
         return -np.inf, {}, {}
-    log_phi = float(special.logsumexp([x[0] for x in entries]))
+    log_phi = Se._lse1d([x[0] for x in entries])
     best = max(entries, key=lambda x: x[0])
     return log_phi, {'__cv__': log_phi}, {'__cv__': best}
 
@@ -871,7 +870,7 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
         for j in range(mat.shape[1]):
             col_j = tot[:, j]
             if np.isfinite(col_j).any():
-                m_out[j] = float(special.logsumexp(col_j))
+                m_out[j] = Se._lse1d(col_j)
         msg[(u, p)] = m_out
 
     for u in order_bfs:
@@ -889,7 +888,7 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
             for j in range(mat.shape[1]):
                 col_j = tot[:, j]
                 if np.isfinite(col_j).any():
-                    m_out[j] = float(special.logsumexp(col_j))
+                    m_out[j] = Se._lse1d(col_j)
             msg[(u, v)] = m_out
 
     # Node beliefs
@@ -899,9 +898,9 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
         for v, _ in adj[u]:
             lb = lb + msg[(v, u)]
         if np.isfinite(lb).any():
-            b_u = np.exp(lb - float(special.logsumexp(lb)))
+            b_u = np.exp(lb - Se._lse1d(lb))
         else:
-            b_u = np.exp(unary[u] - float(special.logsumexp(unary[u])))
+            b_u = np.exp(unary[u] - Se._lse1d(unary[u]))
         node_bel.append(b_u)
 
     # Edge beliefs
@@ -918,7 +917,7 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
                 lb2 = lb2 + msg[(v, p2)]
         joint = lb1[:, None] + lb2[None, :] + cut_factors[ci][0]
         if np.isfinite(joint).any():
-            jb = np.exp(joint - float(special.logsumexp(joint)))
+            jb = np.exp(joint - Se._lse1d(joint))
         else:
             jb = np.outer(node_bel[p1], node_bel[p2])
         edge_bel.append(jb)
@@ -1114,7 +1113,7 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
         else delta_keep
     kept_idx = sorted([i for i, x in enumerate(scores) if x >= best_sc - trim],
                       key=lambda i: -scores[i])
-    lse_kept = float(special.logsumexp([scores[i] for i in kept_idx]))
+    lse_kept = Se._lse1d([scores[i] for i in kept_idx])
     hyps_out = []
     for i in kept_idx:
         g = glued[i]

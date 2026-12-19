@@ -214,7 +214,15 @@ Caveats
   environment by deme) v_o -0.054 (0.010), v_op +0.150 (0.015), with v_p right by accident
   (+0.014), the threshold bias landing in v_p alone.  The HE map L_HE corrects the coverage part
   and the threshold term q [1, 2, 1] the threshold part (HE-exact phenotype-free emulation on
-  one cohort: all-sharing truth, L_HE alone (+0.031, -0.088, +0.239)).
+  one cohort: all-sharing truth, L_HE alone (+0.031, -0.088, +0.239)).  On the same 20 cohorts
+  and phenotypes, errors of (v_o, v_op, v_p) (mean, SE over cohorts): L_HE (+0.020 (0.011),
+  -0.082 (0.020), +0.229 (0.028)); L_HE + q (+0.012 (0.010), -0.057 (0.020), +0.032 (0.023));
+  (1 + lam) L_HE + q' with lam from sibling-only coverage (+0.019 (0.010), -0.059 (0.019),
+  +0.030 (0.023)).  What is left in v_op is the coverage fill's: with the true 4 cM sums as the
+  truth (no short IBD) the emulation still gave v_op -0.035 for L_HE.  `constrained_vp` takes
+  v_op from the contrast (+0.005 (0.021) with kappa_ibs); its v_p was -0.071 (0.021) with GLS
+  weights and -0.016 (0.023) with combine='ols'.  With an environment shared by a deme every
+  class-fit version is far off (Population structure, below).
 * **Population structure: neither SE is calibrated.**  An environment shared by a deme (or a
   region) correlates the pair products of people in different families and blocks, which the
   pair sandwich does not model and a jackknife over family blocks does not see.  With an

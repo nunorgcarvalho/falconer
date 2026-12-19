@@ -90,6 +90,7 @@ _SEXES = (0, 1, -1)       # female, male, unknown (schema coding)
 _INT_DELTA_MAX = 120
 _INT_DELTAS = np.arange(-_INT_DELTA_MAX, _INT_DELTA_MAX + 1, dtype=float)
 _INT_ZEROS = np.zeros(_INT_DELTAS.size, dtype=float)
+_LOGPDF_CHUNK = 4096
 
 
 @dataclass(frozen=True)
@@ -219,11 +220,18 @@ def _interval_mass(l, h, m, sd, sgn, a_min):
     z = 1.0
     if sgn == 1:
         l = np.maximum(l, a_min)
-        z = stats.norm.sf(a_min, m, sd)
+        z = special.ndtr((m - a_min) / sd)
     elif sgn == -1:
         h = np.minimum(h, -a_min)
-        z = stats.norm.cdf(-a_min, m, sd)
-    pm = np.clip(stats.norm.cdf(h, m, sd) - stats.norm.cdf(l, m, sd), 0.0, None)
+        z = special.ndtr((-a_min - m) / sd)
+    zh = (h - m) / sd
+    zl = (l - m) / sd
+    # Use upper-tail symmetry ndtr(-zl) - ndtr(-zh) when both endpoints are positive
+    # to avoid 1 - 1 catastrophic cancellation in the far right tail.
+    pos = (zl > 0.0) & (zh > 0.0)
+    a1 = np.where(pos, -zl, zh)
+    a2 = np.where(pos, -zh, zl)
+    pm = np.clip(special.ndtr(a1) - special.ndtr(a2), 0.0, None)
     return pm / np.maximum(z, 1e-300)
 
 
@@ -409,30 +417,96 @@ class Ages:
 
     # -- densities ----------------------------------------------------------------------
 
-    def _logpdf_comps(self, comps, delta, extra_var):
+    def _logpdf_comps(self, comps, delta, extra_var, *, chunk=_LOGPDF_CHUNK):
         """log density of delta (n,) under the mixture, extra_var (n,) added; truncated
-        parent-offspring components renormalized."""
+        parent-offspring components renormalized.  Evaluated in chunks to bound transient
+        memory (< 35 MB even on large skewed mixtures and continuous birth dates)."""
         w, m, v, sgn = comps
+        delta = np.asarray(delta, dtype=float)
+        n = delta.size
+        if n == 0:
+            return np.empty(0, dtype=float)
+        ev = np.broadcast_to(np.asarray(extra_var, dtype=float), (n,))
         a = self.params.min_parent_age
-        delta = np.asarray(delta, dtype=float)[:, None]
-        var = v[None, :] + self.params.rounding_var + np.asarray(extra_var, float)[:, None]
-        sd = np.sqrt(np.maximum(var, 1e-12))
-        z = (delta - m[None, :]) / sd
-        lp = -0.5 * z * z - np.log(sd) - _LOG_SQRT_2PI + np.log(w)[None, :]
-        for s in (1, -1):
-            k = sgn == s
-            if k.any():
-                mk = m[None, k]
-                sdk = sd[:, k]
-                if s == 1:
-                    ok = delta >= a
-                    lz = special.log_ndtr((mk - a) / sdk)
+        rvar = self.params.rounding_var
+        log_w = np.log(w)
+        n_comp = w.size
+        # Bound per-chunk buffer to <= 16 MB (at most two live (step, n_comp) buffers <= 32 MB)
+        step = min(int(chunk), max(256, 2097152 // max(n_comp, 1)))
+        k_pos = sgn == 1
+        k_neg = sgn == -1
+        has_pos = bool(k_pos.any())
+        has_neg = bool(k_neg.any())
+        ev_const = float(ev[0]) if (ev == ev[0]).all() else None
+        out = np.empty(n, dtype=float)
+        if ev_const is not None:
+            sd_1d = np.sqrt(np.maximum(v + rvar + ev_const, 1e-12))
+            c0_1d = log_w - np.log(sd_1d) - _LOG_SQRT_2PI
+            lz_pos_1d = special.log_ndtr((m[k_pos] - a) / sd_1d[k_pos]) if has_pos else None
+            lz_neg_1d = special.log_ndtr((-a - m[k_neg]) / sd_1d[k_neg]) if has_neg else None
+            for start in range(0, n, step):
+                end = min(start + step, n)
+                d = delta[start:end, None]
+                lp = d - m[None, :]
+                lp /= sd_1d[None, :]
+                np.square(lp, out=lp)
+                lp *= -0.5
+                lp += c0_1d[None, :]
+                if has_pos:
+                    sub = lp[:, k_pos] - lz_pos_1d[None, :]
+                    lp[:, k_pos] = np.where(d >= a, sub, -np.inf)
+                if has_neg:
+                    sub = lp[:, k_neg] - lz_neg_1d[None, :]
+                    lp[:, k_neg] = np.where(d <= -a, sub, -np.inf)
+                if n_comp == 1:
+                    out[start:end] = lp[:, 0]
                 else:
-                    ok = delta <= -a
-                    lz = special.log_ndtr((-a - mk) / sdk)
-                sub = lp[:, k] - lz
-                lp[:, k] = np.where(ok, sub, -np.inf)
-        return special.logsumexp(lp, axis=1)
+                    mx = lp.max(axis=1)
+                    fin = np.isfinite(mx)
+                    sm = np.where(fin, mx, 0.0)
+                    lp -= sm[:, None]
+                    np.exp(lp, out=lp)
+                    with np.errstate(divide='ignore'):
+                        res = sm + np.log(lp.sum(axis=1))
+                    out[start:end] = np.where(fin, res, mx)
+            return out
+        v_base = v + rvar
+        c_const = log_w - _LOG_SQRT_2PI
+        for start in range(0, n, step):
+            end = min(start + step, n)
+            d = delta[start:end, None]
+            var = v_base[None, :] + ev[start:end, None]
+            np.maximum(var, 1e-12, out=var)
+            sd = np.sqrt(var, out=var)
+            lp = d - m[None, :]
+            lp /= sd
+            np.square(lp, out=lp)
+            lp *= -0.5
+            lz_pos = (special.log_ndtr((m[None, k_pos] - a) / sd[:, k_pos])
+                      if has_pos else None)
+            lz_neg = (special.log_ndtr((-a - m[None, k_neg]) / sd[:, k_neg])
+                      if has_neg else None)
+            np.log(sd, out=sd)
+            lp -= sd
+            lp += c_const[None, :]
+            if has_pos:
+                sub = lp[:, k_pos] - lz_pos
+                lp[:, k_pos] = np.where(d >= a, sub, -np.inf)
+            if has_neg:
+                sub = lp[:, k_neg] - lz_neg
+                lp[:, k_neg] = np.where(d <= -a, sub, -np.inf)
+            if n_comp == 1:
+                out[start:end] = lp[:, 0]
+            else:
+                mx = lp.max(axis=1)
+                fin = np.isfinite(mx)
+                sm = np.where(fin, mx, 0.0)
+                lp -= sm[:, None]
+                np.exp(lp, out=lp)
+                with np.errstate(divide='ignore'):
+                    res = sm + np.log(lp.sum(axis=1))
+                out[start:end] = np.where(fin, res, mx)
+        return out
 
     def log_density(self, code, delta, sex_i=-1, sex_j=-1, extra_var=0.0):
         """$\\log g_R(\\Delta)$ for arrays delta (n,), sexes (n,) or scalars, extra variance
@@ -454,28 +528,39 @@ class Ages:
         for a in _SEXES:
             for b in _SEXES:
                 k = ok & (si_eff == a) & (sj_eff == b)
-                if k.any():
-                    dk = delta[k]
-                    evk = ev[k]
-                    tk = (key, a, b)
-                    if tk in self._tbl_cache or dk.size > _INT_DELTAS.size:
-                        fast = ((evk == 0.0) & (dk >= -_INT_DELTA_MAX)
-                                & (dk <= _INT_DELTA_MAX) & (dk == np.floor(dk)))
-                        if fast.all():
-                            tbl = self._int_table(key, a, b)
-                            out[k] = tbl[dk.astype(np.int64) + _INT_DELTA_MAX]
-                        elif fast.any():
-                            tbl = self._int_table(key, a, b)
-                            res = np.empty(dk.size, dtype=float)
-                            res[fast] = tbl[dk[fast].astype(np.int64) + _INT_DELTA_MAX]
-                            slow = ~fast
-                            res[slow] = self._logpdf_comps(self.components(key, a, b),
-                                                           dk[slow], evk[slow])
-                            out[k] = res
-                        else:
-                            out[k] = self._logpdf_comps(self.components(key, a, b), dk, evk)
+                if not k.any():
+                    continue
+                dk = delta[k]
+                evk = ev[k]
+                nk = dk.size
+                tk = (key, a, b)
+                ev_const = bool((evk == evk[0]).all())
+                if ev_const and evk[0] == 0.0 and (tk in self._tbl_cache or nk > _INT_DELTAS.size):
+                    if ((dk >= -_INT_DELTA_MAX).all() and (dk <= _INT_DELTA_MAX).all()
+                            and (dk == np.floor(dk)).all()):
+                        tbl = self._int_table(key, a, b)
+                        out[k] = tbl[dk.astype(np.int64) + _INT_DELTA_MAX]
+                        continue
+                # General exact unique-value dispatch for discrete/repeated deltas (integer,
+                # monthly, weekly, daily birth dates, with constant or discrete extra_var)
+                if nk >= 16 and np.isfinite(evk).all():
+                    if ev_const:
+                        u, inv = np.unique(dk, return_inverse=True)
+                        if u.size <= nk // 4:
+                            vals = self._logpdf_comps(self.components(key, a, b),
+                                                      u, np.full(u.size, evk[0]))
+                            out[k] = vals[inv]
+                            continue
                     else:
-                        out[k] = self._logpdf_comps(self.components(key, a, b), dk, evk)
+                        pair_arr = np.empty(nk, dtype=[('d', np.float64), ('e', np.float64)])
+                        pair_arr['d'] = dk
+                        pair_arr['e'] = evk
+                        u, inv = np.unique(pair_arr, return_inverse=True)
+                        if u.size <= nk // 4:
+                            vals = self._logpdf_comps(self.components(key, a, b), u['d'], u['e'])
+                            out[k] = vals[inv]
+                            continue
+                out[k] = self._logpdf_comps(self.components(key, a, b), dk, evk)
         return out
 
     def log_density_pairs(self, code, b_i, b_j, sex_i, sex_j, extra_var, hist):

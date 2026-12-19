@@ -206,27 +206,47 @@ def _log_listed(pd, codes, lib, sp):
 
 
 def _update_rates(sp, codes, S0, gamma, fixed, learn_rates, learn_enrich, c_r=1.0, c_e=20.0,
-                  inner=10):
+                  inner=10, *, es=None, lpi=None):
     """Fixed-point M step for the rates and enrichments (see the module notes).  S0 here
-    carries $\\log s + \\log q$ (`_log_listed`), so the exposures and the normalizer are
-    those of the listed pairs."""
+    carries $\\log s + \\log q$ (`_log_listed`), or `S0` and `lpi` separately when `es` is
+    precomputed, so the exposures and the normalizer are those of the listed pairs."""
     groups = np.array([group_of(c) for c in codes])
     nR = gamma.sum(axis=0)
+    group_set = sorted(set(groups.tolist()))
+    group_cols = {g: np.flatnonzero(groups == g) for g in group_set}
+    rel = [g for g in group_set if g not in ('UN', T.DISTANT)]
+    nd = {g: float(nR[cols].sum()) for g, cols in group_cols.items()}
     multi = {}
-    for g in set(groups.tolist()):
-        cols = [q for q in np.flatnonzero(groups == g) if T.get_type(codes[q]).explicit]
-        if len(cols) > 1:
-            multi[g] = cols
-    es = np.exp(S0 - S0.max(axis=1, keepdims=True))
+    for g, cols in group_cols.items():
+        ecols = [int(q) for q in cols if T.get_type(codes[q]).explicit]
+        if len(ecols) > 1:
+            multi[g] = ecols
+    if es is None:
+        S0_eff = S0 if lpi is None else (S0 + lpi[None, :])
+        es = np.exp(S0_eff - S0_eff.max(axis=1, keepdims=True))
+    else:
+        S0_eff = None
     for _ in range(inner):
-        lp = _log_prior(sp, codes, S0)
-        Z = np.exp(_lse(lp - S0.max(axis=1, keepdims=True))[:, 0])
-        E = (es / Z[:, None]).sum(axis=0)
-        e = np.array([sp.enrich.get(c, 1.0) for c in codes])
+        e = np.array([sp.enrich.get(c, 1.0) for c in codes], dtype=float)
+        r_vec = np.array([max(sp.rates[g], 1e-300) for g in groups], dtype=float)
+        w = r_vec * e
+        w_max = float(w.max()) if w.size else 1.0
+        if w_max > 0.0:
+            ws = w / w_max
+            Z = es @ ws
+            if np.all(Z > 1e-300):
+                E = ((1.0 / Z) @ es) / w_max
+            else:
+                if S0_eff is None:
+                    S0_eff = S0 if lpi is None else (S0 + lpi[None, :])
+                lp = _log_prior(sp, codes, S0_eff)
+                Z_full = np.exp(_lse(lp - S0_eff.max(axis=1, keepdims=True))[:, 0])
+                E = (es / Z_full[:, None]).sum(axis=0)
+        else:
+            E = np.zeros(len(codes), dtype=float)
         old = dict(sp.rates)
-        rel = [g for g in set(groups.tolist()) if g not in ('UN', T.DISTANT)]
-        nd = {g: nR[groups == g].sum() for g in set(groups.tolist())}
-        Ed = {g: (e * E)[groups == g].sum() for g in set(groups.tolist())}
+        eE = e * E
+        Ed = {g: float(eE[cols].sum()) for g, cols in group_cols.items()}
         rbar = sum(nd[g] for g in rel) / max(sum(Ed[g] for g in rel), 1e-300)
         if learn_rates:
             for g in nd:
@@ -247,7 +267,7 @@ def _update_rates(sp, codes, S0, gamma, fixed, learn_rates, learn_enrich, c_r=1.
             break
     for g in sp.rates:
         if 'rates.' + g not in fixed and learn_rates:
-            sp.provenance['rates.' + g] = 'learned (%.0f)' % nR[groups == g].sum()
+            sp.provenance['rates.' + g] = 'learned (%.0f)' % nd[g]
     if learn_enrich:
         for g, cols in multi.items():
             for q in cols:
@@ -272,18 +292,33 @@ def _age_pairs(pd, codes, gamma, thr=0.99):
     return out
 
 
-def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
+def _sel_equal(a, b):
+    """True when two `_age_pairs` selections hold the exact same (rows, code, flip) entries."""
+    if len(a) != len(b):
+        return False
+    return all(c1 == c2 and f1 == f2 and np.array_equal(r1, r2)
+               for (r1, c1, f1), (r2, c2, f2) in zip(a, b))
+
+
+def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0, cache=None):
     sel = _age_pairs(pd, codes, gamma)
     n_po = sum(r.size for r, c, _ in sel if c != 'u1v1a2')
     n_fs = sum(r.size for r, c, _ in sel if c == 'u1v1a2')
     if n_po + n_fs == 0:
         return sp, 0, 0
-    d0 = A.AgeParams.default(min_parent_age=sp.ages.min_parent_age,
-                             rounding_var=sp.ages.rounding_var)
     names = ('mean_mother', 'mean_father', 'sd_interval', 'sd_spacing')
     free = [k for k in names if 'ages.' + k not in fixed]
     if not free:
         return sp, n_po, n_fs
+    meta_key = (tuple(sorted(fixed)), float(age_pseudo), sp.family, sp.recruitment,
+                tuple((k, getattr(sp.ages, k)) for k in sp.ages.to_dict() if k not in free))
+    if cache is not None and cache.get('meta') == meta_key and _sel_equal(cache.get('sel', ()), sel):
+        sp.ages = cache['ages']
+        sp.ages_se = dict(cache['ages_se'])
+        sp.provenance.update(cache['prov'])
+        return sp, cache['n_po'], cache['n_fs']
+    d0 = A.AgeParams.default(min_parent_age=sp.ages.min_parent_age,
+                             rounding_var=sp.ages.rounding_var)
     # prior: normal at the defaults, SD 3 years for the means and 0.3 for the log SDs at
     # age_pseudo = 10; its precision scales with age_pseudo
     x0 = np.array([sp.ages.mean_mother, sp.ages.mean_father, math.log(sp.ages.sd_interval),
@@ -292,6 +327,7 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
                          math.log(d0.sd_spacing)])
     prior_sd = np.array([3.0, 3.0, 0.3, 0.3])
     free_mask = np.array([k in free for k in names])
+    free_idx = np.flatnonzero(free_mask)
 
     def unpack(x):
         full = np.where(free_mask, x, x0)
@@ -299,17 +335,22 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
                        sd_interval=math.exp(full[2]), sd_spacing=math.exp(full[3]))
 
     part = sp.recruitment
+    # Pre-slice pair arrays once outside the optimizer loop (note: PO rows depend on
+    # sd_spacing via step_var = sd_interval^2 + sd_spacing^2, so all sel rows enter nll).
+    sliced = []
+    for rows, c, flip in sel:
+        b1, b2, s1, s2 = pd.b1[rows], pd.b2[rows], pd.sex1[rows], pd.sex2[rows]
+        vj = pd.v1[rows] if flip else pd.v2[rows]      # the visit of the conditioned j
+        if flip:
+            b1, b2, s1, s2 = b2, b1, s2, s1
+        sliced.append((c, b1, b2, s1, s2, pd.extra_var[rows], vj))
 
     def nll(x):
         ap = unpack(x)
         ag = A.Ages(ap, sp.family)
         tot = 0.0
-        for rows, c, flip in sel:
-            b1, b2, s1, s2 = pd.b1[rows], pd.b2[rows], pd.sex1[rows], pd.sex2[rows]
-            vj = pd.v1[rows] if flip else pd.v2[rows]      # the visit of the conditioned j
-            if flip:
-                b1, b2, s1, s2 = b2, b1, s2, s1
-            v = ag.log_density_window(c, b1, b2, s1, s2, pd.extra_var[rows], pd.window,
+        for c, b1, b2, s1, s2, ev, vj in sliced:
+            v = ag.log_density_window(c, b1, b2, s1, s2, ev, pd.window,
                                       visit=vj, participation=part)
             v = np.where(np.isfinite(v), v, -50.0)
             tot += v.sum()
@@ -317,10 +358,38 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
         pen = 0.5 * (z[free_mask] ** 2).sum() * age_pseudo / 10.0
         return -tot + pen
 
-    res = optimize.minimize(nll, x0, method='Nelder-Mead',
-                            options={'xatol': 1e-4, 'fatol': 1e-4, 'maxiter': 2000})
-    sp.ages = unpack(res.x)
-    sp.ages_se = _age_se(nll, res.x, free_mask, names)
+    if free_idx.size == 1:
+        idx0 = int(free_idx[0])
+        nm0 = names[idx0]
+        if nm0.startswith('sd_'):
+            bounds = (min(math.log(0.05), float(x0[idx0]) - 2.0),
+                      max(math.log(50.0), float(x0[idx0]) + 2.0))
+        else:
+            bounds = (min(5.0, float(x0[idx0]) - 15.0),
+                      max(80.0, float(x0[idx0]) + 15.0))
+
+        def nll_1d(val):
+            full = x0.copy()
+            full[idx0] = val
+            return nll(full)
+
+        res = optimize.minimize_scalar(nll_1d, bounds=bounds, method='bounded',
+                                       options={'xatol': 1e-6})
+        x_opt = x0.copy()
+        x_opt[idx0] = float(res.x)
+    else:
+        def nll_sub(x_sub):
+            full = x0.copy()
+            full[free_idx] = x_sub
+            return nll(full)
+
+        res = optimize.minimize(nll_sub, x0[free_idx], method='Nelder-Mead',
+                                options={'xatol': 1e-4, 'fatol': 1e-4, 'maxiter': 2000})
+        x_opt = x0.copy()
+        x_opt[free_idx] = res.x
+    sp.ages = unpack(x_opt)
+    sp.ages_se = _age_se(nll, x_opt, free_mask, names)
+    prov = {}
     for k in free:
         if k in ('mean_mother', 'mean_father'):
             n = n_po
@@ -328,7 +397,16 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
             n = n_fs
         else:
             n = n_po
-        sp.provenance['ages.' + k] = 'learned (%d)' % n
+        prov['ages.' + k] = 'learned (%d)' % n
+    sp.provenance.update(prov)
+    if cache is not None:
+        cache['meta'] = meta_key
+        cache['sel'] = sel
+        cache['ages'] = sp.ages
+        cache['ages_se'] = dict(sp.ages_se)
+        cache['prov'] = prov
+        cache['n_po'] = n_po
+        cache['n_fs'] = n_fs
     return sp, n_po, n_fs
 
 
@@ -429,7 +507,7 @@ def _initial_nuisance(lib, pd, d_max, kind):
     return nu
 
 
-def _loglik(pd, codes, lib, sp, ages, age_weighted=True):
+def _loglik(pd, codes, lib, sp, ages, age_weighted=True, *, class_ages=None):
     """(L, Lm): the (n, K) log likelihood matrix, degree classes scored as their
     age-weighted member mixtures (`pairs.loglik_matrix`), and the classes' member log
     likelihoods {column: (n, M)}, kept so that new age parameters only reweight them."""
@@ -440,7 +518,7 @@ def _loglik(pd, codes, lib, sp, ages, age_weighted=True):
     if rest:
         L[:, rest] = Pa.loglik_matrix(pd, [codes[q] for q in rest], lib, sp.nuisance,
                                       sp.background, distant=sp.distant)
-    Pa.mix_class_columns(L, pd, codes, lib, ages, Lm)
+    Pa.mix_class_columns(L, pd, codes, lib, ages, Lm, class_ages=class_ages)
     return np.where(np.isfinite(L), L, -1e6), Lm
 
 
@@ -496,22 +574,42 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
     sp, fixed = _apply_user(sp, user)
 
     ages = A.Ages(sp.ages, sp.family)
-    S0 = Pa.prior_matrix(pd, codes, ages)
+    class_ages = {} if age_weighted_classes else None
+    S0 = Pa.prior_matrix(pd, codes, ages, lib=lib, class_ages=class_ages)
     S0 = np.where(np.isfinite(S0), S0, -1e3)
     q_un = codes.index(T.UNRELATED) if T.UNRELATED in codes else None
     q_ds = codes.index(T.DISTANT) if has_ds else None
-    L, Lm = _loglik(pd, codes, lib, sp, ages, age_weighted_classes)
+    L, Lm = _loglik(pd, codes, lib, sp, ages, age_weighted_classes, class_ages=class_ages)
+    class_ages = None
     lpi = _log_listed(pd, codes, lib, sp)
     lpi_nu = dict(sp.nuisance)
     history = []
     prev = -np.inf
+    age_cache = {}
+    es_listed = None
+    s0_listed_max = None
+    code_groups = [group_of(c) for c in codes]
     for it in range(int(n_iter) + 1):
         if sp.nuisance != lpi_nu:
             lpi = _log_listed(pd, codes, lib, sp)
             lpi_nu = dict(sp.nuisance)
+            es_listed = None
+        if es_listed is None:
+            s0_listed = S0 + lpi[None, :]
+            s0_listed_max = s0_listed.max(axis=1)
+            es_listed = np.exp(s0_listed - s0_listed_max[:, None])
+            del s0_listed
         lpu = _log_prior(sp, codes, S0)
         joint = L + lpu
-        ll = float((_lse(joint) - _lse(lpu + lpi[None, :])).sum())
+        w = np.array([max(sp.rates[g], 1e-300) * sp.enrich.get(c, 1.0)
+                      for c, g in zip(codes, code_groups)], dtype=float)
+        w_max = float(w.max()) if w.size else 1.0
+        Z_listed = (es_listed @ (w / w_max)) if w_max > 0.0 else np.zeros(pd.n)
+        if w_max > 0.0 and np.all(Z_listed > 1e-300):
+            lse_listed = s0_listed_max + math.log(w_max) + np.log(Z_listed)
+        else:
+            lse_listed = _lse(lpu + lpi[None, :])[:, 0]
+        ll = float((_lse(joint)[:, 0] - lse_listed).sum())
         gamma = np.exp(_normalize(joint))
         history.append({'iter': it, 'loglik': ll, 'rates': dict(sp.rates),
                         'ages': sp.ages.to_dict(), 'nuisance': dict(sp.nuisance)})
@@ -520,19 +618,24 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
         if it == n_iter or not learn or (it > 2 and abs(ll - prev) < tol * max(pd.n, 1)):
             break
         prev = ll
-        sp = _update_rates(sp, codes, S0 + lpi[None, :], gamma, fixed, 'rates' in learn,
-                           'enrich' in learn, c_r=c_r, c_e=c_e)
+        sp = _update_rates(sp, codes, S0, gamma, fixed, 'rates' in learn,
+                           'enrich' in learn, c_r=c_r, c_e=c_e,
+                           es=es_listed, lpi=lpi)
         if 'ages' in learn and it >= 1:
             old = sp.ages
-            sp, n_po, n_fs = _update_ages(sp, pd, codes, gamma, fixed, age_pseudo)
+            sp, n_po, n_fs = _update_ages(sp, pd, codes, gamma, fixed, age_pseudo,
+                                          cache=age_cache)
             if sp.ages != old:
                 ages = A.Ages(sp.ages, sp.family)
-                S0 = Pa.prior_matrix(pd, codes, ages)
+                class_ages = {} if Lm else None
+                S0 = Pa.prior_matrix(pd, codes, ages, lib=lib, class_ages=class_ages)
                 S0 = np.where(np.isfinite(S0), S0, -1e3)
+                es_listed = None
                 if Lm:
                     cls = list(Lm)
-                    Pa.mix_class_columns(L, pd, codes, lib, ages, Lm)
+                    Pa.mix_class_columns(L, pd, codes, lib, ages, Lm, class_ages=class_ages)
                     L[:, cls] = np.where(np.isfinite(L[:, cls]), L[:, cls], -1e6)
+                class_ages = None
         if 'nuisance' in learn:
             old = dict(sp.nuisance)
             sp = _update_nuisance(sp, pd, lib, codes, gamma, fixed, kind)

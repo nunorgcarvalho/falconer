@@ -600,3 +600,32 @@ def test_twas_blup_weights_ignore_monomorphic_rows():
     b = U.blup(X, U.TrainSet(U._LazyK(X, 40), None), y, rm)
     bm = U.blup(Xm, U.TrainSet(U._LazyK(Xm, 40), None), y, rm)
     assert np.allclose(bm[:40], b) and np.allclose(bm[40:], 0)   # was scaled by 40 / 60
+
+
+# --- #23 TWAS --perm with GWAS-missing SNPs: permute among observed SNPs ----------------------
+def test_twas_perm_null_restricted_to_observed_snps():
+    from scipy.stats import norm
+    twas = os.path.join(ROOT, 'twas')
+    if twas not in sys.path:
+        sys.path.insert(0, twas)
+    from fasttwas import assoc
+    rng = np.random.default_rng(0)
+    n, p = 500, 60
+    X = rng.normal(size=(p, n))
+    X = (X - X.mean(1, keepdims=True)) / X.std(1, ddof=1, keepdims=True)
+    w = rng.normal(size=p) * (rng.random(p) < 0.5)
+    miss = rng.random(p) < 0.5
+    z = rng.normal(size=p)
+    z[miss] = 0
+    wuse = np.where(miss, 0.0, w)
+    # reference null SD of the statistic with the weights permuted among observed SNPs
+    o = np.flatnonzero(~miss)
+    Po = np.zeros((p, 5000))
+    for j in range(5000):
+        Po[o, j] = rng.permutation(wuse[o])
+    XP = X.T @ Po
+    ref_sd = ((z @ Po) / np.sqrt(np.einsum('ij,ij->j', XP, XP) / (n - 1))).std()
+    pv, pn, anl = assoc._perm_test(wuse, z, X, n, 4.0, 4000, np.random.default_rng(1), obs=~miss)
+    assert pn == 4000 and anl is not None
+    sd = 4.0 / norm.isf(anl / 2)
+    assert abs(sd / ref_sd - 1) < 0.08, (sd, ref_sd)            # was about 0.71 of it

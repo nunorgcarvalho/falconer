@@ -372,7 +372,8 @@ def assoc_chr(panel, sel, ref, traits, opt, log, wdir_prefix):
                     tb = rows_out.setdefault(t, _Row())
                     z = Zc[:, j]
                     if perm and not fail and twas[j] ** 2 > permz ** 2:
-                        pv, pn, anl = _perm_test(wuse, np.where(np.isnan(z), 0.0, z), X, n, twas[j], opt.perm, rng)
+                        pv, pn, anl = _perm_test(wuse, np.where(np.isnan(z), 0.0, z), X, n, twas[j], opt.perm, rng,
+                                                 obs=~cm)
                         tb['PERM.PV'][w], tb['PERM.N'][w], tb['PERM.ANL_PV'][w] = pv, float(pn), anl
                     if has_panel:
                         tb['PANEL'][w] = row['PANEL']
@@ -543,16 +544,21 @@ def _qnorm(p):
     return float(ndtri(p))
 
 
-def _perm_test(w, z, X, n, twas, nperm, rng, batch=256):
+def _perm_test(w, z, X, n, twas, nperm, rng, batch=256, obs=None):
     """FUSION's adaptive permutation test: permute the weights over SNPs, stop once more
     than 10 permuted statistics exceed the observed one.  (Permutations are random in
-    FUSION too; the procedure is the same, the random stream is NumPy's.)"""
+    FUSION too; the procedure is the same, the random stream is NumPy's.)  obs: the SNPs
+    with a GWAS Z-score; the weights are permuted among those only (permuting onto missing
+    SNPs, whose z is 0, shrank the null and made PERM.PV anti-conservative)."""
     obs2 = twas ** 2
     stats = []
     done = 0
+    oi = np.arange(len(w)) if obs is None else np.flatnonzero(obs)
     while done < nperm:
         b = min(batch, nperm - done)
-        P = np.stack([rng.permutation(w) for _ in range(b)], axis=1)   # p x b
+        P = np.zeros((len(w), b))
+        for k in range(b):
+            P[oi, k] = rng.permutation(w[oi])
         XP = X.T @ P
         r2 = np.einsum('ij,ij->j', XP, XP) / (n - 1)
         with np.errstate(divide='ignore', invalid='ignore'):

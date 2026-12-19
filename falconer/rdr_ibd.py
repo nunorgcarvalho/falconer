@@ -73,23 +73,29 @@ components, over the pairs with at least one focal member (coverage >= min_cover
 to the unobserved parts differently from unrelated pairs, so one calibration does not fit
 both, and sibling regression uses them for v_o (exclude_within=False keeps them, with a
 full-sibling indicator for shared sibling environment).  The unobserved parts of the classes
-are not regressors: they enter through a supplied **calibration**, the linear prediction of
-the true class sums S = (D_TT, D_UT + D_TU, D_UU) from the observed columns,
-E[S_k | observed] = a_k + sum_c L[c, k] column_c, so that b = L theta (the a_k, a covariance
-common to all pairs, are absorbed by the projection on the intercept).  theta is the
-least-squares solution theta = (L'L)^-1 L' b (combine='ols', the default) or the generalized
-one (L' S_b^-1 L)^-1 L' S_b^-1 b, S_b the covariance of b (combine='gls'); with three columns
-it is L^-1 b either way.  The weights are held fixed in the jackknife.  The default L (no
-calibration given) is the identity map of fully observed classes (D_TT -> theta_TT, D_UT and
-D_TU -> theta_x, D_UU -> theta_UU), right when every pair in the set is fully covered, and
-the map of the mean fill.  With partial coverage L must come from the calibration of design
-section 3: `falconer.rdr_ibd_grm.class_map` gives the calibrated fill's map from
-`calibrate_fill` (and its delete-one-block maps for calibration_loo).  One L for all pairs
-assumes the prediction is the same linear function for every pair; where coverage varies a
-lot between pairs, split the columns by coverage band (`rdr_ibd_grm.coverage_bands`,
-`banded_table`; class_map(band=) stacks one map per band).  `calibration_loo`
-(B, C, 3) gives the calibration's delete-one-block values on the same blocks, and its
-uncertainty is then propagated (jackknife).  The overidentification statistic
+are not regressors: they enter through a **calibration**, the map L with b = L theta.  theta is
+the least-squares solution theta = (L'L)^-1 L' b (combine='ols', the default) or the generalized
+one (L' S_b^-1 L)^-1 L' S_b^-1 b, S_b the covariance of b (combine='gls'); with three columns it
+is L^-1 b either way.  The default L (no calibration given) is the identity map of fully
+observed classes (D_TT -> theta_TT, D_UT and D_TU -> theta_x, D_UU -> theta_UU), right when
+every pair in the set is fully covered, and the map of the mean fill.  With partial coverage
+pass the calibrated fill, `falconer.rdr_ibd_grm.class_map(table, calibrate_fill(ps), coverage)`
+(a ClassMap): fit_classes then builds the **HE-weighted map** from its own moment equations,
+L_HE = the class block of M^-1 T, T_ak = tr(P A_a P S_k^fill), over every fitted column (the
+extra components included), so that b = L theta holds for this estimator's projection, set of
+pairs and weights ([M52-design]'s ruling; `rdr_ibd_grm` module notes, The class map).  With
+grm= (a SNP relationship matrix of the people) the **threshold term** is added:
+L = L_HE + q [1, 2, 1], q = the class block of M^-1 z, z_a = tr(P A_a P Z), Z = 2 grm - D_TT,
+the IBD below the caller's threshold, which the phenotype follows and the calls miss (design
+section 15).  Assumptions: the calibrated fill is the conditional expectation of the true sums
+given the pair's pooled observed rate (all haplotype pairs of two families exchangeable, D_UU
+with its own slope); the short IBD is the same for all haplotype pairs of a pair of families
+(transmitted or not; true in expectation by Mendelian exchange, the data only show it for T-T);
+SNP relatedness measures all IBD with slope 1.  The map's own uncertainty (the pairs, the
+calibration, q) is propagated by recomputing it in every jackknife block (map_se=True).  Banded
+columns (`rdr_ibd_grm.coverage_bands`, `banded_table`) need nothing more: the HE map has one row
+per column.  A fixed L can still be given, with `calibration_loo` (B, C, 3) its delete-one-block
+values on the same blocks (then se='jackknife').  The overidentification statistic
 (b - L theta_GLS)' S_b^-1 (b - L theta_GLS) ~ chi2(C - 3) tests the map (Hansen's J, on the
 GLS residual whatever `combine` is: the OLS residual weighted by S_b^-1 is not chi2).
 
@@ -175,20 +181,12 @@ Caveats
   is right.  In the validation without population structure the contrast's sandwich SE was
   calibrated (SD/SE 0.95 to 1.02 for the contrast, 1.01 to 1.03 for v_op) and the joint
   jackknife 25 to 30% too large (before the pair-robust correction of he_pairs' jackknife).
-* **fit_classes with `rdr_ibd_grm.class_map`: v_op biased upward (known, not yet fixed).**
-  b = L theta needs L to be what the fit's moment equations converge to: the HE-weighted
-  projection of the true class sums on the columns (the equations' test matrices on the
-  analysis pairs, the covariates projected out on both sides).  class_map instead puts the
-  pairs' mean fill slopes on every row; the true map's rows differ, because the slopes and the
-  fill's constant vary with coverage, which sets which columns are nonzero.  Since b_UT - b_UU
-  and b_TT - b_UT do not depend on a common slope, v_o and v_op come out as with the identity
-  map.  Validation (20 cohorts, default sample, no environment by deme): v_o -0.054 (0.010),
-  v_op +0.150 (0.015).  An HE-exact phenotype-free emulation on one cohort reproduces this
-  from the all-sharing truth (RDR-IBS matrices of the true parents: -0.046, +0.151) and splits
-  it into a coverage part (+0.074 with the 4 cM classes as the truth) and a threshold part.
-  With the HE-weighted map of the calibrated fill the 4 cM truth leaves v_op -0.037, but the
-  all-sharing truth leaves v_op -0.088 and v_p +0.24: the threshold bias (design section 15)
-  then also moves v_o and v_op.  The remedy needs both terms and is under design review.
+* **fit_classes' map.**  The averaged map that `rdr_ibd_grm.class_map` gave before (the pairs'
+  mean fill slopes on every row) biased v_op upward: validation (20 cohorts, default sample, no
+  environment by deme) v_o -0.054 (0.010), v_op +0.150 (0.015), with v_p right by accident
+  (+0.014), the threshold bias landing in v_p alone.  The HE map L_HE corrects the coverage part
+  and the threshold term q [1, 2, 1] the threshold part (HE-exact phenotype-free emulation on
+  one cohort: all-sharing truth, L_HE alone (+0.031, -0.088, +0.239)).
 * **Population structure: neither SE is calibrated.**  An environment shared by a deme (or a
   region) correlates the pair products of people in different families and blocks, which the
   pair sandwich does not model and a jackknife over family blocks does not see.  With an
@@ -329,6 +327,12 @@ class ClassFitResult(Result):
         var[o|op|p]             v_o, v_op, v_p (x (1 - k0))
         var[<extra>]            each extra component (sibling, household, ...)
         var_e                   error variance (see the module docstring)
+    calibration                 the map L used (b = L theta); with a ClassMap, L_he + q [1, 2, 1]
+    map_kind                    'fixed' (a given L), 'he' (the HE map of a ClassMap) or
+                                'he+threshold' (with grm=)
+    L_he, threshold_q(_se)      the HE map's class block of M^-1 T and the threshold term's
+                                class block of M^-1 z with its delete-one-block SE
+    v_cov_map                   se='sandwich' with a ClassMap: the map's own part of v_cov
     """
     columns: list
     extra: list
@@ -353,6 +357,11 @@ class ClassFitResult(Result):
     overid_stat: float = np.nan
     overid_df: int = 0
     overid_p: float = np.nan
+    map_kind: str = 'fixed'
+    L_he: np.ndarray = None
+    threshold_q: np.ndarray = None
+    threshold_q_se: np.ndarray = None
+    v_cov_map: np.ndarray = None
     loo_theta: np.ndarray = field(default=None, repr=False)
     loo_v: np.ndarray = field(default=None, repr=False)
     fit: Result = field(default=None, repr=False)
@@ -384,7 +393,8 @@ def _class_regressors(table, columns, n):
 def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None, sibship=None,
                 columns=CLASS_COLUMNS, calibration=None, calibration_loo=None, extra=None, diag=None,
                 k0=0.0, combine='ols', exclude_within=None, family=None, max_window=0.0, blocks=None, n_blocks=100,
-                se='sandwich', n_probes=200, seed=0, add_intercept=True, covariate_names=None, log=None):
+                se='sandwich', n_probes=200, seed=0, add_intercept=True, covariate_names=None, grm=None,
+                map_se=True, log=None):
     """Estimator 1 of design D-0190: free coefficients on the observed haplotype classes, mapped
     to (theta_TT, theta_x, theta_UU) and (v_o, v_op, v_p) through a calibration.  Returns a
     ClassFitResult (see the module docstring).
@@ -400,10 +410,18 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     sibship       (n,) full-sibling group labels: by default the pairs within a sibship are left
                   out (see exclude_within) and the sibships are the jackknife units
     columns       the class columns regressed on, with free coefficients
-    calibration   (len(columns), 3) L with b = L theta; default IDENTITY_CALIBRATION (only
-                  for the four default columns, fully covered pairs); the calibrated fill's map:
-                  `rdr_ibd_grm.class_map(table, calibrate_fill(ps)).L` (and .columns)
-    calibration_loo   (B, len(columns), 3) delete-one-block values of L (same blocks), or None
+    calibration   the map L with b = L theta: a `rdr_ibd_grm.ClassMap`
+                  (`class_map(table, calibrate_fill(ps), coverage)`; the HE-weighted map of the
+                  calibrated fill, built from this fit's own moment equations, module notes),
+                  or a fixed (len(columns), 3) matrix; default IDENTITY_CALIBRATION (only for
+                  the four default columns, fully covered pairs)
+    calibration_loo   (B, len(columns), 3) delete-one-block values of a fixed L, or None
+    grm           (n, n) dense SNP relationship matrix of the people (unit diagonal, e.g.
+                  `falconer.grm`), with a ClassMap only: adds the threshold term q [1, 2, 1] to
+                  the map, q = M^-1 z, z_a = tr(P A_a P Z), Z = 2 grm - D_TT (module notes)
+    map_se        with a ClassMap: add the map's own uncertainty (its delete-one-block values:
+                  the pairs' part of the moments, the calibration's delete-one-block values
+                  and the threshold term) to the standard errors (default True)
     extra         {name: (n, n) matrix} extra components (sibling, household, mate pair)
     diag          self-values of the class columns (default D_TT 2, D_UT 0, D_TU 0, D_UU 2)
     k0            mean kinship of the analysis pairs: estimates of theta and v times (1 - k0)
@@ -434,7 +452,15 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     n = y.shape[0]
     columns = [str(c) for c in columns]
     C = len(columns)
-    if calibration is None:
+    # a ClassMap (or any object with its targets / params interface)
+    cmap = calibration if (hasattr(calibration, 'targets') and hasattr(calibration, 'params')) else None
+    if grm is not None and cmap is None:
+        raise ValueError('grm= (the threshold term) needs a ClassMap calibration')
+    if cmap is not None:
+        if calibration_loo is not None:
+            raise ValueError('calibration_loo is for a fixed map; a ClassMap carries its own uncertainty')
+        L = np.eye(C, 3)                                 # placeholder: replaced by the HE map
+    elif calibration is None:
         if columns != list(CLASS_COLUMNS):
             raise ValueError('calibration is needed unless the columns are the four classes %s' % (CLASS_COLUMNS,))
         L = IDENTITY_CALIBRATION.copy()
@@ -483,17 +509,129 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     if diag is not None:
         dmap.update({str(k): v for k, v in dict(diag).items()})
     dg = {c: dmap.get(c) for c in columns}
+    tkw, minfo = {}, None
+    if cmap is not None:
+        tkw, minfo = _map_targets(cmap, table, grm, n, map_se)
     res = fit_pairs(regs, y, X, pairs=f, exclude_within=exw, exclude_pairs=exp, diag=dg, groups=fam, blocks=blocks,
                     n_blocks=n_blocks, se=se,
                     n_probes=n_probes, seed=seed, add_intercept=add_intercept, covariate_names=covariate_names,
-                    log=log)
+                    log=log, **tkw)
+    mp = None
+    if minfo is not None:
+        r0 = res[0] if y.ndim == 2 else res
+        mp = _he_map(r0, C, minfo, combine)
+        L = mp['L']
     if y.ndim == 2:
-        return [_class_result(r_, columns, enames, L, Lloo, combine, k0, se, t0) for r_ in res]
-    return _class_result(res, columns, enames, L, Lloo, combine, k0, se, t0)
+        return [_class_result(r_, columns, enames, L, Lloo, combine, k0, se, t0, mp) for r_ in res]
+    return _class_result(res, columns, enames, L, Lloo, combine, k0, se, t0, mp)
 
 
-def _class_result(res, columns, enames, L, Lloo, combine, k0, se, t0):
-    """The ClassFitResult of one phenotype's fit_pairs result (fit_classes)."""
+def _map_targets(cmap, table, grm, n, map_se):
+    """fit_pairs' targets for the HE map of a ClassMap: the three filled sums at the
+    calibration, their finite-difference derivatives in the calibration's parameters (for the
+    map's standard error) and Z = 2 grm - D_TT (the threshold term)."""
+    from .rdr_ibd_grm import CLASS_MAP_PARAMS
+    if cmap.n != n:
+        raise ValueError('the ClassMap has coverage for %d people, y %d' % (cmap.n, n))
+    t, low, dg = cmap.targets()
+    p0 = cmap.params()
+    steps = {}
+    if map_se:
+        for k, nm in enumerate(CLASS_MAP_PARAMS):
+            if not np.isfinite(p0[k]) or (nm == 'tau2_uu' and cmap.uu != 'separate'):
+                continue
+            h = 1e-4 * abs(p0[k]) if p0[k] != 0 else 1e-12
+            pk = p0.copy()
+            pk[k] += h
+            tt, ll, dd = cmap.targets(pk, suffix='@' + nm)
+            for key in list(tt):
+                if key.startswith('S_TT'):               # observed in full: no derivative
+                    continue
+                t[key], low[key], dg[key] = tt[key], ll[key], dd[key]
+            steps[nm] = h
+    if grm is not None:
+        Rg = np.asarray(grm, dtype=np.float64)
+        if Rg.shape != (n, n):
+            raise ValueError('grm must be (%d, %d), got %s' % (n, n, Rg.shape))
+        Z = 2.0 * Rg
+        i = _col(table, 'i').astype(np.int64)
+        x = _col(table, 'x').astype(np.int64)
+        d = np.asarray(_col(table, 'D_TT'), dtype=np.float64)
+        Z[i, x] -= d
+        Z[x, i] -= d
+        np.fill_diagonal(Z, 0.0)
+        Z = 0.5 * (Z + Z.T)
+        t['Z'] = Z
+    return dict(targets=t, target_low_rank=low, target_diag=dg), dict(steps=steps, params=p0, cmap=cmap,
+                                                                       grm=grm is not None, map_se=map_se)
+
+
+_THRESHOLD_ROW = np.array([1.0, 2.0, 1.0])
+
+
+def _he_map(res, C, info, combine):
+    """The HE-weighted map of a ClassMap from a fit's moments (module notes): L_HE, the class
+    block of M^-1 T; q, the class block of M^-1 z; L = L_HE + q [1, 2, 1]; and the
+    delete-one-block maps (the pairs' part of M, T and z removed, the calibration at its
+    delete-one-block values to first order)."""
+    from .rdr_ibd_grm import CLASS_MAP_PARAMS, _CLASS_MAP_LOO
+    names = list(res.target_names)
+    M, DM, TM, DT = res.M, res.DM, res.target_M, res.target_DM
+    base = [names.index(k) for k in ('S_TT', 'S_x', 'S_UU')]
+    iz = names.index('Z') if 'Z' in names else None
+    T0, DT0 = TM[:, base], DT[:, :, base]
+    dT = {}
+    for nm, h in info['steps'].items():
+        cols = [names.index(k + '@' + nm) if (k + '@' + nm) in names else None for k in ('S_TT', 'S_x', 'S_UU')]
+        g = np.zeros_like(T0)
+        for j, cj in enumerate(cols):
+            if cj is not None:
+                g[:, j] = (TM[:, cj] - T0[:, j]) / h
+        dT[nm] = g
+
+    def lmap(Mb, Tb, zb):
+        Lf = np.linalg.solve(Mb, Tb)
+        Lh = Lf[:C]
+        qv = np.linalg.solve(Mb, zb)[:C] if zb is not None else np.zeros(C)
+        return Lh, qv
+    z0 = TM[:, iz] if iz is not None else None
+    L_he, qv = lmap(M, T0, z0)
+    L = L_he + np.outer(qv, _THRESHOLD_ROW)
+    B = DM.shape[0]
+    cal = info['cmap'].calibration
+    has = {}
+    if dT and getattr(cal, 'loo', None) is not None and getattr(cal, 'loo_blocks', None) is not None:
+        has = {int(b): q for q, b in enumerate(np.asarray(cal.loo_blocks).tolist())}
+    p0 = info['params']
+    Lloo = np.empty((B, C, 3))
+    qloo = np.empty((B, C))
+    Lheloo = np.empty((B, C, 3))
+    for b in range(B):
+        Tb = T0 - DT0[b]
+        q_ = has.get(b)
+        if q_ is not None:
+            for k, nm in enumerate(CLASS_MAP_PARAMS):
+                if nm in dT:
+                    dv = cal.loo[q_, _CLASS_MAP_LOO[k]] - p0[k]
+                    if np.isfinite(dv):
+                        Tb = Tb + dT[nm] * dv
+        zb = None if z0 is None else z0 - DT[b, :, iz]
+        try:
+            lh, qb = lmap(M - DM[b], Tb, zb)
+        except np.linalg.LinAlgError:
+            lh, qb = np.full((C, 3), np.nan), np.full(C, np.nan)
+        Lheloo[b], qloo[b] = lh, qb
+        Lloo[b] = lh + np.outer(qb, _THRESHOLD_ROW)
+    f_ = (B - 1) / B
+    with np.errstate(invalid='ignore'):
+        q_se = np.sqrt(f_ * np.nansum((qloo - np.nanmean(qloo, 0)) ** 2, 0))
+    return dict(L=L, L_he=L_he, q=qv, q_se=q_se, loo=Lloo, L_he_loo=Lheloo, q_loo=qloo,
+                threshold=iz is not None, cal_blocks=len(has), map_se=bool(info['map_se']))
+
+
+def _class_result(res, columns, enames, L, Lloo, combine, k0, se, t0, mp=None):
+    """The ClassFitResult of one phenotype's fit_pairs result (fit_classes); mp: the HE map
+    of a ClassMap (`_he_map`)."""
     C = len(columns)
     E = len(enames)
     est, cov = res.estimates, res.estimates_cov          # [cols (C), extras (E), var_e, var_y]
@@ -531,20 +669,41 @@ def _class_result(res, columns, enames, L, Lloo, combine, k0, se, t0):
     J[6 + E, C + E] += 1.0                               # + the fit's var_e
     out = J @ est
     loo = res.loo @ J.T                                 # (B, ...) with H fixed
-    if Lloo is not None:
-        if Lloo.shape[0] != res.n_blocks:
-            raise ValueError('calibration_loo has %d blocks, the fit %d' % (Lloo.shape[0], res.n_blocks))
-        for bk in range(res.n_blocks):
-            Hb = np.linalg.solve(Lloo[bk].T @ Wt @ Lloo[bk], Lloo[bk].T @ Wt)
-            th = scale * (Hb @ res.loo[bk, ib])
-            loo[bk, 0:3] = th
-            loo[bk, 3:6] = THETA_TO_V @ th
-            loo[bk, 6 + E] = res.loo[bk, C + E] + dcol @ res.loo[bk, ib] - loo[bk, 3:6].sum()
+
+    def mapped(Lb, e_):
+        """[theta, v, var_e] of estimates e_ through the map Lb (the extras do not change)."""
+        Hb = np.linalg.solve(Lb.T @ Wt @ Lb, Lb.T @ Wt)
+        th = scale * (Hb @ e_[ib])
+        return th, THETA_TO_V @ th, e_[C + E] + dcol @ e_[ib] - (THETA_TO_V @ th).sum()
     B = res.n_blocks
+    Lb_all = Lloo
+    if mp is not None and mp['map_se']:
+        Lb_all = mp['loo']
+    if Lb_all is not None and Lb_all.shape[0] != B:
+        raise ValueError('calibration_loo has %d blocks, the fit %d' % (Lb_all.shape[0], B))
+    cov_map = None
+    if Lb_all is not None:
+        joint = se == 'jackknife' or mp is None
+        lmap = np.repeat(out[None], B, axis=0)          # the map's own deletions, b fixed
+        for bk in range(B):
+            if not np.all(np.isfinite(Lb_all[bk])):
+                loo[bk] = np.nan
+                lmap[bk] = np.nan
+                continue
+            th, vv, ve = mapped(Lb_all[bk], res.loo[bk])
+            loo[bk, 0:3], loo[bk, 3:6], loo[bk, 6 + E] = th, vv, ve
+            th, vv, ve = mapped(Lb_all[bk], est)
+            lmap[bk, 0:3], lmap[bk, 3:6], lmap[bk, 6 + E] = th, vv, ve
+        if not joint:
+            with np.errstate(invalid='ignore'):
+                Dm = lmap - np.nanmean(lmap, axis=0)
+                cov_map = (B - 1) / B * np.nan_to_num(Dm).T @ np.nan_to_num(Dm)
     with np.errstate(invalid='ignore'):
-        Dl = loo - loo.mean(axis=0)
-        cov_jk = (B - 1) / B * Dl.T @ Dl
+        Dl = loo - np.nanmean(loo, axis=0)
+        cov_jk = (B - 1) / B * np.nan_to_num(Dl).T @ np.nan_to_num(Dl)
     cov_out = cov_jk if se == 'jackknife' else J @ cov @ J.T
+    if cov_map is not None:
+        cov_out = cov_out + cov_map
     sd = np.sqrt(np.maximum(np.diag(cov_out), 0.0))
     csd = np.sqrt(np.maximum(np.diag(cov), 0.0))[ib]
     r = ClassFitResult(
@@ -555,6 +714,12 @@ def _class_result(res, columns, enames, L, Lloo, combine, k0, se, t0):
         combine=combine, se_method=se, k0=float(k0), overid_stat=over, overid_df=int(max(df, 0)), overid_p=pval,
         loo_theta=loo[:, 0:3], loo_v=loo[:, 3:6], fit=res, messages=list(res.messages),
         diagnostics=dict(res.diagnostics, n_blocks=int(B)))
+    if mp is not None:
+        r.map_kind = 'he+threshold' if mp['threshold'] else 'he'
+        r.L_he, r.threshold_q, r.threshold_q_se = mp['L_he'], mp['q'], mp['q_se']
+        r.diagnostics.update(map_calibration_blocks=int(mp['cal_blocks']), map_se=bool(mp['map_se']))
+        if cov_map is not None:
+            r.v_cov_map = cov_map[3:6, 3:6]
     r.timing = dict(total=time.time() - t0)
     return r
 

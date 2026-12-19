@@ -426,3 +426,98 @@ def test_overid_calibrated_under_ols_combine():
                               'sandwich', 0.0)
     H = np.linalg.solve(Lc.T @ Lc, Lc.T)
     np.testing.assert_allclose(r.theta, H @ res.estimates[:C])
+
+
+class _OracleMap(object):
+    """A stand-in for rdr_ibd_grm.ClassMap whose 'fill' is the true class sums (every pair with
+    a nonzero class is listed in the simulation's table): fit_classes' HE map then gives
+    E[b] = L_HE theta exactly."""
+
+    def __init__(self, sim):
+        from falconer.rdr_ibd_grm import FillCalibration
+        self.sim = sim
+        self.uu = 'pooled'
+        self.calibration = FillCalibration(mu=0.0, tau2=0.0, sigma2=1.0, slope=0, w_full=0, w_one=0, w_none=0)
+
+    @property
+    def n(self):
+        return self.sim['n']
+
+    def params(self):
+        return np.array([np.nan] * 4)
+
+    def targets(self, params=None, suffix=''):
+        tab, tr = self.sim['table'], self.sim['true']
+        S = (tr['D_TT'], tr['D_UT'] + tr['D_TU'], tr['D_UU'])
+        names = ['S_TT' + suffix, 'S_x' + suffix, 'S_UU' + suffix]
+        t = {nm: (tab['i'], tab['x'], v) for nm, v in zip(names, S)}
+        return t, {nm: None for nm in names}, dict(zip(names, (2.0, 0.0, 2.0)))
+
+
+def _expected_theta(sim, res, Sigma, X=None, focal=None, exclude=None):
+    """theta through res's map of the expected moments E[q] = tr(P A P Sigma) of the same fit."""
+    from falconer.he_pairs import fit_pairs
+    tab = sim['table']
+    regs = {c: (tab['i'], tab['x'], np.asarray(tab[c], float)) for c in rdr_ibd.CLASS_COLUMNS}
+    r = fit_pairs(regs, sim['y'], X, pairs=focal, exclude_within=exclude, groups=sim['sibship'],
+                  diag={'D_TT': 2.0, 'D_UT': 0.0, 'D_TU': 0.0, 'D_UU': 2.0}, n_blocks=40, se='jackknife',
+                  targets={'Sigma': Sigma})
+    Eb = np.linalg.solve(r.M, r.target_M[:, 0])[:4]
+    L = res.calibration
+    return np.linalg.solve(L.T @ L, L.T @ Eb)
+
+
+def test_fit_classes_he_map_is_exact_in_expectation(sim):
+    """With the true sums as the 'fill', the HE map (the class block of M^-1 T from fit_classes'
+    own moment equations, every fitted column included) recovers theta exactly from the expected
+    moments, under partial coverage and with a focal set; the identity map does not."""
+    from falconer import rdr_ibd_grm as G
+    # the sibship pairs are left out of the set; the self-values are the model's (2, 0, 2) plus var_e
+    Sigma = sim['Sigma'] - sim['v_sib'] * sim['S']
+    np.fill_diagonal(Sigma, 2 * sim['theta'][0] + 2 * sim['theta'][2] + 0.5)
+    foc = sim['coverage'] >= 0.3
+    kw = dict(coverage=sim['coverage'], min_coverage=0.3, sibship=sim['sibship'], n_blocks=40, n_probes=20)
+    rh = rdr_ibd.fit_classes(sim['table'], sim['y'], calibration=_OracleMap(sim), map_se=False, **kw)
+    assert rh.map_kind == 'he' and rh.L_he.shape == (4, 3)
+    th = _expected_theta(sim, rh, Sigma, focal=foc, exclude=sim['sibship'])
+    np.testing.assert_allclose(th, sim['theta'], rtol=1e-8, atol=1e-10)
+    ri = rdr_ibd.fit_classes(sim['table'], sim['y'], **kw)
+    thi = _expected_theta(sim, ri, Sigma, focal=foc, exclude=sim['sibship'])
+    assert np.abs(rdr_ibd.v_from_theta(thi) - sim['v']).max() > 1e-3
+    # with covariates: the map changes with the projection, and stays exact
+    X = np.random.default_rng(5).normal(size=(sim['n'], 2))
+    rx = rdr_ibd.fit_classes(sim['table'], sim['y'], X, calibration=_OracleMap(sim), map_se=False, **kw)
+    np.testing.assert_allclose(_expected_theta(sim, rx, Sigma, X=X, focal=foc, exclude=sim['sibship']),
+                               sim['theta'], rtol=1e-8, atol=1e-10)
+
+
+def test_fit_classes_threshold_term_is_exact_in_expectation(sim):
+    """A covariance V^m + Z [1, 2, 1] theta (Z the short IBD, the same for every haplotype pair of
+    two families) is recovered exactly by L_HE + q [1, 2, 1] with grm = (Z + D_TT) / 2, and is
+    biased without the threshold term."""
+    n = sim['n']
+    rng = np.random.default_rng(9)
+    F = rng.normal(size=(n, 3)) * 0.06
+    Z = F @ F.T
+    np.fill_diagonal(Z, 0.0)
+    tab = sim['table']
+    Dtt = np.zeros((n, n))
+    Dtt[tab['i'], tab['x']] = tab['D_TT']
+    Dtt += Dtt.T
+    grm = (Z + Dtt) / 2
+    np.fill_diagonal(grm, 1.0)
+    Sigma = sim['Sigma'] - sim['v_sib'] * sim['S'] + Z * float(np.array([1.0, 2.0, 1.0]) @ sim['theta'])
+    np.fill_diagonal(Sigma, 2 * sim['theta'][0] + 2 * sim['theta'][2] + 0.5)
+    foc = sim['coverage'] >= 0.3
+    kw = dict(coverage=sim['coverage'], min_coverage=0.3, sibship=sim['sibship'], n_blocks=40, n_probes=20,
+              map_se=False)
+    rq = rdr_ibd.fit_classes(tab, sim['y'], calibration=_OracleMap(sim), grm=grm, **kw)
+    assert rq.map_kind == 'he+threshold' and np.all(rq.threshold_q_se > 0)
+    np.testing.assert_allclose(rq.calibration, rq.L_he + np.outer(rq.threshold_q, [1.0, 2.0, 1.0]))
+    np.testing.assert_allclose(_expected_theta(sim, rq, Sigma, focal=foc, exclude=sim['sibship']), sim['theta'],
+                               rtol=1e-8, atol=1e-10)
+    rh = rdr_ibd.fit_classes(tab, sim['y'], calibration=_OracleMap(sim), **kw)
+    th = _expected_theta(sim, rh, Sigma, focal=foc, exclude=sim['sibship'])
+    assert np.abs(rdr_ibd.v_from_theta(th) - sim['v']).max() > 1e-3
+    with pytest.raises(ValueError, match='ClassMap'):
+        rdr_ibd.fit_classes(tab, sim['y'], grm=grm, **{k: v for k, v in kw.items() if k != 'map_se'})

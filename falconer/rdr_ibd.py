@@ -196,8 +196,12 @@ Caveats
   linkage term.  kappa_obs therefore understates the correction, and the uncorrected and
   kappa_obs versions (`ContrastResult.versions`, reported either way) are NOT a bracket of the
   truth.  With SNP classes as the truth the implied contrast error was +0.044 uncorrected,
-  +0.025 with kappa_obs and +0.016 with kappa_ibs.  The rest is the delta term, the same in
-  every focal sample; kappa_ibs also removed the gap between the samples.  Where only IBD
+  +0.025 with kappa_obs and +0.016 with kappa_ibs.  Over 20 such cohorts (mean, SE over
+  cohorts; all-IBD D_TT among the genotyped only): slopes 1.026 (0.001) all-IBD, 1.015 (0.001)
+  called, 1.020 (0.001) for 2 R^IBS_oo, and 1.019 (0.001) for 2 R^IBS_oo with sibling-only
+  coverage; implied contrast error +0.029 (0.002) uncorrected, +0.015 (0.002) with kappa_obs,
+  +0.010 (0.001) with kappa_ibs.  The rest is the delta term, the same in every focal sample;
+  kappa_ibs also removed most of the gap between the samples.  Where only IBD
   exists, read the uncorrected and kappa_obs versions as both too high.  The simulations in
   tests/api treat loci as unlinked (kappa about 0).
 * The jackknife of a pair statistic tends to overstate the SE where pair-level noise
@@ -608,7 +612,8 @@ _THRESHOLD_ROW = np.array([1.0, 2.0, 1.0])
 
 def _he_map(res, C, info, combine):
     """The HE-weighted map of a ClassMap from a fit's moments (module notes): L_HE, the class
-    block of M^-1 T; q, the class block of M^-1 z; L = L_HE + q [1, 2, 1]; and the
+    block of M^-1 T; q, the class block of M^-1 z' (z' from 2 grm - (1 + lam) D_TT);
+    L = (1 + lam) L_HE + q [1, 2, 1] (L_HE alone without a grm); and the
     delete-one-block maps (the pairs' part of M, T and z removed, the calibration at its
     delete-one-block values to first order)."""
     from .rdr_ibd_grm import CLASS_MAP_PARAMS, _CLASS_MAP_LOO
@@ -618,7 +623,7 @@ def _he_map(res, C, info, combine):
     iz = names.index('Z_R') if 'Z_R' in names else None
     idd = names.index('Z_D') if 'Z_D' in names else None
     lam = float(info.get('lam', 0.0))
-    g = 1.0 + lam
+    glam = 1.0 + lam
     T0, DT0 = TM[:, base], DT[:, :, base]
     dT = {}
     for nm, h in info['steps'].items():
@@ -635,9 +640,9 @@ def _he_map(res, C, info, combine):
         qv = np.linalg.solve(Mb, zb)[:C] if zb is not None else np.zeros(C)
         return Lh, qv
     # z' = tr(P A P (2 grm - (1 + lam) D_TT))
-    z0 = TM[:, iz] - g * TM[:, idd] if iz is not None else None
+    z0 = TM[:, iz] - glam * TM[:, idd] if iz is not None else None
     L_he, qv = lmap(M, T0, z0)
-    gl = g if iz is not None else 1.0
+    gl = glam if iz is not None else 1.0
     L = gl * L_he + np.outer(qv, _THRESHOLD_ROW)
     dL = None
     if iz is not None:                                   # dL / dlam
@@ -660,7 +665,7 @@ def _he_map(res, C, info, combine):
                     dv = cal.loo[q_, _CLASS_MAP_LOO[k]] - p0[k]
                     if np.isfinite(dv):
                         Tb = Tb + dT[nm] * dv
-        zb = None if z0 is None else z0 - (DT[b, :, iz] - g * DT[b, :, idd])
+        zb = None if z0 is None else z0 - (DT[b, :, iz] - glam * DT[b, :, idd])
         try:
             lh, qb = lmap(M - DM[b], Tb, zb)
         except np.linalg.LinAlgError:

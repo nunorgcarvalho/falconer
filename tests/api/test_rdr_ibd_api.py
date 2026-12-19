@@ -600,6 +600,14 @@ def test_fit_classes_threshold_lambda_is_exact_in_expectation(sim):
     rs = rdr_ibd.fit_classes(tab, sim['y'], calibration=_OracleMap(sim), grm=grm, lam=(lam, 0.05), **kw)
     np.testing.assert_allclose(rs.theta, rl.theta, rtol=1e-12)
     assert np.all(rs.v_se >= rl.v_se - 1e-12) and np.any(rs.v_se > rl.v_se + 1e-6)
+    kw['map_se'] = True                                  # the map's own deletions, with lam
+
+    class _Finite(_OracleMap):                           # finite parameters: the derivative targets run
+        def params(self):
+            return np.array([1.0, 1.0, 1.0, np.nan])
+    rm = rdr_ibd.fit_classes(tab, sim['y'], calibration=_Finite(sim), grm=grm, lam=(lam, 0.05), **kw)
+    np.testing.assert_allclose(rm.theta, rl.theta, rtol=1e-10)
+    assert np.all(np.isfinite(rm.v_se))
 
 
 def test_linkage_kappa(sim):

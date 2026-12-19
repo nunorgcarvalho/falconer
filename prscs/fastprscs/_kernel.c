@@ -1130,8 +1130,10 @@ static int do_block_woodbury(chain_t *c, int64_t k, work_t *w, double sc, int wa
         /* col 0: B' (Psi_eff bm), col 1: B' (Psi_eff^{1/2} u1) + u2 */
         L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, g_mu, &one, &be0, vr, &one);
         for (int64_t j = 0; j < r; j++) rf[j] = (float)vr[j];
-        L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, g_et, &one, &be1, u2, &one);
-        for (int64_t j = 0; j < r; j++) rf[r + j] = (float)u2[j];
+        /* accumulate into vr, not u2 itself: the float64 fallback below needs u2 unchanged */
+        memcpy(vr, u2, (size_t)r * sizeof(double));
+        L_dgemv_f(&Tr, &mi, &ri, &al, (double *)Bd, &mi, g_et, &one, &be1, vr, &one);
+        for (int64_t j = 0; j < r; j++) rf[r + j] = (float)vr[j];
         int two = 2;
         L_strtrs(&Lo, &No, &No, &ri, &two, Mf, &ri, rf, &ri, &info);
         if (info == 0) L_strtrs(&Lo, &Tr, &No, &ri, &two, Mf, &ri, rf, &ri, &info);

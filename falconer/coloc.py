@@ -35,7 +35,8 @@ def _logsum(x):
 
 def _logdiff(x, y):
     m = max(x, y)
-    return m + np.log(np.exp(x - m) - np.exp(y - m))
+    # x >= y in exact arithmetic; clamp a rounding-negative difference to log(0) = -inf
+    return m + np.log(max(np.exp(x - m) - np.exp(y - m), 0.0))
 
 
 def combine(l1, l2, p1=1e-4, p2=1e-4, p12=1e-5):

@@ -281,3 +281,13 @@ def test_coloc_bf_bf_prior_weights_follow_null_column():
     r2 = C.bf_bf(bf[:, o], bf[:, o], snps1=s2, snps2=s2, prior_weights1=[5, 1, 1, 1],
                  prior_weights2=[5, 1, 1, 1])
     assert np.allclose(r1['summary'][C.PP_COLS].values, r2['summary'][C.PP_COLS].values, rtol=1e-10)
+
+
+# --- #28 coloc combine: rounding in log(exp(x) - exp(y)) --------------------------------------
+def test_coloc_logdiff_clamped():
+    from falconer import coloc as C
+    with np.errstate(all='raise'):
+        pass
+    v = C._logdiff(0.0, 1e-12)                       # x < y by rounding: was NaN
+    assert v == -np.inf
+    assert C._logdiff(1.0, 0.0) == pytest.approx(np.log(np.e - 1.0))

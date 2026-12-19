@@ -173,7 +173,7 @@ from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
 import numpy as np
-from scipy import special, stats
+from scipy import stats
 
 from . import search as Se
 from . import segments as G
@@ -313,7 +313,7 @@ class SibshipLibrary:
         d = _raw_degree(code)
         mix = [self.logpdf(c, k, psi, sd_floor) for c in self.by_degree.get(d, [])]
         mix = [x for x in mix if x is not None]
-        return float(lr - (special.logsumexp(mix) - math.log(len(mix))))
+        return float(lr - (Se._lse1d(mix) - math.log(len(mix))))
 
 
 _subtract = G.subtract
@@ -1291,7 +1291,7 @@ class BlockEvidence:
                 L = {p: self.seq_loglik(a, b, p[0]) + self.seq_loglik(b, a, p[1])
                      for p in set(types.values())}
                 mix = [L[p] for p in types.values()]
-                v = float(L[types[code]] - (special.logsumexp(mix) - math.log(len(mix))))
+                v = float(L[types[code]] - (Se._lse1d(mix) - math.log(len(mix))))
             self._seqt[key] = v
         return v
 
@@ -1356,7 +1356,7 @@ def rescore_block(L2, res, br, ev, *, rows=None, delta=Se.DEFAULT_DELTA, tempera
     # the discarded mass: its pairwise bound, times the largest factor of a kept hypothesis
     r = min(max(br.residual, 0.0), 1.0)
     if r > 0 and br.hypotheses:
-        lse_kept = float(special.logsumexp([h.log_score for h in br.hypotheses]))
+        lse_kept = Se._lse1d([h.log_score for h in br.hypotheses])
         lse_out = lse_kept + (math.log(r) - math.log1p(-r) if r < 1 else 50.0)
         lse_out += max(t[1] for t in terms)
     else:
@@ -1383,78 +1383,134 @@ def side_probabilities(br, a, b, c, structures=None):
     return out
 
 
-def adaptive_search_delta(ev, delta=Se.DEFAULT_DELTA, *, weights=None):
-    """Block-adaptive `search_delta` (PED-A3): `delta + min(log(1e6), max(2.0, bound_mw))`
-    when `ev` has active multi-way units, or `delta` when `ev` is None or `bound_mw == 0`
-    (unphased with no active sibship/overlap units).
+def block_mates_bound(mates, L2, b, *, weights=None):
+    """Exact $O(n^2)$ upper bound on positive mate log-LR contributions within block `b`.
+
+    Returns 0.0 when `mates` is None, the block has fewer than 3 people (no sampled pair can be
+    co-parents of a third sampled person's ancestor), or no opposite-sex (or unknown-sex) pair
+    in the block has a positive listed or match-pattern log-LR."""
+    if mates is None:
+        return 0.0
+    w_mates = float((weights or {}).get('mates', 1.0))
+    if w_mates <= 0.0:
+        return 0.0
+    reps = np.asarray(L2.blocks[b].reps, dtype=np.int64)
+    n = int(reps.size)
+    if n < 3:
+        return 0.0
+    sex = np.asarray(L2._sex)[reps]
+    lam = mates.lam
+    lab = mates.listable_rep
+    prm = mates.params
+    pattern = prm.absence and prm.absence_model == 'pattern'
+    la_bin = 0.0 if pattern else prm.log_absence()
+    home = mates.keys['mate_home'] if pattern else None
+    apart_pos = bool(pattern and prm.pattern_log_lr.get('apart', 0.0) > 0.0)
+    bound = 0.0
+    for i in range(n):
+        si = int(sex[i])
+        ri = int(reps[i])
+        li = bool(lab[ri])
+        hi = home[ri] if pattern else ''
+        for j in range(i + 1, n):
+            sj = int(sex[j])
+            if si >= 0 and sj >= 0 and si == sj:
+                continue
+            rj = int(reps[j])
+            k = (ri, rj) if ri < rj else (rj, ri)
+            v = lam.get(k)
+            if v is not None:
+                if v > 0.0:
+                    bound += w_mates * v
+            elif li and lab[rj]:
+                if pattern:
+                    if apart_pos or (hi and hi == home[rj]):
+                        t = mates.pattern_term(*k)
+                        if t is not None and t > 0.0:
+                            bound += w_mates * t
+                elif la_bin > 0.0:
+                    bound += w_mates * la_bin
+    return float(bound)
+
+
+def adaptive_search_delta(ev, delta=Se.DEFAULT_DELTA, *, weights=None, bound_mates=0.0):
+    """Block-adaptive `search_delta` (PED-A3):
+    `min(max(DEFAULT_SEARCH_DELTA, delta), delta + max(2.0, bound_mw + bound_mates))`
+    when `bound_mw + bound_mates > 0`, or `delta` when both are 0 (unphased with no active
+    sibship/overlap units and no positive mate terms in the block).
 
     Returns `(effective_search_delta, bound_mw)`."""
     delta = float(delta)
-    if ev is None or math.isinf(delta):
+    bound_mates = max(0.0, float(bound_mates))
+    if math.isinf(delta):
         return delta, 0.0
-    w = dict(weights or {})
-    terms = ev.p.terms
-
-    def _w(name):
-        return float(w.get(name, 1.0)) if name in terms else 0.0
-
-    w_side = _w('side') if ev.mw.phased else 0.0
-    w_ovl = _w('overlap')
-    w_sib = _w('sibship') if ev.mw.library is not None else 0.0
-    w_hapseq = _w('hapseq') if ev.mw.phased else 0.0
-
     bound_mw = 0.0
-    n = ev.n
-    # 1. Side term bound: chromosomes with >= 2 long relatives of focal person a
-    if w_side > 0.0 and n >= 3:
-        ln2 = math.log(2.0)
-        for a in range(n):
-            ch_cnt = {}
-            for b in range(n):
-                if b == a:
-                    continue
-                c = ev._segs_long(a, b)[0]
-                if c.size:
-                    for ch in np.unique(c).tolist():
-                        ch_cnt[ch] = ch_cnt.get(ch, 0) + 1
-            for cnt in ch_cnt.values():
-                if cnt >= 2:
-                    bound_mw += w_side * (cnt - 1) * ln2
-    # 2. Overlap term bound
-    if w_ovl > 0.0 and n >= 3:
-        pen = abs(math.log(ev.p.overlap_eps))
-        for a in range(n):
-            n_ov = len(ev.overlap_pairs(a))
-            if n_ov:
-                bound_mw += w_ovl * n_ov * pen
-    # 3. Sibship term bound
-    if w_sib > 0.0 and ev.sibs:
-        lib = ev.mw.library
-        sib_codes = [c for c in lib.types if _raw_degree(c) in ev.p.sib_degrees]
-        for gi, S_ in enumerate(ev.sibs):
-            Sset = set(S_)
-            for x in range(n):
-                if x in Sset:
-                    continue
-                psi, k = ev._psi_of(gi, x)
-                if not np.isfinite(psi):
-                    continue
-                vals = [lib.term(c, k, psi, ev.p.psi_sd_floor) for c in sib_codes]
-                if vals:
-                    bound_mw += w_sib * (max(0.0, max(vals)) - min(0.0, min(vals)))
-    # 4. Single-relative phase term (hapseq)
-    if w_hapseq > 0.0 and n >= 2:
-        for a in range(n):
-            for b in range(a + 1, n):
-                if not ev.long_pair(a, b):
-                    continue
-                vals = [ev.hapseq_pair(a, b, c)
-                        for d in ev.p.hap_degrees for c in _seq_types(d)]
-                if vals:
-                    bound_mw += w_hapseq * (max(0.0, max(vals)) - min(0.0, min(vals)))
-    if bound_mw <= 0.0:
+    if ev is not None:
+        w = dict(weights or {})
+        terms = ev.p.terms
+
+        def _w(name):
+            return float(w.get(name, 1.0)) if name in terms else 0.0
+
+        w_side = _w('side') if ev.mw.phased else 0.0
+        w_ovl = _w('overlap')
+        w_sib = _w('sibship') if ev.mw.library is not None else 0.0
+        w_hapseq = _w('hapseq') if ev.mw.phased else 0.0
+
+        n = ev.n
+        # 1. Side term bound: chromosomes with >= 2 long relatives of focal person a
+        if w_side > 0.0 and n >= 3:
+            ln2 = math.log(2.0)
+            for a in range(n):
+                ch_cnt = {}
+                for b in range(n):
+                    if b == a:
+                        continue
+                    c = ev._segs_long(a, b)[0]
+                    if c.size:
+                        for ch in np.unique(c).tolist():
+                            ch_cnt[ch] = ch_cnt.get(ch, 0) + 1
+                for cnt in ch_cnt.values():
+                    if cnt >= 2:
+                        bound_mw += w_side * (cnt - 1) * ln2
+        # 2. Overlap term bound
+        if w_ovl > 0.0 and n >= 3:
+            pen = abs(math.log(ev.p.overlap_eps))
+            for a in range(n):
+                n_ov = len(ev.overlap_pairs(a))
+                if n_ov:
+                    bound_mw += w_ovl * n_ov * pen
+        # 3. Sibship term bound
+        if w_sib > 0.0 and ev.sibs:
+            lib = ev.mw.library
+            sib_codes = [c for c in lib.types if _raw_degree(c) in ev.p.sib_degrees]
+            for gi, S_ in enumerate(ev.sibs):
+                Sset = set(S_)
+                for x in range(n):
+                    if x in Sset:
+                        continue
+                    psi, k = ev._psi_of(gi, x)
+                    if not np.isfinite(psi):
+                        continue
+                    vals = [lib.term(c, k, psi, ev.p.psi_sd_floor) for c in sib_codes]
+                    if vals:
+                        bound_mw += w_sib * (max(0.0, max(vals)) - min(0.0, min(vals)))
+        # 4. Single-relative phase term (hapseq)
+        if w_hapseq > 0.0 and n >= 2:
+            for a in range(n):
+                for b in range(a + 1, n):
+                    if not ev.long_pair(a, b):
+                        continue
+                    vals = [ev.hapseq_pair(a, b, c)
+                            for d in ev.p.hap_degrees for c in _seq_types(d)]
+                    if vals:
+                        bound_mw += w_hapseq * (max(0.0, max(vals)) - min(0.0, min(vals)))
+    total_bound = bound_mw + bound_mates
+    if total_bound <= 0.0:
         return delta, 0.0
-    eff = delta + min(DEFAULT_SEARCH_DELTA, max(2.0, bound_mw))
+    cap = (DEFAULT_SEARCH_DELTA if delta <= Se.DEFAULT_DELTA
+           else delta + (DEFAULT_SEARCH_DELTA - Se.DEFAULT_DELTA))
+    eff = min(cap, delta + max(2.0, total_bound))
     return eff, float(bound_mw)
 
 
@@ -1466,21 +1522,26 @@ def layer3_block(L2, res, b, rows, mw, *, mode='rescore', delta=Se.DEFAULT_DELTA
     with stats 'multiway_seconds' and 'search_delta'.
 
     `search_delta` is a float (e.g. `DEFAULT_SEARCH_DELTA`, the exact margin) or 'adaptive'
-    (default, PED-A3): `adaptive_search_delta`, `delta + min(log(1e6), max(2, bound_mw))` for
-    a bound `bound_mw` on what the multi-way terms can move, or `delta` when there are none.
-    The bound does not cover the mate terms, so with `mates` an 'adaptive' margin is
-    `DEFAULT_SEARCH_DELTA`.
+    (default, PED-A3): `adaptive_search_delta`,
+    `min(max(DEFAULT_SEARCH_DELTA, delta), delta + max(2, bound_mw + bound_mates))` for
+    bounds `bound_mw` and `bound_mates` on what the multi-way and mate terms can move, or
+    `delta` when both are 0 (or the block has no uncertain pairs).
 
     `mates` (a prepared `mates.MateEvidence`) adds the mate terms: in mode 'rescore' with the
     other terms; in mode 'search' as a re-scoring of the search's pedigrees kept at
     `search_delta`, trimmed to `delta`."""
     ev = mw.block(L2, b) if mw is not None else None
     bound_mw = None
+    bound_mates = None
     if search_delta == 'adaptive' or search_delta is None:
-        if mates is not None:
-            eff_sd = DEFAULT_SEARCH_DELTA
+        if L2.blocks[b].uncertain.size == 0:
+            eff_sd = float(delta)
+            bound_mw = 0.0
+            bound_mates = 0.0
         else:
-            eff_sd, bound_mw = adaptive_search_delta(ev, delta=delta, weights=weights)
+            bound_mates = block_mates_bound(mates, L2, b, weights=weights)
+            eff_sd, bound_mw = adaptive_search_delta(
+                ev, delta=delta, weights=weights, bound_mates=bound_mates)
     else:
         eff_sd = float(search_delta)
     rkw = dict(temperature=search_kw.get('temperature', 1.0),
@@ -1494,6 +1555,8 @@ def layer3_block(L2, res, b, rows, mw, *, mode='rescore', delta=Se.DEFAULT_DELTA
         br.stats['search_delta'] = eff_sd
         if bound_mw is not None:
             br.stats['bound_mw'] = bound_mw
+        if bound_mates is not None:
+            br.stats['bound_mates'] = bound_mates
         return br
 
     if mode != 'rescore':

@@ -79,7 +79,6 @@ from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
 import numpy as np
-from scipy import special
 
 from . import ages as A
 from . import schema as S
@@ -274,12 +273,12 @@ def _rev_raw(raw):
     return T.type_code(v, u, a)
 
 
-def _age_total_sub(M_full, q, rel, verts_block, n_groups, group, P, ckey=None):
+def _age_total_sub(M_full, q, rel, verts_block, n_groups, group, P, ckey=None, mult=None):
     """Exact total age log-density (including unoriented mirror-group multiplicity) of a
     partition `q` (of `P`) whose local people 0..m-1 map to `verts_block` in `M_full`; flips
     of the mirror groups that coincide are counted once (`search._log_stabilizer`)."""
     m = len(verts_block)
-    stab = Se._log_stabilizer(M_full, P, n_groups, ckey)
+    stab = Se._log_stabilizer(M_full, P, n_groups, ckey, mult)
     if not M_full.res.data.ages_known:
         return n_groups * math.log(2.0) - stab
     comps = Se._components(rel, range(m))
@@ -431,11 +430,12 @@ def _glue_bridge_pair(M_full, V1, h1, V2, h2, cut):
                                 cross_types[bkey] = m_new
                     if not ok or w1_seen != mrel1 or w2_seen != mrel2:
                         continue
-                    ckey, masks2, group2 = Se._mirror_and_canon(P2)
+                    ckey, masks2, group2, mult2 = Se._mirror_and_canon_mult(P2)
                     if ckey in seen_ck:
                         continue
                     seen_ck.add(ckey)
-                    a_tot = _age_total_sub(M_full, q2, rel12, V12, len(masks2), group2, P2, ckey)
+                    a_tot = _age_total_sub(M_full, q2, rel12, V12, len(masks2), group2, P2,
+                                           ckey, mult2)
                     delta = dE + prior_e + (a_tot - base_ages) + dX
                     entries.append((delta, P2, cross_types))
             if entries:
@@ -444,9 +444,9 @@ def _glue_bridge_pair(M_full, V1, h1, V2, h2, cut):
     log_psi = {}
     best_by_code = {}
     for c, lst in by_code.items():
-        log_psi[c] = float(special.logsumexp([x[0] for x in lst]))
+        log_psi[c] = Se._lse1d([x[0] for x in lst])
         best_by_code[c] = max(lst, key=lambda x: x[0])
-    log_phi = float(special.logsumexp(list(log_psi.values())))
+    log_phi = Se._lse1d(list(log_psi.values()))
     return log_phi, log_psi, best_by_code
 
 
@@ -570,17 +570,17 @@ def _glue_cut_vertex_pair(M_full, V1, h1, V2, h2, cut):
                     cross_types[bkey] = m_new
         if not ok or w1_seen != mrel1 or w2_seen != mrel2:
             continue
-        ckey, masks_m, group_m = Se._mirror_and_canon(P_glued)
+        ckey, masks_m, group_m, mult_m = Se._mirror_and_canon_mult(P_glued)
         if ckey in seen_ck:
             continue
         seen_ck.add(ckey)
-        a_tot = _age_total_sub(M_full, q, rel, V12, len(masks_m), group_m, P_glued, ckey)
+        a_tot = _age_total_sub(M_full, q, rel, V12, len(masks_m), group_m, P_glued, ckey, mult_m)
         delta = dE + (a_tot - base_ages) + dX
         entries.append((delta, P_glued, cross_types))
 
     if not entries:
         return -np.inf, {}, {}
-    log_phi = float(special.logsumexp([x[0] for x in entries]))
+    log_phi = Se._lse1d([x[0] for x in entries])
     best = max(entries, key=lambda x: x[0])
     return log_phi, {'__cv__': log_phi}, {'__cv__': best}
 
@@ -643,8 +643,9 @@ def _glue_tree_assignment(M_full, plan, brs, assign, cut_codes, bfs_edges):
                                 dE += M_full.delta(bkey, m_new)
                     if not ok:
                         continue
-                    _, masks2, group2 = Se._mirror_and_canon(P2)
-                    a_tot = _age_total_sub(M_full, q2, rel2, V_new, len(masks2), group2, P2)
+                    _, masks2, group2, mult2 = Se._mirror_and_canon_mult(P2)
+                    a_tot = _age_total_sub(M_full, q2, rel2, V_new, len(masks2), group2, P2,
+                                           mult=mult2)
                     sc = dE + a_tot
                     if best_cand is None or sc > best_cand[0]:
                         best_cand = (sc, P2)
@@ -681,8 +682,9 @@ def _glue_tree_assignment(M_full, plan, brs, assign, cut_codes, bfs_edges):
                             dE += M_full.delta(bkey, m_new)
                 if not ok:
                     continue
-                _, masks_m, group_m = Se._mirror_and_canon(P_glued)
-                a_tot = _age_total_sub(M_full, q, rel, V_new, len(masks_m), group_m, P_glued)
+                _, masks_m, group_m, mult_m = Se._mirror_and_canon_mult(P_glued)
+                a_tot = _age_total_sub(M_full, q, rel, V_new, len(masks_m), group_m, P_glued,
+                                       mult=mult_m)
                 sc = dE + a_tot
                 if best_cand is None or sc > best_cand[0]:
                     best_cand = (sc, P_glued, V_new)
@@ -711,9 +713,9 @@ def _glue_tree_assignment(M_full, plan, brs, assign, cut_codes, bfs_edges):
             if t_e is not None:
                 G += M_full.gen_prior(t_e, cut_codes[ci])
                 n_gen += 1
-    ckey, masks, group = Se._mirror_and_canon(P_full)
+    ckey, masks, group, mult = Se._mirror_and_canon_mult(P_full)
     A_val = _age_total_sub(M_full, q, rel, list(range(M_full.n)), len(masks), group,
-                           P_full, ckey)
+                           P_full, ckey, mult)
     X_val = 0.0
     if M_full.ev is not None:
         X_val = sum(M_full.extra(k, c) for k, c in rel.items())
@@ -871,7 +873,7 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
         for j in range(mat.shape[1]):
             col_j = tot[:, j]
             if np.isfinite(col_j).any():
-                m_out[j] = float(special.logsumexp(col_j))
+                m_out[j] = Se._lse1d(col_j)
         msg[(u, p)] = m_out
 
     for u in order_bfs:
@@ -889,7 +891,7 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
             for j in range(mat.shape[1]):
                 col_j = tot[:, j]
                 if np.isfinite(col_j).any():
-                    m_out[j] = float(special.logsumexp(col_j))
+                    m_out[j] = Se._lse1d(col_j)
             msg[(u, v)] = m_out
 
     # Node beliefs
@@ -899,9 +901,9 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
         for v, _ in adj[u]:
             lb = lb + msg[(v, u)]
         if np.isfinite(lb).any():
-            b_u = np.exp(lb - float(special.logsumexp(lb)))
+            b_u = np.exp(lb - Se._lse1d(lb))
         else:
-            b_u = np.exp(unary[u] - float(special.logsumexp(unary[u])))
+            b_u = np.exp(unary[u] - Se._lse1d(unary[u]))
         node_bel.append(b_u)
 
     # Edge beliefs
@@ -918,7 +920,7 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
                 lb2 = lb2 + msg[(v, p2)]
         joint = lb1[:, None] + lb2[None, :] + cut_factors[ci][0]
         if np.isfinite(joint).any():
-            jb = np.exp(joint - float(special.logsumexp(joint)))
+            jb = np.exp(joint - Se._lse1d(joint))
         else:
             jb = np.outer(node_bel[p1], node_bel[p2])
         edge_bel.append(jb)
@@ -1075,9 +1077,9 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
         # Fallback: skeleton hypothesis (never fails)
         q0 = M_full.P0.quotient()
         rel0 = M_full.skeleton_rel()
-        ckey0, masks0, group0 = Se._mirror_and_canon(M_full.P0)
+        ckey0, masks0, group0, mult0 = Se._mirror_and_canon_mult(M_full.P0)
         a0 = _age_total_sub(M_full, q0, rel0, list(range(M_full.n)), len(masks0), group0,
-                            M_full.P0, ckey0)
+                            M_full.P0, ckey0, mult0)
         glued = [{'partition': M_full.P0, 'ckey': ckey0, 'rel': rel0,
                   'types': {k: M_full.mapped(c) for k, c in rel0.items()
                             if M_full.mapped(c) != _UN},
@@ -1114,7 +1116,7 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
         else delta_keep
     kept_idx = sorted([i for i, x in enumerate(scores) if x >= best_sc - trim],
                       key=lambda i: -scores[i])
-    lse_kept = float(special.logsumexp([scores[i] for i in kept_idx]))
+    lse_kept = Se._lse1d([scores[i] for i in kept_idx])
     hyps_out = []
     for i in kept_idx:
         g = glued[i]
@@ -1190,6 +1192,10 @@ def _run(job):
         if kw.get('_drop_partitions'):
             for h in br.hypotheses:
                 h.partition = None
+        else:
+            for h in br.hypotheses:
+                if h.partition is not None:
+                    h.partition = h.partition.canonical()
         return key, br
     L2x, res, b, rows, kw = _JOBS[key]
     skw = {k: v for k, v in kw.items() if not k.startswith('_')}
@@ -1212,6 +1218,8 @@ def _run(job):
     for h in br.hypotheses:
         if kw.get('_drop_partitions'):
             h.partition = None
+        elif h.partition is not None:
+            h.partition = h.partition.canonical()
     return key, br
 
 
@@ -1295,8 +1303,19 @@ def _combine_coparents(wins):
 def _run_all(jobs, procs):
     if procs <= 1 or len(jobs) <= 1:
         return [_run(j) for j in jobs]
+    n_jobs = len(jobs)
+    # Two-tier IPC chunking: chunksize=1 for the top ~5% largest jobs (longest-first load
+    # balance), batched chunks (up to 64) for the remaining bulk small jobs.
+    head_n = max(procs * 4, (n_jobs + 19) // 20)
     with mp.get_context('fork').Pool(procs) as pool:
-        return pool.map(_run, jobs, chunksize=1)
+        if n_jobs <= head_n + procs:
+            return pool.map(_run, jobs, chunksize=1)
+        head = jobs[:head_n]
+        tail = jobs[head_n:]
+        bulk_chunk = min(64, max(1, len(tail) // (procs * 4)))
+        r_head = pool.map_async(_run, head, chunksize=1)
+        r_tail = pool.map_async(_run, tail, chunksize=bulk_chunk)
+        return r_head.get() + r_tail.get()
 
 
 # ---- the driver ----------------------------------------------------------------------------
@@ -1555,6 +1574,7 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                                'block_cut': block_cut, 'bridge_deg1_max': bridge_deg1_max,
                                'rounds': rounds, 'block_time_limit': block_time_limit,
                                'window_time_limit': window_time_limit,
+                               'procs': int(procs),
                                'seconds': time.perf_counter() - t_all,
                                'density': dens,
                                **{k: v for k, v in search_kw.items()}},

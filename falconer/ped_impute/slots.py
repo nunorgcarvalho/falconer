@@ -192,6 +192,14 @@ def _bind_slots_lib(lib):
     ]
     lib.ped_canonical_flip.restype = ctypes.c_int
 
+    lib.ped_multiplicity.argtypes = [
+        c_i32, c_i32, c_i32,
+        c_vp, c_vp, c_vp,
+        c_vp, c_i32, c_i32,
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(c_i32),
+    ]
+    lib.ped_multiplicity.restype = ctypes.c_int
+
     lib.ped_merged_classes.argtypes = [c_i32, c_i32, c_vp, c_vp, c_vp]
     lib.ped_merged_classes.restype = c_i32
 
@@ -285,6 +293,7 @@ def _scratch(N, n):
             'paa_p': paa.ctypes.data,
             'out_nc': ctypes.c_int32(0), 'out_ng': ctypes.c_int32(0),
             'out_naff': ctypes.c_int32(0),
+            'out_mult': ctypes.c_uint64(0), 'out_ov': ctypes.c_int32(0),
         }
         _TLS.slots_buf = buf
     return buf
@@ -1187,6 +1196,52 @@ class Partition:
         self._H = None
         self._ty = None
         self._canon = None
+
+    def __getstate__(self):
+        """Compact pickle state: skips cached `_Layout` tables (`_L`) and lazily rebuilt
+        `_q`, `_H`, `_ty`, storing only the compact union-find arrays and canonical flag."""
+        return (
+            self.n,
+            self.depth,
+            self.min_gap,
+            self.sex.tobytes(),
+            self.birth_year.tobytes() if self._has_ages else None,
+            self._parent.tobytes(),
+            self._size.tobytes(),
+            self._csex.tobytes(),
+            self._row.tobytes(),
+            self._up.tobytes(),
+            self._pin.tobytes() if self._pin.any() else None,
+            self._canon is self,
+        )
+
+    def __setstate__(self, state):
+        (n, depth, min_gap, sex_b, by_b, parent_b, size_b, csex_b,
+         row_b, up_b, pin_b, is_canon) = state
+        L = _Layout.get(n, depth)
+        self.n, self.depth, self.S = n, depth, L.S
+        self.min_gap = float(min_gap)
+        self._L = L
+        self.sex = np.frombuffer(sex_b, dtype=np.int8).copy()
+        if by_b is None:
+            self.birth_year = np.full(n, np.nan, dtype=np.float64)
+            self._has_ages = False
+        else:
+            self.birth_year = np.frombuffer(by_b, dtype=np.float64).copy()
+            self._has_ages = True
+        self._parent = np.frombuffer(parent_b, dtype=np.int32).copy()
+        self._size = np.frombuffer(size_b, dtype=np.int32).copy()
+        self._csex = np.frombuffer(csex_b, dtype=np.int8).copy()
+        self._row = np.frombuffer(row_b, dtype=np.int32).copy()
+        self._up = np.frombuffer(up_b, dtype=np.int32).copy()
+        if pin_b is None:
+            self._pin = np.zeros(L.N, dtype=np.uint8)
+        else:
+            self._pin = np.frombuffer(pin_b, dtype=np.uint8).copy()
+        self._q = None
+        self._H = None
+        self._ty = None
+        self._canon = self if is_canon else None
 
     # -- basics ------------------------------------------------------------------------------
 
@@ -2099,8 +2154,31 @@ class Partition:
             raise MemoryError('ped_mirror_groups failed')
         return buf['cg'][:nc].copy(), buf['pg'][:nc].copy(), int(buf['out_ng'].value)
 
-    def _mirror_and_canon_c(self):
-        """(canonical_key_bytes, masks_list, parent_group_int64) in minimal C calls/allocs."""
+    def _multiplicity_from_cg_c(self, cg_ptr, ng):
+        """Component-factored multiplicity from precomputed child_grp pointer & ng
+        (returns None on uint64 overflow so caller falls back to arbitrary-precision Python)."""
+        if ng <= 0:
+            return 1
+        if ng == 1:
+            return 2
+        lib = _slots_lib()
+        q = self.quotient()
+        nc = q.n_classes
+        buf = _scratch(nc, self.n)
+        rc = lib.ped_multiplicity(
+            self.n, self.S, nc,
+            q.mother.ctypes.data, q.father.ctypes.data, q.node_of_row.ctypes.data,
+            cg_ptr, int(ng), MAX_EXACT_GROUPS,
+            ctypes.byref(buf['out_mult']), ctypes.byref(buf['out_ov']),
+        )
+        if rc != 0:
+            raise MemoryError('ped_multiplicity failed')
+        if buf['out_ov'].value:
+            return None
+        return int(buf['out_mult'].value)
+
+    def _mirror_and_canon_c(self, want_mult=False):
+        """(canonical_key_bytes, masks_list, parent_group_int64[, mult]) in minimal C calls/allocs."""
         lib = _slots_lib()
         q = self.quotient()
         nc = q.n_classes
@@ -2119,7 +2197,8 @@ class Partition:
         ng = int(buf['out_ng'].value)
         pg = buf['pg'][:nc].astype(np.int64)
         if ng == 0:
-            return q.cls.astype('>i4').tobytes(), [], pg
+            ckey = q.cls.astype('>i4').tobytes()
+            return (ckey, [], pg, 1) if want_mult else (ckey, [], pg)
         rc2 = lib.ped_canonical_flip(
             self.n, self.S, nc,
             q.mother.ctypes.data, q.father.ctypes.data, q.node_of_row.ctypes.data,
@@ -2129,9 +2208,25 @@ class Partition:
         )
         if rc2 != 0:
             raise MemoryError('ped_canonical_flip failed')
+        mult = None
+        if want_mult:
+            if ng == 1:
+                mult = 2
+            else:
+                rc3 = lib.ped_multiplicity(
+                    self.n, self.S, nc,
+                    q.mother.ctypes.data, q.father.ctypes.data, q.node_of_row.ctypes.data,
+                    buf['cg_p'], ng, MAX_EXACT_GROUPS,
+                    ctypes.byref(buf['out_mult']), ctypes.byref(buf['out_ov']),
+                )
+                if rc3 != 0:
+                    raise MemoryError('ped_multiplicity failed')
+                if not buf['out_ov'].value:
+                    mult = int(buf['out_mult'].value)
         cg = buf['cg'][:nc]
         cand = [cg == g for g in range(ng)]
-        return buf['rgs'][:N].tobytes(), cand, pg
+        ckey = buf['rgs'][:N].tobytes()
+        return (ckey, cand, pg, mult) if want_mult else (ckey, cand, pg)
 
     def mirror_groups(self):
         """Flip masks (bool per class: swap its parents) of the unoriented groups whose swap
@@ -2167,10 +2262,8 @@ class Partition:
             keys.add(_rgs_key(self._image(flip)))
         return keys
 
-    def multiplicity(self):
-        """Number of distinct mirror images of this hypothesis (1 when every group is oriented
-        or symmetric); factored by quotient connected components (exact per component up to
-        MAX_EXACT_GROUPS groups, 2**k_r for larger components)."""
+    def _multiplicity_py(self):
+        """Pure-Python reference for component-factored multiplicity."""
         masks = self.mirror_groups()
         if not masks:
             return 1
@@ -2202,6 +2295,30 @@ class Partition:
             else:
                 mult *= 2 ** k_r
         return mult
+
+    def multiplicity(self):
+        """Number of distinct mirror images of this hypothesis (1 when every group is oriented
+        or symmetric); factored by quotient connected components (exact per component up to
+        MAX_EXACT_GROUPS groups, 2**k_r for larger components)."""
+        lib = _slots_lib()
+        if lib is not None:
+            q = self.quotient()
+            nc = q.n_classes
+            buf = _scratch(nc, self.n)
+            qpin = q.pinned.view(np.uint8)
+            rc = lib.ped_mirror_groups(
+                self.n, self.S, nc,
+                q.cls.ctypes.data, q.mother.ctypes.data, q.father.ctypes.data,
+                q.row.ctypes.data, qpin.ctypes.data, self.sex.ctypes.data,
+                q.node_of_row.ctypes.data,
+                buf['cg_p'], buf['pg_p'], ctypes.byref(buf['out_ng']),
+            )
+            if rc != 0:
+                raise MemoryError('ped_mirror_groups failed')
+            m = self._multiplicity_from_cg_c(buf['cg_p'], int(buf['out_ng'].value))
+            if m is not None:
+                return m
+        return self._multiplicity_py()
 
     def _canonical_flip(self):
         return self._component_canonical_flip()

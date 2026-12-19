@@ -562,6 +562,100 @@ def _check_pedigrees(t):
         raise SchemaError("pedigrees: a sampled person's id begins with %r" % LATENT_PREFIX)
 
 
+def _has_duplicate_keys(cols):
+    """Exact duplicate-key check across 1-D key columns `cols` (non-empty, n_rows > 1)."""
+    n_rows = len(cols[0])
+    if len(cols) == 1:
+        c0 = cols[0]
+        if bool((c0[1:] > c0[:-1]).all()):
+            return False
+        order = np.argsort(c0)
+        sc = c0[order]
+        return bool((sc[1:] == sc[:-1]).any())
+    gt = np.zeros(n_rows - 1, dtype=np.bool_)
+    eq = np.ones(n_rows - 1, dtype=np.bool_)
+    for c in cols:
+        gt |= eq & (c[1:] > c[:-1])
+        eq &= (c[1:] == c[:-1])
+        if not eq.any():
+            break
+    if bool(gt.all()):
+        return False
+    # Grouped-prefix fast path (e.g. 'pairs' grouped by (id1, id2)): avoids 4-column
+    # string lexsort across all rows when each (c0, c1) appears in a single contiguous run.
+    if len(cols) >= 3 and n_rows >= 64:
+        c0, c1 = cols[0], cols[1]
+        diff_pref = (c0[1:] != c0[:-1]) | (c1[1:] != c1[:-1])
+        n_runs = int(diff_pref.sum()) + 1
+        if n_runs < n_rows:
+            cuts = np.empty(n_runs, dtype=np.int64)
+            cuts[0] = 0
+            cuts[1:] = np.flatnonzero(diff_pref) + 1
+            r0, r1 = c0[cuts], c1[cuts]
+            if n_runs == 1 or bool(((r0[1:] > r0[:-1])
+                                    | ((r0[1:] == r0[:-1]) & (r1[1:] > r1[:-1]))).all()):
+                runs_distinct = True
+            else:
+                ro = np.lexsort((r1, r0))
+                sr0, sr1 = r0[ro], r1[ro]
+                runs_distinct = not bool(((sr0[1:] == sr0[:-1]) & (sr1[1:] == sr1[:-1])).any())
+            if runs_distinct:
+                tail = cols[2:]
+                run_lens = np.diff(np.append(cuts, n_rows))
+                c2 = cuts[run_lens == 2]
+                if c2.size:
+                    dup2 = np.ones(c2.size, dtype=np.bool_)
+                    for tc in tail:
+                        dup2 &= (tc[c2] == tc[c2 + 1])
+                        if not dup2.any():
+                            break
+                    if dup2.any():
+                        return True
+                c3_mask = run_lens >= 3
+                if c3_mask.any():
+                    c3_starts = cuts[c3_mask]
+                    c3_lens = run_lens[c3_mask]
+                    tot3 = int(c3_lens.sum())
+                    rid3 = np.repeat(np.arange(c3_starts.size, dtype=np.int64), c3_lens)
+                    cum = np.empty(c3_starts.size, dtype=np.int64)
+                    cum[0] = 0
+                    if c3_starts.size > 1:
+                        np.cumsum(c3_lens[:-1], out=cum[1:])
+                    idx3 = (np.repeat(c3_starts, c3_lens)
+                            + (np.arange(tot3, dtype=np.int64) - np.repeat(cum, c3_lens)))
+                    tail_codes = []
+                    for tc in tail:
+                        sub = tc[idx3]
+                        if bool((sub == sub[0]).all()):
+                            continue
+                        if sub.dtype.kind in ('U', 'S', 'O'):
+                            _, inv = np.unique(sub, return_inverse=True)
+                            tail_codes.append(inv.ravel())
+                        else:
+                            tail_codes.append(sub)
+                    if not tail_codes:
+                        return True
+                    keys3 = [rid3] + tail_codes
+                    o3 = np.lexsort(tuple(reversed(keys3)))
+                    dup3 = np.ones(tot3 - 1, dtype=np.bool_)
+                    for kc in keys3:
+                        sk = kc[o3]
+                        dup3 &= (sk[1:] == sk[:-1])
+                        if not dup3.any():
+                            break
+                    if dup3.any():
+                        return True
+                return False
+    order = np.lexsort(tuple(reversed(cols)))
+    dup = np.ones(n_rows - 1, dtype=np.bool_)
+    for c in cols:
+        sc = c[order]
+        dup &= (sc[1:] == sc[:-1])
+        if not dup.any():
+            break
+    return bool(dup.any())
+
+
 def validate_table(name, table, *, extra='keep', strict_ids=False):
     """Check `table` (a dict of 1-D arrays) against the spec `name`; return a normalized copy.
 
@@ -595,28 +689,8 @@ def validate_table(name, table, *, extra='keep', strict_ids=False):
         n_rows = len(out[spec.key[0]])
         if n_rows > 1:
             cols = [out[k] for k in spec.key]
-            if len(cols) == 1:
-                c0 = cols[0]
-                strictly_sorted = bool((c0[1:] > c0[:-1]).all())
-            else:
-                gt = np.zeros(n_rows - 1, dtype=np.bool_)
-                eq = np.ones(n_rows - 1, dtype=np.bool_)
-                for c in cols:
-                    gt |= eq & (c[1:] > c[:-1])
-                    eq &= (c[1:] == c[:-1])
-                    if not eq.any():
-                        break
-                strictly_sorted = bool(gt.all())
-            if not strictly_sorted:
-                order = np.argsort(cols[0]) if len(cols) == 1 else np.lexsort(tuple(reversed(cols)))
-                dup = np.ones(n_rows - 1, dtype=np.bool_)
-                for c in cols:
-                    sc = c[order]
-                    dup &= (sc[1:] == sc[:-1])
-                    if not dup.any():
-                        break
-                if dup.any():
-                    raise SchemaError('%s: duplicate rows for key %s' % (name, spec.key))
+            if _has_duplicate_keys(cols):
+                raise SchemaError('%s: duplicate rows for key %s' % (name, spec.key))
     return out
 
 

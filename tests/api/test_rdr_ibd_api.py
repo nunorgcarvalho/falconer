@@ -667,7 +667,7 @@ def test_constrained_vp(sim):
     r = rdr_ibd.constrained_vp(cls, con)
     assert r.combine == 'ols'                            # OLS by default ([M52-design])
     assert np.isnan(r.overid_stat) and r.overid_df == 0  # no class coefficients to test
-    r = rdr_ibd.constrained_vp(cls, con, combine='gls')
+    r = rdr_ibd.constrained_vp(cls, con, combine='gls_own')
     assert r.v[2] == pytest.approx(v[2], abs=1e-12) and np.allclose(r.spare, 0, atol=1e-12)
     assert r.check_stat == pytest.approx(0, abs=1e-10) and r.check_df == 2
     assert r.v_se[0] == pytest.approx(0.02) and r.v_se[1] == pytest.approx(0.03)
@@ -677,7 +677,7 @@ def test_constrained_vp(sim):
     # strongly correlated delete-one values with SEs of another scale: the covariance stays PSD
     lv2 = np.column_stack([lv[:, 0], 2 * v[0] - lv[:, 0] + 1e-4 * rng.normal(size=B)])
     con2 = SimpleNamespace(v_o=v[0], v_op=v[1], v_o_se=0.3, v_op_se=0.7, loo_v_o=lv2[:, 0], loo_v_op=lv2[:, 1])
-    r2 = rdr_ibd.constrained_vp(cls, con2, combine='gls')
+    r2 = rdr_ibd.constrained_vp(cls, con2, combine='gls_own')
     assert np.linalg.eigvalsh(r2.v_cov).min() > -1e-12
     assert r2.v_cov[0, 1] == pytest.approx(-0.3 * 0.7, rel=1e-3)
     # a simulated draw: the class fit (true classes) and the contrast on the same blocks
@@ -692,7 +692,7 @@ def test_constrained_vp(sim):
     # the overidentification statistic on the four class coefficients: 3 spare equations
     assert rr.overid_df == 3 and 0 <= rr.overid_p <= 1 and rr.overid_resid.shape == (4,)
     assert abs(rr.overid_v_p - sim['v'][2]) < 4 * rr.overid_v_p_se
-    rg = rdr_ibd.constrained_vp(rc, rt, combine='gls')
+    rg = rdr_ibd.constrained_vp(rc, rt, combine='gls_own')
     assert rg.overid_stat == pytest.approx(rr.overid_stat, rel=1e-12)   # the same whatever combine
 
 
@@ -726,7 +726,7 @@ def test_constrained_vp_overid():
     assert r.overid_v_p == pytest.approx(v[2], abs=1e-12) and r.v[2] == pytest.approx(v[2], abs=1e-12)
     # a fixed misfit: b = L theta - Delta
     Delta = np.array([0.0087, 0.0091, 0.0093, -0.0040])
-    for cb in ('ols', 'gls', None):
+    for cb in ('ols', 'gls_own', None):
         rc = classes(L @ th - Delta)
         rm = rdr_ibd.constrained_vp(rc, con, cross=False, **({} if cb is None else dict(combine=cb)))
         Om = rm.overid_cov
@@ -741,6 +741,23 @@ def test_constrained_vp_overid():
         if (cb or 'ols') == 'ols':
             g = rdr_ibd.V_TO_THETA[:, 2]
             assert rm.v[2] - v[2] == pytest.approx(-(g @ H @ Delta) / (g @ g), rel=1e-8)
+    # phenotype-independent weights: GLS needs weight_cov; v_p moves by -a' H Delta with
+    # a = W g / g' W g, W its inverse; a given overid_cov is used and the own one is kept
+    rc = classes(L @ th - Delta)
+    with pytest.raises(ValueError, match='weight_cov'):
+        rdr_ibd.constrained_vp(rc, con, combine='gls')
+    r0 = rdr_ibd.constrained_vp(rc, con, cross=False)
+    Wc = r0.theta_resid_cov * 1.3 + 1e-6 * np.eye(3)
+    Oc = r0.overid_cov_own * 0.5
+    rw = rdr_ibd.constrained_vp(rc, con, cross=False, combine='gls', weight_cov=Wc, overid_cov=Oc)
+    g = rdr_ibd.V_TO_THETA[:, 2]
+    a = np.linalg.solve(Wc, g) / (g @ np.linalg.solve(Wc, g))
+    assert rw.v[2] - v[2] == pytest.approx(-(a @ H @ Delta), rel=1e-8)
+    assert rw.overid_omega == 'given' and np.allclose(rw.overid_cov, Oc)
+    assert np.allclose(rw.overid_cov_own, r0.overid_cov_own)
+    assert rw.overid_stat == pytest.approx(2 * r0.overid_stat, rel=1e-8)     # Omega halved
+    wc, oc = rdr_ibd.constrained_weights([r0, rw])
+    assert np.allclose(wc, r0.theta_resid_cov) and np.allclose(oc, r0.overid_cov_own)
 
 
 def _masked_fill_of(sim, g=None, seed=0):

@@ -74,7 +74,7 @@ def _twas_toy(d, W, models, cv_rsq, ze_gwas, G=None, n=300, seed=5, nmiss=0):
         V1=np.ones(p, dtype=np.int32), V2=np.array(snp, dtype=object), V3=np.zeros(p),
         V4=np.asarray(bim.BP, dtype=np.int32), V5=np.array(['A'] * p, dtype=object),
         V6=np.array(['G'] * p, dtype=object)))
-    obj['cv.performance'] = rdata.matrix(np.array([cv_rsq, [1e-10] * len(models)], float),
+    obj['cv.performance'] = rdata.matrix(np.array([cv_rsq, [1e-10 if r == max(cv_rsq) else 0.5 for r in cv_rsq]], float),
                                          ['rsq', 'pval'], list(models))
     obj['hsq'] = np.array([0.2, 0.01])
     obj['hsq.pv'] = np.array([1e-10])
@@ -120,3 +120,17 @@ def test_twas_coloc_uses_full_eqtl_z_when_top1_wins(tmp_path):
     zeroed = gcoloc.abf(ez0 / np.sqrt(n_e), np.full(p, 1 / n_e), zg / np.sqrt(N), np.full(p, 1 / N))[1]
     assert abs(want[4] - zeroed[4]) > 0.05     # the toy separates the two
     assert abs(tb['COLOC.PP4'][0] - round(float(want[4]), 3)) < 1e-9
+
+
+# --- #16 TWAS with a SNP monomorphic in the LD reference --------------------------------------
+def test_twas_monomorphic_reference_snp_gives_finite_z(tmp_path):
+    p, n = 20, 300
+    rng = np.random.default_rng(16)
+    G = rng.binomial(2, 0.3, size=(p, n)).astype(float)
+    G[7] = 0.0                                  # monomorphic in the reference panel
+    w = rng.normal(size=p)
+    W = np.column_stack([w, w])
+    zg = rng.normal(size=p)
+    tb = _twas_run(_twas_toy(str(tmp_path), W, ['top1', 'lasso'], [0.01, 0.3], zg, G=G))
+    assert tb.MODEL[0] == 'lasso'
+    assert np.isfinite(tb['TWAS.Z'][0])         # was NaN: 0 x NaN in the predictor

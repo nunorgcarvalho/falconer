@@ -557,7 +557,7 @@ def align_data(gw, ref, wt, chrom, start, stop, grows, min_r2pred=0.7, max_imput
         keepm = (nmiss <= max_impute * np.maximum(nw, 1)) & (nw - nmiss > 0)
         sel, zz, wmat = sel[~miss], zz[~miss], wmat[~miss]
         p = len(sel)
-    X = pt['bed'].standardized(rr[sel])            # p x n
+    X = pt['bed'].standardized(rr[sel], zero_mono=True)            # p x n
     n = ref.n
     cand = [c for c, kq in zip(cand, keepm) if kq]
     wmat = np.where(np.isnan(wmat[:, keepm]), 0.0, wmat[:, keepm])

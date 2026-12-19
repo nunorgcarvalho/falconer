@@ -311,7 +311,7 @@ def assoc_chr(panel, sel, ref, traits, opt, log, wdir_prefix):
             X = xw = None
             r2w = None
             if p > 0 and not fail0:
-                X = bed.standardized(idx)                 # p x n, rows = SNPs
+                X = bed.standardized(idx, zero_mono=True)                 # p x n, rows = SNPs
                 xw = Wm[:, mod_best] @ X
                 r2w = float(xw @ xw) / (n - 1)
             Zg = Zmat[idx][:, tgroup]                     # p x |group|

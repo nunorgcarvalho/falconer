@@ -584,3 +584,19 @@ def test_focus_select_model_top1_fallback():
     assert pval == pytest.approx(1e-6)                           # was the last column's p
     assert list(keep) == [False, True, False, False]             # lead SNP only
     assert w[1] == -3.0
+
+
+# --- #36 TWAS BLUP weights with monomorphic SNPs in the window --------------------------------
+def test_twas_blup_weights_ignore_monomorphic_rows():
+    twas = os.path.join(ROOT, 'twas')
+    if twas not in sys.path:
+        sys.path.insert(0, twas)
+    from fasttwas import unified as U
+    rng = np.random.default_rng(36)
+    X = rng.normal(size=(40, 100))
+    y = X[3] * 0.5 + rng.normal(size=100)
+    Xm = np.vstack([X, np.zeros((20, 100))])                    # 20 monomorphic SNPs
+    rm = (0.3, 0.0)
+    b = U.blup(X, U.TrainSet(U._LazyK(X, 40), None), y, rm)
+    bm = U.blup(Xm, U.TrainSet(U._LazyK(Xm, 40), None), y, rm)
+    assert np.allclose(bm[:40], b) and np.allclose(bm[40:], 0)   # was scaled by 40 / 60

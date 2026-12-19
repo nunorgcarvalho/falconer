@@ -1051,13 +1051,19 @@ class Model(object):
                         samples[p] += _coldot(PZ[sk], a_g)
                     if self.control_variates and wmode:
                         ctrl0[p] = _coldot(WZ, a_k)
-                        ctrl1[p] = _coldot(AZ, a_k)
+                        # the second control needs the weighted Gram tr(G_a W G_b), which a
+                        # BedGRM does not provide (gram() is None): the genetic traces then
+                        # keep only the first (ctrl1 stays zero, so the regression drops it)
+                        if i >= K or self._Sw is not None:
+                            ctrl1[p] = _coldot(AZ, a_k)
                         if i < K and off:
                             mu0[p] = 0.0
-                            mu1[p] = theta[:K] @ (self._Sw[:, i] - (self.dG * wv) @ self.dG[i])
+                            if self._Sw is not None:
+                                mu1[p] = theta[:K] @ (self._Sw[:, i] - (self.dG * wv) @ self.dG[i])
                         elif i < K:
                             mu0[p] = wv @ self.dG[i]
-                            mu1[p] = theta[:K] @ self._Sw[:, i]
+                            if self._Sw is not None:
+                                mu1[p] = theta[:K] @ self._Sw[:, i]
                         else:
                             mu0[p] = n
                             mu1[p] = theta[:K] @ self.dG.sum(axis=1)

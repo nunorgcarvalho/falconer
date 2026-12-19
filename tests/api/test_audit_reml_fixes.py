@@ -104,6 +104,20 @@ def test_mc_covariance_rank_one_after_dof_rescaling():
     assert np.all(np.isfinite(res.mc_rel)) and np.all(res.mc_rel > 0)
 
 
+def test_weighted_bedgrm_control_variates():
+    rml = import_tool('fastgreml', 'reml')
+    rng = np.random.default_rng(0)
+    n, m = 200, 400
+    G = rng.binomial(2, rng.uniform(0.1, 0.5, m), (n, m)).astype(float)
+    bg = greml.BedGRM(geno.Bed.from_dosage(G), precision='float64', n_threads=1)
+    y = rng.standard_normal(n)
+    Q = np.ones((n, 1)) / np.sqrt(n)
+    mod = rml.Model(bg, y[:, None], Q, n_probes=20, seed=0, control_variates=True, log=lambda *a: None)
+    mod.set_data(y, rng.uniform(0.5, 2.0, n))
+    ev = mod.evaluate(np.array([0.3, 1.0]))
+    assert np.all(np.isfinite(ev['grad'])) and np.all(np.isfinite(ev['grad_mc_cov']))
+
+
 if __name__ == '__main__':
     for name, f in list(globals().items()):
         if name.startswith('test_'):

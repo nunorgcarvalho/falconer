@@ -483,9 +483,8 @@ def grid_regions(u, v, *, n_u=10, n_v=10):
 
 def region_blocks(regions, *, groups=None, n_blocks=None, method='balanced'):
     """Jackknife blocks from region labels (for example birth regions), for
-    `fit_pairs(..., blocks=region_blocks(region))` (n_blocks is ignored for given blocks: B is the
-    number of distinct labels).  For blocks= of sibreg / relreg fits, pass n_blocks=None there:
-    those pad given blocks up to n_blocks (default 100) with empty blocks.
+    `fit_pairs(..., blocks=region_blocks(region))` (or blocks= of sibreg / relreg fits).  For given
+    blocks n_blocks is ignored: B is the number of distinct labels.
 
     Why: the default blocks (whole families, hashed) are independent only if phenotypes of
     people in different families are; a spatially structured environment correlates them, and

@@ -364,7 +364,8 @@ def jackknife_change(value, loo, reference, loo_reference):
 
 
 def _resolve_blocks(blocks, n_blocks, units, n):
-    """(block per pair (n,), B, method) from the blocks= and n_blocks= options."""
+    """(block per pair (n,), B, method) from the blocks= and n_blocks= options.  Given integer blocks:
+    B is their number of distinct labels (relabeled 0..B-1) and n_blocks is ignored."""
     if isinstance(blocks, str):
         B = 100 if n_blocks is None else int(n_blocks)
         if B < 2:
@@ -380,10 +381,10 @@ def _resolve_blocks(blocks, n_blocks, units, n):
         raise ValueError('blocks must be "hash", "contiguous" or an integer array with one block per pair (%d)' % n)
     if n and block.min() < 0:
         raise ValueError('block numbers must be non-negative')
-    top = int(block.max()) + 1 if n else 0
-    B = top if n_blocks is None else int(n_blocks)
-    if B < top:
-        raise ValueError('n_blocks (%d) must exceed the largest block number (%d)' % (B, top - 1))
+    # B = number of distinct given labels (relabeled 0..B-1); n_blocks is ignored, because empty
+    # blocks (label gaps, n_blocks above the labels) would inflate the jackknife.
+    uniq, block = np.unique(block, return_inverse=True)
+    B = len(uniq)
     if B < 2:
         raise ValueError('the jackknife needs at least two blocks')
     return block.astype(np.int64), B, 'given'

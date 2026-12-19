@@ -172,8 +172,20 @@ Caveats
   treat loci as unlinked (kappa about 0).
 * The jackknife of a pair statistic tends to overstate the SE where pair-level noise
   dominates; the Gaussian sandwich does not (see falconer.he_pairs) when the covariance model
-  is right.  The contrast fit models only the contrast, so its sandwich is not calibrated
-  (it understates the SE); fit_contrast uses the jackknife by default.
+  is right.  In the validation without population structure the contrast's sandwich SE was
+  calibrated (SD/SE 0.95 to 1.02 for the contrast, 1.01 to 1.03 for v_op) and the joint
+  jackknife 25 to 30% too large (before the pair-robust correction of he_pairs' jackknife).
+* **Population structure: neither SE is calibrated.**  An environment shared by a deme (or a
+  region) correlates the pair products of people in different families and blocks, which the
+  pair sandwich does not model and a jackknife over family blocks does not see.  With an
+  environment-by-deme variance of 0.1 (4 demes) the contrast's sandwich SE was about 30% too
+  small (SD/SE 0.68 to 0.72 over the three samples) and the joint jackknife (before the
+  pair-robust correction) about 10% too large (1.10).  The other fits move the same way in
+  the same runs (SD/SE for v_p: fit_classes' jackknife 1.26 to 0.87, the filled-matrix fit
+  0.87 to 0.53), and under a geographic environment the sandwich can be several times too
+  small (falconer.he_pairs; a delete-region jackknife closed only part of the gap there).  The
+  defaults are unchanged (fit_contrast: se='jackknife'; fit_classes: 'sandwich'); with
+  structure in the sample, read either SE as a lower bound and calibrate by simulation.
 """
 import time
 from dataclasses import dataclass, field

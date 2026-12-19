@@ -228,6 +228,13 @@ Caveats
   v_op from the contrast (+0.005 (0.021) with kappa_ibs); its v_p was -0.071 (0.021) with GLS
   weights and -0.016 (0.023) with combine='ols'.  With an environment shared by a deme every
   class-fit version is far off (Population structure, below).
+  The class fit keeps the calibrated fill at its 5 cM hold-out blocks, and its v_op of about
+  -0.06 is a known bias of that fill: read v_op from `fit_contrast`, not from fit_classes.  The
+  block length is not a tuning knob (tau2 falls steadily with longer blocks, with no plateau,
+  and the D_UU own loading stays about 0.11 too low at every length).  A coverage-masked fill
+  (hiding the coverage of covered sides to learn the hidden parts) was tried and dropped:
+  coverage is not missing at random, and sides with genotyped relatives carry far more hidden
+  IBD than truly uncovered ones.
 * **Population structure: neither SE is calibrated.**  An environment shared by a deme (or a
   region) correlates the pair products of people in different families and blocks, which the
   pair sandwich does not model and a jackknife over family blocks does not see.  With an

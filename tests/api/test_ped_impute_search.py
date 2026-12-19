@@ -133,6 +133,7 @@ def test_symmetric_structures_count_distinct_mirror_images():
             assert abs(h.ages - np.log(h.partition.multiplicity())) < 1e-12
 
 
+
 # ---- the fixed small cases of design section 9 -----------------------------------------------
 
 def test_trio_orients_parent_offspring_without_ages():
@@ -329,8 +330,12 @@ def enumerate_block(L2, res, b, *, rows=None, eps_cand=Se.DEFAULT_EPS_CAND,
         rel_raw = {k: c for k, c in rel_raw.items() if c != Se._UN}
         ages = {comp: M.age_component(q, comp, group)
                 for comp in Se._components(rel_raw, range(M.n))}
+        # a hypothesis is weighed by its distinct mirror images: the age term sums over the
+        # 2^k flips of the k groups, so divide by 2^k / multiplicity
+        log_stab = len(masks) * math.log(2.0) - math.log(P.multiplicity())
         st = Se._State(P=P, depth=len(M.unc), rel=rel_raw, E=E, G=G, ages=ages,
-                       n_groups=len(masks), decided=(), key=key, n_gen=ngen)
+                       n_groups=len(masks), decided=(), key=key, n_gen=ngen,
+                       log_stab=log_stab)
         st.score = st.E + st.G + st.A
         completes.append(st)
     stats = {'n_people': M.n, 'n_uncertain': len(M.unc), 'combinations': total,

@@ -302,3 +302,14 @@ def test_coloc_bf_bf_no_pair_ph0_is_zero():
         assert r['results'] is None                          # the no-pair fallback
         ph0 = r['summary']['PP.H0.abf'].values
         assert (ph0 == 0.0).all(), ph0                       # was 1 - sum(pp): +-4e-16
+
+
+# --- #27 gwas.assoc: a SNP that explains the phenotype exactly ---------------------------------
+def test_gwas_assoc_perfect_fit_se_not_nan():
+    from falconer import gwas as G
+    rng = np.random.default_rng(0)
+    for _ in range(40):
+        g = rng.binomial(2, 0.3, size=(300, 10)).astype(float)
+        r = G.assoc(g, 1.7 * g[:, 0] + 0.2)
+        se = np.asarray(r.se).ravel()[0]
+        assert np.isfinite(se) and se < 1e-6, se             # was NaN in about half the panels

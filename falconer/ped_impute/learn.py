@@ -272,18 +272,33 @@ def _age_pairs(pd, codes, gamma, thr=0.99):
     return out
 
 
-def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
+def _sel_equal(a, b):
+    """True when two `_age_pairs` selections hold the exact same (rows, code, flip) entries."""
+    if len(a) != len(b):
+        return False
+    return all(c1 == c2 and f1 == f2 and np.array_equal(r1, r2)
+               for (r1, c1, f1), (r2, c2, f2) in zip(a, b))
+
+
+def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0, cache=None):
     sel = _age_pairs(pd, codes, gamma)
     n_po = sum(r.size for r, c, _ in sel if c != 'u1v1a2')
     n_fs = sum(r.size for r, c, _ in sel if c == 'u1v1a2')
     if n_po + n_fs == 0:
         return sp, 0, 0
-    d0 = A.AgeParams.default(min_parent_age=sp.ages.min_parent_age,
-                             rounding_var=sp.ages.rounding_var)
     names = ('mean_mother', 'mean_father', 'sd_interval', 'sd_spacing')
     free = [k for k in names if 'ages.' + k not in fixed]
     if not free:
         return sp, n_po, n_fs
+    meta_key = (tuple(sorted(fixed)), float(age_pseudo), sp.family, sp.recruitment,
+                tuple((k, getattr(sp.ages, k)) for k in sp.ages.to_dict() if k not in free))
+    if cache is not None and cache.get('meta') == meta_key and _sel_equal(cache.get('sel', ()), sel):
+        sp.ages = cache['ages']
+        sp.ages_se = dict(cache['ages_se'])
+        sp.provenance.update(cache['prov'])
+        return sp, cache['n_po'], cache['n_fs']
+    d0 = A.AgeParams.default(min_parent_age=sp.ages.min_parent_age,
+                             rounding_var=sp.ages.rounding_var)
     # prior: normal at the defaults, SD 3 years for the means and 0.3 for the log SDs at
     # age_pseudo = 10; its precision scales with age_pseudo
     x0 = np.array([sp.ages.mean_mother, sp.ages.mean_father, math.log(sp.ages.sd_interval),
@@ -292,6 +307,7 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
                          math.log(d0.sd_spacing)])
     prior_sd = np.array([3.0, 3.0, 0.3, 0.3])
     free_mask = np.array([k in free for k in names])
+    free_idx = np.flatnonzero(free_mask)
 
     def unpack(x):
         full = np.where(free_mask, x, x0)
@@ -299,17 +315,25 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
                        sd_interval=math.exp(full[2]), sd_spacing=math.exp(full[3]))
 
     part = sp.recruitment
+    # Pre-slice pair arrays once outside the optimizer loop; when only sd_spacing is free,
+    # PO ('u0v1a1') rows do not depend on sd_spacing and contribute only a constant offset.
+    only_spacing = (free == ['sd_spacing'])
+    sliced = []
+    for rows, c, flip in sel:
+        if only_spacing and c != 'u1v1a2':
+            continue
+        b1, b2, s1, s2 = pd.b1[rows], pd.b2[rows], pd.sex1[rows], pd.sex2[rows]
+        vj = pd.v1[rows] if flip else pd.v2[rows]      # the visit of the conditioned j
+        if flip:
+            b1, b2, s1, s2 = b2, b1, s2, s1
+        sliced.append((c, b1, b2, s1, s2, pd.extra_var[rows], vj))
 
     def nll(x):
         ap = unpack(x)
         ag = A.Ages(ap, sp.family)
         tot = 0.0
-        for rows, c, flip in sel:
-            b1, b2, s1, s2 = pd.b1[rows], pd.b2[rows], pd.sex1[rows], pd.sex2[rows]
-            vj = pd.v1[rows] if flip else pd.v2[rows]      # the visit of the conditioned j
-            if flip:
-                b1, b2, s1, s2 = b2, b1, s2, s1
-            v = ag.log_density_window(c, b1, b2, s1, s2, pd.extra_var[rows], pd.window,
+        for c, b1, b2, s1, s2, ev, vj in sliced:
+            v = ag.log_density_window(c, b1, b2, s1, s2, ev, pd.window,
                                       visit=vj, participation=part)
             v = np.where(np.isfinite(v), v, -50.0)
             tot += v.sum()
@@ -317,10 +341,38 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
         pen = 0.5 * (z[free_mask] ** 2).sum() * age_pseudo / 10.0
         return -tot + pen
 
-    res = optimize.minimize(nll, x0, method='Nelder-Mead',
-                            options={'xatol': 1e-4, 'fatol': 1e-4, 'maxiter': 2000})
-    sp.ages = unpack(res.x)
-    sp.ages_se = _age_se(nll, res.x, free_mask, names)
+    if free_idx.size == 1:
+        idx0 = int(free_idx[0])
+        nm0 = names[idx0]
+        if nm0.startswith('sd_'):
+            bounds = (min(math.log(0.05), float(x0[idx0]) - 2.0),
+                      max(math.log(50.0), float(x0[idx0]) + 2.0))
+        else:
+            bounds = (min(5.0, float(x0[idx0]) - 15.0),
+                      max(80.0, float(x0[idx0]) + 15.0))
+
+        def nll_1d(val):
+            full = x0.copy()
+            full[idx0] = val
+            return nll(full)
+
+        res = optimize.minimize_scalar(nll_1d, bounds=bounds, method='bounded',
+                                       options={'xatol': 1e-6})
+        x_opt = x0.copy()
+        x_opt[idx0] = float(res.x)
+    else:
+        def nll_sub(x_sub):
+            full = x0.copy()
+            full[free_idx] = x_sub
+            return nll(full)
+
+        res = optimize.minimize(nll_sub, x0[free_idx], method='Nelder-Mead',
+                                options={'xatol': 1e-4, 'fatol': 1e-4, 'maxiter': 2000})
+        x_opt = x0.copy()
+        x_opt[free_idx] = res.x
+    sp.ages = unpack(x_opt)
+    sp.ages_se = _age_se(nll, x_opt, free_mask, names)
+    prov = {}
     for k in free:
         if k in ('mean_mother', 'mean_father'):
             n = n_po
@@ -328,7 +380,16 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0):
             n = n_fs
         else:
             n = n_po
-        sp.provenance['ages.' + k] = 'learned (%d)' % n
+        prov['ages.' + k] = 'learned (%d)' % n
+    sp.provenance.update(prov)
+    if cache is not None:
+        cache['meta'] = meta_key
+        cache['sel'] = sel
+        cache['ages'] = sp.ages
+        cache['ages_se'] = dict(sp.ages_se)
+        cache['prov'] = prov
+        cache['n_po'] = n_po
+        cache['n_fs'] = n_fs
     return sp, n_po, n_fs
 
 
@@ -507,6 +568,7 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
     lpi_nu = dict(sp.nuisance)
     history = []
     prev = -np.inf
+    age_cache = {}
     for it in range(int(n_iter) + 1):
         if sp.nuisance != lpi_nu:
             lpi = _log_listed(pd, codes, lib, sp)
@@ -526,7 +588,8 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
                            'enrich' in learn, c_r=c_r, c_e=c_e)
         if 'ages' in learn and it >= 1:
             old = sp.ages
-            sp, n_po, n_fs = _update_ages(sp, pd, codes, gamma, fixed, age_pseudo)
+            sp, n_po, n_fs = _update_ages(sp, pd, codes, gamma, fixed, age_pseudo,
+                                          cache=age_cache)
             if sp.ages != old:
                 ages = A.Ages(sp.ages, sp.family)
                 class_ages = {} if Lm else None

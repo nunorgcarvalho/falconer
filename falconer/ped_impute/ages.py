@@ -220,11 +220,18 @@ def _interval_mass(l, h, m, sd, sgn, a_min):
     z = 1.0
     if sgn == 1:
         l = np.maximum(l, a_min)
-        z = stats.norm.sf(a_min, m, sd)
+        z = special.ndtr((m - a_min) / sd)
     elif sgn == -1:
         h = np.minimum(h, -a_min)
-        z = stats.norm.cdf(-a_min, m, sd)
-    pm = np.clip(stats.norm.cdf(h, m, sd) - stats.norm.cdf(l, m, sd), 0.0, None)
+        z = special.ndtr((-a_min - m) / sd)
+    zh = (h - m) / sd
+    zl = (l - m) / sd
+    # Use upper-tail symmetry ndtr(-zl) - ndtr(-zh) when both endpoints are positive
+    # to avoid 1 - 1 catastrophic cancellation in the far right tail.
+    pos = (zl > 0.0) & (zh > 0.0)
+    a1 = np.where(pos, -zl, zh)
+    a2 = np.where(pos, -zh, zl)
+    pm = np.clip(special.ndtr(a1) - special.ndtr(a2), 0.0, None)
     return pm / np.maximum(z, 1e-300)
 
 

@@ -81,7 +81,17 @@ pairs are wrong.  Both methods account for it:
   demes sharing genetic and environmental deme means) the deme-level variance of the
   parental and shared-environment components is invisible to any deletion of family blocks,
   and their jackknife SEs are too small (toy, 4 demes, F_ST 0.05: 0.4 to 0.8 of the
-  empirical SD); the sandwich, which models V, stays calibrated there.
+  empirical SD); the sandwich, which models V, stays calibrated there for that kind of
+  structure.
+
+  Warning, spatial structure: neither SE is calibrated when the phenotype carries a spatially
+  structured (geographic) environment.  In Deff runs on ukb_like at 7 generations (cohorts
+  of 5,000 to 20,000), the sandwich SE was calibrated without one (empirical SD / SE 0.89 to
+  1.07) but, with a 50 km geographic environment, 1.4 to 1.8 times too small in the long IBD
+  bands and 5 to 6 times too small in the 2 to 13 cM bands.  A delete-birth-region jackknife
+  (63 regions) brought that down only to about 2 times.  Where such an environment is
+  plausible, treat both SEs as lower bounds.  Otherwise the sandwich remains the
+  recommended SE (se='sandwich' is the default and is unchanged).
 * se='sandwich' (default): the Gaussian sandwich of `falconer.he.fit`: q_a = r'C_a r with
   C = [A_1..A_K, I], cov(q_a, q_b) = 2 tr(C_a W C_b W), W = P V P at the fitted V, and
   cov(estimates) = M^-1 cov(q) M^-T.  The traces come from n_probes Rademacher probes

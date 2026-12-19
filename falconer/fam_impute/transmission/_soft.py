@@ -1301,7 +1301,7 @@ class SoftLumpedRunner(SoftRunner, LumpedRunner):
                 sr.append(np.full(int(m.sum()), i, np.int64))
                 dc.append(p.dc[m])
                 w.append(v[m])
-                lb.append(self._lp[p.de[m]])
+                lb.append(self._lp[C.ev[p.de[m]]])        # p.de indexes the free events
             if not sr:
                 continue
             sr, dc, w = np.concatenate(sr), np.concatenate(dc), np.concatenate(w)

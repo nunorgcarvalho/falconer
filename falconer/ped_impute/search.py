@@ -1423,17 +1423,18 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
     if stopped:
         out_mass.extend(min(s.mass, s.bound) for _, _, s in heap)
         left.extend(s for _, _, s in heap)
+    if seed is not None and seed.key not in {s.key for s in completes}:
+        # the seed set the pruning floor (`best`), so it is kept even when the search stopped
+        # early (beam, max_expand, time_limit) before reaching it again
+        completes.append(seed)
     if not completes:                     # complete the best state left with distant choices
-        if seed is not None:
-            completes.append(seed)
-        else:
-            st = max(left, key=lambda s: s.score) if left else root
-            if isinstance(st, _Pending):
-                st = st.parent
-            while st.depth < U:
-                st = S_.expand(st)[0][0]      # the implied or the distant child
-            completes.append(st)
-            approximate = True
+        st = max(left, key=lambda s: s.score) if left else root
+        if isinstance(st, _Pending):
+            st = st.parent
+        while st.depth < U:
+            st = S_.expand(st)[0][0]          # the implied or the distant child
+        completes.append(st)
+        approximate = True
     stats['complete'] = len(completes)
     stats['image_cut'] = S_.image_cut
     stats['deduplicated'] += S_.n_dup

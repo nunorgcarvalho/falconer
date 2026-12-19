@@ -134,6 +134,22 @@ def test_symmetric_structures_count_distinct_mirror_images():
 
 
 
+def test_early_stop_keeps_the_greedy_seed():
+    """The greedy seed sets the pruning floor; a search stopped early (`max_expand`, `beam`)
+    after completing only worse pedigrees still keeps it, so the best kept pedigree scores at
+    least the seed's."""
+    res, L2, b = case([0, 1, 1, 0, 0], [1945, 1953, 1986, 1994, 1973],
+                      [(0, 2, FS_NOSEG), (0, 3, SECOND), (1, 2, FS_NOSEG), (1, 3, FS_NOSEG),
+                       (2, 4, SECOND)], n_extra=10)
+    M = Se._Model(L2, res, b, Se._block_rows(L2, res).get(b, []))
+    S_ = Se._Search(M)
+    seed = Se._greedy_seed(S_, S_.finish(S_.root()), len(M.unc))
+    br = Se.search_block(L2, res, b, max_expand=7, beam=2)
+    assert br.approximate
+    assert br.hypotheses[0].log_score >= seed.score - 1e-9
+    assert seed.key in {h.partition.canonical_key() for h in br.hypotheses}
+
+
 # ---- the fixed small cases of design section 9 -----------------------------------------------
 
 def test_trio_orients_parent_offspring_without_ages():

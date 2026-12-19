@@ -443,3 +443,20 @@ def test_prscs_gig_degenerate_b_matches_gamma_limit():
             # the b -> 0 limit: Gamma(shape p, rate a / 2)
             g = np.random.default_rng(2).gamma(p, 1.0, n)
             assert stats.ks_2samp(out, g).pvalue > 0.001, (p, bv)
+
+
+# --- #10 PRSCS allele policy: only two different A/C/G/T letters ------------------------------
+def test_sumstats_prscs_policy_rejects_non_acgt():
+    from falconer import sumstats as S
+    P = S.PRSCS
+
+    def al(a1, a2, r1, r2):
+        e = lambda x: P.encode(np.array(x, dtype=object))     # noqa: E731
+        return P.align(e(a1), e(a2), e(r1), e(r2))
+    for case in ((['I'], ['D'], ['DEL'], ['INS']), (['AT'], ['GC'], ['DEL'], ['INS']),
+                 (['g'], ['a'], ['a'], ['g']), ([np.nan], [np.nan], [np.nan], [np.nan]),
+                 (['A'], ['A'], ['A'], ['A'])):
+        keep, _ = al(*case)
+        assert not keep[0], case                               # all were kept
+    keep, flip = al(['A', 'A', 'A'], ['G', 'T', 'G'], ['G', 'A', 'A'], ['A', 'T', 'G'])
+    assert keep.all() and list(flip) == [True, False, False]

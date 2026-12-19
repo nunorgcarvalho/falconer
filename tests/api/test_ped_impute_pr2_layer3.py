@@ -256,3 +256,94 @@ def test_a1_schema_grouped_pairs_uniqueness_edge_cases():
     diff_ori['orientation'][0] = 'm'
     diff_ori['orientation'][2] = 'f'
     S.validate_table('pairs', diff_ori)
+
+
+# ---- L3-6: adaptive_search_delta cap bug fix + per-block bound_mates ------------------------
+
+def test_l3_6_adaptive_search_delta_cap_and_bound_mates():
+    from types import SimpleNamespace
+    from falconer.ped_impute import mates as Mt, multiway as MW
+
+    # 1. Cap bug fix: large bound_mw + bound_mates is capped at DEFAULT_SEARCH_DELTA (never log 1e9)
+    eff_hi, b_hi = MW.adaptive_search_delta(None, delta=Se.DEFAULT_DELTA, bound_mates=25.0)
+    assert b_hi == 0.0
+    assert eff_hi == pytest.approx(MW.DEFAULT_SEARCH_DELTA)
+    assert eff_hi <= MW.DEFAULT_SEARCH_DELTA
+
+    # Small positive bound_mates widens delta by max(2.0, bound_mates), still <= DEFAULT_SEARCH_DELTA
+    eff_sm, _ = MW.adaptive_search_delta(None, delta=Se.DEFAULT_DELTA, bound_mates=1.5)
+    assert eff_sm == pytest.approx(Se.DEFAULT_DELTA + 2.0)
+
+    # Caller with delta > DEFAULT_DELTA still gets up to (DEFAULT_SEARCH_DELTA - DEFAULT_DELTA) margin
+    eff_big_d, _ = MW.adaptive_search_delta(None, delta=20.0, bound_mates=5.0)
+    assert eff_big_d == pytest.approx(25.0)
+    eff_big_cap, _ = MW.adaptive_search_delta(None, delta=20.0, bound_mates=50.0)
+    assert eff_big_cap == pytest.approx(20.0 + (MW.DEFAULT_SEARCH_DELTA - Se.DEFAULT_DELTA))
+
+    # 2. Per-block bound_mates: 2-person block -> 0; opposite-sex listed -> lam; same-sex -> 0;
+    #    unlisted same_home -> pattern_log_lr['same_home']; unlisted apart -> 0
+    ids = np.array(['p0', 'p1', 'p2', 'p3', 'p4', 'p5'], dtype=str)
+    sex = np.array([0, 1, 0, 1, 0, 0], dtype=np.int8)  # 0:F, 1:M, 2:F, 3:M, 4:F, 5:F
+    mates_tab = {
+        'id1': np.array(['p0', 'p4'], dtype=str),
+        'id2': np.array(['p1', 'p5'], dtype=str),
+        'p_mate': np.array([0.95, 0.95], dtype=float),
+    }
+    listable = np.array([True, True, True, True, True, True], dtype=bool)
+    keys = {
+        'mate_home': np.array(['h0', 'h1', 'h2', 'h2', 'h4', 'h5'], dtype=str),
+        'mate_area': np.array(['a0', 'a1', 'a2', 'a2', 'a4', 'a5'], dtype=str),
+        'mate_center': np.array(['c0', 'c1', 'c2', 'c2', 'c4', 'c5'], dtype=str),
+        'mate_date': np.array(['d0', 'd1', 'd2', 'd3', 'd4', 'd5'], dtype=str),
+    }
+    me = Mt.MateEvidence(ids, mates_tab, listable=listable, params=Mt.MateParams(), keys=keys)
+    lam_95 = float(me.params.log_lr(0.95))
+    sh_lr = float(me.params.pattern_log_lr['same_home'])
+
+    fake_L2 = SimpleNamespace(
+        _sex=sex,
+        blocks=[
+            SimpleNamespace(reps=np.array([0, 1], dtype=np.int64), uncertain=np.array([0])),
+            SimpleNamespace(reps=np.array([0, 1, 4], dtype=np.int64), uncertain=np.array([0])),
+            SimpleNamespace(reps=np.array([2, 3, 4], dtype=np.int64), uncertain=np.array([0])),
+            SimpleNamespace(reps=np.array([4, 5, 0], dtype=np.int64), uncertain=np.array([0])),
+            SimpleNamespace(reps=np.array([0, 2, 4], dtype=np.int64), uncertain=np.array([0])),
+        ],
+    )
+    # Block 0: 2-person block cannot have sampled co-parents -> 0.0
+    assert MW.block_mates_bound(me, fake_L2, 0) == 0.0
+    # Block 1: (0,1) listed opposite-sex -> lam_95; (1,4) apart -> 0
+    assert MW.block_mates_bound(me, fake_L2, 1) == pytest.approx(lam_95)
+    # Block 2: (2,3) unlisted same_home opposite-sex -> same_home log LR
+    assert MW.block_mates_bound(me, fake_L2, 2) == pytest.approx(sh_lr)
+    # Block 3: (4,5) listed but both female (same sex) -> 0.0
+    assert MW.block_mates_bound(me, fake_L2, 3) == 0.0
+    # Block 4: all female, apart -> 0.0
+    assert MW.block_mates_bound(me, fake_L2, 4) == 0.0
+
+    # 3. layer3_block skips adaptive_search_delta when blk.uncertain.size == 0
+    inp, res, L2 = _build_multi_block_cohort(n_blocks=2)
+    # Make a skeleton-only block (uncertain empty)
+    called = {'n': 0}
+    orig_asd = MW.adaptive_search_delta
+
+    def spy_asd(*a, **kw):
+        called['n'] += 1
+        return orig_asd(*a, **kw)
+
+    b0 = L2.blocks[0]
+    L2_empty = SimpleNamespace(
+        _sex=L2._sex, _year=L2._year, rep=L2.rep,
+        block_partition=L2.block_partition,
+        blocks=[SimpleNamespace(block=b0.block, reps=b0.reps, rows=b0.rows,
+                                uncertain=np.zeros(0, dtype=np.int64))],
+    )
+    MW.adaptive_search_delta = spy_asd
+    try:
+        br = MW.layer3_block(L2_empty, res, 0, Se._block_rows(L2, res).get(0, []), None,
+                             search_delta='adaptive')
+    finally:
+        MW.adaptive_search_delta = orig_asd
+    assert called['n'] == 0
+    assert br.stats['search_delta'] == pytest.approx(Se.DEFAULT_DELTA)
+    assert br.stats['bound_mw'] == 0.0 and br.stats['bound_mates'] == 0.0

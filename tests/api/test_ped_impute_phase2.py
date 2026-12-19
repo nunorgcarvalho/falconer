@@ -394,12 +394,12 @@ def test_ped_a3_adaptive_search_delta():
     eff_u, b_u = MW.adaptive_search_delta(mw_unph.block(L2, b), delta=Se.DEFAULT_DELTA)
     assert b_u == 0.0 and eff_u == Se.DEFAULT_DELTA
 
-    # 3. Phased with informative side segments -> delta + min(log(1e6), max(2.0, bound_mw))
+    # 3. Phased with informative side segments -> min(DEFAULT_SEARCH_DELTA, delta + max(2.0, bound_mw))
     res_p, L2_p, b_p, mw_p = TM._two_relatives(0, unphased=False, overlap=False)
     eff_p, b_p_mw = MW.adaptive_search_delta(mw_p.block(L2_p, b_p), delta=Se.DEFAULT_DELTA)
     assert b_p_mw > 0.0
-    assert eff_p == pytest.approx(Se.DEFAULT_DELTA + min(MW.DEFAULT_SEARCH_DELTA,
-                                                         max(2.0, b_p_mw)))
+    assert eff_p == pytest.approx(min(MW.DEFAULT_SEARCH_DELTA,
+                                      Se.DEFAULT_DELTA + max(2.0, b_p_mw)))
     # Rescoring with adaptive search_delta matches fixed log(1e6) MAP and log score
     br_fix = MW.layer3_block(L2_p, res_p, b_p, Se._block_rows(L2_p, res_p)[b_p], mw_p,
                              search_delta=MW.DEFAULT_SEARCH_DELTA)

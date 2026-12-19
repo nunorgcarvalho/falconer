@@ -69,6 +69,83 @@ def test_join_coincidence_and_same_person():
     assert abs(val.sum() - 5.0) < 1e-12
 
 
+# ---- the Mendelian contrast's Tc weights (audit B4 #1) -----------------------------------------
+
+def _sib_windows(seeds):
+    """Carrier maps of two-sibling windows with both parents latent (the transmission tests'
+    simulated families), read as trace_cohort reads them, with the simulation."""
+    import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    spec = importlib.util.spec_from_file_location('rdr_ibd_grm_tc',
+                                                  os.path.join(here, 'test_transmission_carriers.py'))
+    tcar = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tcar)
+    from falconer.fam_impute.transmission import read_ibd
+    for seed in seeds:
+        sim = tcar.Sim(dict(nkids=2), seed=seed, L=600.0)
+        pairs = [('n0', 'n1', tuple(sim.kids('n0', 'n1')))]
+        cm, _ = read_ibd(sim.ct, pairs, carrier_pairs=[0])
+        yield tcar, sim, cm
+
+
+def _tc_weights(cm, ids, chrom='1', L=600.0):
+    """_build_units on one map: {(person row, own hap): weight function} of the Tc pieces
+    (summed over the parental sides) on the person's own haplotypes."""
+    cmaps = G.CohortMaps(ids=np.asarray(ids), chroms=[chrom], length={chrom: L},
+                         mask={chrom: []}, couple_of={}, carriers={(0, chrom): cm}, kinships={},
+                         status={0: {chrom: 'ok'}})
+    pindex = {p: k for k, p in enumerate(ids)}
+    u = G._build_units(cmaps, chrom, pindex, len(ids))
+    kind = (u.unit % _NK) // 2
+    person = u.unit // _NK
+
+    def weight(p, h, x):
+        j = np.flatnonzero((kind == G._TC) & (person == p) & (u.H == 2 * p + h)
+                           & (u.x0 <= x) & (u.x1 >= x))
+        if not j.size:
+            return 0.0
+        return float(sum(G._value(u, np.array([k]), x)[0] for k in
+                         {int(u.unit[k]): k for k in j}.values()))
+    return weight
+
+
+def test_tc_weights_are_the_joint_posterior():
+    """Audit B4 #1 (D-0244): on a two-sibling window with the parental side unresolved, the Tc
+    weight of a proband's own haplotype (summed over the sides) is the probability that the
+    untransmitted allele of the parent who transmitted it is covered: 0 for the haplotype shared
+    with the sibling on an IBD1 stretch and 1 for the unshared one; the product of the marginal
+    posteriors (maps without q_covered) gives 1/2 and 1/2 there."""
+    import dataclasses
+    import warnings
+    checked = wrong = 0
+    for tcar, sim, cm in _sib_windows(range(4)):
+        kids = list(cm.pairs[0].probands)
+        ids = sorted(sim.ids)
+        rank = tcar._rank(kids + [p for p in sorted(sim.ids) if p not in kids])
+        w = _tc_weights(cm, ids)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            w_old = _tc_weights(dataclasses.replace(cm, q_covered=None), ids)
+        with pytest.warns(RuntimeWarning, match='q_covered'):
+            _tc_weights(dataclasses.replace(cm, q_covered=None), ids)
+        for x in tcar._midpoints(sim.ct):
+            i = sim.piece(x)
+            for j in kids:
+                p = ids.index(j)
+                for h in (0, 1):
+                    f = int(sim.H[i, sim.obs[j], h])
+                    truth = 0.0
+                    for par in (0, 1):
+                        if sim.role_founder(i, j, par, True) == f and \
+                                sim.carrier(i, f, rank) == (j, h) and \
+                                sim.carrier(i, sim.role_founder(i, j, par, False), rank) is not None:
+                            truth = 1.0
+                    assert abs(w(p, h, x) - truth) < 1e-6, (x, j, h, w(p, h, x), truth)
+                    checked += 1
+                    wrong += abs(w_old(p, h, x) - truth) > 0.25
+    assert checked > 0 and wrong > 0
+
+
 # ---- fills and calibration (design section 3) -------------------------------------------------
 
 def _toy(n=1200, seed=1, seg=5.0, L=3500.0, mu=4e-4, sd=0.8, hold=0.25, coverage=None):

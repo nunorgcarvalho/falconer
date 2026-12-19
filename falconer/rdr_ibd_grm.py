@@ -55,10 +55,19 @@ about D_TT, not C_i.)
 call.  Where the map does not know which of i's own two haplotypes came from which parent
 (the T carriers of both sides at q = 1/2 on each own haplotype; about one mapped person in
 five somewhere in a small inbred simulated population), T_i^side, and so D_TcT and C_i, are
-averages over the two assignments.  The contrast is linear in the indicators, so this is the
+averages over the two assignments.  The contrast is linear in the indicators
+1[T_i^side on h] 1[U_i^side covered], a product of two indicators of the same hidden state, so
+its expectation is the JOINT posterior P(T_i^side on h, U_i^side covered | data)
+(`CarrierMap.q_covered`), not the product of the two marginals.  With the joint, C_i is the
 expected contrast given the data: each term is still a true transmitted-minus-untransmitted
 difference of one parent, mean zero over transmissions, and a regression on the conditional
-expectation estimates the same slope (with less precision), to be confirmed in validation.
+expectation estimates the same slope (with less precision).  The product of marginals is not
+that expectation: a proband with one genotyped full sibling, on an IBD1 stretch whose side is
+unresolved, gets weight 1/2 on the haplotype it shares with the sibling (joint: 0, that
+parent's other allele is carried by nobody) and 1/2 on the unshared one (joint: 1), which
+shrinks Var(C_i) to 3/4 of the true one and scales the fit_contrast slope by 4/3 there
+(audit B4 #1, D-0244; about +0.25 v_o leaked into v_op at the validation pilot's coverage).
+Maps made before `q_covered` fall back to the product, with a warning.
 The untransmitted classes of full siblings in a window whose parents are related are
 posterior means in the same way.
 
@@ -517,6 +526,8 @@ def _direct_map(segments, chrom, mother, father, kids):
                       col_carrier=np.array([c[1] for c in keys], np.int64),
                       q=q, uncovered=unc, unresolved=np.zeros((K, R)),
                       uncovered_both=unc * unc[:, np.arange(R) ^ 2],
+                      q_covered=q * (1.0 - unc[:, np.array([c[0] for c in keys], np.int64) ^ 1])
+                      if keys else q,
                       diagnostics=dict(direct=True))
 
 
@@ -602,6 +613,14 @@ def _site_pieces(cm, V):
     return k, cm.pos[k], cm.pos[k + 1], V[k], V[k + 1]
 
 
+def _warn_no_joint():
+    import warnings
+    warnings.warn('a carrier map without CarrierMap.q_covered (made before it was added): its '
+                  'Tc pieces use the product of the marginal posteriors, which biases the '
+                  'Mendelian contrast where the parental side is unresolved; trace the cohort '
+                  'again', RuntimeWarning, stacklevel=3)
+
+
 def _build_units(cmaps, chrom, pindex, n, block=5.0):
     """The units of every analysis person on one chromosome (module notes)."""
     H, U, X0, X1, V0, V1 = [], [], [], [], [], []
@@ -624,7 +643,13 @@ def _build_units(cmaps, chrom, pindex, n, block=5.0):
         colU = np.array([partner[(cm.role_proband[r], int(side[r]), False)]
                          for r in cm.col_role.tolist()], np.int64)
         isT = cm.role_transmitted[cm.col_role]
-        qc = cm.q * np.where(isT[None, :], covered[:, colU], 0.0)
+        # Tc: the joint posterior P(carrier of T, the same side's U covered), not the product
+        # of the two marginals (module notes, "Posterior means")
+        qcj = getattr(cm, 'q_covered', None)
+        if qcj is None:
+            _warn_no_joint()
+            qcj = cm.q * covered[:, colU]
+        qc = np.where(isT[None, :], qcj, 0.0)
         for vals, kinds_tc in ((cm.q, False), (qc, True)):
             if kinds_tc and not isT.any():
                 continue

@@ -273,6 +273,34 @@ def test_l1_2_update_ages_1d_se_and_sel_memoization(monkeypatch):
     assert sp2.ages_se['sd_spacing'] == se_first
     assert n_po2 == n_po and n_fs2 == n_fs
 
+    # Verify 1D minimize_scalar optimum and SE match direct evaluation over PO + FS rows
+    # (PO rows depend on sd_spacing via step_var = sd_interval^2 + sd_spacing^2)
+    def _direct_nll(log_sd):
+        ap = A.AgeParams.default(mean_mother=28.34, mean_father=31.29, sd_interval=1.0,
+                                 sd_spacing=math.exp(log_sd), late_weight=0.21662, late_shift=9.2477)
+        ag = A.Ages(ap, sp.family)
+        tot = 0.0
+        for rows, c, flip in Le._age_pairs(pd, codes, gamma):
+            rb1, rb2, rs1, rs2 = pd.b1[rows], pd.b2[rows], pd.sex1[rows], pd.sex2[rows]
+            vj = pd.v1[rows] if flip else pd.v2[rows]
+            if flip:
+                rb1, rb2, rs1, rs2 = rb2, rb1, rs2, rs1
+            v = ag.log_density_window(c, rb1, rb2, rs1, rs2, pd.extra_var[rows], pd.window,
+                                      visit=vj, participation=part)
+            tot += np.where(np.isfinite(v), v, -50.0).sum()
+        d0 = A.AgeParams.default()
+        pen = 0.5 * ((log_sd - math.log(d0.sd_spacing)) / 0.3) ** 2
+        return -tot + pen
+
+    # Optimum satisfies first-order stationarity and matches central-difference Hessian SE
+    lsd = math.log(sd_first)
+    h = 1e-3
+    f0, fp, fm = _direct_nll(lsd), _direct_nll(lsd + h), _direct_nll(lsd - h)
+    grad = (fp - fm) / (2 * h)
+    hess = (fp - 2 * f0 + fm) / (h * h)
+    assert abs(grad) < 1e-2
+    assert se_first == pytest.approx(sd_first / math.sqrt(hess), rel=1e-6)
+
 
 # ---- L1-3: _update_rates algebraic matvec + cached es parity --------------------------------
 

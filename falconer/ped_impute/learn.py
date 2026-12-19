@@ -335,13 +335,10 @@ def _update_ages(sp, pd, codes, gamma, fixed, age_pseudo=10.0, cache=None):
                        sd_interval=math.exp(full[2]), sd_spacing=math.exp(full[3]))
 
     part = sp.recruitment
-    # Pre-slice pair arrays once outside the optimizer loop; when only sd_spacing is free,
-    # PO ('u0v1a1') rows do not depend on sd_spacing and contribute only a constant offset.
-    only_spacing = (free == ['sd_spacing'])
+    # Pre-slice pair arrays once outside the optimizer loop (note: PO rows depend on
+    # sd_spacing via step_var = sd_interval^2 + sd_spacing^2, so all sel rows enter nll).
     sliced = []
     for rows, c, flip in sel:
-        if only_spacing and c != 'u1v1a2':
-            continue
         b1, b2, s1, s2 = pd.b1[rows], pd.b2[rows], pd.sex1[rows], pd.sex2[rows]
         vj = pd.v1[rows] if flip else pd.v2[rows]      # the visit of the conditioned j
         if flip:

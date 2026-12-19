@@ -356,7 +356,8 @@ def get_cs(fit, X=None, Xcorr=None, coverage=0.95, min_abs_corr=0.5, dedup=True,
         key = cs[l].tobytes()
         if len(cs[l]) == 0 or (null_index >= 0 and null_index in cs[l]) or (dedup and key in seen):
             include[l] = False
-        seen.add(key)
+        if include[l]:              # a dropped (dead) component must not shadow a live one
+            seen.add(key)
     idx = np.flatnonzero(include)
     empty = Sets([], None, np.zeros(0, dtype=np.int64), np.zeros(0), coverage, squared)
     if len(idx) == 0:

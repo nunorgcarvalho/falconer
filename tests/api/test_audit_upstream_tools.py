@@ -201,3 +201,19 @@ def test_susie_priors_null_weight_with_unnormalized_weights():
     assert np.allclose(pw[:2], [0.25, 0.25])
     pw2, _, _ = S._priors([0.5, 0.5], 0.5, 2)            # already normalized: unchanged
     assert np.allclose(pw2, [0.25, 0.25, 0.5])
+
+
+# --- #8 SuSiE get_cs: a dead component does not hide a live one with the same set -------------
+def test_susie_get_cs_dead_component_does_not_shadow_live():
+    from falconer import susie as S
+
+    class _F:
+        pass
+    f = _F()
+    a = np.zeros((2, 5))
+    a[:, 1], a[:, 2] = 0.9, 0.1
+    f.alpha = a
+    for V in ([0.0, 1.0], [1.0, 0.0]):
+        f.V = np.array(V)
+        r = S.get_cs(f, coverage=0.9, min_abs_corr=None)
+        assert len(r.cs) == 1, V                         # V = [0, 1] gave 0 sets

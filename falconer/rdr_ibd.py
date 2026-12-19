@@ -85,14 +85,21 @@ L_HE = the class block of M^-1 T, T_ak = tr(P A_a P S_k^fill), over every fitted
 extra components included), so that b = L theta holds for this estimator's projection, set of
 pairs and weights ([M52-design]'s ruling; `rdr_ibd_grm` module notes, The class map).  With
 grm= (a SNP relationship matrix of the people) the **threshold term** is added:
-L = L_HE + q [1, 2, 1], q = the class block of M^-1 z, z_a = tr(P A_a P Z), Z = 2 grm - D_TT,
-the IBD below the caller's threshold, which the phenotype follows and the calls miss (design
-section 15).  Assumptions: the calibrated fill is the conditional expectation of the true sums
-given the pair's pooled observed rate (all haplotype pairs of two families exchangeable, D_UU
-with its own slope); the short IBD is the same for all haplotype pairs of a pair of families
-(transmitted or not; true in expectation by Mendelian exchange, the data only show it for T-T);
-SNP relatedness measures all IBD with slope 1.  The map's own uncertainty (the pairs, the
-calibration, q) is propagated by recomputing it in every jackknife block (map_se=True).  Banded
+L = (1 + lam) L_HE + q [1, 2, 1], q = the class block of M^-1 z, z_a = tr(P A_a P Z),
+Z = 2 grm - (1 + lam) D_TT, for the IBD below the caller's threshold, which the phenotype
+follows and the calls miss (design section 15).  The short IBD of a haplotype pair is modeled
+as s = s_bar(rho) + lam (b - b_bar) + noise, b its long IBD: lam is the slope of the short IBD on
+the long, measured as kappa_ibs over the pairs whose chosen side is covered by full siblings only
+(`linkage_kappa`); fit_classes(lam=(value, se)) propagates its SE (lam = 0 gives
+L_HE + q [1, 2, 1] with Z = 2 grm - D_TT).  The common factor 1 + lam on L_HE is the same
+linkage correction that divides the contrast by 1 + kappa_ibs.  Assumptions: the calibrated fill
+is the conditional expectation of the true sums given the pair's pooled observed rate (all
+haplotype pairs of two families exchangeable, D_UU with its own slope); the rest of the short IBD
+is the same for all haplotype pairs of a pair of families (transmitted or not; true in
+expectation by Mendelian exchange, the data only show it for T-T); one lam for every kind of
+haplotype pair (T-T, T-U, U-U); SNP relatedness measures all IBD with slope 1.  The map's own
+uncertainty (the pairs, the calibration, q) is propagated by recomputing it in every jackknife
+block (map_se=True), and lam's by the delta method.  Banded
 columns (`rdr_ibd_grm.coverage_bands`, `banded_table`) need nothing more: the HE map has one row
 per column.  A fixed L can still be given, with `calibration_loo` (B, C, 3) its delete-one-block
 values on the same blocks (then se='jackknife').  The overidentification statistic
@@ -224,7 +231,7 @@ import numpy as np
 from .results import Result
 
 __all__ = ['ClassFitResult', 'ContrastResult', 'CorrelationResult', 'ConstrainedResult', 'fit_classes',
-           'fit_contrast', 'constrained_vp',
+           'fit_contrast', 'constrained_vp', 'linkage_kappa',
            'direct_population_correlation', 'theta_from_v', 'v_from_theta',
            'THETA_TO_V', 'V_TO_THETA', 'CLASS_COLUMNS', 'CONTRAST_COLUMNS', 'IDENTITY_CALIBRATION']
 
@@ -345,11 +352,13 @@ class ClassFitResult(Result):
         var[o|op|p]             v_o, v_op, v_p (x (1 - k0))
         var[<extra>]            each extra component (sibling, household, ...)
         var_e                   error variance (see the module docstring)
-    calibration                 the map L used (b = L theta); with a ClassMap, L_he + q [1, 2, 1]
+    calibration                 the map L used (b = L theta); with a ClassMap, L_he, or with grm=
+                                (1 + lam) L_he + q [1, 2, 1]
     map_kind                    'fixed' (a given L), 'he' (the HE map of a ClassMap) or
                                 'he+threshold' (with grm=)
     L_he, threshold_q(_se)      the HE map's class block of M^-1 T and the threshold term's
                                 class block of M^-1 z with its delete-one-block SE
+    threshold_lambda(_se)       the lambda used (fit_classes(lam=))
     v_cov_map                   se='sandwich' with a ClassMap: the map's own part of v_cov
     """
     columns: list
@@ -380,6 +389,8 @@ class ClassFitResult(Result):
     threshold_q: np.ndarray = None
     threshold_q_se: np.ndarray = None
     v_cov_map: np.ndarray = None
+    threshold_lambda: float = 0.0
+    threshold_lambda_se: float = 0.0
     loo_theta: np.ndarray = field(default=None, repr=False)
     loo_v: np.ndarray = field(default=None, repr=False)
     fit: Result = field(default=None, repr=False)
@@ -412,7 +423,7 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
                 columns=CLASS_COLUMNS, calibration=None, calibration_loo=None, extra=None, diag=None,
                 k0=0.0, combine='ols', exclude_within=None, family=None, max_window=0.0, blocks=None, n_blocks=100,
                 se='sandwich', n_probes=200, seed=0, add_intercept=True, covariate_names=None, grm=None,
-                map_se=True, log=None):
+                lam=0.0, map_se=True, log=None):
     """Estimator 1 of design D-0190: free coefficients on the observed haplotype classes, mapped
     to (theta_TT, theta_x, theta_UU) and (v_o, v_op, v_p) through a calibration.  Returns a
     ClassFitResult (see the module docstring).
@@ -436,7 +447,12 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     calibration_loo   (B, len(columns), 3) delete-one-block values of a fixed L, or None
     grm           (n, n) dense SNP relationship matrix of the people (unit diagonal, e.g.
                   `falconer.grm`), with a ClassMap only: adds the threshold term q [1, 2, 1] to
-                  the map, q = M^-1 z, z_a = tr(P A_a P Z), Z = 2 grm - D_TT (module notes)
+                  the map: L = (1 + lam) L_HE + q [1, 2, 1], q = M^-1 z, z_a = tr(P A_a P Z),
+                  Z = 2 grm - (1 + lam) D_TT (module notes)
+    lam           with grm: the slope lambda of the short IBD of a haplotype pair on its long IBD,
+                  a number or (value, se); measure it as kappa_ibs over the pairs whose chosen
+                  side is covered by full siblings only (`linkage_kappa(pairs=)`; the overall
+                  kappa_ibs where that subset is thin).  Its SE is propagated.  Default 0
     map_se        with a ClassMap: add the map's own uncertainty (its delete-one-block values:
                   the pairs' part of the moments, the calibration's delete-one-block values
                   and the threshold term) to the standard errors (default True)
@@ -528,8 +544,12 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
         dmap.update({str(k): v for k, v in dict(diag).items()})
     dg = {c: dmap.get(c) for c in columns}
     tkw, minfo = {}, None
+    lam_v, lam_se = (float(lam[0]), float(lam[1])) if np.ndim(lam) == 1 else (float(lam), 0.0)
+    if grm is None and (lam_v != 0 or lam_se != 0):
+        raise ValueError('lam= is the threshold term\'s and needs grm=')
     if cmap is not None:
         tkw, minfo = _map_targets(cmap, table, grm, n, map_se)
+        minfo.update(lam=lam_v, lam_se=lam_se)
     res = fit_pairs(regs, y, X, pairs=f, exclude_within=exw, exclude_pairs=exp, diag=dg, groups=fam, blocks=blocks,
                     n_blocks=n_blocks, se=se,
                     n_probes=n_probes, seed=seed, add_intercept=add_intercept, covariate_names=covariate_names,
@@ -547,7 +567,8 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
 def _map_targets(cmap, table, grm, n, map_se):
     """fit_pairs' targets for the HE map of a ClassMap: the three filled sums at the
     calibration, their finite-difference derivatives in the calibration's parameters (for the
-    map's standard error) and Z = 2 grm - D_TT (the threshold term)."""
+    map's standard error) and, for the threshold term, 2 grm and D_TT as separate targets (Z =
+    2 grm - (1 + lam) D_TT is formed in `_he_map`)."""
     from .rdr_ibd_grm import CLASS_MAP_PARAMS
     if cmap.n != n:
         raise ValueError('the ClassMap has coverage for %d people, y %d' % (cmap.n, n))
@@ -571,15 +592,13 @@ def _map_targets(cmap, table, grm, n, map_se):
         Rg = np.asarray(grm, dtype=np.float64)
         if Rg.shape != (n, n):
             raise ValueError('grm must be (%d, %d), got %s' % (n, n, Rg.shape))
-        Z = 2.0 * Rg
-        i = _col(table, 'i').astype(np.int64)
-        x = _col(table, 'x').astype(np.int64)
-        d = np.asarray(_col(table, 'D_TT'), dtype=np.float64)
-        Z[i, x] -= d
-        Z[x, i] -= d
+        Z = Rg + Rg.T                                    # 2 grm, symmetrized, zero diagonal
         np.fill_diagonal(Z, 0.0)
-        Z = 0.5 * (Z + Z.T)
-        t['Z'] = Z
+        t['Z_R'] = Z
+        t['Z_D'] = (_col(table, 'i').astype(np.int64), _col(table, 'x').astype(np.int64),
+                    np.asarray(_col(table, 'D_TT'), dtype=np.float64))
+        dg['Z_D'] = 0.0
+        low['Z_D'] = None
     return dict(targets=t, target_low_rank=low, target_diag=dg), dict(steps=steps, params=p0, cmap=cmap,
                                                                        grm=grm is not None, map_se=map_se)
 
@@ -596,7 +615,10 @@ def _he_map(res, C, info, combine):
     names = list(res.target_names)
     M, DM, TM, DT = res.M, res.DM, res.target_M, res.target_DM
     base = [names.index(k) for k in ('S_TT', 'S_x', 'S_UU')]
-    iz = names.index('Z') if 'Z' in names else None
+    iz = names.index('Z_R') if 'Z_R' in names else None
+    idd = names.index('Z_D') if 'Z_D' in names else None
+    lam = float(info.get('lam', 0.0))
+    g = 1.0 + lam
     T0, DT0 = TM[:, base], DT[:, :, base]
     dT = {}
     for nm, h in info['steps'].items():
@@ -612,9 +634,14 @@ def _he_map(res, C, info, combine):
         Lh = Lf[:C]
         qv = np.linalg.solve(Mb, zb)[:C] if zb is not None else np.zeros(C)
         return Lh, qv
-    z0 = TM[:, iz] if iz is not None else None
+    # z' = tr(P A P (2 grm - (1 + lam) D_TT))
+    z0 = TM[:, iz] - g * TM[:, idd] if iz is not None else None
     L_he, qv = lmap(M, T0, z0)
-    L = L_he + np.outer(qv, _THRESHOLD_ROW)
+    gl = g if iz is not None else 1.0
+    L = gl * L_he + np.outer(qv, _THRESHOLD_ROW)
+    dL = None
+    if iz is not None:                                   # dL / dlam
+        dL = L_he - np.outer(np.linalg.solve(M, TM[:, idd])[:C], _THRESHOLD_ROW)
     B = DM.shape[0]
     cal = info['cmap'].calibration
     has = {}
@@ -633,18 +660,20 @@ def _he_map(res, C, info, combine):
                     dv = cal.loo[q_, _CLASS_MAP_LOO[k]] - p0[k]
                     if np.isfinite(dv):
                         Tb = Tb + dT[nm] * dv
-        zb = None if z0 is None else z0 - DT[b, :, iz]
+        zb = None if z0 is None else z0 - (DT[b, :, iz] - g * DT[b, :, idd])
         try:
             lh, qb = lmap(M - DM[b], Tb, zb)
         except np.linalg.LinAlgError:
             lh, qb = np.full((C, 3), np.nan), np.full(C, np.nan)
         Lheloo[b], qloo[b] = lh, qb
-        Lloo[b] = lh + np.outer(qb, _THRESHOLD_ROW)
+        Lloo[b] = gl * lh + np.outer(qb, _THRESHOLD_ROW)
     f_ = (B - 1) / B
     with np.errstate(invalid='ignore'):
         q_se = np.sqrt(f_ * np.nansum((qloo - np.nanmean(qloo, 0)) ** 2, 0))
     return dict(L=L, L_he=L_he, q=qv, q_se=q_se, loo=Lloo, L_he_loo=Lheloo, q_loo=qloo,
-                threshold=iz is not None, cal_blocks=len(has), map_se=bool(info['map_se']))
+                threshold=iz is not None, cal_blocks=len(has), map_se=bool(info['map_se']),
+                lam=lam if iz is not None else 0.0, lam_se=float(info.get('lam_se', 0.0)) if iz is not None else 0.0,
+                dL=dL)
 
 
 def _class_result(res, columns, enames, L, Lloo, combine, k0, se, t0, mp=None):
@@ -722,6 +751,13 @@ def _class_result(res, columns, enames, L, Lloo, combine, k0, se, t0, mp=None):
     cov_out = cov_jk if se == 'jackknife' else J @ cov @ J.T
     if cov_map is not None:
         cov_out = cov_out + cov_map
+    if mp is not None and mp.get('dL') is not None and mp['lam_se'] > 0:
+        # lambda's uncertainty (relatedness data only), by the delta method
+        h = 1e-6
+        th1, vv1, ve1 = mapped(L + h * mp['dL'], est)
+        dout = np.zeros_like(out)
+        dout[0:3], dout[3:6], dout[6 + E] = (th1 - out[0:3]) / h, (vv1 - out[3:6]) / h, (ve1 - out[6 + E]) / h
+        cov_out = cov_out + mp['lam_se'] ** 2 * np.outer(dout, dout)
     sd = np.sqrt(np.maximum(np.diag(cov_out), 0.0))
     csd = np.sqrt(np.maximum(np.diag(cov), 0.0))[ib]
     r = ClassFitResult(
@@ -735,6 +771,7 @@ def _class_result(res, columns, enames, L, Lloo, combine, k0, se, t0, mp=None):
     if mp is not None:
         r.map_kind = 'he+threshold' if mp['threshold'] else 'he'
         r.L_he, r.threshold_q, r.threshold_q_se = mp['L_he'], mp['q'], mp['q_se']
+        r.threshold_lambda, r.threshold_lambda_se = mp['lam'], mp['lam_se']
         r.diagnostics.update(map_calibration_blocks=int(mp['cal_blocks']), map_se=bool(mp['map_se']))
         if cov_map is not None:
             r.v_cov_map = cov_map[3:6, 3:6]
@@ -962,6 +999,95 @@ def _linkage_kappa_ibs(grm, i, x, c, f, fam, table, max_window, n_pairs, n):
     num = (cc * rr).sum() - cc.sum() * Sr / N
     den = (cc * cc).sum() - cc.sum() ** 2 / N
     return float(num / den - 1.0) if den > 0 else np.nan
+
+
+def linkage_kappa(table, grm, *, coverage, sibship, family=None, people=None, max_window=0.0,
+                  min_coverage=0.5, focal=None, n_blocks=100, log=None):
+    """kappa_ibs = Cov(2 grm, C) / Var(C) - 1 with its delete-one-block jackknife SE, over the
+    pairs of `fit_contrast` (C the contrast regressor on the chosen side, 0 on the pairs the table
+    does not list), optionally only those whose chosen side is in `people`.
+
+    The lambda of `fit_classes(grm=, lam=)`: the slope of a haplotype pair's short IBD on its long
+    IBD.  Measure it over the pairs whose chosen side is covered by full siblings only (pass those
+    people as `people`), where the called long IBD carries no coverage boundary of its own; where
+    that subset is thin, use the overall value (people=None).
+
+    people        (n,) bool: keep the listed pairs whose chosen side (the better covered member,
+                  as fit_contrast picks it) is in it; the pairs with C = 0 stay as the background
+    n_blocks      hash blocks of the sibships (or family labels), the jackknife units
+    Returns dict(kappa, se, n_pairs (pairs with C != 0 kept), n_blocks)."""
+    import zlib
+    from .he_pairs import _labels_codes
+    R = np.asarray(grm, dtype=np.float64)
+    cov_ = _person(coverage, R.shape[0], 'coverage', np.float64)
+    n = cov_.size
+    if R.shape != (n, n):
+        raise ValueError('grm must be (%d, %d), got %s' % (n, n, R.shape))
+    sib = _person(sibship, n, 'sibship')
+    fam = _jackknife_units(_person(family, n, 'family'), sib, log)
+    fam = sib if fam is None else fam
+    f = _focal(cov_, focal, min_coverage, n)
+    fc, _ = _labels_codes(fam, n, 'family')
+    i = _col(table, 'i').astype(np.int64)
+    x = _col(table, 'x').astype(np.int64)
+    ci = np.asarray(_col(table, 'C_i'), dtype=np.float64)
+    cx = np.asarray(_col(table, 'C_x'), dtype=np.float64)
+    side_i = cov_[i] >= cov_[x]
+    c = np.where(side_i, ci, cx) / 2.0
+    c = np.where(np.isfinite(c), c, 0.0)
+    ok = fc[i] != fc[x]
+    if f is not None:
+        ok &= f[i] | f[x]
+    w = _col(table, 'window', required=False)
+    wd = np.zeros(i.size, bool)
+    if max_window is not None and w is not None:
+        wd = np.asarray(w, dtype=np.float64) > float(max_window)
+    sel = ok & ~wd & (c != 0)
+    drop = ok & (c != 0) & ~sel                           # listed pairs left out of the background
+    if people is not None:
+        pp = _person(people, n, 'people').astype(bool)
+        keep_p = pp[np.where(side_i, i, x)]
+        drop |= sel & ~keep_p
+        sel &= keep_p
+    drop |= ok & wd
+    # blocks
+    labs = np.asarray(fam).astype(str)
+    blk = np.array([zlib.crc32(s_.encode()) % n_blocks for s_ in labs], np.int64)
+    B = int(n_blocks)
+
+    def totals(v, a, b):
+        """total of v over pairs (a, b) and (B,) totals without each block."""
+        tot = v.sum()
+        touch = np.bincount(blk[a], v, B) + np.bincount(blk[b], v, B)
+        same = blk[a] == blk[b]
+        touch -= np.bincount(blk[a][same], v[same], B)
+        return np.r_[tot, tot - touch]
+    # every eligible pair (focal member, different families), dense
+    mask = fc[:, None] != fc[None, :]
+    if f is not None:
+        mask &= f[:, None] | f[None, :]
+    np.fill_diagonal(mask, False)
+    G = np.zeros((n, B))
+    G[np.arange(n), blk] = 1.0
+
+    def dense_totals(Mx):
+        rs = Mx.sum(1)
+        tot = rs.sum() / 2.0
+        within = np.einsum('ib,ib->b', G, Mx @ G) / 2.0
+        return np.r_[tot, tot - (G.T @ rs - within)]
+    Mr = np.where(mask, R + R.T, 0.0)                   # 2 grm, symmetrized
+    N = dense_totals(mask.astype(np.float64)) - totals(np.ones(int(drop.sum())), i[drop], x[drop])
+    Sr = dense_totals(Mr) - totals((R[i, x] + R[x, i])[drop], i[drop], x[drop])
+    del Mr, mask
+    a, b = i[sel], x[sel]
+    cs = c[sel]
+    rr = R[a, b] + R[b, a]
+    Sc, Scc, Scr = totals(cs, a, b), totals(cs * cs, a, b), totals(cs * rr, a, b)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        k = (Scr - Sc * Sr / N) / (Scc - Sc ** 2 / N) - 1.0
+    lo = k[1:]
+    se = float(np.sqrt((B - 1) / B * np.nansum((lo - np.nanmean(lo)) ** 2))) if sel.any() else np.nan
+    return dict(kappa=float(k[0]) if sel.any() else np.nan, se=se, n_pairs=int(sel.sum()), n_blocks=B)
 
 
 def _linkage_kappa(i, x, c, dtt, f, fam, table, max_window, n_pairs, n):

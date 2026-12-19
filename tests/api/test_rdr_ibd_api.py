@@ -567,6 +567,83 @@ def test_fit_classes_threshold_term_is_exact_in_expectation(sim):
         rdr_ibd.fit_classes(tab, sim['y'], grm=grm, **{k: v for k, v in kw.items() if k != 'map_se'})
 
 
+def test_fit_classes_threshold_lambda_is_exact_in_expectation(sim):
+    """A covariance (1 + lam) V^m + Z' [1, 2, 1] theta, with 2 grm = Z' + (1 + lam) D_TT (the short
+    IBD's slope lam on the long IBD), is recovered exactly by (1 + lam) L_HE + q' [1, 2, 1] with
+    fit_classes(lam=), and lam's SE widens the SEs."""
+    n = sim['n']
+    lam = 0.03
+    rng = np.random.default_rng(11)
+    F = rng.normal(size=(n, 3)) * 0.06
+    Z = F @ F.T
+    np.fill_diagonal(Z, 0.0)
+    tab = sim['table']
+    Dtt = np.zeros((n, n))
+    Dtt[tab['i'], tab['x']] = tab['D_TT']
+    Dtt += Dtt.T
+    grm = (Z + (1 + lam) * Dtt) / 2
+    np.fill_diagonal(grm, 1.0)
+    Sigma = (1 + lam) * (sim['Sigma'] - sim['v_sib'] * sim['S']) \
+        + Z * float(np.array([1.0, 2.0, 1.0]) @ sim['theta'])
+    np.fill_diagonal(Sigma, 2 * sim['theta'][0] + 2 * sim['theta'][2] + 0.5)
+    foc = sim['coverage'] >= 0.3
+    kw = dict(coverage=sim['coverage'], min_coverage=0.3, sibship=sim['sibship'], n_blocks=40, n_probes=20,
+              map_se=False)
+    rl = rdr_ibd.fit_classes(tab, sim['y'], calibration=_OracleMap(sim), grm=grm, lam=lam, **kw)
+    np.testing.assert_allclose(rl.calibration, (1 + lam) * rl.L_he + np.outer(rl.threshold_q, [1.0, 2.0, 1.0]))
+    assert rl.threshold_lambda == lam and rl.threshold_lambda_se == 0
+    np.testing.assert_allclose(_expected_theta(sim, rl, Sigma, focal=foc, exclude=sim['sibship']), sim['theta'],
+                               rtol=1e-8, atol=1e-10)
+    r0 = rdr_ibd.fit_classes(tab, sim['y'], calibration=_OracleMap(sim), grm=grm, **kw)
+    th0 = _expected_theta(sim, r0, Sigma, focal=foc, exclude=sim['sibship'])
+    assert np.abs(rdr_ibd.v_from_theta(th0) - sim['v']).max() > 1e-3
+    rs = rdr_ibd.fit_classes(tab, sim['y'], calibration=_OracleMap(sim), grm=grm, lam=(lam, 0.05), **kw)
+    np.testing.assert_allclose(rs.theta, rl.theta, rtol=1e-12)
+    assert np.all(rs.v_se >= rl.v_se - 1e-12) and np.any(rs.v_se > rl.v_se + 1e-6)
+
+
+def test_linkage_kappa(sim):
+    """linkage_kappa equals fit_contrast's kappa_ibs over every pair, and over a subset of
+    chosen sides it is the slope over those pairs plus the C = 0 background (brute force)."""
+    n = sim['n']
+    tab = sim['table']
+    rng = np.random.default_rng(5)
+    F = rng.normal(size=(n, 4)) * 0.05
+    Dtt = np.zeros((n, n))
+    Dtt[tab['i'], tab['x']] = tab['D_TT']
+    Dtt += Dtt.T
+    g = (F @ F.T + 1.02 * Dtt) / 2
+    np.fill_diagonal(g, 1.0)
+    kw = dict(coverage=sim['coverage'], sibship=sim['sibship'], n_blocks=40)
+    rc = rdr_ibd.fit_contrast(tab, sim['y'], grm=g, **kw)
+    k = rdr_ibd.linkage_kappa(tab, g, **kw)
+    assert k['kappa'] == pytest.approx(rc.kappa_ibs, rel=1e-9, abs=1e-12) and k['se'] > 0
+    people = rng.random(n) < 0.5
+    kp = rdr_ibd.linkage_kappa(tab, g, people=people, **kw)
+    from falconer.he_pairs import _labels_codes
+    fc, _ = _labels_codes(sim['sibship'], n, 'family')
+    f = sim['coverage'] >= 0.5
+    cov_ = sim['coverage']
+    iu, xu = np.triu_indices(n, 1)
+    C = np.zeros((n, n))
+    ti, tx = np.asarray(tab['i']), np.asarray(tab['x'])
+    side = cov_[ti] >= cov_[tx]
+    cv = np.where(side, tab['C_i'], tab['C_x']) / 2.0
+    C[ti, tx] = C[tx, ti] = cv
+    P = np.zeros((n, n), bool)
+    P[ti, tx] = P[tx, ti] = people[np.where(side, ti, tx)]
+    m = (f[iu] | f[xu]) & (fc[iu] != fc[xu])
+    if 'window' in tab:
+        W = np.zeros((n, n), bool)
+        W[ti, tx] = W[tx, ti] = np.asarray(tab['window']) > 0
+        m &= ~W[iu, xu]
+    cc = C[iu, xu]
+    m &= (cc == 0) | P[iu, xu]
+    cc, rr = cc[m], 2 * g[iu, xu][m]
+    want = np.cov(cc, rr, bias=True)[0, 1] / np.var(cc) - 1
+    assert kp['kappa'] == pytest.approx(want, rel=1e-9) and 0 < kp['n_pairs'] < k['n_pairs']
+
+
 def test_constrained_vp(sim):
     """v_p from the class fit with v_o, v_op fixed at the contrast's: exact when the class
     coefficients agree with them (spare equations 0), the plugged-in values' variance carried

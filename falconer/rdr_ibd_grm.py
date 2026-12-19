@@ -182,13 +182,17 @@ the columns (with an intercept) are different estimators' maps: the first biased
 (+0.105, -0.320, +0.459) in the HE-exact emulation.
 
 **The threshold term.**  Phenotypes follow all IBD, the calls only the segments above the
-caller's threshold m.  With s the short part per haplotype pair, assumed the same for all
-haplotype pairs of a pair of families (transmitted or not: true in expectation by Mendelian
-exchange), the classes hold 4, 8, 4 haplotype pairs, so V^all = V^m + Z (theta_TT + 2 theta_x
-+ theta_UU), Z = 4 s, and b = (L_HE + q [1, 2, 1]) theta, q = M^-1 z, z_a = tr(P A_a P Z), the
-same HE weighting.  Z comes from SNP relatedness, Z = 2 R^IBS_oo - D_TT (fit_classes(grm=)),
-assuming SNP relatedness measures all IBD with slope 1 (design section 15.4, caveat 5); its
-noise is independent of the columns and averages out in the trace.  [1, 2, 1] theta =
+caller's threshold m.  The short IBD of a haplotype pair is s = s_bar(rho) + lam (b - b_bar) +
+noise, b the pair's long IBD: one lam for every kind of haplotype pair, and the rest the same
+for all haplotype pairs of a pair of families (transmitted or not: true in expectation by
+Mendelian exchange).  The classes hold 4, 8, 4 haplotype pairs, so V^all = (1 + lam) V^m +
+Z (theta_TT + 2 theta_x + theta_UU), Z = 4 s_bar, and b = ((1 + lam) L_HE + q [1, 2, 1]) theta,
+q = M^-1 z, z_a = tr(P A_a P Z), the same HE weighting; it stays rank one.  Z comes from SNP
+relatedness, Z = 2 R^IBS_oo - (1 + lam) D_TT (fit_classes(grm=, lam=)), assuming SNP
+relatedness measures all IBD with slope 1 (design section 15.4, caveat 5); its noise is
+independent of the columns and averages out in the trace.  lam is kappa_ibs over the pairs whose
+chosen side is covered by full siblings only (`falconer.rdr_ibd.linkage_kappa`), where the
+called long IBD has no coverage boundary; the overall kappa_ibs where that subset is thin.  [1, 2, 1] theta =
 (2 v_o + 4 v_op + 4 v_p) / 4 (design section 15's factor).
 
 **Standard errors of the map.**  fit_classes(map_se=True, the default) recomputes the map in

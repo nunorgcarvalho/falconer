@@ -10,7 +10,7 @@ r"""Haseman-Elston regression over a set of pairs, with pair-level regressors.
     out = he_pairs.fit_pairs_models({'bands': bands, 'nested': nested}, Y, groups=sibship)
                                                                     # several models, shared matrices
     bands = he_pairs.band_matrices(i, x, cm, [2, 5, 13, 35, 100], n, genome_length=L)
-    blk = he_pairs.region_blocks(birth_region, groups=sibship)      # fit_pairs(blocks=blk, n_blocks=None)
+    blk = he_pairs.region_blocks(birth_region, groups=sibship)      # fit_pairs(blocks=blk)
     he_pairs.predict_se(bands, var_y=1.0)['se']                     # naive SEs before fitting
 
 Model and estimator
@@ -483,9 +483,8 @@ def grid_regions(u, v, *, n_u=10, n_v=10):
 
 def region_blocks(regions, *, groups=None, n_blocks=None, method='balanced'):
     """Jackknife blocks from region labels (for example birth regions), for
-    `fit_pairs(..., blocks=region_blocks(region), n_blocks=None)` (or blocks= of sibreg / relreg
-    fits).  Pass n_blocks=None with them: given blocks are otherwise padded with empty blocks up
-    to n_blocks (default 100), and the jackknife then counts those as blocks.
+    `fit_pairs(..., blocks=region_blocks(region))` (or blocks= of sibreg / relreg fits).  For given
+    blocks n_blocks is ignored: B is the number of distinct labels.
 
     Why: the default blocks (whole families, hashed) are independent only if phenotypes of
     people in different families are; a spatially structured environment correlates them, and
@@ -830,7 +829,8 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
     blocks      'hash' (default with groups: relreg.assign_blocks, aligned with sibreg /
                 relreg fits on the same labels), 'contiguous' (default without groups), or an
                 integer block per individual
-    n_blocks    jackknife blocks (hash: the modulus; contiguous: at most this many)
+    n_blocks    jackknife blocks (hash: the modulus; contiguous: at most this many); ignored for
+                given integer blocks (B = their number of distinct labels)
     se          'sandwich' (default; Gaussian) or 'jackknife'; the delete-one-block values are
                 computed either way (result.loo, cov_jackknife)
     n_probes, seed

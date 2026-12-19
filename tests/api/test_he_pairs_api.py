@@ -620,7 +620,7 @@ def test_region_blocks_in_fit():
     region = rng.integers(0, 12, d['n'])
     blk = region_blocks(region, groups=d['fam'])
     regs = {k: v for k, v in d['regs'].items() if k != 'sib'}
-    res = he.fit_pairs(regs, d['Y'][:, 0], d['X'], blocks=blk, n_blocks=None, exclude_within=d['fam'],
+    res = he.fit_pairs(regs, d['Y'][:, 0], d['X'], blocks=blk, exclude_within=d['fam'],
                        se='jackknife', dense=False)
     assert res.block_method == 'given' and res.n_blocks == len(np.unique(blk))
     assert np.all(np.isfinite(res.var_se))
@@ -684,3 +684,36 @@ def test_dense_validation():
         he.fit_pairs({'a': bad}, y, dense=True)
     with pytest.raises(ValueError, match='must be'):
         he.fit_pairs({'a': d['Ks'][0][:50, :50]}, y, dense=True)
+
+
+def test_given_blocks_count_only_distinct_labels():
+    """Given integer blocks: B is the number of distinct labels (relabeled 0..B-1), whatever
+    n_blocks is; empty blocks (n_blocks above the labels, gaps in the labels) never enter the
+    jackknife.  Dense and sparse paths."""
+    from falconer._he_core import resolve_blocks
+    d = _dense_case(n=120)
+    rng = np.random.default_rng(11)
+    from falconer.he_pairs import region_blocks
+    blk = region_blocks(rng.integers(0, 10, d['n']), groups=d['fam'])     # 10 given blocks
+    assert len(np.unique(blk)) == 10
+    regs = {k: v for k, v in d['regs'].items() if k != 'sib'}
+    for dense in (False, True):
+        out = []
+        for nb in (None, 5, 10, 100, 250):
+            out.append(he.fit_pairs(regs, d['Y'][:, 0], d['X'], blocks=blk, n_blocks=nb,
+                                    groups=d['fam'], se='jackknife', dense=dense))
+        for r in out:
+            assert r.n_blocks == 10 and r.loo.shape[0] == 10
+            np.testing.assert_allclose(r.var_se, out[0].var_se, rtol=1e-12)
+            np.testing.assert_allclose(r.loo, out[0].loo, rtol=1e-12)
+    # gaps in the labels: same result as the compact labels
+    gap = (blk * 7 + 3)
+    a = he.fit_pairs(regs, d['Y'][:, 0], d['X'], blocks=gap, exclude_within=d['fam'], se='jackknife')
+    b = he.fit_pairs(regs, d['Y'][:, 0], d['X'], blocks=blk, exclude_within=d['fam'], se='jackknife')
+    assert a.n_blocks == 10
+    np.testing.assert_allclose(a.var_se, b.var_se, rtol=1e-12)
+    # unit level
+    bb, B, m = resolve_blocks(6, None, np.array([4, 4, 9, 9, 2, 2]), 100)
+    assert bb.tolist() == [1, 1, 2, 2, 0, 0] and B == 3 and m == 'given'
+    with pytest.raises(ValueError, match='two blocks'):
+        resolve_blocks(4, None, np.array([5, 5, 5, 5]), 100)

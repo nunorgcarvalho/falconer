@@ -38,6 +38,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import numpy as np  # noqa: E402
+import pytest  # noqa: E402
 import pandas as pd  # noqa: E402
 
 import _relreg_reference as ref_  # noqa: E402
@@ -844,7 +845,13 @@ def test_blocks_options():
     assert c.n_blocks == 50 and g.n_blocks == 20 and a.n_blocks == 100
     assert not np.allclose(a.var_a_se, base.var_a_se)
     g2 = relreg.fit(d['pi'], d['y1'], d['y2'], family=d['fam'], blocks=d['fam'] % 20, n_blocks=25, traits=d['names'])
-    assert g2.n_blocks == 25 and g2.loo_var_a.shape[2] == 25
+    assert g2.n_blocks == 20 and g2.loo_var_a.shape[2] == 20      # given blocks: n_blocks is ignored
+    np.testing.assert_allclose(g2.var_a_se, g.var_a_se, rtol=1e-12)
+    gap = relreg.fit(d['pi'], d['y1'], d['y2'], family=d['fam'], blocks=(d['fam'] % 20) * 5 + 2, traits=d['names'])
+    assert gap.n_blocks == 20
+    np.testing.assert_allclose(gap.var_a_se, g.var_a_se, rtol=1e-12)
+    with pytest.raises(ValueError, match='two blocks'):
+        relreg.fit(d['pi'], d['y1'], d['y2'], family=d['fam'], blocks=np.zeros(len(d['fam']), dtype=int), traits=d['names'])
     # each pair its own unit when no labels are given
     r = relreg.fit(d['pi'], d['y1'][:, 0], d['y2'][:, 0])
     assert any('own jackknife unit' in m for m in r.messages) and np.isclose(r.var_a[0, 0], base.var_a[0, 0])
@@ -911,7 +918,6 @@ def test_input_errors():
         (dict(traits=['a', 'a', 'b']), 'distinct'),
         (dict(blocks='random'), "'hash' or 'contiguous'"),
         (dict(blocks=np.full(len(pi), -1)), 'non-negative'),
-        (dict(blocks=fam % 20, n_blocks=10), 'must exceed'),
         (dict(n_blocks=1), 'at least 2'),
         (dict(expected=0.5), 'relationship='),
         (dict(relationship=np.where(fam % 2, 'a', 'b'), expected=0.5), '{class: value}'),

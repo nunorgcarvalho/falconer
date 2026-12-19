@@ -149,6 +149,12 @@ def main(argv=None):
             df = df.assign(N=opt.n[k % len(opt.n)])
         elif 'N' not in df.columns:
             raise SystemExit('%s has no N column: give --n' % path)
+        nv = pd.to_numeric(df['N'], errors='coerce').to_numpy(dtype=float)
+        okn = np.isfinite(nv) & (nv > 0)
+        if not okn.all():
+            # a missing N would make the imputed N of its whole window NaN
+            print('%s: %d SNPs without a positive sample size were dropped' % (path, int((~okn).sum())), flush=True)
+            df = df[okn]
         traits.append(dict(index=pd.Index(df['SNP'].values), a1=policy.encode(df['A1'].values),
                            a2=policy.encode(df['A2'].values), z=df['Z'].values.astype(float),
                            n=df['N'].values.astype(float)))

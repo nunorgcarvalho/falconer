@@ -781,3 +781,34 @@ def test_impute_unit_scale_calibrated_with_ridge_and_shrinkage():
         assert np.abs(op.r2 - emp).max() < 0.02, (ridge, shrink)         # was 0.69 vs 0.71
         _, r2d, _ = I.dense(C, typed, un, Z[0, typed], ridge=ridge, eigen_threshold=0.0, shrink=shrink)
         assert np.allclose(r2d, op.r2, atol=1e-8)
+
+
+# --- #33 sumstats impute: a typed SNP without N ------------------------------------------------
+def test_sumstats_impute_missing_n_does_not_poison_window(tmp_path):
+    import importlib.util
+    import pandas as pd
+    twas = os.path.join(ROOT, 'twas')
+    if twas not in sys.path:
+        sys.path.insert(0, twas)
+    from fasttwas.bedwrite import write_bed
+    rng = np.random.default_rng(33)
+    p, n = 40, 300
+    base = rng.normal(size=(4, n))
+    G = np.clip(np.round(1 + 0.8 * base[np.arange(p) % 4] + 0.5 * rng.normal(size=(p, n))), 0, 2)
+    snp = ['rs%d' % k for k in range(p)]
+    bim = pd.DataFrame(dict(CHR=1, SNP=snp, CM=0.0, BP=1000 + 100 * np.arange(p), A1='A', A2='G'))
+    fam = pd.DataFrame(dict(FID=['f%d' % i for i in range(n)], IID=['i%d' % i for i in range(n)], P=0, M=0, S=0, Y=-9))
+    write_bed(str(tmp_path / 'ref'), G, bim, fam)
+    typed = np.arange(0, p, 2)
+    N = np.full(len(typed), 10000.0)
+    N[3] = np.nan
+    pd.DataFrame(dict(SNP=np.array(snp)[typed], A1='A', A2='G', Z=rng.normal(size=len(typed)), N=N)).to_csv(
+        tmp_path / 'ss.txt', sep='\t', index=False, na_rep='NA')
+    spec = importlib.util.spec_from_file_location('ss_impute', os.path.join(ROOT, 'sumstats', 'impute.py'))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.main(['--sumstats', str(tmp_path / 'ss.txt'), '--bfile', str(tmp_path / 'ref'), '--out', str(tmp_path / 'o'),
+              '--min-r2', '0'])
+    out = pd.read_csv(tmp_path / 'o.ss.sumstats.gz', sep='\t')
+    imp = out[out.IMPUTED == 1]
+    assert len(imp) > 0 and np.isfinite(imp.N).all()                 # was NaN for the window

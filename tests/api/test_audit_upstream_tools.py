@@ -491,3 +491,20 @@ def test_pca_orth_rank_deficient_block():
     # span(W) (rank 4) lies inside span(Q)
     res = Wp - Q @ (Q.T @ Wp)
     assert np.linalg.norm(res) < 1e-10 * np.linalg.norm(Wp)
+
+
+# --- #22 PCA randomized on a small matrix -----------------------------------------------------
+def test_pca_randomized_small_matrix_converges():
+    from falconer import pca as P
+    rng = np.random.default_rng(0)
+    m = 400
+    f = rng.uniform(0.1, 0.9, m)
+    G = rng.binomial(2, f, size=(30, m)).astype(float)
+    r = P.pca(G, k=10, method='randomized', seed=1, max_iter=50)
+    e = P.pca(G, k=10, method='exact')
+    rel = np.abs(np.asarray(r.values) - np.asarray(e.values)) / np.asarray(e.values)
+    assert rel.max() < 1e-6, rel.max()                           # was up to 14% off, unconverged
+    G3 = rng.binomial(2, f, size=(120, m)).astype(float)
+    r3 = P.pca(G3, k=10, method='randomized', block=6, seed=1)
+    e3 = P.pca(G3, k=10, method='exact')
+    assert np.allclose(r3.values, e3.values, rtol=1e-6)

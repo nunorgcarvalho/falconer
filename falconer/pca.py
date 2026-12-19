@@ -548,12 +548,13 @@ def _randomized(Z, k, side, block, tol, max_iter, rng, say):
         KQs.append(W)
         Qb = np.hstack(Qs)
         s = Qb.shape[1]
+        lb = Qs[-1].shape[1]                     # width of the newest block (the last may be narrower)
         Tn = np.zeros((s, s))
-        Tn[:s - l, :s - l] = T
+        Tn[:s - lb, :s - lb] = T
         C = Qb.T @ W
-        Tn[:, s - l:] = C
-        Tn[s - l:, :] = C.T
-        Tn[s - l:, s - l:] = 0.5 * (C[s - l:] + C[s - l:].T)
+        Tn[:, s - lb:] = C
+        Tn[s - lb:, :] = C.T
+        Tn[s - lb:, s - lb:] = 0.5 * (C[s - lb:] + C[s - lb:].T)
         T = Tn
         th, Y = np.linalg.eigh(T)
         th, Y = th[::-1][:k], Y[:, ::-1][:, :k]
@@ -562,13 +563,14 @@ def _randomized(Z, k, side, block, tol, max_iter, rng, say):
         R = KQb @ Y - U * th
         res = np.linalg.norm(R, axis=0) / np.maximum(np.abs(th), 1e-300)
         say('randomized: block %d, %d vectors, largest relative residual %.2e' % (it, s, res.max()))
-        if res.max() <= tol:
+        if res.max() <= tol and len(th) >= k:
             conv = True
             break
-        if it >= max_iter or s + l > d:
-            conv = s >= d
+        if it >= max_iter or s >= d:
+            conv = s >= d                        # a basis of the whole space is exact
             break
-        Qs.append(_orth(W.copy(), Qb, rng))
+        # the last block is shrunk to the directions left (it used to stop one block short)
+        Qs.append(_orth(W.copy(), Qb, rng)[:, :min(l, d - s)])
     t1 = time.time()
     s_ = np.sqrt(np.maximum(th, 0.0))
     O = back(U)

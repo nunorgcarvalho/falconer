@@ -462,8 +462,10 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     calibration   the map L with b = L theta: a `rdr_ibd_grm.ClassMap`
                   (`class_map(table, calibrate_fill(ps), coverage)`; the HE-weighted map of the
                   calibrated fill, built from this fit's own moment equations, module notes),
-                  or a fixed (len(columns), 3) matrix; default IDENTITY_CALIBRATION (only for
-                  the four default columns, fully covered pairs)
+                  a `rdr_ibd_grm.MaskedFill` (`masked_fill(ps, mask_pass(...), focal=)`; the
+                  coverage-masked fill, used the same way), or a fixed (len(columns), 3)
+                  matrix; default IDENTITY_CALIBRATION (only for the four default columns,
+                  fully covered pairs)
     calibration_loo   (B, len(columns), 3) delete-one-block values of a fixed L, or None
     grm           (n, n) dense SNP relationship matrix of the people (unit diagonal, e.g.
                   `falconer.grm`), with a ClassMap only: adds the threshold term q [1, 2, 1] to
@@ -589,22 +591,26 @@ def _map_targets(cmap, table, grm, n, map_se):
     calibration, their finite-difference derivatives in the calibration's parameters (for the
     map's standard error) and, for the threshold term, 2 grm and D_TT as separate targets (Z =
     2 grm - (1 + lam) D_TT is formed in `_he_map`)."""
-    from .rdr_ibd_grm import CLASS_MAP_PARAMS
     if cmap.n != n:
-        raise ValueError('the ClassMap has coverage for %d people, y %d' % (cmap.n, n))
+        raise ValueError('the class map has coverage for %d people, y %d' % (cmap.n, n))
     t, low, dg = cmap.targets()
-    p0 = cmap.params()
+    p0 = np.asarray(cmap.params(), dtype=np.float64)
     steps = {}
     if map_se:
-        for k, nm in enumerate(CLASS_MAP_PARAMS):
-            if not np.isfinite(p0[k]) or (nm == 'tau2_uu' and cmap.uu != 'separate'):
+        from .rdr_ibd_grm import CLASS_MAP_PARAMS
+        pnames = getattr(cmap, 'param_names', CLASS_MAP_PARAMS)
+        active = getattr(cmap, 'param_active', lambda nm_: True)
+        sums_of = getattr(cmap, 'param_sums', lambda nm_: ('S_x', 'S_UU'))
+        for k, nm in enumerate(pnames):
+            if not np.isfinite(p0[k]) or not active(nm):
                 continue
             h = 1e-4 * abs(p0[k]) if p0[k] != 0 else 1e-12
             pk = p0.copy()
             pk[k] += h
             tt, ll, dd = cmap.targets(pk, suffix='@' + nm)
+            moved = sums_of(nm)
             for key in list(tt):
-                if key.startswith('S_TT'):               # observed in full: no derivative
+                if key.split('@')[0] not in moved:       # S_TT is observed in full
                     continue
                 t[key], low[key], dg[key] = tt[key], ll[key], dd[key]
             steps[nm] = h
@@ -632,7 +638,6 @@ def _he_map(res, C, info, combine):
     L = (1 + lam) L_HE + q [1, 2, 1] (L_HE alone without a grm); and the
     delete-one-block maps (the pairs' part of M, T and z removed, the calibration at its
     delete-one-block values to first order)."""
-    from .rdr_ibd_grm import CLASS_MAP_PARAMS, _CLASS_MAP_LOO
     names = list(res.target_names)
     M, DM, TM, DT = res.M, res.DM, res.target_M, res.target_DM
     base = [names.index(k) for k in ('S_TT', 'S_x', 'S_UU')]
@@ -664,10 +669,12 @@ def _he_map(res, C, info, combine):
     if iz is not None:                                   # dL / dlam
         dL = L_he - np.outer(np.linalg.solve(M, TM[:, idd])[:C], _THRESHOLD_ROW)
     B = DM.shape[0]
-    cal = info['cmap'].calibration
-    has = {}
-    if dT and getattr(cal, 'loo', None) is not None and getattr(cal, 'loo_blocks', None) is not None:
-        has = {int(b): q for q, b in enumerate(np.asarray(cal.loo_blocks).tolist())}
+    pnames = list(getattr(info['cmap'], 'param_names', ()))
+    pl = info['cmap'].param_loo() if (dT and hasattr(info['cmap'], 'param_loo')) else None
+    has, ploo = {}, None
+    if pl is not None:
+        ploo = np.asarray(pl[0], dtype=np.float64)
+        has = {int(b): q for q, b in enumerate(np.asarray(pl[1]).tolist())}
     p0 = info['params']
     Lloo = np.empty((B, C, 3))
     qloo = np.empty((B, C))
@@ -676,9 +683,9 @@ def _he_map(res, C, info, combine):
         Tb = T0 - DT0[b]
         q_ = has.get(b)
         if q_ is not None:
-            for k, nm in enumerate(CLASS_MAP_PARAMS):
+            for k, nm in enumerate(pnames):
                 if nm in dT:
-                    dv = cal.loo[q_, _CLASS_MAP_LOO[k]] - p0[k]
+                    dv = ploo[q_, k] - p0[k]
                     if np.isfinite(dv):
                         Tb = Tb + dT[nm] * dv
         zb = None if z0 is None else z0 - (DT[b, :, iz] - glam * DT[b, :, idd])

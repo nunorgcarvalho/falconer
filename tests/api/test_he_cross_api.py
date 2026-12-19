@@ -106,8 +106,8 @@ def test_one_trait_is_he_fit():
             ex = he.fit([d['Ka'], d['Kb']], y, d['X'], diagonal=diagonal, se='jackknife', n_blocks=12)
             cr = he.fit_cross([d['Ka'], d['Kb']], y, d['X'], diagonal=diagonal, n_blocks=12)
             close(cr.var[0, 0], ex.var, 1e-5, 'var, trait %d' % t, atol=1e-7)
-            close(cr.loo_var[:, 0, 0], ex.jackknife, 1e-5, 'jackknife, trait %d' % t, atol=1e-7)
-            close(cr.var_se[0, 0], ex.var_se, 1e-5, 'se, trait %d' % t, atol=1e-7)
+            close(cr.loo_var[:, 0, 0], ex.jackknife_raw, 1e-5, 'jackknife, trait %d' % t, atol=1e-7)
+            close(cr.var_se[0, 0], np.sqrt(np.diag(ex.cov_jackknife_raw)), 1e-5, 'se, trait %d' % t, atol=1e-7)
         many = he.fit_cross([d['Ka'], d['Kb']], d['Y'], d['X'], diagonal=diagonal, n_blocks=12)
         for t in range(3):
             ex = he.fit([d['Ka'], d['Kb']], d['Y'][:, t], d['X'], diagonal=diagonal, se='jackknife', n_blocks=4)

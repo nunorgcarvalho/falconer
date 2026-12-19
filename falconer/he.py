@@ -60,9 +60,13 @@ correlated), so ordinary least-squares errors over pairs are wrong.  Two methods
   individuals and every pair they belong to), reusing the full-sample projection P.  Blocks
   are contiguous runs of individuals in the order given, or whole groups (groups=, e.g.
   families, which must not be split).  It needs no distributional assumption and O(n^2)
-  work, but like any jackknife of a degree-2 U-statistic it is conservative when pair-level
-  noise dominates, i.e. in weakly related samples: in the same calibration it overstated
-  the standard error by 28% (1.28 times the standard deviation).
+  work.  A pair with its members in two blocks leaves with either block, so the plain
+  delete-one-block jackknife of a pair statistic counts its own term twice (it overstated the
+  standard error by 28% in weakly related samples).  The fit removes the second count, as
+  he_pairs.fit_pairs does: cov = cov_raw - (B - 1)/B M^-1 (sum_{b<b'} v v') M^-T with v the
+  moment residuals of the pairs across blocks b and b' (the pair-robust, dyadic variance), and
+  `jackknife` holds the delete-one-block values mapped to that covariance; the plain ones stay in
+  `jackknife_raw` / `cov_jackknife_raw`.
 
 h2 standard errors follow from cov(theta) by the delta method (sandwich) or are jackknifed
 directly.
@@ -120,12 +124,14 @@ class HEResult(Result):
     M: np.ndarray = None                # (K + 1, K + 1) the moment equations M var = q
     q: np.ndarray = None
     n_blocks: int = 0                   # jackknife blocks (0 for the sandwich)
-    jackknife: np.ndarray = None        # (n_blocks, K + 1) delete-one-block estimates of var
+    jackknife: np.ndarray = None        # (n_blocks, K + 1) delete-one-block estimates of var (cross-block pairs counted once)
+    jackknife_raw: np.ndarray = None    # the same as solved, before that correction
+    cov_jackknife_raw: np.ndarray = None  # (K + 1, K + 1) plain jackknife covariance of var
     se_probes: int = 0                  # random probes of the sandwich (0: exact traces)
     se_seed: int = None                 # seed of those probes
     individuals: np.ndarray = field(default=None, repr=False)    # rows of the input used
 
-    _dict_exclude = ('individuals',)
+    _dict_exclude = ('individuals', 'jackknife_raw')
 
     def _params(self):
         K = len(self.components)
@@ -292,6 +298,39 @@ def _deletions(G, Q, y, dG, GQ, block, diagonal, chunk):
     return Dq, DM
 
 
+def _cross_block_excess(G, Q, y, theta, block, B, chunk):
+    """sum over block pairs b < b' of v v' (K + 1, K + 1), v the moment-equation residual of the
+    pairs with one member in b and one in b': v_a = sum over those pairs of
+    2 A_a,ij (r_i r_j - sum_k theta_k K_k,ij) (the identity equation has no off-diagonal pairs,
+    v_K = 0); individuals sorted by block.  The delete-one-block jackknife removes such a pair with
+    either block, so it holds sum v v' twice where the pair-robust (dyadic) variance holds it once
+    (the same correction as he_pairs.fit_pairs; the covariate projection's share is left out)."""
+    n, K = G.n, G.K
+    r = y - Q @ (Q.T @ y)
+    starts = np.flatnonzero(np.r_[True, block[1:] != block[:-1]])
+    Mt = np.zeros((K, B, B))
+    for lo in range(0, n, chunk):
+        idx = np.arange(lo, min(n, lo + chunk))
+        Krows = [G.columns(k, idx).T.astype(np.float64) for k in range(K)]
+        fit = sum(theta[k] * Krows[k] for k in range(K))
+        res = r[idx, None] * r[None, :] - fit
+        cross = block[idx, None] != block[None, :]
+        for a in range(K):
+            E = np.where(cross, Krows[a] * res, 0.0)
+            Mt[a] += _rows_by_block(np.add.reduceat(E, starts, axis=1), block[idx], B)
+    iu = np.triu_indices(B, 1)
+    V = np.zeros((len(iu[0]), K + 1))
+    for a in range(K):
+        V[:, a] = (Mt[a] + Mt[a].T)[iu]
+    return V.T @ V
+
+
+def _rows_by_block(R, rowblock, B):
+    out = np.zeros((B, B))
+    np.add.at(out, rowblock, R)
+    return out
+
+
 def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', groups=None, n_blocks=100,
         add_intercept=True, covariate_names=None, chunk_rows=None, log=None, n_threads=1,
         n_probes=200, seed=0):
@@ -395,10 +434,20 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
             else:
                 cov = _sandwich_probes(Gs, Q, theta, M, dG, bool(diagonal), n_probes, seed)
             scov = shares_cov_delta(theta, cov, shares)
-            jk = None
+            jk = jk_raw = cov_raw = None
         else:
             Dq, DM = _deletions(Gs, Q, yk, dG, GQ, block, bool(diagonal), chunk)
             jk = np.stack([np.linalg.solve(M - DM[b], q - Dq[b]) for b in range(B)])
+            from .he_pairs import _adjust_loo
+            jk_raw = jk
+            cov_raw = jackknife_cov(jk_raw)
+            excess = ((B - 1) / B) * np.linalg.inv(M) @ _cross_block_excess(
+                Gs, Q, yk, theta, block, B, chunk) @ np.linalg.inv(M).T
+            jk = _adjust_loo(jk_raw, cov_raw, excess, K + 1)
+            if jk is None:
+                jk = jk_raw
+                say('jackknife: a delete-one-block fit failed; cov is the plain delete-one-block '
+                    'covariance (no cross-block pair correction)')
             cov, scov = jackknife_cov(jk), jackknife_cov(_shares(jk))
         timing['se'] = time.time() - t0
     shares_se = _sd(scov)
@@ -406,7 +455,7 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
         components=comps, covariates=list(cnames), n=int(n), var=theta, var_se=_sd(cov), cov=cov,
         pve=shares[:K + 1], pve_se=shares_se[:K + 1], pve_cov=scov[:K + 1, :K + 1],
         h2=float(shares[K + 1]), h2_se=float(shares_se[K + 1]), se_method=se, diagonal=bool(diagonal),
-        M=M, q=q, n_blocks=B, jackknife=jk, se_probes=n_probes, se_seed=seed, individuals=np.sort(keep), messages=msgs,
+        M=M, q=q, n_blocks=B, jackknife=jk, jackknife_raw=jk_raw, cov_jackknife_raw=cov_raw, se_probes=n_probes, se_seed=seed, individuals=np.sort(keep), messages=msgs,
         diagnostics=dict(condition=float(np.linalg.cond(M)), n_covariates=int(Q.shape[1])))
     say('Haseman-Elston regression (%s), n = %d, standard errors: %s'
         % ('with the squares' if diagonal else 'distinct pairs', n,

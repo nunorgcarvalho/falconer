@@ -136,7 +136,10 @@ def test_equals_he_fit():
     hj = he.fit([K, S], y, X, se='jackknife', groups=fam, n_blocks=20)
     np.testing.assert_allclose(r0.var, h.var, rtol=1e-6, atol=1e-7)          # he.fit: single precision
     np.testing.assert_allclose(r0.var_se, h.var_se, rtol=1e-5)
-    np.testing.assert_allclose(r0.loo_raw[:, :3], hj.jackknife, rtol=1e-5, atol=1e-7)
+    np.testing.assert_allclose(r0.loo_raw[:, :3], hj.jackknife_raw, rtol=1e-5, atol=1e-7)
+    np.testing.assert_allclose(r0.loo[:, :3], hj.jackknife, rtol=1e-4, atol=1e-6)
+    np.testing.assert_allclose(r0.cov_jackknife[:3, :3], hj.cov, rtol=1e-3, atol=1e-7)
+    np.testing.assert_allclose(r0.cov_jackknife_raw[:3, :3], hj.cov_jackknife_raw, rtol=1e-4, atol=1e-8)
     np.testing.assert_allclose(r1.var_se, r0.var_se, rtol=0.1)
     assert r0.se_probes == 0 and r1.se_probes == 400
     assert r0.cov_jackknife.shape == (4, 4)

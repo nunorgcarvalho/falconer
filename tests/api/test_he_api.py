@@ -106,6 +106,17 @@ def he_se_vector(r):
     return np.concatenate([r.var_se, r.pve_se[:K], [r.h2_se]])
 
 
+def he_raw_se_vector(r):
+    """he_se_vector from the plain delete-one-block values (before the cross-block pair
+    correction), which the dense reference computes."""
+    from falconer.he import _shares
+    from falconer._he_core import jackknife_cov
+    K = len(r.components)
+    jk = r.jackknife_raw
+    sd = lambda L: np.sqrt(np.diag(jackknife_cov(L)))
+    return np.concatenate([sd(jk), sd(_shares(jk))[:K], [sd(_shares(jk))[K + 1]]])
+
+
 # ---------------------------------------------------------------------------------------
 def test_matches_dense_reference():
     """Estimates and jackknife SEs, both variants, with and without covariates, small row
@@ -120,7 +131,7 @@ def test_matches_dense_reference():
             ref = reference(y, [single(Ka), single(Kb)], C_, diagonal, block)
             what = 'diagonal=%s, covariates=%s' % (diagonal, C_ is not None)
             close(he_vector(r), ref['est'], 1e-5, what + ': estimates')
-            close(he_se_vector(r), ref['jk_se'], 1e-4, what + ': jackknife SEs')
+            close(he_raw_se_vector(r), ref['jk_se'], 1e-4, what + ': jackknife SEs')
             assert r.n_blocks == 9 and r.jackknife.shape == (9, 3) and r.diagonal is diagonal
             assert r.diagnostics['n_covariates'] == (1 if C_ is None else 3)
             close(r.pve.sum(), 1.0, 1e-12, 'shares sum to one')
@@ -224,7 +235,7 @@ def test_groups_stay_in_one_block():
     block = code * 10 // (n // 3)
     ref = reference(y, [single(Ka)], None, False, block)
     close(he_vector(r), ref['est'], 1e-5, 'estimates')
-    close(he_se_vector(r), ref['jk_se'], 1e-4, 'jackknife SEs over groups')
+    close(he_raw_se_vector(r), ref['jk_se'], 1e-4, 'jackknife SEs over groups')
     close(r.individuals, np.arange(n), 0, 'individuals in input order')
 
 
@@ -301,7 +312,7 @@ def test_indefinite_matrices():
         close(he_vector(r), ref['est'], 1e-5, 'indefinite: estimates')
         close(r.cov, ref['cov'], 1e-4, 'indefinite: sandwich', atol=1e-8)
         rj = he.fit([K, X], y, grm_names=['snp', 'cross'], diagonal=diagonal, se='jackknife', n_blocks=8)
-        close(he_se_vector(rj), ref['jk_se'], 1e-4, 'indefinite: jackknife')
+        close(he_raw_se_vector(rj), ref['jk_se'], 1e-4, 'indefinite: jackknife')
 
 
 def test_agrees_with_greml():
@@ -354,3 +365,25 @@ if __name__ == '__main__':
         fn()
         print('%-50s ok  (%.1f s)' % (name, time.time() - t0))
     print('\n%d / %d passed' % (len(tests), len(tests)))
+
+
+def test_jackknife_counts_cross_block_pairs_once():
+    """Unrelated people with a GRM (pair-level noise dominates): over phenotypes the plain
+    delete-one-block jackknife overstates the empirical SD (about 1.4 times); the corrected
+    one (the default) is close to it."""
+    rng = np.random.default_rng(3)
+    n, m, T = 400, 1500, 40
+    Z = rng.binomial(2, rng.uniform(0.1, 0.5, m), (n, m)).astype(float)
+    Z = (Z - Z.mean(0)) / Z.std(0)
+    G = Z @ Z.T / m
+    out = [he.fit([G], Z @ rng.normal(0, np.sqrt(0.5 / m), m) + rng.normal(0, np.sqrt(0.5), n),
+                  se='jackknife', groups=np.arange(n), n_blocks=50) for _ in range(T)]
+    sd = np.array([r.var[:2] for r in out]).std(0, ddof=1)
+    jk = np.mean([np.sqrt(np.diag(r.cov)[:2]) for r in out], 0) / sd
+    raw = np.mean([np.sqrt(np.diag(r.cov_jackknife_raw)[:2]) for r in out], 0) / sd
+    assert np.all(raw > 1.25), raw
+    assert np.all(np.abs(jk - 1) < 0.2), jk
+    r = out[0]
+    jc = lambda L: (len(L) - 1) / len(L) * (L - L.mean(0)).T @ (L - L.mean(0))
+    np.testing.assert_allclose(jc(r.jackknife), r.cov, rtol=1e-8, atol=1e-12)
+    np.testing.assert_allclose(jc(r.jackknife_raw), r.cov_jackknife_raw, rtol=1e-8, atol=1e-12)

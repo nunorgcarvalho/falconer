@@ -176,8 +176,10 @@ def bf_bf(bf1, bf2, snps1=None, snps2=None, p1=1e-4, p2=1e-4, p12=5e-6, overlap_
     if trim_by_posterior:
         keep = ~((prop1[ti] < overlap_min) | (prop2[tj] < overlap_min))
         if not keep.any():
-            ph0_1 = pp1[:, -1] if null1 else 1.0 - pp1.sum(1)
-            ph0_2 = pp2[:, -1] if null2 else 1.0 - pp2.sum(1)
+            # without a null column the null has no prior mass: PP.H0 is 0 (1 - sum(pp) is
+            # only that up to rounding, and can come out negative)
+            ph0_1 = pp1[:, -1] if null1 else np.zeros(pp1.shape[0])
+            ph0_2 = pp2[:, -1] if null2 else np.zeros(pp2.shape[0])
             s = pd.DataFrame({'nsnps': len(isnps), 'hit1': snps1[pp1.argmax(1)][ti], 'hit2': snps2[pp2.argmax(1)][tj],
                               'PP.H0.abf': np.minimum(ph0_1[ti], ph0_2[tj])})
             for c in PP_COLS[1:]:

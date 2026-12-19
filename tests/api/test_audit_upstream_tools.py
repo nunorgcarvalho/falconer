@@ -286,8 +286,19 @@ def test_coloc_bf_bf_prior_weights_follow_null_column():
 # --- #28 coloc combine: rounding in log(exp(x) - exp(y)) --------------------------------------
 def test_coloc_logdiff_clamped():
     from falconer import coloc as C
-    with np.errstate(all='raise'):
-        pass
     v = C._logdiff(0.0, 1e-12)                       # x < y by rounding: was NaN
     assert v == -np.inf
     assert C._logdiff(1.0, 0.0) == pytest.approx(np.log(np.e - 1.0))
+
+
+# --- #34 coloc bf_bf: PP.H0 when no pair passes overlap_min and there is no null column -------
+def test_coloc_bf_bf_no_pair_ph0_is_zero():
+    from falconer import coloc as C
+    rng = np.random.default_rng(34)
+    for _ in range(50):
+        bf1 = np.r_[8.0, rng.normal(0, 1, 3)][None, :]       # signal at a, shares c, d only
+        bf2 = np.r_[rng.normal(0, 1, 3), 8.0][None, :]       # signal at f
+        r = C.bf_bf(bf1, bf2, snps1=list('abcd'), snps2=list('cdef'), overlap_min=0.99)
+        assert r['results'] is None                          # the no-pair fallback
+        ph0 = r['summary']['PP.H0.abf'].values
+        assert (ph0 == 0.0).all(), ph0                       # was 1 - sum(pp): +-4e-16

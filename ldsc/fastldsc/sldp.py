@@ -461,28 +461,34 @@ def signflip(q, T, mode='sum'):
         raise ValueError('only --stat sum is implemented')
     q = np.ascontiguousarray(q, dtype=np.float64)
     score = q.sum()
+    T = int(T)
     null = np.zeros(T)
     current, block = 0, 100000
     lib = kernel.load()
     p = None
-    while current < len(null):
+    while current < T:
+        # draw only the replicates still needed, so p is over T (or fewer) populated draws;
+        # the first `take` rows of a block are the same draws, so the stream matches SLDP's
+        take = min(block, T - current)
         if lib is not None and not os.environ.get('FASTLDSC_NO_FASTFLIP'):
             st_ = np.random.get_state()
             key = np.ascontiguousarray(st_[1], dtype=np.uint32).copy()
             pos = np.array([st_[2]], dtype=np.int32)
-            buf = np.empty(block)
-            lib.fl_signflip(kernel.ptr(key), kernel.ptr(pos), kernel.ptr(q), len(q), block, kernel.ptr(buf))
+            buf = np.empty(take)
+            lib.fl_signflip(kernel.ptr(key), kernel.ptr(pos), kernel.ptr(q), len(q), take, kernel.ptr(buf))
             np.random.set_state((st_[0], key, int(pos[0]), st_[3], st_[4]))
-            null[current:current + block] = buf[:len(null[current:current + block])]
+            null[current:current + take] = buf
         else:
-            s = (-1) ** np.random.binomial(1, 0.5, size=(block, len(q)))
-            null[current:current + block] = s.dot(q)[:len(null[current:current + block])]
-        current += block
-        p = max(1, ((np.abs(null) >= np.abs(score)).sum())) / float(current)
+            s = (-1) ** np.random.binomial(1, 0.5, size=(take, len(q)))
+            null[current:current + take] = s.dot(q)
+        current += take
+        p = max(1, int((np.abs(null[:current]) >= np.abs(score)).sum())) / float(current)
         if p >= 0.01:
             break
-    se = np.abs(score) / np.sqrt(st.chi2.isf(p, 1))
-    return p, score / se
+    # z = score / se with se = |score| / sqrt(chi2.isf(p, 1)); written without the division so
+    # that score = 0 (p = 1) gives z = 0 rather than 0/0
+    z = float(np.sign(score)) * np.sqrt(st.chi2.isf(p, 1))
+    return p, z
 
 
 def _read_RV(stem, c, want_R=True):

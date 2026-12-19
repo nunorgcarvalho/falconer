@@ -25,3 +25,24 @@ def test_sldp_truncated_keeps_crossing_value():
     assert S.truncated(np.array([.5, .5]), 100) == 2
     # cumulative share short of pct by rounding: keep everything
     assert S.truncated(np.array([1.0, 1e-17]), 100.0 + 1e-12) == 2
+
+
+# --- #3 SLDP sign-flip p-value over T draws ---------------------------------------------------
+@pytest.mark.parametrize('fallback', [False, True])
+def test_sldp_signflip_p_over_populated_draws(fallback, monkeypatch):
+    S = import_tool('fastldsc', 'sldp')
+    if fallback:
+        monkeypatch.setenv('FASTLDSC_NO_FASTFLIP', '1')
+    rng = np.random.default_rng(3)
+    q = rng.normal(size=12)
+    signs = 1 - 2 * ((np.arange(2 ** 12)[:, None] >> np.arange(12)) & 1)
+    exact = np.mean(np.abs(signs @ q) >= abs(q.sum()))
+    np.random.seed(11)
+    p, z = S.signflip(q, 1000)
+    assert abs(p - exact) < 0.06, (p, exact)       # was deflated ~100-fold (1000 / 1e5)
+    assert np.isfinite(z)
+    # score exactly 0: p = 1 and z = 0 (was p = T / 1e5 and z = NaN)
+    q0 = np.array([1.0, -1.0, 2.0, -2.0])
+    np.random.seed(1)
+    p0, z0 = S.signflip(q0, 1000)
+    assert p0 == 1.0 and z0 == 0.0

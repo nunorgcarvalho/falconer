@@ -46,7 +46,9 @@ class _Model(object):
         v = np.zeros(self.n)
         for t, s in zip(theta, comps):
             v += t * s
-        if not np.all(np.isfinite(v)) or np.any(v == 0.0):
+        # V must be positive definite: an indefinite V (ve < 0 on a rank-deficient kinship)
+        # can have a larger |V|-based "likelihood" than any admissible point
+        if not np.all(np.isfinite(v)) or np.any(v <= 0.0):
             return None
         d = 1.0 / v
         DX = Xt * d[:, None]
@@ -56,9 +58,9 @@ class _Model(object):
             sgn, ld_x = np.linalg.slogdet(XDX)
         except np.linalg.LinAlgError:
             return None
-        if sgn == 0 or not np.all(np.isfinite(W)):
+        if sgn <= 0 or not np.all(np.isfinite(W)):
             return None
-        logdet = float(np.sum(np.log(np.abs(v))))
+        logdet = float(np.sum(np.log(v)))
         q = d * yt - DX @ (W @ (DX.T @ yt))                 # U' P y
         yPy = float(yt @ q)
         logL = -0.5 * (logdet + ld_x + yPy)
@@ -107,6 +109,9 @@ def _polish(model, theta, st):
             break
         moved = False
         for _h in range(30):
+            if np.any(theta + delta < 0.0):          # variance components stay >= 0
+                delta = 0.5 * delta
+                continue
             st2 = model.at(theta + delta)
             if st2 is not None and np.isfinite(st2['logL']) and st2['logL'] >= st['logL']:
                 theta, st, moved = theta + delta, st2, True

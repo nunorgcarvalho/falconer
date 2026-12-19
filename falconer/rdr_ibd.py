@@ -1367,7 +1367,13 @@ def constrained_vp(classes, contrast, *, combine='ols', cross=True, weight_cov=N
               HE map and the threshold term, v_p was off by -0.071 (0.021) with such GLS
               weights and -0.016 (0.023) with OLS, while the map's misfit Delta predicted only
               +0.001 for those weights (v_p moves by -w' Delta / w' l_p).  'gls_own' keeps those
-              own-phenotype weights, for diagnostics only.
+              own-phenotype weights, for diagnostics only.  Recommended when a cohort of
+              phenotypes is available: 'gls' with weight_cov from `constrained_weights` over
+              the other phenotypes (GLS-(i)).  In the 20-cohort validation (calibrated fill,
+              threshold term) its v_p error was -0.009 (0.022) against OLS's -0.016 (0.023) and
+              the own weights' -0.071 (0.021), the SD of its errors 0.567 against 0.590 (OLS)
+              and 0.549 (own: it keeps about 57% of GLS's variance gain), with calibrated SEs
+              (SD / SE 1.01 for both OLS and GLS-(i)).
     weight_cov    (3, 3) the covariance whose inverse weights combine='gls' (`ConstrainedResult.
               theta_resid_cov` averaged over phenotypes, `constrained_weights`)
     overid_cov    (C, C) the Omega of the overidentification statistic, likewise not from the
@@ -1422,6 +1428,9 @@ def constrained_vp(classes, contrast, *, combine='ols', cross=True, weight_cov=N
     V12 = V_TO_THETA[:, :2]
     g = V_TO_THETA[:, 2]
     yv = th - V12 @ v12
+    # D R D here, also for the check: unlike on b (`_overid_b`), theta's own covariance with the
+    # jackknife cross-covariance made the 2-df check far too large in validation (6 cohorts: median
+    # mean 4.8, 19% rejected at 0.05, against 1.5 and 2% with D R D) and the v_p SEs 6% too large
     Sy = St + V12 @ Sv @ V12.T - Ctv @ V12.T - V12 @ Ctv.T
     if combine == 'gls':
         W = np.linalg.pinv(np.asarray(weight_cov, dtype=np.float64))

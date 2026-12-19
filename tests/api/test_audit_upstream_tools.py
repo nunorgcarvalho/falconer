@@ -260,3 +260,24 @@ def test_susie_small_scale_phenotype_not_floored():
     y = X[:, 4] * 0.6 + rng.normal(size=n)
     pip = S.susie(X, y * 1e-9, L=2, prior_tol=0).pip
     assert pip[4] + pip[5] > 0.99                        # was 0 (nothing found)
+
+
+# --- #9 coloc bf_bf with prior weights ---------------------------------------------------------
+def test_coloc_bf_bf_prior_weights_per_variant_posterior():
+    from falconer import coloc as C
+    lb = np.array([[5.0, 5.0]])
+    r = C.bf_bf(lb, lb, prior_weights1=[1e4, 1.0], prior_weights2=[1e4, 1.0])
+    w = np.array([1e4, 1.0]) ** 2
+    assert np.allclose(r['results'][0], w / w.sum(), rtol=1e-6)    # was [0.5, 0.5]
+
+
+def test_coloc_bf_bf_prior_weights_follow_null_column():
+    from falconer import coloc as C
+    bf = np.array([[0.0, 8.0, 0.5, 0.2]])                           # column 0 is the null
+    snps = ['null', 'a', 'b', 'c']
+    r1 = C.bf_bf(bf, bf, snps1=snps, snps2=snps, prior_weights1=[1, 5, 1, 1], prior_weights2=[1, 5, 1, 1])
+    o = [1, 2, 3, 0]
+    s2 = [snps[k] for k in o]
+    r2 = C.bf_bf(bf[:, o], bf[:, o], snps1=s2, snps2=s2, prior_weights1=[5, 1, 1, 1],
+                 prior_weights2=[5, 1, 1, 1])
+    assert np.allclose(r1['summary'][C.PP_COLS].values, r2['summary'][C.PP_COLS].values, rtol=1e-10)

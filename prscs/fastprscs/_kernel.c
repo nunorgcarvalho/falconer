@@ -429,7 +429,13 @@ typedef struct {
     double alpha, t, sv, eta, zeta, theta, xi, p, r, td, sd, q, c1, c2, fin1, fin2;
 } gigs_t;
 
+/* Below this b (a Gamma draw that underflowed, or b = 0) the rejection constants are 0/0 and
+ * every draw was NaN; GIG is continuous in b, so b is floored here (the b -> 0 limit is a
+ * Gamma for p > 0 and a point mass at 0 for p < 0, both matched by the floored sampler). */
+#define GIG_B_MIN 1e-300
+
 static inline void gig_setup(const gigc_t *g, double a, double b, gigs_t *o) {
+    if (!(b > GIG_B_MIN)) b = GIG_B_MIN;
     const double lam = g->lam;
     const double omega = sqrt(a * b);
     const double alpha = sqrt(omega * omega + g->lam2) - lam;

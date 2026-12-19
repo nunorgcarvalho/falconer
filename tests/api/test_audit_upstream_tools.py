@@ -425,3 +425,21 @@ def test_prscs_numpy_stream_low_rank_ld_raises_not_crashes():
     r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, cwd=ROOT)
     assert r.returncode == 0, (r.returncode, r.stderr[-1500:])      # was SIGSEGV (-11)
     assert 'VALUEERROR' in r.stdout
+
+
+# --- #26 PRS-CS GIG sampler at b -> 0 ---------------------------------------------------------
+def test_prscs_gig_degenerate_b_matches_gamma_limit():
+    import ctypes
+    from scipy import stats
+    kernel = import_tool('fastprscs', 'kernel')
+    L = kernel.lib()
+    n = 20000
+    for p in (0.5, 1.5):
+        for bv in (0.0, 1e-316):
+            a, b, out = np.full(n, 2.0), np.full(n, bv), np.empty(n)
+            s = kernel.rng_state(np.random.RandomState(1))
+            L.fp_gig_fill(ctypes.byref(s), p, kernel.dptr(a), kernel.dptr(b), n, kernel.dptr(out))
+            assert np.isfinite(out).all(), (p, bv)                  # was NaN
+            # the b -> 0 limit: Gamma(shape p, rate a / 2)
+            g = np.random.default_rng(2).gamma(p, 1.0, n)
+            assert stats.ks_2samp(out, g).pvalue > 0.001, (p, bv)

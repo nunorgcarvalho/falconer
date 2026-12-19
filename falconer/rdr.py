@@ -1230,7 +1230,10 @@ def _ols_pc_effects(G, y, X, C, var, n_threads):
     n = len(y)
     A = np.column_stack([np.ones(n)] + ([] if X is None else [X]) + [C])
     Qa, Ra = np.linalg.qr(A)
-    keep = np.abs(np.diag(Ra)) > 1e-10 * np.abs(Ra).max()
+    # column j is kept iff its residual on the earlier columns is not negligible relative to
+    # its own norm (a small-scale but independent column is kept; cf. the batch-1
+    # `falconer._linalg.independent_columns` helper, to switch to once both merge)
+    keep = np.abs(np.diag(Ra)) > 1e-10 * np.linalg.norm(A, axis=0)
     pc_cols = np.arange(A.shape[1] - C.shape[1], A.shape[1])
     keep_pc = keep[pc_cols]
     A = A[:, keep]

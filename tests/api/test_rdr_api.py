@@ -550,3 +550,21 @@ def test_sparse_missing_rows_subset_the_pair_sets():
     k = pi > 0                                              # row 0 has no phenotype
     b = rdr.fit(sub, y[used], method='he', pairs=(pi[k] - 1, px[k] - 1))
     np.testing.assert_allclose(a.var, b.var, rtol=1e-10)
+
+
+def test_ols_pc_effects_keeps_small_scale_independent_columns():
+    """The PC columns kept by the sparse fit's OLS step: an exact duplicate of an earlier column
+    is dropped, an independent column is kept however small its scale against the others
+    (the tolerance is relative to each column's own norm)."""
+    import scipy.sparse as sps
+    from falconer.he_pairs import SparseGRMs
+    rng = np.random.default_rng(2)
+    n = 50
+    G = SparseGRMs([sps.identity(n, format='csr')])
+    X = 1e3 * rng.normal(size=(n, 1))
+    pc = rng.normal(size=n)
+    C = np.column_stack([pc, pc, 1e-9 * rng.normal(size=n)])   # duplicate, then tiny scale
+    y = rng.normal(size=n)
+    beta, cov, cols = rdr._ols_pc_effects(G, y, X, C, np.array([0.5, 0.5]), 1)
+    assert cols.tolist() == [0, 2]
+    assert beta.shape == (2,) and cov.shape == (2, 2)

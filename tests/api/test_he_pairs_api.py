@@ -495,3 +495,83 @@ def test_fit_pairs_models_shares_regressors():
         assert back[m][0].diagnostics['path'] == 'sparse'
     with pytest.raises(ValueError, match='names'):
         he.fit_pairs_models(models, d['Y'], names=['x'])
+
+
+# ---- IBD-length band matrices from a segment table ------------------------------------------------
+
+def _segments(rng, n=40, S=600):
+    i = rng.integers(0, n, S)
+    x = (i + rng.integers(1, n, S)) % n                  # never i
+    return i, x, rng.exponential(8.0, S)
+
+
+def test_band_matrices_by_hand():
+    """Each band sums length / (2 L) over its segments, symmetric with a zero diagonal; bands
+    are half-open [lo, hi); the other forms, the nested forms, the remainder and chunks agree."""
+    from falconer.he_pairs import band_matrices, band_name
+    rng = np.random.default_rng(11)
+    n, L = 40, 3500.0
+    i, x, ln = _segments(rng, n)
+    ln[:3] = [2.0, 5.0, 100.0]                           # on the edges: in the band above
+    edges = [2, 5, 13, 35, 100]
+    D = band_matrices(i, x, ln, edges, n, genome_length=L)
+    assert list(D) == ['b100', 'b35_100', 'b13_35', 'b5_13', 'b2_5']
+    cuts = edges + [np.inf]
+    for lo, hi in zip(cuts[:-1], cuts[1:]):
+        ref = np.zeros((n, n))
+        for a, b, v in zip(i, x, ln):
+            if lo <= v < hi:
+                ref[a, b] += v / (2 * L)
+                ref[b, a] += v / (2 * L)
+        np.testing.assert_allclose(D[band_name(lo, hi)], ref, rtol=1e-12, atol=1e-15)
+    Sd = band_matrices(i, x, ln, edges, n, genome_length=L, form='sparse')
+    Tb = band_matrices(i, x, ln, edges, n, genome_length=L, form='table')
+    for nm in D:
+        np.testing.assert_allclose(Sd[nm].toarray(), D[nm], rtol=1e-12, atol=1e-15)
+        a, b, v = Tb[nm]
+        assert np.all(a < b)
+        T_ = np.zeros((n, n))
+        T_[a, b] = v
+        np.testing.assert_allclose(T_ + T_.T, D[nm], rtol=1e-12, atol=1e-15)
+    C = band_matrices(i, x, ln, edges, n, genome_length=L, cumulative=True)
+    assert list(C) == ['ge100', 'ge35', 'ge13', 'ge5', 'ge2']
+    np.testing.assert_allclose(C['ge13'], D['b100'] + D['b35_100'] + D['b13_35'], rtol=1e-12)
+    Kall = sum(D.values()) + band_matrices(i, x, ln, [0, 2], n, genome_length=L)['b0_2']
+    np.fill_diagonal(Kall, 0.7)
+    R = band_matrices(i, x, ln, edges, n, genome_length=L, remainder=Kall)
+    full = band_matrices(i, x, ln, [0] + edges, n, genome_length=L)
+    np.testing.assert_allclose(R['b0_2'], full['b0_2'], atol=1e-14)
+    half = len(i) // 2
+    for form in ('dense', 'sparse'):
+        acc = band_matrices(i[:half], x[:half], ln[:half], edges, n, genome_length=L, form=form)
+        acc = band_matrices(i[half:], x[half:], ln[half:], edges, n, genome_length=L, form=form, out=acc)
+        for nm in D:
+            A = acc[nm].toarray() if form == 'sparse' else acc[nm]
+            np.testing.assert_allclose(A, D[nm], rtol=1e-12, atol=1e-15)
+    np.testing.assert_allclose(band_matrices(i, x, ln, edges, n, scale=2.0)['b2_5'],
+                               D['b2_5'] * 2.0 * 2 * L, rtol=1e-12)
+
+
+def test_band_matrices_validation_and_fit():
+    """Bad inputs are refused; dense and table bands give the same fit_pairs fit."""
+    from falconer.he_pairs import band_matrices
+    rng = np.random.default_rng(12)
+    n = 60
+    i, x, ln = _segments(rng, n, 3000)
+    with pytest.raises(ValueError, match='genome_length'):
+        band_matrices(i, x, ln, [2, 5], n)
+    with pytest.raises(ValueError, match='ascending'):
+        band_matrices(i, x, ln, [5, 2], n, genome_length=100.0)
+    with pytest.raises(ValueError, match='distinct'):
+        band_matrices([1], [1], [3.0], [2], n, genome_length=100.0)
+    with pytest.raises(ValueError, match='lie in'):
+        band_matrices([1], [n], [3.0], [2], n, genome_length=100.0)
+    edges = [0, 5, 13]
+    D = band_matrices(i, x, ln, edges, n, genome_length=100.0)
+    Tb = band_matrices(i, x, ln, edges, n, genome_length=100.0, form='table')
+    y = rng.normal(size=n)
+    kw = dict(n_blocks=6, n_probes=20, dense=False)
+    a = he.fit_pairs(D, y, **kw)
+    b = he.fit_pairs(Tb, y, pairs=None, **kw)
+    np.testing.assert_allclose(a.estimates, b.estimates, rtol=1e-10)
+    np.testing.assert_allclose(a.cov_sandwich, b.cov_sandwich, rtol=1e-10)

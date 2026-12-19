@@ -177,7 +177,7 @@ from ._he_core import (jackknife_cov, make_logger, orthonormalize_covariates,
 from .results import Result
 
 __all__ = ['HEPairsResult', 'SparseGRMs', 'fit_pairs', 'fit_pairs_models', 'table_regressors',
-           'group_matrix', 'sibling_matrix']
+           'group_matrix', 'sibling_matrix', 'band_matrices', 'band_name']
 
 _EXACT_SANDWICH_MAX_N = 6000
 
@@ -337,6 +337,111 @@ def sibling_matrix(mother, father, *, diag=1.0):
                    dtype=object)
     lab = np.array([None if v is None else '%s|%s' % v for v in lab], dtype=object)
     return group_matrix(lab, diag=diag)
+
+
+def band_name(lo, hi):
+    """The name of the IBD-length band [lo, hi) cM: 'b2_5', or 'b100' for [100, inf)."""
+    return 'b%g' % lo + ('' if not np.isfinite(hi) else '_%g' % hi)
+
+
+def band_matrices(i, x, length, edges, n, *, genome_length=None, scale=None, form='dense',
+                  cumulative=False, remainder=None, out=None):
+    """Relatedness matrices by IBD segment length, straight from a segment table.
+
+    i, x        (S,) row indices of the two members of each segment's pair (i != x, any order;
+                a pair may have many segments, for example one per pair of haplotypes)
+    length      (S,) segment lengths (cM)
+    edges       ascending cut points [e_0, e_1, ..., e_m]: bands [e_0, e_1), ..., [e_m, inf).
+                Segments shorter than e_0 are left out (see remainder)
+    n           number of individuals (rows of the matrices)
+    genome_length
+                total length L of the genome (cM): a segment adds length / (2 L) to its pair, so
+                the bands sum to the IBD share (1/2 for full siblings on average, summing the
+                segments of the 4 pairs of haplotypes).  Or give `scale` (value = length * scale)
+    form        'dense' ((n, n) arrays), 'sparse' (scipy CSR) or 'table' ((i, x, values) pair
+                tables, one row per pair with i < x); all are regressors fit_pairs takes
+    cumulative  False: the bands; True: the nested forms, band [e_k, inf) for every k (named
+                'ge<e_k>'), K_{>=e_k} = sum of the bands from e_k up
+    remainder   an (n, n) matrix of relatedness from IBD of every length (K_all; its diagonal is
+                ignored): adds the band below e_0, K_all - sum of the bands (named
+                band_name(0, e_0)), so that nothing is left out (form 'dense' only)
+    out         a dict returned by an earlier call (same edges, form 'dense' or 'sparse'): the
+                segments are added to it, so a large table can be passed in chunks (give
+                remainder with the last chunk only)
+
+    Returns {name: matrix}, longest band first, names from band_name ('b100', 'b35_100', ...).
+    The diagonals are 0 (fit_pairs then takes them as 0; var_e holds the self terms).
+
+    Cost O(S) plus the matrices (8 n^2 bytes each for 'dense'; at n = 20,000 that is 3.2 GB a
+    band, so prefer 'sparse' or 'table' for the long bands, which few pairs carry)."""
+    sp = _sparse()
+    i = np.asarray(i).reshape(-1)
+    x = np.asarray(x).reshape(-1)
+    ln = np.asarray(length, dtype=np.float64).reshape(-1)
+    if not (len(i) == len(x) == len(ln)):
+        raise ValueError('i, x and length must have the same length')
+    if len(i) and (i.dtype.kind not in 'iu' or x.dtype.kind not in 'iu'):
+        if not (np.all(np.mod(i, 1) == 0) and np.all(np.mod(x, 1) == 0)):
+            raise ValueError('i and x must be integer row indices')
+    i, x = i.astype(np.int64), x.astype(np.int64)
+    n = int(n)
+    if len(i) and (min(i.min(), x.min()) < 0 or max(i.max(), x.max()) >= n):
+        raise ValueError('row indices must lie in [0, %d)' % n)
+    if np.any(i == x):
+        raise ValueError('a segment joins two distinct people (i == x found)')
+    if not np.all(np.isfinite(ln)) or np.any(ln < 0):
+        raise ValueError('segment lengths must be finite and non-negative')
+    e = np.asarray(edges, dtype=np.float64).reshape(-1)
+    if e.size == 0 or np.any(np.diff(e) <= 0) or not np.all(np.isfinite(e)) or e[0] < 0:
+        raise ValueError('edges must be finite, non-negative and strictly ascending')
+    if (genome_length is None) == (scale is None):
+        raise ValueError('give genome_length (values are IBD shares) or scale, not both')
+    sc = float(scale) if scale is not None else 1.0 / (2.0 * float(genome_length))
+    if form not in ('dense', 'sparse', 'table'):
+        raise ValueError("form must be 'dense', 'sparse' or 'table', got %r" % (form,))
+    if remainder is not None and form != 'dense':
+        raise ValueError("remainder needs form='dense'")
+    if out is not None and form == 'table':
+        raise ValueError("out (adding chunks) needs form 'dense' or 'sparse'")
+    hi = np.r_[e[1:], np.inf]
+    order = np.argsort(-e, kind='stable')                   # longest first
+    names = [('ge%g' % e[k]) if cumulative else band_name(e[k], hi[k]) for k in order]
+    band = np.searchsorted(e, ln, side='right') - 1         # -1: below e_0
+    r_, c_ = np.minimum(i, x), np.maximum(i, x)
+    res = {} if out is None else out
+    if out is not None and set(out) - {band_name(0, e[0])} != set(names):
+        raise ValueError('out does not hold the bands of these edges')
+    for k, nm in zip(order, names):
+        sel = band >= k if cumulative else band == k
+        rr, cc, vv = r_[sel], c_[sel], ln[sel] * sc
+        if form == 'table':
+            key = rr * n + cc
+            uk, inv = np.unique(key, return_inverse=True)
+            res[nm] = (uk // n, uk % n, np.bincount(inv.reshape(-1), weights=vv, minlength=len(uk)))
+        elif form == 'sparse':
+            M = sp.coo_matrix((np.r_[vv, vv], (np.r_[rr, cc], np.r_[cc, rr])), shape=(n, n)).tocsr()
+            M.sum_duplicates()
+            res[nm] = M if nm not in res else (res[nm] + M).tocsr()
+        else:
+            M = res.get(nm)
+            if M is None:
+                M = res[nm] = np.zeros((n, n))
+            flat = M.reshape(-1)
+            np.add.at(flat, rr * n + cc, vv)
+            np.add.at(flat, cc * n + rr, vv)
+    if remainder is not None:
+        K = np.asarray(remainder, dtype=np.float64)
+        if K.shape != (n, n):
+            raise ValueError('remainder must be (%d, %d)' % (n, n))
+        rem = K.copy()
+        np.fill_diagonal(rem, 0.0)
+        if cumulative:
+            rem -= res[names[-1]]                           # K_{>= e_0}
+        else:
+            for nm in names:
+                rem -= res[nm]
+        res[band_name(0, e[0])] = rem
+    return res
 
 
 # ---------------------------------------------------------------------------------------------

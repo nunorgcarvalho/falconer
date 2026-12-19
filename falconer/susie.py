@@ -697,7 +697,7 @@ def susie(X, y, L=10, scaled_prior_variance=0.2, residual_variance=None, prior_w
     Xp = A if kind == 'factor' else X
 
     def cs_fun(fit):
-        if coverage is None or min_abs_corr is None:
+        if coverage is None or (min_abs_corr is None and median_abs_corr is None):
             return None
         return get_cs(fit, X=Xp, coverage=coverage, min_abs_corr=min_abs_corr,
                       median_abs_corr=median_abs_corr, n_purity=n_purity, seed=seed)

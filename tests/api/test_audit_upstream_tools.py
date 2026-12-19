@@ -173,3 +173,20 @@ def test_prscs_parse_ambiguous_snp_consistent_sign(tmp_path):
     # the relative sign FLP * sign(BETA) is +1 for every SNP (was -1 for s1 and s2)
     rel = np.array(out['FLP']) * np.sign(out['BETA'])
     assert (rel == 1).all(), dict(zip(out['SNP'], rel))
+
+
+# --- SuSiE toy ---------------------------------------------------------------------------------
+def _susie_toy(n=500, p=50, seed=29):
+    rng = np.random.default_rng(seed)
+    X = rng.binomial(2, 0.3, size=(n, p)).astype(float)
+    y = 0.6 * X[:, 7] + rng.normal(size=n)
+    return X, y
+
+
+# --- #29a SuSiE: median_abs_corr alone still reports credible sets ----------------------------
+def test_susie_median_abs_corr_alone_gives_sets():
+    from falconer import susie as S
+    X, y = _susie_toy()
+    f = S.susie(X, y, L=3, min_abs_corr=None, median_abs_corr=0.5)
+    assert f.sets is not None and len(f.sets.cs) >= 1      # was None (median filter ignored)
+    assert any(7 in cs for cs in f.sets.cs)

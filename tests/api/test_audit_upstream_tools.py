@@ -313,3 +313,41 @@ def test_gwas_assoc_perfect_fit_se_not_nan():
         r = G.assoc(g, 1.7 * g[:, 0] + 0.2)
         se = np.asarray(r.se).ravel()[0]
         assert np.isfinite(se) and se < 1e-6, se             # was NaN in about half the panels
+
+
+# --- #4 MESC expression scores from eQTL summary statistics -----------------------------------
+def test_mesc_expscore_sumstat_pvalue_and_bin_mean(tmp_path):
+    import types
+    import pandas as pd
+    from scipy.stats import norm
+    E = import_tool('fastldsc', 'mesc_exp')
+    rng = np.random.default_rng(4)
+    nsnp, ngene, per = 400, 12, 60
+    snp = np.array(['rs%d' % k for k in range(nsnp)])
+    bp = 1000 * (np.arange(nsnp) + 1)
+    l2 = rng.uniform(1, 20, nsnp)
+    pd.DataFrame(dict(CHR=1, SNP=snp, BP=bp, L2=l2)).to_csv(tmp_path / 'ref.1.l2.ldscore', sep='\t', index=False)
+    pd.DataFrame(dict(CHR=1, SNP=snp, A1='A', A2='G', MAF=0.3, NCHROBS=1000)).to_csv(
+        tmp_path / 'frq.1.frq', sep='\t', index=False)
+    pd.Series(snp).to_csv(tmp_path / 'keep.txt', index=False, header=False)
+    rows = []
+    for g in range(ngene):
+        st = rng.integers(0, nsnp - per)
+        h = rng.uniform(0, 0.2)
+        for k in range(st, st + per):
+            z = rng.normal() * np.sqrt(1 + 500 * h * l2[k] / per)
+            rows.append(('G%02d' % g, bp[st], snp[k], 1, bp[k], 500, z))
+    pd.DataFrame(rows, columns=['GENE', 'GENE_LOC', 'SNP', 'CHROM', 'BP', 'N', 'Z']).to_csv(
+        tmp_path / 'eqtl.txt', sep='\t', index=False)
+    args = types.SimpleNamespace(columns=None, eqtl_sumstat=str(tmp_path / 'eqtl.txt'), gene_sets=None,
+                                 keep=str(tmp_path / 'keep.txt'), ref_ld_chr=str(tmp_path / 'ref.'),
+                                 frqfile_chr=str(tmp_path / 'frq.'), num_bins=3, num_gene_bins=3,
+                                 out=str(tmp_path / 'out'), n_threads=1)
+    E.expscore_sumstat(args, print)
+    hsq = pd.read_csv(tmp_path / 'out.1.hsq', sep='\t')
+    z = hsq.h2cis / hsq.h2cis_se
+    assert np.allclose(hsq.h2cis_p, 2 * norm.sf(np.abs(z)), rtol=0.03, atol=1e-4)   # was norm.sf(|z|)
+    ave = np.loadtxt(tmp_path / 'out.1.ave_h2cis')
+    bins = E.qbins(hsq.h2cis.values, 3)
+    want = [np.mean(hsq.h2cis.values[bins == j]) for j in range(3)]       # was the median
+    assert np.allclose(ave, want, atol=1e-4)

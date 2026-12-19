@@ -176,7 +176,7 @@ def expscore_sumstat(args, log):
                     h = reg.Hsq(zz ** 2, l2[:, None], None, l2, Ng, M_annot, n_blocks=10, x_tot=l2)
                 herit, herit_se = h.tot, h.tot_se
                 from scipy.stats import norm
-                herit_p = norm.sf(abs(herit / herit_se))
+                herit_p = 2 * norm.sf(abs(herit / herit_se))     # two-sided (MESC reports half of it)
                 eff = zz ** 2 / Ng - 1 / Ng
                 all_herit.append([gname, chr_, herit, herit_se, herit_p])
                 all_summ.append((gname, herit, sl[idx], eff))
@@ -225,7 +225,9 @@ def expscore_sumstat(args, log):
                 g_annot[j, gene_bins[j]] = 1
                 eqtl_annot[all_summ[j][2], gene_bins[j]] += all_summ[j][3]
             G = np.sum(g_annot, axis=0)
-            ave_cis_herit = [np.median(np.array(eqtl_herits)[np.where(gene_bins == j)[0]])
+            # the mean h2cis of each bin, as the gene-set path and expscore_indiv use (MESC
+            # took the median here only)
+            ave_cis_herit = [np.mean(np.array(eqtl_herits)[np.where(gene_bins == j)[0]])
                              for j in range(args.num_bins)]
         out = '{}.{}'.format(args.out, chr_)
         ga = pd.DataFrame(g_annot, columns=gset_names)

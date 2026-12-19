@@ -178,7 +178,7 @@ from .results import Result
 
 __all__ = ['HEPairsResult', 'SparseGRMs', 'fit_pairs', 'fit_pairs_models', 'table_regressors',
            'group_matrix', 'sibling_matrix', 'band_matrices', 'band_name', 'region_blocks',
-           'grid_regions']
+           'grid_regions', 'predict_se']
 
 _EXACT_SANDWICH_MAX_N = 6000
 
@@ -560,6 +560,86 @@ def region_blocks(regions, *, groups=None, n_blocks=None, method='balanced'):
     if len(np.unique(blk)) < 2:
         raise ValueError('the jackknife needs at least two blocks (regions)')
     return blk.astype(np.int64)
+
+
+def predict_se(regressors, *, var_y=1.0, names=None, n=None):
+    """The naive Haseman-Elston standard errors of the regressors' coefficients, before any
+    phenotype is fitted: a cheap power and interval tool.
+
+        SE_k = Var(y) sqrt([(Xc'Xc)^-1]_kk),
+
+    Xc the (n (n - 1) / 2, K) matrix of the regressors' values over all pairs i < j, centered
+    (the intercept).  This is the ordinary least-squares SE of the pair products y_i y_j
+    regressed on the pair values, with Var(y_i y_j) = Var(y)^2 (weakly related pairs); it
+    ignores the correlation of pairs that share a person and the covariance the fitted
+    components add.  So it holds when many weakly related pairs carry the information and
+    fails under spatial structure.  In Deff runs on ukb_like (IBD-length bands, cohorts 5,000 to
+    20,000, model bands_callable) the single-trait SD over phenotypes was 0.94 to 1.24 times
+    this prediction in every scenario but geography, where the SD did not shrink with n and the
+    prediction understated it many times.
+
+    regressors  as fit_pairs takes them (dense or sparse matrices, pair tables, a SparseGRMs);
+                diagonals are not used
+    var_y       the phenotype variance (a number, or an array of them: SEs for each)
+    names       component names, as in fit_pairs
+    n           number of individuals; default the matrices' size (required for pair tables
+                alone)
+    Returns a dict: names, se ((K,), or (len(var_y), K)), cov (Var(y)^2 (Xc'Xc)^-1, or a stack),
+    xtx (Xc'Xc), mean (the regressors' means over pairs) and n_pairs.
+
+    Cost: one pass over the stored pairs (sparse inputs and tables) or over row strips of the
+    matrices (any dense input: O(K^2 n^2) by BLAS)."""
+    items = _components(regressors, names)
+    comps = [nm for nm, _ in items]
+    K = len(comps)
+    if n is None:
+        for _, spec in items:
+            if not _is_triple(spec):
+                n = np.shape(spec)[0]
+                break
+        else:
+            raise ValueError('give n (pair tables do not say how many individuals there are)')
+    n = int(n)
+    N = n * (n - 1) / 2.0
+    if N < K + 1:
+        raise ValueError('too few pairs for %d regressors' % K)
+    if any(isinstance(spec, np.ndarray) and spec.ndim == 2 for _, spec in items):
+        mats = [_dense_matrix(spec, nm, n, np.arange(n), np.zeros(n) if _is_triple(spec) else None)[0]
+                for nm, spec in items]
+        S1 = np.zeros(K)
+        S2 = np.zeros((K, K))
+        step = max(1, (1 << 26) // max(8 * K * n, 1))
+        for r0 in range(0, n, step):
+            r1 = min(n, r0 + step)
+            Xr = np.stack([Mx[r0:r1] for Mx in mats]).reshape(K, -1)
+            S2 += Xr @ Xr.T
+            S1 += Xr.sum(axis=1)
+        dg = np.column_stack([np.diag(Mx) for Mx in mats])
+        S2 = (S2 - dg.T @ dg) / 2.0
+        S1 = (S1 - dg.sum(axis=0)) / 2.0
+    else:
+        keys_l, vals_l, comp_l = [], [], []
+        for k, (nm, spec) in enumerate(items):
+            r_, c_, v_, _ = _upper(spec, n, nm)
+            keys_l.append(r_ * n + c_)
+            vals_l.append(v_)
+            comp_l.append(np.full(len(r_), k, dtype=np.int64))
+        uk, inv = np.unique(np.concatenate(keys_l), return_inverse=True)
+        V = np.zeros((len(uk), K))
+        np.add.at(V, (inv.reshape(-1), np.concatenate(comp_l)), np.concatenate(vals_l))
+        S1 = V.sum(axis=0)
+        S2 = V.T @ V
+    mean = S1 / N
+    xtx = S2 - np.outer(S1, S1) / N
+    try:
+        inv_ = np.linalg.inv(xtx)
+    except np.linalg.LinAlgError:
+        raise ValueError('the regressors are collinear over the pairs')
+    vy = np.asarray(var_y, dtype=np.float64)
+    base = np.sqrt(np.maximum(np.diag(inv_), 0.0))
+    se = vy[..., None] * base
+    cov = (vy[..., None, None] ** 2) * inv_
+    return dict(names=comps, se=se, cov=cov, xtx=xtx, mean=mean, n_pairs=int(N))
 
 
 # ---------------------------------------------------------------------------------------------

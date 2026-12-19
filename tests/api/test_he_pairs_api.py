@@ -624,3 +624,47 @@ def test_region_blocks_in_fit():
                        se='jackknife', dense=False)
     assert res.block_method == 'given' and res.n_blocks == len(np.unique(blk))
     assert np.all(np.isfinite(res.var_se))
+
+
+# ---- the naive HE SE predictor ----------------------------------------------------------------------
+
+def test_predict_se_by_hand():
+    """Var(y) sqrt[(Xc'Xc)^-1] over all pairs, from dense, sparse and pair-table inputs."""
+    from falconer.he_pairs import predict_se
+    rng = np.random.default_rng(13)
+    n = 50
+    Ks = [_rsym(rng, n, 0.6), _rsym(rng, n, 0.1)]
+    a, b = np.triu_indices(n, 1)
+    Xc = np.column_stack([K[a, b] for K in Ks])
+    Xc = Xc - Xc.mean(0)
+    ref = 2.0 * np.sqrt(np.diag(np.linalg.inv(Xc.T @ Xc)))
+    out = predict_se(Ks, var_y=2.0)
+    np.testing.assert_allclose(out['se'], ref, rtol=1e-10)
+    assert out['n_pairs'] == n * (n - 1) // 2 and out['names'] == ['grm1', 'grm2']
+    np.testing.assert_allclose(predict_se([sp.csr_matrix(K) for K in Ks], var_y=2.0)['se'], ref, rtol=1e-10)
+    keep = Ks[1][a, b] != 0
+    tab = table_regressors(a[keep], b[keep], {'u': Ks[1][a[keep], b[keep]]})
+    mixed = predict_se(dict(tab, d=Ks[0]), var_y=2.0)
+    np.testing.assert_allclose(mixed['se'], ref[::-1], rtol=1e-10)
+    np.testing.assert_allclose(predict_se(tab, n=n)['se'],
+                               1 / np.sqrt(np.sum((Xc[:, 1]) ** 2)), rtol=1e-10)
+    assert predict_se(Ks, var_y=[1.0, 2.0])['se'].shape == (2, 2)
+    with pytest.raises(ValueError, match='give n'):
+        predict_se(tab)
+
+
+def test_predict_se_calibrated_with_weak_relatedness():
+    """Unrelated people with a GRM: the prediction matches the SD of the fitted slope over
+    phenotypes (and the sandwich)."""
+    from falconer.he_pairs import predict_se
+    rng = np.random.default_rng(14)
+    n, m, T = 300, 1200, 60
+    Z = rng.binomial(2, rng.uniform(0.1, 0.5, m), (n, m)).astype(float)
+    Z = (Z - Z.mean(0)) / Z.std(0)
+    G = Z @ Z.T / m
+    Y = np.column_stack([Z @ rng.normal(0, np.sqrt(0.3 / m), m) + rng.normal(0, np.sqrt(0.7), n)
+                         for _ in range(T)])
+    out = he.fit_pairs([G], Y, n_blocks=20, se='sandwich', n_probes=30, dense=False)
+    sd = np.std([r.estimates[0] for r in out], ddof=1)
+    pred = predict_se([G], var_y=1.0)['se'][0]
+    assert 0.7 < sd / pred < 1.4, sd / pred

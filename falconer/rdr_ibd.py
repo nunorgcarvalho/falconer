@@ -90,7 +90,8 @@ lot between pairs, split the columns by coverage band (`rdr_ibd_grm.coverage_ban
 `banded_table`; class_map(band=) stacks one map per band).  `calibration_loo`
 (B, C, 3) gives the calibration's delete-one-block values on the same blocks, and its
 uncertainty is then propagated (jackknife).  The overidentification statistic
-(b - L theta)' S_b^-1 (b - L theta) ~ chi2(C - 3) tests the map.
+(b - L theta_GLS)' S_b^-1 (b - L theta_GLS) ~ chi2(C - 3) tests the map (Hansen's J, on the
+GLS residual whatever `combine` is: the OLS residual weighted by S_b^-1 is not chi2).
 
 Calibration (tests/api/_rdr_ibd_sim.py, unlinked loci, one deme, coverage about 0.5 from
 siblings, n about 1500, v = (0.4, 0.1, 0.15), 200 phenotypes over 10 structures): with the
@@ -469,8 +470,11 @@ def _class_result(res, columns, enames, L, Lloo, combine, k0, se, t0):
     df = C - 3
     pval = np.nan
     if df > 0:
-        resid = b - L @ (H @ b)
-        over = float(resid @ np.linalg.pinv(Sb) @ resid)
+        # Hansen's J: chi^2_{C-3} only on the GLS residual, whatever `combine` weights theta by
+        Sp = Wt if combine == 'gls' else np.linalg.pinv(Sb)
+        Hg = H if combine == 'gls' else np.linalg.solve(L.T @ Sp @ L, L.T @ Sp)
+        resid = b - L @ (Hg @ b)
+        over = float(resid @ Sp @ resid)
         from scipy.stats import chi2
         pval = float(chi2.sf(over, df))
     # the linear map of the fit's estimates to [theta, v, extras, var_e]

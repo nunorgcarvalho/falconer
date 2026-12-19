@@ -352,3 +352,40 @@ def test_multi_rdr_fit_dense_and_pcs(sim, ymulti):
     Y2[0, 1] = np.nan
     with pytest.raises(ValueError, match='missingness'):
         rdr.fit(Ss, Y2, method='he')
+
+
+def test_overid_calibrated_under_ols_combine():
+    """The over-identification statistic is Hansen's J on the GLS residual, chi^2_{C-3} under
+    the model whatever `combine` is: with correlated coefficient errors S_b (C = 4, df = 1) its
+    mean is 1 and it rejects about 5% at 5% under combine='ols' as under 'gls' (the OLS
+    residual weighted by S_b^+ is not chi^2: mean well above 1)."""
+    from types import SimpleNamespace
+    rng = np.random.default_rng(5)
+    C = 4
+    A = rng.normal(size=(C, C)) + 1.5 * rng.normal(size=(C, 1))
+    Sb = A @ A.T / C
+    Lc = rdr_ibd.IDENTITY_CALIBRATION
+    theta = np.array([0.3, 0.1, 0.05])
+    ch = np.linalg.cholesky(Sb)
+    nest = C + 2
+    cov = np.eye(nest)
+    cov[:C, :C] = Sb
+    stats = {'ols': [], 'gls': []}
+    for _ in range(3000):
+        b = Lc @ theta + ch @ rng.normal(size=C)
+        res = SimpleNamespace(estimates=np.r_[b, 0.5, 1.0], estimates_cov=cov,
+                              diagnostics={'mean_diag': np.zeros(C)}, loo=np.zeros((2, nest)),
+                              n_blocks=2, n=100, n_pairs=1000, messages=[])
+        for comb in stats:
+            r = rdr_ibd._class_result(res, list(rdr_ibd.CLASS_COLUMNS), [], Lc, None, comb, 0.0,
+                                      'sandwich', 0.0)
+            stats[comb].append((r.overid_stat, r.overid_p))
+    for comb, v in stats.items():
+        v = np.array(v)
+        assert abs(v[:, 0].mean() - 1) < 0.1, comb
+        assert abs((v[:, 1] < 0.05).mean() - 0.05) < 0.015, comb
+    # theta under combine='ols' is still the OLS map of b (the statistic changed, not theta)
+    r = rdr_ibd._class_result(res, list(rdr_ibd.CLASS_COLUMNS), [], Lc, None, 'ols', 0.0,
+                              'sandwich', 0.0)
+    H = np.linalg.solve(Lc.T @ Lc, Lc.T)
+    np.testing.assert_allclose(r.theta, H @ res.estimates[:C])

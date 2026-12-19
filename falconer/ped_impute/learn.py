@@ -429,7 +429,7 @@ def _initial_nuisance(lib, pd, d_max, kind):
     return nu
 
 
-def _loglik(pd, codes, lib, sp, ages, age_weighted=True):
+def _loglik(pd, codes, lib, sp, ages, age_weighted=True, *, class_ages=None):
     """(L, Lm): the (n, K) log likelihood matrix, degree classes scored as their
     age-weighted member mixtures (`pairs.loglik_matrix`), and the classes' member log
     likelihoods {column: (n, M)}, kept so that new age parameters only reweight them."""
@@ -440,7 +440,7 @@ def _loglik(pd, codes, lib, sp, ages, age_weighted=True):
     if rest:
         L[:, rest] = Pa.loglik_matrix(pd, [codes[q] for q in rest], lib, sp.nuisance,
                                       sp.background, distant=sp.distant)
-    Pa.mix_class_columns(L, pd, codes, lib, ages, Lm)
+    Pa.mix_class_columns(L, pd, codes, lib, ages, Lm, class_ages=class_ages)
     return np.where(np.isfinite(L), L, -1e6), Lm
 
 
@@ -496,11 +496,13 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
     sp, fixed = _apply_user(sp, user)
 
     ages = A.Ages(sp.ages, sp.family)
-    S0 = Pa.prior_matrix(pd, codes, ages)
+    class_ages = {} if age_weighted_classes else None
+    S0 = Pa.prior_matrix(pd, codes, ages, lib=lib, class_ages=class_ages)
     S0 = np.where(np.isfinite(S0), S0, -1e3)
     q_un = codes.index(T.UNRELATED) if T.UNRELATED in codes else None
     q_ds = codes.index(T.DISTANT) if has_ds else None
-    L, Lm = _loglik(pd, codes, lib, sp, ages, age_weighted_classes)
+    L, Lm = _loglik(pd, codes, lib, sp, ages, age_weighted_classes, class_ages=class_ages)
+    class_ages = None
     lpi = _log_listed(pd, codes, lib, sp)
     lpi_nu = dict(sp.nuisance)
     history = []
@@ -527,12 +529,14 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
             sp, n_po, n_fs = _update_ages(sp, pd, codes, gamma, fixed, age_pseudo)
             if sp.ages != old:
                 ages = A.Ages(sp.ages, sp.family)
-                S0 = Pa.prior_matrix(pd, codes, ages)
+                class_ages = {} if Lm else None
+                S0 = Pa.prior_matrix(pd, codes, ages, lib=lib, class_ages=class_ages)
                 S0 = np.where(np.isfinite(S0), S0, -1e3)
                 if Lm:
                     cls = list(Lm)
-                    Pa.mix_class_columns(L, pd, codes, lib, ages, Lm)
+                    Pa.mix_class_columns(L, pd, codes, lib, ages, Lm, class_ages=class_ages)
                     L[:, cls] = np.where(np.isfinite(L[:, cls]), L[:, cls], -1e6)
+                class_ages = None
         if 'nuisance' in learn:
             old = dict(sp.nuisance)
             sp = _update_nuisance(sp, pd, lib, codes, gamma, fixed, kind)

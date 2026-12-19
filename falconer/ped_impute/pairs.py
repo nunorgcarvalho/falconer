@@ -814,17 +814,21 @@ def _prior_member_log_weights(code, lib, ages):
     return (lw - z) if np.isfinite(z) else np.full(M, -math.log(M), dtype=float)
 
 
-def member_log_weights(pd, code, lib, ages, *, rows=None):
-    """(n, M) log weights of a degree class's library members for each row:
-    $\\pi_{ijm} = N_m\\, g_m(\\Delta_{ij}) / \\sum_{m'} N_{m'}\\, g_{m'}(\\Delta_{ij})$ summed over
-    the prior's members that take column m (`member_map`), with $N_m$ from
-    `priors.n_relatives` and $g_m$ the member's birth-year gap density with unknown sexes along
-    the path (`ages.Ages.log_density_pairs`, averaged over the cohort's birth years where an
-    age is missing).  In a one-generation recruitment window nearly every degree-5 pair of
-    the cohort is a second cousin, and the age gap says so.
+def _row_lse(x):
+    """Row-wise log-sum-exp of 2-D array x (n, M) without SciPy array-API overhead."""
+    m = x.max(axis=1)
+    fin = np.isfinite(m)
+    sm = np.where(fin, m, 0.0)
+    with np.errstate(divide='ignore'):
+        s = np.log(np.exp(x - sm[:, None]).sum(axis=1))
+    return np.where(fin, sm + s, m)
 
-    When `rows` is given (index array), computes weights for those rows only without copying
-    the full `PairData`."""
+
+def _class_member_age_data(pd, code, lib, ages, *, rows=None):
+    """Return `(lw, log_nd_gd)` for degree class `code`:
+      lw         (n, M) normalized log weights over `lib.members(code)`
+      log_nd_gd  (n,)   log(sum_m N_m g_m(Delta)) == log(N_d) + log(g_d(Delta))
+    """
     mm = member_map(lib, code)
     M = len(lib.members(code))
     if rows is None:
@@ -835,9 +839,11 @@ def member_log_weights(pd, code, lib, ages, *, rows=None):
         n = int(rows.size)
         b1, b2, ev = pd.b1[rows], pd.b2[rows], pd.extra_var[rows]
     if n == 0:
-        return np.zeros((0, M), dtype=float)
+        return np.zeros((0, M), dtype=float), np.zeros(0, dtype=float)
     if not pd.ages_known:
-        return np.broadcast_to(_prior_member_log_weights(code, lib, ages)[None, :], (n, M)).copy()
+        lw = np.broadcast_to(_prior_member_log_weights(code, lib, ages)[None, :], (n, M)).copy()
+        log_nd = np.full(n, math.log(P.n_relatives(code, ages.family)), dtype=float)
+        return lw, log_nd
     unk = np.full(n, -1, dtype=np.int8)
     acc = [[] for _ in range(M)]
     # With unknown sexes along the path, g_{rev(m)}(b2 - b1) == g_m(b1 - b2), so canonicalizing
@@ -853,14 +859,35 @@ def member_log_weights(pd, code, lib, ages, *, rows=None):
         s = np.where(np.isfinite(s), s, -np.inf)
         for k in cols:
             acc[k].append(s)
-    lw = np.array([special.logsumexp(np.array(a), axis=0) if a else np.full(n, -np.inf)
-                   for a in acc]).T
-    z = special.logsumexp(lw, axis=1, keepdims=True)
-    bad = ~np.isfinite(z[:, 0])
-    out = lw - np.where(bad[:, None], 0.0, z)
+    cols_lw = []
+    for a in acc:
+        if not a:
+            cols_lw.append(np.full(n, -np.inf))
+        elif len(a) == 1:
+            cols_lw.append(a[0])
+        else:
+            cols_lw.append(_row_lse(np.column_stack(a)))
+    lw = np.column_stack(cols_lw)
+    z = _row_lse(lw)
+    bad = ~np.isfinite(z)
+    out = lw - np.where(bad, 0.0, z)[:, None]
     if bad.any():                        # no usable age density: the library's own weights
         out[bad] = -math.log(M)
-    return out
+    return out, z
+
+
+def member_log_weights(pd, code, lib, ages, *, rows=None):
+    """(n, M) log weights of a degree class's library members for each row:
+    $\\pi_{ijm} = N_m\\, g_m(\\Delta_{ij}) / \\sum_{m'} N_{m'}\\, g_{m'}(\\Delta_{ij})$ summed over
+    the prior's members that take column m (`member_map`), with $N_m$ from
+    `priors.n_relatives` and $g_m$ the member's birth-year gap density with unknown sexes along
+    the path (`ages.Ages.log_density_pairs`, averaged over the cohort's birth years where an
+    age is missing).  In a one-generation recruitment window nearly every degree-5 pair of
+    the cohort is a second cousin, and the age gap says so.
+
+    When `rows` is given (index array), computes weights for those rows only without copying
+    the full `PairData`."""
+    return _class_member_age_data(pd, code, lib, ages, rows=rows)[0]
 
 
 def class_member_logliks(pd, codes, lib, nuisance=None):
@@ -873,7 +900,8 @@ def class_member_logliks(pd, codes, lib, nuisance=None):
     return out
 
 
-def mix_class_columns(L, pd, codes, lib, ages, member_ll, *, skip_ibd1='default'):
+def mix_class_columns(L, pd, codes, lib, ages, member_ll, *, skip_ibd1='default',
+                      class_ages=None):
     """Set the degree-class columns of L (n, K) to their age-weighted member mixtures, from
     `class_member_logliks`; in place, returns L.
 
@@ -885,7 +913,8 @@ def mix_class_columns(L, pd, codes, lib, ages, member_ll, *, skip_ibd1='default'
       - deg4: skip when ibd1 + 2*ibd2 > 3 * skip_ibd1 (0.36) or < 0.015 (distant UKB tail).
     Set `skip_ibd1=None` for exact age-weighted mixtures on all rows; 'default' reads the
     module value `SKIP_AGE_MIX_IBD1` at call time (set it to None to turn the skip off for
-    every caller, layer 1 and `learn` included)."""
+    every caller, layer 1 and `learn` included).  When `class_ages` (dict `{code: (n, M)}`,
+    populated by `prior_matrix`) holds a class's member log weights, they are reused directly."""
     if isinstance(skip_ibd1, str) and skip_ibd1 == 'default':
         skip_ibd1 = SKIP_AGE_MIX_IBD1
     ibd_tot = None
@@ -896,9 +925,10 @@ def mix_class_columns(L, pd, codes, lib, ages, member_ll, *, skip_ibd1='default'
         ibd_tot = np.where(np.isfinite(ibd1), ibd1 + 2.0 * ibd2, np.nan)
     for q, Lm in member_ll.items():
         c = codes[q]
+        cached_lw = None if class_ages is None else class_ages.get(c)
         if ibd_tot is None:
-            lw = member_log_weights(pd, c, lib, ages)
-            L[:, q] = special.logsumexp(Lm + lw, axis=1)
+            lw = cached_lw if cached_lw is not None else member_log_weights(pd, c, lib, ages)
+            L[:, q] = _row_lse(Lm + lw)
             continue
         d = T.get_type(c).degree
         if d >= 6:
@@ -911,27 +941,38 @@ def mix_class_columns(L, pd, codes, lib, ages, member_ll, *, skip_ibd1='default'
             lo, hi = 0.0, np.inf
         skip = np.isfinite(ibd_tot) & ((ibd_tot < lo) | (ibd_tot > hi))
         if not skip.any():
-            lw = member_log_weights(pd, c, lib, ages)
-            L[:, q] = special.logsumexp(Lm + lw, axis=1)
+            lw = cached_lw if cached_lw is not None else member_log_weights(pd, c, lib, ages)
+            L[:, q] = _row_lse(Lm + lw)
             continue
         lw_p = _prior_member_log_weights(c, lib, ages)
-        L[skip, q] = special.logsumexp(Lm[skip] + lw_p[None, :], axis=1)
+        L[skip, q] = _row_lse(Lm[skip] + lw_p[None, :])
         act = np.flatnonzero(~skip)
         if act.size:
-            lw = member_log_weights(pd, c, lib, ages, rows=act)
-            L[act, q] = special.logsumexp(Lm[act] + lw, axis=1)
+            lw = (cached_lw[act] if cached_lw is not None
+                  else member_log_weights(pd, c, lib, ages, rows=act))
+            L[act, q] = _row_lse(Lm[act] + lw)
     return L
 
 
-def prior_matrix(pd, codes, ages):
+def prior_matrix(pd, codes, ages, *, lib=None, class_ages=None):
     """(n, K) $\\log N_R + \\log g_R(\\Delta)$ per row and code ('UN' and 'DS': 0, their rates
     carry everything), with missing ages
     averaged over the cohort's birth years.  When nobody in the cohort has a birth year
     (`PairData.ages_known` False) there is no distribution to average over and the age factor
-    is left out: $\\log N_R$ alone."""
+    is left out: $\\log N_R$ alone.
+
+    When `lib` and a `class_ages` dict are given, degree classes with multiple library members
+    are computed via `_class_member_age_data` (exact identity $N_d g_d = \\sum_m N_m g_m$) and
+    their member log weights are stored in `class_ages[code]` for reuse by `mix_class_columns`."""
     out = np.zeros((pd.n, len(codes)))
     for q, c in enumerate(codes):
         if c in (T.UNRELATED, T.DISTANT):
+            continue
+        if (class_ages is not None and lib is not None and pd.ages_known
+                and T.is_degree_class(c) and lib.has(c) and len(lib.members(c)) > 1):
+            lw, log_nd_gd = _class_member_age_data(pd, c, lib, ages)
+            class_ages[c] = lw
+            out[:, q] = log_nd_gd
             continue
         out[:, q] = math.log(P.n_relatives(c, ages.family))
         if pd.ages_known:

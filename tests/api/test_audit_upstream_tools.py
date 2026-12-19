@@ -629,3 +629,83 @@ def test_twas_perm_null_restricted_to_observed_snps():
     assert pn == 4000 and anl is not None
     sd = 4.0 / norm.isf(anl / 2)
     assert abs(sd / ref_sd - 1) < 0.08, (sd, ref_sd)            # was about 0.71 of it
+
+
+# --- #14 multi-ancestry FOCUS: pairing of models, --tissue join, strict tissue ----------------
+def _focus_stub_data(order, z_gene, tissue_names, rng, n=200):
+    import pandas as pd
+    p = 6
+    X = rng.normal(size=(p, n))
+    genes = ['GA', 'GB']
+    W = np.zeros((p, 2))
+    W[0, 0], W[4, 1] = 1.0, 1.0                                  # GA on SNP 0, GB on SNP 4
+    z = np.zeros(p)
+    z[0] = z_gene['GA']
+    z[4] = z_gene['GB']
+    meta = pd.DataFrame(dict(ens_gene_id=genes, ens_tx_id=genes, mol_name=genes, tissue=tissue_names,
+                             ref_name='r', type='protein_coding', chrom='1', tx_start=[100, 100],
+                             tx_stop=[200, 200], inference='lasso', model_id=[1, 2]))
+    o = list(order)                                              # tied tx_start, input order differs
+    return dict(z=z, wmat=W[:, o], meta=meta.iloc[o].reset_index(drop=True), X=X, n=n, ridge=0.1,
+                region='1:1-1:2')
+
+
+def test_focus_multi_pop_pairs_models_by_identity(monkeypatch):
+    import types
+    import pandas as pd
+    twas = os.path.join(ROOT, 'twas')
+    if twas not in sys.path:
+        sys.path.insert(0, twas)
+    from fasttwas import focus as F
+    rng = np.random.default_rng(14)
+    d1 = _focus_stub_data([0, 1], dict(GA=8.0, GB=0.0), ['Liver', 'Liver'], rng)
+    d2 = _focus_stub_data([1, 0], dict(GA=8.0, GB=0.0), ['Liver', 'Liver'], rng)
+    data = [d1, d2]
+    monkeypatch.setattr(F, 'align_data', lambda gw, ref, wt, *a, **k: data[gw])
+
+    class _Wt:
+        attrs = pd.DataFrame({'cv.R2': [0.1, 0.1], 'cv.R2.pval': [1e-3, 1e-3]}, index=[1, 2])
+    opt = types.SimpleNamespace(ridge_term=0.1, max_impute=0.5, min_r2pred=0.7, tissue=None, intercept=False,
+                                finemap='focus', max_genes=3, credible_level=0.9, trait='t')
+    df = F.fine_map([0, 1], [None, None], [_Wt(), _Wt()], '1', 0, 10 ** 6, [None, None], 'b', opt, 1e-3)
+    ga = df[df.ens_gene_id == 'GA'].iloc[0]
+    assert ga['twas_z_pop1'] == pytest.approx(ga['twas_z_pop2'], rel=0.2)   # pop 2 was GB's z
+    assert ga['pips_pop2'] > 0.9 and ga['pips_me'] > 0.9
+    gb = df[df.ens_gene_id == 'GB'].iloc[0]
+    assert gb['pips_me'] < 0.5                    # mispaired, both genes looked causal jointly
+
+
+def test_focus_strict_tissue_is_exact():
+    import pandas as pd
+    twas = os.path.join(ROOT, 'twas')
+    if twas not in sys.path:
+        sys.path.insert(0, twas)
+    from fasttwas import focus as F
+
+    class _Wt:
+        models = pd.DataFrame(dict(ens_gene_id=['G', 'G'], tissue=['Liver', 'Liver_fetal'],
+                                   inference='lasso', ref_name='r', model_id=[1, 2]))
+        attrs = pd.DataFrame({'cv.R2': [0.1, 0.5]}, index=[1, 2])
+    assert F.tissue_prioritized(_Wt(), 'Liver', strict=True) == {0}           # was {1}
+    assert F.tissue_prioritized(_Wt(), 'Liver', strict=False) == {1}
+
+
+def test_focus_multi_pop_tissue_option_joins_without_tissue(monkeypatch):
+    import types
+    import pandas as pd
+    twas = os.path.join(ROOT, 'twas')
+    if twas not in sys.path:
+        sys.path.insert(0, twas)
+    from fasttwas import focus as F
+    rng = np.random.default_rng(15)
+    data = [_focus_stub_data([0, 1], dict(GA=8.0, GB=0.0), ['Liver', 'Liver'], rng),
+            _focus_stub_data([0, 1], dict(GA=8.0, GB=0.0), ['Liver_EUR', 'Liver_EUR'], rng)]
+    monkeypatch.setattr(F, 'align_data', lambda gw, ref, wt, *a, **k: data[gw])
+
+    class _Wt:
+        attrs = pd.DataFrame({'cv.R2': [0.1, 0.1], 'cv.R2.pval': [1e-3, 1e-3]}, index=[1, 2])
+    opt = types.SimpleNamespace(ridge_term=0.1, max_impute=0.5, min_r2pred=0.7, tissue='Liver', intercept=False,
+                                finemap='focus', max_genes=3, credible_level=0.9, trait='t')
+    df = F.fine_map([0, 1], [None, None], [_Wt(), _Wt()], '1', 0, 10 ** 6, [None, None], 'b', opt, 1e-3)
+    ga = df[df.ens_gene_id == 'GA'].iloc[0]
+    assert np.isfinite(float(ga['twas_z_pop2'])) and ga['pips_pop2'] > 0.9   # pop 2 columns were NaN

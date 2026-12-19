@@ -570,7 +570,7 @@ def align_data(gw, ref, wt, chrom, start, stop, grows, min_r2pred=0.7, max_imput
     mrows = [c[0] for c in cand]
     meta = md.iloc[mrows][["ens_gene_id", "ens_tx_id", "mol_name", "tissue", "ref_name", "type", "chrom",
                            "tx_start", "tx_stop", "inference", "model_id"]].reset_index(drop=True)
-    ranks = np.argsort(meta["tx_start"].values)
+    ranks = np.argsort(meta["tx_start"].values, kind="stable")
     wmat = wmat.T[ranks].T
     meta = meta.iloc[ranks].reset_index(drop=True)
     region = "%s:%d-%s:%d" % (pt['chr'][rr[0]], int(pt['pos'][rr[0]]), pt['chr'][rr[-1]], int(pt['pos'][rr[-1]]))
@@ -586,15 +586,16 @@ def _wld(d, W):
 # ----------------------------------------------------------------------------------
 # output assembly (as pyfocus/finemap.py)
 # ----------------------------------------------------------------------------------
-def create_output(meta_data, attr, null_res, region):
+def create_output(meta_data, attr, null_res, region, by_tissue=True):
     n_pop = len(meta_data)
-    join_col = ["ens_gene_id", "tissue", "model_id"]
+    # with --tissue the populations' models are matched without the tissue (as in fine_map)
+    join_col = ["ens_gene_id", "tissue", "model_id"] if by_tissue else ["ens_gene_id", "model_id"]
     pick_col = ["ens_gene_id", "tissue", "model_id", "inference", "cv.R2", "cv.R2.pval", "inter_z", "twas_z", "pips"]
     df = None
     for i in range(n_pop):
         df_tmp = pd.merge(meta_data[i], attr[i], left_on="model_id", right_index=True)
         if i != 0:
-            df_tmp = df_tmp[pick_col]
+            df_tmp = df_tmp[[c for c in pick_col if by_tissue or c != "tissue"]]
         df_tmp = df_tmp.rename(columns={"cv.R2": "cv.R2_pop%d" % (i + 1), "cv.R2.pval": "cv.R2.pval_pop%d" % (i + 1),
                                         "inference": "inference_pop%d" % (i + 1), "twas_z": "twas_z_pop%d" % (i + 1),
                                         "inter_z": "inter_z_pop%d" % (i + 1), "pips": "pips_pop%d" % (i + 1)})
@@ -699,6 +700,9 @@ def fine_map(gws, refs, wts, chrom, start, stop, grows, block, opt, prior_prob):
         d = data[i]
         df_tmp = pd.merge(d['meta'], gene_set, how="left", on=ident)
         idx = np.where(~np.isnan(df_tmp.idx.values))[0]
+        # every population in the order of the shared gene set, so that the models are paired
+        # by identity (positional pairing after a per-population sort mixed up tied tx_start)
+        idx = idx[np.argsort(df_tmp.idx.values[idx], kind="stable")]
         W = d['wmat'][:, idx]
         meta = d['meta'].iloc[idx, :].copy()
         wcov = _wld(d, W)
@@ -733,7 +737,8 @@ def fine_map(gws, refs, wts, chrom, start, stop, grows, block, opt, prior_prob):
         metas[0]["pips_me"] = pips[n_pop]
     attr = [wts[i].attrs.reindex(metas[i].model_id.values).loc[
         lambda a: ~a.index.duplicated(keep='first')] for i in range(n_pop)]
-    df = create_output(metas, attr, list(null), [d['region'].replace(" ", "") for d in data])
+    df = create_output(metas, attr, list(null), [d['region'].replace(" ", "") for d in data],
+                       by_tissue=opt.tissue is None)
     df.insert(0, "block", block)
     df = add_credible_set(df, credible_set=opt.credible_level)
     return rearrange_columns(df, prior_prob, opt.trait)
@@ -746,7 +751,9 @@ def tissue_prioritized(wt, tissue, strict, metric="cv.R2"):
     keep, score, ttype = {}, {}, {}
     order = sorted(range(len(md)), key=lambda r: tuple('' if v is None else str(v) for v in (
         md['ens_gene_id'].iat[r], md['tissue'].iat[r], md['inference'].iat[r], md['ref_name'].iat[r])))
-    hit = lambda t: bool(re.match(".*" + tissue + ".*", t, flags=re.IGNORECASE)) or (strict and tissue == t)  # noqa
+    # strict: the exact tissue name only; otherwise a case-insensitive substring match
+    hit = (lambda t: tissue == t) if strict else \
+        (lambda t: bool(re.match(".*" + tissue + ".*", t, flags=re.IGNORECASE)))  # noqa
     for r in order:
         eid, mt = md['ens_gene_id'].iat[r], md['tissue'].iat[r]
         mid = md['model_id'].iat[r]

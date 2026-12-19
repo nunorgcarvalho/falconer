@@ -1297,8 +1297,19 @@ def _combine_coparents(wins):
 def _run_all(jobs, procs):
     if procs <= 1 or len(jobs) <= 1:
         return [_run(j) for j in jobs]
+    n_jobs = len(jobs)
+    # Two-tier IPC chunking: chunksize=1 for the top ~5% largest jobs (longest-first load
+    # balance), batched chunks (up to 64) for the remaining bulk small jobs.
+    head_n = max(procs * 4, (n_jobs + 19) // 20)
     with mp.get_context('fork').Pool(procs) as pool:
-        return pool.map(_run, jobs, chunksize=1)
+        if n_jobs <= head_n + procs:
+            return pool.map(_run, jobs, chunksize=1)
+        head = jobs[:head_n]
+        tail = jobs[head_n:]
+        bulk_chunk = min(64, max(1, len(tail) // (procs * 4)))
+        r_head = pool.map_async(_run, head, chunksize=1)
+        r_tail = pool.map_async(_run, tail, chunksize=bulk_chunk)
+        return r_head.get() + r_tail.get()
 
 
 # ---- the driver ----------------------------------------------------------------------------

@@ -1197,6 +1197,52 @@ class Partition:
         self._ty = None
         self._canon = None
 
+    def __getstate__(self):
+        """Compact pickle state: skips cached `_Layout` tables (`_L`) and lazily rebuilt
+        `_q`, `_H`, `_ty`, storing only the compact union-find arrays and canonical flag."""
+        return (
+            self.n,
+            self.depth,
+            self.min_gap,
+            self.sex.tobytes(),
+            self.birth_year.tobytes() if self._has_ages else None,
+            self._parent.tobytes(),
+            self._size.tobytes(),
+            self._csex.tobytes(),
+            self._row.tobytes(),
+            self._up.tobytes(),
+            self._pin.tobytes() if self._pin.any() else None,
+            self._canon is self,
+        )
+
+    def __setstate__(self, state):
+        (n, depth, min_gap, sex_b, by_b, parent_b, size_b, csex_b,
+         row_b, up_b, pin_b, is_canon) = state
+        L = _Layout.get(n, depth)
+        self.n, self.depth, self.S = n, depth, L.S
+        self.min_gap = float(min_gap)
+        self._L = L
+        self.sex = np.frombuffer(sex_b, dtype=np.int8).copy()
+        if by_b is None:
+            self.birth_year = np.full(n, np.nan, dtype=np.float64)
+            self._has_ages = False
+        else:
+            self.birth_year = np.frombuffer(by_b, dtype=np.float64).copy()
+            self._has_ages = True
+        self._parent = np.frombuffer(parent_b, dtype=np.int32).copy()
+        self._size = np.frombuffer(size_b, dtype=np.int32).copy()
+        self._csex = np.frombuffer(csex_b, dtype=np.int8).copy()
+        self._row = np.frombuffer(row_b, dtype=np.int32).copy()
+        self._up = np.frombuffer(up_b, dtype=np.int32).copy()
+        if pin_b is None:
+            self._pin = np.zeros(L.N, dtype=np.uint8)
+        else:
+            self._pin = np.frombuffer(pin_b, dtype=np.uint8).copy()
+        self._q = None
+        self._H = None
+        self._ty = None
+        self._canon = self if is_canon else None
+
     # -- basics ------------------------------------------------------------------------------
 
     @property

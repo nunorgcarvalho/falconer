@@ -414,3 +414,98 @@ int ped_hmm_forward(
     if (M > 512) { free(ps); free(pf); }
     return 0;
 }
+
+/*
+ * Single-relative chromosome-batched 2-state HMM forward for multiway._chrom_loglik.
+ *   chrom[M]          int64, sorted by (chrom, start)
+ *   start[M], end[M]  double
+ *   h[M]              int8 (0 or 1), haplotype observation
+ * Writes distinct chromosome ids into out_chrom[0..*out_nch-1] and their log-likelihoods
+ * into out_ll[0..*out_nch-1].  Matches looping ped_hmm_forward per chromosome with same=all-1.
+ */
+int ped_hmm_forward_chroms(
+    int64_t M,
+    const int64_t *chrom, const double *start, const double *end, const int8_t *h,
+    double seg_error, double rate_gap, double rate_in, double boundary, double tol,
+    int64_t *out_chrom, double *out_ll, int64_t *out_nch
+) {
+    *out_nch = 0;
+    if (M <= 0) return 0;
+
+    double e0 = 1.0 - seg_error;
+    double e1 = seg_error;
+    int64_t nch = 0;
+    int64_t i = 0;
+    while (i < M) {
+        int64_t ch = chrom[i];
+        int64_t j = i + 1;
+        while (j < M && chrom[j] == ch) j++;
+
+        double total_len = end[i] - start[i];
+        double top = end[i];
+        int8_t o0 = h[i];
+        double a0 = 0.5 * ((o0 == 0) ? e0 : e1);
+        double a1 = 0.5 * ((o0 == 1) ? e0 : e1);
+        double log_scale = 0.0;
+        double tot = a0 + a1;
+        int zeroed = (tot <= 0.0);
+        if (!zeroed && (tot < 1e-100 || tot > 1e100)) {
+            log_scale += log(tot);
+            double inv = 1.0 / tot;
+            a0 *= inv;
+            a1 *= inv;
+        }
+
+        for (int64_t q = i + 1; q < j; q++) {
+            total_len += end[q] - start[q];
+            if (!zeroed) {
+                double gap = start[q] - top;
+                double p_s, p_f;
+                if (gap <= tol) {
+                    p_s = boundary;
+                    p_f = rate_in;
+                } else {
+                    double gpos = (gap > 0.0) ? gap : 0.0;
+                    double m = -2.0 * rate_gap * gpos;
+                    double ex = exp(m);
+                    p_s = 0.5 * (1.0 + ex);
+                    p_f = -0.5 * expm1(m);
+                }
+                double s0 = a0 * p_s + a1 * p_f;
+                double s1 = a1 * p_s + a0 * p_f;
+                int8_t oq = h[q];
+                if (oq == 0) {
+                    a0 = s0 * e0;
+                    a1 = s1 * e1;
+                } else if (oq == 1) {
+                    a0 = s0 * e1;
+                    a1 = s1 * e0;
+                } else {
+                    a0 = s0 * e1;
+                    a1 = s1 * e1;
+                }
+                tot = a0 + a1;
+                if (tot < 1e-100 || tot > 1e100) {
+                    if (tot <= 0.0) {
+                        zeroed = 1;
+                    } else {
+                        log_scale += log(tot);
+                        double inv = 1.0 / tot;
+                        a0 *= inv;
+                        a1 *= inv;
+                    }
+                }
+            }
+            if (end[q] > top) top = end[q];
+        }
+
+        out_chrom[nch] = ch;
+        out_ll[nch] = (zeroed || (a0 + a1) <= 0.0)
+            ? -INFINITY
+            : (log_scale + log(a0 + a1) - rate_in * total_len);
+        nch++;
+        i = j;
+    }
+    *out_nch = nch;
+    return 0;
+}

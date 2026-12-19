@@ -107,6 +107,13 @@ def _bind_seg_lib(lib):
     ]
     lib.ped_hmm_forward.restype = ctypes.c_int
 
+    lib.ped_hmm_forward_chroms.argtypes = [
+        c_i64, c_vp, c_vp, c_vp, c_vp,
+        c_d, c_d, c_d, c_d, c_d,
+        c_vp, c_vp, ctypes.POINTER(c_i64),
+    ]
+    lib.ped_hmm_forward_chroms.restype = ctypes.c_int
+
 
 def _seg_lib():
     global _SEG_LIB, _SEG_TRIED

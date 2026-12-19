@@ -362,3 +362,136 @@ def test_jackknife_calibrated_with_weak_relatedness():
     assert np.all(raw > 1.2), raw
     assert np.all(np.abs(jk - 1) < 0.15), jk
     assert np.all(np.abs(sw - 1) < 0.2), sw
+
+
+# ---- the dense path ------------------------------------------------------------------------------
+
+def _dense_case(n=150, diag='zero', seed=4):
+    """Dense band-like regressors (every pair nonzero in the first), a sibling matrix, covariates
+    and phenotypes with two missing rows."""
+    rng = np.random.default_rng(seed)
+    fam = rng.integers(0, n // 3, n)
+    Ks = []
+    for dens in (1.0, 0.5, 0.05):
+        M = np.triu(rng.exponential(0.01, (n, n)) * (rng.random((n, n)) < dens), 1)
+        M = M + M.T
+        if diag == 'one':
+            np.fill_diagonal(M, 1.0)
+        elif diag == 'vary':
+            np.fill_diagonal(M, rng.uniform(0.5, 1.5, n))
+        Ks.append(M)
+    S = group_matrix(fam, diag=0.0 if diag == 'zero' else 1.0)
+    Y = rng.normal(size=(n, 3))
+    Y[[2, 40]] = np.nan
+    return dict(n=n, fam=fam, regs={'a': Ks[0], 'b': Ks[1], 'c': Ks[2], 'sib': S}, Ks=Ks, S=S, Y=Y,
+                X=rng.normal(size=(n, 2)))
+
+
+def _close(x, y, tol):
+    """Equal to `tol` of the array's largest entry (rounding in sums of many pairs)."""
+    if y is None:
+        assert x is None
+        return
+    scale = max(float(np.nanmax(np.abs(y))), 1e-300)
+    np.testing.assert_allclose(x, y, rtol=0, atol=tol * scale, equal_nan=True)
+
+
+def _same_list(a, b, tol=1e-10):
+    """Dense and sparse fits equal to rounding.  The cross-block corrected jackknife is compared
+    to 1e-6 of its scale: its inputs (the raw jackknife and the cross-block pair sums) agree to
+    about 1e-15, but its map (square roots of a covariance with eigenvalues raised to a floor,
+    raw covariances with condition numbers near 1e6 here) amplifies their rounding."""
+    a = a if isinstance(a, list) else [a]
+    b = b if isinstance(b, list) else [b]
+    assert len(a) == len(b)
+    for x, y in zip(a, b):
+        assert x.n == y.n and x.n_pairs == y.n_pairs and x.components == y.components
+        for k in ('estimates', 'loo_raw', 'cov_jackknife_raw', 'cov_sandwich', 'M', 'q'):
+            _close(getattr(x, k), getattr(y, k), tol)
+        for k in ('loo', 'cov_jackknife'):
+            _close(getattr(x, k), getattr(y, k), 1e-6)
+        _close(x.var_se, y.var_se, tol if y.se_method == 'sandwich' else 1e-6)
+        assert x.n_stored == y.n_stored and x.n_blocks == y.n_blocks
+        assert np.array_equal(x.individuals, y.individuals) and np.array_equal(x.block, y.block)
+        assert x.diagnostics['path'] == 'dense' and y.diagnostics['path'] == 'sparse'
+
+
+@pytest.mark.parametrize('diag', ['zero', 'one', 'vary'])
+@pytest.mark.parametrize('opts', ['hash', 'contiguous', 'given', 'jackknife', 'exact', 'no_intercept'])
+def test_dense_equals_sparse(diag, opts):
+    """The dense (BLAS) path gives the sparse path's fit to rounding: estimates, delete-one-block
+    values (raw and corrected), both jackknife covariances and the sandwich, for one and several
+    phenotypes, every block scheme, constant and varying diagonals."""
+    d = _dense_case(diag=diag)
+    kw = {'hash': dict(groups=d['fam'], blocks='hash', n_blocks=20, n_probes=30),
+          'contiguous': dict(n_blocks=11, n_probes=30),
+          'given': dict(blocks=np.arange(d['n']) % 9, n_probes=30),
+          'jackknife': dict(groups=d['fam'], n_blocks=10, se='jackknife'),
+          'exact': dict(groups=d['fam'], n_blocks=10, n_probes=0),
+          'no_intercept': dict(add_intercept=False, n_blocks=10, n_probes=20)}[opts]
+    X = None if opts == 'no_intercept' else d['X']
+    for Y in (d['Y'], d['Y'][:, 0]):
+        _same_list(he.fit_pairs(d['regs'], Y, X, dense=True, n_threads=2, **kw),
+                   he.fit_pairs(d['regs'], Y, X, dense=False, **kw))
+
+
+def test_dense_input_forms():
+    """Pair tables (with diag=) and sparse matrices are densified; the fit is the sparse path's."""
+    d = _dense_case(diag='zero')
+    n = d['n']
+    a, b = np.triu_indices(n, 1)
+    K = d['Ks'][1]
+    keep = K[a, b] != 0
+    regs = dict(table_regressors(a[keep], b[keep], {'u': K[a[keep], b[keep]]}),
+                dense_one=d['Ks'][0], sp=sp.csr_matrix(d['Ks'][2]))
+    kw = dict(groups=d['fam'], n_blocks=12, n_probes=25, diag={'u': 0.5})
+    _same_list(he.fit_pairs(regs, d['Y'], d['X'], dense=True, **kw),
+               he.fit_pairs(regs, d['Y'], d['X'], dense=False, **kw))
+
+
+def test_dense_threads_agree():
+    """The row pass in 1 or 3 threads gives the same fit to rounding."""
+    d = _dense_case(diag='vary')
+    kw = dict(groups=d['fam'], n_blocks=15, n_probes=20, dense=True)
+    a = he.fit_pairs(d['regs'], d['Y'], d['X'], n_threads=1, **kw)
+    b = he.fit_pairs(d['regs'], d['Y'], d['X'], n_threads=3, **kw)
+    for x, y in zip(a, b):
+        np.testing.assert_allclose(x.estimates, y.estimates, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(x.cov_sandwich, y.cov_sandwich, rtol=1e-12, atol=1e-18)
+        np.testing.assert_allclose(x.loo_raw, y.loo_raw, rtol=1e-12, atol=1e-15)
+
+
+def test_dense_choice():
+    """dense=None picks the dense path for a dense regressor at n >= 500 and all pairs; dense=True
+    refuses pair sets, exclusions and low-rank parts; the sparse path stays for sparse inputs."""
+    d = _dense_case(n=520)
+    y = d['Y'][:, 0]
+    assert he.fit_pairs(d['regs'], y, d['X'], n_probes=5).diagnostics['path'] == 'dense'
+    assert he.fit_pairs({'sib': d['S']}, y, d['X'], n_probes=5).diagnostics['path'] == 'sparse'
+    small = _dense_case(n=100)
+    assert he.fit_pairs(small['regs'], small['Y'][:, 0], n_probes=5).diagnostics['path'] == 'sparse'
+    for kw in (dict(pairs=np.arange(100) < 30), dict(exclude_within=small['fam'])):
+        with pytest.raises(ValueError, match='dense path'):
+            he.fit_pairs(small['regs'], small['Y'][:, 0], dense=True, **kw)
+    with pytest.raises(ValueError, match='dense'):
+        he.fit_pairs(small['regs'], small['Y'][:, 0], dense='yes')
+
+
+def test_fit_pairs_models_shares_regressors():
+    """Several models sharing matrices: each result equals its own fit_pairs (sparse path), on
+    the dense path (one pass, one set of probe products) and when each model falls back."""
+    d = _dense_case(diag='one')
+    Ka, Kb, Kc, S = d['Ks'] + [d['S']]
+    models = {'m1': {'a': Ka, 'b': Kb}, 'm2': {'a': Ka, 'c': Kc, 'sib': S}, 'm3': {'bc': Kb + Kc},
+              'm4': [Ka, Kb, Kc]}
+    kw = dict(groups=d['fam'], n_blocks=13, n_probes=25)
+    out = he.fit_pairs_models(models, d['Y'], d['X'], dense=True, **kw)
+    assert list(out) == list(models)
+    for m, regs in models.items():
+        _same_list(out[m], he.fit_pairs(regs, d['Y'], d['X'], dense=False, **kw))
+    back = he.fit_pairs_models(models, d['Y'], d['X'], dense=False, **kw)
+    for m in models:
+        _same_fit(back[m][0], he.fit_pairs(models[m], d['Y'], d['X'], dense=False, **kw)[0], rtol=1e-12)
+        assert back[m][0].diagnostics['path'] == 'sparse'
+    with pytest.raises(ValueError, match='names'):
+        he.fit_pairs_models(models, d['Y'], names=['x'])

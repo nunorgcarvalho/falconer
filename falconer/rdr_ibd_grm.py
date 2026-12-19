@@ -231,6 +231,17 @@ set by which relatives are genotyped, not by IBD with unrelated families; the pa
 family are out of the fit already).  The SEs of g (delete-one-block values on the class fit's
 blocks) are propagated into the map as the calibration's are.
 
+**That assumption fails; the masked fill is opt-in and experimental.**  Coverage is not missing
+at random: a masked side has genotyped relatives by construction, so it carries far more hidden
+IBD than a truly uncovered side.  On a validation cohort (no phenotypes; true hidden parts
+known) the own-rate coefficients from masking were 0.36 (D_UU) and 0.49 (D_UT + D_TU), against
+0.11 and 0.32 in the regression of the true hidden parts, and the map was off entry by entry by
+up to +0.5 (the D_UU own loading).  With one side masked these errors happen to cancel in v
+(emulation errors in (v_o, v_op, v_p) of (+0.06, -0.04, -0.00)); masking every covered side of
+a person (`mask_pass(sides='both')`) gives a closer map but a worse v (+0.03, -0.09, +0.09),
+because no masked person then has both members covered (pattern A falls back to B).  The
+calibrated fill (`ClassMap`) stays the default map.
+
 Assembly (design sections 1 and 4)
 ----------------------------------
 From the filled classes, with K0 the mean of D_TT / 4 over the analysis pairs,
@@ -1994,6 +2005,10 @@ def masked_fill(ps, masked, *, focal, sibship=None, groups=None, max_window=0.0,
     fit's own moment equations, of the parts that masking hid on the observed rates of the
     masked data, each scaled by the hidden exposure; a `MaskedFill` to pass as
     `falconer.rdr_ibd.fit_classes(calibration=)`.
+
+    Experimental and opt-in: its assumption that masked sides resemble truly uncovered ones
+    fails (coverage is not missing at random; module notes), so the map is wrong entry by entry
+    even where v comes out close.  The calibrated fill (`ClassMap`) is the default.
 
     ps          the full pass (`PairSums`)
     masked      `mask_pass`'s result for it

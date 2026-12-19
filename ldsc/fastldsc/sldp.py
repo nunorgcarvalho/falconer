@@ -92,7 +92,16 @@ def _printmask(bim, print_snps):
 # preprocessrefpanel
 # --------------------------------------------------------------------------
 def truncated(svs, pct):
-    return int(np.argmax(np.cumsum(svs) / svs.sum() >= pct / 100.))
+    '''Number of leading singular values that keep at least `pct` percent of the spectrum.
+
+    SLDP's preprocessrefpanel uses argmax(cumsum >= pct), which is one short (it can keep 0
+    values, or drop the one that crosses the threshold); this counts the crossing value too,
+    and keeps every value when rounding stops the cumulative share short of `pct`.'''
+    svs = np.asarray(svs, dtype=np.float64)
+    if svs.size == 0:
+        return 0
+    reached = np.cumsum(svs) / svs.sum() >= pct / 100.
+    return int(np.argmax(reached)) + 1 if reached.any() else int(svs.size)
 
 
 def block_svds(Xt, mask, spectrum_percent, do_R2=True):

@@ -252,3 +252,43 @@ if __name__ == '__main__':
             n += 1
             print('ok  ', name)
     print('%d tests passed' % n)
+
+
+def test_listed_unrelated_pairs_stay_unrelated():
+    """KING kinship tables under a kinship threshold, with the distant class on: the library's
+    'UN' density is truncated to the listed region (divided by $q_{UN}$) like 'DS', so truly
+    unrelated pairs listed above the threshold are called 'UN', not swept into 'DS', and
+    first cousins keep their degree."""
+    from falconer.ped_impute import distant as Di, library as Lb, pairs as Pa, types as T
+    lib = Lb.load('king_kin')
+    nu = lib._nuis(None)
+    _, ncov = lib.cov('UN', nu)
+    rule = 'kinship>=0.002'
+    thr = Di.listing_threshold(rule)
+    rng = np.random.default_rng(0)
+    rows = []
+    while len(rows) < 300:
+        e = rng.multivariate_normal([0, 0], ncov)
+        kin = nu['kinship_bias'] + e[0]
+        if kin > thr:
+            rows.append({'kinship': kin, 'ibs0': nu['ibs0_scale'] + e[1]})
+    rel = 'u2v2a2'
+    st, cov = lib.cov(rel, nu)
+    mu = lib.mean(rel, nu)
+    for x in rng.multivariate_normal([mu[s] for s in st], cov, size=300):
+        rows.append(dict(zip(st, x)))
+    n = len(rows)
+    iid = np.array(['k%05d' % q for q in range(2 * n)])
+    ps = {'id1': iid[0::2], 'id2': iid[1::2], 'profile': np.full(n, 'kk'),
+          'kinship': np.array([r['kinship'] for r in rows]),
+          'ibs0': np.array([r['ibs0'] for r in rows])}
+    inp = S.PedInput(individuals={'iid': iid, 'sex': np.full(2 * n, 'unknown')},
+                     pair_summary=ps,
+                     profiles={'kk': S.EvidenceProfile(tool='king', mode='kinship',
+                                                       inclusion_rule=rule)}).validate()
+    res = Pa.infer_pairs(inp, d_max=4, d_distant=12, min_kinship=0.002, learn=['rates'])
+    col = {c: q for q, c in enumerate(res.codes)}
+    assert res.post[:300, col['UN']].mean() > 0.9
+    assert res.post[:300, col['DS']].mean() < 0.1
+    deg = T.degree_array(res.codes)
+    assert res.post[300:][:, deg == 3].sum(axis=1).mean() > 0.8

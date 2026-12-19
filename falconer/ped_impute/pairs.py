@@ -730,7 +730,9 @@ def _zt_poisson_lambda(mbar):
 def loglik_matrix(pd, codes, lib, nuisance=None, background=None, ages=None, distant=None):
     """(n, K) log likelihoods of the rows under each code (canonical columns computed once;
     'UN' from the library when it has one, else from `background`; 'DS' from `distant` (a
-    `distant.KinshipDistant`) when given, else from `background.loglik_distant`).
+    `distant.KinshipDistant`) when given, else from `background.loglik_distant`).  A library
+    'UN' under an inclusion rule (KING kinship tables) is truncated to the listed region,
+    divided by its inclusion probability, as 'DS' and the background are.
 
     With `ages` (an `ages.Ages`), a degree class whose library density is a mixture over
     member types is scored as that mixture with each pair's own weights
@@ -765,6 +767,14 @@ def loglik_matrix(pd, codes, lib, nuisance=None, background=None, ages=None, dis
             out[:, canon[c]] = L[:, [k]]
     if mixed:
         mix_class_columns(out, pd, codes, lib, ages, mixed)
+    if T.UNRELATED in list(codes) and lib.has(T.UNRELATED):
+        # the library's 'UN' density integrates to q_UN over the profile's inclusion region;
+        # 'UN' is a rate among listed pairs (`learn._log_listed`), like 'DS', whose density is
+        # truncated to that region: truncate 'UN' too
+        rule = _library_rule(getattr(getattr(pd, 'profile', None), 'inclusion_rule', ''))
+        if rule:
+            q_un = float(lib.p_included(T.UNRELATED, rule, nuisance))
+            out[:, list(codes).index(T.UNRELATED)] -= math.log(max(q_un, 1e-300))
     return out
 
 

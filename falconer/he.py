@@ -91,7 +91,7 @@ from .results import Result
 from .threads import blas_threads
 
 __all__ = ['HEResult', 'HEStreamResult', 'HECrossResult', 'HEPairsResult', 'fit', 'fit_streaming',
-           'fit_cross', 'fit_cross_streaming', 'merge_cross', 'fit_pairs']
+           'fit_cross', 'fit_cross_streaming', 'merge_cross', 'fit_pairs', 'fit_pairs_models']
 
 _CHUNK_DOUBLES = 1 << 22      # default size of an n-wide temporary: 4M doubles (32 MB)
 
@@ -477,7 +477,7 @@ def __getattr__(name):
     if name in ('HECrossResult', 'fit_cross', 'fit_cross_streaming', 'merge_cross'):
         from . import he_cross
         return getattr(he_cross, name)
-    if name in ('HEPairsResult', 'fit_pairs'):
+    if name in ('HEPairsResult', 'fit_pairs', 'fit_pairs_models'):
         from . import he_pairs
         return getattr(he_pairs, name)
     raise AttributeError("module %r has no attribute %r" % (__name__, name))

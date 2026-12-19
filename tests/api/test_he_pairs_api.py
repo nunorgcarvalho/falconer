@@ -362,3 +362,325 @@ def test_jackknife_calibrated_with_weak_relatedness():
     assert np.all(raw > 1.2), raw
     assert np.all(np.abs(jk - 1) < 0.15), jk
     assert np.all(np.abs(sw - 1) < 0.2), sw
+
+
+# ---- the dense path ------------------------------------------------------------------------------
+
+def _dense_case(n=150, diag='zero', seed=4):
+    """Dense band-like regressors (every pair nonzero in the first), a sibling matrix, covariates
+    and phenotypes with two missing rows."""
+    rng = np.random.default_rng(seed)
+    fam = rng.integers(0, n // 3, n)
+    Ks = []
+    for dens in (1.0, 0.5, 0.05):
+        M = np.triu(rng.exponential(0.01, (n, n)) * (rng.random((n, n)) < dens), 1)
+        M = M + M.T
+        if diag == 'one':
+            np.fill_diagonal(M, 1.0)
+        elif diag == 'vary':
+            np.fill_diagonal(M, rng.uniform(0.5, 1.5, n))
+        Ks.append(M)
+    S = group_matrix(fam, diag=0.0 if diag == 'zero' else 1.0)
+    Y = rng.normal(size=(n, 3))
+    Y[[2, 40]] = np.nan
+    return dict(n=n, fam=fam, regs={'a': Ks[0], 'b': Ks[1], 'c': Ks[2], 'sib': S}, Ks=Ks, S=S, Y=Y,
+                X=rng.normal(size=(n, 2)))
+
+
+def _close(x, y, tol):
+    """Equal to `tol` of the array's largest entry (rounding in sums of many pairs)."""
+    if y is None:
+        assert x is None
+        return
+    scale = max(float(np.nanmax(np.abs(y))), 1e-300)
+    np.testing.assert_allclose(x, y, rtol=0, atol=tol * scale, equal_nan=True)
+
+
+def _same_list(a, b, tol=1e-10):
+    """Dense and sparse fits equal to rounding.  The cross-block corrected jackknife is compared
+    to 1e-6 of its scale: its inputs (the raw jackknife and the cross-block pair sums) agree to
+    about 1e-15, but its map (square roots of a covariance with eigenvalues raised to a floor,
+    raw covariances with condition numbers near 1e6 here) amplifies their rounding."""
+    a = a if isinstance(a, list) else [a]
+    b = b if isinstance(b, list) else [b]
+    assert len(a) == len(b)
+    for x, y in zip(a, b):
+        assert x.n == y.n and x.n_pairs == y.n_pairs and x.components == y.components
+        for k in ('estimates', 'loo_raw', 'cov_jackknife_raw', 'cov_sandwich', 'M', 'q'):
+            _close(getattr(x, k), getattr(y, k), tol)
+        for k in ('loo', 'cov_jackknife'):
+            _close(getattr(x, k), getattr(y, k), 1e-6)
+        _close(x.var_se, y.var_se, tol if y.se_method == 'sandwich' else 1e-6)
+        assert x.n_stored == y.n_stored and x.n_blocks == y.n_blocks
+        assert np.array_equal(x.individuals, y.individuals) and np.array_equal(x.block, y.block)
+        assert x.diagnostics['path'] == 'dense' and y.diagnostics['path'] == 'sparse'
+
+
+@pytest.mark.parametrize('diag', ['zero', 'one', 'vary'])
+@pytest.mark.parametrize('opts', ['hash', 'contiguous', 'given', 'jackknife', 'exact', 'no_intercept'])
+def test_dense_equals_sparse(diag, opts):
+    """The dense (BLAS) path gives the sparse path's fit to rounding: estimates, delete-one-block
+    values (raw and corrected), both jackknife covariances and the sandwich, for one and several
+    phenotypes, every block scheme, constant and varying diagonals."""
+    d = _dense_case(diag=diag)
+    kw = {'hash': dict(groups=d['fam'], blocks='hash', n_blocks=20, n_probes=30),
+          'contiguous': dict(n_blocks=11, n_probes=30),
+          'given': dict(blocks=np.arange(d['n']) % 9, n_probes=30),
+          'jackknife': dict(groups=d['fam'], n_blocks=10, se='jackknife'),
+          'exact': dict(groups=d['fam'], n_blocks=10, n_probes=0),
+          'no_intercept': dict(add_intercept=False, n_blocks=10, n_probes=20)}[opts]
+    X = None if opts == 'no_intercept' else d['X']
+    for Y in (d['Y'], d['Y'][:, 0]):
+        _same_list(he.fit_pairs(d['regs'], Y, X, dense=True, n_threads=2, **kw),
+                   he.fit_pairs(d['regs'], Y, X, dense=False, **kw))
+
+
+def test_dense_input_forms():
+    """Pair tables (with diag=) and sparse matrices are densified; the fit is the sparse path's."""
+    d = _dense_case(diag='zero')
+    n = d['n']
+    a, b = np.triu_indices(n, 1)
+    K = d['Ks'][1]
+    keep = K[a, b] != 0
+    regs = dict(table_regressors(a[keep], b[keep], {'u': K[a[keep], b[keep]]}),
+                dense_one=d['Ks'][0], sp=sp.csr_matrix(d['Ks'][2]))
+    kw = dict(groups=d['fam'], n_blocks=12, n_probes=25, diag={'u': 0.5})
+    _same_list(he.fit_pairs(regs, d['Y'], d['X'], dense=True, **kw),
+               he.fit_pairs(regs, d['Y'], d['X'], dense=False, **kw))
+
+
+def test_dense_threads_agree():
+    """The row pass in 1 or 3 threads gives the same fit to rounding."""
+    d = _dense_case(diag='vary')
+    kw = dict(groups=d['fam'], n_blocks=15, n_probes=20, dense=True)
+    a = he.fit_pairs(d['regs'], d['Y'], d['X'], n_threads=1, **kw)
+    b = he.fit_pairs(d['regs'], d['Y'], d['X'], n_threads=3, **kw)
+    for x, y in zip(a, b):
+        np.testing.assert_allclose(x.estimates, y.estimates, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(x.cov_sandwich, y.cov_sandwich, rtol=1e-12, atol=1e-18)
+        np.testing.assert_allclose(x.loo_raw, y.loo_raw, rtol=1e-12, atol=1e-15)
+
+
+def test_dense_choice():
+    """dense=None picks the dense path for a dense regressor at n >= 500 and all pairs; dense=True
+    refuses pair sets, exclusions and low-rank parts; the sparse path stays for sparse inputs."""
+    d = _dense_case(n=520)
+    y = d['Y'][:, 0]
+    assert he.fit_pairs(d['regs'], y, d['X'], n_probes=5).diagnostics['path'] == 'dense'
+    assert he.fit_pairs({'sib': d['S']}, y, d['X'], n_probes=5).diagnostics['path'] == 'sparse'
+    small = _dense_case(n=100)
+    assert he.fit_pairs(small['regs'], small['Y'][:, 0], n_probes=5).diagnostics['path'] == 'sparse'
+    for kw in (dict(pairs=np.arange(100) < 30), dict(exclude_within=small['fam'])):
+        with pytest.raises(ValueError, match='dense path'):
+            he.fit_pairs(small['regs'], small['Y'][:, 0], dense=True, **kw)
+    with pytest.raises(ValueError, match='dense'):
+        he.fit_pairs(small['regs'], small['Y'][:, 0], dense='yes')
+
+
+def test_fit_pairs_models_shares_regressors():
+    """Several models sharing matrices: each result equals its own fit_pairs (sparse path), on
+    the dense path (one pass, one set of probe products) and when each model falls back."""
+    d = _dense_case(diag='one')
+    Ka, Kb, Kc, S = d['Ks'] + [d['S']]
+    models = {'m1': {'a': Ka, 'b': Kb}, 'm2': {'a': Ka, 'c': Kc, 'sib': S}, 'm3': {'bc': Kb + Kc},
+              'm4': [Ka, Kb, Kc]}
+    kw = dict(groups=d['fam'], n_blocks=13, n_probes=25)
+    out = he.fit_pairs_models(models, d['Y'], d['X'], dense=True, **kw)
+    assert list(out) == list(models)
+    for m, regs in models.items():
+        _same_list(out[m], he.fit_pairs(regs, d['Y'], d['X'], dense=False, **kw))
+    back = he.fit_pairs_models(models, d['Y'], d['X'], dense=False, **kw)
+    for m in models:
+        _same_fit(back[m][0], he.fit_pairs(models[m], d['Y'], d['X'], dense=False, **kw)[0], rtol=1e-12)
+        assert back[m][0].diagnostics['path'] == 'sparse'
+    with pytest.raises(ValueError, match='names'):
+        he.fit_pairs_models(models, d['Y'], names=['x'])
+
+
+# ---- IBD-length band matrices from a segment table ------------------------------------------------
+
+def _segments(rng, n=40, S=600):
+    i = rng.integers(0, n, S)
+    x = (i + rng.integers(1, n, S)) % n                  # never i
+    return i, x, rng.exponential(8.0, S)
+
+
+def test_band_matrices_by_hand():
+    """Each band sums length / (2 L) over its segments, symmetric with a zero diagonal; bands
+    are half-open [lo, hi); the other forms, the nested forms, the remainder and chunks agree."""
+    from falconer.he_pairs import band_matrices, band_name
+    rng = np.random.default_rng(11)
+    n, L = 40, 3500.0
+    i, x, ln = _segments(rng, n)
+    ln[:3] = [2.0, 5.0, 100.0]                           # on the edges: in the band above
+    edges = [2, 5, 13, 35, 100]
+    D = band_matrices(i, x, ln, edges, n, genome_length=L)
+    assert list(D) == ['b100', 'b35_100', 'b13_35', 'b5_13', 'b2_5']
+    cuts = edges + [np.inf]
+    for lo, hi in zip(cuts[:-1], cuts[1:]):
+        ref = np.zeros((n, n))
+        for a, b, v in zip(i, x, ln):
+            if lo <= v < hi:
+                ref[a, b] += v / (2 * L)
+                ref[b, a] += v / (2 * L)
+        np.testing.assert_allclose(D[band_name(lo, hi)], ref, rtol=1e-12, atol=1e-15)
+    Sd = band_matrices(i, x, ln, edges, n, genome_length=L, form='sparse')
+    Tb = band_matrices(i, x, ln, edges, n, genome_length=L, form='table')
+    for nm in D:
+        np.testing.assert_allclose(Sd[nm].toarray(), D[nm], rtol=1e-12, atol=1e-15)
+        a, b, v = Tb[nm]
+        assert np.all(a < b)
+        T_ = np.zeros((n, n))
+        T_[a, b] = v
+        np.testing.assert_allclose(T_ + T_.T, D[nm], rtol=1e-12, atol=1e-15)
+    C = band_matrices(i, x, ln, edges, n, genome_length=L, cumulative=True)
+    assert list(C) == ['ge100', 'ge35', 'ge13', 'ge5', 'ge2']
+    np.testing.assert_allclose(C['ge13'], D['b100'] + D['b35_100'] + D['b13_35'], rtol=1e-12)
+    Kall = sum(D.values()) + band_matrices(i, x, ln, [0, 2], n, genome_length=L)['b0_2']
+    np.fill_diagonal(Kall, 0.7)
+    R = band_matrices(i, x, ln, edges, n, genome_length=L, remainder=Kall)
+    full = band_matrices(i, x, ln, [0] + edges, n, genome_length=L)
+    np.testing.assert_allclose(R['b0_2'], full['b0_2'], atol=1e-14)
+    half = len(i) // 2
+    for form in ('dense', 'sparse'):
+        acc = band_matrices(i[:half], x[:half], ln[:half], edges, n, genome_length=L, form=form)
+        acc = band_matrices(i[half:], x[half:], ln[half:], edges, n, genome_length=L, form=form, out=acc)
+        for nm in D:
+            A = acc[nm].toarray() if form == 'sparse' else acc[nm]
+            np.testing.assert_allclose(A, D[nm], rtol=1e-12, atol=1e-15)
+    np.testing.assert_allclose(band_matrices(i, x, ln, edges, n, scale=2.0)['b2_5'],
+                               D['b2_5'] * 2.0 * 2 * L, rtol=1e-12)
+
+
+def test_band_matrices_validation_and_fit():
+    """Bad inputs are refused; dense and table bands give the same fit_pairs fit."""
+    from falconer.he_pairs import band_matrices
+    rng = np.random.default_rng(12)
+    n = 60
+    i, x, ln = _segments(rng, n, 3000)
+    with pytest.raises(ValueError, match='genome_length'):
+        band_matrices(i, x, ln, [2, 5], n)
+    with pytest.raises(ValueError, match='ascending'):
+        band_matrices(i, x, ln, [5, 2], n, genome_length=100.0)
+    with pytest.raises(ValueError, match='distinct'):
+        band_matrices([1], [1], [3.0], [2], n, genome_length=100.0)
+    with pytest.raises(ValueError, match='lie in'):
+        band_matrices([1], [n], [3.0], [2], n, genome_length=100.0)
+    edges = [0, 5, 13]
+    D = band_matrices(i, x, ln, edges, n, genome_length=100.0)
+    Tb = band_matrices(i, x, ln, edges, n, genome_length=100.0, form='table')
+    y = rng.normal(size=n)
+    kw = dict(n_blocks=6, n_probes=20, dense=False)
+    a = he.fit_pairs(D, y, **kw)
+    b = he.fit_pairs(Tb, y, pairs=None, **kw)
+    np.testing.assert_allclose(a.estimates, b.estimates, rtol=1e-10)
+    np.testing.assert_allclose(a.cov_sandwich, b.cov_sandwich, rtol=1e-10)
+
+
+# ---- region blocks --------------------------------------------------------------------------------
+
+def test_region_blocks():
+    """One block per region; families kept whole in their most common region; merging into
+    n_blocks balanced or hashed; unknown regions in one block of their own."""
+    from falconer.he_pairs import grid_regions, region_blocks
+    reg = np.array(['a', 'a', 'b', 'b', 'b', 'c', None, 'c', 'd', 'a'], dtype=object)
+    blk = region_blocks(reg)
+    assert blk.tolist() == [0, 0, 1, 1, 1, 2, 4, 2, 3, 0]
+    fam = np.array([0, 0, 0, 1, 1, 2, 2, 3, 4, 5])        # family 0 mostly in 'a'; 2 has one known
+    blk = region_blocks(reg, groups=fam)
+    assert blk.tolist() == [0, 0, 0, 1, 1, 2, 2, 2, 3, 0]
+    tie = region_blocks(np.array(['b', 'a', 'a']), groups=np.array([7, 7, 8]))
+    assert tie.tolist() == [0, 0, 1]                     # the tie goes to the region seen first
+    rng = np.random.default_rng(5)
+    reg = rng.choice(40, 3000, p=rng.dirichlet(np.ones(40)))
+    bal = region_blocks(reg, n_blocks=8)
+    sizes = np.bincount(bal)
+    assert len(sizes) == 8 and sizes.min() > 0
+    for r in range(40):                                  # a region is never split
+        assert len(np.unique(bal[reg == r])) <= 1
+    hs = region_blocks(reg, n_blocks=8, method='hash')
+    assert np.array_equal(hs, assign_blocks(reg, n_blocks=8, method='hash'))
+    with pytest.raises(ValueError, match='two blocks'):
+        region_blocks(np.array(['a', 'a']))
+    u = rng.normal(size=500)
+    v = rng.normal(size=500)
+    u[3] = np.nan
+    g = grid_regions(u, v, n_u=4, n_v=5)
+    assert g[3] == -1 and g.max() < 20 and len(np.unique(g[g >= 0])) == 20
+    assert abs(np.bincount(g[g >= 0] // 5).min() - 499 / 4) <= 1
+    b2 = region_blocks(g)
+    assert b2[3] == b2.max() and len(np.unique(b2)) == 21
+
+
+def test_region_blocks_in_fit():
+    """region_blocks output works as fit_pairs blocks, with families nested in the regions."""
+    from falconer.he_pairs import region_blocks
+    d = _dense_case(n=120)
+    rng = np.random.default_rng(9)
+    region = rng.integers(0, 12, d['n'])
+    blk = region_blocks(region, groups=d['fam'])
+    regs = {k: v for k, v in d['regs'].items() if k != 'sib'}
+    res = he.fit_pairs(regs, d['Y'][:, 0], d['X'], blocks=blk, n_blocks=None, exclude_within=d['fam'],
+                       se='jackknife', dense=False)
+    assert res.block_method == 'given' and res.n_blocks == len(np.unique(blk))
+    assert np.all(np.isfinite(res.var_se))
+
+
+# ---- the naive HE SE predictor ----------------------------------------------------------------------
+
+def test_predict_se_by_hand():
+    """Var(y) sqrt[(Xc'Xc)^-1] over all pairs, from dense, sparse and pair-table inputs."""
+    from falconer.he_pairs import predict_se
+    rng = np.random.default_rng(13)
+    n = 50
+    Ks = [_rsym(rng, n, 0.6), _rsym(rng, n, 0.1)]
+    a, b = np.triu_indices(n, 1)
+    Xc = np.column_stack([K[a, b] for K in Ks])
+    Xc = Xc - Xc.mean(0)
+    ref = 2.0 * np.sqrt(np.diag(np.linalg.inv(Xc.T @ Xc)))
+    out = predict_se(Ks, var_y=2.0)
+    np.testing.assert_allclose(out['se'], ref, rtol=1e-10)
+    assert out['n_pairs'] == n * (n - 1) // 2 and out['names'] == ['grm1', 'grm2']
+    np.testing.assert_allclose(predict_se([sp.csr_matrix(K) for K in Ks], var_y=2.0)['se'], ref, rtol=1e-10)
+    keep = Ks[1][a, b] != 0
+    tab = table_regressors(a[keep], b[keep], {'u': Ks[1][a[keep], b[keep]]})
+    mixed = predict_se(dict(tab, d=Ks[0]), var_y=2.0)
+    np.testing.assert_allclose(mixed['se'], ref[::-1], rtol=1e-10)
+    np.testing.assert_allclose(predict_se(tab, n=n)['se'],
+                               1 / np.sqrt(np.sum((Xc[:, 1]) ** 2)), rtol=1e-10)
+    assert predict_se(Ks, var_y=[1.0, 2.0])['se'].shape == (2, 2)
+    with pytest.raises(ValueError, match='give n'):
+        predict_se(tab)
+
+
+def test_predict_se_calibrated_with_weak_relatedness():
+    """Unrelated people with a GRM: the prediction matches the SD of the fitted slope over
+    phenotypes (and the sandwich)."""
+    from falconer.he_pairs import predict_se
+    rng = np.random.default_rng(14)
+    n, m, T = 300, 1200, 60
+    Z = rng.binomial(2, rng.uniform(0.1, 0.5, m), (n, m)).astype(float)
+    Z = (Z - Z.mean(0)) / Z.std(0)
+    G = Z @ Z.T / m
+    Y = np.column_stack([Z @ rng.normal(0, np.sqrt(0.3 / m), m) + rng.normal(0, np.sqrt(0.7), n)
+                         for _ in range(T)])
+    out = he.fit_pairs([G], Y, n_blocks=20, se='sandwich', n_probes=30, dense=False)
+    sd = np.std([r.estimates[0] for r in out], ddof=1)
+    pred = predict_se([G], var_y=1.0)['se'][0]
+    assert 0.7 < sd / pred < 1.4, sd / pred
+
+
+def test_dense_validation():
+    """The dense path refuses a matrix that is not symmetric or not finite, as the sparse one."""
+    d = _dense_case(n=90)
+    y = d['Y'][:, 0]
+    bad = d['Ks'][0].copy()
+    bad[3, 70] += 1.0
+    with pytest.raises(ValueError, match='not symmetric'):
+        he.fit_pairs({'a': bad}, y, dense=True)
+    bad = d['Ks'][0].copy()
+    bad[5, 5] = np.inf
+    with pytest.raises(ValueError, match='finite'):
+        he.fit_pairs({'a': bad}, y, dense=True)
+    with pytest.raises(ValueError, match='must be'):
+        he.fit_pairs({'a': d['Ks'][0][:50, :50]}, y, dense=True)

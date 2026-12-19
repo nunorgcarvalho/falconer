@@ -7,6 +7,11 @@ r"""Haseman-Elston regression over a set of pairs, with pair-level regressors.
     res = he.fit_pairs({'D_TT': (i, x, d_tt), 'D_UT': (i, x, d_ut)}, y, pairs=focal,
                        groups=family)                               # a pair table, D-0190 pairs
     res.get('var', 'D_TT'), res.get('var_e'), res.loo
+    out = he_pairs.fit_pairs_models({'bands': bands, 'nested': nested}, Y, groups=sibship)
+                                                                    # several models, shared matrices
+    bands = he_pairs.band_matrices(i, x, cm, [2, 5, 13, 35, 100], n, genome_length=L)
+    blk = he_pairs.region_blocks(birth_region, groups=sibship)      # fit_pairs(blocks=blk, n_blocks=None)
+    he_pairs.predict_se(bands, var_y=1.0)['se']                     # naive SEs before fitting
 
 Model and estimator
 -------------------
@@ -89,8 +94,8 @@ pairs are wrong.  Both methods account for it:
   of 5,000 to 20,000), the sandwich SE was calibrated without one (empirical SD / SE 0.89 to
   1.07) but, with a 50 km geographic environment, 1.4 to 1.8 times too small in the long IBD
   bands and 5 to 6 times too small in the 2 to 13 cM bands.  A delete-birth-region jackknife
-  (63 regions) brought that down only to about 2 times.  Where such an environment is
-  plausible, treat both SEs as lower bounds.  Otherwise the sandwich remains the
+  (63 regions; `region_blocks`, `grid_regions`) brought that down only to about 2 times.  Where
+  such an environment is plausible, treat both SEs as lower bounds.  Otherwise the sandwich remains the
   recommended SE (se='sandwich' is the default and is unchanged).
 * se='sandwich' (default): the Gaussian sandwich of `falconer.he.fit`: q_a = r'C_a r with
   C = [A_1..A_K, I], cov(q_a, q_b) = 2 tr(C_a W C_b W), W = P V P at the fitted V, and
@@ -123,6 +128,43 @@ matrices per probe, against 2 (K + 1) + K for one phenotype) from the same probe
 phenotype then takes a small contraction.  Every result equals the fit of its column alone to
 rounding.  The exact sandwich (n_probes=0) is computed per phenotype.
 
+Dense regressors
+----------------
+When the regressors store most pairs (IBD-length band matrices with background IBD in every
+pair, a GRM), iterating over stored pairs is slow and memory-hungry (above).  The dense path
+(`dense=`; by default chosen when all pairs are fitted, without exclude_within, exclude_pairs
+or low_rank, n >= 500, and some component stores >= 10% of the pairs) holds each component as
+a dense (n, n) array (a C-contiguous float64 array over every individual is used as given,
+without a copy; sparse matrices and pair tables are densified) and computes the same equations
+with BLAS:
+
+* one pass over row strips of the matrices (the rows of one jackknife block, the columns in
+  block order), in `n_threads` threads, gives for every pair of blocks (b, b') the Gram sums
+  sum_{i in b, j in b'} K_a,ij K_k,ij and the phenotype sums sum_{i in b, j in b'} r_i K_a,ij r_j
+  of every phenotype; M, its block deletions, q, its block deletions and the cross-block pair
+  sums of the jackknife correction follow from these and from (n, c) products;
+* the sandwich uses the same Rademacher probes as the sparse path, with the probe products
+  done as BLAS calls threaded by the BLAS library: K + K (K + e) products per probe (e the
+  components whose diagonal is not constant), against (2 (K + 1) + 1)(K + 1) sparse ones.
+
+The dense path uses each matrix as given, the sparse path its upper triangle, so a matrix that
+is symmetric only to the 1e-6 tolerance gives fits that differ at that level.  The results of
+exactly symmetric inputs equal the sparse path's to rounding (about 1e-14 relative for the estimates, the
+raw jackknife and the sandwich; the cross-block corrected jackknife amplifies rounding through
+its eigenvalue floor, to about 1e-11 to 1e-8).  Cost: O(K^2 n^2 + K n^2 T) for the pass and
+O(K^2 n^2 n_probes) for the sandwich; memory: the K matrices (8 n^2 bytes each), plus (K, T, B,
+B) phenotype block sums and the probe products of a batch (at most about 2 GB).
+`fit_pairs_models` fits several models on one phenotype set and shares the pass and the probe
+products among the models' common matrices (the same array objects).
+
+Helpers for IBD-length band (Deff) fits
+---------------------------------------
+* `band_matrices`: one relatedness matrix per segment-length band straight from a segment
+  table (dense, sparse or pair tables; nested forms; the remainder below the first cut).
+* `region_blocks`, `grid_regions`: jackknife blocks from region labels or a quantile grid of
+  coordinates (Standard errors, the spatial warning).
+* `predict_se`: the naive HE SE, Var(y) sqrt[(Xc'Xc)^-1], before any phenotype is fitted.
+
 Low-rank parts of the unlisted pairs
 ------------------------------------
 A filled RDR-IBD matrix gives a pair without IBD a value that depends on the two members'
@@ -149,8 +191,9 @@ from ._he_core import (jackknife_cov, make_logger, orthonormalize_covariates,
                        prep_covariates, resolve_blocks)
 from .results import Result
 
-__all__ = ['HEPairsResult', 'SparseGRMs', 'fit_pairs', 'table_regressors', 'group_matrix',
-           'sibling_matrix']
+__all__ = ['HEPairsResult', 'SparseGRMs', 'fit_pairs', 'fit_pairs_models', 'table_regressors',
+           'group_matrix', 'sibling_matrix', 'band_matrices', 'band_name', 'region_blocks',
+           'grid_regions', 'predict_se']
 
 _EXACT_SANDWICH_MAX_N = 6000
 
@@ -312,6 +355,308 @@ def sibling_matrix(mother, father, *, diag=1.0):
     return group_matrix(lab, diag=diag)
 
 
+def band_name(lo, hi):
+    """The name of the IBD-length band [lo, hi) cM: 'b2_5', or 'b100' for [100, inf)."""
+    return 'b%g' % lo + ('' if not np.isfinite(hi) else '_%g' % hi)
+
+
+def band_matrices(i, x, length, edges, n, *, genome_length=None, scale=None, form='dense',
+                  cumulative=False, remainder=None, out=None):
+    """Relatedness matrices by IBD segment length, straight from a segment table.
+
+    i, x        (S,) row indices of the two members of each segment's pair (i != x, any order;
+                a pair may have many segments, for example one per pair of haplotypes)
+    length      (S,) segment lengths (cM)
+    edges       ascending cut points [e_0, e_1, ..., e_m]: bands [e_0, e_1), ..., [e_m, inf).
+                Segments shorter than e_0 are left out (see remainder)
+    n           number of individuals (rows of the matrices)
+    genome_length
+                total length L of the genome (cM): a segment adds length / (2 L) to its pair, so
+                the bands sum to the IBD share (1/2 for full siblings on average, summing the
+                segments of the 4 pairs of haplotypes).  Or give `scale` (value = length * scale)
+    form        'dense' ((n, n) arrays), 'sparse' (scipy CSR) or 'table' ((i, x, values) pair
+                tables, one row per pair with i < x); all are regressors fit_pairs takes
+    cumulative  False: the bands; True: the nested forms, band [e_k, inf) for every k (named
+                'ge<e_k>'), K_{>=e_k} = sum of the bands from e_k up
+    remainder   an (n, n) matrix of relatedness from IBD of every length (K_all; its diagonal is
+                ignored): adds the band below e_0, K_all - sum of the bands (named
+                band_name(0, e_0)), so that nothing is left out (form 'dense' only)
+    out         a dict returned by an earlier call (same edges, form 'dense' or 'sparse'): the
+                segments are added to it, so a large table can be passed in chunks (give
+                remainder with the last chunk only)
+
+    Returns {name: matrix}, longest band first, names from band_name ('b100', 'b35_100', ...).
+    The diagonals are 0 (fit_pairs then takes them as 0; var_e holds the self terms).
+
+    Cost O(S) plus the matrices (8 n^2 bytes each for 'dense'; at n = 20,000 that is 3.2 GB a
+    band, so prefer 'sparse' or 'table' for the long bands, which few pairs carry)."""
+    sp = _sparse()
+    i = np.asarray(i).reshape(-1)
+    x = np.asarray(x).reshape(-1)
+    ln = np.asarray(length, dtype=np.float64).reshape(-1)
+    if not (len(i) == len(x) == len(ln)):
+        raise ValueError('i, x and length must have the same length')
+    if len(i) and (i.dtype.kind not in 'iu' or x.dtype.kind not in 'iu'):
+        if not (np.all(np.mod(i, 1) == 0) and np.all(np.mod(x, 1) == 0)):
+            raise ValueError('i and x must be integer row indices')
+    i, x = i.astype(np.int64), x.astype(np.int64)
+    n = int(n)
+    if len(i) and (min(i.min(), x.min()) < 0 or max(i.max(), x.max()) >= n):
+        raise ValueError('row indices must lie in [0, %d)' % n)
+    if np.any(i == x):
+        raise ValueError('a segment joins two distinct people (i == x found)')
+    if not np.all(np.isfinite(ln)) or np.any(ln < 0):
+        raise ValueError('segment lengths must be finite and non-negative')
+    e = np.asarray(edges, dtype=np.float64).reshape(-1)
+    if e.size == 0 or np.any(np.diff(e) <= 0) or not np.all(np.isfinite(e)) or e[0] < 0:
+        raise ValueError('edges must be finite, non-negative and strictly ascending')
+    if (genome_length is None) == (scale is None):
+        raise ValueError('give genome_length (values are IBD shares) or scale, not both')
+    sc = float(scale) if scale is not None else 1.0 / (2.0 * float(genome_length))
+    if form not in ('dense', 'sparse', 'table'):
+        raise ValueError("form must be 'dense', 'sparse' or 'table', got %r" % (form,))
+    if remainder is not None and form != 'dense':
+        raise ValueError("remainder needs form='dense'")
+    if out is not None and form == 'table':
+        raise ValueError("out (adding chunks) needs form 'dense' or 'sparse'")
+    hi = np.r_[e[1:], np.inf]
+    order = np.argsort(-e, kind='stable')                   # longest first
+    names = [('ge%g' % e[k]) if cumulative else band_name(e[k], hi[k]) for k in order]
+    band = np.searchsorted(e, ln, side='right') - 1         # -1: below e_0
+    r_, c_ = np.minimum(i, x), np.maximum(i, x)
+    res = {} if out is None else out
+    if out is not None and set(out) - {band_name(0, e[0])} != set(names):
+        raise ValueError('out does not hold the bands of these edges')
+    for k, nm in zip(order, names):
+        sel = band >= k if cumulative else band == k
+        rr, cc, vv = r_[sel], c_[sel], ln[sel] * sc
+        if form == 'table':
+            key = rr * n + cc
+            uk, inv = np.unique(key, return_inverse=True)
+            res[nm] = (uk // n, uk % n, np.bincount(inv.reshape(-1), weights=vv, minlength=len(uk)))
+        elif form == 'sparse':
+            M = sp.coo_matrix((np.r_[vv, vv], (np.r_[rr, cc], np.r_[cc, rr])), shape=(n, n)).tocsr()
+            M.sum_duplicates()
+            res[nm] = M if nm not in res else (res[nm] + M).tocsr()
+        else:
+            M = res.get(nm)
+            if M is None:
+                M = res[nm] = np.zeros((n, n))
+            flat = M.reshape(-1)
+            np.add.at(flat, rr * n + cc, vv)
+            np.add.at(flat, cc * n + rr, vv)
+    if remainder is not None:
+        K = np.asarray(remainder, dtype=np.float64)
+        if K.shape != (n, n):
+            raise ValueError('remainder must be (%d, %d)' % (n, n))
+        rem = K.copy()
+        np.fill_diagonal(rem, 0.0)
+        if cumulative:
+            rem -= res[names[-1]]                           # K_{>= e_0}
+        else:
+            for nm in names:
+                rem -= res[nm]
+        res[band_name(0, e[0])] = rem
+    return res
+
+
+def grid_regions(u, v, *, n_u=10, n_v=10):
+    """Regions as the cells of a quantile grid of two coordinates (for example birth easting
+    and northing): u cut at its n_u quantiles, v at its n_v quantiles; (n,) integer cell labels
+    u_cell * n_v + v_cell, -1 where a coordinate is missing.  Only occupied cells occur, so
+    region_blocks gives one block per occupied cell (Deff runs: a 10 x 10 grid, 63 occupied)."""
+    u = np.asarray(u, dtype=np.float64).reshape(-1)
+    v = np.asarray(v, dtype=np.float64).reshape(-1)
+    if u.shape != v.shape:
+        raise ValueError('u and v must have the same length')
+    ok = np.isfinite(u) & np.isfinite(v)
+    out = np.full(len(u), -1, dtype=np.int64)
+    if not ok.any():
+        return out
+
+    def cells(z, k):
+        q = np.quantile(z, np.linspace(0, 1, int(k) + 1)[1:-1])
+        return np.searchsorted(q, z, side='right')
+    out[ok] = cells(u[ok], n_u) * int(n_v) + cells(v[ok], n_v)
+    return out
+
+
+def region_blocks(regions, *, groups=None, n_blocks=None, method='balanced'):
+    """Jackknife blocks from region labels (for example birth regions), for
+    `fit_pairs(..., blocks=region_blocks(region), n_blocks=None)` (or blocks= of sibreg / relreg
+    fits).  Pass n_blocks=None with them: given blocks are otherwise padded with empty blocks up
+    to n_blocks (default 100), and the jackknife then counts those as blocks.
+
+    Why: the default blocks (whole families, hashed) are independent only if phenotypes of
+    people in different families are; a spatially structured environment correlates them, and
+    then both the family-block jackknife and the sandwich understate the uncertainty (module
+    docstring, Standard errors).  Deleting whole regions keeps the spatial correlation within
+    the blocks.  In Deff runs (cohort 20,000, a 50 km field) it cut the understatement of the
+    single-trait SD from about 8 times (family blocks) to about 2 times (63 birth regions);
+    with birth-region fixed effects as covariates, the region jackknife was conservative (0.7
+    to 0.95).  Treat it as a lower bound where finer structure than the regions is plausible.
+
+    regions     (n,) region labels; None, NaN or a negative integer = unknown (these people
+                form one block of their own, after the regions)
+    groups      optional (n,) family labels: each family is placed whole in the block of its
+                most common known region (ties: the region seen first), so a family is never
+                split across blocks (needed by exclude_within, and keeps relatives together);
+                a family with no known region is in the unknown block
+    n_blocks    None: one block per region.  Otherwise at most n_blocks blocks: the regions are
+                merged, by method
+    method      'balanced' (default): largest region first into the block with the fewest
+                people so far (blocks of nearly equal size; deterministic); 'hash': crc32 of the
+                region label mod n_blocks (relreg.assign_blocks), so the same region falls in
+                the same block in every subset and fit
+    Returns an (n,) int64 block per individual: the occupied blocks numbered 0, 1, ... (none
+    empty), the unknown block last; with 'hash', the hashed numbers (some may be empty)."""
+    import pandas as pd
+    lab = np.asarray(regions, dtype=object).reshape(-1)
+    n = len(lab)
+    miss = np.array([v is None or (isinstance(v, float) and np.isnan(v))
+                     or (isinstance(v, (int, np.integer)) and v < 0) for v in lab], dtype=bool)
+    code = np.full(n, -1, dtype=np.int64)
+    uniq = np.zeros(0, dtype=object)
+    if (~miss).any():
+        c_, uniq = pd.factorize(lab[~miss])
+        code[~miss] = c_
+    R = len(uniq)
+    if groups is not None:
+        g = np.asarray(groups, dtype=object).reshape(-1)
+        if g.shape != (n,):
+            raise ValueError('groups must have one label per individual (%d)' % n)
+        gc, _ = pd.factorize(g, use_na_sentinel=False)
+        G = int(gc.max()) + 1 if n else 0
+        known = code >= 0
+        best = np.full(G, -1, dtype=np.int64)
+        if known.any():
+            key = gc[known] * max(R, 1) + code[known]
+            uk, cnt = np.unique(key, return_counts=True)
+            kg, kr = uk // max(R, 1), uk % max(R, 1)
+            first = np.full(len(uk), n, dtype=np.int64)    # first appearance, for ties
+            pos = np.flatnonzero(known)
+            idx = np.searchsorted(uk, key)
+            np.minimum.at(first, idx, pos)
+            order = np.lexsort((first, -cnt, kg))
+            top = np.r_[True, kg[order][1:] != kg[order][:-1]]
+            best[kg[order][top]] = kr[order][top]
+        code = best[gc]
+    if n_blocks is None:
+        blk = code.copy()
+        B = R
+    else:
+        nb = int(n_blocks)
+        if nb < 2:
+            raise ValueError('n_blocks must be at least 2')
+        if method == 'hash':
+            from .relreg import assign_blocks
+            rb = assign_blocks(np.array([str(u) for u in uniq], dtype=object), n_blocks=nb,
+                               method='hash') if R else np.zeros(0, dtype=np.int64)
+            B = nb
+        elif method == 'balanced':
+            size = np.bincount(code[code >= 0], minlength=R)
+            B = min(nb, R)
+            rb = np.zeros(R, dtype=np.int64)
+            load = np.zeros(max(B, 1))
+            for r in np.lexsort((np.arange(R), -size)):
+                k = int(np.argmin(load))
+                rb[r] = k
+                load[k] += size[r]
+        else:
+            raise ValueError("method must be 'balanced' or 'hash', got %r" % (method,))
+        blk = np.where(code >= 0, rb[np.maximum(code, 0)] if R else 0, -1)
+    unknown = blk < 0
+    if method != 'hash' or n_blocks is None:          # number the occupied blocks 0, 1, ...
+        occ = np.unique(blk[~unknown])
+        blk[~unknown] = np.searchsorted(occ, blk[~unknown])
+        B = len(occ)
+    if unknown.any():
+        blk[unknown] = B
+    if len(np.unique(blk)) < 2:
+        raise ValueError('the jackknife needs at least two blocks (regions)')
+    return blk.astype(np.int64)
+
+
+def predict_se(regressors, *, var_y=1.0, names=None, n=None):
+    """The naive Haseman-Elston standard errors of the regressors' coefficients, before any
+    phenotype is fitted: a cheap power and interval tool.
+
+        SE_k = Var(y) sqrt([(Xc'Xc)^-1]_kk),
+
+    Xc the (n (n - 1) / 2, K) matrix of the regressors' values over all pairs i < j, centered
+    (the intercept).  This is the ordinary least-squares SE of the pair products y_i y_j
+    regressed on the pair values, with Var(y_i y_j) = Var(y)^2 (weakly related pairs); it
+    ignores the correlation of pairs that share a person and the covariance the fitted
+    components add.  So it holds when many weakly related pairs carry the information and
+    fails under spatial structure.  In Deff runs on ukb_like (IBD-length bands, cohorts 5,000 to
+    20,000, model bands_callable) the single-trait SD over phenotypes was 0.94 to 1.24 times
+    this prediction in every scenario but geography, where the SD did not shrink with n and the
+    prediction understated it many times.
+
+    regressors  as fit_pairs takes them (dense or sparse matrices, pair tables, a SparseGRMs);
+                diagonals are not used
+    var_y       the phenotype variance (a number, or an array of them: SEs for each)
+    names       component names, as in fit_pairs
+    n           number of individuals; default the matrices' size (required for pair tables
+                alone)
+    Returns a dict: names, se ((K,), or (len(var_y), K)), cov (Var(y)^2 (Xc'Xc)^-1, or a stack),
+    xtx (Xc'Xc), mean (the regressors' means over pairs) and n_pairs.
+
+    Cost: one pass over the stored pairs (sparse inputs and tables) or over row strips of the
+    matrices (any dense input: O(K^2 n^2) by BLAS)."""
+    items = _components(regressors, names)
+    comps = [nm for nm, _ in items]
+    K = len(comps)
+    if n is None:
+        for _, spec in items:
+            if not _is_triple(spec):
+                n = np.shape(spec)[0]
+                break
+        else:
+            raise ValueError('give n (pair tables do not say how many individuals there are)')
+    n = int(n)
+    N = n * (n - 1) / 2.0
+    if N < K + 1:
+        raise ValueError('too few pairs for %d regressors' % K)
+    if any(isinstance(spec, np.ndarray) and spec.ndim == 2 for _, spec in items):
+        mats = [_dense_matrix(spec, nm, n, np.arange(n), np.zeros(n) if _is_triple(spec) else None)[0]
+                for nm, spec in items]
+        S1 = np.zeros(K)
+        S2 = np.zeros((K, K))
+        step = max(1, (1 << 26) // max(8 * K * n, 1))
+        for r0 in range(0, n, step):
+            r1 = min(n, r0 + step)
+            Xr = np.stack([Mx[r0:r1] for Mx in mats]).reshape(K, -1)
+            S2 += Xr @ Xr.T
+            S1 += Xr.sum(axis=1)
+        dg = np.column_stack([np.diag(Mx) for Mx in mats])
+        S2 = (S2 - dg.T @ dg) / 2.0
+        S1 = (S1 - dg.sum(axis=0)) / 2.0
+    else:
+        keys_l, vals_l, comp_l = [], [], []
+        for k, (nm, spec) in enumerate(items):
+            r_, c_, v_, _ = _upper(spec, n, nm)
+            keys_l.append(r_ * n + c_)
+            vals_l.append(v_)
+            comp_l.append(np.full(len(r_), k, dtype=np.int64))
+        uk, inv = np.unique(np.concatenate(keys_l), return_inverse=True)
+        V = np.zeros((len(uk), K))
+        np.add.at(V, (inv.reshape(-1), np.concatenate(comp_l)), np.concatenate(vals_l))
+        S1 = V.sum(axis=0)
+        S2 = V.T @ V
+    mean = S1 / N
+    xtx = S2 - np.outer(S1, S1) / N
+    try:
+        inv_ = np.linalg.inv(xtx)
+    except np.linalg.LinAlgError:
+        raise ValueError('the regressors are collinear over the pairs')
+    vy = np.asarray(var_y, dtype=np.float64)
+    base = np.sqrt(np.maximum(np.diag(inv_), 0.0))
+    se = vy[..., None] * base
+    cov = (vy[..., None, None] ** 2) * inv_
+    return dict(names=comps, se=se, cov=cov, xtx=xtx, mean=mean, n_pairs=int(N))
+
+
 # ---------------------------------------------------------------------------------------------
 # inputs
 # ---------------------------------------------------------------------------------------------
@@ -448,7 +793,7 @@ def _labels_codes(labels, n, what):
 def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude_pairs=None,
               low_rank=None, names=None, grm_names=None,
               diag=None, groups=None, blocks=None, n_blocks=100, se='sandwich', n_probes=200, seed=0,
-              add_intercept=True, covariate_names=None, log=None, n_threads=None):
+              add_intercept=True, covariate_names=None, log=None, n_threads=None, dense=None):
     """Haseman-Elston regression of residualized phenotype products on pair-level regressors,
     over a set of pairs.  Returns an HEPairsResult (see the module docstring).
 
@@ -491,6 +836,12 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
     n_probes, seed
                 probes of the sandwich (0: exact, dense, n <= 6000)
     log         callable for the progress lines
+    n_threads   threads of the dense path (its row pass in Python threads, its sandwich in
+                BLAS threads); default all the CPUs available to the process
+    dense       None (default, 'auto'), True or False: the dense BLAS path (module docstring,
+                Dense regressors), equal to the sparse path to rounding.  'auto' takes it for
+                all pairs without exclusions or low-rank parts, n >= 500 and a component storing
+                >= 10% of the pairs; True forces it (an error where it does not apply)
 
     Individuals with a missing phenotype, covariate, focal flag or label are dropped with
     their pairs; result.individuals gives the rows used."""
@@ -520,6 +871,11 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
     items = _components(regressors, names)
     comps = [nm for nm, _ in items]
     K = len(comps)
+    if _dense_choice(dense, items, n_all, pairs, exclude_within, exclude_pairs, low_rank):
+        return _fit_dense([('model', items)], y, X, diag=diag, groups=groups, blocks=blocks,
+                          n_blocks=n_blocks, se=se, n_probes=n_probes, seed=seed,
+                          add_intercept=add_intercept, covariate_names=covariate_names, log=log,
+                          n_threads=n_threads)['model']
 
     # covariates
     Xm, cnames = prep_covariates(n_all, X, add_intercept, covariate_names, require_nonempty=False)
@@ -722,6 +1078,32 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
     else:
         M, DM = _moments(At, Aw, Kmod, Kw, Qm, block, B)
         q, Dq = _qmoments(At, Aw, R, block, B)
+    dof = n - c_cols
+
+    def sandwich(Theta, probes, sseed):
+        if T > 1 and probes:
+            return _sandwich_multi(n, Qm, Kmod, At, Theta, M, dof, probes, sseed)
+        return [_sandwich(n, Qm, Kmod, At, Theta[t], M, dof, probes, sseed) for t in range(T)]
+
+    def cross(Theta):
+        return _cross_block_pairs(At, Kmod, R, Theta, block, B)
+    return _finish(comps=comps, cnames=cnames, n=n, n_pairs=n_pairs, n_stored=len(Vt),
+                   n_stored_all=n_stored_all, mode=mode, M=M, DM=DM, q=q, Dq=Dq, R=R, block=block,
+                   B=B, bmethod=bmethod, se=se, n_probes=n_probes, seed=seed, sandwich=sandwich,
+                   cross=cross, used=used, msgs=msgs, say=say, log=log, multi=multi, c_cols=c_cols,
+                   dvec=dvec, lr_names=[nm for nm in comps if lr[nm] is not None], t_start=t_start,
+                   path='sparse')
+
+
+def _finish(*, comps, cnames, n, n_pairs, n_stored, n_stored_all, mode, M, DM, q, Dq, R, block, B,
+            bmethod, se, n_probes, seed, sandwich, cross, used, msgs, say, log, multi, c_cols, dvec,
+            lr_names, t_start, path, shared_msgs=None):
+    """The estimates, delete-one-block fits, cross-block pair correction, sandwich and results of
+    one model from its moment equations (M, DM shared by the phenotypes; q, Dq per phenotype).
+    `sandwich(Theta, probes, seed)` and `cross(Theta)` give the per-phenotype sandwich
+    covariances and the cross-block pair sums of the sparse or the dense path."""
+    K = len(comps)
+    T = q.shape[0]
     try:
         Theta = np.linalg.solve(M, q.T).T                  # (T, K + 1)
     except np.linalg.LinAlgError:
@@ -750,16 +1132,14 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
     if se == 'sandwich':
         probes = int(n_probes)
         sseed = int(seed) if probes else None
-        if T > 1 and probes:
-            cov_sws = _sandwich_multi(n, Qm, Kmod, At, Theta, M, dof, probes, int(seed))
-        else:
-            cov_sws = [_sandwich(n, Qm, Kmod, At, Theta[t], M, dof, probes, int(seed)) for t in range(T)]
-    shared = list(msgs)
+        cov_sws = sandwich(Theta, probes, int(seed))
+    shared = list(msgs) if shared_msgs is None else list(shared_msgs)
+    n0 = len(msgs)
     say('Haseman-Elston over pairs (%s): n = %d, %d pairs (%d with a stored regressor), standard errors: %s%s'
-        % (mode, n, n_pairs, len(Vt), 'jackknife over %d blocks (%s)' % (B, bmethod) if se == 'jackknife'
+        % (mode, n, n_pairs, n_stored, 'jackknife over %d blocks (%s)' % (B, bmethod) if se == 'jackknife'
            else ('exact sandwich' if not probes else 'sandwich from %d probes (seed %d)' % (probes, sseed)),
            '; %d phenotypes sharing the moments' % T if multi else ''))
-    head = msgs[len(shared):]
+    head = msgs[n0:]
     sel = list(range(K + 1))
     cond = float(np.linalg.cond(M))
     elapsed = time.time() - t_start
@@ -767,13 +1147,13 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
     # every pair across two blocks leaves with either block, so the delete-one-block jackknife
     # counts its own term twice (Efron-Stein): remove the second count (`_cross_block_pairs`)
     Mi = np.linalg.inv(M)
-    cross = [((B - 1) / B) * Mi @ S @ Mi.T for S in _cross_block_pairs(At, Kmod, R, Theta, block, B)]
+    crs = [((B - 1) / B) * Mi @ S @ Mi.T for S in cross(Theta)]
     for t in range(T):
         lt_raw = loo[t]
         cov_jk_raw = jackknife_cov(lt_raw)
         lt = lt_raw
-        if cross[t] is not None:
-            lt = _adjust_loo(lt_raw, cov_jk_raw, cross[t], K + 1)
+        if crs[t] is not None:
+            lt = _adjust_loo(lt_raw, cov_jk_raw, crs[t], K + 1)
             if lt is None:
                 lt = lt_raw
                 say('jackknife: a delete-one-block fit failed; cov_jackknife is the plain '
@@ -784,7 +1164,7 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
         sd = np.sqrt(np.maximum(np.diag(cov_all), 0.0))
         est = np.r_[Theta[t], var_y[t]]
         res = HEPairsResult(
-            components=comps, covariates=list(cnames), n=int(n), n_pairs=int(n_pairs), n_stored=int(len(Vt)),
+            components=comps, covariates=list(cnames), n=int(n), n_pairs=int(n_pairs), n_stored=int(n_stored),
             pair_set=mode, var=est[sel], var_se=sd[sel], cov=cov_all[np.ix_(sel, sel)],
             var_y=float(var_y[t]), var_y_se=float(sd[K + 1]),
             se_method=se, estimates=est, estimates_cov=cov_all, cov_jackknife=cov_jk, cov_sandwich=cov_sw,
@@ -794,7 +1174,7 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
             se_seed=sseed, M=M, q=q[t], block=block, individuals=used, messages=list(shared) + list(head),
             diagnostics=dict(condition=cond, n_covariates=int(c_cols),
                              n_stored_any=int(n_stored_all), mean_diag=[float(np.mean(d)) for d in dvec],
-                             low_rank=[nm for nm in comps if lr[nm] is not None], n_phenotypes=int(T)))
+                             low_rank=list(lr_names), n_phenotypes=int(T), path=path))
         lines = (['phenotype %d of %d' % (t + 1, T)] if multi else []) + \
             ['  %-24s %12.6g  (se %.4g)' % (e.name, e.estimate, e.se) for e in res.table()]
         for line in lines:
@@ -1290,3 +1670,576 @@ def _sandwich_multi(n, Qm, Kmod, At, Theta, M, dof, n_probes, seed):
         J[K + 1, K] = 1.0 / dof
         out.append(J @ Cq @ J.T)
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# dense regressors: a BLAS path, and several models sharing their regressors
+# ---------------------------------------------------------------------------------------------
+
+_DENSE_AUTO_SHARE = 0.1        # dense='auto': the densest component stores >= this share of pairs
+_DENSE_AUTO_MIN_N = 500        # ... and n >= this
+_DENSE_CHUNK_BYTES = 1 << 27   # rows of every regressor gathered per work unit of the row pass
+_DENSE_PROBE_BYTES = 1 << 31   # probe products held per batch of the sandwich
+
+
+def _spec_share(spec, n):
+    """The share of the n (n - 1) / 2 pairs a component stores (nonzero), cheaply."""
+    tot = max(n * (n - 1), 1)
+    if _is_triple(spec):
+        return 2.0 * len(np.asarray(spec[0])) / tot
+    if _issparse(spec):
+        M = spec.tocsr()
+        return (M.nnz - int(np.count_nonzero(M.diagonal()))) / tot
+    M = np.asarray(spec)
+    if M.ndim != 2 or M.shape != (n, n):
+        return 0.0
+    nz = 0
+    step = max(1, (1 << 24) // max(n, 1))
+    for r0 in range(0, n, step):
+        nz += int(np.count_nonzero(M[r0:r0 + step]))
+    return (nz - int(np.count_nonzero(np.diag(M)))) / tot
+
+
+def _dense_choice(dense, items, n_all, pairs, exclude_within, exclude_pairs, low_rank):
+    """Whether fit_pairs takes the dense path: dense=True forces it (an error where it does not
+    apply), False never, None ('auto') when it applies and the densest component stores at
+    least _DENSE_AUTO_SHARE of the pairs with n >= _DENSE_AUTO_MIN_N."""
+    if dense is False:
+        return False
+    if isinstance(dense, str):
+        if dense != 'auto':
+            raise ValueError("dense must be None/'auto', True or False, got %r" % (dense,))
+        dense = None
+    why = []
+    if pairs is not None:
+        why.append('pairs= (the dense path fits all pairs)')
+    if exclude_within is not None or exclude_pairs is not None:
+        why.append('exclude_within / exclude_pairs')
+    if low_rank is not None:
+        lr = low_rank.values() if isinstance(low_rank, dict) else low_rank
+        if any(v is not None for v in lr):
+            why.append('low_rank')
+    if why:
+        if dense:
+            raise ValueError('dense=True: the dense path does not take %s' % ', '.join(why))
+        return False
+    if dense:
+        return True
+    if n_all < _DENSE_AUTO_MIN_N:
+        return False
+    return any(_spec_share(spec, n_all) >= _DENSE_AUTO_SHARE for _, spec in items)
+
+
+def _dense_check(M, n_threads=1, tile=1024):
+    """(finite, max |M_ij|, max |M_ij - M_ji|) of a square array, over tiles (no (n, n)
+    temporary), in threads."""
+    from concurrent.futures import ThreadPoolExecutor
+    n = M.shape[0]
+    cuts = list(range(0, n, tile)) + [n]
+    jobs = [(a, b) for a in range(len(cuts) - 1) for b in range(a, len(cuts) - 1)]
+
+    def work(ab):
+        a, b = ab
+        S = M[cuts[a]:cuts[a + 1], cuts[b]:cuts[b + 1]]
+        St = M[cuts[b]:cuts[b + 1], cuts[a]:cuts[a + 1]].T
+        if not (np.all(np.isfinite(S)) and np.all(np.isfinite(St))):
+            return False, 0.0, 0.0
+        return True, float(max(np.abs(S).max(), np.abs(St).max())), float(np.abs(S - St).max())
+    fin, scale, asym = True, 0.0, 0.0
+    with ThreadPoolExecutor(max_workers=max(1, int(n_threads or 1))) as ex:
+        for f, sc, ay in ex.map(work, jobs):
+            fin &= f
+            scale = max(scale, sc)
+            asym = max(asym, ay)
+    return fin, scale, asym
+
+
+def _dense_matrix(spec, name, n_all, used, diag_given, n_threads=1):
+    """(dense (n, n) float64 matrix with its diagonal set, diagonal (n,), had_diagonal) of one
+    component for the individuals used.  A C-contiguous float64 array over every individual is
+    used as given (not copied); it must not change during the fit."""
+    sp = _sparse()
+    n = len(used)
+    whole = n == n_all and np.array_equal(used, np.arange(n_all))
+    if _is_triple(spec):
+        r, c, v, _ = _upper(spec, n_all, name)           # validates the table
+        newidx = np.full(n_all, -1, dtype=np.int64)
+        newidx[used] = np.arange(n)
+        a, b = newidx[r], newidx[c]
+        keep = (a >= 0) & (b >= 0)
+        D = np.zeros((n, n))
+        D[a[keep], b[keep]] = v[keep]
+        D[b[keep], a[keep]] = v[keep]
+        d = np.zeros(n) if diag_given is None else np.asarray(diag_given, dtype=np.float64)[used]
+        D[np.arange(n), np.arange(n)] = d
+        return D, d.copy(), diag_given is not None
+    if diag_given is not None:
+        raise ValueError('diag given for %s, a matrix with its own diagonal' % name)
+    if _issparse(spec):
+        M = sp.csr_matrix(spec, dtype=np.float64)
+        if M.shape != (n_all, n_all):
+            raise ValueError('%s: the matrix must be (%d, %d), got %s' % (name, n_all, n_all, M.shape))
+        Dd = M - M.T
+        scale = abs(M).max() if M.nnz else 0.0
+        if Dd.nnz and abs(Dd).max() > 1e-6 * max(scale, 1e-300):
+            raise ValueError('%s: the matrix is not symmetric' % name)
+        if not whole:
+            M = M[used][:, used]
+        D = M.toarray()
+        return D, np.diag(D).copy(), True
+    M = np.asarray(spec)
+    if M.ndim != 2 or M.shape != (n_all, n_all):
+        raise ValueError('%s: the matrix must be (%d, %d), got %s' % (name, n_all, n_all, np.shape(M)))
+    if M.dtype != np.float64:
+        M = M.astype(np.float64)
+    finite, scale, asym = _dense_check(M, n_threads)
+    if not finite:
+        raise ValueError('%s: the matrix must be finite' % name)
+    if asym > 1e-6 * max(scale, 1e-300):
+        raise ValueError('%s: the matrix is not symmetric' % name)
+    if whole:
+        D = M if M.flags.c_contiguous else np.ascontiguousarray(M)
+    else:
+        D = M[np.ix_(used, used)]
+    return D, np.diag(D).copy(), True
+
+
+def _proj(U, Z):
+    return Z - U @ (U.T @ Z) if U.shape[1] else Z
+
+
+class _DenseMoments(object):
+    """The moment equations of `fit_pairs` (all pairs) for a union of Ku dense regressors, from
+    which every model over a subset of them takes its own (`model`).  One threaded pass over
+    row strips of the matrices (rows of one jackknife block, columns in block order) gives, per
+    pair of jackknife blocks (b, b'), the Gram sums F[b, b'][a, k] = sum_{i in b, j in b'}
+    K_a,ij K_k,ij (BLAS) and the phenotype sums sum_{i in b, j in b'} r_i K_a,ij r_j; the
+    moment matrices M, their block deletions DM, the right-hand sides q, Dq and the cross-block
+    pair sums of the jackknife correction all follow from these and from a few (n, c) products
+    (c the covariates).  The sandwich's probe products (`sandwich_G`) are formed once for the
+    union, by BLAS, and every model's covariance is a contraction of them."""
+
+    def __init__(self, mats, dvec, U, R, block, B, n_threads, masks):
+        from concurrent.futures import ThreadPoolExecutor
+        from .threads import blas_threads
+        self.mats, self.dvec, self.U, self.R, self.block, self.B = mats, dvec, U, R, block, B
+        self.n_threads = n_threads
+        Ku = self.Ku = len(mats)
+        n = self.n = U.shape[0]
+        c = U.shape[1]
+        T = R.shape[1]
+        perm = np.argsort(block, kind='stable')
+        cnt = np.bincount(block, minlength=B)
+        st = np.r_[0, np.cumsum(cnt)[:-1]].astype(np.int64)
+        en = st + cnt
+        ne = np.flatnonzero(cnt > 0)
+        self.perm, self.cnt = perm, cnt
+        Dm = np.column_stack(dvec) if Ku else np.zeros((n, 0))           # (n, Ku) diagonals
+
+        with blas_threads(n_threads):
+            KU = np.stack([np.asarray(Mx @ U) for Mx in mats])             # (Ku, n, c)
+        W = KU - Dm.T[:, :, None] * U[None]                              # A_a U (zero diagonal)
+        Wcat = np.concatenate(list(W), axis=1) if Ku else np.zeros((n, 0))
+        UW = np.hstack([U, Wcat])
+        Wcat_p, UW_p, RpT = Wcat[perm], UW[perm], np.ascontiguousarray(R[perm].T)
+        inv = np.empty(n, dtype=np.int64)
+        inv[perm] = np.arange(n)
+        use_code = Ku <= 63
+        masks = [int(m) for m in masks]
+
+        F = np.zeros((B, B, Ku, Ku))
+        Mt = np.zeros((Ku, T, B, B))
+        KW = np.zeros((Ku, n, Ku * c))                                   # K_k W_a, all a
+        KwUW = np.zeros((Ku, n, c * (1 + Ku)))                           # within-block K_k [U, W]
+        nnz = np.zeros(Ku, dtype=np.int64)
+        nst = np.zeros(len(masks), dtype=np.int64)
+        rmax = max(1, int(_DENSE_CHUNK_BYTES // max(8 * Ku * n, 1)))
+        units = [(b, j0, min(cnt[b], j0 + rmax)) for b in ne for j0 in range(0, cnt[b], rmax)]
+
+        def work(unit):
+            b, j0, j1 = unit
+            rows = perm[st[b] + j0: st[b] + j1]
+            r = len(rows)
+            Xp = np.empty((Ku, r, n))
+            for a in range(Ku):
+                np.take(np.take(mats[a], rows, axis=0), perm, axis=1, out=Xp[a])
+            Fr = {}
+            for b2 in ne[ne >= b]:
+                Tl = Xp[:, :, st[b2]:en[b2]].reshape(Ku, -1)
+                Fr[b2] = Tl @ Tl.T
+            Rr = R[rows]
+            Mtr = np.zeros((Ku, T, B))
+            for a in range(Ku):
+                E = (Rr.T @ Xp[a]) * RpT
+                Mtr[a][:, ne] = np.add.reduceat(E, st[ne], axis=1)
+            KWr = np.stack([Xp[k] @ Wcat_p for k in range(Ku)]) if c else None
+            KwUWr = (np.stack([Xp[k][:, st[b]:en[b]] @ UW_p[st[b]:en[b]] for k in range(Ku)])
+                     if c else None)
+            nz = Xp != 0
+            nz[:, np.arange(r), inv[rows]] = False
+            nnz_r = nz.reshape(Ku, -1).sum(axis=1)
+            if use_code:
+                code = np.zeros((r, n), dtype=np.uint64)
+                for a in range(Ku):
+                    code |= nz[a].astype(np.uint64) << np.uint64(a)
+                nst_r = [int(np.count_nonzero(code & np.uint64(m))) for m in masks]
+            else:
+                nst_r = [int(np.count_nonzero(np.any(nz[[a for a in range(Ku) if (m >> a) & 1]], axis=0)))
+                         for m in masks]
+            return b, rows, Fr, Mtr, KWr, KwUWr, nnz_r, nst_r
+
+        with blas_threads(1):
+            with ThreadPoolExecutor(max_workers=max(1, int(n_threads))) as ex:
+                for b, rows, Fr, Mtr, KWr, KwUWr, nnz_r, nst_r in ex.map(work, units):
+                    for b2, G in Fr.items():
+                        F[b, b2] += G
+                    Mt[:, :, b, :] += Mtr
+                    if c:
+                        KW[:, rows] = KWr
+                        KwUW[:, rows] = KwUWr
+                    nnz += nnz_r
+                    nst += np.asarray(nst_r, dtype=np.int64)
+        iu = np.triu_indices(B, 1)
+        F[iu[1], iu[0]] = F[iu[0], iu[1]]                 # F[b', b] = F[b, b'] (symmetric matrices)
+        self.F, self.Mt = F, Mt
+        self.nnz = nnz // 2                               # pairs (both orientations were counted)
+        self.n_stored = nst // 2
+
+        # per-block sums
+        def bsum(V):                                      # (..., n) -> (..., B), sums over each block
+            out = np.zeros(V.shape[:-1] + (B,))
+            if len(ne):
+                out[..., ne] = np.add.reduceat(V[..., perm], st[ne], axis=-1)
+            return out
+        DD = np.zeros((B, Ku, Ku))                        # sum_{i in b} d_a,i d_k,i
+        for b in ne:
+            idx = perm[st[b]:en[b]]
+            DD[b] = Dm[idx].T @ Dm[idx]
+        Esum = F.sum(axis=1) - DD                         # (B, Ku, Ku): sum_{i in b} (A_a o K_k) row sums
+        Ewsum = F[np.arange(B), np.arange(B)] - DD
+        A = Ku + 1
+        Mu = np.zeros((A, A))
+        DMu = np.zeros((B, A, A))
+        US = np.stack([U @ (U.T @ W[a]) for a in range(Ku)]) if Ku else np.zeros((0, n, c))
+        if c:
+            KW4 = KW.reshape(Ku, n, Ku, c)
+            KwU = KwUW[:, :, :c]                                          # (Ku, n, c)
+            KwW4 = KwUW[:, :, c:].reshape(Ku, n, Ku, c)
+            rest = (-np.einsum('ic,kiac->aki', U, KW4) - np.einsum('aic,kic->aki', W, KU)
+                    + np.einsum('aic,kic->aki', US, KU))
+            rest_w = (-np.einsum('ic,kiac->aki', U, KwW4) - np.einsum('aic,kic->aki', W, KwU)
+                      + np.einsum('aic,kic->aki', US, KwU))
+            rs, rws = bsum(rest), bsum(rest_w)                           # (Ku, Ku, B)
+        else:
+            KwU = np.zeros((Ku, n, 0))
+            rs = rws = np.zeros((Ku, Ku, B))
+        tot = Esum.transpose(1, 2, 0) + rs                                # (Ku, Ku, B)
+        totw = Ewsum.transpose(1, 2, 0) + rws
+        Mu[:Ku, :Ku] = tot.sum(axis=2)
+        DMu[:, :Ku, :Ku] = (2.0 * tot - totw).transpose(2, 0, 1)
+        for a in range(Ku):
+            dd = -2.0 * _rowdot(U, W[a]) + _rowdot(US[a], U)              # (P A P)_ii
+            Mu[a, Ku] = float(dd.sum())
+            DMu[:, a, Ku] = bsum(dd)
+        for k in range(Ku):
+            rho = dvec[k] - _rowdot(U, KU[k])
+            rho_w = dvec[k] - _rowdot(U, KwU[k])
+            Mu[Ku, k] = float(rho.sum())
+            DMu[:, Ku, k] = bsum(2.0 * rho - rho_w)
+        pdg = 1.0 - _rowdot(U, U)
+        Mu[Ku, Ku] = float(pdg.sum())
+        DMu[:, Ku, Ku] = bsum(pdg)
+        # right-hand sides
+        R2 = R * R
+        dr = np.stack([bsum((Dm[:, a:a + 1] * R2).T) for a in range(Ku)]) if Ku else np.zeros((0, T, B))
+        row = Mt.sum(axis=3) - dr                                         # (Ku, T, B)
+        wit = Mt[:, :, np.arange(B), np.arange(B)] - dr
+        qu = np.zeros((T, A))
+        Dqu = np.zeros((T, B, A))
+        qu[:, :Ku] = row.sum(axis=2).T
+        Dqu[:, :, :Ku] = (2.0 * row - wit).transpose(1, 2, 0)
+        qu[:, Ku] = R2.sum(axis=0)
+        Dqu[:, :, Ku] = bsum(R2.T)
+        self.Mu, self.DMu, self.qu, self.Dqu = Mu, DMu, qu, Dqu
+        self.KU = KU
+        self._G = None
+
+    def model(self, ix):
+        """M, DM, q, Dq of the model over the regressors ix (then var_e)."""
+        f = list(ix) + [self.Ku]
+        return (self.Mu[np.ix_(f, f)], self.DMu[:, f][:, :, f], self.qu[:, f], self.Dqu[:, :, f])
+
+    def cross(self, ix, Theta):
+        """`_cross_block_pairs` of the model over ix: per phenotype sum_{b<b'} v v'."""
+        ix = list(ix)
+        K = len(ix)
+        B = self.B
+        iu = np.triu_indices(B, 1)
+        F = self.F[:, :, ix][:, :, :, ix]                                 # (B, B, K, K)
+        out = []
+        for t in range(Theta.shape[0]):
+            Mtt = self.Mt[ix, t] - np.einsum('k,bcak->abc', Theta[t, :K], F)   # (K, B, B)
+            V = np.zeros((len(iu[0]), K + 1))
+            V[:, :K] = (Mtt + Mtt.transpose(0, 2, 1))[:, iu[0], iu[1]].T
+            out.append(V.T @ V)
+        return out
+
+    def sandwich_G(self, n_probes, seed):
+        """G[a, b, l, m] = sum_z (W_l C_a z)'(C_b W_m z) of `_sandwich_multi` over the union
+        (index Ku: the error term), from the same Rademacher probes.  With L_x = K_x z,
+        W_m z = P (L_m - K_m U U'z), the second-level products K_x W_m z serve both factors:
+        K_x P C_a z = K_x W_a z + K_x P K_a U (U'z) - K_x P (d_a o z), the last free for a
+        constant diagonal.  So each probe costs Ku + Ku (Ku + e) products with the matrices
+        (e: components with a varying diagonal), done as Ku BLAS calls per batch."""
+        if self._G is not None and self._G[0] == (n_probes, seed):
+            return self._G[1]
+        from .threads import blas_threads
+        mats, dvec, U, KU = self.mats, self.dvec, self.U, self.KU
+        Ku, n = self.Ku, self.n
+        A = Ku + 1
+        const = []
+        varying = []
+        for a in range(Ku):
+            d = dvec[a]
+            if d.size == 0 or np.all(d == d[0]):
+                const.append(float(d[0]) if d.size else 0.0)
+            else:
+                const.append(None)
+                varying.append(a)
+        pos = {a: Ku + i for i, a in enumerate(varying)}
+        nops = Ku + len(varying)
+        with blas_threads(self.n_threads):
+            PKU = np.concatenate([_proj(U, KU[a]) for a in range(Ku)], axis=1)   # (n, Ku c)
+            c = U.shape[1]
+            KPKU = [np.asarray(Mx @ PKU) for Mx in mats] if c else None         # K_x P K_a U
+            per = 8 * n * (2 * A * A + 2 * nops + 2 * Ku + 4)
+            step = max(1, min(n_probes, int(_DENSE_PROBE_BYTES // max(per, 1))))
+            rng = np.random.default_rng(seed)
+            Gf = np.zeros((A * A, A * A))
+            for lo in range(0, n_probes, step):
+                bsz = min(step, n_probes - lo)
+                Z = np.where(rng.random((bsz, n)) < 0.5, -1.0, 1.0).T
+                Zt = U.T @ Z
+                Z0 = Z - U @ Zt
+                L = [np.asarray(Mx @ Z) for Mx in mats]
+                L0 = [L[x] - KU[x] @ Zt for x in range(Ku)]                     # K_x P z
+                Wz = [_proj(U, L0[m]) for m in range(Ku)] + [Z0]
+                ops = Wz[:Ku] + [_proj(U, dvec[a][:, None] * Z) for a in varying]
+                O = np.concatenate(ops, axis=1)
+                H = np.empty((A, A, n, bsz))                                    # [b, m]: C_b W_m z
+                Gal = np.empty((A, A, n, bsz))                                  # [a, l]: W_l C_a z
+                for x in range(Ku):
+                    Px = np.asarray(mats[x] @ O)
+                    dx = dvec[x][:, None]
+                    for m in range(Ku):
+                        H[x, m] = Px[:, m * bsz:(m + 1) * bsz] - dx * Wz[m]
+                    H[x, Ku] = L0[x] - dx * Z0
+                    for a in range(Ku):
+                        v = Px[:, a * bsz:(a + 1) * bsz]
+                        if c:
+                            v = v + KPKU[x][:, a * c:(a + 1) * c] @ Zt
+                        if const[a] is None:
+                            v = v - Px[:, pos[a] * bsz:(pos[a] + 1) * bsz]
+                        elif const[a] != 0.0:
+                            v = v - const[a] * L0[x]
+                        Gal[a, x] = _proj(U, v)
+                    Gal[Ku, x] = Wz[x]
+                    del Px
+                for m in range(A):
+                    H[Ku, m] = Wz[m]
+                for a in range(Ku):
+                    Gal[a, Ku] = _proj(U, L[a] - dvec[a][:, None] * Z)
+                Gal[Ku, Ku] = Z0
+                Gf += Gal.reshape(A * A, -1) @ H.reshape(A * A, -1).T
+                del H, Gal, O, L, L0, Wz
+        G = Gf.reshape(A, A, A, A).transpose(0, 2, 1, 3)                       # [a, b, l, m]
+        self._G = ((n_probes, seed), G)
+        return G
+
+    def sandwich(self, ix, Theta, M, dof, n_probes, seed, exact=None):
+        """Per phenotype covariance of [theta, var_y] (`_sandwich` / `_sandwich_multi`)."""
+        K = len(ix)
+        A = K + 1
+        if n_probes == 0:
+            Kmod, At = exact
+            return [_sandwich(self.n, self.U, Kmod, At, Theta[t], M, dof, 0, seed)
+                    for t in range(Theta.shape[0])]
+        f = list(ix) + [self.Ku]
+        G = self.sandwich_G(n_probes, seed)[np.ix_(f, f, f, f)]
+        Minv = np.linalg.inv(M)
+        J = np.zeros((K + 2, A))
+        J[:K + 1] = Minv
+        J[K + 1, K] = 1.0 / dof
+        out = []
+        for th in Theta:
+            S = np.einsum('ablm,l,m->ab', G, th, th)
+            Cq = (S + S.T) / n_probes
+            out.append(J @ Cq @ J.T)
+        return out
+
+
+def _fit_dense(models, y, X, *, diag, groups, blocks, n_blocks, se, n_probes, seed, add_intercept,
+               covariate_names, log, n_threads):
+    """The dense path of `fit_pairs` / `fit_pairs_models`: all pairs, every regressor a dense
+    matrix (sparse ones and pair tables are densified).  models: [(model, [(name, spec)])];
+    a spec object shared by several models is one regressor of the union.  Returns
+    {model: result or list of results}."""
+    t_start = time.time()
+    msgs, say = make_logger(log)
+    from .threads import available_cpus
+    if se not in ('jackknife', 'sandwich'):
+        raise ValueError("se must be 'jackknife' or 'sandwich', got %r" % (se,))
+    nthr = available_cpus() if n_threads is None else max(1, int(n_threads))
+    y = np.asarray(y, dtype=np.float64)
+    multi = y.ndim == 2
+    if y.ndim not in (1, 2):
+        raise ValueError('y must be (n,) or (n, T), got shape %s' % (y.shape,))
+    Y = y if multi else y[:, None]
+    T = Y.shape[1]
+    if T == 0:
+        raise ValueError('y has no phenotype column')
+    fin = np.isfinite(Y)
+    if multi and not np.all(fin == fin[:, :1]):
+        raise ValueError('the phenotypes of y (n, T) must share one missingness pattern (a row is '
+                         'observed in every column or in none); fit groups of columns with the same '
+                         'pattern separately')
+    n_all = Y.shape[0]
+    Xm, cnames = prep_covariates(n_all, X, add_intercept, covariate_names, require_nonempty=False)
+    ok = fin[:, 0] & np.all(np.isfinite(Xm), axis=1)
+    if groups is not None:
+        garr = np.asarray(groups)
+        if garr.shape != (n_all,):
+            raise ValueError('groups must have one label per individual (%d), got shape %s' % (n_all, garr.shape))
+        if garr.dtype.kind == 'f':
+            ok &= np.isfinite(garr)
+    used = np.flatnonzero(ok)
+    n = len(used)
+    if n < n_all:
+        say('%d of %d individuals have the phenotype and every covariate observed' % (n, n_all))
+    if n < 10:
+        raise ValueError('there are <10 individuals in analysis.')
+    Qm, cnames = orthonormalize_covariates(Xm[used], cnames, say)
+    Yu = Y[used]
+    R = Yu - Qm @ (Qm.T @ Yu) if Qm.shape[1] else Yu.copy()
+    c_cols = Qm.shape[1]
+    gsub = None if groups is None else np.asarray(groups)[used]
+    bsub = blocks
+    if blocks is not None and not isinstance(blocks, str) and np.shape(blocks) == (n_all,):
+        bsub = np.asarray(blocks)[used]
+    block, B, bmethod = resolve_blocks(n, gsub, bsub, n_blocks)
+
+    # the union of regressors (one per distinct spec object)
+    uid, mats, dvec, uname, model_ix = {}, [], [], [], []
+    nodiag = []
+    for mname, items in models:
+        comps = [nm for nm, _ in items]
+        darg = _diag_arg(diag, comps, n_all)
+        ix = []
+        for nm, spec in items:
+            key = (id(spec), nm) if _is_triple(spec) else id(spec)   # a table's diag goes by name
+            if key not in uid:
+                Dx, dx, had = _dense_matrix(spec, nm, n_all, used, darg[nm], nthr)
+                uid[key] = len(mats)
+                mats.append(Dx)
+                dvec.append(dx)
+                uname.append(nm)
+                if not had:
+                    nodiag.append(nm)
+            ix.append(uid[key])
+        model_ix.append(ix)
+    if nodiag:
+        say('no diagonal for %s: taken as 0 (var_e then holds their self terms; pass diag=)'
+            % ', '.join(sorted(set(nodiag))))
+    masks = [sum(1 << a for a in set(ix)) for ix in model_ix]
+    say('dense path: %d regressor matrices for %d model(s), n = %d, %d threads'
+        % (len(mats), len(models), n, nthr))
+    t0 = time.time()
+    DMo = _DenseMoments(mats, dvec, Qm, R, block, B, nthr, masks)
+    say('dense path: moments in %.1f s' % (time.time() - t0))
+    for (mname, items), ix in zip(models, model_ix):
+        empty = [nm for (nm, _), a in zip(items, ix) if DMo.nnz[a] == 0]
+        if empty:
+            raise ValueError('no pair of the set has a nonzero value of %s (every such pair is outside '
+                             'the set or left out by exclude_within / exclude_pairs): drop the '
+                             'component or keep its pairs' % ', '.join(empty))
+    n_pairs = n * (n - 1) // 2
+    dof = n - c_cols
+    shared_msgs = list(msgs)
+    log_line = say
+    out = {}
+    for mi, ((mname, items), ix) in enumerate(zip(models, model_ix)):
+        comps = [nm for nm, _ in items]
+        M, DM, q, Dq = DMo.model(ix)
+        exact = None
+        if se == 'sandwich' and int(n_probes) == 0:
+            if n > _EXACT_SANDWICH_MAX_N:
+                raise ValueError('the exact sandwich (n_probes=0) is for n <= %d' % _EXACT_SANDWICH_MAX_N)
+            exact = ([mats[a] for a in ix], [mats[a] - np.diag(dvec[a]) for a in ix])
+
+        def sandwich(Theta, probes, sseed, ix=ix, M=M, exact=exact):
+            fresh = DMo._G is None and probes > 0
+            t1 = time.time()
+            cov = DMo.sandwich(ix, Theta, M, dof, probes, sseed, exact)
+            if fresh:
+                log_line('dense path: sandwich probe products in %.1f s' % (time.time() - t1))
+            return cov
+
+        def cross(Theta, ix=ix):
+            return DMo.cross(ix, Theta)
+        mmsgs = list(shared_msgs)
+
+        def say_m(*a, mmsgs=mmsgs):
+            line = ' '.join(str(x) for x in a)
+            mmsgs.append(line)
+            if log is not None:
+                log(line)
+        out[mname] = _finish(comps=comps, cnames=cnames, n=n, n_pairs=n_pairs,
+                             n_stored=int(DMo.n_stored[mi]), n_stored_all=int(DMo.n_stored[mi]),
+                             mode='all', M=M, DM=DM, q=q, Dq=Dq, R=R, block=block, B=B,
+                             bmethod=bmethod, se=se, n_probes=n_probes, seed=seed, sandwich=sandwich,
+                             cross=cross, used=used, msgs=mmsgs, say=say_m, log=log, multi=multi,
+                             c_cols=c_cols, dvec=[dvec[a] for a in ix], lr_names=[], t_start=t_start,
+                             path='dense')
+    return out
+
+
+def fit_pairs_models(models, y, X=None, *, dense=None, n_threads=None, log=None, **kw):
+    """`fit_pairs` of several models on one phenotype set, sharing the work on the regressors
+    they have in common.  Returns {model: result} ({model: list of T results} for (n, T) y),
+    each equal (to rounding) to `fit_pairs(models[model], y, X, **kw)`.
+
+    models      {model: regressors}, each as fit_pairs takes them (a dict {name: spec}, a list,
+                a SparseGRMs).  A spec object (the same matrix, by identity) used by several
+                models is one regressor of the union
+    dense       None ('auto'), True or False, as in fit_pairs.  On the dense path the models
+                share one pass over the union's matrices (the Gram sums, the phenotype sums,
+                their block deletions and cross-block pair sums) and one set of sandwich probe
+                products; each model then takes its own submatrices and a small contraction.
+                Otherwise each model is fitted by fit_pairs in turn
+    **kw        the other arguments of fit_pairs (the same for every model)"""
+    names = kw.pop('names', None)
+    if names is not None or kw.pop('grm_names', None) is not None:
+        raise ValueError('fit_pairs_models takes the component names from each model')
+    y = np.asarray(y, dtype=np.float64)
+    n_all = y.shape[0]
+    mitems = [(str(m), _components(regs, None)) for m, regs in models.items()]
+    if not mitems:
+        raise ValueError('no models')
+    use = [_dense_choice(dense, items, n_all, kw.get('pairs'), kw.get('exclude_within'),
+                         kw.get('exclude_pairs'), kw.get('low_rank')) for _, items in mitems]
+    if all(use):
+        dk = {k: v for k, v in kw.items() if k not in ('pairs', 'exclude_within', 'exclude_pairs', 'low_rank')}
+        return _fit_dense(mitems, y, X, log=log, n_threads=n_threads,
+                          **_dense_kw(dk))
+    return {m: fit_pairs(dict(items), y, X, dense=dense, n_threads=n_threads, log=log, **kw)
+            for m, items in mitems}
+
+
+def _dense_kw(kw):
+    allowed = dict(diag=None, groups=None, blocks=None, n_blocks=100, se='sandwich', n_probes=200,
+                   seed=0, add_intercept=True, covariate_names=None)
+    bad = set(kw) - set(allowed)
+    if bad:
+        raise TypeError('unexpected arguments: %s' % ', '.join(sorted(bad)))
+    allowed.update(kw)
+    return allowed

@@ -175,6 +175,20 @@ Caveats
   is right.  In the validation without population structure the contrast's sandwich SE was
   calibrated (SD/SE 0.95 to 1.02 for the contrast, 1.01 to 1.03 for v_op) and the joint
   jackknife 25 to 30% too large (before the pair-robust correction of he_pairs' jackknife).
+* **fit_classes with `rdr_ibd_grm.class_map`: v_op biased upward (known, not yet fixed).**
+  b = L theta needs L to be what the fit's moment equations converge to: the HE-weighted
+  projection of the true class sums on the columns (the equations' test matrices on the
+  analysis pairs, the covariates projected out on both sides).  class_map instead puts the
+  pairs' mean fill slopes on every row; the true map's rows differ, because the slopes and the
+  fill's constant vary with coverage, which sets which columns are nonzero.  Since b_UT - b_UU
+  and b_TT - b_UT do not depend on a common slope, v_o and v_op come out as with the identity
+  map.  Validation (20 cohorts, default sample, no environment by deme): v_o -0.054 (0.010),
+  v_op +0.150 (0.015).  An HE-exact phenotype-free emulation on one cohort reproduces this
+  from the all-sharing truth (RDR-IBS matrices of the true parents: -0.046, +0.151) and splits
+  it into a coverage part (+0.074 with the 4 cM classes as the truth) and a threshold part.
+  With the HE-weighted map of the calibrated fill the 4 cM truth leaves v_op -0.037, but the
+  all-sharing truth leaves v_op -0.088 and v_p +0.24: the threshold bias (design section 15)
+  then also moves v_o and v_op.  The remedy needs both terms and is under design review.
 * **Population structure: neither SE is calibrated.**  An environment shared by a deme (or a
   region) correlates the pair products of people in different families and blocks, which the
   pair sandwich does not model and a jackknife over family blocks does not see.  With an

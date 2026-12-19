@@ -1679,7 +1679,14 @@ def class_map(table, calibration, coverage, *, uu='separate', n_cheb=12):
                  exposures of the pairs the table does not list (no IBD)
     uu           'separate' (default): D_UU filled with its own calibrated slope (tau2_uu, by
                  hiding on pairs covered on both sides); 'pooled': the slope of D_UT + D_TU
-    n_cheb       Chebyshev nodes of the low-rank fill of the pairs not listed"""
+    n_cheb       Chebyshev nodes of the low-rank fill of the pairs not listed
+
+    The class fit's map, with 5 cM hold-out blocks in `calibrate_fill` (the block length is not
+    a tuning knob: tau2 falls steadily with longer blocks, with no plateau).  It is off entry by
+    entry (its v_op is about -0.06 in validation, its v_p right there), and no better map has
+    been found; read v_o and v_op from `falconer.rdr_ibd.fit_contrast` and v_p from
+    `falconer.rdr_ibd.constrained_vp`, and validate a real-data v_p on a simulated cohort with
+    that data's coverage (`falconer.rdr_ibd.fit_classes`)."""
     if uu not in ('separate', 'pooled'):
         raise ValueError("uu must be 'separate' or 'pooled', got %r" % (uu,))
     if uu == 'separate' and not np.isfinite(getattr(calibration, 'tau2_uu', np.nan)):

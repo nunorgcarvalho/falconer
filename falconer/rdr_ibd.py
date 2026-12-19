@@ -457,6 +457,23 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     to (theta_TT, theta_x, theta_UU) and (v_o, v_op, v_p) through a calibration.  Returns a
     ClassFitResult (see the module docstring).
 
+    **What the class fit's map can and cannot do (and which numbers are of record).**  No map
+    that can be built from the data makes the hidden class parts orthogonal to the fitted
+    columns entry by entry.  The calibrated fill (`rdr_ibd_grm.class_map`) is off entry by
+    entry, and it shows in v_op: about -0.06 in the 20-cohort validation.  Its v_p, +0.030
+    (0.023) there, is right, but with a map that is off entry by entry the agreement can
+    depend on the cohort's coverage pattern (which relatives are genotyped).  Two alternatives
+    were tried and dropped: a coverage-masked fill (coverage is not missing at random) and a
+    mirror of the transmitted haplotype on uncovered stretches (the stretch-wise swap is not a
+    symmetry under linkage, and the cross term between a parent's two haplotypes must be
+    borrowed from covered stretches, where it is about 0.34 against 0.42 to 0.44 on uncovered
+    ones).  So: v_o and v_op of record come from `fit_contrast` with kappa_ibs and from sibling
+    regression; the class fit reports v_p, through `constrained_vp` (v_o and v_op fixed at the
+    contrast's) with OLS weights or weights not taken from the fitted phenotype.  Before a
+    class-fit v_p from real data (UK Biobank) is reported, run the same validation on a
+    simulated cohort with that data's coverage (who has which relatives genotyped, at its
+    relatedness density) and report the v_p error there with the estimate.
+
     table         the pair table (module docstring); the `columns` are the regressors
     y, X          phenotype (n,) and covariates (n, c) (an intercept is added); y may be (n, T),
                   several phenotypes with one missingness pattern: a list of T results, each

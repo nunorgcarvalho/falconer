@@ -6,6 +6,7 @@
   * tau2_self is the proband's own: with both parents genotyped and the proband the child
     with the higher row (the couple's representative child is then not a requested row),
     the plan is exact (theta_perp = 1) instead of an IndexError;
+  * a parent enters exactly only if the same genotyped person is that parent in every member.
 """
 import os
 import sys
@@ -30,6 +31,17 @@ def test_tau2_self_is_the_probands_own():
     # Var(T) - Cov(T, own genotype)^2 / Var(own genotype) = 1/2 - (1/2)^2 = 1/4 (no inbreeding)
     _, _, _, ts = _row_moments(g, np.array([3]), np.array([0, 1, 3]))
     assert np.allclose(ts, 0.25)
+
+
+def test_exact_parent_needs_the_same_row_in_every_member():
+    mo, fa = np.array([-1, -1, 0]), np.array([-1, -1, 1])
+    sex = np.array([0, 1, 1], np.int8)
+    g0 = FamilyGraph.from_pedigree(mo, fa, np.array([0, -1, 2]), sex, n_rows=3)
+    g1 = FamilyGraph.from_pedigree(mo, fa, np.array([1, -1, 2]), sex, n_rows=3)
+    pl = mixture_plan(FamilyEnsemble([(g0, 0.5), (g1, 0.5)]), np.array([2]))
+    assert pl.status.tolist() == [[1, 1]], pl.status
+    same = mixture_plan(FamilyEnsemble([(g0, 0.5), (g0, 0.5)]), np.array([2]))
+    assert same.status.tolist() == [[0, 1]], same.status
 
 
 if __name__ == '__main__':

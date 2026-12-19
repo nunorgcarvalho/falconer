@@ -758,3 +758,26 @@ def test_magma_gene_with_zero_statistic_has_p_one():
     tr = dict(name='t', snp=snp, chi2=np.zeros(8), n=np.full(8, 1000.0))
     r = magma.gene_analysis([bed], genes, [tr])[0][0]
     assert r.p[0] == 1.0                                                  # was NaN
+
+
+# --- #19 summary-statistic imputation: unit scale and r2 with ridge / shrinkage ---------------
+def test_impute_unit_scale_calibrated_with_ridge_and_shrinkage():
+    from falconer import impute as I
+    rng = np.random.default_rng(0)
+    p = 60
+    L = rng.normal(size=(p, 6))
+    C = L @ L.T + np.eye(p) * 1.5
+    d = np.sqrt(np.diag(C))
+    C = C / np.outer(d, d)
+    typed, un = np.arange(0, p, 2), np.arange(1, p, 2)
+    Z = rng.multivariate_normal(np.zeros(p), C, size=40000)
+    Coo, Cmo = C[np.ix_(typed, typed)], C[np.ix_(un, typed)]
+    for ridge, shrink in ((0.1, 0.0), (0.1, 0.1), (0.5, 0.05)):
+        op = I.from_blocks(Coo.copy(), Cmo.copy(), ridge, 0.0, shrink)
+        mu = op.apply(Z[:, typed].T)
+        v = (mu / np.sqrt(op.var)[:, None]).var(1)
+        assert abs(v.mean() - 1) < 0.01, (ridge, shrink, v.mean())       # was 0.966 / 1.037
+        emp = np.array([np.corrcoef(mu[j], Z[:, un[j]])[0, 1] ** 2 for j in range(len(un))])
+        assert np.abs(op.r2 - emp).max() < 0.02, (ridge, shrink)         # was 0.69 vs 0.71
+        _, r2d, _ = I.dense(C, typed, un, Z[0, typed], ridge=ridge, eigen_threshold=0.0, shrink=shrink)
+        assert np.allclose(r2d, op.r2, atol=1e-8)

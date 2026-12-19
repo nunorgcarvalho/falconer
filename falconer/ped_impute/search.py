@@ -294,7 +294,16 @@ def _mirror_and_canon_mult(P):
     return P.canonical_key(masks), masks, group, None
 
 
-def _log_stabilizer(M, P, n_groups, ckey=None, mult=None):
+def _mirror_and_canon_lazy(P):
+    """(canonical_key, compact_masks_or_list, n_groups, group) without computing multiplicity."""
+    if Sl._slots_lib() is not None:
+        ckey, compact, pg = P._mirror_and_canon_c(want_mult=False, lazy_masks=True)
+        return ckey, compact, compact[1], pg
+    masks, group = _mirror_info(P)
+    return P.canonical_key(masks), masks, len(masks), group
+
+
+def _log_stabilizer(M, P, n_groups, ckey=None, mult=None, cg=None):
     """$\\log(2^k / m)$ for partition P with k = `n_groups` mirror groups and m distinct mirror
     images (`Partition.multiplicity`): the age term sums over all $2^k$ flips of the groups,
     which counts each distinct image $2^k / m$ times when flips coincide (double first
@@ -308,7 +317,15 @@ def _log_stabilizer(M, P, n_groups, ckey=None, mult=None):
         v = cache.get(ckey)
         if v is not None:
             return v
-    m = P.multiplicity() if mult is None else mult
+    if mult is None:
+        if cg is not None and Sl._slots_lib() is not None:
+            m = P._multiplicity_from_cg_c(cg.ctypes.data, n_groups)
+            if m is None:
+                m = P.multiplicity()
+        else:
+            m = P.multiplicity()
+    else:
+        m = mult
     v = max(n_groups * math.log(2.0) - math.log(m), 0.0)
     if ckey is not None:
         cache[ckey] = v
@@ -318,18 +335,49 @@ def _log_stabilizer(M, P, n_groups, ckey=None, mult=None):
 def _images(P, masks, people=None, max_groups=None):
     """P and its distinct mirror images over the groups (flip masks) that touch the slots
     of `people` with parent slots (all groups when people is None), as partitions; and
-    whether `max_groups` cut the list (only the first max_groups groups are flipped)."""
-    q = P.quotient()
-    if people is None:
-        rel = list(masks)
+    whether `max_groups` cut the list (only the first max_groups groups are flipped).
+    `masks` may be a list of bool arrays or a lazy `(cg_int32_or_None, ng)` pair."""
+    if isinstance(masks, tuple):
+        cg, ng = masks
+        if ng == 0:
+            return [P], False
+        q = P.quotient()
+        if people is None:
+            rel_g = list(range(ng))
+        else:
+            S = P.S
+            inner = P._L.inner_k
+            qcls = q.cls
+            seen_g = set()
+            for p in people:
+                base_s = p * S
+                for k in inner.tolist():
+                    g = int(cg[int(qcls[base_s + k])])
+                    if g >= 0:
+                        seen_g.add(g)
+            rel_g = sorted(seen_g)
+        if not rel_g:
+            return [P], False
+        cut = max_groups is not None and len(rel_g) > max_groups
+        if cut:
+            rel_g = rel_g[:max_groups]
+        rel = [cg == g for g in rel_g]
     else:
-        S = P.S
-        inner = [k for k in range(S) if Sl.slot_depth(k) < P.depth]
-        cls = np.unique(q.cls[[p * S + k for p in people for k in inner]])
-        rel = [mk for mk in masks if mk[cls].any()]
-    cut = max_groups is not None and len(rel) > max_groups
-    if cut:
-        rel = rel[:max_groups]
+        if not masks:
+            return [P], False
+        q = P.quotient()
+        if people is None:
+            rel = list(masks)
+        else:
+            S = P.S
+            inner = [k for k in range(S) if Sl.slot_depth(k) < P.depth]
+            cls = np.unique(q.cls[[p * S + k for p in people for k in inner]])
+            rel = [mk for mk in masks if mk[cls].any()]
+        if not rel:
+            return [P], False
+        cut = max_groups is not None and len(rel) > max_groups
+        if cut:
+            rel = rel[:max_groups]
     out = [P]
     for bits in itertools.product((False, True), repeat=len(rel)):
         if not any(bits):
@@ -416,6 +464,9 @@ class _Model:
             lse_z = _lse1d(z)
             self.ellD[key] = lse_z - _lse1d(prow[Di])
             self.Dpost[key] = np.exp(z - lse_z)
+        self._absent = {}
+        self._map = {}
+        self._setup_delta_table()
         # uncertain pairs: order and candidates (codes in the view of the lower person)
         unc = []
         for r in np.asarray(L2.blocks[b].uncertain, dtype=np.int64).tolist():
@@ -513,10 +564,8 @@ class _Model:
             self._lr[c] = math.log(max(sp.rates.get(g, 1.0), 1e-300)) + \
                 math.log(sp.enrich.get(c, 1.0))
         self.family = sp.family
-        self._absent = {}
         self._V = {}
         self._gens = {}
-        self._map = {}
         self._age_cache = {}
         self.root_cx = set()
 
@@ -676,6 +725,46 @@ class _Model:
 
     # -- per-pair terms ---------------------------------------------------------------------
 
+    def _setup_delta_table(self):
+        """Precompute integer-indexed flat delta lookup table over all (a, b) pairs and codes."""
+        codes = self.codes
+        cid = {_UN: 0, _CX: 1}
+        for i, c in enumerate(codes):
+            cid[c] = i + 2
+        self._cid = cid
+        self._cid_list = [_UN, _CX] + list(codes)
+        m_c = len(self._cid_list)
+        self._absent_row = [0.0, 0.0] + [None] * (m_c - 2)
+        n = self.n
+        rows = [self._absent_row] * (n * n)
+        for (a, b), lrow in self.ell.items():
+            ed = self.ellD[(a, b)]
+            r = [0.0, 0.0] + (lrow - ed).tolist()
+            rows[a * n + b] = r
+            rows[b * n + a] = r
+        self._delta_rows = rows
+        self._mapped_cid = {_UN: (_UN, 0), _CX: (_CX, 1)}
+
+    def _ensure_cid(self, code):
+        """Register a type-space code absent from `self.codes` into the flat delta table."""
+        cid = self._cid.get(code)
+        if cid is not None:
+            return cid
+        cid = len(self._cid_list)
+        self._cid[code] = cid
+        self._cid_list.append(code)
+        self._absent_row.append(None)
+        d = T.get_type(code).degree
+        ks = [q for q, c in enumerate(self.codes) if T.get_type(c).degree == d]
+        n = self.n
+        for (a, b), lrow in self.ell.items():
+            if not ks:
+                val = 0.0
+            else:
+                val = _lse1d(lrow[ks]) - math.log(len(ks)) - self.ellD[(a, b)]
+            self._delta_rows[a * n + b].append(val)
+        return cid
+
     def mapped(self, raw):
         """The type-space code of a raw code (degree classes up to d_max, else 'UN')."""
         m = self._map.get(raw)
@@ -684,26 +773,43 @@ class _Model:
             self._map[raw] = m
         return m
 
+    def mapped_cid(self, raw):
+        """(type-space code, integer code id) for raw code, cached."""
+        mc = self._mapped_cid.get(raw)
+        if mc is None:
+            m = self.mapped(raw)
+            cid = self._cid.get(m)
+            if cid is None:
+                cid = self._ensure_cid(m)
+            mc = (m, cid)
+            self._mapped_cid[raw] = mc
+        return mc
+
+    def delta_by_idx(self, a, b, cid):
+        """Evidence of pair (a, b) (a < b) for integer code id `cid`."""
+        row = self._delta_rows[a * self.n + b]
+        v = row[cid]
+        if v is None:
+            code = self._cid_list[cid]
+            v = float(self.res.absent_logp(code)) / self.T
+            self._absent[code] = v
+            row[cid] = v
+        return v
+
     def delta(self, key, code):
         """Evidence of a pair of people under a type-space code, relative to the distant term
         (0 for 'UN' and for complex pairs already in the skeleton)."""
         if code == _UN or code == _CX:
             return 0.0
-        if key in self.ell:
-            k = self.col.get(code)
-            if k is not None:
-                return float(self.ell[key][k] - self.ellD[key])
-            # a type the library lacks: its degree's types, else no information
-            d = T.get_type(code).degree
-            ks = [q for q, c in enumerate(self.codes) if T.get_type(c).degree == d]
-            if not ks:
-                return 0.0
-            v = self.ell[key][ks]
-            return _lse1d(v) - math.log(len(ks)) - self.ellD[key]
-        v = self._absent.get(code)
+        cid = self._cid.get(code)
+        if cid is None:
+            cid = self._ensure_cid(code)
+        row = self._delta_rows[key[0] * self.n + key[1]]
+        v = row[cid]
         if v is None:
             v = float(self.res.absent_logp(code)) / self.T
             self._absent[code] = v
+            row[cid] = v
         return v
 
     def n_variants(self, code, sa, sb):
@@ -853,12 +959,13 @@ class _Search:
         ty = _Typer(q)
         rel = ty.all_pairs(q.node_of_row)
         E = sum(M.delta(k, M.mapped(c)) for k, c in rel.items())
-        ckey, masks, group, mult = _mirror_and_canon_mult(P)
+        ckey, masks, n_groups, group = _mirror_and_canon_lazy(P)
+        cg = masks[0] if isinstance(masks, tuple) else None
         ages = {comp: M.age_component(q, comp, group)
                 for comp in _components(rel, range(M.n))}
-        st = _State(P=P, depth=depth, rel=rel, E=E, G=G, ages=ages, n_groups=len(masks),
+        st = _State(P=P, depth=depth, rel=rel, E=E, G=G, ages=ages, n_groups=n_groups,
                     decided=decided, key=ckey, masks=masks, n_gen=n_gen,
-                    log_stab=_log_stabilizer(M, P, len(masks), ckey, mult))
+                    log_stab=_log_stabilizer(M, P, n_groups, ckey, cg=cg))
         if M.ev is not None:
             st.X = sum(M.extra(k, c) for k, c in rel.items())
         st.score = st.E + st.G + st.A + st.X
@@ -988,28 +1095,48 @@ class _Search:
         chg = []                                 # pairs whose type changed
         done = set()
         if Sl._slots_lib() is not None and isinstance(ty, Sl._BitmaskTyper):
-            aff_people, pair_rels = ty.child_affected_rels(q0.cls, q.node_of_row)
+            aff_people, pair_rels = ty.child_affected_rels(
+                q0.cls, q.node_of_row, q0_cls_p=q0._c_ptrs()[0], nodes_p=q._c_ptrs()[5])
+            delta_rows = M._delta_rows
+            n_p = M.n
+            mapped_cid = M._mapped_cid
+            unc_index = M.unc_index
+            root_cx = M.root_cx
+            ev = M.ev
             for a, b, raw in pair_rels:
                 k = (a, b)
                 done.add(k)
-                m_new = M.mapped(raw)
-                if m_new == _CX and k not in M.root_cx:
+                mc = mapped_cid.get(raw)
+                if mc is None:
+                    mc = M.mapped_cid(raw)
+                m_new, cid_new = mc
+                if m_new == _CX and k not in root_cx:
                     return None
-                old = rel.get(k)
-                if old is not None:
-                    E -= M.delta(k, M.mapped(old))
-                rel[k] = raw
-                E += M.delta(k, m_new)
-                if old != raw:
-                    chg.append(k)
-                    if M.ev is not None:
-                        X += M.extra(k, raw) - (M.extra(k, old) if old is not None else 0.0)
-                u = M.unc_index.get(k)
+                u = unc_index.get(k)
                 if u is not None:
                     if u < t and not self._ok(u, st.decided[u], m_new):
                         return None
                     if u == t and m_new != code:
                         return None
+                drow = delta_rows[a * n_p + b]
+                old = rel.get(k)
+                if old is not None:
+                    omc = mapped_cid.get(old)
+                    if omc is None:
+                        omc = M.mapped_cid(old)
+                    ov = drow[omc[1]]
+                    if ov is None:
+                        ov = M.delta_by_idx(a, b, omc[1])
+                    E -= ov
+                rel[k] = raw
+                nv = drow[cid_new]
+                if nv is None:
+                    nv = M.delta_by_idx(a, b, cid_new)
+                E += nv
+                if old != raw:
+                    chg.append(k)
+                    if ev is not None:
+                        X += M.extra(k, raw) - (M.extra(k, old) if old is not None else 0.0)
         else:
             C0 = q0.n_classes
             pair = np.unique(q.cls.astype(np.int64) * C0 + q0.cls)
@@ -1055,28 +1182,36 @@ class _Search:
         if key_t not in done:
             return None
         if mirror is None:
-            mi = _mirror_and_canon_mult(P2)
+            mi = _mirror_and_canon_lazy(P2)
             if ek is not None:
                 self.ccache[ek] = mi
-            ckey, masks, group, mult = mi
+            ckey, masks, n_groups, group = mi
             if (seen is not None and ckey in seen) or (later is not None and ckey in later):
                 self.n_dup += 1
                 return None
+            mult = None
         else:
             if len(mirror) == 4:
-                ckey, masks, group, mult = mirror
+                ckey, masks, n_groups_or_grp, grp_or_mult = mirror
+                if isinstance(n_groups_or_grp, int):
+                    n_groups, group, mult = n_groups_or_grp, grp_or_mult, None
+                else:
+                    n_groups = masks[1] if isinstance(masks, tuple) else len(masks)
+                    group, mult = n_groups_or_grp, grp_or_mult
             else:
                 ckey, masks, group = mirror
+                n_groups = masks[1] if isinstance(masks, tuple) else len(masks)
                 mult = None
+        cg = masks[0] if isinstance(masks, tuple) else None
         new_comps = _components(rel, aff_people)
         ages = {c: v for c, v in st.ages.items()
                 if not any(c & nc for nc in new_comps)}
         for comp in new_comps:
             ages[comp] = M.age_component(q, comp, group)
         nst = _State(P=P2, depth=t + 1, rel=rel, E=E, G=st.G + prior, ages=ages,
-                     n_groups=len(masks), decided=st.decided + (('x', code),),
+                     n_groups=n_groups, decided=st.decided + (('x', code),),
                      key=ckey, masks=masks, n_gen=st.n_gen + 1, X=X,
-                     log_stab=_log_stabilizer(M, P2, len(masks), ckey, mult))
+                     log_stab=_log_stabilizer(M, P2, n_groups, ckey, mult, cg=cg))
         nst.score = nst.E + nst.G + nst.A + nst.X
         return self.finish(nst)
 

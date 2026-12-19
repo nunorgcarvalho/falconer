@@ -150,15 +150,56 @@ in each replicate, as `falconer.relreg.pool` does for pooled estimates.
 Caveats
 -------
 * Linkage across a coverage boundary: a segment of x with i's parent that runs from a covered
-  into an uncovered stretch has the same transmission on both sides, so the uncovered part of
-  D_TT moves with C_i.  The slope is then (theta_TT - theta_x) (1 + kappa), kappa the
-  regression of the uncovered transmitted deviation on the covered one (positive, of the
-  order of the share of segments that cross a boundary).  Not corrected; measure it in the
-  popstatgensim validation (step 4).  The simulations in tests/api treat loci as unlinked.
+  into an uncovered stretch has the same transmission on both sides, so the uncovered parts of
+  D_TT and D_UT move with C_i.  At a covered position write the parent's two haplotypes H1
+  (transmitted) and H2, A and B their IBD with T_x, and e = +-1 the coin toss, which stays the
+  same along the stretch until a crossover; then C_i holds e (A - B) on covered positions,
+  S_TT holds (A + B) / 2 + e (A - B) / 2 everywhere and S_UT (A + B) / 2 - e (A - B) / 2.  So
+  Cov(S_TT, C) = (1 + kappa) Var(C) and Cov(S_UT, C) = -(1 + kappa) Var(C) with the same kappa,
+  and the slope is (theta_TT - theta_x) (1 + kappa) + delta (theta_x - theta_UU), where delta
+  Var(C) = Cov(D_TU, C) = -Cov(D_UU, C) comes from IBD between x's transmitted and
+  untransmitted haplotypes at one position (x's parents related to each other; zero in an
+  outbred sample).  D_TT is fully observed, so kappa = Cov(D_TT, C) / Var(C) - 1 is measured
+  from the data, without phenotypes (`ContrastResult.kappa`); `linkage=True` divides the slope
+  by 1 + kappa.  Validation (popstatgensim, 20 cohorts of 3,000, 4 cM; note section 9 and
+  task-level numbers): kappa 0.014 / 0.021 / 0.033 (SD 0.004 over cohorts) for the default
+  (certain coverage >= 0.5), expected-coverage >= 0.5 and 'any' samples; the low-coverage
+  sides carry most of it (their covered stretches are short).  The contrast error
+  (2 v_o + v_op, sandwich, no environment by deme) was +0.011 (0.014), +0.021 (0.013), +0.036
+  (0.010) uncorrected and -0.003 (0.014), +0.001 (0.012), +0.005 (0.009) divided by 1 + kappa;
+  the paired any-minus-default difference went from +0.026 (0.007) to +0.008 (0.007).  The
+  default stays uncorrected until the derivation is reviewed.  The simulations in tests/api
+  treat loci as unlinked (kappa about 0).
 * The jackknife of a pair statistic tends to overstate the SE where pair-level noise
   dominates; the Gaussian sandwich does not (see falconer.he_pairs) when the covariance model
-  is right.  The contrast fit models only the contrast, so its sandwich is not calibrated
-  (it understates the SE); fit_contrast uses the jackknife by default.
+  is right.  In the validation without population structure the contrast's sandwich SE was
+  calibrated (SD/SE 0.95 to 1.02 for the contrast, 1.01 to 1.03 for v_op) and the joint
+  jackknife 25 to 30% too large (before the pair-robust correction of he_pairs' jackknife).
+* **fit_classes with `rdr_ibd_grm.class_map`: v_op biased upward (known, not yet fixed).**
+  b = L theta needs L to be what the fit's moment equations converge to: the HE-weighted
+  projection of the true class sums on the columns (the equations' test matrices on the
+  analysis pairs, the covariates projected out on both sides).  class_map instead puts the
+  pairs' mean fill slopes on every row; the true map's rows differ, because the slopes and the
+  fill's constant vary with coverage, which sets which columns are nonzero.  Since b_UT - b_UU
+  and b_TT - b_UT do not depend on a common slope, v_o and v_op come out as with the identity
+  map.  Validation (20 cohorts, default sample, no environment by deme): v_o -0.054 (0.010),
+  v_op +0.150 (0.015).  An HE-exact phenotype-free emulation on one cohort reproduces this
+  from the all-sharing truth (RDR-IBS matrices of the true parents: -0.046, +0.151) and splits
+  it into a coverage part (+0.074 with the 4 cM classes as the truth) and a threshold part.
+  With the HE-weighted map of the calibrated fill the 4 cM truth leaves v_op -0.037, but the
+  all-sharing truth leaves v_op -0.088 and v_p +0.24: the threshold bias (design section 15)
+  then also moves v_o and v_op.  The remedy needs both terms and is under design review.
+* **Population structure: neither SE is calibrated.**  An environment shared by a deme (or a
+  region) correlates the pair products of people in different families and blocks, which the
+  pair sandwich does not model and a jackknife over family blocks does not see.  With an
+  environment-by-deme variance of 0.1 (4 demes) the contrast's sandwich SE was about 30% too
+  small (SD/SE 0.68 to 0.72 over the three samples) and the joint jackknife (before the
+  pair-robust correction) about 10% too large (1.10).  The other fits move the same way in
+  the same runs (SD/SE for v_p: fit_classes' jackknife 1.26 to 0.87, the filled-matrix fit
+  0.87 to 0.53), and under a geographic environment the sandwich can be several times too
+  small (falconer.he_pairs; a delete-region jackknife closed only part of the gap there).  The
+  defaults are unchanged (fit_contrast: se='jackknife'; fit_classes: 'sandwich'); with
+  structure in the sample, read either SE as a lower bound and calibrate by simulation.
 """
 import time
 from dataclasses import dataclass, field
@@ -527,6 +568,10 @@ class ContrastResult(Result):
         contrast                2 v_o + v_op = 4 slope
         var[o]                  v_o from sibling regression
         var[op]                 v_op = 4 slope - 2 v_o
+    kappa                       Cov(D_TT, C) / Var(C) - 1 over the contrast's pairs: the linkage
+                                term (module notes, Caveats); the slope is divided by 1 + kappa
+                                only with fit_contrast(linkage=True)
+    linkage                     whether it was
     """
     n: int
     n_pairs: int
@@ -544,6 +589,8 @@ class ContrastResult(Result):
     se_method: str
     k0: float = 0.0
     n_blocks: int = 0
+    kappa: float = np.nan
+    linkage: bool = False
     loo_slope: np.ndarray = field(default=None, repr=False)
     loo_v_o: np.ndarray = field(default=None, repr=False)
     loo_v_op: np.ndarray = field(default=None, repr=False)
@@ -562,7 +609,7 @@ class ContrastResult(Result):
 def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, max_window=0.0, min_coverage=0.5, focal=None,
                  k0=0.0,
                  sib_regression='combined', n_blocks=100, se='jackknife', n_probes=200, seed=0,
-                 add_intercept=True, covariate_names=None, min_sib_pairs=200, log=None):
+                 add_intercept=True, covariate_names=None, min_sib_pairs=200, linkage=False, log=None):
     """Estimator 2 of design D-0190: the Mendelian contrast, slope of y_i y_x on C / 2 over pairs
     in different families (theta_TT - theta_x = (2 v_o + v_op) / 4), with sibling regression
     for v_o, so v_op = 4 slope - 2 v_o.  Returns a ContrastResult (see the module docstring).
@@ -591,6 +638,9 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, max_window
                   'cross_product', 'sq_diff' or 'sq_sum'
     se            'jackknife' (default: the joint jackknife of both fits) or 'sandwich' (the
                   slope's Gaussian sandwich; v_o and the covariance from the jackknife)
+    linkage       True: divide the slope by 1 + kappa (`kappa`, module notes, Caveats), the
+                  linkage term measured from the data; kappa is held fixed (it depends on the
+                  IBD data only).  Default False (not corrected; kappa is reported either way)
     """
     from . import sibreg
     from .he_pairs import _labels_codes, fit_pairs
@@ -620,6 +670,10 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, max_window
                     n_blocks=n_blocks, se=se, n_probes=n_probes, seed=seed, add_intercept=add_intercept,
                     covariate_names=covariate_names, log=log)
     ress = res if multi else [res]
+    kappa = _linkage_kappa(i, x, c, dtt, f, fam, table, max_window, ress[0].n_pairs, n)
+    lscale = 1.0 / (1.0 + kappa) if linkage else 1.0
+    if linkage and not np.isfinite(lscale):
+        raise ValueError('linkage=True: kappa is not defined (no contrast variance among the pairs)')
     B = ress[0].n_blocks
     # sibling regression on the residuals, the same blocks (relreg fits trait by trait)
     r = _residuals(y, X, add_intercept)
@@ -630,15 +684,37 @@ def fit_contrast(table, y, X=None, *, coverage, sibship, family=None, max_window
     sres_all = sibreg.fit(pi, r[si], r[sx], family=np.asarray(fam, dtype=object)[si], blocks='hash',
                           n_blocks=B, min_pairs=min_sib_pairs, log=log)
     k = list(REGRESSIONS).index(sib_regression)
-    out = [_contrast_result(res_, sres_all, t, k, B, k0, se, sib_regression, side_i, i, t0)
+    out = [_contrast_result(res_, sres_all, t, k, B, k0, se, sib_regression, side_i, i, t0, lscale)
            for t, res_ in enumerate(ress)]
+    for o in out:
+        o.kappa = kappa
+        o.linkage = bool(linkage)
     return out if multi else out[0]
 
 
-def _contrast_result(res, sres, t, k, B, k0, se, sib_regression, side_i, i, t0):
+def _linkage_kappa(i, x, c, dtt, f, fam, table, max_window, n_pairs, n):
+    """kappa = Cov(D_TT, C) / Var(C) - 1 over the contrast's pairs (the pairs not in the table
+    have D_TT = C = 0): the linkage term of the module notes (Caveats), from the data alone."""
+    from .he_pairs import _labels_codes
+    keep = np.ones(i.size, bool) if f is None else (f[i] | f[x])
+    fc, _ = _labels_codes(fam, n, 'family')
+    keep &= fc[i] != fc[x]
+    w = _col(table, 'window', required=False)
+    if max_window is not None and w is not None:
+        keep &= np.asarray(w, dtype=np.float64) <= float(max_window)
+    N = float(n_pairs)
+    if not keep.any() or N <= 1:
+        return np.nan
+    cc, dd = c[keep], dtt[keep]
+    num = (cc * dd).sum() - cc.sum() * dd.sum() / N
+    den = (cc * cc).sum() - cc.sum() ** 2 / N
+    return float(num / den - 1.0) if den > 0 else np.nan
+
+
+def _contrast_result(res, sres, t, k, B, k0, se, sib_regression, side_i, i, t0, lscale=1.0):
     """The ContrastResult of phenotype t (fit_contrast): its contrast fit and the t-th trait
-    of the sibling regression."""
-    scale = 1.0 - float(k0)
+    of the sibling regression; lscale = 1 / (1 + kappa) with linkage=True, else 1."""
+    scale = (1.0 - float(k0)) * float(lscale)
     slope = scale * float(res.estimates[0])
     loo_s = scale * res.loo[:, 0]
     v_o = float(sres.var_a[t, k])

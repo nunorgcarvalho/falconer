@@ -119,6 +119,43 @@ def test_fit_contrast(sim):
     assert rs.slope == pytest.approx(res.slope) and rs.slope_se > 0
 
 
+def test_contrast_linkage_kappa(sim):
+    """kappa = Cov(D_TT, C) / Var(C) - 1 over the contrast's pairs (the linkage term of the module
+    notes): about 0 with unlinked loci (the genotype-free simulation); with an uncovered stretch
+    whose transmission follows the covered one (one segment of x with i's parental haplotypes,
+    a share k of it uncovered), kappa = k and the slope is (theta_TT - theta_x) (1 + kappa)."""
+    res = rdr_ibd.fit_contrast(sim['table'], sim['y'], coverage=sim['coverage'], sibship=sim['sibship'],
+                               n_blocks=40)
+    assert abs(res.kappa) < 0.02 and not res.linkage
+    # linkage=True divides the slope (and its SE and delete-one values) by 1 + kappa
+    rl = rdr_ibd.fit_contrast(sim['table'], sim['y'], coverage=sim['coverage'], sibship=sim['sibship'],
+                              n_blocks=40, linkage=True)
+    assert rl.linkage and rl.kappa == res.kappa
+    assert rl.slope == pytest.approx(res.slope / (1 + res.kappa), rel=1e-12)
+    assert rl.slope_se == pytest.approx(res.slope_se / (1 + res.kappa), rel=1e-12)
+    np.testing.assert_allclose(rl.loo_slope, res.loo_slope / (1 + res.kappa), rtol=1e-12)
+    assert rl.v_op == pytest.approx(4 * rl.slope - 2 * rl.v_o, rel=1e-12)
+    rng = np.random.default_rng(7)
+    m, k = 200000, 0.4
+    si = rng.choice([-1, 1], m)
+    ti = si == 1
+    tx = np.ones(m, bool)
+    # the covered part of the segment (length 1) and its uncovered continuation (length k), the
+    # same transmission: D_TT holds both, D_UT only the covered part
+    D_TT = (ti & tx) * (1.0 + k)
+    D_UT = (~ti & tx) * 1.0
+    D_UT_true = (~ti & tx) * (1.0 + k)
+    th = np.array([0.3, 0.07, 0.04])
+    Ey = th[0] * D_TT + th[1] * D_UT_true
+    c = (D_TT / (1.0 + k) - D_UT) / 2                # C_i: the covered part only
+    i, x = np.arange(m), np.arange(m, 2 * m)
+    f = np.ones(2 * m, bool)
+    kap = rdr_ibd._linkage_kappa(i, x, c, D_TT, f, np.arange(2 * m), {}, None, m, 2 * m)
+    assert kap == pytest.approx(k, rel=1e-2)
+    slope = np.cov(Ey, c)[0, 1] / np.var(c, ddof=1)
+    assert slope == pytest.approx((th[0] - th[1]) * (1 + kap), rel=1e-2)
+
+
 def test_one_side_per_pair():
     """With both members covered, the average of the two contrasts is biased (slope 4/3 of
     theta_TT - theta_x for one segment per position); one side is not."""

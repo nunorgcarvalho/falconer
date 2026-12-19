@@ -632,8 +632,10 @@ def susie_rss(z=None, R=None, n=None, X=None, bhat=None, shat=None, var_y=None, 
         Xty = var_y * z * np.sqrt(adj) / shat
         yty, nn, mult, g0 = (n - 1.0) * var_y, n, np.ones(T), np.sqrt(XtXdiag)
     else:
+        # z (without shat) is on the unit-variance scale: var_y has no effect-size scale to
+        # set here and is ignored, as in susieR (it used to rescale yty alone)
         Xty = np.sqrt(n - 1.0) * z
-        yty = (n - 1.0) * (var_y if var_y is not None else 1.0)
+        yty = (n - 1.0) * np.ones(T)
         nn, mult, g0 = n, n - 1.0, g_base
     return _ss_core(A, kind, g0, cm, mult, diagA, Xty, np.resize(yty, T).astype(np.float64), nn, multi, names,
                     None, None, min(L, p), standardize, scaled_prior_variance, residual_variance,

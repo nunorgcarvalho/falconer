@@ -230,3 +230,18 @@ def test_susie_ss_maf_filter_subsets_colmeans():
     g = S.susie_ss(Xc[:, 3:].T @ Xc[:, 3:], Xc[:, 3:].T @ yc, yc @ yc, len(y), L=2,
                    X_colmeans=X.mean(0)[3:], y_mean=y.mean())
     assert np.allclose(f.pip, g.pip) and np.allclose(f.intercept, g.intercept)
+
+
+# --- #7 SuSiE RSS: var_y does not change a z-score fit ----------------------------------------
+def test_susie_rss_z_ignores_var_y():
+    from falconer import susie as S
+    rng = np.random.default_rng(0)
+    n, p = 500, 20
+    X = rng.normal(size=(n, p))
+    R = np.corrcoef(X.T)
+    y = X[:, 3] * 0.5 + rng.normal(size=n)
+    r = np.array([np.corrcoef(X[:, j], y)[0, 1] for j in range(p)])
+    z = r * np.sqrt(n - 2) / np.sqrt(1 - r ** 2)
+    pips = [S.susie_rss(z=z, R=R, n=n, var_y=vy, L=1).pip for vy in (None, 1.0, 100.0)]
+    assert pips[0][3] > 0.99
+    assert np.allclose(pips[2], pips[0]) and np.allclose(pips[1], pips[0])   # var_y 100 gave PIP 0

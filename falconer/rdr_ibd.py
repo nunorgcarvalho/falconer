@@ -1203,8 +1203,10 @@ def constrained_vp(classes, contrast, *, combine='gls', cross=True):
               values when both fits have the same blocks (same family labels and n_blocks), as
               `direct_population_correlation` does; else they are treated as independent
 
-    The standard errors carry the uncertainty of theta_hat (classes.theta_cov), of the plugged-in
-    v_o and v_op (their joint jackknife covariance) and, with cross, their covariance."""
+    The standard errors carry the uncertainty of theta_hat, of the plugged-in v_o and v_op and,
+    with cross, their covariance: each estimate's own SE (classes.theta_se, contrast.v_o_se,
+    v_op_se) with the correlations of the joint delete-one-block values (without cross, theta's
+    from classes.theta_cov and v_o, v_op's from the contrast's delete-one-block values)."""
     if combine not in ('gls', 'ols'):
         raise ValueError("combine must be 'gls' or 'ols', got %r" % (combine,))
     th = np.asarray(classes.theta, dtype=np.float64)
@@ -1213,16 +1215,27 @@ def constrained_vp(classes, contrast, *, combine='gls', cross=True):
     lv = np.column_stack([contrast.loo_v_o, contrast.loo_v_op])
     B = lv.shape[0]
     f_ = (B - 1) / B
-    Dv = lv - lv.mean(0)
-    Sv = f_ * Dv.T @ Dv
-    Sv[1, 1] = contrast.v_op_se ** 2                    # the contrast's own SE for v_op
-    Sv[0, 0] = contrast.v_o_se ** 2
+    sv = np.array([contrast.v_o_se, contrast.v_op_se], dtype=np.float64)
+
+    def corr(L_):
+        D_ = L_ - L_.mean(0)
+        C_ = D_.T @ D_
+        d_ = np.sqrt(np.maximum(np.diag(C_), 1e-300))
+        return C_ / np.outer(d_, d_)
+    # The joint covariance of (theta_hat, v_o, v_op) is D R D: each estimate's own SE (D) and the
+    # correlations R of the joint delete-one-block values, so that it is positive semidefinite
+    # (mixing sandwich variances with jackknife covariances need not be, and an indefinite
+    # covariance gives wild GLS weights and too small an SE)
     lt = classes.loo_theta
     aligned = cross and lt is not None and lt.shape[0] == B and np.all(np.isfinite(lt))
-    Ctv = np.zeros((3, 2))
     if aligned:
-        Dt = lt - lt.mean(0)
-        Ctv = f_ * Dt.T @ Dv
+        st = np.sqrt(np.maximum(np.diag(St), 0.0))
+        Dg = np.r_[st, sv]
+        Sj = corr(np.column_stack([lt, lv])) * np.outer(Dg, Dg)
+        St, Sv, Ctv = Sj[:3, :3], Sj[3:, 3:], Sj[:3, 3:]
+    else:
+        Sv = corr(lv) * np.outer(sv, sv)
+        Ctv = np.zeros((3, 2))
     V12 = V_TO_THETA[:, :2]
     g = V_TO_THETA[:, 2]
     yv = th - V12 @ v12

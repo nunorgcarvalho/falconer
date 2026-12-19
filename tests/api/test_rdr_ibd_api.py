@@ -671,6 +671,12 @@ def test_constrained_vp(sim):
     assert r.cross_covariance == 'jackknife' and np.isfinite(r.v_p_se_jackknife)
     ro = rdr_ibd.constrained_vp(cls, con, combine='ols', cross=False)
     assert ro.v[2] == pytest.approx(v[2], abs=1e-12) and ro.cross_covariance == 'none'
+    # strongly correlated delete-one values with SEs of another scale: the covariance stays PSD
+    lv2 = np.column_stack([lv[:, 0], 2 * v[0] - lv[:, 0] + 1e-4 * rng.normal(size=B)])
+    con2 = SimpleNamespace(v_o=v[0], v_op=v[1], v_o_se=0.3, v_op_se=0.7, loo_v_o=lv2[:, 0], loo_v_op=lv2[:, 1])
+    r2 = rdr_ibd.constrained_vp(cls, con2)
+    assert np.linalg.eigvalsh(r2.v_cov).min() > -1e-12
+    assert r2.v_cov[0, 1] == pytest.approx(-0.3 * 0.7, rel=1e-3)
     # a simulated draw: the class fit (true classes) and the contrast on the same blocks
     tt = dict(sim['table'])
     tt.update(sim['true'])

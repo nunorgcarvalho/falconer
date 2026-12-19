@@ -11,8 +11,9 @@ that each tool keeps its rule but there is one implementation of the allele alge
     LDSC      upper-case         both pairs non-ambiguous SNPs and they    swapped (either strand)
                                  match in one of the 4 orientations
     FOCUS     as given           as LDSC                                   as LDSC
-    FUSION    upper-case         GWAS alleles are A/C/G/T and not strand   swapped (either strand)
-                                 ambiguous (no match required)
+    FUSION    upper-case         GWAS alleles are two different A/C/G/T    swapped (either strand)
+                                 bases, not strand ambiguous (no match
+                                 required)
     PRSCS     as given           both pairs are two different A/C/G/T      swapped, unless they also
                                  bases and match in one of the 4           match unswapped
                                  orientations (ambiguous SNPs kept)
@@ -46,7 +47,8 @@ class Coder(object):
             if not self.distinct:
                 ids[k] = _CODE.get(u.upper() if self.upper else u, OTHER) if isinstance(u, str) else OTHER
                 continue
-            key = (u.upper() if self.upper else u) if isinstance(u, str) else ('\0NA', k)
+            # every missing value gets one id (it used to depend on its position in each call)
+            key = (u.upper() if self.upper else u) if isinstance(u, str) else ('\0NA',)
             v = self.ids.get(key)
             if v is None:
                 v = self.ids[key] = len(self.ids)
@@ -121,7 +123,7 @@ class Policy(object):
         """(keep, flip) for allele codes a1, a2 of the data and r1, r2 of the reference"""
         rel = Relation(a1, a2, r1, r2)
         if self.name == 'FUSION':
-            keep = is_acgt(a1, a2) & (a2 != complement(a1))
+            keep = is_acgt(a1, a2) & (a2 != complement(a1)) & (a1 != a2)
         elif self.need_valid:
             keep = valid_snp(a1, a2) & valid_snp(r1, r2) & rel.any
         else:

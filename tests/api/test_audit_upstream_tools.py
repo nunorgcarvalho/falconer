@@ -460,3 +460,16 @@ def test_sumstats_prscs_policy_rejects_non_acgt():
         assert not keep[0], case                               # all were kept
     keep, flip = al(['A', 'A', 'A'], ['G', 'T', 'G'], ['G', 'A', 'A'], ['A', 'T', 'G'])
     assert keep.all() and list(flip) == [True, False, False]
+
+
+# --- #31 FUSION policy and Coder ids of missing values ----------------------------------------
+def test_sumstats_fusion_equal_alleles_and_missing_ids():
+    from falconer import sumstats as S
+    e = lambda x: S.FUSION.encode(np.array(x, dtype=object))     # noqa: E731
+    keep, _ = S.FUSION.align(e(['A']), e(['A']), e(['A']), e(['A']))
+    assert not keep[0]                                           # A/A was kept (and flipped)
+    c = S.Coder(upper=True, distinct=True)
+    x = c.encode(np.array([np.nan, 'A'], dtype=object))
+    y = c.encode(np.array(['ACG', np.nan], dtype=object))
+    assert x[0] == y[1]                                          # ids differed by position
+    assert x[0] != y[0] and x[0] >= 4

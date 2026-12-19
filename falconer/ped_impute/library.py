@@ -354,9 +354,30 @@ def _halfnormal_logpdf(x, s):
     return _LOG_SQRT_2_OVER_PI - math.log(s) - 0.5 * (x / s) ** 2
 
 
-def _count_logpmf(k, lam, extra, gammaln_k1=None):
-    """Exact log PMF of Poisson(lam) (extra <= 0) or NegBinom(r, r/(r+lam)) (r = lam^2/extra)
-    at integer-valued float array `k`, using special.gammaln (no SciPy frozen RVs)."""
+def _can_use_int_lut(k):
+    """Return `(k_int, k_max)` if 1-D float array `k` is finite integer-valued with small
+    enough `k_max` that a lookup table of size `k_max + 1` beats elementwise gammaln."""
+    if k.ndim != 1 or k.size <= 128:
+        return None
+    k_max = float(np.max(k))
+    if not (math.isfinite(k_max) and 0.0 <= k_max <= 65536.0 and k.size > 2 * (int(k_max) + 1)):
+        return None
+    if not (np.all(np.isfinite(k)) and np.all(k == np.floor(k))):
+        return None
+    return k.astype(np.intp), int(k_max)
+
+
+def _count_logpmf_lut(k_int, k_max, lam, extra, gk1_lut=None):
+    """Exact `_count_logpmf` evaluated via an integer lookup table of size `k_max + 1`."""
+    ks = np.arange(k_max + 1, dtype=float)
+    lut = _count_logpmf_direct(ks, lam, extra, gammaln_k1=gk1_lut)
+    if k_int.min() >= 0:
+        return lut[k_int]
+    return np.where(k_int >= 0, lut[np.maximum(k_int, 0)], -np.inf)
+
+
+def _count_logpmf_direct(k, lam, extra, gammaln_k1=None):
+    """Elementwise log PMF of Poisson(lam) (extra <= 0) or NegBinom(r, r/(r+lam))."""
     k = np.asarray(k, dtype=float)
     if extra <= 0.0:
         if lam <= 0.0:
@@ -371,6 +392,17 @@ def _count_logpmf(k, lam, extra, gammaln_k1=None):
     gk1 = special.gammaln(k_pos + 1.0) if gammaln_k1 is None else gammaln_k1
     return np.where(k >= 0.0, special.gammaln(k_pos + r) - g_r - gk1 + r * log_p + k_pos * log_q,
                     -np.inf)
+
+
+def _count_logpmf(k, lam, extra, gammaln_k1=None):
+    """Exact log PMF of Poisson(lam) (extra <= 0) or NegBinom(r, r/(r+lam)) (r = lam^2/extra)
+    at integer-valued float array `k`, using an integer gammaln LUT when beneficial."""
+    k = np.asarray(k, dtype=float)
+    if gammaln_k1 is None:
+        lut = _can_use_int_lut(k)
+        if lut is not None:
+            return _count_logpmf_lut(lut[0], lut[1], lam, extra)
+    return _count_logpmf_direct(k, lam, extra, gammaln_k1=gammaln_k1)
 
 
 def _count_logpmf0(lam, extra):
@@ -447,8 +479,55 @@ class CountGammaModel:
         ok = (k >= 1) & (ex > 0)
         if np.any(ok):
             kk = np.broadcast_to(k, out.shape)[ok]
-            out[ok] = _gamma_logpdf(ex[ok], self.shape_mult * kk, self.scale_cm) + math.log(g)
+            ex_ok = ex[ok]
+            lut = _can_use_int_lut(kk)
+            if lut is not None:
+                k_int, k_max = lut
+                ks = np.arange(1, k_max + 1, dtype=float)
+                sh_lut = self.shape_mult * ks
+                c_lut = np.empty(k_max + 1, dtype=float)
+                c_lut[0] = 0.0
+                c_lut[1:] = special.gammaln(sh_lut) + sh_lut * math.log(self.scale_cm) - math.log(g)
+                out[ok] = (self.shape_mult * kk - 1.0) * np.log(ex_ok) - ex_ok / self.scale_cm - c_lut[k_int]
+            else:
+                out[ok] = _gamma_logpdf(ex_ok, self.shape_mult * kk, self.scale_cm) + math.log(g)
         return out
+
+    @staticmethod
+    def prep_zt(nn, ibd1, has_n, has_l, min_cm, genome_cm):
+        """Precompute hoisted `(ex, log_ex, k_int, gk1_lut)` arrays shared across calls to
+        `joint_logpdf_zt` on the same data with identical `(min_cm, genome_cm)`."""
+        both = has_n & has_l
+        both_data = None
+        if both.any():
+            k = np.maximum(np.rint(nn[both]), 1.0)
+            ib_b = ibd1[both]
+            ex = genome_cm * ib_b - k * min_cm
+            ok = (k >= 1) & (ex > 0)
+            k_ok = k[ok]
+            ex_ok = ex[ok]
+            log_ex_ok = np.log(ex_ok) if ex_ok.size else np.empty(0, dtype=float)
+            lut = _can_use_int_lut(k)
+            if lut is not None:
+                k_int, k_max = lut
+                gk1_lut = special.gammaln(np.arange(k_max + 1, dtype=float) + 1.0)
+                k_ok_int = k_int[ok]
+            else:
+                k_int = k_max = gk1_lut = k_ok_int = None
+            both_data = (k, ib_b, ok, k_ok, ex_ok, log_ex_ok, k_int, k_max, gk1_lut, k_ok_int)
+        only_l = has_l & ~has_n
+        only_n = has_n & ~has_l
+        only_n_data = None
+        if only_n.any():
+            k_on = np.maximum(np.rint(nn[only_n]), 1.0)
+            lut_on = _can_use_int_lut(k_on)
+            if lut_on is not None:
+                k_on_int, k_on_max = lut_on
+                gk1_on = special.gammaln(np.arange(k_on_max + 1, dtype=float) + 1.0)
+            else:
+                k_on_int = k_on_max = gk1_on = None
+            only_n_data = (k_on, k_on_int, k_on_max, gk1_on)
+        return (nn.size, both, both_data, only_l, only_n, only_n_data)
 
     def log_pass(self, cut, *, pad=40):
         """$\\log P(\\mathrm{ibd1} \\ge \\text{cut} \\mid N \\ge 1)$."""
@@ -470,25 +549,52 @@ class CountGammaModel:
         num = float((self.count_pmf(k) * sf).sum())
         return min(max(num / max(p_pos, 1e-300), 0.0), 1.0)
 
-    def joint_logpdf_zt(self, nn, ibd1, has_n, has_l, *, max_k=40, cut=0.0):
+    def joint_logpdf_zt(self, nn, ibd1, has_n, has_l, *, max_k=40, cut=0.0, prep=None):
         """Zero-truncated log density $\\log P(N = n, \\mathrm{ibd1} \\mid N \\ge 1)$ with
         marginalization of absent count or length and optional left-truncation at `cut`."""
-        out = np.zeros(nn.size)
-        both = has_n & has_l
-        if both.any():
-            k = np.maximum(np.rint(nn[both]), 1.0)
-            out[both] = (self.zt_count_logpmf(k)
-                         + self.length_logpdf(k, ibd1[both], floor=-50.0))
-        only_l = has_l & ~has_n
+        if prep is None:
+            prep = self.prep_zt(nn, ibd1, has_n, has_l, self.min_cm, self.genome_cm)
+        n_tot, both, both_data, only_l, only_n, only_n_data = prep
+        out = np.zeros(n_tot)
+        lam = max(self.lam, 1e-9)
+        extra = lam * self.phi if self.phi >= 1e-6 else 0.0
+        log_sf0 = _count_log_sf0(lam, extra)
+        if both_data is not None:
+            k, ib_b, ok, k_ok, ex_ok, log_ex_ok, k_int, k_max, gk1_lut, k_ok_int = both_data
+            if k_int is not None:
+                lp = _count_logpmf_lut(k_int, k_max, lam, extra, gk1_lut=gk1_lut) - log_sf0
+                ll = np.full(k.size, -50.0, dtype=float)
+                if k_ok.size:
+                    ks = np.arange(1, k_max + 1, dtype=float)
+                    sh_lut = self.shape_mult * ks
+                    c_lut = np.empty(k_max + 1, dtype=float)
+                    c_lut[0] = 0.0
+                    c_lut[1:] = (special.gammaln(sh_lut) + sh_lut * math.log(self.scale_cm)
+                                 - math.log(self.genome_cm))
+                    ll[ok] = ((self.shape_mult * k_ok - 1.0) * log_ex_ok
+                              - ex_ok / self.scale_cm - c_lut[k_ok_int])
+                out[both] = lp + ll
+            else:
+                lp = _count_logpmf(k, lam, extra) - log_sf0
+                ll = np.full(k.size, -50.0, dtype=float)
+                if k_ok.size:
+                    sh = self.shape_mult * k_ok
+                    ll[ok] = ((sh - 1.0) * log_ex_ok - ex_ok / self.scale_cm
+                              - special.gammaln(sh) - sh * math.log(self.scale_cm)
+                              + math.log(self.genome_cm))
+                out[both] = lp + ll
         if only_l.any():
             ks = np.arange(1, max_k, dtype=float)
             lp = self.zt_count_logpmf(ks)
             lg = self.length_logpdf(ks[None, :], ibd1[only_l][:, None], floor=-np.inf)
             out[only_l] = special.logsumexp(lp[None, :] + lg, axis=1)
-        only_n = has_n & ~has_l
-        if only_n.any():
-            k = np.maximum(np.rint(nn[only_n]), 1.0)
-            out[only_n] = self.zt_count_logpmf(k)
+        if only_n_data is not None:
+            k_on, k_on_int, k_on_max, gk1_on = only_n_data
+            if k_on_int is not None:
+                out[only_n] = _count_logpmf_lut(k_on_int, k_on_max, lam, extra,
+                                                gk1_lut=gk1_on) - log_sf0
+            else:
+                out[only_n] = _count_logpmf(k_on, lam, extra) - log_sf0
         if cut > 0:
             out -= self.log_pass(cut)
         return out
@@ -949,9 +1055,10 @@ class Library:
         codes = list(self.codes if codes is None else codes)
         nu = self._nuis(nuisance)
         X, obs = self._matrix(data)
+        pat_cache = {}
         out = np.zeros((X.shape[0], len(codes)))
         for q, code in enumerate(codes):
-            out[:, q] = self._loglik_one(self._entry(code), X, obs, nu)
+            out[:, q] = self._loglik_one(self._entry(code), X, obs, nu, pat_cache=pat_cache)
         return out
 
     def _matrix(self, data):
@@ -984,88 +1091,174 @@ class Library:
                 out[m] += zero_logpdf(X[m, q], self._zero_sd(s, nu), eps, mu)
         return out
 
-    def _gauss_term(self, e, X, obs, idx, nu):
+    def _gauss_groups(self, st, X, obs, idx, pat_cache):
+        """Missingness-pattern groups for `st`, hoisted once per `loglik` / `member_loglik`."""
+        if pat_cache is not None and st in pat_cache:
+            return pat_cache[st]
+        cols = np.array([idx[s] for s in st], dtype=np.intp)
+        pat = obs[:, cols]
+        if bool(pat.all()):
+            if cols.size == X.shape[1] and np.array_equal(cols, np.arange(X.shape[1])):
+                X_sub = X
+            else:
+                X_sub = X[:, cols]
+            groups = ((None, None, X_sub),)
+        else:
+            keys = pat @ (1 << np.arange(len(st)))
+            groups = []
+            for key in np.unique(keys):
+                sel = np.array([(key >> b) & 1 for b in range(len(st))], dtype=bool)
+                if not sel.any():
+                    continue
+                rows = np.flatnonzero(keys == key)
+                groups.append((rows, sel, X[np.ix_(rows, cols[sel])]))
+            groups = tuple(groups)
+        if pat_cache is not None:
+            pat_cache[st] = groups
+        return groups
+
+    def _gauss_term(self, e, X, obs, idx, nu, *, pat_cache=None):
         """Normal block log density (returns None if e has no gauss block)."""
         st, mu, cov = self._gauss(e, nu)
         if not st:
             return None
+        groups = self._gauss_groups(st, X, obs, idx, pat_cache)
+        if len(groups) == 1 and groups[0][0] is None:
+            return _mvn_logpdf(groups[0][2], mu, cov)
         out = np.zeros(X.shape[0])
-        cols = np.array([idx[s] for s in st])
-        pat = obs[:, cols]
-        keys = pat @ (1 << np.arange(len(st)))
-        for key in np.unique(keys):
-            rows = keys == key
-            sel = np.array([(key >> b) & 1 for b in range(len(st))], dtype=bool)
-            if not sel.any():
-                continue
-            out[rows] += _mvn_logpdf(X[np.ix_(rows, cols[sel])], mu[sel],
-                                     cov[np.ix_(sel, sel)])
+        for rows, sel, X_sub in groups:
+            out[rows] += _mvn_logpdf(X_sub, mu[sel], cov[np.ix_(sel, sel)])
         return out
 
-    def _loglik_one(self, e, X, obs, nu):
+    def _loglik_one(self, e, X, obs, nu, *, pat_cache=None):
         n = X.shape[0]
         idx = {s: q for q, s in enumerate(self.stats)}
         z = self._zero_term(e, X, obs, idx, nu)
         nodes = self._nodes(nu)
         cm = e.get('count_model')
+        cm_prep = self._prep_count_model(cm, X, obs, idx) if cm else None
         if len(nodes) > 1:
             acc = None
             lp_base = 0.0 if cm else math.log(max(e['p_listed'], 1e-300))
             for lw, nk in nodes:
-                cur = (self._loglik_count_model(cm, e, X, obs, idx, nk)
+                cur = (self._loglik_count_model(cm, e, X, obs, idx, nk, prep=cm_prep)
                        if cm else np.full(n, lp_base))
-                gt = self._gauss_term(e, X, obs, idx, nk)
+                gt = self._gauss_term(e, X, obs, idx, nk, pat_cache=pat_cache)
                 if gt is not None:
                     cur = cur + gt
                 cur = cur + lw
                 acc = cur if acc is None else np.logaddexp(acc, cur)
             return acc + z if z is not None else acc
-        out = (self._loglik_count_model(cm, e, X, obs, idx, nu)
+        out = (self._loglik_count_model(cm, e, X, obs, idx, nu, prep=cm_prep)
                if cm else np.full(n, math.log(max(e['p_listed'], 1e-300))))
         if z is not None:
             out += z
-        gt = self._gauss_term(e, X, obs, idx, nu)
+        gt = self._gauss_term(e, X, obs, idx, nu, pat_cache=pat_cache)
         if gt is not None:
             out += gt
         return out
 
-    def _loglik_count_model(self, cm, e, X, obs, idx, nu):
+    def _loglik_count_model(self, cm, e, X, obs, idx, nu, *, prep=None):
         lw = np.log([c['weight'] for c in cm['components']])
-        return special.logsumexp(self._member_terms(cm, X, obs, idx, nu) + lw[:, None], axis=0)
+        return special.logsumexp(self._member_terms(cm, X, obs, idx, nu, prep=prep) + lw[:, None],
+                                 axis=0)
 
-    def _member_terms(self, cm, X, obs, idx, nu):
+    def _prep_count_model(self, cm, X, obs, idx):
+        """Hoist data-only arrays (`ex`, `log(ex)`, integer `k` + `gammaln` LUT) once outside
+        the caller quadrature node x member loop."""
+        qn, ql = idx[cm['stat']], idx[cm['length']]
+        has_n, has_l = obs[:, qn], obs[:, ql]
+        both = has_n & has_l
+        both_data = None
+        if both.any():
+            nn = np.rint(X[both, qn])
+            ll = X[both, ql]
+            zero = (nn == 0) & (ll <= 0)
+            has_zero = bool(zero.any())
+            ex = self.genome_cm * ll - nn * float(cm['min_cm'])
+            ok_ex = (nn >= 1) & (ex > 0)
+            nn_ok = nn[ok_ex]
+            ex_ok = ex[ok_ex]
+            log_ex_ok = np.log(ex_ok) if ex_ok.size else np.empty(0, dtype=float)
+            lut = _can_use_int_lut(nn)
+            if lut is not None:
+                nn_int, nn_max = lut
+                gk1_lut = special.gammaln(np.arange(nn_max + 1, dtype=float) + 1.0)
+                gk1 = None
+                nn_ok_int = nn_int[ok_ex]
+            else:
+                nn_int = nn_max = gk1_lut = nn_ok_int = None
+                gk1 = special.gammaln(np.maximum(nn, 0.0) + 1.0)
+            both_data = (nn, zero, has_zero, ok_ex, nn_ok, ex_ok, log_ex_ok,
+                         nn_int, nn_max, gk1_lut, gk1, nn_ok_int)
+        only_n = has_n & ~has_l
+        only_n_data = None
+        if only_n.any():
+            nn_on = np.rint(X[only_n, qn])
+            lut_on = _can_use_int_lut(nn_on)
+            if lut_on is not None:
+                nn_on_int, nn_on_max = lut_on
+                gk1_on_lut = special.gammaln(np.arange(nn_on_max + 1, dtype=float) + 1.0)
+                gk1_on = None
+            else:
+                nn_on_int = nn_on_max = gk1_on_lut = None
+                gk1_on = special.gammaln(np.maximum(nn_on, 0.0) + 1.0)
+            only_n_data = (nn_on, nn_on_int, nn_on_max, gk1_on_lut, gk1_on)
+        only_l = has_l & ~has_n
+        ll_ol = X[only_l, ql] if only_l.any() else None
+        none = ~has_n & ~has_l
+        has_none = bool(none.any())
+        return (X.shape[0], both, both_data, only_n, only_n_data, only_l, ll_ol, none, has_none)
+
+    def _member_terms(self, cm, X, obs, idx, nu, *, prep=None):
         """(M, n) log densities of the count model's components (one per member type),
         without their weights, with the count or the length marginalized where absent and
         $\\log(1 - P_m(0))$ for a row with neither."""
-        qn, ql = idx[cm['stat']], idx[cm['length']]
-        has_n, has_l = obs[:, qn], obs[:, ql]
+        if prep is None:
+            prep = self._prep_count_model(cm, X, obs, idx)
+        n_tot, both, both_data, only_n, only_n_data, only_l, ll_ol, none, has_none = prep
         comps = self._components(cm, nu)
         params = [(c['mean'], self._comp_extra_var(c, nu)) for c in comps]
-        out = np.zeros((len(comps), X.shape[0]))
-        both = has_n & has_l
-        if both.any():
-            nn, ll = np.rint(X[both, qn]), X[both, ql]
-            gk1 = special.gammaln(np.maximum(nn, 0.0) + 1.0)
-            zero = (nn == 0) & (ll <= 0)
-            has_zero = bool(zero.any())
-            v = np.empty((len(comps), nn.size), dtype=float)
+        out = np.zeros((len(comps), n_tot))
+        log_g = math.log(self.genome_cm)
+        if both_data is not None:
+            (nn, zero, has_zero, ok_ex, nn_ok, ex_ok, log_ex_ok,
+             nn_int, nn_max, gk1_lut, gk1, nn_ok_int) = both_data
+            v = np.full((len(comps), nn.size), -np.inf, dtype=float)
+            has_ok = bool(nn_ok.size)
+            ks_pos = np.arange(1, nn_max + 1, dtype=float) if nn_int is not None else None
             for qi, (c, (lam, extra)) in enumerate(zip(comps, params)):
-                v[qi] = (_count_logpmf(nn, lam, extra, gammaln_k1=gk1)
-                         + self._comp_length_logpdf(cm, c, nn, ll))
+                if nn_int is not None:
+                    lp = _count_logpmf_lut(nn_int, nn_max, lam, extra, gk1_lut=gk1_lut)
+                    if has_ok:
+                        a, sc = c['shape_mult'], c['scale_cm']
+                        sh_lut = a * ks_pos
+                        c_lut = np.empty(nn_max + 1, dtype=float)
+                        c_lut[0] = 0.0
+                        c_lut[1:] = special.gammaln(sh_lut) + sh_lut * math.log(sc) - log_g
+                        v[qi, ok_ex] = (lp[ok_ex] + (a * nn_ok - 1.0) * log_ex_ok
+                                        - ex_ok / sc - c_lut[nn_ok_int])
+                else:
+                    lp = _count_logpmf_direct(nn, lam, extra, gammaln_k1=gk1)
+                    if has_ok:
+                        a, sc = c['shape_mult'], c['scale_cm']
+                        sh = a * nn_ok
+                        v[qi, ok_ex] = (lp[ok_ex] + (sh - 1.0) * log_ex_ok - ex_ok / sc
+                                        - special.gammaln(sh) - sh * math.log(sc) + log_g)
                 if has_zero:
                     v[qi, zero] = _count_logpmf0(lam, extra)
             out[:, both] = v
-        only_n = has_n & ~has_l
-        if only_n.any():
-            nn = np.rint(X[only_n, qn])
-            gk1 = special.gammaln(np.maximum(nn, 0.0) + 1.0)
-            v = np.empty((len(comps), nn.size), dtype=float)
+        if only_n_data is not None:
+            nn_on, nn_on_int, nn_on_max, gk1_on_lut, gk1_on = only_n_data
+            v = np.empty((len(comps), nn_on.size), dtype=float)
             for qi, (lam, extra) in enumerate(params):
-                v[qi] = _count_logpmf(nn, lam, extra, gammaln_k1=gk1)
+                if nn_on_int is not None:
+                    v[qi] = _count_logpmf_lut(nn_on_int, nn_on_max, lam, extra, gk1_lut=gk1_on_lut)
+                else:
+                    v[qi] = _count_logpmf_direct(nn_on, lam, extra, gammaln_k1=gk1_on)
             out[:, only_n] = v
-        only_l = has_l & ~has_n
-        if only_l.any():
-            ll = X[only_l, ql]
+        if ll_ol is not None:
+            ll = ll_ol
             hi = max(int(lam + 12 * math.sqrt(lam + extra) + 30) for lam, extra in params)
             ks = np.arange(1, hi + 1, dtype=float)
             gk1_k = special.gammaln(ks + 1.0)
@@ -1075,14 +1268,13 @@ class Library:
             has_zero = bool(zero.any())
             v = np.empty((len(comps), ll.size), dtype=float)
             for qi, (c, (lam, extra)) in enumerate(zip(comps, params)):
-                lpmf_k = _count_logpmf(ks, lam, extra, gammaln_k1=gk1_k)
+                lpmf_k = _count_logpmf_direct(ks, lam, extra, gammaln_k1=gk1_k)
                 v[qi] = special.logsumexp(lpmf_k[None, :] + self._comp_length_logpdf(cm, c, kk, lb),
                                           axis=1)
                 if has_zero:
                     v[qi, zero] = _count_logpmf0(lam, extra)
             out[:, only_l] = v
-        none = ~has_n & ~has_l
-        if none.any():
+        if has_none:
             out[:, none] = np.array([_count_log_sf0(lam, extra)
                                      for lam, extra in params])[:, None]
         return out
@@ -1116,11 +1308,13 @@ class Library:
         idx = {s: q for q, s in enumerate(self.stats)}
         z = self._zero_term(e, X, obs, idx, nu)
         has_gauss = bool(e.get('gauss'))
+        cm_prep = self._prep_count_model(cm, X, obs, idx)
+        pat_cache = {} if has_gauss else None
         acc = None
         for lw, nk in self._nodes(nu):
-            mt = self._member_terms(cm, X, obs, idx, nk)
+            mt = self._member_terms(cm, X, obs, idx, nk, prep=cm_prep)
             if has_gauss:
-                gt = self._gauss_term(e, X, obs, idx, nk)
+                gt = self._gauss_term(e, X, obs, idx, nk, pat_cache=pat_cache)
                 if gt is not None:
                     mt = mt + gt[None, :]
             if lw != 0.0:

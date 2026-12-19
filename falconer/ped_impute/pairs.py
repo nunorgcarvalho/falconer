@@ -255,6 +255,21 @@ def type_space(lib, d_max, distant=False):
 _THEORY_ROWS = {}      # memo of Background._theory_components (a few recent entries)
 
 
+def _arr_fingerprint(arr):
+    """Fast cache key for a float array: exact blake2b for small arrays (<= 4096), and
+    (data_ptr, shape, strides, strided-sample blake2b) for large arrays so EM iterations
+    do not copy and hash tens of megabytes on every step."""
+    if arr is None:
+        return None
+    if arr.size <= 4096:
+        return hashlib.blake2b(np.ascontiguousarray(arr).view(np.uint8), digest_size=16).hexdigest()
+    step = max(1, arr.size // 64)
+    sample = np.ascontiguousarray(arr[::step])
+    h = hashlib.blake2b(sample.view(np.uint8), digest_size=16)
+    h.update(np.ascontiguousarray(arr[-1:]).view(np.uint8))
+    return (int(arr.ctypes.data), arr.shape, arr.strides, h.hexdigest())
+
+
 @dataclass
 class Background:
     """Density of listed pairs that are not relatives through degree d_max (the 'UN' class)
@@ -327,12 +342,12 @@ class Background:
 
     # -- count model components -------------------------------------------------------
 
-    def _comp_logpdf(self, lam, shape_mult, scale, nn, ibd1, has_n, has_l, phi=0.0):
+    def _comp_logpdf(self, lam, shape_mult, scale, nn, ibd1, has_n, has_l, phi=0.0, *, prep=None):
         """log of P(n | n >= 1) Gamma(L - n t; shape_mult n, scale) in ibd1 units, with the
         count or the length marginalized where absent; the count is Poisson, or negative
         binomial with variance lam (1 + phi) for phi > 0."""
         m = Lb.CountGammaModel(lam, shape_mult, scale, self.min_cm, self.genome_cm, phi)
-        return m.joint_logpdf_zt(nn, ibd1, has_n, has_l, cut=self.cut)
+        return m.joint_logpdf_zt(nn, ibd1, has_n, has_l, cut=self.cut, prep=prep)
 
     def _degree_log_pass(self, comps, phis):
         """(k,) log P(IBD1 >= `cut` | listed) of theory components ((degree, members), ...)."""
@@ -361,10 +376,14 @@ class Background:
     def _theory_rows(self, comps, phis, nn, ibd1, has_n, has_l):
         """(k, n) log densities of theory components ((degree, members), ...) (no weights,
         no IBD2), with overdispersion phis per degree (default `phi`)."""
+        if not comps:
+            return np.zeros((0, np.asarray(ibd1).size))
+        prep = Lb.CountGammaModel.prep_zt(nn, ibd1, has_n, has_l, self.min_cm, self.genome_cm)
         rows = []
         for q, (_, mem) in enumerate(comps):
             phi = phis[q] if phis else self.phi
-            sub = [math.log(wm) + self._comp_logpdf(lam, 1.0, sc, nn, ibd1, has_n, has_l, phi)
+            sub = [math.log(wm) + self._comp_logpdf(lam, 1.0, sc, nn, ibd1, has_n, has_l, phi,
+                                                    prep=prep)
                    for lam, sc, wm in mem]
             if self.cut > 0:
                 # the degree's mixture truncated as a whole: members weighted by their
@@ -377,8 +396,6 @@ class Background:
                             - special.logsumexp(lw + lp))
                 continue
             rows.append(special.logsumexp(np.array(sub), axis=0))
-        if not rows:
-            return np.zeros((0, np.asarray(ibd1).size))
         return np.array(rows)
 
     def _theory_components(self, stats_, comps, phis):
@@ -386,14 +403,15 @@ class Background:
         they do not change across EM iterations (only weights do), and without segment counts
         (king_seg) each costs a sum over counts per pair."""
         ibd1 = np.asarray(stats_.get('ibd1'), float)
-        nn = np.asarray(stats_.get('n_seg_merged', np.full(ibd1.size, np.nan)), float)
-        h = hashlib.blake2b(ibd1.tobytes(), digest_size=16)
-        h.update(nn.tobytes())
+        nn_raw = stats_.get('n_seg_merged')
+        nn = None if nn_raw is None else np.asarray(nn_raw, float)
         key = (comps, phis, self.phi, self.min_cm, self.genome_cm, self.cut, ibd1.size,
-               h.hexdigest())
+               _arr_fingerprint(ibd1), _arr_fingerprint(nn))
         out = _THEORY_ROWS.get(key)
         if out is None:
-            out = self._theory_rows(comps, phis, nn, ibd1, np.isfinite(nn), np.isfinite(ibd1))
+            nn_eff = np.full(ibd1.size, np.nan) if nn is None else nn
+            out = self._theory_rows(comps, phis, nn_eff, ibd1, np.isfinite(nn_eff),
+                                    np.isfinite(ibd1))
             while len(_THEORY_ROWS) >= 6:
                 _THEORY_ROWS.pop(next(iter(_THEORY_ROWS)))
             _THEORY_ROWS[key] = out
@@ -474,10 +492,14 @@ class Background:
         ok &= np.isfinite(nn) & (nn >= 1)
         if w[ok].sum() < 5:
             return self
-        sub = {k: np.asarray(v, float)[ok] for k, v in stats_.items() if k in ('ibd1',
-                                                                               'n_seg_merged')}
+        ibd1_ok = ibd1[ok]
+        nn_ok = nn[ok]
         lw = np.log(np.maximum(np.asarray(self.weights, float), 1e-300))
-        lc = self._components(sub) + lw[:, None]
+        rows = list(self._theory_components(stats_, self.distant, ())[:, ok])
+        ones = np.ones(ibd1_ok.size, dtype=bool)
+        rows.append(self._comp_logpdf(self.lam, self.shape_mult, self.scale, nn_ok, ibd1_ok,
+                                      ones, ones))
+        lc = np.array(rows) + lw[:, None]
         r = np.exp(lc - special.logsumexp(lc, axis=0, keepdims=True))
         ww = w[ok]
         cw = (r * ww[None, :]).sum(axis=1)
@@ -486,10 +508,10 @@ class Background:
         out = replace(self, weights=weights, ibd2_sd=ibd2_sd)
         if wf.sum() < 5:
             return out
-        k = np.rint(sub['n_seg_merged'])
+        k = np.rint(nn_ok)
         mbar = float(np.average(k, weights=wf))
         lam = _zt_poisson_lambda(mbar)
-        ex = np.maximum(self.genome_cm * sub['ibd1'] - k * self.min_cm, 1e-6)
+        ex = np.maximum(self.genome_cm * ibd1_ok - k * self.min_cm, 1e-6)
         kt = float((wf * ex).sum() / (wf * k).sum())
         kt2 = float(np.average((ex - kt * k) ** 2 / k, weights=wf))
         theta = max(kt2 / kt, 1e-3)
@@ -507,10 +529,20 @@ class Background:
         is cheap."""
         from scipy import optimize
         kk = np.rint(k).astype(int)
-        ks = np.unique(kk)
-        W = np.array([w[kk == q].sum() for q in ks])
-        A = np.array([(w * np.log(ex))[kk == q].sum() for q in ks])
-        B = np.array([(w * ex)[kk == q].sum() for q in ks])
+        w_log_ex = w * np.log(ex)
+        w_ex = w * ex
+        if kk.size and kk.min() >= 0 and kk.max() <= max(65536, 4 * kk.size):
+            n_bins = int(kk.max()) + 1
+            cnt = np.bincount(kk, minlength=n_bins)
+            ks = np.flatnonzero(cnt)
+            W = np.bincount(kk, weights=w, minlength=n_bins)[ks]
+            A = np.bincount(kk, weights=w_log_ex, minlength=n_bins)[ks]
+            B = np.bincount(kk, weights=w_ex, minlength=n_bins)[ks]
+        else:
+            ks, inv = np.unique(kk, return_inverse=True)
+            W = np.bincount(inv, weights=w)
+            A = np.bincount(inv, weights=w_log_ex)
+            B = np.bincount(inv, weights=w_ex)
         kf = ks.astype(float)
         tot = W.sum()
 

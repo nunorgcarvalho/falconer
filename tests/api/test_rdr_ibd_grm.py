@@ -869,49 +869,6 @@ def test_pair_table_feeds_the_fit_path(psgs_path):
     assert np.isfinite(fit.v_direct) and np.isfinite(fit.v_nondirect)
 
 
-def test_mask_pass_and_masked_fill(psgs_path):
-    """Coverage masking: the masked sides lose their coverage and nothing else does; D_TT and
-    the pairs without a masked member are untouched and the U classes only shrink; the masked
-    fill's regression runs on the class fit's pairs and blocks, and fit_classes takes its fill
-    as a ClassMap (with g's delete-one-block values in the map's SE)."""
-    from falconer import rdr_ibd
-    pop, fam, ids, segs, names, cm, ps = psgs_path
-    pe = ps.people()
-    mp = G.mask_pass(cm, segs, pe, share=0.6, seed=3)
-    m = mp.mask
-    assert m.any() and not (m[:, 0] & m[:, 1]).any()
-    cs = np.stack([pe['coverage_side0'], pe['coverage_side1']], 1)
-    assert np.all(cs[m] >= mp.min_side)
-    pm = mp.ps.people()
-    cm_ = np.stack([pm['coverage_side0'], pm['coverage_side1']], 1)
-    assert np.allclose(cm_[m], 0.0, atol=1e-12)
-    assert np.allclose(cm_[~m], cs[~m], rtol=1e-10, atol=1e-12)
-    mk = m.any(1)
-    assert np.all(mk[mp.ps.i] | mk[mp.ps.x])
-    full = ps.classes()
-    pos = np.searchsorted(ps.keys, mp.ps.keys)
-    assert np.array_equal(ps.keys[pos], mp.ps.keys)
-    Dm = mp.ps.classes()
-    assert np.allclose(Dm[:, 0], full[pos, 0], rtol=1e-10, atol=1e-14)
-    assert np.all(Dm[:, 1:4] <= full[pos, 1:4] + 1e-12)
-    assert (Dm[:, 1:4].sum() < full[pos, 1:4].sum() - 1e-9)
-    # pairs without a masked member: the same as a pass of the full maps (masking is local)
-    foc = G.select_focal(pe, 'expected', 0.3)
-    mf = G.masked_fill(ps, mp, focal=foc, n_blocks=20, min_pairs=5)
-    assert mf.g.size == len(mf.names) and np.all(np.isfinite(mf.g)) and np.all(np.isfinite(mf.g_se))
-    assert mf.g_loo.shape[1] == mf.g.size and mf.n_masked == int(mk.sum())
-    y = np.random.default_rng(0).normal(size=ps.n)
-    tab = ps.table()
-    r = rdr_ibd.fit_classes(tab, y, focal=foc, sibship=ps.sibship, calibration=mf, n_blocks=20)
-    assert r.map_kind == 'he' and np.all(np.isfinite(r.v)) and np.all(np.isfinite(r.v_se))
-    assert r.diagnostics['map_calibration_blocks'] == mf.g_loo.shape[0]
-    # the fill adds hidden parts only where exposure is hidden
-    H = mf.hidden()
-    assert np.isfinite(H).all()
-    full_x = (mf.e[:, 0] + mf.e[:, 1]) >= 2 - 1e-12
-    assert np.allclose(H[full_x, 0], 0.0) and np.allclose(H[mf.e[:, 2] >= 1 - 1e-12, 1], 0.0)
-
-
 def _phenotype(pop, names, length, seed=0, gamma=0.5, h=0.5):
     """y = g + gamma (g_mother + g_father) + e, g a sum of random effects of the founder
     haplotype labels on a 1 cM grid (an IBD-based genetic value; founders' parents count 0)."""

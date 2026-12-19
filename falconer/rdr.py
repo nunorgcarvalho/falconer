@@ -932,10 +932,30 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
         if v_ is not None and not isinstance(v_, str) and np.ndim(v_) == 1 and len(v_) == n_all \
                 and len(used) < n_all:
             fit_kw[key_] = np.asarray(v_)[used]
+    newrow = np.full(n_all, -1, dtype=np.int64)
+    newrow[used] = np.arange(len(used))
+
+    def _pairs_sub(v):
+        """(i, x) row indices renumbered to the rows used, pairs with a dropped member out."""
+        a_, b_ = (newrow[np.asarray(t_, dtype=np.int64).reshape(-1)] for t_ in v)
+        k_ = (a_ >= 0) & (b_ >= 0)
+        return a_[k_], b_[k_]
+    if len(used) < n_all:                              # the pair set follows the rows used
+        p_ = fit_kw.get('pairs')
+        if p_ is not None and not isinstance(p_, str):
+            if isinstance(p_, (tuple, list)) and len(p_) == 2:
+                fit_kw['pairs'] = _pairs_sub(p_)
+            elif np.ndim(p_) == 1 and len(p_) == n_all:
+                fit_kw['pairs'] = np.asarray(p_)[used]
+        w_ = fit_kw.get('exclude_within')
+        if w_ is not None and not isinstance(w_, (str, bool)) and np.ndim(w_) == 1 \
+                and len(w_) == n_all:
+            fit_kw['exclude_within'] = np.asarray(w_)[used]
+        e_ = fit_kw.get('exclude_pairs')
+        if e_ is not None:
+            fit_kw['exclude_pairs'] = _pairs_sub(e_)
     if fit_kw.get('low_rank') is not None and len(used) < n_all:   # per-individual factors too
         lr_ = fit_kw['low_rank']
-        newrow = np.full(n_all, -1, dtype=np.int64)
-        newrow[used] = np.arange(len(used))
 
         def sub(v):
             if v is None:

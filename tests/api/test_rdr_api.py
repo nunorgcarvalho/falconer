@@ -498,3 +498,55 @@ if __name__ == '__main__':
         if name.startswith('test_') and callable(f):
             f()
             print('ok', name)
+
+
+def _sparse_lr_toy(n=80, seed=7):
+    """Three sparse components with a low-rank part on their unstored pairs, their dense
+    equivalents, PCs and a phenotype."""
+    import scipy.sparse as sps
+    rng = np.random.default_rng(seed)
+    ii, xx = np.triu_indices(n, 1)
+    sparse, dense, lr = [], [], []
+    for k in range(3):
+        st = rng.random(ii.size) < 0.15
+        v = rng.normal(0.3, 0.2, int(st.sum()))
+        U, V = rng.uniform(0.0, 0.3, (n, 1)), rng.uniform(0.0, 0.3, (n, 1))
+        S = sps.coo_matrix((np.r_[v, v, np.ones(n)], (np.r_[ii[st], xx[st], np.arange(n)],
+                                                      np.r_[xx[st], ii[st], np.arange(n)])),
+                           shape=(n, n)).tocsr()
+        F = 0.5 * (U @ V.T + V @ U.T)
+        D = np.where(S.toarray() != 0, S.toarray(), F)
+        np.fill_diagonal(D, 1.0)
+        sparse.append(S)
+        dense.append(D)
+        lr.append((U, V))
+    C = rng.normal(size=(n, 2))
+    y = rng.normal(size=n) + C @ np.array([0.5, -0.3])
+    return sparse, dense, lr, C, y
+
+
+def test_sparse_missing_rows_subset_the_pair_sets():
+    """rdr.fit on sparse matrices with a missing phenotype: pairs (focal mask or (i, x)),
+    exclude_within and exclude_pairs follow the rows used, as a fit on those rows alone."""
+    import scipy.sparse as sps
+    sparse, dense, lr, C, y = _sparse_lr_toy(n=60, seed=3)
+    n = y.size
+    y = y.copy()
+    y[0] = np.nan
+    used = np.arange(1, n)
+    sub = [S[used][:, used] for S in sparse]
+    rng = np.random.default_rng(1)
+    focal = rng.random(n) < 0.6
+    fam = np.arange(n) // 3
+    ex = (np.array([1, 4, 0]), np.array([2, 7, 5]))           # pair (0, 5) has a dropped member
+    a = rdr.fit(sparse, y, method='he', pairs=focal, exclude_within=fam, exclude_pairs=ex,
+                groups=fam)
+    b = rdr.fit(sub, y[used], method='he', pairs=focal[used], exclude_within=fam[used],
+                exclude_pairs=(np.array([0, 3]), np.array([1, 6])), groups=fam[used])
+    np.testing.assert_allclose(a.var, b.var, rtol=1e-10)
+    np.testing.assert_allclose(a.var_se, b.var_se, rtol=1e-10)
+    pi, px = np.triu_indices(30, 1)                       # pairs of the first 30 rows
+    a = rdr.fit(sparse, y, method='he', pairs=(pi, px))
+    k = pi > 0                                              # row 0 has no phenotype
+    b = rdr.fit(sub, y[used], method='he', pairs=(pi[k] - 1, px[k] - 1))
+    np.testing.assert_allclose(a.var, b.var, rtol=1e-10)

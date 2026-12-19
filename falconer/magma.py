@@ -81,7 +81,7 @@ _GLX, _GLW = np.polynomial.legendre.leggauss(16)
 
 def _wchisq_sf_py(lam, q, tol):
     """the algorithm of _magma.c in NumPy (used when no C compiler is available)"""
-    if q <= 0:
+    if q <= 0 or (len(lam) >= 2 and q <= 1e-30 * lam.min()):
         return 1.0
     lmax, mu, v2 = lam.max(), lam.sum(), 2.0 * (lam * lam).sum()
     sigma = np.sqrt(v2)
@@ -478,7 +478,7 @@ def _chunk(job):
                 stat = np.add.reduceat(c2, offs[:-1], axis=0)                  # blocks x traits
                 pb = np.empty_like(stat)
                 for b in range(nb):
-                    qb = np.maximum(stat[b], DBL_MIN)
+                    qb = np.maximum(stat[b], 0.0)        # a zero statistic has p = 1
                     if sizes[b] == 1 or len(lam[b]) == 1:
                         pb[b] = special.chdtrc(1.0, qb / (1.0 if sizes[b] == 1 else lam[b][0]))
                     else:

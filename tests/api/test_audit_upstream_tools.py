@@ -734,3 +734,27 @@ def test_magma_multi_trait_keeps_neighbours_of_other_groups():
     assert list(rb.gene) == list(rb_alone.gene)
     for c1, c2 in zip(rb.corr, rb_alone.corr):
         assert np.allclose(c1, c2)                    # gene 3 lost its correlation with gene 0
+
+
+# --- #18 MAGMA: gene statistic of exactly 0 or tiny ------------------------------------------
+def test_magma_wchisq_sf_tiny_q():
+    from falconer import magma
+    for lam in (np.array([3.0, 1.0, 0.5]), np.linspace(0.1, 2.0, 30)):
+        for q in (0.0, 2.2250738585072014e-308, 1e-200, 1e-111):
+            assert magma.wchisq_sf(lam, q) == 1.0, (len(lam), q)         # was NaN
+            assert magma._wchisq_sf_py(lam, q, magma.TOL) == 1.0
+        assert 0 < magma.wchisq_sf(lam, 1.0) < 1
+
+
+def test_magma_gene_with_zero_statistic_has_p_one():
+    from falconer import magma
+    from falconer.geno import Bed
+    rng = np.random.default_rng(18)
+    G = rng.binomial(2, 0.3, size=(300, 8)).astype(np.int8)
+    G[:, 4:] = np.clip(G[:, :4] + rng.binomial(1, 0.2, size=(300, 4)), 0, 2)   # correlated SNPs
+    bed = Bed.from_dosage(G)
+    snp = list(bed.bim['SNP'].values)
+    genes = [('g0', 1, 1000, 2000, snp)]
+    tr = dict(name='t', snp=snp, chi2=np.zeros(8), n=np.full(8, 1000.0))
+    r = magma.gene_analysis([bed], genes, [tr])[0][0]
+    assert r.p[0] == 1.0                                                  # was NaN

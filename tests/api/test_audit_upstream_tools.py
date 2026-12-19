@@ -134,3 +134,16 @@ def test_twas_monomorphic_reference_snp_gives_finite_z(tmp_path):
     tb = _twas_run(_twas_toy(str(tmp_path), W, ['top1', 'lasso'], [0.01, 0.3], zg, G=G))
     assert tb.MODEL[0] == 'lasso'
     assert np.isfinite(tb['TWAS.Z'][0])         # was NaN: 0 x NaN in the predictor
+
+
+# --- #24 SMR/HEIDI pchisqsum: NaN saddle point falls back on Satterthwaite --------------------
+def test_smr_pchisqsum_finite_at_extremes():
+    from falconer import smr
+    lam = np.array([3.0, 1.5, 0.7, 0.2, 0.1])
+    for f in (smr.pchisqsum, smr._py_pchisqsum):
+        for x in (0.0, 1e6):
+            p = f(x, lam)
+            assert np.isfinite(p) and 0.0 <= p <= 1.0, (f.__name__, x, p)   # was NaN
+        assert f(0.0, lam) == pytest.approx(1.0)
+        assert f(1e6, lam) < 1e-100
+        assert abs(f(10.0, lam) - smr._py_pchisqsum(10.0, lam)) < 1e-12

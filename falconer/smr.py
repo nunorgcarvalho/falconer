@@ -267,7 +267,7 @@ def _py_pchisqsum(x, lam):
                 w = sign * np.sqrt(2 * (hz * xs - (-0.5 * np.sum(np.log(1.0 - 2.0 * hz * ls)))))
                 v = hz * np.sqrt(2.0 * np.sum((ls / (1.0 - 2.0 * hz * ls)) ** 2))
                 p = _py_pnorm(w + np.log(v / w) / w)
-    if p > 1.0:
+    if not (p <= 1.0):              # NaN saddle point: not usable either
         s, sq = lam.sum(), lam @ lam
         return 2.0 if abs(s) < np.finfo(float).eps else _satterthwaite(x / (sq / s), s * s / sq)
     return float(p)

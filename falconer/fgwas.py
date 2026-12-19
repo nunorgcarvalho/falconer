@@ -88,8 +88,8 @@ IBD0), ONE (one, parent unknown: sib pairs in IBD1 without a genotyped parent), 
 father's: father-child pairs), MATERNAL; NONE rows are not used at that SNP.  Groups must be
 family-level (all members of a sibship in the same group at a SNP), so the groups' estimates
 are independent under V and the meta-analysis weights are the inverse variances.  Each group's
-regression has its own intercept (covariates are projected out once over all rows; snipar
-projects them within each group).  Regressions per group:
+regression has its own intercept and covariate effects (as snipar's, which projects the
+covariates within each group).  Regressions per group (all with the covariates):
 
     group      nt                           robust
     BOTH       y ~ g + g_par                y ~ g + g_par
@@ -990,25 +990,48 @@ def _solve_batch(S, t):
     return coef, inv
 
 
-def _cross(cols, y, mask=None, iota=None):
-    """Cross-products of the (n, w) columns (and the (n,) group intercept iota) under the
-    (n, w) row mask: S (w, k, k) and t (w, k)."""
-    Z = list(cols)
-    k = len(Z) + (iota is not None)
-    w = Z[0].shape[1]
+def _cross(cols, y):
+    """Cross-products of the (n, w) columns: S (w, k, k) and t (w, k)."""
+    k = len(cols)
+    w = cols[0].shape[1]
     S = np.empty((w, k, k))
     t = np.empty((w, k))
-    if mask is not None:
-        Mf = mask.astype(np.float64)
-        Z = [z * Mf for z in Z]
-        if iota is not None:
-            Z.append(Mf * iota[:, None])
-    elif iota is not None:
-        Z.append(np.broadcast_to(iota[:, None], Z[0].shape))
+    for a in range(k):
+        t[:, a] = y @ cols[a]
+        for b in range(a, k):
+            S[:, a, b] = S[:, b, a] = np.einsum('ij,ij->j', cols[a], cols[b])
+    return S, t
+
+
+def _cross_within(cols, y, mask, Cg, rcond=1e-10):
+    """`_cross` of one NT group with the group's own covariate effects: the (n, w) columns and
+    y regressed within the (n, w) row mask on [cols, Cg] (Cg (n, c) the whitened covariates,
+    intercept included), returned as the Schur complement over Cg, S (w, k, k) and t (w, k),
+    so that `_solve_batch` gives the columns' coefficients and their block of the inverse.
+    Covariates dependent within a group (e.g. constant there) are handled by the
+    pseudo-inverse of the covariate block."""
+    Mf = mask.astype(np.float64)
+    Z = [z * Mf for z in cols]
+    k, c = len(Z), Cg.shape[1]
+    w = Mf.shape[1]
+    S = np.empty((w, k, k))
+    t = np.empty((w, k))
     for a in range(k):
         t[:, a] = y @ Z[a]
         for b in range(a, k):
             S[:, a, b] = S[:, b, a] = np.einsum('ij,ij->j', Z[a], Z[b])
+    ia, ib = np.triu_indices(c)
+    Scc = np.empty((w, c, c))
+    v = (Cg[:, ia] * Cg[:, ib]).T @ Mf                   # (c (c + 1) / 2, w)
+    Scc[:, ia, ib] = v.T
+    Scc[:, ib, ia] = v.T
+    Szc = np.stack([Cg.T @ z for z in Z], axis=1).T      # (w, k, c)
+    tc = ((Cg * y[:, None]).T @ Mf).T                    # (w, c)
+    with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+        P = np.linalg.pinv(Scc, rcond=rcond, hermitian=True)
+        SzcP = np.einsum('wkc,wcd->wkd', Szc, P)
+        S -= np.einsum('wkd,wld->wkl', SzcP, Szc)
+        t -= np.einsum('wkd,wd->wk', SzcP, tc)
     return S, t
 
 
@@ -1245,7 +1268,7 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
     if (~keep).any():
         say('dropped %d covariate(s) linearly dependent on the others' % int((~keep).sum()))
     Q = np.ascontiguousarray(Q)
-    iota = Ct[:, 0].copy()                  # whitened intercept (the groups' own intercepts)
+    Cg = np.ascontiguousarray(Ct[:, keep])  # whitened covariates (each NT group's own effects)
     yt = _whiten(y[rows], lam_row, starts, sc)
     yt -= Q @ (Q.T @ yt)
 
@@ -1412,10 +1435,10 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
                     else None
                 if cols is None:
                     raise ValueError("robust's parent groups need mother= and father=")
-            S_, t_ = _cross(cols, yt, mask=mask, iota=iota)
+            S_, t_ = _cross_within(cols, yt, mask, Cg)
             cf, iv = _solve_batch(S_, t_)
             v = iv[:, 0, 0]
-            good = np.isfinite(cf[:, 0]) & np.isfinite(v) & (v > 0) & (cnt >= len(cols) + 2)
+            good = np.isfinite(cf[:, 0]) & np.isfinite(v) & (v > 0) & (cnt >= len(cols) + 1 + Cg.shape[1])
             num[good] += cf[good, 0] / v[good]
             den[good] += 1.0 / v[good]
         with np.errstate(divide='ignore', invalid='ignore'):

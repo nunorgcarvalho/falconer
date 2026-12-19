@@ -324,6 +324,60 @@ def test_nt_and_robust_meta_analysis():
             close(r.se[j], den ** -0.5, '%s se SNP %d' % (design, j), rtol=1e-7)
 
 
+def _po_groups_with_ancestry(rng, m=12):
+    """Trios (BOTH), father-child (PATERNAL) and mother-child (MATERNAL) pairs, the PATERNAL
+    group shifted in an ancestry covariate that moves allele frequencies; y depends on the
+    ancestry nonlinearly (no SNP effect)."""
+    nb, npat, nmat = 1500, 400, 400
+    n = nb + npat + nmat
+    grp = np.r_[np.full(nb, fgwas.NT_BOTH), np.full(npat, fgwas.NT_PATERNAL),
+                np.full(nmat, fgwas.NT_MATERNAL)].astype(np.int8)
+    anc = rng.normal(size=n)
+    anc[nb:nb + npat] += 1.0
+    p = np.clip(0.5 + 0.15 * anc, 0.05, 0.95)[:, None] * np.ones((1, m))
+    fh, mh = rng.random((n, m, 2)) < p[:, :, None], rng.random((n, m, 2)) < p[:, :, None]
+    ft = fh[:, :, 0].astype(float)
+    mt = mh[:, :, 0].astype(float)
+    Gf, Gm = fh.sum(2).astype(float), mh.sum(2).astype(float)
+    g = ft + mt
+    y = 3 * anc ** 2 + rng.normal(size=n)
+    return dict(g=g, y=y, anc=anc, grp=grp, Gf=Gf, Gm=Gm, ft=ft, mt=mt, nb=nb, npat=npat)
+
+
+def test_nt_groups_fit_their_own_covariate_effects():
+    """Each NT group's regression includes the covariates fitted within the group (here an
+    ancestry covariate shifted in one group): beta and se equal the explicit per-group fits
+    on [Z, 1, x] and their inverse-variance meta-analysis (unit variance)."""
+    d = _po_groups_with_ancestry(np.random.default_rng(11))
+    g, y, anc, grp, Gf, Gm = d['g'], d['y'], d['anc'], d['grp'], d['Gf'], d['Gm']
+    n, m = g.shape
+    nb, npat = d['nb'], d['npat']
+    mo, fa = Gm.copy(), Gf.copy()
+    mo[nb:nb + npat] = np.nan
+    fa[nb + npat:] = np.nan
+    tr = np.full((n, m), np.nan)
+    tr[nb:nb + npat] = d['ft'][nb:nb + npat]
+    tr[nb + npat:] = d['mt'][nb + npat:]
+    ntg = np.repeat(grp[:, None], m, 1)
+    r = fgwas.fit(g, y, anc[:, None], design='robust', mother=mo, father=fa, nt_group=ntg,
+                  transmitted=tr, varcomp=(0.0, 1.0))
+    for j in range(m):
+        num = den = 0.0
+        for q in (fgwas.NT_BOTH, fgwas.NT_PATERNAL, fgwas.NT_MATERNAL):
+            sel = grp == q
+            if q == fgwas.NT_BOTH:
+                Z = np.column_stack([g[sel, j], Gf[sel, j] + Gm[sel, j], anc[sel]])
+            elif q == fgwas.NT_PATERNAL:
+                Z = np.column_stack([tr[sel, j], Gf[sel, j], anc[sel]])
+            else:
+                Z = np.column_stack([tr[sel, j], Gm[sel, j], anc[sel]])
+            b, v = _explicit_group_fit(Z, y[sel])
+            num += b / v
+            den += 1 / v
+        close(r.beta[j], num / den, 'robust beta SNP %d' % j, rtol=1e-7)
+        close(r.se[j], den ** -0.5, 'robust se SNP %d' % j, rtol=1e-7)
+
+
 def test_robust_equals_sib_difference_on_sib_pairs():
     """Guan et al. SI 2.5.1: with sib pairs only, robust is sib-differences (the IBD2 pairs,
     which carry no within-family variation, aside)."""

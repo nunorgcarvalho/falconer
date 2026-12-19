@@ -561,3 +561,26 @@ def test_twas_post_predicted_top1_lead_snp_only():
     assert np.allclose(ge[:, 0], 5.0 * Xs[3])                   # was the full z @ X
     ge2, _ = post._predicted(ref, _W(), wl.assign(MODEL='lasso'), 'MODEL', lambda i: 'lasso')
     assert np.allclose(ge2[:, 0], (0.1 * z) @ Xs)
+
+
+# --- #30 FOCUS import: fallback to top1 ---------------------------------------------------------
+def test_focus_select_model_top1_fallback():
+    twas = os.path.join(ROOT, 'twas')
+    if twas not in sys.path:
+        sys.path.insert(0, twas)
+    from fasttwas import focus as F
+
+    class _G:
+        pass
+    g = _G()
+    z = np.array([0.5, -3.0, 1.0, 0.2])
+    # top1 usable; lasso has no weights (NaN std -> dropped); enet listed last with NaN R2
+    g.W = np.column_stack([z, np.full(4, np.nan), np.array([0.1, 0.2, 0.3, 0.0])])
+    g.models = ['top1', 'lasso', 'enet']
+    g.cv = np.array([[0.2, 0.3, np.nan], [1e-6, 1e-8, 0.5]])
+    g.cv_rows = ['rsq', 'pval']
+    method, w, r2, pval, keep = F.select_focus_model(g)
+    assert method == 'top1' and r2 == pytest.approx(0.2)
+    assert pval == pytest.approx(1e-6)                           # was the last column's p
+    assert list(keep) == [False, True, False, False]             # lead SNP only
+    assert w[1] == -3.0

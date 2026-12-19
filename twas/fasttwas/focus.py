@@ -95,8 +95,14 @@ def select_focus_model(g):
     if method is None:
         if top1 < 0:
             return None
-        r2, method, r2idx, pval = vals[ri][top1], 'top1', top1, vals[pi, idx]
+        # the p-value of top1 itself (FOCUS read it at the stale loop index)
+        r2, method, r2idx, pval = vals[ri][top1], 'top1', top1, vals[pi, top1]
     w = W[:, r2idx]
+    if method == 'top1' and len(w):
+        # a FUSION top1 column holds the marginal Z-scores of every SNP: the model is the lead
+        # SNP alone
+        k = int(np.argmax(np.where(np.isnan(w), 0.0, w) ** 2))
+        w = np.where(np.arange(len(w)) == k, w, 0.0)
     keep = ~np.isclose(w, 0)
     return method, w, float(r2), float(pval), keep
 

@@ -469,6 +469,58 @@ def test_parental_sum_coverage_one_sibling():
     assert np.all(a[:, 2] < a[:, 1] - 0.05), a                # the per-role figure falls short
 
 
+def _tc_vectors(sim, cm, j, x, rank, joint):
+    """{(person, index): mass} of proband j's transmitted roles summed over the two parents,
+    each weighted by its parent's untransmitted allele having a carrier: the posterior
+    (`q_covered` if joint, else q times the partner's coverage) and the truth."""
+    i = sim.piece(x)
+    post, true = {}, {}
+    for r in cm.roles_of(j, 0)[0::2]:
+        u = r ^ 1
+        cols = np.flatnonzero(cm.col_role == r)
+        q = cm.interp((cm.q_covered if joint else cm.q)[:, cols], [x])[0]
+        if not joint:
+            q = q * (1.0 - cm.interp(cm.uncovered[:, u], [x])[0])
+        for c, v in zip(cols.tolist(), q.tolist()):
+            h = cm.col_carrier[c]
+            k = (str(cm.carrier_person[h]), int(cm.carrier_hap[h]))
+            post[k] = post.get(k, 0.0) + v
+        par = int(cm.role_parent[r])
+        if sim.carrier(i, sim.role_founder(i, j, par, False), rank) is not None:
+            k = sim.carrier(i, sim.role_founder(i, j, par, True), rank)
+            true[k] = true.get(k, 0.0) + 1.0
+    return post, true
+
+
+def test_transmitted_weighted_by_coverage_is_the_joint():
+    """q_covered is the joint posterior of a transmitted role's carrier and its parent's
+    untransmitted allele being covered (audit B4 #1).  Two full siblings, both parents latent:
+    summed over the parents it equals the truth at every midpoint; on the IBD1 stretches whose
+    side is unresolved the product of the marginals puts 1/2 on the shared haplotype (truth 0)
+    and 1/2 on the unshared one (truth 1)."""
+    nuc = lambda s: [('n0', 'n1', tuple(s.kids('n0', 'n1')))]  # noqa: E731
+    wrong = 0
+    for seed in range(4):
+        s = Sim(dict(nkids=2), seed=seed, L=600.0)
+        pairs = nuc(s)
+        order = list(pairs[0][2]) + sorted(s.ids)
+        cm = read_carriers(s.ct, pairs, order=order, segments=s.segments)
+        assert cm.q_covered is not None and cm.q_covered.shape == cm.q.shape
+        assert np.all(cm.q_covered <= cm.q + 1e-12) and np.all(cm.q_covered >= -1e-12)
+        rank = _rank(list(dict.fromkeys(order)))
+        for x in _midpoints(s.ct):
+            for j in pairs[0][2]:
+                post, true = _tc_vectors(s, cm, j, x, rank, True)
+                assert _same(post, true), (seed, x, j, post, true)
+                prod, _ = _tc_vectors(s, cm, j, x, rank, False)
+                wrong += not _same(prod, true)
+        # carried through compact() and only_pairs()
+        cc = cm.compact()
+        assert cc.q_covered.shape == cc.q.shape
+        assert cm.only_pairs([0]).q_covered.shape == cm.q.shape
+    assert wrong > 0, 'no unresolved IBD1 stretch in the cases'
+
+
 # ---- unlabeled people: caller indices from the window's segments --------------------------------
 
 def test_unlabeled_indices_from_segments():
@@ -531,6 +583,9 @@ def test_vectorized_equals_per_configuration():
             assert set(da) == set(db) and all(abs(da[k] - db[k]) < 1e-12 for k in da)
             assert np.allclose(a[0].unresolved, b[0].unresolved, atol=1e-12)
             assert np.allclose(a[0].uncovered_both, b[0].uncovered_both, atol=1e-12)
+            assert np.array_equal(a[0].col_role, b[0].col_role)
+            assert np.array_equal(a[0].col_carrier, b[0].col_carrier)
+            assert np.allclose(a[0].q_covered, b[0].q_covered, atol=1e-12)
             assert np.allclose(a[1].ibd, b[1].ibd, atol=1e-9)
             # the kinship per site integrates to the kinship
             c = read_ibd(s.ct, pairs, carriers=False, kinship_sites=True)[1]

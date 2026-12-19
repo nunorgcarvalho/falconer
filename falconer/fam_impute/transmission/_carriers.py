@@ -509,7 +509,9 @@ class _Reader:
         `fixed`: the unlabeled people whose caller index is fixed ({person: (class of index 0,
         class of index 1)}).  Also {role: weight} of the sub-configurations in which the role
         and its partner (role ^ 2: the same proband's allele of the same kind from the other
-        parent) both have no carrier."""
+        parent) both have no carrier.  Each entry's last field is the part of its weight in
+        which the role's partner of the other kind (role ^ 1: the same parent's untransmitted
+        allele for a transmitted role) has a carrier, for the joint posterior `q_covered`."""
         key = self.key(i)
         best = []                                  # per class: (person, mode, value) or None
         for c in range(key.n):
@@ -527,6 +529,7 @@ class _Reader:
                 cand.append((ent[0], self.rank.get(pid, 1 << 30), pid, ent[1], ent[2]))
             best.append(min(cand)[2:] if cand else None)
         acc = {}
+        accc = {}
         both = {}
         for w, rc in key.subs:
             unc = [c < 0 or best[c] is None for c in rc.tolist()]
@@ -534,13 +537,16 @@ class _Reader:
                 b = best[c] if c >= 0 else None
                 k = (r,) + (b if b is not None else (None, 0, 0))
                 acc[k] = acc.get(k, 0.0) + w
+                if not unc[r ^ 1]:
+                    accc[k] = accc.get(k, 0.0) + w
                 if unc[r] and unc[r ^ 2]:
                     both[r] = both.get(r, 0.0) + w
-        return [(k[0], w, k[1], k[2], k[3]) for k, w in acc.items()], both
+        return [(k[0], w, k[1], k[2], k[3], accc.get(k, 0.0)) for k, w in acc.items()], both
 
     def _plans(self):
         """(W (K, plans) sparse, entries): the sites' weights on carrier plans, and the plans'
-        entries as arrays (plan, role, register index, weight) with the register [(role,
+        entries as arrays (plan, role, register index, weight, weight with the role's partner of
+        the other kind (role ^ 1) covered) with the register [(role,
         person, mode, value)]; the uncovered roles (plan, role, weight), and the roles
         uncovered together with their partner (role ^ 2) likewise.  A plan is a configuration, or with unlabeled people with calls a
         configuration in the context of an interval (which of them the segments fix)."""
@@ -553,7 +559,7 @@ class _Reader:
                 x = reg[t] = len(regs)
                 regs.append(t)
             return x
-        ep, er, ex, ew = [], [], [], []
+        ep, er, ex, ew, ec = [], [], [], [], []
         unc_p, unc_r, unc_w = [], [], []
         both_p, both_r, both_w = [], [], []
         if self._cons is None:
@@ -573,6 +579,7 @@ class _Reader:
                 er.append(rr)
                 ex.append(ids[inv.ravel()] if u.size else np.zeros(0, np.int64))
                 ew.append(np.ones(kk.size))
+                ec.append((car[kk, rr ^ 1] >= 0).astype(float))
                 ku, ru = np.nonzero(car < 0)
                 unc_p.append(fast[ku])
                 unc_r.append(ru)
@@ -612,7 +619,7 @@ class _Reader:
                 both_p.append([p])
                 both_r.append([r])
                 both_w.append([om])
-            for r, om, pid, mode, val in plan:
+            for r, om, pid, mode, val, omc in plan:
                 if pid is None:
                     unc_p.append([p])
                     unc_r.append([r])
@@ -622,9 +629,11 @@ class _Reader:
                     er.append([r])
                     ex.append([rid((r, pid, mode, val))])
                     ew.append([om])
+                    ec.append([omc])
         cat = lambda L, dt: np.concatenate([np.asarray(x, dt) for x in L]) if L else \
             np.zeros(0, dt)                                                 # noqa: E731
-        ent = (cat(ep, np.int64), cat(er, np.int64), cat(ex, np.int64), cat(ew, float))
+        ent = (cat(ep, np.int64), cat(er, np.int64), cat(ex, np.int64), cat(ew, float),
+               cat(ec, float))
         unc = (cat(unc_p, np.int64), cat(unc_r, np.int64), cat(unc_w, float))
         both = (cat(both_p, np.int64), cat(both_r, np.int64), cat(both_w, float))
         return W, nplans, ent, unc, both, regs
@@ -633,34 +642,47 @@ class _Reader:
         ct = self.ct
         K = self.pos.size
         R = len(self.roles)
-        W, npl, (ep, er, ex, ew), (up, ur, uw), (bp, br, bw), regs = self._plans()
+        W, npl, (ep, er, ex, ew, ec), (up, ur, uw), (bp, br, bw), regs = self._plans()
         P = sps.csr_matrix((ew, (ep, ex)), shape=(npl, len(regs)))
         V = np.asarray((W @ P).todense()) if regs else np.zeros((K, 0))
+        Pc = sps.csr_matrix((ec, (ep, ex)), shape=(npl, len(regs)))
+        Vc = np.asarray((W @ Pc).todense()) if regs else np.zeros((K, 0))
         unc = np.asarray((W @ sps.csr_matrix((uw, (up, ur)), shape=(npl, R))).todense())
         both = np.asarray((W @ sps.csr_matrix((bw, (bp, br)), shape=(npl, R))).todense())
         unres = np.zeros((K, R))
         lp = ct.label_post or {}
-        col, cols = {}, []
+        col, cols, colc = {}, [], []
 
         def hap_col(r, pid, h):
             c = col.get((r, pid, h))
             if c is None:
                 c = col[(r, pid, h)] = len(cols)
                 cols.append(np.zeros(K))
+                colc.append(np.zeros(K))
             return c
+        # q and q_covered take the same split over caller indices: the side-coded label
+        # posterior is the same factor in every configuration of the window
         for g, (r, pid, mode, val) in enumerate(regs):
-            v = V[:, g]
+            v, vc = V[:, g], Vc[:, g]
             if mode == 0:
-                cols[hap_col(r, pid, val)] += v
+                c = hap_col(r, pid, val)
+                cols[c] += v
+                colc[c] += vc
             elif mode == 1:                         # side-coded: index 0 holds side val w.p. p0
                 p1 = np.asarray(lp.get(pid, np.full(K, 0.5)), float)
                 p0 = p1 if val == 0 else 1.0 - p1
-                cols[hap_col(r, pid, 0)] += v * p0
-                cols[hap_col(r, pid, 1)] += v * (1.0 - p0)
+                c0, c1 = hap_col(r, pid, 0), hap_col(r, pid, 1)
+                cols[c0] += v * p0
+                cols[c1] += v * (1.0 - p0)
+                colc[c0] += vc * p0
+                colc[c1] += vc * (1.0 - p0)
                 unres[:, r] += v * ((p0 > 0.0) & (p0 < 1.0))
             else:
-                cols[hap_col(r, pid, 0)] += 0.5 * v
-                cols[hap_col(r, pid, 1)] += 0.5 * v
+                c0, c1 = hap_col(r, pid, 0), hap_col(r, pid, 1)
+                cols[c0] += 0.5 * v
+                cols[c1] += 0.5 * v
+                colc[c0] += 0.5 * vc
+                colc[c1] += 0.5 * vc
                 unres[:, r] += v
         cl = sorted(col, key=lambda t: (self.rank.get(t[1], 1 << 30), t[1], t[2], t[0]))
         car, cidx = [], {}
@@ -669,6 +691,7 @@ class _Reader:
                 cidx[(pid, h)] = len(car)
                 car.append((pid, h))
         Q = np.stack([cols[col[t]] for t in cl], axis=1) if cl else np.zeros((K, 0))
+        Qc = np.stack([colc[col[t]] for t in cl], axis=1) if cl else np.zeros((K, 0))
         return CarrierMap(
             chrom=str(ct.chrom), pairs=list(self.pairs),
             role_pair=np.array([r[0] for r in self.roles], np.int64),
@@ -682,7 +705,7 @@ class _Reader:
             carrier_hap=np.array([c[1] for c in car], np.int8),
             col_role=np.array([t[0] for t in cl], np.int64),
             col_carrier=np.array([cidx[(t[1], t[2])] for t in cl], np.int64),
-            q=Q, uncovered=unc, unresolved=unres, uncovered_both=both,
+            q=Q, uncovered=unc, unresolved=unres, uncovered_both=both, q_covered=Qc,
             diagnostics=dict(configs=self.nk, plans=npl, chain=ct.chain, degree=ct.degree,
                              vectorized=bool(self.fast),
                              per_configuration=int(self.slow.sum()) if self.fast else
@@ -815,6 +838,14 @@ class CarrierMap(_Roles):
                     summed over the parents, which is known where the parental sides are not
                     (a sibling IBD1 with the proband covers exactly one of them).  None in maps
                     made before it was added
+    q_covered       (K, C) per site, P(the carrier haplotype is the designated carrier of the
+                    role's class AND the class of the role's partner of the other kind (role ^ 1:
+                    the same parent's untransmitted allele, for a transmitted role) has a
+                    carrier): the joint posterior, not q times the partner's coverage.  On a
+                    full-sibling IBD1 stretch with the parental side unresolved, the haplotype
+                    the proband shares with the sibling has q 1/2 but q_covered 0 (its parent's
+                    other allele is carried by nobody), the unshared one q 1/2 and q_covered
+                    1/2 per side.  None in maps made before it was added
     Per site and role, the role's columns of `q` plus `uncovered` sum to 1."""
     chrom: str
     pairs: list
@@ -834,6 +865,7 @@ class CarrierMap(_Roles):
     uncovered: np.ndarray
     unresolved: np.ndarray
     uncovered_both: np.ndarray = None
+    q_covered: np.ndarray = None
     diagnostics: dict = field(default_factory=dict)
     _by: dict = field(default=None, repr=False)
 
@@ -927,15 +959,18 @@ class CarrierMap(_Roles):
                        q=self.q[:, cols], uncovered=self.uncovered[:, keep],
                        unresolved=self.unresolved[:, keep],
                        uncovered_both=None if self.uncovered_both is None else
-                       self.uncovered_both[:, keep], _by=None)
+                       self.uncovered_both[:, keep],
+                       q_covered=None if self.q_covered is None else self.q_covered[:, cols],
+                       _by=None)
 
     def compact(self, tol=1e-12):
         """The same map on fewer sites: an interior site of an interval is dropped when every
-        value there (`q`, `uncovered`, `unresolved`, `uncovered_both`) is within `tol` of the linear interpolation
+        value there (`q`, `uncovered`, `unresolved`, `uncovered_both`, `q_covered`) is within `tol` of the linear interpolation
         between the kept sites around it, so `interp` gives the same values up to `tol` (an
         interval's first and last sites are kept).  With exact segments most knots go."""
         V = np.concatenate([self.q, self.uncovered, self.unresolved] +
-                           ([] if self.uncovered_both is None else [self.uncovered_both]), axis=1)
+                           ([] if self.uncovered_both is None else [self.uncovered_both]) +
+                           ([] if self.q_covered is None else [self.q_covered]), axis=1)
         p = self.pos
         first = np.r_[True, self.interval[1:] != self.interval[:-1]]
         s0 = np.flatnonzero(first)
@@ -962,6 +997,7 @@ class CarrierMap(_Roles):
                        uncovered=self.uncovered[keep], unresolved=self.unresolved[keep],
                        uncovered_both=None if self.uncovered_both is None else
                        self.uncovered_both[keep],
+                       q_covered=None if self.q_covered is None else self.q_covered[keep],
                        diagnostics=dict(self.diagnostics, sites_dropped=int((~keep).sum())),
                        _by=None)
 

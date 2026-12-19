@@ -494,14 +494,10 @@ def _orthonormalize_hutch_pcs(U, n, max_s):
         return None
     if U.shape[1] > max_s:
         U = U[:, :max_s]
-    Q, R = np.linalg.qr(U, mode='reduced')
-    diag = np.abs(np.diag(R))
-    if diag.size == 0 or diag.max() == 0:
-        return None
-    keep = diag > 1e-12 * diag.max()
+    Q, _, keep = linalg.orthonormal_basis(U, 1e-12)
     if not keep.any():
         return None
-    return np.ascontiguousarray(Q[:, keep], dtype=np.float64)
+    return np.ascontiguousarray(Q, dtype=np.float64)
 
 
 def _auto_deflate_pcs(grms, s, seed=0, n_power=2):
@@ -794,12 +790,12 @@ class Model(object):
             if has_u:
                 GU_w *= self.mask[None, :, None]
                 U_w = U_base * self.mask[:, None]
-                Qm, Rm = np.linalg.qr(U_w, mode='reduced')
-                diag_r = np.abs(np.diag(Rm))
-                keep = diag_r > 1e-10 * max(float(diag_r.max()) if diag_r.size else 0.0, 1e-300)
+                # Q of the independent columns only: Q[:, keep] of a rank-deficient
+                # factorization need not span col(U_w), and then GU_w[:, keep] R^-1 is not G Q.
+                Qm, Rm, keep = linalg.orthonormal_basis(U_w, 1e-10)
                 if keep.any():
-                    Qm = np.ascontiguousarray(Qm[:, keep], dtype=np.float64)
-                    Rinv = np.linalg.inv(Rm[np.ix_(keep, keep)])
+                    Qm = np.ascontiguousarray(Qm, dtype=np.float64)
+                    Rinv = np.linalg.inv(Rm)
                     GU_m = np.empty((K, n, Qm.shape[1]), dtype=np.float64)
                     for i in range(K):
                         GU_m[i] = GU_w[i][:, keep] @ Rinv

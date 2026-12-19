@@ -169,6 +169,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ._linalg import independent_columns, orthonormal_basis
 from .gwas import _LUT, _Source, _labels
 from .results import Result
 
@@ -870,6 +871,10 @@ def reml_sibship(y, C, starts):
     from scipy.optimize import minimize_scalar
     y = np.asarray(y, dtype=np.float64)
     C = np.asarray(C, dtype=np.float64)
+    # Drop exactly dependent columns once, on the raw design: the whitening is an invertible
+    # row transform, so it keeps the same columns independent at every h, and the REML
+    # log-determinant then refers to one fixed column set.
+    C = C[:, independent_columns(C)]
     sizes = np.diff(starts).astype(np.float64)
     N = y.size
 
@@ -881,13 +886,11 @@ def reml_sibship(y, C, starts):
         yt = _whiten(y, lr, starts, sc)
         Q, R = np.linalg.qr(Ct)
         d = np.abs(np.diag(R))
-        keep = d > 1e-10 * max(d.max(initial=0.0), 1.0)
-        p = int(keep.sum())
-        Q = Q[:, keep]
+        p = C.shape[1]
         r = yt - Q @ (Q.T @ yt)
         rss = float(r @ r)
         ldw = float(np.sum((sizes - 1) * math.log(1.0 - h) + np.log(1.0 - h + sizes * h)))
-        ll = -0.5 * ((N - p) * math.log(rss / (N - p)) + ldw + 2 * np.sum(np.log(d[keep])))
+        ll = -0.5 * ((N - p) * math.log(rss / (N - p)) + ldw + 2 * np.sum(np.log(d)))
         return -ll, rss / (N - p)
 
     if np.all(sizes <= 1):
@@ -1238,12 +1241,10 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
                if vc['sigma2_s'] > 0 else None)
     sc = math.sqrt(vc['sigma2_e'])
     Ct = _whiten(C, lam_row, starts, sc)
-    Q, R = np.linalg.qr(Ct)
-    d = np.abs(np.diag(R))
-    keep = d > max(Ct.shape) * np.finfo(float).eps * max(d.max(initial=0.0), 1e-300)
+    Q, _, keep = orthonormal_basis(Ct, 1e-10)
     if (~keep).any():
         say('dropped %d covariate(s) linearly dependent on the others' % int((~keep).sum()))
-    Q = np.ascontiguousarray(Q[:, keep])
+    Q = np.ascontiguousarray(Q)
     iota = Ct[:, 0].copy()                  # whitened intercept (the groups' own intercepts)
     yt = _whiten(y[rows], lam_row, starts, sc)
     yt -= Q @ (Q.T @ yt)

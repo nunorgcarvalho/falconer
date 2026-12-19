@@ -33,6 +33,7 @@ import time
 import numpy as np
 from scipy.linalg import eigh_tridiagonal, solve_banded
 
+from . import linalg
 from .reml import dogleg, he_equations
 
 
@@ -84,12 +85,10 @@ def _orthonormalize_pcs(U, n):
         raise ValueError('pcs must have %d rows, got %s' % (n, U.shape))
     if U.shape[1] == 0:
         return np.zeros((n, 0), dtype=np.float64)
-    Q, R = np.linalg.qr(U, mode='reduced')
-    diag = np.abs(np.diag(R))
-    if diag.size == 0 or diag.max() == 0:
+    Q, _, keep = linalg.orthonormal_basis(U, 1e-12)
+    if not keep.any():
         return np.zeros((n, 0), dtype=np.float64)
-    keep = diag > 1e-12 * diag.max()
-    return np.ascontiguousarray(Q[:, keep], dtype=np.float64)
+    return np.ascontiguousarray(Q, dtype=np.float64)
 
 
 class DeflatedKrylov(object):

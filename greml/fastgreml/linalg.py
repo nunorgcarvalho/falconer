@@ -214,3 +214,30 @@ def syevd(A):
     w, V = eigh(A, lower=True, overwrite_a=True, driver='evd' if n < 32000 else 'evr', check_finite=False)
     A[...] = V
     return w
+
+
+def independent_columns(A, rtol=1e-10):
+    """Boolean mask of the columns of A that are linearly independent of the kept columns
+    before them (|R_jj| > rtol * ||a_j|| in the unpivoted QR).  Re-factor A[:, mask]: the
+    Q columns of a rank-deficient factorization at kept positions need not span col(A).
+    Same as falconer._linalg.independent_columns (fastgreml is a standalone package)."""
+    A = np.asarray(A, dtype=np.float64)
+    if A.ndim != 2 or A.shape[1] == 0:
+        return np.zeros(A.shape[1] if A.ndim == 2 else 0, dtype=bool)
+    k = min(A.shape)
+    R = np.linalg.qr(A, mode='r')
+    d = np.zeros(A.shape[1])
+    d[:k] = np.abs(np.diag(R))[:k]
+    norms = np.linalg.norm(A, axis=0)
+    return (norms > 0) & (d > rtol * norms)
+
+
+def orthonormal_basis(A, rtol=1e-10):
+    """(Q, R, keep): orthonormal basis of col(A) from its independent columns, with
+    A[:, keep] = Q R."""
+    A = np.asarray(A, dtype=np.float64)
+    keep = independent_columns(A, rtol)
+    if not keep.any():
+        return np.zeros((A.shape[0], 0)), np.zeros((0, 0)), keep
+    Q, R = np.linalg.qr(A[:, keep])
+    return Q, R, keep

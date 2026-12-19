@@ -115,6 +115,7 @@ import numpy as np
 
 from ._he_core import (contiguous_blocks, jackknife_cov, jackknife_se as _jk_se,
                        make_logger, prep_covariates)
+from ._linalg import orthonormal_basis
 from ._tools import import_tool
 from .geno import geno_n_rows as _n_rows
 from .greml import _as_grmset
@@ -542,18 +543,15 @@ def _setup(Y, X, n_all, traits, add_intercept, covariate_names, sample, individu
 
 def _build_bases(m, X):
     """Orthonormal covariate bases U (n, C) and column counts [c_g] for group masks m (n, G)."""
-    from scipy.linalg import qr
     n, G = m.shape
     bases, cols = [], []
     for g in range(G):
         rows = np.flatnonzero(m[:, g] > 0)
         Ug = np.zeros((n, 0))
         if X.shape[1] and len(rows):
-            Qg, Rg = qr(X[rows], mode='economic')
-            dg = np.abs(np.diag(Rg))
-            keepc = dg > 1e-10 * (dg.max() if len(dg) else 1.0)
-            Ug = np.zeros((n, int(keepc.sum())))
-            Ug[rows] = Qg[:, keepc]
+            Qg, _, _ = orthonormal_basis(X[rows], 1e-10)
+            Ug = np.zeros((n, Qg.shape[1]))
+            Ug[rows] = Qg
         bases.append(Ug)
         cols.append(Ug.shape[1])
     U = np.hstack(bases) if bases else np.zeros((n, 0))

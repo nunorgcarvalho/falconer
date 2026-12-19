@@ -1476,6 +1476,277 @@ int ped_canonical_flip(
     return 0;
 }
 
+/* ---- component-factored mirror multiplicity ------------------------------------------------ */
+
+static int component_multiplicity(
+    int32_t nc, int32_t S, int32_t cp_len, int32_t kr,
+    const int32_t *mother, const int32_t *father,
+    const int32_t *node_of_row, const int32_t *comp_people,
+    const int32_t *loc_cgrp, int32_t max_exact_groups,
+    uint64_t *out_m, int32_t *out_overflow
+) {
+    if (kr <= 0 || cp_len <= 0) {
+        *out_m = 1;
+        return 0;
+    }
+    if (kr == 1) {
+        *out_m = 2;
+        return 0;
+    }
+    if (kr > max_exact_groups || kr > 20) {
+        if (kr >= 64) {
+            *out_overflow = 1;
+            *out_m = 0;
+        } else {
+            *out_m = (uint64_t)1 << kr;
+        }
+        return 0;
+    }
+
+    uint32_t n_states = (uint32_t)1 << kr;
+    int32_t M = cp_len * S;
+    uint32_t ht_cap = n_states << 1;
+    uint32_t ht_mask = ht_cap - 1;
+
+    int32_t stack_rmap[256], stack_stamp[256], stack_sc[64], stack_cur[512];
+    uint64_t stack_hth[64];
+    int32_t stack_hti[64];
+
+    int32_t *rmap = (nc <= 256) ? stack_rmap : (int32_t *)malloc((size_t)nc * sizeof(int32_t));
+    int32_t *stamp = (nc <= 256) ? stack_stamp : (int32_t *)malloc((size_t)nc * sizeof(int32_t));
+    int32_t *sc = (S <= 64) ? stack_sc : (int32_t *)malloc((size_t)S * sizeof(int32_t));
+    int32_t *cur_rgs = (M <= 512) ? stack_cur : (int32_t *)malloc((size_t)M * sizeof(int32_t));
+    uint64_t *ht_hash = (ht_cap <= 64) ? stack_hth : (uint64_t *)malloc((size_t)ht_cap * sizeof(uint64_t));
+    int32_t *ht_idx = (ht_cap <= 64) ? stack_hti : (int32_t *)malloc((size_t)ht_cap * sizeof(int32_t));
+
+    uint32_t uniq_cap = (n_states < 64) ? n_states : 64;
+    int32_t *uniq_rgs = (int32_t *)malloc((size_t)uniq_cap * (size_t)M * sizeof(int32_t));
+
+    if (!rmap || !stamp || !sc || !cur_rgs || !ht_hash || !ht_idx || !uniq_rgs) {
+        if (nc > 256) { free(rmap); free(stamp); }
+        if (S > 64) free(sc);
+        if (M > 512) free(cur_rgs);
+        if (ht_cap > 64) { free(ht_hash); free(ht_idx); }
+        free(uniq_rgs);
+        return -2;
+    }
+
+    memset(stamp, 0, (size_t)nc * sizeof(int32_t));
+    for (uint32_t i = 0; i < ht_cap; i++) ht_idx[i] = -1;
+    uint32_t n_uniq = 0;
+
+    for (uint32_t mask = 0; mask < n_states; mask++) {
+        int32_t cur_stamp = (int32_t)(mask + 1);
+        int32_t next_id = 0;
+        int32_t pos = 0;
+        uint64_t h = 14695981039346656037ULL;
+        for (int32_t pi = 0; pi < cp_len; pi++) {
+            int32_t c0 = node_of_row[comp_people[pi]];
+            sc[0] = c0;
+            int32_t r0;
+            if (stamp[c0] == cur_stamp) {
+                r0 = rmap[c0];
+            } else {
+                stamp[c0] = cur_stamp;
+                r0 = next_id++;
+                rmap[c0] = r0;
+            }
+            cur_rgs[pos++] = r0;
+            h = (h ^ (uint64_t)(uint32_t)r0) * 1099511628211ULL;
+            for (int32_t k = 1; k < S; k++) {
+                int32_t u = sc[(k - 1) >> 1];
+                int32_t side = (k - 1) & 1;
+                int32_t lg = loc_cgrp[u];
+                int32_t fl = (lg >= 0) ? (int32_t)((mask >> lg) & 1U) : 0;
+                int32_t c = ((side ^ fl) == 0) ? mother[u] : father[u];
+                sc[k] = c;
+                int32_t r;
+                if (stamp[c] == cur_stamp) {
+                    r = rmap[c];
+                } else {
+                    stamp[c] = cur_stamp;
+                    r = next_id++;
+                    rmap[c] = r;
+                }
+                cur_rgs[pos++] = r;
+                h = (h ^ (uint64_t)(uint32_t)r) * 1099511628211ULL;
+            }
+        }
+        uint64_t hh = h ^ (h >> 33);
+        hh *= 0xff51afd7ed558ccdULL;
+        hh ^= hh >> 33;
+
+        uint32_t slot = (uint32_t)hh & ht_mask;
+        int found = 0;
+        while (ht_idx[slot] >= 0) {
+            int32_t idx = ht_idx[slot];
+            if (ht_hash[slot] == h &&
+                memcmp(cur_rgs, uniq_rgs + (size_t)idx * (size_t)M,
+                       (size_t)M * sizeof(int32_t)) == 0) {
+                found = 1;
+                break;
+            }
+            slot = (slot + 1) & ht_mask;
+        }
+        if (!found) {
+            if (n_uniq >= uniq_cap) {
+                uint32_t new_cap = uniq_cap << 1;
+                if (new_cap > n_states) new_cap = n_states;
+                int32_t *nb = (int32_t *)realloc(
+                    uniq_rgs, (size_t)new_cap * (size_t)M * sizeof(int32_t));
+                if (!nb) {
+                    if (nc > 256) { free(rmap); free(stamp); }
+                    if (S > 64) free(sc);
+                    if (M > 512) free(cur_rgs);
+                    if (ht_cap > 64) { free(ht_hash); free(ht_idx); }
+                    free(uniq_rgs);
+                    return -2;
+                }
+                uniq_rgs = nb;
+                uniq_cap = new_cap;
+            }
+            memcpy(uniq_rgs + (size_t)n_uniq * (size_t)M, cur_rgs,
+                   (size_t)M * sizeof(int32_t));
+            ht_hash[slot] = h;
+            ht_idx[slot] = (int32_t)n_uniq;
+            n_uniq++;
+        }
+    }
+
+    if (nc > 256) { free(rmap); free(stamp); }
+    if (S > 64) free(sc);
+    if (M > 512) free(cur_rgs);
+    if (ht_cap > 64) { free(ht_hash); free(ht_idx); }
+    free(uniq_rgs);
+
+    *out_m = (uint64_t)n_uniq;
+    return 0;
+}
+
+/*
+ * Component-factored number of distinct mirror images of a partition, given precomputed
+ * `child_grp[nc]` (-1 or 0..ng-1) from `ped_mirror_groups`.  Matches Python
+ * `Partition.multiplicity()` bit-for-bit (exact per component up to `max_exact_groups`,
+ * 2^kr beyond).  Sets `*out_overflow = 1` if the product exceeds UINT64_MAX.
+ * Returns 0 OK, -2 OOM.
+ */
+int ped_multiplicity(
+    int32_t n, int32_t S, int32_t nc,
+    const int32_t *mother, const int32_t *father, const int32_t *node_of_row,
+    const int32_t *child_grp, int32_t ng, int32_t max_exact_groups,
+    uint64_t *out_mult, int32_t *out_overflow
+) {
+    *out_overflow = 0;
+    if (ng <= 0 || nc <= 0 || n <= 0) {
+        *out_mult = 1;
+        return 0;
+    }
+    if (ng == 1) {
+        *out_mult = 2;
+        return 0;
+    }
+
+    int32_t stack_uf[256], stack_cg[256], stack_cp[256], stack_lcg[256];
+    int32_t stack_gc[64], stack_gl[64], stack_ppl[64];
+
+    int32_t *uf = (nc <= 256) ? stack_uf : (int32_t *)malloc((size_t)nc * sizeof(int32_t));
+    int32_t *comp_cnt_g = (nc <= 256) ? stack_cg : (int32_t *)malloc((size_t)nc * sizeof(int32_t));
+    int32_t *comp_cnt_p = (nc <= 256) ? stack_cp : (int32_t *)malloc((size_t)nc * sizeof(int32_t));
+    int32_t *loc_cgrp = (nc <= 256) ? stack_lcg : (int32_t *)malloc((size_t)nc * sizeof(int32_t));
+    int32_t *grp_comp = (ng <= 64) ? stack_gc : (int32_t *)malloc((size_t)ng * sizeof(int32_t));
+    int32_t *grp_loc = (ng <= 64) ? stack_gl : (int32_t *)malloc((size_t)ng * sizeof(int32_t));
+    int32_t *comp_people = (n <= 64) ? stack_ppl : (int32_t *)malloc((size_t)n * sizeof(int32_t));
+
+    if (!uf || !comp_cnt_g || !comp_cnt_p || !loc_cgrp || !grp_comp || !grp_loc || !comp_people) {
+        if (nc > 256) { free(uf); free(comp_cnt_g); free(comp_cnt_p); free(loc_cgrp); }
+        if (ng > 64) { free(grp_comp); free(grp_loc); }
+        if (n > 64) free(comp_people);
+        return -2;
+    }
+
+    for (int32_t c = 0; c < nc; c++) {
+        uf[c] = c;
+        comp_cnt_g[c] = 0;
+        comp_cnt_p[c] = 0;
+    }
+    for (int32_t c = 0; c < nc; c++) {
+        int32_t m = mother[c];
+        if (m >= 0) {
+            int32_t rc = uf_find(uf, c), rm = uf_find(uf, m);
+            if (rc != rm) { if (rc < rm) uf[rm] = rc; else uf[rc] = rm; }
+        }
+        int32_t f = father[c];
+        if (f >= 0) {
+            int32_t rc = uf_find(uf, c), rf = uf_find(uf, f);
+            if (rc != rf) { if (rc < rf) uf[rf] = rc; else uf[rc] = rf; }
+        }
+    }
+    for (int32_t c = 0; c < nc; c++) uf[c] = uf_find(uf, c);
+
+    for (int32_t g = 0; g < ng; g++) grp_comp[g] = -1;
+    for (int32_t c = 0; c < nc; c++) {
+        int32_t g = child_grp[c];
+        if (g >= 0 && grp_comp[g] < 0) {
+            grp_comp[g] = uf[c];
+            comp_cnt_g[uf[c]]++;
+        }
+    }
+    for (int32_t p = 0; p < n; p++) {
+        comp_cnt_p[uf[node_of_row[p]]]++;
+    }
+
+    uint64_t mult = 1;
+    int32_t ov = 0;
+    int rc = 0;
+    for (int32_t comp = 0; comp < nc && rc == 0 && !ov; comp++) {
+        int32_t kr = comp_cnt_g[comp];
+        int32_t cp_len = comp_cnt_p[comp];
+        if (kr == 0 || cp_len == 0) continue;
+
+        uint64_t m_r = 1;
+        if (kr == 1) {
+            m_r = 2;
+        } else if (kr > max_exact_groups || kr > 20) {
+            if (kr >= 64) {
+                ov = 1;
+                break;
+            }
+            m_r = (uint64_t)1 << kr;
+        } else {
+            int32_t k = 0;
+            for (int32_t g = 0; g < ng; g++) {
+                grp_loc[g] = (grp_comp[g] == comp) ? (k++) : -1;
+            }
+            for (int32_t c = 0; c < nc; c++) {
+                int32_t g = child_grp[c];
+                loc_cgrp[c] = (g >= 0) ? grp_loc[g] : -1;
+            }
+            int32_t pi = 0;
+            for (int32_t p = 0; p < n; p++) {
+                if (uf[node_of_row[p]] == comp) comp_people[pi++] = p;
+            }
+            rc = component_multiplicity(nc, S, cp_len, kr, mother, father,
+                                        node_of_row, comp_people, loc_cgrp,
+                                        max_exact_groups, &m_r, &ov);
+            if (rc != 0 || ov) break;
+        }
+        if (m_r > UINT64_MAX / mult) {
+            ov = 1;
+            break;
+        }
+        mult *= m_r;
+    }
+
+    if (nc > 256) { free(uf); free(comp_cnt_g); free(comp_cnt_p); free(loc_cgrp); }
+    if (ng > 64) { free(grp_comp); free(grp_loc); }
+    if (n > 64) free(comp_people);
+
+    if (rc != 0) return rc;
+    *out_mult = mult;
+    *out_overflow = ov;
+    return 0;
+}
+
 /*
  * Return classes c in 0..nc-1 of q_cls that contain slots from >= 2 distinct classes of q0_cls.
  * Writes sorted class indices into out_merged[0..m-1] and returns m (or -2 on OOM).

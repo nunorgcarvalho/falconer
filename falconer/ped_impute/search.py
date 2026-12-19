@@ -286,7 +286,15 @@ def _mirror_and_canon(P):
     return P.canonical_key(masks), masks, group
 
 
-def _log_stabilizer(M, P, n_groups, ckey=None):
+def _mirror_and_canon_mult(P):
+    """(canonical_key, masks, group, mult) of P in one pass (`mult` may be None on overflow)."""
+    if Sl._slots_lib() is not None:
+        return P._mirror_and_canon_c(want_mult=True)
+    masks, group = _mirror_info(P)
+    return P.canonical_key(masks), masks, group, None
+
+
+def _log_stabilizer(M, P, n_groups, ckey=None, mult=None):
     """$\\log(2^k / m)$ for partition P with k = `n_groups` mirror groups and m distinct mirror
     images (`Partition.multiplicity`): the age term sums over all $2^k$ flips of the groups,
     which counts each distinct image $2^k / m$ times when flips coincide (double first
@@ -300,7 +308,8 @@ def _log_stabilizer(M, P, n_groups, ckey=None):
         v = cache.get(ckey)
         if v is not None:
             return v
-    v = max(n_groups * math.log(2.0) - math.log(P.multiplicity()), 0.0)
+    m = P.multiplicity() if mult is None else mult
+    v = max(n_groups * math.log(2.0) - math.log(m), 0.0)
     if ckey is not None:
         cache[ckey] = v
     return v
@@ -844,12 +853,12 @@ class _Search:
         ty = _Typer(q)
         rel = ty.all_pairs(q.node_of_row)
         E = sum(M.delta(k, M.mapped(c)) for k, c in rel.items())
-        ckey, masks, group = _mirror_and_canon(P)
+        ckey, masks, group, mult = _mirror_and_canon_mult(P)
         ages = {comp: M.age_component(q, comp, group)
                 for comp in _components(rel, range(M.n))}
         st = _State(P=P, depth=depth, rel=rel, E=E, G=G, ages=ages, n_groups=len(masks),
                     decided=decided, key=ckey, masks=masks, n_gen=n_gen,
-                    log_stab=_log_stabilizer(M, P, len(masks), ckey))
+                    log_stab=_log_stabilizer(M, P, len(masks), ckey, mult))
         if M.ev is not None:
             st.X = sum(M.extra(k, c) for k, c in rel.items())
         st.score = st.E + st.G + st.A + st.X
@@ -1046,15 +1055,19 @@ class _Search:
         if key_t not in done:
             return None
         if mirror is None:
-            mi = _mirror_and_canon(P2)
+            mi = _mirror_and_canon_mult(P2)
             if ek is not None:
                 self.ccache[ek] = mi
-            ckey, masks, group = mi
+            ckey, masks, group, mult = mi
             if (seen is not None and ckey in seen) or (later is not None and ckey in later):
                 self.n_dup += 1
                 return None
         else:
-            ckey, masks, group = mirror
+            if len(mirror) == 4:
+                ckey, masks, group, mult = mirror
+            else:
+                ckey, masks, group = mirror
+                mult = None
         new_comps = _components(rel, aff_people)
         ages = {c: v for c, v in st.ages.items()
                 if not any(c & nc for nc in new_comps)}
@@ -1063,7 +1076,7 @@ class _Search:
         nst = _State(P=P2, depth=t + 1, rel=rel, E=E, G=st.G + prior, ages=ages,
                      n_groups=len(masks), decided=st.decided + (('x', code),),
                      key=ckey, masks=masks, n_gen=st.n_gen + 1, X=X,
-                     log_stab=_log_stabilizer(M, P2, len(masks), ckey))
+                     log_stab=_log_stabilizer(M, P2, len(masks), ckey, mult))
         nst.score = nst.E + nst.G + nst.A + nst.X
         return self.finish(nst)
 

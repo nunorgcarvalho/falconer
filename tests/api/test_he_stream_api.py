@@ -139,14 +139,51 @@ def test_inputs_agree_and_jackknife_modes():
     assert r1.se_method == 'jackknife' and r1.n_sites == [int(pca.Standardized(ga).m_poly)]
     assert np.all(np.isfinite(r1.var_se)) and np.all(r1.var_se > 0)
     close(r1.pve.sum(), 1.0, 1e-12, 'shares sum to one')
-    # the jackknife estimates are the fits without each block of sites
-    G = np.where(np.isnan(Ga), -9.0, Ga)
-    edges = np.linspace(0, G.shape[1], 10).round().astype(int)
-    for b in (0, 5):
-        sub = np.delete(G, np.s_[edges[b]:edges[b + 1]], axis=1)
-        rb = he.fit_streaming(sub, y, C, n_probes=16, seed=3, n_blocks=1, se=None)
-        # the probe draws coincide, so only the frequencies (same individuals) could differ
-        close(r1.jackknife[b], rb.var, 1e-9, 'delete-one-block estimate %d' % b)
+
+
+def test_jackknife_deletes_sites_from_the_test_matrices_only():
+    """A deleted block of sites leaves the test matrices A_k (and r' A_k r) but not the model's
+    K_k: y still carries the genetic variance of every site.  Each delete-one-block estimate
+    solves the equations with A_k^(-b) built from the other blocks and the full K_k, with the
+    fit's own probes; and the delete-one-block estimates average to the full estimate (the old
+    both-sided deletion shrank V_g by (J - 1) / J)."""
+    rng = np.random.default_rng(11)
+    n, m, nb, B = 120, 240, 4, 12
+    G = rng.binomial(2, rng.uniform(0.1, 0.5, m), (n, m)).astype(np.float64)
+    edges = np.linspace(0, m, nb + 1).round().astype(int)
+    ops = [[pca.Standardized(G[:, edges[b]:edges[b + 1]]) for b in range(nb)]]
+    Zb = [o.block(0, o.m) for o in ops[0]]
+    cb = np.array([float(o.polymorphic.sum()) for o in ops[0]])
+    Kfull = sum(z @ z.T for z in Zb) / cb.sum()
+    comps = [dict(terms=[(0, 0, 1.0)])]
+    y = rng.standard_normal(n)
+    X = np.column_stack([np.ones(n), rng.standard_normal(n)])
+    Q, _ = np.linalg.qr(X)
+    P = np.eye(n) - Q @ Q.T
+    r = P @ y
+    Zp = np.random.default_rng(5).integers(0, 2, size=(n, B)).astype(np.float64) * 2.0 - 1.0
+    W = Zp - Q @ (Q.T @ Zp)
+    for diagonal in (False, True):
+        o = _streaming_fit(ops, comps, Q, y, diagonal=diagonal, n_probes=B, seed=5, jackknife=True)
+        for b in range(nb):
+            Kd = sum(z @ z.T for i, z in enumerate(Zb) if i != b) / (cb.sum() - cb[b])
+            A = Kd if diagonal else Kd - np.diag(np.diag(Kd))
+            # tr(P A P K) as in the fit: the probe estimate w' K^(-b) P K w / B, less the
+            # diagonal part tr(D^(-b) P K P) exactly
+            tkk = float(np.sum((Kd @ W) * (P @ Kfull @ W))) / B
+            if not diagonal:
+                tkk -= float(np.diag(Kd) @ np.diag(P @ Kfull @ P))
+            Mb = np.array([[tkk, np.trace(P @ A @ P)],
+                           [np.trace(P @ Kfull), n - Q.shape[1]]])
+            qb = np.array([r @ A @ r, r @ r])
+            close(o['jk'][b], np.linalg.solve(Mb, qb), 1e-9, 'delete-one-block estimate %d' % b)
+    # the delete-one-block estimates are centered on the full estimate
+    Gm = rng.binomial(2, 0.3, (1500, 2000)).astype(np.float64)
+    Zs = (Gm - Gm.mean(0)) / Gm.std(0)
+    ys = Zs @ (rng.standard_normal(2000) * math.sqrt(0.5 / 2000)) + rng.standard_normal(1500) * math.sqrt(0.5)
+    res = he.fit_streaming(Gm, ys, None, n_blocks=20, n_probes=30, seed=0)
+    ratio = res.jackknife.mean(axis=0) / res.var
+    assert np.all(np.abs(ratio - 1.0) < 0.01), ratio
 
 
 def test_cross_term_component():

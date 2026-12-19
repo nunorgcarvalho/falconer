@@ -114,6 +114,22 @@ def test_one_trait_is_he_fit():
             close(many.var[t, t], ex.var, 1e-5, 'var of trait %d in the joint fit' % t, atol=1e-7)
 
 
+def test_streaming_jackknife_centered_on_the_full_estimate():
+    """Two traits from genotypes: the SNP-block delete-one-block values of every variance and
+    covariance average to the full estimate (deleting the block from the model side as well
+    shrank them by (B - 1) / B)."""
+    rng = np.random.default_rng(3)
+    n, m = 1500, 2000
+    G = rng.binomial(2, 0.3, (n, m)).astype(np.float64)
+    Z = (G - G.mean(0)) / G.std(0)
+    b1 = rng.standard_normal(m) * np.sqrt(0.5 / m)
+    b2 = 0.6 * b1 + rng.standard_normal(m) * np.sqrt(0.32 / m)
+    Y = np.column_stack([Z @ b1, Z @ b2]) + rng.standard_normal((n, 2)) * np.sqrt(0.5)
+    r = he.fit_cross_streaming(G, Y, None, n_blocks=20, n_probes=30, seed=0)
+    ratio = r.loo_var[..., 0].mean(axis=0) / r.var[..., 0]
+    assert np.all(np.abs(ratio - 1.0) < 0.02), ratio
+
+
 def test_one_trait_is_he_fit_streaming():
     """One trait from genotypes: he.fit_streaming's estimates and SNP-block jackknife, to
     rounding (same probes, same blocks)."""

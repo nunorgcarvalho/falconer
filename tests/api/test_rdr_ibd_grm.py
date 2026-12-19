@@ -235,7 +235,9 @@ def test_class_map_fill_and_low_rank():
     e = np.stack([tab[k] for k in ('e_UT', 'e_TU', 'e_UU')], 1)
     np.testing.assert_allclose(cm.sums(), _sums_of(G.fill_classes(D, e, 'calibrated', cal, uu='separate')))
     cp = G.class_map(tab, cal, cov, uu='pooled')
-    np.testing.assert_allclose(cp.sums(), _sums_of(G.fill_classes(D, e, 'calibrated', cal)))
+    np.testing.assert_allclose(cp.sums(), _sums_of(G.fill_classes(D, e, 'calibrated', cal, uu='pooled')))
+    # fill_classes defaults to the separate slope, as class_map
+    np.testing.assert_allclose(cm.sums(), _sums_of(G.fill_classes(D, e, 'calibrated', cal)))
     n = ps.n
     I, X = np.triu_indices(n, 1)
     e0 = np.stack([cov[I], cov[X], cov[I] * cov[X]], 1)
@@ -288,12 +290,26 @@ def test_fill_rules_on_fully_covered_pairs_change_nothing():
 
 
 def test_assemble_dense_equals_sparse_plus_low_rank():
+    import dataclasses
     ps, *_ = _toy(n=120, seed=3)
-    cal = G.calibrate_fill(ps, n_blocks=10)
+    cal0 = G.calibrate_fill(ps, n_blocks=10)
+    # D_UU's own slope well away from the pooled one, so 'separate' and 'pooled' differ
+    cal = dataclasses.replace(cal0, tau2_uu=0.5 * cal0.tau2)
     foc = G.select_focal(ps, 'expected', 0.5)
-    for rule in ('mean', 'calibrated'):
-        dn = G.assemble(ps, fill=rule, calibration=cal, focal=foc, output='dense')
-        sp = G.assemble(ps, fill=rule, calibration=cal, focal=foc, output='sparse')
+    for rule, uu in (('mean', 'separate'), ('calibrated', 'separate'), ('calibrated', 'pooled')):
+        dn = G.assemble(ps, fill=rule, calibration=cal, focal=foc, output='dense', uu=uu)
+        sp = G.assemble(ps, fill=rule, calibration=cal, focal=foc, output='sparse', uu=uu)
+        if rule == 'calibrated':
+            tab = ps.table()
+            D = np.stack([tab[k] for k in ('D_TT', 'D_UT', 'D_TU', 'D_UU')], 1)
+            e = np.stack([tab[k] for k in ('e_UT', 'e_TU', 'e_UU')], 1)
+            np.testing.assert_allclose(sp.filled, G.fill_classes(D, e, 'calibrated', cal, uu=uu))
+            if uu == 'separate':     # the default
+                df = G.assemble(ps, fill=rule, calibration=cal, focal=foc, output='sparse')
+                np.testing.assert_allclose(df.filled, sp.filled)
+                for nm in ('R_op', 'R_pp'):
+                    np.testing.assert_allclose(df.low_rank[nm][0] @ df.low_rank[nm][1].T,
+                                               sp.low_rank[nm][0] @ sp.low_rank[nm][1].T)
         s = 1 - dn.k0
         cen = {'R_oo': 2 * dn.k0 / s, 'R_op': 4 * dn.k0 / s, 'R_pp': 4 * dn.k0 / s}
         listed = np.zeros((ps.n, ps.n), bool)
@@ -310,6 +326,15 @@ def test_assemble_dense_equals_sparse_plus_low_rank():
                 assert np.allclose(Dm[un], low[un] - cen[name], atol=1e-12)
             else:   # w at a common exposure: the order of mu w differences
                 assert np.abs(Dm[un] - (low[un] - cen[name])).max() < 4 * cal.mu / s
+        if rule == 'calibrated':
+            # the zero-IBD value at the common exposure, D_UU with its own slope
+            c = ps.coverage()
+            Eb = 4.0 * (1.0 + 2 * c.mean() + c.mean() ** 2)
+            m0 = cal.mu * (1 - cal.w(Eb))
+            m0u = cal.mu * (1 - (cal.w_uu(Eb) if uu == 'separate' else cal.w(Eb)))
+            want = (m0 * (2 - c[:, None] - c[None, :]) + m0u * (1 - np.outer(c, c))) / s
+            U, V = sp.low_rank['R_pp']
+            np.testing.assert_allclose((U @ V.T)[off], want[off], rtol=1e-12, atol=1e-15)
 
 
 def test_combine_and_save_round_trip(tmp_path):

@@ -159,7 +159,8 @@ needs one member covered; D_UU's needs both.  `calibrate_fill` also estimates D_
 with the observed rate on its own, tau2_uu (the F_u-weighted mean of (r - mu)(y_UU - mu) over the
 pairs covered on both sides, F_u = 4 c1_i c1_x / t1 the held-out exposure), and its held-out mean
 mu_uu as a diagnostic.  With uu='separate' D_UU is filled with w_uu(E) = w(E) tau2_uu / tau2
-(the default of `class_map`; `fill_classes` and `assemble` keep the pooled slope by default).
+(the default of `class_map`, `fill_classes` and `assemble`; uu='pooled' gives the slope of
+D_UT + D_TU).
 In a population where the classes of two families are exchangeable, tau2_uu = tau2.
 
 **The class map of the calibrated fill** (`class_map`; [M52-design]'s ruling on the class
@@ -1678,7 +1679,14 @@ def class_map(table, calibration, coverage, *, uu='separate', n_cheb=12):
                  exposures of the pairs the table does not list (no IBD)
     uu           'separate' (default): D_UU filled with its own calibrated slope (tau2_uu, by
                  hiding on pairs covered on both sides); 'pooled': the slope of D_UT + D_TU
-    n_cheb       Chebyshev nodes of the low-rank fill of the pairs not listed"""
+    n_cheb       Chebyshev nodes of the low-rank fill of the pairs not listed
+
+    The class fit's map, with 5 cM hold-out blocks in `calibrate_fill` (the block length is not
+    a tuning knob: tau2 falls steadily with longer blocks, with no plateau).  It is off entry by
+    entry (its v_op is about -0.06 in validation, its v_p right there), and no better map has
+    been found; read v_o and v_op from `falconer.rdr_ibd.fit_contrast` and v_p from
+    `falconer.rdr_ibd.constrained_vp`, and validate a real-data v_p on a simulated cohort with
+    that data's coverage (`falconer.rdr_ibd.fit_classes`)."""
     if uu not in ('separate', 'pooled'):
         raise ValueError("uu must be 'separate' or 'pooled', got %r" % (uu,))
     if uu == 'separate' and not np.isfinite(getattr(calibration, 'tau2_uu', np.nan)):
@@ -1708,14 +1716,15 @@ def _fill_core(D, e, mu, tau2, sigma2, tau2_uu=np.nan, uu='pooled'):
     return out
 
 
-def fill_classes(D, e, rule='calibrated', calibration=None, mu=None, uu='pooled'):
+def fill_classes(D, e, rule='calibrated', calibration=None, mu=None, uu='separate'):
     """Filled class sums (P, 4) (D_TT, D_UT, D_TU, D_UU; shares of the genome) from observed
     classes D (P, 4) and observed exposures e (P, 3) of D_UT, D_TU, D_UU (module notes).
 
     rule  'calibrated' (needs `calibration`), 'mean', 'ratio', or 'none' (observed only)
     mu    the mean rate (default the calibration's)
-    uu    'pooled' (default): D_UU takes the slope of the other classes; 'separate': its own
-          calibrated slope (`FillCalibration.w_uu`), as `class_map` uses by default"""
+    uu    'separate' (default, as `class_map`): D_UU takes its own calibrated slope
+          (`FillCalibration.w_uu`; the pooled slope when the calibration has no tau2_uu);
+          'pooled': the slope of the other classes"""
     D = np.asarray(D, float)
     e = np.clip(np.asarray(e, float), 0.0, 1.0)
     out = D[:, :4].copy()
@@ -1792,10 +1801,13 @@ class AssembledR:
         return mats, lr
 
 
-def assemble(ps, *, fill='calibrated', calibration=None, focal=None, output='sparse', k0=None):
+def assemble(ps, *, fill='calibrated', calibration=None, focal=None, output='sparse', k0=None,
+             uu='separate'):
     """R_oo, R_op, R_pp from the pass (module notes): an `AssembledR`.
 
     fill        'calibrated' (default; `calibration` from `calibrate_fill`), 'mean', 'ratio'
+    uu          with the calibrated fill: 'separate' (default, as `class_map`) fills D_UU with
+                its own slope w_uu, 'pooled' with the slope of D_UT + D_TU (`fill_classes`)
     focal       (n,) bool: the analysis pairs are those with at least one focal member
                 (D-0190 (2)); K0 is their mean kinship.  None: every pair
     output      'sparse' or 'dense'
@@ -1807,7 +1819,9 @@ def assemble(ps, *, fill='calibrated', calibration=None, focal=None, output='spa
     mu = None
     if fill in ('mean', 'ratio') and calibration is None:
         mu = mean_rate(ps)
-    Fl = fill_classes(D, e, fill, calibration, mu=mu)
+    if uu not in ('pooled', 'separate'):
+        raise ValueError("uu must be 'pooled' or 'separate', got %r" % (uu,))
+    Fl = fill_classes(D, e, fill, calibration, mu=mu, uu=uu)
     if focal is None:
         foc = np.ones(n, bool) if ps.focal is None else ps.focal
     else:
@@ -1825,7 +1839,7 @@ def assemble(ps, *, fill='calibrated', calibration=None, focal=None, output='spa
         # every pair: zero observed IBD with exposures from the coverages, then the listed
         ii, xx = np.triu_indices(n, 1)
         e0 = np.stack([c[ii], c[xx], c[ii] * c[xx]], axis=1)
-        F0 = fill_classes(np.zeros((ii.size, 4)), e0, fill, calibration, mu=mu_v)
+        F0 = fill_classes(np.zeros((ii.size, 4)), e0, fill, calibration, mu=mu_v, uu=uu)
         mats = [np.zeros((n, n)) for _ in range(3)]
         for M, v in zip(mats, _r_from_classes(F0, k0)):
             M[ii, xx] = v
@@ -1848,20 +1862,23 @@ def assemble(ps, *, fill='calibrated', calibration=None, focal=None, output='spa
         mats.append((M + sps.identity(n, format='csr')).tocsr())
     # pairs without IBD: filled zero-IBD value, low rank in (1, c) at a fixed w
     if fill == 'none':
-        m0 = 0.0
+        m0 = m0u = 0.0
     elif fill == 'calibrated':
         Ebar = 4.0 * (1.0 + 2 * c.mean() + c.mean() ** 2)
         m0 = mu_v * (1.0 - float(calibration.w(Ebar)))
+        m0u = mu_v * (1.0 - float(calibration.w_uu(Ebar))) if uu == 'separate' else m0
     else:
-        m0 = mu_v if mu_v is not None else 0.0
+        m0 = m0u = mu_v if mu_v is not None else 0.0
     one = np.ones(n)
-    # missing UT + TU: 4 m0 (2 - c_i - c_x), missing UU: 4 m0 (1 - c_i c_x); so the zero-IBD
-    # value of R_op is m0 (2 - c_i - c_x) / s = U_i . V_x with U = m0/s [1, -c],
-    # V = [2 - c, 1]; of R_pp m0 (3 - c_i - c_x - c_i c_x) / s with V = [3 - c, 1 + c]
+    # missing UT + TU: 4 m0 (2 - c_i - c_x), missing UU: 4 m0u (1 - c_i c_x) (m0u = m0 unless
+    # D_UU has its own slope); so the zero-IBD value of R_op is m0 (2 - c_i - c_x) / s =
+    # U_i . V_x with U = m0/s [1, -c], V = [2 - c, 1]; of R_pp
+    # (m0 (2 - c_i - c_x) + m0u (1 - c_i c_x)) / s with U = [1, -c] / s,
+    # V = [m0 (2 - c) + m0u, m0 + m0u c] (with m0u = m0: m0/s [1, -c] and [3 - c, 1 + c])
     U = (m0 / s) * np.stack([one, -c], 1)
     low = {'R_oo': (np.zeros((n, 1)), np.zeros((n, 1))),
            'R_op': (U, np.stack([2 - c, one], 1)),
-           'R_pp': (U, np.stack([3 - c, 1 + c], 1))}
+           'R_pp': (np.stack([one, -c], 1) / s, np.stack([m0 * (2 - c) + m0u, m0 + m0u * c], 1))}
     return AssembledR(*mats, k0=k0, fill=fill, focal=foc, low_rank=low, filled=Fl, pairs=(i, x))
 
 

@@ -108,8 +108,13 @@ GLS residual whatever `combine` is: the OLS residual weighted by S_b^-1 is not c
 
 `constrained_vp` takes v_o and v_op from the contrast (estimator 2), which needs neither the fill
 nor the threshold term, and solves the class fit's three equations theta_hat = V_TO_THETA v for
-v_p alone (weighted least squares); the two spare equations check the map.  Its SE carries the
-plugged-in values' uncertainty and their covariance with the class fit (joint jackknife).
+v_p alone (least squares, OLS weights by default; GLS weights only from a covariance not
+estimated from the phenotype being fitted, `constrained_weights`, since own-phenotype weights
+correlate with the moments' errors and bias v_p); the two spare equations check the map.  Its SE carries the plugged-in values' uncertainty and their
+covariance with the class fit (joint jackknife).  It always reports the overidentification
+statistic on the class coefficients, Delta' Omega^-1 Delta ~ chi2(C - 1) with
+Delta = b - L theta(v_o, v_op, v_p_GLS): the direct test of the map, with Omega best taken from
+other phenotypes too (overid_cov=; the fitted phenotype's own Omega came out too large).
 
 Calibration (tests/api/_rdr_ibd_sim.py, unlinked loci, one deme, coverage about 0.5 from
 siblings, n about 1500, v = (0.4, 0.1, 0.15), 200 phenotypes over 10 structures): with the
@@ -223,6 +228,13 @@ Caveats
   v_op from the contrast (+0.005 (0.021) with kappa_ibs); its v_p was -0.071 (0.021) with GLS
   weights and -0.016 (0.023) with combine='ols'.  With an environment shared by a deme every
   class-fit version is far off (Population structure, below).
+  The class fit keeps the calibrated fill at its 5 cM hold-out blocks, and its v_op of about
+  -0.06 is a known bias of that fill: read v_op from `fit_contrast`, not from fit_classes.  The
+  block length is not a tuning knob (tau2 falls steadily with longer blocks, with no plateau,
+  and the D_UU own loading stays about 0.11 too low at every length).  A coverage-masked fill
+  (hiding the coverage of covered sides to learn the hidden parts) was tried and dropped:
+  coverage is not missing at random, and sides with genotyped relatives carry far more hidden
+  IBD than truly uncovered ones.
 * **Population structure: neither SE is calibrated.**  An environment shared by a deme (or a
   region) correlates the pair products of people in different families and blocks, which the
   pair sandwich does not model and a jackknife over family blocks does not see.  With an
@@ -243,7 +255,7 @@ import numpy as np
 from .results import Result
 
 __all__ = ['ClassFitResult', 'ContrastResult', 'CorrelationResult', 'ConstrainedResult', 'fit_classes',
-           'fit_contrast', 'constrained_vp', 'linkage_kappa',
+           'fit_contrast', 'constrained_vp', 'constrained_weights', 'linkage_kappa',
            'direct_population_correlation', 'theta_from_v', 'v_from_theta',
            'THETA_TO_V', 'V_TO_THETA', 'CLASS_COLUMNS', 'CONTRAST_COLUMNS', 'IDENTITY_CALIBRATION']
 
@@ -372,6 +384,9 @@ class ClassFitResult(Result):
                                 class block of M^-1 z with its delete-one-block SE
     threshold_lambda(_se)       the lambda used (fit_classes(lam=))
     v_cov_map                   se='sandwich' with a ClassMap: the map's own part of v_cov
+    map_loo                     (B, C, 3) the map's delete-one-block values (a ClassMap with
+                                map_se, or calibration_loo), else None
+    map_dlam                    (C, 3) dL / dlam of the threshold map (grm=), else None
     """
     columns: list
     extra: list
@@ -406,8 +421,10 @@ class ClassFitResult(Result):
     loo_theta: np.ndarray = field(default=None, repr=False)
     loo_v: np.ndarray = field(default=None, repr=False)
     fit: Result = field(default=None, repr=False)
+    map_loo: np.ndarray = field(default=None, repr=False)
+    map_dlam: np.ndarray = field(default=None, repr=False)
 
-    _dict_exclude = ('loo_theta', 'loo_v', 'fit')
+    _dict_exclude = ('loo_theta', 'loo_v', 'fit', 'map_loo', 'map_dlam')
 
     def _params(self):
         for c, nm in enumerate(self.columns):
@@ -439,6 +456,23 @@ def fit_classes(table, y, X=None, *, coverage=None, min_coverage=0.5, focal=None
     """Estimator 1 of design D-0190: free coefficients on the observed haplotype classes, mapped
     to (theta_TT, theta_x, theta_UU) and (v_o, v_op, v_p) through a calibration.  Returns a
     ClassFitResult (see the module docstring).
+
+    **What the class fit's map can and cannot do (and which numbers are of record).**  No map
+    that can be built from the data makes the hidden class parts orthogonal to the fitted
+    columns entry by entry.  The calibrated fill (`rdr_ibd_grm.class_map`) is off entry by
+    entry, and it shows in v_op: about -0.06 in the 20-cohort validation.  Its v_p, +0.030
+    (0.023) there, is right, but with a map that is off entry by entry the agreement can
+    depend on the cohort's coverage pattern (which relatives are genotyped).  Two alternatives
+    were tried and dropped: a coverage-masked fill (coverage is not missing at random) and a
+    mirror of the transmitted haplotype on uncovered stretches (the stretch-wise swap is not a
+    symmetry under linkage, and the cross term between a parent's two haplotypes must be
+    borrowed from covered stretches, where it is about 0.34 against 0.42 to 0.44 on uncovered
+    ones).  So: v_o and v_op of record come from `fit_contrast` with kappa_ibs and from sibling
+    regression; the class fit reports v_p, through `constrained_vp` (v_o and v_op fixed at the
+    contrast's) with OLS weights or weights not taken from the fitted phenotype.  Before a
+    class-fit v_p from real data (UK Biobank) is reported, run the same validation on a
+    simulated cohort with that data's coverage (who has which relatives genotyped, at its
+    relatedness density) and report the v_p error there with the estimate.
 
     table         the pair table (module docstring); the `columns` are the regressors
     y, X          phenotype (n,) and covariates (n, c) (an intercept is added); y may be (n, T),
@@ -780,7 +814,8 @@ def _class_result(res, columns, enames, L, Lloo, combine, k0, se, t0, mp=None):
         var_e_se=float(sd[6 + E]), calibration=L,
         combine=combine, se_method=se, k0=float(k0), overid_stat=over, overid_df=int(max(df, 0)), overid_p=pval,
         loo_theta=loo[:, 0:3], loo_v=loo[:, 3:6], fit=res, messages=list(res.messages),
-        diagnostics=dict(res.diagnostics, n_blocks=int(B)))
+        diagnostics=dict(res.diagnostics, n_blocks=int(B)), map_loo=Lb_all,
+        map_dlam=None if mp is None else mp.get('dL'))
     if mp is not None:
         r.map_kind = 'he+threshold' if mp['threshold'] else 'he'
         r.L_he, r.threshold_q, r.threshold_q_se = mp['L_he'], mp['q'], mp['q_se']
@@ -1171,7 +1206,20 @@ class ConstrainedResult(Result):
                                 freedom): a check of the class map
     v_cov                       (3, 3) covariance of (v_o, v_op, v_p), the plugged-in values'
                                 uncertainty and their covariance with the class fit included
-    check_stat, check_df, check_p   the residuals' chi^2 (df 2)
+    check_stat, check_df, check_p   the theta residuals' chi^2 (df 2), on this weighting's
+                                residuals
+    overid_stat, overid_df, overid_p   the overidentification statistic of the constrained
+                                solve on the class coefficients themselves (module notes):
+                                Delta' Omega^-1 Delta ~ chi^2(C - 1), Delta = b - L theta(v_o,
+                                v_op, v_p) at the GLS v_p, whatever `combine` is; nan without
+                                the class fit's coefficients
+    overid_resid, overid_resid_se   Delta (C,) and its SEs
+    overid_v_p, overid_v_p_se   the v_p of that GLS solve on b
+    overid_cov                  the Omega used (C, C); overid_omega 'own' (the fitted
+                                phenotype's) or 'given' (constrained_vp(overid_cov=))
+    overid_cov_own              the fitted phenotype's own Omega (for `constrained_weights`)
+    theta_resid_cov             (3, 3) the covariance of theta_hat - V12 (v_o, v_op) from this
+                                phenotype (for `constrained_weights`)
     v_p_se_jackknife            the joint delete-one-block SE of v_p (aligned blocks)"""
     v: np.ndarray
     v_se: np.ndarray
@@ -1186,9 +1234,20 @@ class ConstrainedResult(Result):
     combine: str
     v_p_se_jackknife: float = np.nan
     cross_covariance: str = 'none'
+    overid_stat: float = np.nan
+    overid_df: int = 0
+    overid_p: float = np.nan
+    overid_resid: np.ndarray = None
+    overid_resid_se: np.ndarray = None
+    overid_v_p: float = np.nan
+    overid_v_p_se: float = np.nan
+    overid_cov: np.ndarray = field(default=None, repr=False)
+    overid_cov_own: np.ndarray = field(default=None, repr=False)
+    overid_omega: str = 'own'
+    theta_resid_cov: np.ndarray = field(default=None, repr=False)
     loo_v_p: np.ndarray = field(default=None, repr=False)
 
-    _dict_exclude = ('loo_v_p',)
+    _dict_exclude = ('loo_v_p', 'overid_cov', 'overid_cov_own', 'theta_resid_cov')
 
     def _params(self):
         for k, nm in enumerate(V_NAMES):
@@ -1197,7 +1256,101 @@ class ConstrainedResult(Result):
             yield 'spare', nm, (), self.spare[k], self.spare_se[k]
 
 
-def constrained_vp(classes, contrast, *, combine='gls', cross=True):
+def _corr(L_):
+    """Correlation matrix of the columns of delete-one values L_ (B, k)."""
+    D_ = L_ - L_.mean(0)
+    C_ = D_.T @ D_
+    d_ = np.sqrt(np.maximum(np.diag(C_), 1e-300))
+    return C_ / np.outer(d_, d_)
+
+
+def _overid_b(classes, v12, lv, sv, cross, omega=None):
+    """The constrained solve's overidentification statistic on the class coefficients
+    (`constrained_vp`): Delta = b - L V_TO_THETA (v_o, v_op, v_p), b the class fit's
+    coefficients (times 1 - k0) and L its map, minimized over v_p by GLS with Omega the
+    covariance of b - L V12 (v_o, v_op): the coefficients' own covariance plus the map's
+    (its delete-one-block values at b fixed, and lambda's by the delta method) when the class
+    fit added it, and the plugged-in values'; with aligned blocks b's covariance as estimated
+    plus the jackknife cross-covariance with the plugged-in values (eigenvalues clipped at 0).
+    Returns a dict, or None without the class fit's coefficients."""
+    fit = getattr(classes, 'fit', None)
+    L = getattr(classes, 'calibration', None)
+    if fit is None or L is None or getattr(fit, 'estimates_cov', None) is None:
+        return None
+    L = np.asarray(L, dtype=np.float64)
+    C = L.shape[0]
+    if C < 2:
+        return None
+    scale = 1.0 - float(getattr(classes, 'k0', 0.0))
+    ib = np.arange(C)
+    beta = scale * np.asarray(fit.estimates, dtype=np.float64)[ib]
+    th = np.asarray(classes.theta, dtype=np.float64)
+    Su = scale ** 2 * np.asarray(fit.estimates_cov, dtype=np.float64)[np.ix_(ib, ib)]
+    mloo = getattr(classes, 'map_loo', None)
+    floo = getattr(fit, 'loo', None)
+    B = lv.shape[0]
+    uloo = None
+    if floo is not None and floo.shape[0] == B:
+        uloo = scale * np.asarray(floo, dtype=np.float64)[:, ib]
+        if mloo is not None and mloo.shape[0] == B:
+            uloo = uloo - np.einsum('bcj,j->bc', mloo, th)
+        else:
+            uloo = uloo - L @ th
+    if getattr(classes, 'se_method', None) == 'jackknife' and uloo is not None:
+        # a jackknife class fit: b's and the map's deletions together
+        ok = np.all(np.isfinite(uloo), axis=1)
+        Dj = uloo[ok] - uloo[ok].mean(0)
+        Su = (B - 1) / B * Dj.T @ Dj
+    elif mloo is not None and getattr(classes, 'v_cov_map', None) is not None:
+        # the class fit added the map's own deletions (b fixed) to a sandwich covariance
+        Lt = np.einsum('bcj,j->bc', mloo, th)
+        ok = np.all(np.isfinite(Lt), axis=1)
+        Dm = Lt[ok] - Lt[ok].mean(0)
+        Su = Su + (B - 1) / B * Dm.T @ Dm
+    dl = getattr(classes, 'map_dlam', None)
+    lse = float(getattr(classes, 'threshold_lambda_se', 0.0) or 0.0)
+    if dl is not None and lse > 0:
+        g_ = np.asarray(dl, dtype=np.float64) @ th
+        Su = Su + lse ** 2 * np.outer(g_, g_)
+    aligned = cross and uloo is not None and np.all(np.isfinite(uloo))
+    Sv = _corr(lv) * np.outer(sv, sv)
+    if aligned:
+        # b's own covariance as estimated (not D R D: the joint jackknife correlations among the
+        # b's are noisier than the sandwich's and understate their near-collinearity, which
+        # inflates Omega in the spare directions; cohort 1 on the true map: mean statistic 0.87
+        # with D R D, 3.4 with this, 3.3 with the covariance over phenotypes) and the jackknife
+        # cross-covariance with the plugged-in values
+        D1 = uloo - uloo.mean(0)
+        D2 = lv - lv.mean(0)
+        Suu, Cuv = Su, (B - 1) / B * D1.T @ D2
+    else:
+        Suu, Cuv = Su, np.zeros((C, 2))
+    A12 = L @ V_TO_THETA[:, :2]
+    lp = L @ V_TO_THETA[:, 2]
+    y = beta - A12 @ v12
+    Om_own = Suu + A12 @ Sv @ A12.T - Cuv @ A12.T - A12 @ Cuv.T
+    # mixing estimators need not give a positive semidefinite Omega: clip negative eigenvalues
+    ev, U = np.linalg.eigh(0.5 * (Om_own + Om_own.T))
+    if ev.min() < 0:
+        Om_own = (U * np.maximum(ev, 0.0)) @ U.T
+    Om = Om_own if omega is None else np.asarray(omega, dtype=np.float64)
+    if Om.shape != (C, C):
+        raise ValueError('overid_cov must be (%d, %d), got %s' % (C, C, Om.shape))
+    Oi = np.linalg.pinv(Om, rcond=1e-12)
+    den = float(lp @ Oi @ lp)
+    vp = float(lp @ Oi @ y) / den
+    r = y - lp * vp
+    stat = float(r @ Oi @ r)
+    df = C - 1
+    from scipy.stats import chi2
+    Ir = np.eye(C) - np.outer(lp, lp @ Oi) / den
+    Sr = Ir @ Om @ Ir.T
+    return dict(stat=stat, df=df, p=float(chi2.sf(stat, df)), resid=r,
+                resid_se=np.sqrt(np.maximum(np.diag(Sr), 0.0)), v_p=vp, v_p_se=float(np.sqrt(1.0 / den)),
+                cov=Om, cov_own=Om_own)
+
+
+def constrained_vp(classes, contrast, *, combine='ols', cross=True, weight_cov=None, overid_cov=None):
     """v_p from the class fit with v_o and v_op fixed at the contrast's values (design section 10,
     plan (c); [M52-design] ruling on the class map): theta_hat = V_TO_THETA (v_o, v_op, v_p) is
     three equations in the one unknown v_p, solved by weighted least squares; the two spare
@@ -1205,8 +1358,28 @@ def constrained_vp(classes, contrast, *, combine='gls', cross=True):
 
     classes   ClassFitResult (`fit_classes`, best with the HE map of a ClassMap)
     contrast  ContrastResult (`fit_contrast`) of the same phenotype
-    combine   'gls' (default: weights the inverse covariance of theta_hat - V_TO_THETA[:, :2]
-              (v_o, v_op)) or 'ols'
+    combine   'ols' (default) or 'gls': weights the inverse of `weight_cov`, a covariance of
+              theta_hat - V_TO_THETA[:, :2] (v_o, v_op) that does NOT come from the phenotype
+              being fitted (`constrained_weights`: averaged over the phenotypes of a cohort, or
+              another phenotype's).  Weights estimated from the fitted phenotype correlate with
+              its moments' errors and bias v_p (the finite-sample bias of optimally weighted
+              minimum distance, Altonji and Segal 1996): in the 20-cohort validation with the
+              HE map and the threshold term, v_p was off by -0.071 (0.021) with such GLS
+              weights and -0.016 (0.023) with OLS, while the map's misfit Delta predicted only
+              +0.001 for those weights (v_p moves by -w' Delta / w' l_p).  'gls_own' keeps those
+              own-phenotype weights, for diagnostics only.  Recommended when a cohort of
+              phenotypes is available: 'gls' with weight_cov from `constrained_weights` over
+              the other phenotypes (GLS-(i)).  In the 20-cohort validation (calibrated fill,
+              threshold term) its v_p error was -0.009 (0.022) against OLS's -0.016 (0.023) and
+              the own weights' -0.071 (0.021), the SD of its errors 0.567 against 0.590 (OLS)
+              and 0.549 (own: it keeps about 57% of GLS's variance gain), with calibrated SEs
+              (SD / SE 1.01 for both OLS and GLS-(i)).
+    weight_cov    (3, 3) the covariance whose inverse weights combine='gls' (`ConstrainedResult.
+              theta_resid_cov` averaged over phenotypes, `constrained_weights`)
+    overid_cov    (C, C) the Omega of the overidentification statistic, likewise not from the
+              fitted phenotype (`ConstrainedResult.overid_cov_own` averaged); without it the
+              statistic uses the fitted phenotype's own Omega (calibrated once Omega is not
+              D R D; see below)
     cross     True (default): their covariance with the class fit from the joint delete-one-block
               values when both fits have the same blocks (same family labels and n_blocks), as
               `direct_population_correlation` does; else they are treated as independent
@@ -1214,9 +1387,23 @@ def constrained_vp(classes, contrast, *, combine='gls', cross=True):
     The standard errors carry the uncertainty of theta_hat, of the plugged-in v_o and v_op and,
     with cross, their covariance: each estimate's own SE (classes.theta_se, contrast.v_o_se,
     v_op_se) with the correlations of the joint delete-one-block values (without cross, theta's
-    from classes.theta_cov and v_o, v_op's from the contrast's delete-one-block values)."""
-    if combine not in ('gls', 'ols'):
-        raise ValueError("combine must be 'gls' or 'ols', got %r" % (combine,))
+    from classes.theta_cov and v_o, v_op's from the contrast's delete-one-block values).
+
+    The **overidentification statistic** (always reported; `ConstrainedResult.overid_*`) is the
+    direct test of the map: on the C class coefficients b themselves (times 1 - k0), the model
+    b = L V_TO_THETA (v_o, v_op, v_p) with v_o, v_op plugged in has one unknown, so C - 1 spare
+    equations (3 with the four class columns).  Delta = b - L theta(v) at the GLS v_p and
+    Delta' Omega^-1 Delta ~ chi^2(C - 1) under a right map (Hansen's J), Omega the covariance of
+    b - L V12 (v_o, v_op) (the coefficients' and the map's own covariance, the plugged-in values',
+    and the jackknife cross-covariance between them; not D R D, whose jackknife correlations
+    among the b's inflate Omega in the spare directions: mean 0.87 on 3 df on cohort 1's true
+    map, against 3.4 with this Omega).  It includes the class fit's own overidentification (C - 3 df) and the two
+    theta residuals (`check_*`, which are on the chosen weighting's residuals)."""
+    if combine not in ('gls', 'ols', 'gls_own'):
+        raise ValueError("combine must be 'ols', 'gls' or 'gls_own', got %r" % (combine,))
+    if combine == 'gls' and weight_cov is None:
+        raise ValueError("combine='gls' needs weight_cov, a covariance not estimated from the phenotype being "
+                         "fitted (constrained_weights); 'gls_own' is the biased own-phenotype version")
     th = np.asarray(classes.theta, dtype=np.float64)
     St = np.asarray(classes.theta_cov, dtype=np.float64)
     v12 = np.array([contrast.v_o, contrast.v_op], dtype=np.float64)
@@ -1224,31 +1411,33 @@ def constrained_vp(classes, contrast, *, combine='gls', cross=True):
     B = lv.shape[0]
     f_ = (B - 1) / B
     sv = np.array([contrast.v_o_se, contrast.v_op_se], dtype=np.float64)
-
-    def corr(L_):
-        D_ = L_ - L_.mean(0)
-        C_ = D_.T @ D_
-        d_ = np.sqrt(np.maximum(np.diag(C_), 1e-300))
-        return C_ / np.outer(d_, d_)
     # The joint covariance of (theta_hat, v_o, v_op) is D R D: each estimate's own SE (D) and the
     # correlations R of the joint delete-one-block values, so that it is positive semidefinite
     # (mixing sandwich variances with jackknife covariances need not be, and an indefinite
     # covariance gives wild GLS weights and too small an SE)
-    lt = classes.loo_theta
+    lt = getattr(classes, 'loo_theta', None)
     aligned = cross and lt is not None and lt.shape[0] == B and np.all(np.isfinite(lt))
     if aligned:
         st = np.sqrt(np.maximum(np.diag(St), 0.0))
         Dg = np.r_[st, sv]
-        Sj = corr(np.column_stack([lt, lv])) * np.outer(Dg, Dg)
+        Sj = _corr(np.column_stack([lt, lv])) * np.outer(Dg, Dg)
         St, Sv, Ctv = Sj[:3, :3], Sj[3:, 3:], Sj[:3, 3:]
     else:
-        Sv = corr(lv) * np.outer(sv, sv)
+        Sv = _corr(lv) * np.outer(sv, sv)
         Ctv = np.zeros((3, 2))
     V12 = V_TO_THETA[:, :2]
     g = V_TO_THETA[:, 2]
     yv = th - V12 @ v12
+    # D R D here, also for the check: unlike on b (`_overid_b`), theta's own covariance with the
+    # jackknife cross-covariance made the 2-df check far too large in validation (6 cohorts: median
+    # mean 4.8, 19% rejected at 0.05, against 1.5 and 2% with D R D) and the v_p SEs 6% too large
     Sy = St + V12 @ Sv @ V12.T - Ctv @ V12.T - V12 @ Ctv.T
-    W = np.linalg.pinv(Sy) if combine == 'gls' else np.eye(3)
+    if combine == 'gls':
+        W = np.linalg.pinv(np.asarray(weight_cov, dtype=np.float64))
+    elif combine == 'gls_own':
+        W = np.linalg.pinv(Sy)
+    else:
+        W = np.eye(3)
     a = (g @ W) / float(g @ W @ g)
     vp = float(a @ yv)
     var_vp = float(a @ Sy @ a)
@@ -1269,11 +1458,34 @@ def constrained_vp(classes, contrast, *, combine='gls', cross=True):
     if aligned:
         loo_vp = (lt - lv @ V12.T) @ a
         se_jk = float(np.sqrt(f_ * np.sum((loo_vp - loo_vp.mean()) ** 2)))
-    return ConstrainedResult(v=v, v_se=np.sqrt(np.maximum(np.diag(vcov), 0.0)), v_cov=vcov,
-                             theta=V_TO_THETA @ v, spare=r, spare_se=np.sqrt(np.maximum(np.diag(Sr), 0.0)),
-                             spare_cov=Sr, check_stat=stat, check_df=2, check_p=pval, combine=combine,
-                             v_p_se_jackknife=se_jk, cross_covariance='jackknife' if aligned else 'none',
-                             loo_v_p=loo_vp)
+    out = ConstrainedResult(v=v, v_se=np.sqrt(np.maximum(np.diag(vcov), 0.0)), v_cov=vcov,
+                            theta=V_TO_THETA @ v, spare=r, spare_se=np.sqrt(np.maximum(np.diag(Sr), 0.0)),
+                            spare_cov=Sr, check_stat=stat, check_df=2, check_p=pval, combine=combine,
+                            v_p_se_jackknife=se_jk, cross_covariance='jackknife' if aligned else 'none',
+                            loo_v_p=loo_vp)
+    out.theta_resid_cov = Sy
+    ov = _overid_b(classes, v12, lv, sv, cross, omega=overid_cov)
+    if ov is not None:
+        out.overid_stat, out.overid_df, out.overid_p = ov['stat'], ov['df'], ov['p']
+        out.overid_resid, out.overid_resid_se, out.overid_cov = ov['resid'], ov['resid_se'], ov['cov']
+        out.overid_v_p, out.overid_v_p_se = ov['v_p'], ov['v_p_se']
+        out.overid_cov_own = ov['cov_own']
+        out.overid_omega = 'own' if overid_cov is None else 'given'
+    return out
+
+
+def constrained_weights(results):
+    """(weight_cov, overid_cov): the covariances `constrained_vp` weights by, averaged over
+    `results` (ConstrainedResults of several phenotypes of one cohort, e.g. combine='ols'), so
+    that no phenotype's weights come from its own moments (the more phenotypes, the less any
+    one of them contributes; leave the fitted phenotype out for strictness).  overid_cov is
+    None when the results carry none."""
+    rs = list(results)
+    if not rs:
+        raise ValueError('constrained_weights needs at least one result')
+    wc = np.mean([np.asarray(r.theta_resid_cov) for r in rs], axis=0)
+    oc = [r.overid_cov_own for r in rs if getattr(r, 'overid_cov_own', None) is not None]
+    return wc, (np.mean(oc, axis=0) if len(oc) == len(rs) else None)
 
 
 @dataclass

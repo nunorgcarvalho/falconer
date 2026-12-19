@@ -223,7 +223,8 @@ class HEPairsResult(Result):
     values (B, K + 2), corrected for the cross-block pairs (module docstring) so that
     cov_jackknife = jackknife_cov(loo); `loo_raw` / `cov_jackknife_raw` the values as solved and
     their plain jackknife covariance; `jackknife` the (B, K + 1) values of `var` from `loo` (as
-    he.HEResult); M, q the moment equations."""
+    he.HEResult); M, q the moment equations (DM: the per-block parts of M; target_M, target_DM:
+    fit_pairs(targets=))."""
     components: list
     covariates: list
     n: int
@@ -252,8 +253,13 @@ class HEPairsResult(Result):
     q: np.ndarray = field(default=None, repr=False)
     block: np.ndarray = field(default=None, repr=False)          # (n,) block of each individual used
     individuals: np.ndarray = field(default=None, repr=False)    # rows of the input used
+    DM: np.ndarray = field(default=None, repr=False)             # (B, K + 1, K + 1) per-block parts of M
+    target_names: list = field(default=None, repr=False)         # fit_pairs(targets=): their names,
+    target_M: np.ndarray = field(default=None, repr=False)       # moments (K + 1, J)
+    target_DM: np.ndarray = field(default=None, repr=False)      # and per-block parts (B, K + 1, J)
 
-    _dict_exclude = ('loo', 'loo_raw', 'jackknife', 'block', 'individuals', 'M', 'q')
+    _dict_exclude = ('loo', 'loo_raw', 'jackknife', 'block', 'individuals', 'M', 'q', 'DM', 'target_names',
+                     'target_M', 'target_DM')
 
     @property
     def var_e(self):
@@ -793,7 +799,8 @@ def _labels_codes(labels, n, what):
 def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude_pairs=None,
               low_rank=None, names=None, grm_names=None,
               diag=None, groups=None, blocks=None, n_blocks=100, se='sandwich', n_probes=200, seed=0,
-              add_intercept=True, covariate_names=None, log=None, n_threads=None, dense=None):
+              add_intercept=True, covariate_names=None, log=None, n_threads=None, dense=None,
+              targets=None, target_low_rank=None, target_diag=None):
     """Haseman-Elston regression of residualized phenotype products on pair-level regressors,
     over a set of pairs.  Returns an HEPairsResult (see the module docstring).
 
@@ -842,6 +849,15 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
                 Dense regressors), equal to the sparse path to rounding.  'auto' takes it for
                 all pairs without exclusions or low-rank parts, n >= 500 and a component storing
                 >= 10% of the pairs; True forces it (an error where it does not apply)
+    targets     {name: spec} covariances that are not fitted (sparse path only): for each, the
+                moments tr(P A_a P S) of every test matrix A_a (and A = I) against it, with the
+                fit's set, projection and blocks, are returned as result.target_M (K + 1, J) and
+                their per-block contributions result.target_DM (B, K + 1, J), so that
+                M^-1 target_M is what the fit's coefficients converge to when the covariance is
+                S (`falconer.rdr_ibd.fit_classes` builds its class map this way).  A spec is a
+                pair table, a sparse matrix (with target_low_rank {name: (U, V[, (i, x)])} and
+                target_diag as for the regressors) or a dense (n, n) ndarray (as given, its own
+                diagonal)
 
     Individuals with a missing phenotype, covariate, focal flag or label are dropped with
     their pairs; result.individuals gives the rows used."""
@@ -871,6 +887,10 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
     items = _components(regressors, names)
     comps = [nm for nm, _ in items]
     K = len(comps)
+    if targets:
+        if dense is True:
+            raise ValueError('dense=True: targets need the sparse path')
+        dense = False
     if _dense_choice(dense, items, n_all, pairs, exclude_within, exclude_pairs, low_rank):
         return _fit_dense([('model', items)], y, X, diag=diag, groups=groups, blocks=blocks,
                           n_blocks=n_blocks, se=se, n_probes=n_probes, seed=seed,
@@ -1079,6 +1099,14 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
         M, DM = _moments(At, Aw, Kmod, Kw, Qm, block, B)
         q, Dq = _qmoments(At, Aw, R, block, B)
     dof = n - c_cols
+    tmom = None
+    if targets:
+        tnames, Tops = _target_operators(targets, target_low_rank, target_diag, n_all, newidx, used,
+                                         block)
+        e0 = np.zeros((n, 0))
+        Atest = At if has_lr else [_SLR(At[k], Aw[k], e0, e0) for k in range(K)]
+        TM, DTM = _cross_moments_lr(Atest, Tops, Qm, block, B)
+        tmom = (tnames, TM, DTM)
 
     def sandwich(Theta, probes, sseed):
         if T > 1 and probes:
@@ -1092,12 +1120,12 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
                    B=B, bmethod=bmethod, se=se, n_probes=n_probes, seed=seed, sandwich=sandwich,
                    cross=cross, used=used, msgs=msgs, say=say, log=log, multi=multi, c_cols=c_cols,
                    dvec=dvec, lr_names=[nm for nm in comps if lr[nm] is not None], t_start=t_start,
-                   path='sparse')
+                   path='sparse', tmom=tmom)
 
 
 def _finish(*, comps, cnames, n, n_pairs, n_stored, n_stored_all, mode, M, DM, q, Dq, R, block, B,
             bmethod, se, n_probes, seed, sandwich, cross, used, msgs, say, log, multi, c_cols, dvec,
-            lr_names, t_start, path, shared_msgs=None):
+            lr_names, t_start, path, shared_msgs=None, tmom=None):
     """The estimates, delete-one-block fits, cross-block pair correction, sandwich and results of
     one model from its moment equations (M, DM shared by the phenotypes; q, Dq per phenotype).
     `sandwich(Theta, probes, seed)` and `cross(Theta)` give the per-phenotype sandwich
@@ -1182,6 +1210,9 @@ def _finish(*, comps, cnames, n, n_pairs, n_stored, n_stored_all, mode, M, DM, q
             if log is not None:
                 log(line)
         res.timing = dict(total=elapsed, shared_by=int(T))
+        res.DM = DM
+        if tmom is not None:
+            res.target_names, res.target_M, res.target_DM = list(tmom[0]), tmom[1], tmom[2]
         out.append(res)
     return out if multi else out[0]
 
@@ -1323,8 +1354,18 @@ def _moments_lr(At, Kmod, U, block, B):
     rowdot(X, K_sp Y) (sparse times low rank); and (X (x) X_K)(Y (x) Y_K)' summed over j (row-wise
     Kronecker products); within a block the same with the within-block sparse parts and
     per-block sums of the right factors."""
+    return _cross_moments_lr(At, Kmod, U, block, B, identity=True)
+
+
+def _cross_moments_lr(At, Kmod, U, block, B, identity=False):
+    """The moments tr(P A_a P K_k) of the K test matrices At (and A = I) against the model
+    matrices Kmod (`_SLR`; a dense ndarray sparse part works too), (K + 1, J), and their
+    per-block contributions (B, K + 1, J), as `_moments_lr`; identity=True appends the model
+    column of I (var_e), giving `_moments_lr`'s square M."""
     K = len(At)
+    J = len(Kmod)
     nA = K + 1
+    nC = J + 1 if identity else J
 
     def per_block(rho, rho_w):
         return np.bincount(block, weights=2.0 * rho - rho_w, minlength=B)
@@ -1335,8 +1376,8 @@ def _moments_lr(At, Kmod, U, block, B):
             G[:, s_] = np.bincount(block, weights=Z[:, s_], minlength=B)
         return G
 
-    M = np.zeros((nA, nA))
-    DM = np.zeros((B, nA, nA))
+    M = np.zeros((nA, nC))
+    DM = np.zeros((B, nA, nC))
     KU = [Kk @ U for Kk in Kmod]
     KwU = [Kk.within(U, block, B) for Kk in Kmod]
     for a in range(K):
@@ -1345,7 +1386,7 @@ def _moments_lr(At, Kmod, U, block, B):
         S = U.T @ W
         X = np.hstack([A.X, -U, -W, U @ S])
         Y = np.hstack([A.Y, W, U, U])
-        for k in range(K):
+        for k in range(J):
             Kk = Kmod[k]
             rho = np.asarray(A.sp.multiply(Kk.sp).sum(axis=1)).reshape(-1)
             rho_w = np.asarray(A.sp.multiply(Kk.spw).sum(axis=1)).reshape(-1)
@@ -1361,19 +1402,81 @@ def _moments_lr(At, Kmod, U, block, B):
                 rho_w += _rowdot(Z1, bsum(Z2)[block])
             M[a, k] = float(rho.sum())
             DM[:, a, k] = per_block(rho, rho_w)
-        d = np.asarray(A.sp.diagonal()).reshape(-1) + _rowdot(X, Y)    # (P A P)_ii
-        M[a, K] = float(d.sum())
-        DM[:, a, K] = np.bincount(block, weights=d, minlength=B)
-    for k in range(K):                                       # the total-variance equation (A = I)
+        if identity:
+            d = np.asarray(A.sp.diagonal()).reshape(-1) + _rowdot(X, Y)    # (P A P)_ii
+            M[a, J] = float(d.sum())
+            DM[:, a, J] = np.bincount(block, weights=d, minlength=B)
+    for k in range(J):                                       # the total-variance equation (A = I)
         dk = Kmod[k].diagonal()
         rho = dk - _rowdot(U, KU[k])
         rho_w = dk - _rowdot(U, KwU[k])
         M[K, k] = float(rho.sum())
         DM[:, K, k] = per_block(rho, rho_w)
-    pd = 1.0 - _rowdot(U, U)
-    M[K, K] = float(pd.sum())
-    DM[:, K, K] = np.bincount(block, weights=pd, minlength=B)
+    if identity:
+        pd = 1.0 - _rowdot(U, U)
+        M[K, J] = float(pd.sum())
+        DM[:, K, J] = np.bincount(block, weights=pd, minlength=B)
     return M, DM
+
+
+def _target_operators(targets, target_low_rank, target_diag, n_all, newidx, used, block):
+    """([names], [_SLR]) of the `targets` of fit_pairs over the individuals used: each the
+    model matrix of a covariance that is not fitted (every pair, with its diagonal), as
+    sparse + low rank, or dense (an (n, n) ndarray, used as given)."""
+    sp = _sparse()
+    items = _components(targets, None)
+    names = [nm for nm, _ in items]
+    lr, lr_listed = _low_rank_arg(target_low_rank, names, n_all)
+    darg = _diag_arg(target_diag, names, n_all)
+    n = len(used)
+    same_b = None
+    ops = []
+    for nm, spec in items:
+        if isinstance(spec, np.ndarray) and spec.ndim == 2 and not _is_triple(spec):
+            if spec.shape != (n_all, n_all):
+                raise ValueError('target %s: the matrix must be (%d, %d)' % (nm, n_all, n_all))
+            if lr[nm] is not None or darg[nm] is not None:
+                raise ValueError('target %s: a dense matrix takes no low_rank or diag' % nm)
+            Z = np.asarray(spec, dtype=np.float64)
+            Z = Z if n == n_all and np.all(used == np.arange(n_all)) else Z[np.ix_(used, used)]
+            if not np.all(np.isfinite(Z)):
+                raise ValueError('target %s: the matrix must be finite' % nm)
+            if np.abs(Z - Z.T).max() > 1e-6 * max(np.abs(Z).max(), 1e-300):
+                raise ValueError('target %s: the matrix is not symmetric' % nm)
+            if same_b is None:
+                same_b = block[:, None] == block[None, :]
+            e0 = np.zeros((n, 0))
+            ops.append(_SLR(Z, np.where(same_b, Z, 0.0), e0, e0))
+            continue
+        r_, c_, v_, d_ = _upper(spec, n_all, nm)
+        if d_ is None:
+            d_ = darg[nm]
+        elif darg[nm] is not None:
+            raise ValueError('target %s: diag given for a matrix with its own diagonal' % nm)
+        a, b = newidx[r_], newidx[c_]
+        keep = (a >= 0) & (b >= 0)
+        a, b, v = a[keep], b[keep], v_[keep].copy()
+        dvec = np.zeros(n) if d_ is None else np.asarray(d_, dtype=np.float64)[used]
+        if lr[nm] is not None:
+            P, Q = (m[used] for m in lr[nm])
+            if lr_listed[nm] is not None:                   # listed zeros: stay 0
+                la, lb = newidx[lr_listed[nm][0]], newidx[lr_listed[nm][1]]
+                kl = (la >= 0) & (lb >= 0) & (la != lb)
+                la, lb = np.minimum(la[kl], lb[kl]), np.maximum(la[kl], lb[kl])
+                key = np.unique(np.r_[np.minimum(a, b) * n + np.maximum(a, b), la * n + lb])
+                vv = np.zeros(key.size)
+                pos = np.searchsorted(key, np.minimum(a, b) * n + np.maximum(a, b))
+                np.add.at(vv, pos, v)
+                a, b, v = key // n, key % n, vv
+            v = v - _rowdot(P[a], Q[b])
+            dvec = dvec - _rowdot(P, Q)
+        else:
+            P = Q = np.zeros((n, 0))
+        sw = block[a] == block[b]
+        Ks = _sym(n, a, b, v) + sp.diags(dvec)
+        Kw = _sym(n, a[sw], b[sw], v[sw]) + sp.diags(dvec)
+        ops.append(_SLR(Ks.tocsr(), Kw.tocsr(), P, Q))
+    return names, ops
 
 
 def _set_count(g, lab):

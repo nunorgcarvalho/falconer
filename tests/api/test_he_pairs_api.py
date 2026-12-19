@@ -684,3 +684,41 @@ def test_dense_validation():
         he.fit_pairs({'a': bad}, y, dense=True)
     with pytest.raises(ValueError, match='must be'):
         he.fit_pairs({'a': d['Ks'][0][:50, :50]}, y, dense=True)
+
+
+def test_targets_are_the_moments_of_an_unfitted_covariance():
+    """fit_pairs(targets=): tr(P A_a P S) of every test matrix against a covariance that is not
+    fitted, with the fit's set, projection and blocks.  A target equal to a regressor (as a pair
+    table, a dense matrix, or with a low-rank part) gives that regressor's column of M and of its
+    per-block parts DM; a dense target is the same as its sparse form."""
+    from falconer.he_pairs import fit_pairs
+    rng = np.random.default_rng(0)
+    n = 300
+    i, x = np.triu_indices(n, 1)
+    m = rng.random(i.size) < 0.05
+    i, x = i[m], x[m]
+    v1, v2 = rng.random(i.size), rng.random(i.size)
+    y = rng.normal(size=n)
+    X = rng.normal(size=(n, 2))
+    fam = rng.integers(0, 120, n)
+    foc = rng.random(n) < 0.5
+    Da = np.zeros((n, n))
+    Da[i, x] = Da[x, i] = v1
+    np.fill_diagonal(Da, 2.0)
+    U, V = rng.random((n, 2)), rng.random((n, 2))
+    regs = {'a': (i, x, v1), 'b': (i, x, v2)}
+    for kw, lr in ((dict(pairs=foc, exclude_within=fam), None), (dict(pairs=foc, groups=fam), (U, V))):
+        r = fit_pairs(regs, y, X, diag={'a': 2.0, 'b': 0.0}, se='jackknife', n_blocks=20,
+                      low_rank=None if lr is None else {'b': lr},
+                      targets={'ta': (i, x, v1), 'tb': (i, x, v2), 'dense': Da},
+                      target_diag={'ta': 2.0, 'tb': 0.0}, target_low_rank=None if lr is None else {'tb': lr}, **kw)
+        assert r.target_names == ['ta', 'tb', 'dense'] and r.target_M.shape == (3, 3)
+        assert r.target_DM.shape == (r.n_blocks, 3, 3) and r.DM.shape == (r.n_blocks, 3, 3)
+        for j, k in ((0, 0), (1, 1), (2, 0)):
+            np.testing.assert_allclose(r.target_M[:, j], r.M[:, k], rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(r.target_DM[:, :, j], r.DM[:, :, k], rtol=1e-10, atol=1e-10)
+        r0 = fit_pairs(regs, y, X, diag={'a': 2.0, 'b': 0.0}, se='jackknife', n_blocks=20,
+                       low_rank=None if lr is None else {'b': lr}, **kw)
+        np.testing.assert_allclose(r.var, r0.var, rtol=1e-12)         # targets do not change the fit
+    with pytest.raises(ValueError, match='sparse path'):
+        fit_pairs(regs, y, dense=True, targets={'ta': (i, x, v1)})

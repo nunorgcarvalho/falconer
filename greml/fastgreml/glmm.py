@@ -176,7 +176,7 @@ def fit_pql(model, family, X, tau0=None, max_iter=100, tol=1e-4, accelerate=True
     cov_tau = np.linalg.inv(AI)
     mc_rel = None
     if 'grad_mc_sd' in ev:
-        mc_cov = cov_tau @ np.diag(ev['grad_mc_sd'][:K] ** 2) @ cov_tau
+        mc_cov = cov_tau @ ev['grad_mc_cov'][:K, :K] @ cov_tau
         mc_rel = np.sqrt(np.diag(mc_cov) / np.diag(cov_tau))
         cov_tau = cov_tau + mc_cov
     cov_alpha = Ri @ ev['Winv'] @ Ri.T

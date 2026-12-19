@@ -117,7 +117,7 @@ def summarize(model, theta, X, Q, Rq, pheno_mean, pheno_sd, solver, prevalence=N
     cov = np.linalg.inv(model.AI)
     if solver != 'direct' and model.mc_rel is not None:
         # add the Monte-Carlo error of the trace estimates, as estimated from the probes
-        cov = cov + cov @ np.diag(model.ev['grad_mc_sd'] ** 2) @ cov
+        cov = cov + cov @ model.ev['grad_mc_cov'] @ cov
     # ---- (co)variance components, PVE and enrichment, with their sampling covariances
     mm = model.grms.wt
     enr, enr_var = np.zeros(npar), np.zeros((npar, npar))

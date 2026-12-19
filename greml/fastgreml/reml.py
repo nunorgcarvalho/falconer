@@ -1121,6 +1121,9 @@ class Model(object):
             tr_bulk = samples.mean(axis=1)
             self.trace_plain = (tr_exact + tr_bulk).copy()
             mc_sd = samples.std(axis=1, ddof=1) / np.sqrt(r)     # Monte-Carlo SD of each trace
+            # per-probe errors of every trace: all traces share the probes, so their
+            # Monte-Carlo errors are correlated (rows become control-variate residuals below)
+            resid = samples - samples.mean(axis=1, keepdims=True)
             if self.control_variates:
                 # Regression-adjusted Monte Carlo.  For every probe we also know two
                 # statistics whose expectations are known EXACTLY and which are strongly
@@ -1137,7 +1140,17 @@ class Model(object):
                     beta = np.linalg.lstsq(Cc, yc, rcond=None)[0]
                     err = np.array([ctrl0[p].mean() - mu0[p], ctrl1[p].mean() - mu1[p]])[keepc]
                     tr_bulk[p] -= beta @ err
-                    mc_sd[p] = (yc - Cc @ beta).std(ddof=1 + Cc.shape[1]) / np.sqrt(r)
+                    resid[p] = yc - Cc @ beta
+                    mc_sd[p] = resid[p].std(ddof=1 + Cc.shape[1]) / np.sqrt(r)
+            # covariance of the Monte-Carlo errors: the probe correlation of the residuals,
+            # scaled to each trace's own Monte-Carlo SD
+            rn = np.sqrt(np.einsum('ij,ij->i', resid, resid))
+            with np.errstate(divide='ignore', invalid='ignore'):
+                corr = (resid @ resid.T) / np.outer(rn, rn)
+            corr[~np.isfinite(corr)] = 0.0
+            np.fill_diagonal(corr, 1.0)
+            mc_cov = corr * np.outer(mc_sd, mc_sd)
+            jac = None                       # d tr / d tr_bulk of the rescaling below
             # sum_p theta_p tr(P dH_p) = tr(P H) = nT - rank(X) exactly: remove that component
             # of the Monte-Carlo error as well (keeping exact low-rank trace untouched)
             if not wmode:
@@ -1146,17 +1159,27 @@ class Model(object):
                     bulk_dot = float(theta @ tr_bulk)
                     if rem_dof > 0 and bulk_dot > 0:
                         tr = tr_exact + tr_bulk * (rem_dof / bulk_dot)
+                        sc_, a_ = rem_dof / bulk_dot, tr_bulk
                     else:
                         tr = (tr_exact + tr_bulk) * (self.dof / float(theta @ (tr_exact + tr_bulk)))
+                        sc_, a_ = self.dof / float(theta @ (tr_exact + tr_bulk)), tr_exact + tr_bulk
                 else:
                     tr = tr_bulk * (self.dof / float(theta @ tr_bulk))
+                    sc_, a_ = self.dof / float(theta @ tr_bulk), tr_bulk
+                # tr = sc_ a_ with sc_ = const / theta'a_: the Jacobian projects the
+                # Monte-Carlo error onto theta' d tr = 0
+                jac = sc_ * (np.eye(len(a_)) - np.outer(a_, theta) / float(theta @ a_))
+                mc_cov = jac @ mc_cov @ jac.T
             else:
                 tr = tr_exact + tr_bulk
         self._tick('traces / gradient', t0)
         ev = dict(theta=theta.copy(), grad=0.5 * (q - tr), q=q, tr=tr, Py=Py, Pyb=Pyb, GP=GP, SX=SX,
                   Winv=Winv, W=W, ypy=float(yv @ Py))
         if not sv.exact:
-            ev['grad_mc_sd'] = 0.5 * mc_sd
+            # Monte-Carlo covariance of the gradient 0.5 (q - tr), after the dof rescaling;
+            # grad_mc_sd is its diagonal
+            ev['grad_mc_cov'] = 0.25 * mc_cov
+            ev['grad_mc_sd'] = np.sqrt(np.maximum(np.diag(ev['grad_mc_cov']), 0.0))
         if sv.logdet is not None:
             ev['logdet_H'] = sv.logdet
             ev['logdet_W'] = 2.0 * np.sum(np.log(np.diag(Wc)))
@@ -1376,7 +1399,7 @@ class Model(object):
         self.mc_rel = None
         if 'grad_mc_sd' in self.ev:
             cov = np.linalg.inv(self.AI)
-            mc_cov = cov @ np.diag(self.ev['grad_mc_sd'] ** 2) @ cov
+            mc_cov = cov @ self.ev['grad_mc_cov'] @ cov
             self.mc_rel = np.sqrt(np.diag(mc_cov) / np.diag(cov))
 
     def evaluate_at(self, theta, compute_loglik=True):

@@ -74,6 +74,36 @@ def test_rg_se_at_zero_covariance():
     assert abs(se - np.sqrt(g @ S @ g)) < 1e-12
 
 
+def test_mc_covariance_rank_one_after_dof_rescaling():
+    rml = import_tool('fastgreml', 'reml')
+    seen = []
+    orig = rml.Model.evaluate
+
+    def spy(self, theta, *a, **k):
+        ev = orig(self, theta, *a, **k)
+        seen.append((np.array(theta, dtype=float), ev))
+        return ev
+    rng = np.random.default_rng(0)
+    n, m = 300, 600
+    G = rng.binomial(2, 0.3, (n, m)).astype(float)
+    Z = (G - G.mean(0)) / G.std(0)
+    K = Z @ Z.T / m
+    y = Z @ (rng.normal(size=m) * np.sqrt(0.5 / m)) + rng.normal(size=n) * np.sqrt(0.5)
+    rml.Model.evaluate = spy
+    try:
+        res = greml.fit([K], y, solver='pcg', n_probes=20, seed=0)
+    finally:
+        rml.Model.evaluate = orig
+    theta, ev = seen[-1]
+    C = ev['grad_mc_cov']
+    assert C.shape == (2, 2)
+    assert np.allclose(np.sqrt(np.diag(C)), ev['grad_mc_sd'])
+    # theta' C theta = 0 (exactly, up to rounding) and the two errors are perfectly anticorrelated
+    assert abs(theta @ C @ theta) < 1e-8 * (np.abs(theta) @ np.sqrt(np.diag(C))) ** 2
+    assert C[0, 1] / np.sqrt(C[0, 0] * C[1, 1]) < -0.999
+    assert np.all(np.isfinite(res.mc_rel)) and np.all(res.mc_rel > 0)
+
+
 if __name__ == '__main__':
     for name, f in list(globals().items()):
         if name.startswith('test_'):

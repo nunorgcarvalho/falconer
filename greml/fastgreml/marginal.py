@@ -352,7 +352,7 @@ def fit_reml(model, family, X, tau0, max_iter=60, tol=1e-4, log=print):
     cov_w = Jf @ (0.5 * (jac + jac.T)) @ Jf.T
     mc_rel = None
     if 'grad_mc_sd' in ev:
-        mc_cov = Jf @ np.diag(ev['grad_mc_sd'] ** 2) @ Jf.T
+        mc_cov = Jf @ ev['grad_mc_cov'] @ Jf.T
         mc_rel = np.sqrt(np.diag(mc_cov)[:K] / np.maximum(np.diag(cov_w)[:K], 1e-300))
         cov_w = cov_w + mc_cov
     # (2) tau is the fixed point of  tau -> U(tau_fit(tau) / (s + gbar.tau)),  U(h) =

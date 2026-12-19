@@ -752,6 +752,17 @@ def test_project_covariates():
     assert grm.project_covariates(k32, C) is k32 and k32.dtype == np.float32
 
 
+def test_genetic_correlation_both_variances_negative_in_a_block():
+    """A deleted block in which both variances are negative must not give a ratio (their
+    product is positive, but sqrt(la lb) is meaningless there): the full-sample rg stands in."""
+    n = 20
+    la, lb, lg = np.full(n, 0.5), np.full(n, 0.6), np.full(n, 0.2)
+    la[0] = lb[0] = -0.001
+    lg[0] = 0.05
+    rg, se, loo = relreg.genetic_correlation(0.2, 0.5, 0.6, lg, la, lb)
+    assert loo[0] == rg and se < 1e-12, (loo[0], se)
+
+
 def test_utilities_edges():
     assert np.isnan(relreg.ratio_jackknife(1.0, 0.0, np.ones(5), np.ones(5))[0])
     rg, se, loo = relreg.genetic_correlation(0.1, -0.2, 0.3, np.ones(5), np.ones(5), np.ones(5))

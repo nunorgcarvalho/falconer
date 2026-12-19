@@ -1371,14 +1371,15 @@ class CrossResult(Result):
 def _rg_arrays(g, ha, hb, lg, la, lb, least):
     """Elementwise rg = g / sqrt(ha hb) for arrays whose leave-one-block-out versions carry the
     blocks on their last axis.  An element is NaN unless ha and hb both exceed `least`.  In a
-    block where la lb is not positive, or the ratio is not finite, the full-sample rg stands in.
+    block where la or lb is not positive, or the ratio is not finite, the full-sample rg stands
+    in (both negative would give a positive product and a meaningless ratio).
     Returns (rg, se, loo)."""
     g, ha, hb, lg, la, lb = [np.asarray(v, float) for v in (g, ha, hb, lg, la, lb)]
     defined = np.isfinite(g) & (ha > least) & (hb > least)
     with np.errstate(invalid='ignore', divide='ignore'):
         rg = np.where(defined, g / np.sqrt(ha * hb), np.nan)
         denominator = la * lb
-        denominator[~(denominator > 0)] = np.nan
+        denominator[~((la > 0) & (lb > 0))] = np.nan
         per_block = lg / np.sqrt(denominator)
     per_block = np.where(np.isfinite(per_block), per_block, np.expand_dims(rg, -1))
     per_block = np.where(np.expand_dims(defined, -1), per_block, np.nan)
@@ -1389,8 +1390,8 @@ def genetic_correlation(cov, var_1, var_2, loo_cov, loo_1, loo_2, *, least=0.0):
     """The genetic correlation cov / sqrt(var_1 var_2) of two traits and its jackknife SE.
 
     Each of the three estimates has its array of delete-one-block values, all on one set of
-    blocks; the correlation is recomputed for each deleted block, and a block whose two variances multiply to zero or
-    less contributes the full-sample value instead.  The result is NaN unless both variances are
+    blocks; the correlation is recomputed for each deleted block, and a block where either
+    variance is zero or less contributes the full-sample value instead.  The result is NaN unless both variances are
     above `least` (dividing by a variance whose estimate is close to zero gives a meaningless
     number, so set `least` to a few SEs when screening many pairs of traits).  Returns
     (rg, se, loo).  Reference: relreg_lib.genetic_correlation, which returns (rg, se)."""

@@ -918,7 +918,6 @@ def test_input_errors():
         (dict(traits=['a', 'a', 'b']), 'distinct'),
         (dict(blocks='random'), "'hash' or 'contiguous'"),
         (dict(blocks=np.full(len(pi), -1)), 'non-negative'),
-        (dict(blocks=fam % 20, n_blocks=10), 'must exceed'),
         (dict(n_blocks=1), 'at least 2'),
         (dict(expected=0.5), 'relationship='),
         (dict(relationship=np.where(fam % 2, 'a', 'b'), expected=0.5), '{class: value}'),

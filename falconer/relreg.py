@@ -363,6 +363,16 @@ def jackknife_change(value, loo, reference, loo_reference):
     return change, se, (change / se if se > 0 else _NAN)
 
 
+class _AlignedBlocks(np.ndarray):
+    """Internal marker: blocks already resolved on the whole data, passed on to fits of subsets
+    (reltype, stratum) that must keep the same B blocks, empty ones included, so that their
+    delete-one-block values line up.  _resolve_blocks keeps these labels and B = n_blocks."""
+
+
+def _aligned(block):
+    return np.asarray(block).view(_AlignedBlocks)
+
+
 def _resolve_blocks(blocks, n_blocks, units, n):
     """(block per pair (n,), B, method) from the blocks= and n_blocks= options.  Given integer blocks:
     B is their number of distinct labels (relabeled 0..B-1) and n_blocks is ignored."""
@@ -376,9 +386,12 @@ def _resolve_blocks(blocks, n_blocks, units, n):
             if B < 2:
                 raise ValueError('blocks="contiguous" needs at least two jackknife units')
         return block, B, blocks
+    aligned = isinstance(blocks, _AlignedBlocks)
     block = np.asarray(blocks)
     if block.shape != (n,) or block.dtype.kind not in 'iu':
         raise ValueError('blocks must be "hash", "contiguous" or an integer array with one block per pair (%d)' % n)
+    if aligned:
+        return block.astype(np.int64), int(n_blocks), 'given'
     if n and block.min() < 0:
         raise ValueError('block numbers must be non-negative')
     # B = number of distinct given labels (relabeled 0..B-1); n_blocks is ignored, because empty
@@ -2086,7 +2099,7 @@ def _by_reltype(fitter, pi, y1, y2, reltype, groups, reference, family, strata, 
         try:
             f = fitter(pi[m], Y1[m, 0] if one_d else Y1[m], Y2[m, 0] if one_d else Y2[m],
                        family=None if family is None else family[m], strata=None if strata is None else strata[m],
-                       cluster=None if cluster is None else cluster[m], blocks=block[m], n_blocks=B, traits=traits,
+                       cluster=None if cluster is None else cluster[m], blocks=_aligned(block)[m], n_blocks=B, traits=traits,
                        **options)
         except ValueError as e:
             msgs.append('%s: not fitted (%s)' % (k, e))
@@ -2344,7 +2357,7 @@ def by_stratum(pi, stratum, y1, y2, family=None, *, reference=None, strata=None,
         fits[lab] = fit(pi[m], sub_y1, sub_y2, family=None if fam is None else fam[m],
                         strata=None if strata is None else np.asarray(strata, dtype=object)[m],
                         cluster=None if cluster is None else np.asarray(cluster, dtype=object)[m],
-                        blocks=block[m], n_blocks=B, min_pairs=min_pairs, **opts)
+                        blocks=_aligned(block)[m], n_blocks=B, min_pairs=min_pairs, **opts)
         if standardize:                    # scaled on all pairs, before the split
             fits[lab].standardize, fits[lab].scale = True, scale
     f0 = fits[ref]

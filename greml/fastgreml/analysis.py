@@ -85,6 +85,19 @@ def start_lines(model, theta0, label):
     return out
 
 
+def _rg(x1, x2, x12, v1, v2, v12, c12, c1_12, c2_12):
+    '''Correlation x12 / sqrt(x1 x2) and its delta-method SE from the sampling (co)variances
+    v1, v2, v12 (of x1, x2, x12) and c12, c1_12, c2_12 (of the pairs).  The gradient
+    (-r / 2 x1, -r / 2 x2, 1 / sqrt(x1 x2)) is used as it is, not factored by r^2 / x12^2,
+    so the SE is defined at x12 = 0 as well.'''
+    with np.errstate(divide='ignore', invalid='ignore'):
+        r = x12 / np.sqrt(x1 * x2)
+        s12 = np.sqrt(x1 * x2)
+        se = np.sqrt(r * r * (v1 / (4 * x1 * x1) + v2 / (4 * x2 * x2) + c12 / (2 * x1 * x2))
+                     + v12 / (s12 * s12) - r * c1_12 / (x1 * s12) - r * c2_12 / (x2 * s12))
+    return r, se
+
+
 def summarize(model, theta, X, Q, Rq, pheno_mean, pheno_sd, solver, prevalence=None):
     '''Everything reported about a fitted Gaussian model, as arrays (no names, no files).
 
@@ -135,12 +148,7 @@ def summarize(model, theta, X, Q, Rq, pheno_mean, pheno_sd, solver, prevalence=N
     #      genetic correlation, trait g, trait k, r, se); j == K is the error term
     cor = []
     if T > 1:
-        def rg(x1, x2, x12, v1, v2, v12, c12, c1_12, c2_12):
-            with np.errstate(divide='ignore', invalid='ignore'):
-                r = x12 / np.sqrt(x1 * x2)
-                se = np.sqrt(r * r * (v1 / (4 * x1 * x1) + v2 / (4 * x2 * x2) + v12 / (x12 * x12) +
-                                      c12 / (2 * x1 * x2) - c1_12 / (x1 * x12) - c2_12 / (x2 * x12)))
-            return r, se
+        rg = _rg
         for j in range(nv):
             for i, (g_, k_) in enumerate(model.blocks):
                 g, k = model.var_index[g_], model.var_index[k_]

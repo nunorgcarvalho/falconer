@@ -40,6 +40,40 @@ def test_reml_positive_definite_at_h2_one():
     assert bad == 0, bad
 
 
+def test_reml_h2_se_at_boundary():
+    rng = np.random.default_rng(0)
+    n, m = 300, 500
+    Z = rng.standard_normal((n, m))
+    K = Z @ Z.T / m
+    for seed in range(20):
+        r = reml.reml(K, np.random.default_rng(100 + seed).standard_normal(n))
+        if r['vg'] == 0:
+            break
+    assert r['vg'] == 0
+    assert np.isfinite(r['hsq_se'])
+    assert abs(r['hsq_se'] - np.sqrt(r['cov'][0, 0]) / r['vp']) < 1e-12
+    # away from the boundary it equals the factored form
+    y = Z @ rng.normal(0, np.sqrt(0.5 / m), m) + rng.normal(0, np.sqrt(0.5), n)
+    r = reml.reml(K, y)
+    Vm, vg, vp = r['cov'], r['vg'], r['vp']
+    old = r['hsq'] ** 2 * (Vm[0, 0] / vg ** 2 + Vm.sum() / vp ** 2 - 2 * (Vm[0, 0] + Vm[0, 1]) / (vg * vp))
+    assert abs(r['hsq_se'] - np.sqrt(old)) < 1e-10
+
+
+def test_rg_se_at_zero_covariance():
+    analysis = import_tool('fastgreml', 'analysis')
+    rng = np.random.default_rng(1)
+    A = rng.standard_normal((3, 3))
+    S = A @ A.T * 0.01                       # sampling covariance of (x1, x2, x12)
+    args = lambda x12: (0.5, 0.7, x12, S[0, 0], S[1, 1], S[2, 2], S[0, 1], S[0, 2], S[1, 2])  # noqa: E731
+    r, se = analysis._rg(*args(0.0))
+    assert r == 0 and abs(se - np.sqrt(S[2, 2] / 0.35)) < 1e-12
+    x12 = 0.2
+    r, se = analysis._rg(*args(x12))
+    g = np.array([-r / (2 * 0.5), -r / (2 * 0.7), 1 / np.sqrt(0.35)])
+    assert abs(se - np.sqrt(g @ S @ g)) < 1e-12
+
+
 if __name__ == '__main__':
     for name, f in list(globals().items()):
         if name.startswith('test_'):

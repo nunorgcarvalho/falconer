@@ -1512,7 +1512,8 @@ def h2_eigen(y, X=None, *, eig=None, K=None, se='ai', grm_name='1', n_threads=1)
                   1/2 (y'P A_i P A_j P y - tr(P A_i P A_j)), A_i in {G, I}, which has
                   expectation zero; the standard errors differ by a few percent at n of a
                   few hundred.
-    At the boundary (h2 = 0) the standard error of h2 is NaN either way."""
+    At the boundary (h2 = 0) the standard error of h2 is the delta-method one,
+    sqrt(cov[0, 0]) / vp, as `fit` reports it."""
     from . import reml as core
     t0 = time.time()
     if se not in ('ai', 'observed'):

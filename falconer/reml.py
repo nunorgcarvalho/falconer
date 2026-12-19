@@ -219,11 +219,10 @@ def reml(A, y, X=None, eig=None, se='observed'):
         raise RemlError('information matrix is not invertible')
     vg, ve = float(theta[0]), float(theta[1])
     vp = vg + ve
-    var_vp = float(Vm.sum())
-    cov_g_vp = float(Vm[0, 0] + Vm[0, 1])
     hsq = vg / vp
-    var_h = hsq * hsq * (Vm[0, 0] / (vg * vg) + var_vp / (vp * vp) - 2.0 * cov_g_vp / (vg * vp)) \
-        if vg != 0 else float('nan')
+    # delta method with the gradient of vg / vp, (ve, -vg) / vp^2: defined at vg = 0 too
+    grad = np.array([ve, -vg]) / (vp * vp)
+    var_h = float(grad @ Vm @ grad)
     logL, logL0 = st['logL'], st0['logL']
     lrt = 2.0 * (logL - logL0)
     if lrt < 0:

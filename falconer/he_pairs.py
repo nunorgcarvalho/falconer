@@ -7,6 +7,11 @@ r"""Haseman-Elston regression over a set of pairs, with pair-level regressors.
     res = he.fit_pairs({'D_TT': (i, x, d_tt), 'D_UT': (i, x, d_ut)}, y, pairs=focal,
                        groups=family)                               # a pair table, D-0190 pairs
     res.get('var', 'D_TT'), res.get('var_e'), res.loo
+    out = he_pairs.fit_pairs_models({'bands': bands, 'nested': nested}, Y, groups=sibship)
+                                                                    # several models, shared matrices
+    bands = he_pairs.band_matrices(i, x, cm, [2, 5, 13, 35, 100], n, genome_length=L)
+    blk = he_pairs.region_blocks(birth_region, groups=sibship)      # fit_pairs(blocks=blk, n_blocks=None)
+    he_pairs.predict_se(bands, var_y=1.0)['se']                     # naive SEs before fitting
 
 Model and estimator
 -------------------
@@ -142,13 +147,23 @@ with BLAS:
   done as BLAS calls threaded by the BLAS library: K + K (K + e) products per probe (e the
   components whose diagonal is not constant), against (2 (K + 1) + 1)(K + 1) sparse ones.
 
-The results equal the sparse path's to rounding (about 1e-14 relative for the estimates, the
+The dense path uses each matrix as given, the sparse path its upper triangle, so a matrix that
+is symmetric only to the 1e-6 tolerance gives fits that differ at that level.  The results of
+exactly symmetric inputs equal the sparse path's to rounding (about 1e-14 relative for the estimates, the
 raw jackknife and the sandwich; the cross-block corrected jackknife amplifies rounding through
 its eigenvalue floor, to about 1e-11 to 1e-8).  Cost: O(K^2 n^2 + K n^2 T) for the pass and
 O(K^2 n^2 n_probes) for the sandwich; memory: the K matrices (8 n^2 bytes each), plus (K, T, B,
 B) phenotype block sums and the probe products of a batch (at most about 2 GB).
 `fit_pairs_models` fits several models on one phenotype set and shares the pass and the probe
 products among the models' common matrices (the same array objects).
+
+Helpers for IBD-length band (Deff) fits
+---------------------------------------
+* `band_matrices`: one relatedness matrix per segment-length band straight from a segment
+  table (dense, sparse or pair tables; nested forms; the remainder below the first cut).
+* `region_blocks`, `grid_regions`: jackknife blocks from region labels or a quantile grid of
+  coordinates (Standard errors, the spatial warning).
+* `predict_se`: the naive HE SE, Var(y) sqrt[(Xc'Xc)^-1], before any phenotype is fitted.
 
 Low-rank parts of the unlisted pairs
 ------------------------------------

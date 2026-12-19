@@ -731,11 +731,15 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
     tree belief propagation for marginals, and glue the top joint pedigrees into a full-block
     `search.BlockResult`.
 
-    Mate terms (`multiway['mates']`) score each piece's own hypotheses, as in a window: a
-    listed or listable pair whose two people fall in different pieces gets no mate term (the
-    cross-cut factors are pairwise, multi-way and ages only).  Two mates related to a common
-    person by different routes (the grandparent couple of a sampled grandchild) are split by
-    that person when it is a cut vertex, so their co-parent link is not credited here."""
+    Mate terms (`multiway['mates']`) score each piece's own hypotheses, as in a window: in
+    the tree belief propagation (the pair marginals `pair_post`), a listed or listable pair
+    whose two people fall in different pieces gets no mate term (the cross-cut factors are
+    pairwise, multi-way and ages only).  Two mates related to a common person by different
+    routes (the grandparent couple of a sampled grandchild) are split by that person when it
+    is a cut vertex, so their co-parent link is not credited there.  The glued full-block
+    pedigrees (`hypotheses`, their weights) are scored with the full model: the per-pair
+    terms, the block's set-level multi-way terms (side, overlap, sibship) and its mate terms,
+    as a block searched whole (`multiway.rescore_block`)."""
     t0 = time.perf_counter()
     if rows is None:
         rows = Se._block_rows(L2, res).get(b, [])
@@ -1076,10 +1080,35 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
                   'E': 0.0, 'G': 0.0, 'A': float(a0), 'X': 0.0, 'n_gen': 0,
                   'log_score': float(a0)}]
 
+    # The glued scores so far are E + G + A + the per-pair phase terms (hapseq, in X).  Add
+    # the set-level multi-way terms (side, overlap, sibship) and the mate terms of the whole
+    # block, as `multiway.rescore_block` scores a block searched whole: the pieces' own
+    # set-level and mate terms do not carry over to the glued pedigree.
+    mates_ev = multiway.get('mates') if multiway is not None else None
+    if ev_full is not None or mates_ev is not None:
+        from . import multiway as MW
+        w_mw = mw_weights or {}
+        sts = [MW.Structure(g['partition'], rel=g['rel']) for g in glued]
+        if ev_full is not None:
+            ev_full.prepare(sts)
+        for g, st in zip(glued, sts):
+            tv = dict(ev_full.terms(g['partition'], st)[0]) if ev_full is not None else {}
+            if mates_ev is not None:
+                tv['mates'] = mates_ev.term(g['partition'], M_full.reps)[0]
+            x = sum(w_mw.get(k, 1.0) * v for k, v in tv.items() if k != 'hapseq')
+            g['multiway'] = tv
+            g['log_score_pairwise'] = g['log_score'] - g['X']
+            g['X'] += x
+            g['log_score'] += x
+
     # Keep hypotheses within delta of best glued score and normalize
     scores = [g['log_score'] for g in glued]
     best_sc = max(scores)
-    kept_idx = sorted([i for i, x in enumerate(scores) if x >= best_sc - delta_keep],
+    # with the multi-way terms, keep what a block searched whole keeps (`delta` of
+    # `multiway.layer3_block`); else the search's delta
+    trim = float(multiway['delta']) if multiway is not None and 'delta' in multiway \
+        else delta_keep
+    kept_idx = sorted([i for i, x in enumerate(scores) if x >= best_sc - trim],
                       key=lambda i: -scores[i])
     lse_kept = float(special.logsumexp([scores[i] for i in kept_idx]))
     hyps_out = []
@@ -1092,6 +1121,9 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
                           pair_terms=M_full.pair_terms(g['rel']),
                           extra=g['X'], ids=M_full.ids)
         h._rel = g['rel']
+        if 'multiway' in g:
+            h.multiway = g['multiway']
+            h.log_score_pairwise = g['log_score_pairwise']
         hyps_out.append(h)
 
     residual = 1.0 - float(np.prod([1.0 - min(max(br.residual, 0.0), 1.0) for br in brs]))

@@ -84,7 +84,12 @@ OMEGA = {
     'trio': _I2 - _J2 / 4,                                    # theta_perp 1
     'duo_mother_observed': np.array([[0.25, -0.25], [-0.25, 0.75]]),   # father from phase: 1/2
     'duo_father_observed': np.array([[0.75, -0.25], [-0.25, 0.25]]),   # mother from phase: 1/2
-    'sib_ibd_phased': np.array([[0.5, -0.25], [-0.25, 0.5]]),          # snipar, phased IBD: 1/2
+    # full sibs, phased IBD, no parent genotyped: what the sibs share identifies the parental
+    # sum but not which parent each allele came from, so Omega~ = J_2 / 8 (theta_perp 1/2)
+    'sib_ibd_phased': _J2 / 8,
+    # the same with each parent's alleles told apart (parent of origin known): the earlier
+    # 'sib_ibd_phased' value (the GWAS pilot's), equal along P + M, differs along P - M
+    'sib_ibd_phased_po': np.array([[0.5, -0.25], [-0.25, 0.5]]),        # theta_perp 1/2
     'halfsib_maternal_blup': np.array([[1 / 60, -1 / 20], [-1 / 20, 3 / 20]]),  # 1/15, rank 1
     'single': np.zeros((2, 2)),                               # proband alone: 0
 }

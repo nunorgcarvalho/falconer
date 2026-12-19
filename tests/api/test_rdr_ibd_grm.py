@@ -71,12 +71,14 @@ def test_join_coincidence_and_same_person():
 
 # ---- fills and calibration (design section 3) -------------------------------------------------
 
-def _toy(n=1200, seed=1, seg=5.0, L=3500.0, mu=4e-4, sd=0.8, hold=0.25):
+def _toy(n=1200, seed=1, seg=5.0, L=3500.0, mu=4e-4, sd=0.8, hold=0.25, coverage=None):
     """Pair sums of a cohort with pair-specific IBD rates (family effects) and coverage 0, 1/2,
-    3/4 or 1; IBD counts Poisson in segments of `seg` cM.  Returns the sums and the truth of
-    the full untransmitted classes."""
+    3/4 or 1 (or `coverage` for everyone); IBD counts Poisson in segments of `seg` cM.
+    Returns the sums and the truth of the full untransmitted classes."""
     rng = np.random.default_rng(seed)
     c = rng.choice([0.0, 0.5, 0.75, 1.0], size=n, p=[0.5, 0.25, 0.15, 0.1])
+    if coverage is not None:
+        c = np.full(n, float(coverage))
     fam = rng.integers(0, n // 3, n)
     ii, xx = np.triu_indices(n, 1)
     fe = rng.normal(0, sd, n // 3)
@@ -119,6 +121,22 @@ def test_calibrated_fill_toy():
     assert slopes['mean'] > 1.15
     assert slopes['ratio'] < 0.9
     assert abs(slopes['calibrated'] - 1) < 0.08
+
+
+def test_calibration_exposure_of_uu_on_the_kept_part():
+    """D_UU's exposure on the kept part is 4 c0_i c0_x / t0 (coverage(part=0) is a share of
+    the whole genome), so at full coverage every pair's kept exposure is 16 t0, and the
+    sampling variance per unit exposure is the Poisson one, mu seg / L (no rate variance)."""
+    seg, L, mu, hold = 5.0, 3500.0, 4e-4, 0.25
+    ps, ii, xx, out, truth, c, rho = _toy(n=400, seed=3, seg=seg, L=L, mu=mu, sd=0.0,
+                                          hold=hold, coverage=1.0)
+    t0 = 1 - hold
+    m = G._calib_moments(ps, np.arange(ps.n), np.ones(ps.keys.size, bool))
+    n_pairs = ps.n * (ps.n - 1) / 2
+    assert abs(m['S_E'] - 16 * t0 * n_pairs) < 1e-6 * n_pairs
+    cal = G.calibrate_fill(ps, n_blocks=20)
+    want = mu * seg / L
+    assert abs(cal.sigma2 / want - 1) < 0.05
 
 
 def _sums_of(F):

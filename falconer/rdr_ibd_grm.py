@@ -1354,9 +1354,12 @@ def _calib_moments(ps, people_idx, keep_pair):
     cw = ps.window > 0
     i, x = ps.i, ps.x
     sel = keep_pair & ~cw
-    # observed on the kept part, exposure E; held out covered U: Y on exposure F
+    # observed on the kept part, exposure E; held out covered U: Y on exposure F.  c0 is a
+    # share of the whole genome, so within the kept part (length t0 L) a person is covered on
+    # c0 / t0 of it and D_UU's exposure there is 4 t0 (c0_i / t0) (c0_x / t0) = 4 c0_i c0_x / t0
     O = (D0[:, :4]).sum(1)
-    E = 4 * (t0 + c0[i] + c0[x] + c0[i] * c0[x])
+    g0 = 1.0 / t0 if t0 > 0 else 0.0
+    E = 4 * (t0 + c0[i] + c0[x] + g0 * c0[i] * c0[x])
     Y = D1[:, 1] + D1[:, 2]
     F = 4 * (c1[i] + c1[x])
     allD = ps.classes()[:, :4].sum(1)
@@ -1372,7 +1375,7 @@ def _calib_moments(ps, people_idx, keep_pair):
     def tot(a, b, al, be, ga):
         return _pair_sum(a, b, people_idx, al, be, ga) - _pair_sum(a, b, nf, al, be, ga)
     N = tot(c, c, 1.0, 0.0, 0.0) - lst.sum() + sel.sum()
-    sumE = tot(c0, c0, 4 * t0, 4.0, 4.0) - E[lst].sum() + E[sel].sum()
+    sumE = tot(c0, c0, 4 * t0, 4.0, 4.0 * g0) - E[lst].sum() + E[sel].sum()
     sumF = tot(c1, c1, 0.0, 4.0, 0.0) - F[lst].sum() + F[sel].sum()
     sumEf = tot(c, c, 4.0, 4.0, 4.0) - Efull[lst].sum() + Efull[sel].sum()
     r = O[sel] / E[sel]

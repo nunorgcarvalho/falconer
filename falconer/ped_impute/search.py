@@ -31,8 +31,10 @@ over every pair of people of the block:
   $\pi_g = \log r_{d(R)} + \log e_R + \log N_R - \log \sum_{\mathcal D}(\ldots) - \log V_R$,
   split evenly over the $V_R$ variants (sides and lines) that the two people's sexes allow.
 * *ages*.  The joint Gaussian birth-year model on $H$ (`ages.joint_log_density`), summed over
-  the mirror images of the unoriented couples (one image is kept per hypothesis; with no ages
-  the sum is the multiplicity).
+  the distinct mirror images of the unoriented couples (one image is kept per hypothesis; with
+  no ages the sum is the multiplicity).  The density is summed over all $2^k$ flips of the k
+  mirror groups and divided by $2^k / m$ for m distinct images (`_log_stabilizer`; flips
+  coincide in symmetric structures such as double first cousins).
 
 For a block of two people with one uncertain pair this is exactly the layer-1 posterior (up to
 layer 1's renormalization of the parent-offspring gap at the minimum parental age).  With more
@@ -235,6 +237,26 @@ def _mirror_and_canon(P):
         return P._mirror_and_canon_c()
     masks, group = _mirror_info(P)
     return P.canonical_key(masks), masks, group
+
+
+def _log_stabilizer(M, P, n_groups, ckey=None):
+    """$\\log(2^k / m)$ for partition P with k = `n_groups` mirror groups and m distinct mirror
+    images (`Partition.multiplicity`): the age term sums over all $2^k$ flips of the groups,
+    which counts each distinct image $2^k / m$ times when flips coincide (double first
+    cousins: k = 2, m = 2), so this is subtracted to weigh a hypothesis by its distinct
+    images.  0 when k < 2 (one group always changes the partition).  Cached on `M` by the
+    canonical key when given."""
+    if n_groups < 2:
+        return 0.0
+    cache = M.__dict__.setdefault('_stab', {})
+    if ckey is not None:
+        v = cache.get(ckey)
+        if v is not None:
+            return v
+    v = max(n_groups * math.log(2.0) - math.log(P.multiplicity()), 0.0)
+    if ckey is not None:
+        cache[ckey] = v
+    return v
 
 
 def _images(P, masks, people=None, max_groups=None):
@@ -699,11 +721,13 @@ class _State:
     mass: float = 0.0
     n_gen: int = 0
     X: float = 0.0       # weighted per-pair phase terms (`_Model.extra`)
+    log_stab: float = 0.0  # log(2^n_groups / distinct images) (`_log_stabilizer`)
 
     @property
     def A(self):
         return sum(v[0] for v in self.ages.values()) + \
-            (self.n_groups - sum(v[1] for v in self.ages.values())) * math.log(2.0)
+            (self.n_groups - sum(v[1] for v in self.ages.values())) * math.log(2.0) - \
+            self.log_stab
 
 
 @dataclass
@@ -777,7 +801,8 @@ class _Search:
         ages = {comp: M.age_component(q, comp, group)
                 for comp in _components(rel, range(M.n))}
         st = _State(P=P, depth=depth, rel=rel, E=E, G=G, ages=ages, n_groups=len(masks),
-                    decided=decided, key=ckey, masks=masks, n_gen=n_gen)
+                    decided=decided, key=ckey, masks=masks, n_gen=n_gen,
+                    log_stab=_log_stabilizer(M, P, len(masks), ckey))
         if M.ev is not None:
             st.X = sum(M.extra(k, c) for k, c in rel.items())
         st.score = st.E + st.G + st.A + st.X
@@ -990,7 +1015,8 @@ class _Search:
             ages[comp] = M.age_component(q, comp, group)
         nst = _State(P=P2, depth=t + 1, rel=rel, E=E, G=st.G + prior, ages=ages,
                      n_groups=len(masks), decided=st.decided + (('x', code),),
-                     key=ckey, masks=masks, n_gen=st.n_gen + 1, X=X)
+                     key=ckey, masks=masks, n_gen=st.n_gen + 1, X=X,
+                     log_stab=_log_stabilizer(M, P2, len(masks), ckey))
         nst.score = nst.E + nst.G + nst.A + nst.X
         return self.finish(nst)
 
@@ -1008,7 +1034,7 @@ class _Search:
                                   ages=st.ages, n_groups=st.n_groups,
                                   decided=st.decided + (dec,), key=st.key,
                                   masks=st.masks, score=st.score, n_gen=st.n_gen,
-                                  X=st.X))
+                                  X=st.X, log_stab=st.log_stab))
         mx, ms = self._term(t, cur)
         have = 0.0 if cur == _UN else M.delta(d['key'], cur) + M.extra(d['key'], cur)
         pend = [_Pending(st, c, st.bound - mx + d['est'][c] - have,

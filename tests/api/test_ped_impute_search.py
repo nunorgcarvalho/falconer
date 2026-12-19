@@ -116,6 +116,23 @@ def test_two_people_reproduce_layer1():
     assert np.abs(br.pair_post[r] - res.post[r]).max() < 0.01
 
 
+
+def test_symmetric_structures_count_distinct_mirror_images():
+    """Double first cousins have two mirror groups whose joint flip gives the same pedigree
+    (2 distinct images, not 4): two people between first and double first cousins, in a
+    cohort without birth years, get layer 1's posterior (the age term is the number of
+    distinct images, log 2 for both types), with no $\\log 2$ excess for the double cousins."""
+    x = {'ibd1': 0.32, 'ibd2': 0.035, 'n_seg_merged': NAN}
+    res, L2, b = case([1, 0], [NAN, NAN], [(0, 1, x)], cohort_years=False)
+    br = Se.search_block(L2, res, b, eps_cand=0.0, delta=np.inf)
+    r = row_of(res, 0, 1)[0]
+    assert p_of(res, res.post, 0, 1, 'u2v2a4') > 0.1 and p_of(res, res.post, 0, 1, 'u2v2a2') > 0.01
+    assert np.allclose(br.pair_post[r], res.post[r], atol=1e-9)
+    for h in br.hypotheses:
+        if h.types.get((0, 1)) in ('u2v2a4', 'u2v2a2'):
+            assert abs(h.ages - np.log(h.partition.multiplicity())) < 1e-12
+
+
 # ---- the fixed small cases of design section 9 -----------------------------------------------
 
 def test_trio_orients_parent_offspring_without_ages():

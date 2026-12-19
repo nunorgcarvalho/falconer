@@ -521,3 +521,33 @@ def test_fit_classes_threshold_term_is_exact_in_expectation(sim):
     assert np.abs(rdr_ibd.v_from_theta(th) - sim['v']).max() > 1e-3
     with pytest.raises(ValueError, match='ClassMap'):
         rdr_ibd.fit_classes(tab, sim['y'], grm=grm, **{k: v for k, v in kw.items() if k != 'map_se'})
+
+
+def test_constrained_vp(sim):
+    """v_p from the class fit with v_o, v_op fixed at the contrast's: exact when the class
+    coefficients agree with them (spare equations 0), the plugged-in values' variance carried
+    over, and on a simulated draw unbiased within its SE."""
+    from types import SimpleNamespace
+    v = np.array([0.4, 0.1, 0.15])
+    B = 30
+    rng = np.random.default_rng(1)
+    lt = rdr_ibd.V_TO_THETA @ v + 0.01 * rng.normal(size=(B, 3))
+    lv = v[:2] + 0.01 * rng.normal(size=(B, 2))
+    cls = SimpleNamespace(theta=rdr_ibd.V_TO_THETA @ v, theta_cov=np.diag([1e-4, 2e-4, 3e-4]), loo_theta=lt)
+    con = SimpleNamespace(v_o=v[0], v_op=v[1], v_o_se=0.02, v_op_se=0.03, loo_v_o=lv[:, 0], loo_v_op=lv[:, 1])
+    r = rdr_ibd.constrained_vp(cls, con)
+    assert r.v[2] == pytest.approx(v[2], abs=1e-12) and np.allclose(r.spare, 0, atol=1e-12)
+    assert r.check_stat == pytest.approx(0, abs=1e-10) and r.check_df == 2
+    assert r.v_se[0] == pytest.approx(0.02) and r.v_se[1] == pytest.approx(0.03)
+    assert r.cross_covariance == 'jackknife' and np.isfinite(r.v_p_se_jackknife)
+    ro = rdr_ibd.constrained_vp(cls, con, combine='ols', cross=False)
+    assert ro.v[2] == pytest.approx(v[2], abs=1e-12) and ro.cross_covariance == 'none'
+    # a simulated draw: the class fit (true classes) and the contrast on the same blocks
+    tt = dict(sim['table'])
+    tt.update(sim['true'])
+    rc = rdr_ibd.fit_classes(tt, sim['y'], sibship=sim['sibship'], n_blocks=40, n_probes=50)
+    rt = rdr_ibd.fit_contrast(sim['table'], sim['y'], coverage=sim['coverage'], sibship=sim['sibship'],
+                              n_blocks=40)
+    rr = rdr_ibd.constrained_vp(rc, rt)
+    assert abs(rr.v[2] - sim['v'][2]) < 4 * rr.v_se[2] and rr.v_se[2] > 0
+    assert np.isfinite(rr.check_p) and rr.get('var', 'p').estimate == rr.v[2]

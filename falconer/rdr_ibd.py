@@ -99,6 +99,11 @@ values on the same blocks (then se='jackknife').  The overidentification statist
 (b - L theta_GLS)' S_b^-1 (b - L theta_GLS) ~ chi2(C - 3) tests the map (Hansen's J, on the
 GLS residual whatever `combine` is: the OLS residual weighted by S_b^-1 is not chi2).
 
+`constrained_vp` takes v_o and v_op from the contrast (estimator 2), which needs neither the fill
+nor the threshold term, and solves the class fit's three equations theta_hat = V_TO_THETA v for
+v_p alone (weighted least squares); the two spare equations check the map.  Its SE carries the
+plugged-in values' uncertainty and their covariance with the class fit (joint jackknife).
+
 Calibration (tests/api/_rdr_ibd_sim.py, unlinked loci, one deme, coverage about 0.5 from
 siblings, n about 1500, v = (0.4, 0.1, 0.15), 200 phenotypes over 10 structures): with the
 identity calibration on the observed classes, sibships left out, v_o, v_op, v_p unbiased
@@ -206,7 +211,8 @@ import numpy as np
 
 from .results import Result
 
-__all__ = ['ClassFitResult', 'ContrastResult', 'CorrelationResult', 'fit_classes', 'fit_contrast',
+__all__ = ['ClassFitResult', 'ContrastResult', 'CorrelationResult', 'ConstrainedResult', 'fit_classes',
+           'fit_contrast', 'constrained_vp',
            'direct_population_correlation', 'theta_from_v', 'v_from_theta',
            'THETA_TO_V', 'V_TO_THETA', 'CLASS_COLUMNS', 'CONTRAST_COLUMNS', 'IDENTITY_CALIBRATION']
 
@@ -912,6 +918,109 @@ def _contrast_result(res, sres, t, k, B, k0, se, sib_regression, side_i, i, t0, 
         diagnostics=dict(res.diagnostics, n_sides_i=int(side_i.sum()), n_table_rows=int(len(i))))
     out.timing = dict(total=time.time() - t0)
     return out
+
+
+@dataclass
+class ConstrainedResult(Result):
+    """The result of `constrained_vp`.
+
+    table() estimates:
+        var[o|op]               v_o, v_op fixed at the contrast's values (with their SEs)
+        var[p]                  v_p, the one unknown of the class fit's three equations
+        spare[TT|x|UU]          the equations' residuals theta_hat - theta(v) (two degrees of
+                                freedom): a check of the class map
+    v_cov                       (3, 3) covariance of (v_o, v_op, v_p), the plugged-in values'
+                                uncertainty and their covariance with the class fit included
+    check_stat, check_df, check_p   the residuals' chi^2 (df 2)
+    v_p_se_jackknife            the joint delete-one-block SE of v_p (aligned blocks)"""
+    v: np.ndarray
+    v_se: np.ndarray
+    v_cov: np.ndarray
+    theta: np.ndarray
+    spare: np.ndarray
+    spare_se: np.ndarray
+    spare_cov: np.ndarray
+    check_stat: float
+    check_df: int
+    check_p: float
+    combine: str
+    v_p_se_jackknife: float = np.nan
+    cross_covariance: str = 'none'
+    loo_v_p: np.ndarray = field(default=None, repr=False)
+
+    _dict_exclude = ('loo_v_p',)
+
+    def _params(self):
+        for k, nm in enumerate(V_NAMES):
+            yield 'var', nm, (), self.v[k], self.v_se[k]
+        for k, nm in enumerate(THETA_NAMES):
+            yield 'spare', nm, (), self.spare[k], self.spare_se[k]
+
+
+def constrained_vp(classes, contrast, *, combine='gls', cross=True):
+    """v_p from the class fit with v_o and v_op fixed at the contrast's values (design section 10,
+    plan (c); [M52-design] ruling on the class map): theta_hat = V_TO_THETA (v_o, v_op, v_p) is
+    three equations in the one unknown v_p, solved by weighted least squares; the two spare
+    equations check the class map.  Returns a ConstrainedResult.
+
+    classes   ClassFitResult (`fit_classes`, best with the HE map of a ClassMap)
+    contrast  ContrastResult (`fit_contrast`) of the same phenotype
+    combine   'gls' (default: weights the inverse covariance of theta_hat - V_TO_THETA[:, :2]
+              (v_o, v_op)) or 'ols'
+    cross     True (default): their covariance with the class fit from the joint delete-one-block
+              values when both fits have the same blocks (same family labels and n_blocks), as
+              `direct_population_correlation` does; else they are treated as independent
+
+    The standard errors carry the uncertainty of theta_hat (classes.theta_cov), of the plugged-in
+    v_o and v_op (their joint jackknife covariance) and, with cross, their covariance."""
+    if combine not in ('gls', 'ols'):
+        raise ValueError("combine must be 'gls' or 'ols', got %r" % (combine,))
+    th = np.asarray(classes.theta, dtype=np.float64)
+    St = np.asarray(classes.theta_cov, dtype=np.float64)
+    v12 = np.array([contrast.v_o, contrast.v_op], dtype=np.float64)
+    lv = np.column_stack([contrast.loo_v_o, contrast.loo_v_op])
+    B = lv.shape[0]
+    f_ = (B - 1) / B
+    Dv = lv - lv.mean(0)
+    Sv = f_ * Dv.T @ Dv
+    Sv[1, 1] = contrast.v_op_se ** 2                    # the contrast's own SE for v_op
+    Sv[0, 0] = contrast.v_o_se ** 2
+    lt = classes.loo_theta
+    aligned = cross and lt is not None and lt.shape[0] == B and np.all(np.isfinite(lt))
+    Ctv = np.zeros((3, 2))
+    if aligned:
+        Dt = lt - lt.mean(0)
+        Ctv = f_ * Dt.T @ Dv
+    V12 = V_TO_THETA[:, :2]
+    g = V_TO_THETA[:, 2]
+    yv = th - V12 @ v12
+    Sy = St + V12 @ Sv @ V12.T - Ctv @ V12.T - V12 @ Ctv.T
+    W = np.linalg.pinv(Sy) if combine == 'gls' else np.eye(3)
+    a = (g @ W) / float(g @ W @ g)
+    vp = float(a @ yv)
+    var_vp = float(a @ Sy @ a)
+    # covariances of (v_o, v_op, v_p): v_p = a theta_hat - a V12 v12
+    c12 = Ctv.T @ a - Sv @ V12.T @ a                    # Cov(v12, v_p)
+    vcov = np.zeros((3, 3))
+    vcov[:2, :2] = Sv
+    vcov[:2, 2] = vcov[2, :2] = c12
+    vcov[2, 2] = var_vp
+    v = np.r_[v12, vp]
+    r = yv - g * vp
+    Ir = np.eye(3) - np.outer(g, a)
+    Sr = Ir @ Sy @ Ir.T
+    stat = float(r @ np.linalg.pinv(Sr, rcond=1e-10) @ r)
+    from scipy.stats import chi2
+    pval = float(chi2.sf(stat, 2))
+    loo_vp, se_jk = None, np.nan
+    if aligned:
+        loo_vp = (lt - lv @ V12.T) @ a
+        se_jk = float(np.sqrt(f_ * np.sum((loo_vp - loo_vp.mean()) ** 2)))
+    return ConstrainedResult(v=v, v_se=np.sqrt(np.maximum(np.diag(vcov), 0.0)), v_cov=vcov,
+                             theta=V_TO_THETA @ v, spare=r, spare_se=np.sqrt(np.maximum(np.diag(Sr), 0.0)),
+                             spare_cov=Sr, check_stat=stat, check_df=2, check_p=pval, combine=combine,
+                             v_p_se_jackknife=se_jk, cross_covariance='jackknife' if aligned else 'none',
+                             loo_v_p=loo_vp)
 
 
 @dataclass

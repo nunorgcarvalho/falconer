@@ -214,7 +214,11 @@ class Standardized(object):
         with np.errstate(divide='ignore', invalid='ignore'):
             p = s / (2.0 * nobs)
         self.freq, self.n_obs = p, nobs
-        poly = (nobs > 0) & (p > 0) & (p < 1)
+        # a SNP heterozygous in every individual has p = 0.5 but a zero centered column: it is
+        # not counted as polymorphic (it inflated m_poly, the scaling of the GRM)
+        with np.errstate(invalid='ignore'):
+            q0 = ss - 4.0 * p * p * nobs
+        poly = (nobs > 0) & (p > 0) & (p < 1) & (q0 > 1e-8 * np.maximum(nobs, 1))
         self.polymorphic = poly
         self.m_poly = int(poly.sum())
         sd = np.sqrt(2.0 * p * (1.0 - p), where=poly, out=np.zeros(m))

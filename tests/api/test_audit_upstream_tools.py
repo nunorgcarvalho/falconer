@@ -508,3 +508,14 @@ def test_pca_randomized_small_matrix_converges():
     r3 = P.pca(G3, k=10, method='randomized', block=6, seed=1)
     e3 = P.pca(G3, k=10, method='exact')
     assert np.allclose(r3.values, e3.values, rtol=1e-6)
+
+
+# --- #32 PCA: a SNP heterozygous in everyone is not polymorphic --------------------------------
+def test_pca_all_heterozygous_snp_not_counted():
+    from falconer import pca as P
+    rng = np.random.default_rng(32)
+    G = rng.binomial(2, rng.uniform(0.1, 0.9, 60), size=(80, 60)).astype(float)
+    Gh = np.column_stack([G, np.ones(80)])                  # one all-heterozygous SNP
+    a = P.pca(G, k=4, method='exact')
+    b = P.pca(Gh, k=4, method='exact')
+    assert np.allclose(b.values, a.values, rtol=1e-10)      # was scaled by 60/61

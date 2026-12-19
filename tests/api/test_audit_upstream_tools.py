@@ -147,3 +147,29 @@ def test_smr_pchisqsum_finite_at_extremes():
         assert f(0.0, lam) == pytest.approx(1.0)
         assert f(1e6, lam) < 1e-100
         assert abs(f(10.0, lam) - smr._py_pchisqsum(10.0, lam)) < 1e-12
+
+
+# --- #25 PRS-CS parser: one allele test order for BETA and for the LD sign (FLP) --------------
+def test_prscs_parse_ambiguous_snp_consistent_sign(tmp_path):
+    P = import_tool('fastprscs', 'parse')
+    # SNP, reference alleles (= summary statistics), .bim alleles
+    rows = [('s1', 'A', 'T', 'T', 'A'), ('s2', 'C', 'G', 'G', 'C'), ('s3', 'A', 'G', 'G', 'A'),
+            ('s4', 'A', 'G', 'A', 'G'), ('s5', 'A', 'T', 'A', 'T'), ('s6', 'A', 'G', 'C', 'T')]
+
+    class _Ref:
+        def get(self, chrom):
+            return dict(SNP=[r[0] for r in rows], A1=[r[1] for r in rows], A2=[r[2] for r in rows],
+                        MAF=[0.3] * len(rows), BP=list(range(len(rows))), CHR=[1] * len(rows))
+
+    class _Bim:
+        def get(self, chrom):
+            return [(r[0], r[3], r[4]) for r in rows]
+
+    f = tmp_path / 'sst.txt'
+    f.write_text('SNP A1 A2 BETA SE\n' + ''.join('%s %s %s 0.1 0.01\n' % r[:3] for r in rows))
+    out = P.parse_sumstats(_Ref(), _Bim(), P.Sumstats(str(f)), 10000, 1)
+    assert out['n_comm'] == len(rows)
+    # the summary statistics carry the reference alleles, so BETA and the LD must flip together:
+    # the relative sign FLP * sign(BETA) is +1 for every SNP (was -1 for s1 and s2)
+    rel = np.array(out['FLP']) * np.sign(out['BETA'])
+    assert (rel == 1).all(), dict(zip(out['SNP'], rel))

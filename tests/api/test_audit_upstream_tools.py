@@ -217,3 +217,16 @@ def test_susie_get_cs_dead_component_does_not_shadow_live():
         f.V = np.array(V)
         r = S.get_cs(f, coverage=0.9, min_abs_corr=None)
         assert len(r.cs) == 1, V                         # V = [0, 1] gave 0 sets
+
+
+# --- #29b SuSiE susie_ss: X_colmeans follows the maf filter -----------------------------------
+def test_susie_ss_maf_filter_subsets_colmeans():
+    from falconer import susie as S
+    X, y = _susie_toy(p=30)
+    Xc, yc = X - X.mean(0), y - y.mean()
+    maf = np.r_[np.zeros(3), np.full(27, 0.3)]
+    f = S.susie_ss(Xc.T @ Xc, Xc.T @ yc, yc @ yc, len(y), L=2, X_colmeans=X.mean(0), y_mean=y.mean(),
+                   maf=maf, maf_thresh=0.01)                 # was ValueError (length mismatch)
+    g = S.susie_ss(Xc[:, 3:].T @ Xc[:, 3:], Xc[:, 3:].T @ yc, yc @ yc, len(y), L=2,
+                   X_colmeans=X.mean(0)[3:], y_mean=y.mean())
+    assert np.allclose(f.pip, g.pip) and np.allclose(f.intercept, g.intercept)

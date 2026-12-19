@@ -512,6 +512,8 @@ def susie_ss(XtX, Xty, yty, n, L=10, X_colmeans=None, y_mean=None, maf=None, maf
         XtX = np.ascontiguousarray(XtX[np.ix_(idx, idx)])
         Xty = Xty[idx]
         prior_weights = None if prior_weights is None else np.asarray(prior_weights)[idx]
+        if X_colmeans is not None and np.ndim(X_colmeans) > 0:
+            X_colmeans = np.asarray(X_colmeans, dtype=np.float64)[idx]
         names = None if names is None else np.asarray(names, dtype=object)[idx]
     if np.isnan(XtX).any():
         raise ValueError('Input XtX matrix contains NAs.')

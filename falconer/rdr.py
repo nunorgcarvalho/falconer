@@ -1106,7 +1106,9 @@ def fit(grms, y, pcs=None, X=None, *, direct_pcs=None, min_segregation=None, pc_
                 pc_beta_cov = np.asarray(r.beta_cov, float)[np.ix_(keep, keep)]
                 cols = [pnames.index(names[j]) for j in keep]
             else:
-                pc_beta, pc_beta_cov, cols = _ols_pc_effects(G, yk, Xk, Call, var, n_threads)
+                pc_beta, pc_beta_cov, cols = _ols_pc_effects(G, yk, Xk, Call, var, n_threads,
+                                                             low_rank=fit_kw.get('low_rank'),
+                                                             names=comps)
             if wact:
                 # within_n: (a, b) on [P, C] from the fit on [P, D_w, N] (N discarded)
                 nc = Call.shape[1]
@@ -1223,10 +1225,38 @@ class _SharedFit(object):
         return r
 
 
-def _ols_pc_effects(G, y, X, C, var, n_threads):
+def _low_rank_symv(G, k, A, P, Q, listed):
+    """K_k A for a sparse component with a low-rank part (`falconer.he_pairs` module notes):
+    the stored values on its stored pairs (nonzero off-diagonal entries, and the `listed` pairs
+    stored as 0), its own diagonal, and (P Q')_ix on every other pair i != x."""
+    import scipy.sparse as sps
+    from .he_pairs import _rowdot
+    S = sps.csr_matrix(G.mats[k]) if hasattr(G, 'mats') else None
+    if S is None:
+        raise ValueError('low_rank needs sparse relationship matrices')
+    U = sps.triu(S, k=1).tocoo()
+    U.sum_duplicates()
+    nz = U.data != 0                                    # explicit zeros are not stored pairs
+    r_, c_ = U.row[nz].astype(np.int64), U.col[nz].astype(np.int64)    # (as he_pairs._upper)
+    if listed is not None:
+        li, lx = (np.asarray(v, dtype=np.int64) for v in listed)
+        ok = li != lx
+        r_, c_ = np.r_[r_, np.minimum(li, lx)[ok]], np.r_[c_, np.maximum(li, lx)[ok]]
+    n = S.shape[0]
+    if r_.size:
+        key = np.unique(r_ * n + c_)
+        r_, c_ = key // n, key % n
+    lv = _rowdot(P[r_], Q[c_])                          # low-rank values on the stored pairs
+    Lst = sps.coo_matrix((np.r_[lv, lv], (np.r_[r_, c_], np.r_[c_, r_])), shape=(n, n)).tocsr()
+    out = np.asarray(S @ A) + P @ (Q.T @ A) - np.asarray(Lst @ A)
+    return out - _rowdot(P, Q)[:, None] * A
+
+
+def _ols_pc_effects(G, y, X, C, var, n_threads, low_rank=None, names=None):
     """OLS effects of the PC columns in the regression on [1, X, C] (what HE projects out),
-    their covariance (A'A)^-1 A'V A (A'A)^-1 at V = sum_k var_k K_k + var_e I, and the
-    positions of the PC columns kept (the rest are linearly dependent)."""
+    their covariance (A'A)^-1 A'V A (A'A)^-1 at V = sum_k var_k K_k + var_e I (each K_k with
+    its low-rank part on the unstored pairs, `low_rank` as in `rdr.fit`, on the rows used), and
+    the positions of the PC columns kept (the rest are linearly dependent)."""
     n = len(y)
     A = np.column_stack([np.ones(n)] + ([] if X is None else [X]) + [C])
     Qa, Ra = np.linalg.qr(A)
@@ -1240,9 +1270,17 @@ def _ols_pc_effects(G, y, X, C, var, n_threads):
     AtA_inv = np.linalg.inv(A.T @ A)
     beta = AtA_inv @ (A.T @ y)
     K = G.K
+    lr, listed = {}, {}
+    if low_rank is not None:
+        from .he_pairs import _low_rank_arg
+        lr, listed = _low_rank_arg(low_rank, list(names if names is not None else G.names), n)
     VA = var[K] * A
     for kk in range(K):
-        VA = VA + var[kk] * G.symv(kk, A)
+        nm = list(names if names is not None else G.names)[kk]
+        if lr.get(nm) is not None:
+            VA = VA + var[kk] * _low_rank_symv(G, kk, A, *lr[nm], listed.get(nm))
+        else:
+            VA = VA + var[kk] * G.symv(kk, A)
     covb = AtA_inv @ (A.T @ VA) @ AtA_inv
     pcs_set = set(pc_cols.tolist())
     sel = [i for i, c in enumerate(np.flatnonzero(keep)) if c in pcs_set]

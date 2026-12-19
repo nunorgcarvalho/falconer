@@ -552,6 +552,19 @@ def test_sparse_missing_rows_subset_the_pair_sets():
     np.testing.assert_allclose(a.var, b.var, rtol=1e-10)
 
 
+def test_sparse_low_rank_pc_effects_match_dense():
+    """rdr.fit on sparse matrices with a low-rank part and PCs: the PC effects' covariance (and
+    so pc_var's standard error) uses the whole matrices, low-rank part included, as the same
+    matrices stored densely do."""
+    import scipy.sparse as sps
+    sparse, dense, lr, C, y = _sparse_lr_toy()
+    a = rdr.fit(sparse, y, pcs=C, method='he', low_rank=lr)
+    b = rdr.fit([sps.csr_matrix(D) for D in dense], y, pcs=C, method='he')
+    np.testing.assert_allclose(a.var, b.var, rtol=1e-8, atol=1e-10)
+    np.testing.assert_allclose(a.pc_var, b.pc_var, rtol=1e-8, atol=1e-10)
+    np.testing.assert_allclose(a.pc_var_se, b.pc_var_se, rtol=1e-8, atol=1e-10)
+
+
 def test_ols_pc_effects_keeps_small_scale_independent_columns():
     """The PC columns kept by the sparse fit's OLS step: an exact duplicate of an earlier column
     is dropped, an independent column is kept however small its scale against the others

@@ -169,6 +169,7 @@ import os
 import json
 import time
 import warnings
+import ctypes
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
@@ -735,7 +736,10 @@ class BlockEvidence:
                     st, en = np.array(ps, float), np.array(pe, float)
                     h = np.array(ph, np.int64)
             order = np.lexsort((st, c))
-            o = (c[order], st[order], en[order], h[order])
+            o = (np.ascontiguousarray(c[order], dtype=np.int64),
+                 np.ascontiguousarray(st[order], dtype=np.float64),
+                 np.ascontiguousarray(en[order], dtype=np.float64),
+                 np.ascontiguousarray(h[order], dtype=np.int8))
             self._obs[k] = o
         return o
 
@@ -749,7 +753,24 @@ class BlockEvidence:
 
     def _chrom_loglik(self, a, b, rate_gap, rate_in):
         c, st, en, h = self.observations(a, b)
+        m = int(c.size)
+        if m == 0:
+            return {}
         bw = self.p.switch_per_cm + self.p.mosaic_per_cm
+        lib = G._seg_lib()
+        if lib is not None:
+            out_ch = np.empty(m, dtype=np.int64)
+            out_ll = np.empty(m, dtype=np.float64)
+            nch = ctypes.c_int64(0)
+            rc = lib.ped_hmm_forward_chroms(
+                m, c.ctypes.data, st.ctypes.data, en.ctypes.data, h.ctypes.data,
+                float(self.p.seg_error), float(rate_gap), float(rate_in),
+                float(bw), float(self.p.overlap_tol_cm),
+                out_ch.ctypes.data, out_ll.ctypes.data, ctypes.byref(nch),
+            )
+            if rc == 0:
+                k = int(nch.value)
+                return dict(zip(out_ch[:k].tolist(), out_ll[:k].tolist()))
         out = {}
         for ch in np.unique(c).tolist():
             k = c == ch

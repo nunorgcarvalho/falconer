@@ -83,7 +83,7 @@ import ctypes
 import itertools
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import scipy.sparse as sp
@@ -212,6 +212,31 @@ def _bind_slots_lib(lib):
     ]
     lib.ped_child_affected_rels.restype = c_i32
 
+    lib.ped_probe_typer_affected.argtypes = [
+        c_i32, c_i32, c_i32,
+        c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_i32,
+        c_i32, c_i32,
+        c_i32, c_i8, c_i32, c_i32, c_i32,
+        c_vp, c_vp, c_vp, c_vp,
+        ctypes.POINTER(c_i8), ctypes.POINTER(c_i32), ctypes.POINTER(c_i32), ctypes.POINTER(c_i32),
+        c_vp, ctypes.POINTER(c_i32),
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+    ]
+    lib.ped_probe_typer_affected.restype = c_i32
+
+    lib.ped_apply_flip.argtypes = [
+        c_i32, c_i32, c_i32,
+        c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_i32, c_d,
+        c_vp,
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_vp,
+        ctypes.POINTER(c_i32),
+    ]
+    lib.ped_apply_flip.restype = ctypes.c_int
+
     lib.ped_henderson_dense.argtypes = [
         c_i32, c_vp, c_vp,
         c_i32, c_vp, c_i32,
@@ -238,11 +263,12 @@ def _slots_lib():
 
 
 def _scratch(N, n):
-    """Thread-local reusable output buffers for ped_identify_and_quotient and mirror/canon."""
+    """Thread-local reusable output buffers for ped_identify_and_quotient, probe, and mirror/canon."""
     buf = getattr(_TLS, 'slots_buf', None)
     if buf is None or buf['cap_N'] < N or buf['cap_n'] < n:
         cN = max(N, 256)
         cn = max(n, 32)
+        cW = max((cN + 63) >> 6, 1)
         mp = max(cn * (cn - 1) // 2, 64)
         parent = np.empty(cN, dtype=np.int32)
         size = np.empty(cN, dtype=np.int32)
@@ -264,6 +290,10 @@ def _scratch(N, n):
         pg = np.empty(cN, dtype=np.int32)
         flip = np.empty(cN, dtype=np.uint8)
         rgs = np.empty(cN, dtype=np.uint32)
+        topo = np.empty(cN, dtype=np.int32)
+        tpos = np.empty(cN, dtype=np.int32)
+        anc = np.empty((cN, cW), dtype=np.uint64)
+        desc = np.empty((cN, cW), dtype=np.uint64)
         aff_p = np.empty(cn, dtype=np.int32)
         pa = np.empty(mp, dtype=np.int32)
         pb = np.empty(mp, dtype=np.int32)
@@ -272,11 +302,12 @@ def _scratch(N, n):
         pv = np.empty(mp, dtype=np.int32)
         paa = np.empty(mp, dtype=np.int32)
         buf = {
-            'cap_N': cN, 'cap_n': cn, 'cap_mp': mp,
+            'cap_N': cN, 'cap_n': cn, 'cap_W': cW, 'cap_mp': mp,
             'parent': parent, 'size': size, 'csex': csex, 'row': row, 'up': up, 'pin': pin,
             'cls': cls, 'mother': mother, 'father': father, 'qsex': qsex, 'qrow': qrow,
             'qpin': qpin, 'level': level, 'nor': nor, 'info': info, 'pairs': pairs,
             'cg': cg, 'pg': pg, 'flip': flip, 'rgs': rgs,
+            'topo': topo, 'tpos': tpos, 'anc': anc, 'desc': desc,
             'aff_p': aff_p, 'pa': pa, 'pb': pb, 'pkind': pkind, 'pu': pu, 'pv': pv, 'paa': paa,
             'parent_p': parent.ctypes.data, 'size_p': size.ctypes.data,
             'csex_p': csex.ctypes.data, 'row_p': row.ctypes.data,
@@ -288,11 +319,15 @@ def _scratch(N, n):
             'info_p': info.ctypes.data, 'pairs_p': pairs.ctypes.data,
             'cg_p': cg.ctypes.data, 'pg_p': pg.ctypes.data,
             'flip_p': flip.ctypes.data, 'rgs_p': rgs.ctypes.data,
+            'topo_p': topo.ctypes.data, 'tpos_p': tpos.ctypes.data,
+            'anc_p': anc.ctypes.data, 'desc_p': desc.ctypes.data,
             'aff_p_p': aff_p.ctypes.data, 'pa_p': pa.ctypes.data, 'pb_p': pb.ctypes.data,
             'pkind_p': pkind.ctypes.data, 'pu_p': pu.ctypes.data, 'pv_p': pv.ctypes.data,
             'paa_p': paa.ctypes.data,
             'out_nc': ctypes.c_int32(0), 'out_ng': ctypes.c_int32(0),
             'out_naff': ctypes.c_int32(0),
+            'out_ab_kind': ctypes.c_int8(0), 'out_ab_u': ctypes.c_int32(0),
+            'out_ab_v': ctypes.c_int32(0), 'out_ab_aa': ctypes.c_int32(0),
             'out_mult': ctypes.c_uint64(0), 'out_ov': ctypes.c_int32(0),
         }
         _TLS.slots_buf = buf
@@ -447,14 +482,20 @@ class _BitmaskTyper:
         self.q = q
         self.C = q.n_classes
         self.W = max((self.C + 63) >> 6, 1)
-        self.m = np.ascontiguousarray(q.mother, dtype=np.int32)
-        self.f = np.ascontiguousarray(q.father, dtype=np.int32)
+        qm, qf = q.mother, q.father
+        if qm.dtype == np.int32 and qm.flags.c_contiguous and qf.dtype == np.int32 and qf.flags.c_contiguous:
+            self.m = qm
+            self.f = qf
+            _, self._m_ptr, self._f_ptr, _, _, _ = q._c_ptrs()
+        else:
+            self.m = np.ascontiguousarray(qm, dtype=np.int32)
+            self.f = np.ascontiguousarray(qf, dtype=np.int32)
+            self._m_ptr = self.m.ctypes.data
+            self._f_ptr = self.f.ctypes.data
         self.topo = np.empty(self.C, dtype=np.int32)
         self.topo_pos = np.empty(self.C, dtype=np.int32)
         self.anc = np.empty((self.C, self.W), dtype=np.uint64)
         self.desc = np.empty((self.C, self.W), dtype=np.uint64)
-        self._m_ptr = self.m.ctypes.data
-        self._f_ptr = self.f.ctypes.data
         self._topo_ptr = self.topo.ctypes.data
         self._tpos_ptr = self.topo_pos.ctypes.data
         self._anc_ptr = self.anc.ctypes.data
@@ -540,18 +581,29 @@ class _BitmaskTyper:
                 idx += 1
         return rel
 
-    def child_affected_rels(self, q0_cls, nodes):
+    def child_affected_rels(self, q0_cls, nodes, *, q0_cls_p=None, nodes_p=None):
         """(aff_people_list, [(a, b, raw_code), ...]) for all affected related pairs in child()."""
         q_cls = self.q.cls
-        nd = np.ascontiguousarray(nodes, dtype=np.int32)
-        np_ = int(nd.size)
+        q_cls_p = self.q._c_ptrs()[0]
+        if q0_cls_p is None:
+            q0_cls_p = q0_cls.ctypes.data
+        if nodes_p is not None:
+            np_ = int(nodes.size)
+            nd_p = nodes_p
+        elif nodes.dtype == np.int32 and nodes.flags.c_contiguous:
+            np_ = int(nodes.size)
+            nd_p = nodes.ctypes.data
+        else:
+            nd = np.ascontiguousarray(nodes, dtype=np.int32)
+            np_ = int(nd.size)
+            nd_p = nd.ctypes.data
         buf = _scratch(int(q_cls.size), np_)
         npairs = int(self._lib.ped_child_affected_rels(
             int(q_cls.size), self.C, self.W,
-            q_cls.ctypes.data, q0_cls.ctypes.data,
+            q_cls_p, q0_cls_p,
             self._m_ptr, self._f_ptr,
             self._topo_ptr, self._tpos_ptr, self._anc_ptr, self._desc_ptr,
-            nd.ctypes.data, np_,
+            nd_p, np_,
             buf['aff_p_p'], ctypes.byref(buf['out_naff']),
             buf['pa_p'], buf['pb_p'], buf['pkind_p'],
             buf['pu_p'], buf['pv_p'], buf['paa_p'],
@@ -1136,10 +1188,28 @@ class Quotient:
     pinned: np.ndarray
     level: np.ndarray
     node_of_row: np.ndarray
+    _cptrs: object = field(default=None, init=False, repr=False, compare=False)
+    _qpin_u8: object = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def n_classes(self):
         return len(self.mother)
+
+    def _c_ptrs(self):
+        ptrs = self._cptrs
+        if ptrs is None:
+            qpin_u8 = self.pinned.view(np.uint8)
+            ptrs = (
+                self.cls.ctypes.data,
+                self.mother.ctypes.data,
+                self.father.ctypes.data,
+                self.row.ctypes.data,
+                qpin_u8.ctypes.data,
+                self.node_of_row.ctypes.data,
+            )
+            object.__setattr__(self, '_qpin_u8', qpin_u8)
+            object.__setattr__(self, '_cptrs', ptrs)
+        return ptrs
 
 
 @dataclass(frozen=True)
@@ -1196,6 +1266,23 @@ class Partition:
         self._H = None
         self._ty = None
         self._canon = None
+        self._cptrs = None
+
+    def _p_ptrs(self):
+        ptrs = self._cptrs
+        if ptrs is None:
+            ptrs = (
+                self._parent.ctypes.data,
+                self._size.ctypes.data,
+                self._csex.ctypes.data,
+                self._row.ctypes.data,
+                self._up.ctypes.data,
+                self._pin.ctypes.data,
+                self.sex.ctypes.data,
+                self.birth_year.ctypes.data if self._has_ages else None,
+            )
+            self._cptrs = ptrs
+        return ptrs
 
     def __getstate__(self):
         """Compact pickle state: skips cached `_Layout` tables (`_L`) and lazily rebuilt
@@ -1242,6 +1329,7 @@ class Partition:
         self._H = None
         self._ty = None
         self._canon = self if is_canon else None
+        self._cptrs = None
 
     # -- basics ------------------------------------------------------------------------------
 
@@ -1273,6 +1361,7 @@ class Partition:
         p._up = self._up.copy()
         p._pin = self._pin.copy()
         p._canon = None
+        p._cptrs = None
         return p
 
     def find(self, s):
@@ -1324,12 +1413,11 @@ class Partition:
                 p_arr[2 * idx] = int(s)
                 p_arr[2 * idx + 1] = int(t)
             p_ptr = buf['pairs_p'] if m else None
+        par_p, sz_p, csex_p, row_p, up_p, pin_p, _, by_p = self._p_ptrs()
         rc = lib.ped_identify_and_quotient(
             self.n, self.S,
-            self._parent.ctypes.data, self._size.ctypes.data, self._csex.ctypes.data,
-            self._row.ctypes.data, self._up.ctypes.data, self._pin.ctypes.data,
-            self.birth_year.ctypes.data if self._has_ages else None,
-            1 if self._has_ages else 0, self.min_gap,
+            par_p, sz_p, csex_p, row_p, up_p, pin_p,
+            by_p, 1 if self._has_ages else 0, self.min_gap,
             p_ptr, m,
             buf['parent_p'], buf['size_p'], buf['csex_p'],
             buf['row_p'], buf['up_p'], buf['pin_p'],
@@ -1339,24 +1427,7 @@ class Partition:
             ctypes.byref(buf['out_nc']), buf['info_p'],
         )
         if rc == 0:
-            nc = int(buf['out_nc'].value)
-            p = Partition.__new__(Partition)
-            p.__dict__.update(self.__dict__)
-            p._parent = buf['parent'][:N].copy()
-            p._size = buf['size'][:N].copy()
-            p._csex = buf['csex'][:N].copy()
-            p._row = buf['row'][:N].copy()
-            p._up = buf['up'][:N].copy()
-            p._pin = buf['pin'][:N].copy()
-            p._q = Quotient(
-                buf['cls'][:N].copy(), buf['mother'][:nc].copy(), buf['father'][:nc].copy(),
-                buf['qsex'][:nc].copy(), buf['qrow'][:nc].copy(), buf['qpin'][:nc].astype(bool),
-                buf['level'][:nc].copy(), buf['nor'][:self.n].copy(),
-            )
-            p._H = None
-            p._ty = None
-            p._canon = None
-            return p
+            return self._materialize_from_scratch(buf, int(buf['out_nc'].value))
         if rc == -1:
             raise IndexError('slot out of range')
         if rc == -2:
@@ -1374,6 +1445,63 @@ class Partition:
             raise PartitionConflict('cycle', 'someone would be their own ancestor')
         raise PartitionConflict('age', 'birth years leave no room for a parent at least '
                                 '%g years older than the child' % self.min_gap)
+
+    def _materialize_from_scratch(self, buf, nc):
+        """Copy Partition + Quotient arrays out of thread-local scratch buffer `buf`."""
+        N = self._L.N
+        p = Partition.__new__(Partition)
+        p.__dict__.update(self.__dict__)
+        p._parent = buf['parent'][:N].copy()
+        p._size = buf['size'][:N].copy()
+        p._csex = buf['csex'][:N].copy()
+        p._row = buf['row'][:N].copy()
+        p._up = buf['up'][:N].copy()
+        p._pin = buf['pin'][:N].copy()
+        p._q = Quotient(
+            buf['cls'][:N].copy(), buf['mother'][:nc].copy(), buf['father'][:nc].copy(),
+            buf['qsex'][:nc].copy(), buf['qrow'][:nc].copy(), buf['qpin'][:nc].astype(bool),
+            buf['level'][:nc].copy(), buf['nor'][:self.n].copy(),
+        )
+        p._H = None
+        p._ty = None
+        p._canon = None
+        p._cptrs = None
+        return p
+
+    def _apply_flip_c(self, flip):
+        """Return a new Partition for mirror flip mask `flip` (bool/uint8[nc]) via C."""
+        lib = _slots_lib()
+        q = self.quotient()
+        nc = q.n_classes
+        N = self._L.N
+        buf = _scratch(max(N, nc), self.n)
+        fl = np.ascontiguousarray(flip, dtype=np.uint8)
+        _, m_p, f_p, _, qpin_p, nor_p = q._c_ptrs()
+        _, _, _, _, _, _, sex_p, by_p = self._p_ptrs()
+        rc = lib.ped_apply_flip(
+            self.n, self.S, nc,
+            m_p, f_p, nor_p, qpin_p, sex_p,
+            by_p, 1 if self._has_ages else 0, self.min_gap,
+            fl.ctypes.data,
+            buf['parent_p'], buf['size_p'], buf['csex_p'],
+            buf['row_p'], buf['up_p'], buf['pin_p'],
+            buf['cls_p'], buf['mother_p'], buf['father_p'],
+            buf['qsex_p'], buf['qrow_p'], buf['qpin_p'],
+            buf['level_p'], buf['nor_p'],
+            ctypes.byref(buf['out_nc']),
+        )
+        if rc == 0:
+            return self._materialize_from_scratch(buf, int(buf['out_nc'].value))
+        if rc == 1:
+            raise PartitionConflict('sampled', 'two sampled people would be one person')
+        if rc == 2:
+            raise PartitionConflict('sex', 'a class holds slots of both sexes')
+        if rc == 3:
+            raise PartitionConflict('cycle', 'someone would be their own ancestor')
+        if rc == 4:
+            raise PartitionConflict('age', 'birth years leave no room for a parent at least '
+                                    '%g years older than the child' % self.min_gap)
+        raise MemoryError('ped_apply_flip failed')
 
     def _identify_inplace_py(self, pairs):
         N = self._L.N
@@ -1433,6 +1561,7 @@ class Partition:
         self._H = None
         self._ty = None
         self._canon = None
+        self._cptrs = None
         self._check()
 
     def _identify_inplace(self, pairs):
@@ -1492,11 +1621,11 @@ class Partition:
         N = L.N
         if lib is not None:
             buf = _scratch(N, self.n)
+            par_p, _, csex_p, row_p, _, pin_p, _, by_p = self._p_ptrs()
             rc = lib.ped_build_quotient_and_check(
                 self.n, self.S,
-                self._parent.ctypes.data, self._csex.ctypes.data,
-                self._row.ctypes.data, self._pin.ctypes.data,
-                self.birth_year.ctypes.data if (check_ages and self._has_ages) else None,
+                par_p, csex_p, row_p, pin_p,
+                by_p if (check_ages and self._has_ages) else None,
                 1 if (check_ages and self._has_ages) else 0, self.min_gap,
                 buf['cls_p'], buf['mother_p'], buf['father_p'],
                 buf['qsex_p'], buf['qrow_p'], buf['qpin_p'],
@@ -2066,9 +2195,10 @@ class Partition:
         cg = np.ascontiguousarray(child_grp, dtype=np.int32)
         m_rgs = p_len * self.S
         buf = _scratch(max(nc, m_rgs), self.n)
+        _, m_p, f_p, _, _, nor_p = q._c_ptrs()
         rc = lib.ped_canonical_flip(
             self.n, self.S, nc,
-            q.mother.ctypes.data, q.father.ctypes.data, q.node_of_row.ctypes.data,
+            m_p, f_p, nor_p,
             p_ord.ctypes.data if p_ord is not None else None, p_len,
             cg.ctypes.data, int(ng),
             buf['flip_p'], buf['rgs_p'] if want_key else None,
@@ -2142,12 +2272,11 @@ class Partition:
         q = self.quotient()
         nc = q.n_classes
         buf = _scratch(nc, self.n)
-        qpin = q.pinned.view(np.uint8)
+        cls_p, m_p, f_p, row_p, qpin_p, nor_p = q._c_ptrs()
+        sex_p = self._p_ptrs()[6]
         rc = lib.ped_mirror_groups(
             self.n, self.S, nc,
-            q.cls.ctypes.data, q.mother.ctypes.data, q.father.ctypes.data,
-            q.row.ctypes.data, qpin.ctypes.data, self.sex.ctypes.data,
-            q.node_of_row.ctypes.data,
+            cls_p, m_p, f_p, row_p, qpin_p, sex_p, nor_p,
             buf['cg_p'], buf['pg_p'], ctypes.byref(buf['out_ng']),
         )
         if rc != 0:
@@ -2165,9 +2294,10 @@ class Partition:
         q = self.quotient()
         nc = q.n_classes
         buf = _scratch(nc, self.n)
+        _, m_p, f_p, _, _, nor_p = q._c_ptrs()
         rc = lib.ped_multiplicity(
             self.n, self.S, nc,
-            q.mother.ctypes.data, q.father.ctypes.data, q.node_of_row.ctypes.data,
+            m_p, f_p, nor_p,
             cg_ptr, int(ng), MAX_EXACT_GROUPS,
             ctypes.byref(buf['out_mult']), ctypes.byref(buf['out_ov']),
         )
@@ -2177,19 +2307,20 @@ class Partition:
             return None
         return int(buf['out_mult'].value)
 
-    def _mirror_and_canon_c(self, want_mult=False):
-        """(canonical_key_bytes, masks_list, parent_group_int64[, mult]) in minimal C calls/allocs."""
+    def _mirror_and_canon_c(self, want_mult=False, lazy_masks=False):
+        """(canonical_key_bytes, masks_or_compact, parent_group_int64[, mult]) in minimal C calls.
+        When `lazy_masks=True`, the second element is `(cg_int32_copy_or_None, ng)` instead of
+        building `[cg == g for g in range(ng)]` bool arrays eagerly."""
         lib = _slots_lib()
         q = self.quotient()
         nc = q.n_classes
         N = self._L.N
         buf = _scratch(max(nc, N), self.n)
-        qpin = q.pinned.view(np.uint8)
+        cls_p, m_p, f_p, row_p, qpin_p, nor_p = q._c_ptrs()
+        sex_p = self._p_ptrs()[6]
         rc = lib.ped_mirror_groups(
             self.n, self.S, nc,
-            q.cls.ctypes.data, q.mother.ctypes.data, q.father.ctypes.data,
-            q.row.ctypes.data, qpin.ctypes.data, self.sex.ctypes.data,
-            q.node_of_row.ctypes.data,
+            cls_p, m_p, f_p, row_p, qpin_p, sex_p, nor_p,
             buf['cg_p'], buf['pg_p'], ctypes.byref(buf['out_ng']),
         )
         if rc != 0:
@@ -2198,10 +2329,11 @@ class Partition:
         pg = buf['pg'][:nc].astype(np.int64)
         if ng == 0:
             ckey = q.cls.astype('>i4').tobytes()
-            return (ckey, [], pg, 1) if want_mult else (ckey, [], pg)
+            m_out = (None, 0) if lazy_masks else []
+            return (ckey, m_out, pg, 1) if want_mult else (ckey, m_out, pg)
         rc2 = lib.ped_canonical_flip(
             self.n, self.S, nc,
-            q.mother.ctypes.data, q.father.ctypes.data, q.node_of_row.ctypes.data,
+            m_p, f_p, nor_p,
             None, self.n,
             buf['cg_p'], ng,
             buf['flip_p'], buf['rgs_p'],
@@ -2215,7 +2347,7 @@ class Partition:
             else:
                 rc3 = lib.ped_multiplicity(
                     self.n, self.S, nc,
-                    q.mother.ctypes.data, q.father.ctypes.data, q.node_of_row.ctypes.data,
+                    m_p, f_p, nor_p,
                     buf['cg_p'], ng, MAX_EXACT_GROUPS,
                     ctypes.byref(buf['out_mult']), ctypes.byref(buf['out_ov']),
                 )
@@ -2224,9 +2356,9 @@ class Partition:
                 if not buf['out_ov'].value:
                     mult = int(buf['out_mult'].value)
         cg = buf['cg'][:nc]
-        cand = [cg == g for g in range(ng)]
+        m_out = (cg.copy(), ng) if lazy_masks else [cg == g for g in range(ng)]
         ckey = buf['rgs'][:N].tobytes()
-        return (ckey, cand, pg, mult) if want_mult else (ckey, cand, pg)
+        return (ckey, m_out, pg, mult) if want_mult else (ckey, m_out, pg)
 
     def mirror_groups(self):
         """Flip masks (bool per class: swap its parents) of the unoriented groups whose swap
@@ -2354,7 +2486,8 @@ class Partition:
         if not flip.any():
             self._canon = self
             return self
-        c = self._from_classes(self._image(flip), q.pinned)
+        c = self._apply_flip_c(flip) if _slots_lib() is not None else \
+            self._from_classes(self._image(flip), q.pinned)
         c._canon = c
         self._canon = c
         return c
@@ -2418,6 +2551,7 @@ class Partition:
         p._H = None
         p._ty = None
         p._canon = None
+        p._cptrs = None
         p._check()
         return p
 

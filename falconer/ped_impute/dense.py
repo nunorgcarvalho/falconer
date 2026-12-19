@@ -1510,6 +1510,10 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
             src[key] = (L2x, b)
             jobs.append(('block', key))
         jobs.sort(key=lambda j: -len(_JOBS[j[1]][3]))      # the most pairs first
+        if cur_res.library is not None and jobs:
+            # Pre-warm cohort-level absent_logp cache once before fork so workers inherit it
+            for _c in set(cur_res.codes) | set(T.EXPLICIT_CODES):
+                cur_res.absent_logp(_c)
         try:
             results = _run_all(jobs, procs)
         finally:

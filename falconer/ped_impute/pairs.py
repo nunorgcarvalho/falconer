@@ -1117,10 +1117,18 @@ class PairResult:
 
     def absent_logp(self, code, rule=None):
         """`absent_logp` with this result's library, nuisance values and the profile's
-        inclusion rule (default)."""
+        inclusion rule (default); cached per (code, rule, library, nuisance)."""
         rule = self.data.profile.inclusion_rule if rule is None else rule
         lib_rule = _library_rule(rule)
-        return absent_logp(self.library, code, lib_rule, self.params.nuisance)
+        nu = self.params.nuisance
+        nu_key = tuple(sorted(nu.items())) if nu else ()
+        cache = self.__dict__.setdefault('_absent_cache', {})
+        key = (code, lib_rule, id(self.library), nu_key)
+        val = cache.get(key)
+        if val is None:
+            val = absent_logp(self.library, code, lib_rule, nu)
+            cache[key] = val
+        return val
 
 
 def degree_labels(codes):

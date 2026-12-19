@@ -720,7 +720,7 @@ int ped_joint_log_density(
 
     /* Step 9: Mirror-image summation */
     if ((max_exact < 0 || k_g <= max_exact) && (max_exact_parts < 0 || n_c <= max_exact_parts)) {
-        /* Exact 2^{n_bits} enumeration */
+        /* Exact 2^{n_bits} enumeration in Gray-code order (O(n_bits) per step) */
         const int32_t k_g_img = k_g;
         const int32_t k_g = n_bits;   /* all bits below */
         (void)k_g_img;
@@ -728,40 +728,64 @@ int ped_joint_log_density(
             rc = -5;
             goto cleanup;
         }
-        double g_s[24], Qd_s[24];
+        double g_s[24], Qd_s[24], grad[24];
+        double Q2[24 * 24];
         for (int32_t i = 0; i < k_g; i++) {
             g_s[i] = 2.0 * M_gram[(size_t)(i + 1) * ncols];
             Qd_s[i] = M_gram[(size_t)(i + 1) * ncols + (i + 1)];
+            grad[i] = g_s[i] + Qd_s[i];
+            const double *Qrow = M_gram + (size_t)(i + 1) * ncols + 1;
+            double *Q2row = Q2 + (size_t)i * k_g;
+            for (int32_t j = 0; j < k_g; j++) {
+                Q2row[j] = (i == j) ? 0.0 : (2.0 * Qrow[j]);
+            }
         }
         uint64_t n_img = 1ULL << k_g;
-        double max_lr = -INFINITY;
-        double sum_exp = 0.0;
+        double q = q0;
+        double max_lr = const_term - 0.5 * q;
+        double sum_exp = 1.0;
+        uint64_t cur = 0;
         int32_t sb[24];
-        for (uint64_t mask = 0; mask < n_img; mask++) {
-            int32_t cnt = 0;
-            uint64_t tmp = mask;
-            while (tmp) {
-                int bit = __builtin_ctzll(tmp);
-                sb[cnt++] = bit;
-                tmp &= tmp - 1;
+        for (uint64_t step = 1; step < n_img; step++) {
+            uint64_t next_g = step ^ (step >> 1);
+            uint64_t diff = cur ^ next_g;
+            int bit = __builtin_ctzll(diff);
+            const double *Q2row = Q2 + (size_t)bit * k_g;
+            if (next_g & diff) {
+                q += grad[bit];
+                for (int32_t j = 0; j < k_g; j++) grad[j] += Q2row[j];
+            } else {
+                q -= grad[bit];
+                for (int32_t j = 0; j < k_g; j++) grad[j] -= Q2row[j];
             }
-            double q = q0;
-            for (int32_t a = 0; a < cnt; a++) {
-                int32_t pa = sb[a];
-                q += g_s[pa] + Qd_s[pa];
-                const double *Qrow = M_gram + (size_t)(pa + 1) * ncols + 1;
-                double s2 = 0.0;
-                for (int32_t b = a + 1; b < cnt; b++) {
-                    s2 += Qrow[sb[b]];
+            cur = next_g;
+            if ((step & 1023ULL) == 0) {
+                /* Periodic exact recompute to bound float64 drift */
+                int32_t cnt = 0;
+                uint64_t tmp = cur;
+                while (tmp) {
+                    int b = __builtin_ctzll(tmp);
+                    sb[cnt++] = b;
+                    tmp &= tmp - 1;
                 }
-                q += 2.0 * s2;
+                q = q0;
+                for (int32_t i = 0; i < k_g; i++) grad[i] = g_s[i] + Qd_s[i];
+                for (int32_t a = 0; a < cnt; a++) {
+                    int32_t pa = sb[a];
+                    q += g_s[pa] + Qd_s[pa];
+                    const double *Q2r = Q2 + (size_t)pa * k_g;
+                    for (int32_t j = 0; j < k_g; j++) grad[j] += Q2r[j];
+                    const double *Qrow = M_gram + (size_t)(pa + 1) * ncols + 1;
+                    double s2 = 0.0;
+                    for (int32_t b = a + 1; b < cnt; b++) s2 += Qrow[sb[b]];
+                    q += 2.0 * s2;
+                }
             }
             double lr = const_term - 0.5 * q;
             if (lr > max_lr) {
-                if (sum_exp > 0.0) sum_exp = sum_exp * exp(max_lr - lr) + 1.0;
-                else sum_exp = 1.0;
+                sum_exp = sum_exp * exp(max_lr - lr) + 1.0;
                 max_lr = lr;
-            } else {
+            } else if (lr >= max_lr - 45.0) {
                 sum_exp += exp(lr - max_lr);
             }
         }
@@ -784,16 +808,19 @@ int ped_joint_log_density(
         }
         int32_t nB = k_g - K;
 
-        /* Allocate working arrays for spin transform & subblocks */
+        /* Allocate working arrays for spin transform & Gray-code state */
+        size_t nB2 = (size_t)nB * (size_t)nB;
+        size_t KnB = (K > 0) ? (size_t)K * (size_t)nB : 1;
         size_t n_dbl = (size_t)k_g                            /* h */
                      + (size_t)k_g * (size_t)k_g              /* Q_off */
                      + (size_t)(K > 0 ? K : 1)                /* hA */
                      + (size_t)nB                             /* hB */
-                     + (size_t)(K > 0 ? K * K : 1)            /* QAA */
-                     + (size_t)(K > 0 ? nB * K : 1)           /* QBA */
-                     + (size_t)nB * (size_t)nB                /* CBB */
-                     + (size_t)nB * (size_t)nB                /* CBB2 */
+                     + (size_t)(K > 0 ? (size_t)K * K : 1)    /* QAA */
+                     + KnB                                    /* QBA_T (K x nB, contiguous in u) */
+                     + (nB2 > 0 ? nB2 : 1)                    /* CBB */
+                     + (nB2 > 0 ? nB2 : 1)                    /* CBB2 */
                      + (size_t)(K > 0 ? K : 1)                /* sA */
+                     + (size_t)nB                             /* he_vec */
                      + (size_t)nB                             /* m_vec */
                      + (size_t)nB;                            /* v_vec */
         size_t n_i32 = (size_t)k_g + (size_t)(K > 0 ? K : 1) + (size_t)nB;
@@ -810,16 +837,17 @@ int ped_joint_log_density(
         }
 
         double *ptr = ap_dbl;
-        double *h_vec = ptr; ptr += k_g;
-        double *Q_off = ptr; ptr += (size_t)k_g * k_g;
-        double *hA = ptr;    ptr += (K > 0 ? K : 1);
-        double *hB = ptr;    ptr += nB;
-        double *QAA = ptr;   ptr += (K > 0 ? (size_t)K * K : 1);
-        double *QBA = ptr;   ptr += (K > 0 ? (size_t)nB * K : 1);
-        double *CBB = ptr;   ptr += (size_t)nB * nB;
-        double *CBB2 = ptr;  ptr += (size_t)nB * nB;
-        double *sA = ptr;    ptr += (K > 0 ? K : 1);
-        double *m_vec = ptr; ptr += nB;
+        double *h_vec = ptr;  ptr += k_g;
+        double *Q_off = ptr;  ptr += (size_t)k_g * k_g;
+        double *hA = ptr;     ptr += (K > 0 ? K : 1);
+        double *hB = ptr;     ptr += nB;
+        double *QAA = ptr;    ptr += (K > 0 ? (size_t)K * K : 1);
+        double *QBA_T = ptr;  ptr += KnB;
+        double *CBB = ptr;    ptr += (nB2 > 0 ? nB2 : 1);
+        double *CBB2 = ptr;   ptr += (nB2 > 0 ? nB2 : 1);
+        double *sA = ptr;     ptr += (K > 0 ? K : 1);
+        double *he_vec = ptr; ptr += nB;
+        double *m_vec = ptr;  ptr += nB;
         double *v_vec = ptr;
 
         int32_t *in_B = ap_i32;
@@ -886,53 +914,100 @@ int ped_joint_log_density(
             for (int32_t j = 0; j < K; j++) {
                 QAA[(size_t)i * K + j] = Q_off[(size_t)ai * k_g + A_idx[j]];
             }
+            for (int32_t u = 0; u < nB; u++) {
+                QBA_T[(size_t)i * nB + u] = Q_off[(size_t)B_idx[u] * k_g + ai];
+            }
         }
         for (int32_t u = 0; u < nB; u++) {
             int32_t bu = B_idx[u];
             hB[u] = h_vec[bu];
-            for (int32_t i = 0; i < K; i++) {
-                QBA[(size_t)u * K + i] = Q_off[(size_t)bu * k_g + A_idx[i]];
-            }
+            const double *Qrow = Q_off + (size_t)bu * k_g;
+            double *Crow = CBB + (size_t)u * nB;
+            double *C2row = CBB2 + (size_t)u * nB;
             for (int32_t v = 0; v < nB; v++) {
-                double c = -0.25 * Q_off[(size_t)bu * k_g + B_idx[v]];
-                CBB[(size_t)u * nB + v] = c;
-                CBB2[(size_t)u * nB + v] = c * c;
+                double c = -0.25 * Qrow[B_idx[v]];
+                Crow[v] = c;
+                C2row[v] = c * c;
             }
         }
 
+        /* Initialize Gray-code state g = 0: sA[i] = -1.0 for all i */
+        double eA = 0.0;
+        for (int32_t i = 0; i < K; i++) {
+            sA[i] = -1.0;
+            eA += 0.5 * hA[i];
+        }
+        for (int32_t i = 0; i < K; i++) {
+            const double *Qrow = QAA + (size_t)i * K;
+            double q_acc = 0.0;
+            for (int32_t j = i + 1; j < K; j++) q_acc += Qrow[j];
+            eA -= 0.25 * q_acc;
+        }
+        for (int32_t u = 0; u < nB; u++) {
+            double he = hB[u];
+            for (int32_t i = 0; i < K; i++) he -= 0.5 * QBA_T[(size_t)i * nB + u];
+            he_vec[u] = he;
+        }
+
         uint64_t nA = 1ULL << K;
+        uint64_t cur = 0;
         double max_val = -INFINITY;
         double sum_exp = 0.0;
-        for (uint64_t mask = 0; mask < nA; mask++) {
-            double eA = 0.0;
-            for (int32_t i = 0; i < K; i++) {
-                sA[i] = ((mask >> (K - 1 - i)) & 1ULL) ? 1.0 : -1.0;
-                eA -= 0.5 * hA[i] * sA[i];
-            }
-            for (int32_t i = 0; i < K; i++) {
-                double q_acc = 0.0;
-                const double *Qrow = QAA + (size_t)i * K;
-                for (int32_t j = i + 1; j < K; j++) q_acc += Qrow[j] * sA[j];
-                eA -= 0.25 * sA[i] * q_acc;
+        for (uint64_t step = 0; step < nA; step++) {
+            if (step > 0) {
+                uint64_t next_g = step ^ (step >> 1);
+                uint64_t diff = cur ^ next_g;
+                int bit = __builtin_ctzll(diff);
+                double new_s = (next_g & diff) ? 1.0 : -1.0;
+                sA[bit] = new_s;
+                cur = next_g;
+                if ((step & 255ULL) == 0) {
+                    /* Periodic exact recompute to bound float64 drift */
+                    eA = 0.0;
+                    for (int32_t i = 0; i < K; i++) eA -= 0.5 * hA[i] * sA[i];
+                    for (int32_t i = 0; i < K; i++) {
+                        double q_acc = 0.0;
+                        const double *Qrow = QAA + (size_t)i * K;
+                        for (int32_t j = i + 1; j < K; j++) q_acc += Qrow[j] * sA[j];
+                        eA -= 0.25 * sA[i] * q_acc;
+                    }
+                    for (int32_t u = 0; u < nB; u++) he_vec[u] = hB[u];
+                    for (int32_t i = 0; i < K; i++) {
+                        double half_s = 0.5 * sA[i];
+                        const double *qbi = QBA_T + (size_t)i * nB;
+                        for (int32_t u = 0; u < nB; u++) he_vec[u] += half_s * qbi[u];
+                    }
+                } else {
+                    /* O(K) update to eA and O(nB) contiguous update to he_vec */
+                    const double *Qrow = QAA + (size_t)bit * K;
+                    double q_acc = 0.0;
+                    for (int32_t j = 0; j < K; j++) q_acc += Qrow[j] * sA[j];
+                    eA += new_s * (-hA[bit] - 0.5 * q_acc);
+                    const double *qbb = QBA_T + (size_t)bit * nB;
+                    if (new_s > 0.0) {
+                        for (int32_t u = 0; u < nB; u++) he_vec[u] += qbb[u];
+                    } else {
+                        for (int32_t u = 0; u < nB; u++) he_vec[u] -= qbb[u];
+                    }
+                }
             }
 
             double zB0 = 0.0;
             for (int32_t u = 0; u < nB; u++) {
-                double he = hB[u];
-                if (K > 0) {
-                    const double *Qrow = QBA + (size_t)u * K;
-                    double dot = 0.0;
-                    for (int32_t i = 0; i < K; i++) dot += Qrow[i] * sA[i];
-                    he += 0.5 * dot;
-                }
-                double x = 0.5 * he;
+                double x = 0.5 * he_vec[u];
                 double ax = fabs(x);
-                double e2 = exp(-2.0 * ax);
-                zB0 += ax + log1p(e2);
-                double inv_1pe = 1.0 / (1.0 + e2);
-                double th = (1.0 - e2) * inv_1pe;
-                m_vec[u] = (x >= 0.0) ? -th : th;
-                v_vec[u] = 4.0 * e2 * inv_1pe * inv_1pe;
+                if (ax >= 20.0) {
+                    zB0 += ax;
+                    m_vec[u] = (x >= 0.0) ? -1.0 : 1.0;
+                    v_vec[u] = 0.0;
+                } else {
+                    double e2 = exp(-2.0 * ax);
+                    zB0 += ax + log1p(e2);
+                    double inv_1pe = 1.0 / (1.0 + e2);
+                    double th = (1.0 - e2) * inv_1pe;
+                    m_vec[u] = (x >= 0.0) ? -th : th;
+                    v_vec[u] = 4.0 * e2 * inv_1pe * inv_1pe;
+                }
             }
 
             double k1 = 0.0, k2_lin = 0.0, k2_quad = 0.0;
@@ -944,8 +1019,9 @@ int ped_joint_log_density(
                 k2_lin += gu * gu * v_vec[u];
             }
             for (int32_t u = 0; u < nB; u++) {
-                const double *C2row = CBB2 + (size_t)u * nB;
                 double vu = v_vec[u];
+                if (vu == 0.0) continue;
+                const double *C2row = CBB2 + (size_t)u * nB;
                 double acc = 0.0;
                 for (int32_t v = u + 1; v < nB; v++) acc += C2row[v] * v_vec[v];
                 k2_quad += vu * acc;
@@ -957,7 +1033,7 @@ int ped_joint_log_density(
                 if (sum_exp > 0.0) sum_exp = sum_exp * exp(max_val - val) + 1.0;
                 else sum_exp = 1.0;
                 max_val = val;
-            } else {
+            } else if (val >= max_val - 45.0) {
                 sum_exp += exp(val - max_val);
             }
         }

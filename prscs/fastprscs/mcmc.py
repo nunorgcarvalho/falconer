@@ -456,6 +456,11 @@ def run(chains, n_threads=1, verbose=0, stream='auto'):
     st = kernel.check()
     if stream == 'auto':
         stream = 'c' if st['rng_exact'] else 'numpy'
+    if stream == 'numpy' and not all(getattr(ch.ld, 'has_dense', True) for ch in chains):
+        # the NumPy stream runs the legacy-RNG block update, which needs the dense LD blocks
+        raise ValueError("stream='numpy' requires dense LD blocks (ld_var_keep=1.0)"
+                         + ('' if st['rng_exact'] else "; the kernel's RNG is not exact on this "
+                            "platform, so use dense LD blocks here"))
     t0 = time.time()
     for i, ch in enumerate(chains):
         L.fp_chain_set(ch.h, 3, float(verbose))

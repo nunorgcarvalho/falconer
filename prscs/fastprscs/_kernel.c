@@ -842,6 +842,7 @@ static int do_block_fast_f64(chain_t *c, int64_t k, work_t *w, double sc, int wa
     double *beta = c->beta + off;
     double *F = w->F, *t = w->t;
 
+    if (D == NULL) { c->err = 1; c->err_blk = k; c->err_info = -1; return 1; }   /* low-rank only */
     for (int64_t j = 0; j < m; j++) {
         memcpy(F + j + j * m, D + j * m + j, (size_t)(m - j) * sizeof(double));
         F[j + j * m] = d0[j] + 1.0 / psi[j];

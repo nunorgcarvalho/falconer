@@ -405,3 +405,23 @@ def test_prscs_exact_rao_blackwell_not_zero():
     assert np.linalg.norm(rb) > 0                         # was all zeros
     assert np.corrcoef(rb, ref)[0, 1] > 0.9
     assert abs(np.linalg.norm(rb) / np.linalg.norm(ref) - 1) < 0.3
+
+
+# --- #6 PRS-CS NumPy stream with low-rank LD ---------------------------------------------------
+def test_prscs_numpy_stream_low_rank_ld_raises_not_crashes():
+    import subprocess
+    code = ('import sys; sys.path.insert(0, %r)\n' % ROOT +
+            'import numpy as np\n'
+            'sys.path.insert(0, %r)\n' % HERE +
+            'from test_audit_upstream_tools import _prscs_toy\n'
+            'from falconer import prscs as P\n'
+            'blocks, bm, n = _prscs_toy(sizes=(150, 150))\n'
+            'ld = P.ld_from_blocks(blocks, ld_var_keep=0.9)\n'
+            'assert not ld.has_dense\n'
+            'try:\n'
+            '    P.fit(ld, bm, n, n_iter=50, n_burnin=20, seed=1, stream="numpy")\n'
+            'except ValueError as e:\n'
+            '    print("VALUEERROR", e)\n')
+    r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, cwd=ROOT)
+    assert r.returncode == 0, (r.returncode, r.stderr[-1500:])      # was SIGSEGV (-11)
+    assert 'VALUEERROR' in r.stdout

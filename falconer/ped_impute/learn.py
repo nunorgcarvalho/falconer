@@ -206,27 +206,47 @@ def _log_listed(pd, codes, lib, sp):
 
 
 def _update_rates(sp, codes, S0, gamma, fixed, learn_rates, learn_enrich, c_r=1.0, c_e=20.0,
-                  inner=10):
+                  inner=10, *, es=None, lpi=None):
     """Fixed-point M step for the rates and enrichments (see the module notes).  S0 here
-    carries $\\log s + \\log q$ (`_log_listed`), so the exposures and the normalizer are
-    those of the listed pairs."""
+    carries $\\log s + \\log q$ (`_log_listed`), or `S0` and `lpi` separately when `es` is
+    precomputed, so the exposures and the normalizer are those of the listed pairs."""
     groups = np.array([group_of(c) for c in codes])
     nR = gamma.sum(axis=0)
+    group_set = sorted(set(groups.tolist()))
+    group_cols = {g: np.flatnonzero(groups == g) for g in group_set}
+    rel = [g for g in group_set if g not in ('UN', T.DISTANT)]
+    nd = {g: float(nR[cols].sum()) for g, cols in group_cols.items()}
     multi = {}
-    for g in set(groups.tolist()):
-        cols = [q for q in np.flatnonzero(groups == g) if T.get_type(codes[q]).explicit]
-        if len(cols) > 1:
-            multi[g] = cols
-    es = np.exp(S0 - S0.max(axis=1, keepdims=True))
+    for g, cols in group_cols.items():
+        ecols = [int(q) for q in cols if T.get_type(codes[q]).explicit]
+        if len(ecols) > 1:
+            multi[g] = ecols
+    if es is None:
+        S0_eff = S0 if lpi is None else (S0 + lpi[None, :])
+        es = np.exp(S0_eff - S0_eff.max(axis=1, keepdims=True))
+    else:
+        S0_eff = None
     for _ in range(inner):
-        lp = _log_prior(sp, codes, S0)
-        Z = np.exp(_lse(lp - S0.max(axis=1, keepdims=True))[:, 0])
-        E = (es / Z[:, None]).sum(axis=0)
-        e = np.array([sp.enrich.get(c, 1.0) for c in codes])
+        e = np.array([sp.enrich.get(c, 1.0) for c in codes], dtype=float)
+        r_vec = np.array([max(sp.rates[g], 1e-300) for g in groups], dtype=float)
+        w = r_vec * e
+        w_max = float(w.max()) if w.size else 1.0
+        if w_max > 0.0:
+            ws = w / w_max
+            Z = es @ ws
+            if np.all(Z > 1e-300):
+                E = ((1.0 / Z) @ es) / w_max
+            else:
+                if S0_eff is None:
+                    S0_eff = S0 if lpi is None else (S0 + lpi[None, :])
+                lp = _log_prior(sp, codes, S0_eff)
+                Z_full = np.exp(_lse(lp - S0_eff.max(axis=1, keepdims=True))[:, 0])
+                E = (es / Z_full[:, None]).sum(axis=0)
+        else:
+            E = np.zeros(len(codes), dtype=float)
         old = dict(sp.rates)
-        rel = [g for g in set(groups.tolist()) if g not in ('UN', T.DISTANT)]
-        nd = {g: nR[groups == g].sum() for g in set(groups.tolist())}
-        Ed = {g: (e * E)[groups == g].sum() for g in set(groups.tolist())}
+        eE = e * E
+        Ed = {g: float(eE[cols].sum()) for g, cols in group_cols.items()}
         rbar = sum(nd[g] for g in rel) / max(sum(Ed[g] for g in rel), 1e-300)
         if learn_rates:
             for g in nd:
@@ -247,7 +267,7 @@ def _update_rates(sp, codes, S0, gamma, fixed, learn_rates, learn_enrich, c_r=1.
             break
     for g in sp.rates:
         if 'rates.' + g not in fixed and learn_rates:
-            sp.provenance['rates.' + g] = 'learned (%.0f)' % nR[groups == g].sum()
+            sp.provenance['rates.' + g] = 'learned (%.0f)' % nd[g]
     if learn_enrich:
         for g, cols in multi.items():
             for q in cols:
@@ -569,13 +589,30 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
     history = []
     prev = -np.inf
     age_cache = {}
+    es_listed = None
+    s0_listed_max = None
+    code_groups = [group_of(c) for c in codes]
     for it in range(int(n_iter) + 1):
         if sp.nuisance != lpi_nu:
             lpi = _log_listed(pd, codes, lib, sp)
             lpi_nu = dict(sp.nuisance)
+            es_listed = None
+        if es_listed is None:
+            s0_listed = S0 + lpi[None, :]
+            s0_listed_max = s0_listed.max(axis=1)
+            es_listed = np.exp(s0_listed - s0_listed_max[:, None])
+            del s0_listed
         lpu = _log_prior(sp, codes, S0)
         joint = L + lpu
-        ll = float((_lse(joint) - _lse(lpu + lpi[None, :])).sum())
+        w = np.array([max(sp.rates[g], 1e-300) * sp.enrich.get(c, 1.0)
+                      for c, g in zip(codes, code_groups)], dtype=float)
+        w_max = float(w.max()) if w.size else 1.0
+        Z_listed = (es_listed @ (w / w_max)) if w_max > 0.0 else np.zeros(pd.n)
+        if w_max > 0.0 and np.all(Z_listed > 1e-300):
+            lse_listed = s0_listed_max + math.log(w_max) + np.log(Z_listed)
+        else:
+            lse_listed = _lse(lpu + lpi[None, :])[:, 0]
+        ll = float((_lse(joint)[:, 0] - lse_listed).sum())
         gamma = np.exp(_normalize(joint))
         history.append({'iter': it, 'loglik': ll, 'rates': dict(sp.rates),
                         'ages': sp.ages.to_dict(), 'nuisance': dict(sp.nuisance)})
@@ -584,8 +621,9 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
         if it == n_iter or not learn or (it > 2 and abs(ll - prev) < tol * max(pd.n, 1)):
             break
         prev = ll
-        sp = _update_rates(sp, codes, S0 + lpi[None, :], gamma, fixed, 'rates' in learn,
-                           'enrich' in learn, c_r=c_r, c_e=c_e)
+        sp = _update_rates(sp, codes, S0, gamma, fixed, 'rates' in learn,
+                           'enrich' in learn, c_r=c_r, c_e=c_e,
+                           es=es_listed, lpi=lpi)
         if 'ages' in learn and it >= 1:
             old = sp.ages
             sp, n_po, n_fs = _update_ages(sp, pd, codes, gamma, fixed, age_pseudo,
@@ -595,6 +633,7 @@ def fit(pd, lib, codes, *, user=None, learn=True, n_iter=30, tol=1e-6, d_max=6, 
                 class_ages = {} if Lm else None
                 S0 = Pa.prior_matrix(pd, codes, ages, lib=lib, class_ages=class_ages)
                 S0 = np.where(np.isfinite(S0), S0, -1e3)
+                es_listed = None
                 if Lm:
                     cls = list(Lm)
                     Pa.mix_class_columns(L, pd, codes, lib, ages, Lm, class_ages=class_ages)

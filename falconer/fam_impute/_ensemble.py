@@ -194,10 +194,13 @@ def _row_moments(g, probands, rows):
         tt = tg.target
         S[np.ix_(ins, inr)] = Sn[np.ix_(tt, npos)]
         M[np.ix_(ins, ins)] = Mn[np.ix_(tt, tt)]
-        rp = np.searchsorted(obs, tg.rep)
-        v = np.diag(Mn)
-        s_rep = Sn[np.arange(tg.n), rp]
-        tau2_self[ins] = (v - s_rep ** 2 / Kn[rp, rp])[tt]
+        # each proband's own genotype (tg.rep, the couple's child with the smallest row, need
+        # not be among the rows: indexing obs by it crashed or read another person)
+        pin = pnode[ins]
+        pp = np.searchsorted(obs, pin)
+        if np.any(pp >= obs.size) or np.any(obs[np.minimum(pp, obs.size - 1)] != pin):
+            raise ValueError('_row_moments: every proband in g must be among rows')
+        tau2_self[ins] = np.diag(Mn)[tt] - Sn[tt, pp] ** 2 / Kn[pp, pp]
     return K, S, M, tau2_self
 
 

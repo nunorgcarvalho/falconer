@@ -81,14 +81,19 @@ def contiguous_blocks(n, n_blocks, groups=None):
 
 
 def resolve_blocks(n, groups, blocks, n_blocks):
-    """Resolve jackknife block assignment: returns (block (n,), B, method)."""
+    """Resolve jackknife block assignment: returns (block (n,), B, method).
+
+    Given integer blocks: B is the number of distinct labels, relabeled 0..B-1; n_blocks is ignored."""
     if blocks is not None and not isinstance(blocks, str):
         blk = np.asarray(blocks)
         if blk.shape != (n,) or blk.dtype.kind not in 'iu':
             raise ValueError('blocks must be "hash", "contiguous" or one integer block per individual (%d)' % n)
         if n and blk.min() < 0:
             raise ValueError('block numbers must be non-negative')
-        B = max(int(blk.max()) + 1 if n else 0, int(n_blocks) if n_blocks else 0)
+        # B = number of distinct given labels (relabeled 0..B-1), whatever n_blocks is: empty
+        # blocks (a gap in the labels, or n_blocks above the labels) would inflate the jackknife.
+        uniq, blk = np.unique(blk, return_inverse=True)
+        B = len(uniq)
         if B < 2:
             raise ValueError('the jackknife needs at least two blocks')
         return blk.astype(np.int64), B, 'given'

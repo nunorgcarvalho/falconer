@@ -126,11 +126,17 @@ def test_contrast_linkage_kappa(sim):
     a share k of it uncovered), kappa = k and the slope is (theta_TT - theta_x) (1 + kappa)."""
     res = rdr_ibd.fit_contrast(sim['table'], sim['y'], coverage=sim['coverage'], sibship=sim['sibship'],
                                n_blocks=40)
-    assert abs(res.kappa) < 0.02 and not res.linkage
-    # linkage=True divides the slope (and its SE and delete-one values) by 1 + kappa
+    assert abs(res.kappa) < 0.02 and res.linkage == 'none' and np.isnan(res.kappa_ibs)
+    # linkage=True ('obs') divides the slope (and its SE and delete-one values) by 1 + kappa
     rl = rdr_ibd.fit_contrast(sim['table'], sim['y'], coverage=sim['coverage'], sibship=sim['sibship'],
                               n_blocks=40, linkage=True)
-    assert rl.linkage and rl.kappa == res.kappa
+    assert rl.linkage == 'obs' and rl.kappa == res.kappa
+    # every version is reported, whichever is used: the bracket (none, obs) without a grm
+    for r_ in (res, rl):
+        assert set(r_.versions) == {'none', 'obs'}
+        assert r_.versions['none']['contrast'] == pytest.approx(res.contrast, rel=1e-12)
+        assert r_.versions['obs']['contrast'] == pytest.approx(rl.contrast, rel=1e-12)
+        assert r_.versions['obs']['v_op'] == pytest.approx(rl.v_op, rel=1e-12)
     assert rl.slope == pytest.approx(res.slope / (1 + res.kappa), rel=1e-12)
     assert rl.slope_se == pytest.approx(res.slope_se / (1 + res.kappa), rel=1e-12)
     np.testing.assert_allclose(rl.loo_slope, res.loo_slope / (1 + res.kappa), rtol=1e-12)
@@ -426,3 +432,257 @@ def test_overid_calibrated_under_ols_combine():
                               'sandwich', 0.0)
     H = np.linalg.solve(Lc.T @ Lc, Lc.T)
     np.testing.assert_allclose(r.theta, H @ res.estimates[:C])
+
+
+def test_contrast_kappa_ibs(sim):
+    """kappa_ibs = Cov(2 grm, C) / Var(C) - 1 over the contrast's pairs: with 2 grm = D_TT exactly
+    it equals kappa (the pairs the table does not list have D_TT = 0 in both), and a constant
+    added to the grm (its centering) does not change it.  grm= makes it the default divisor."""
+    n = sim['n']
+    tab = sim['table']
+    Dtt = np.zeros((n, n))
+    Dtt[tab['i'], tab['x']] = tab['D_TT']
+    Dtt += Dtt.T
+    np.fill_diagonal(Dtt, 2.0)
+    kw = dict(coverage=sim['coverage'], sibship=sim['sibship'], n_blocks=40)
+    r0 = rdr_ibd.fit_contrast(tab, sim['y'], **kw)
+    for shift in (0.0, -0.013):
+        g = Dtt / 2 + shift
+        r1 = rdr_ibd.fit_contrast(tab, sim['y'], grm=g, **kw)
+        assert r1.kappa_ibs == pytest.approx(r0.kappa, abs=1e-10)
+        assert r1.linkage == 'ibs' and set(r1.versions) == {'none', 'obs', 'ibs'}
+        assert r1.slope == pytest.approx(r0.slope / (1 + r1.kappa_ibs), rel=1e-10)
+    # the set sum over every pair of the set (focal member, different families, window pairs out)
+    from falconer.he_pairs import _labels_codes
+    rng = np.random.default_rng(2)
+    A = rng.normal(size=(n, n))
+    A = A + A.T
+    f = rng.random(n) < 0.4
+    fc, _ = _labels_codes(sim['sibship'], n, 'family')
+    ex = (np.array([0, 1, 2]), np.array([5, 9, 40]))
+    iu, xu = np.triu_indices(n, 1)
+    m = (f[iu] | f[xu]) & (fc[iu] != fc[xu])
+    exm = np.zeros((n, n), bool)
+    exm[ex[0], ex[1]] = exm[ex[1], ex[0]] = True
+    m &= ~exm[iu, xu]
+    assert rdr_ibd._set_pairs_sum(A, f, fc, ex, n) == pytest.approx(A[iu, xu][m].sum(), rel=1e-10)
+    r_none = rdr_ibd.fit_contrast(tab, sim['y'], grm=Dtt / 2, linkage=False, **kw)
+    assert r_none.linkage == 'none' and r_none.slope == pytest.approx(r0.slope, rel=1e-12)
+    with pytest.raises(ValueError, match='grm'):
+        rdr_ibd.fit_contrast(tab, sim['y'], linkage='ibs', **kw)
+
+
+class _OracleMap(object):
+    """A stand-in for rdr_ibd_grm.ClassMap whose 'fill' is the true class sums (every pair with
+    a nonzero class is listed in the simulation's table): fit_classes' HE map then gives
+    E[b] = L_HE theta exactly."""
+
+    def __init__(self, sim):
+        from falconer.rdr_ibd_grm import FillCalibration
+        self.sim = sim
+        self.uu = 'pooled'
+        self.calibration = FillCalibration(mu=0.0, tau2=0.0, sigma2=1.0, slope=0, w_full=0, w_one=0, w_none=0)
+
+    @property
+    def n(self):
+        return self.sim['n']
+
+    def params(self):
+        return np.array([np.nan] * 4)
+
+    def targets(self, params=None, suffix=''):
+        tab, tr = self.sim['table'], self.sim['true']
+        S = (tr['D_TT'], tr['D_UT'] + tr['D_TU'], tr['D_UU'])
+        names = ['S_TT' + suffix, 'S_x' + suffix, 'S_UU' + suffix]
+        t = {nm: (tab['i'], tab['x'], v) for nm, v in zip(names, S)}
+        return t, {nm: None for nm in names}, dict(zip(names, (2.0, 0.0, 2.0)))
+
+
+def _expected_theta(sim, res, Sigma, X=None, focal=None, exclude=None):
+    """theta through res's map of the expected moments E[q] = tr(P A P Sigma) of the same fit."""
+    from falconer.he_pairs import fit_pairs
+    tab = sim['table']
+    regs = {c: (tab['i'], tab['x'], np.asarray(tab[c], float)) for c in rdr_ibd.CLASS_COLUMNS}
+    r = fit_pairs(regs, sim['y'], X, pairs=focal, exclude_within=exclude, groups=sim['sibship'],
+                  diag={'D_TT': 2.0, 'D_UT': 0.0, 'D_TU': 0.0, 'D_UU': 2.0}, n_blocks=40, se='jackknife',
+                  targets={'Sigma': Sigma})
+    Eb = np.linalg.solve(r.M, r.target_M[:, 0])[:4]
+    L = res.calibration
+    return np.linalg.solve(L.T @ L, L.T @ Eb)
+
+
+def test_fit_classes_he_map_is_exact_in_expectation(sim):
+    """With the true sums as the 'fill', the HE map (the class block of M^-1 T from fit_classes'
+    own moment equations, every fitted column included) recovers theta exactly from the expected
+    moments, under partial coverage and with a focal set; the identity map does not."""
+    from falconer import rdr_ibd_grm as G
+    # the sibship pairs are left out of the set; the self-values are the model's (2, 0, 2) plus var_e
+    Sigma = sim['Sigma'] - sim['v_sib'] * sim['S']
+    np.fill_diagonal(Sigma, 2 * sim['theta'][0] + 2 * sim['theta'][2] + 0.5)
+    foc = sim['coverage'] >= 0.3
+    kw = dict(coverage=sim['coverage'], min_coverage=0.3, sibship=sim['sibship'], n_blocks=40, n_probes=20)
+    rh = rdr_ibd.fit_classes(sim['table'], sim['y'], calibration=_OracleMap(sim), map_se=False, **kw)
+    assert rh.map_kind == 'he' and rh.L_he.shape == (4, 3)
+    th = _expected_theta(sim, rh, Sigma, focal=foc, exclude=sim['sibship'])
+    np.testing.assert_allclose(th, sim['theta'], rtol=1e-8, atol=1e-10)
+    ri = rdr_ibd.fit_classes(sim['table'], sim['y'], **kw)
+    thi = _expected_theta(sim, ri, Sigma, focal=foc, exclude=sim['sibship'])
+    assert np.abs(rdr_ibd.v_from_theta(thi) - sim['v']).max() > 1e-3
+    # with covariates: the map changes with the projection, and stays exact
+    X = np.random.default_rng(5).normal(size=(sim['n'], 2))
+    rx = rdr_ibd.fit_classes(sim['table'], sim['y'], X, calibration=_OracleMap(sim), map_se=False, **kw)
+    np.testing.assert_allclose(_expected_theta(sim, rx, Sigma, X=X, focal=foc, exclude=sim['sibship']),
+                               sim['theta'], rtol=1e-8, atol=1e-10)
+
+
+def test_fit_classes_threshold_term_is_exact_in_expectation(sim):
+    """A covariance V^m + Z [1, 2, 1] theta (Z the short IBD, the same for every haplotype pair of
+    two families) is recovered exactly by L_HE + q [1, 2, 1] with grm = (Z + D_TT) / 2, and is
+    biased without the threshold term."""
+    n = sim['n']
+    rng = np.random.default_rng(9)
+    F = rng.normal(size=(n, 3)) * 0.06
+    Z = F @ F.T
+    np.fill_diagonal(Z, 0.0)
+    tab = sim['table']
+    Dtt = np.zeros((n, n))
+    Dtt[tab['i'], tab['x']] = tab['D_TT']
+    Dtt += Dtt.T
+    grm = (Z + Dtt) / 2
+    np.fill_diagonal(grm, 1.0)
+    Sigma = sim['Sigma'] - sim['v_sib'] * sim['S'] + Z * float(np.array([1.0, 2.0, 1.0]) @ sim['theta'])
+    np.fill_diagonal(Sigma, 2 * sim['theta'][0] + 2 * sim['theta'][2] + 0.5)
+    foc = sim['coverage'] >= 0.3
+    kw = dict(coverage=sim['coverage'], min_coverage=0.3, sibship=sim['sibship'], n_blocks=40, n_probes=20,
+              map_se=False)
+    rq = rdr_ibd.fit_classes(tab, sim['y'], calibration=_OracleMap(sim), grm=grm, **kw)
+    assert rq.map_kind == 'he+threshold' and np.all(rq.threshold_q_se > 0)
+    np.testing.assert_allclose(rq.calibration, rq.L_he + np.outer(rq.threshold_q, [1.0, 2.0, 1.0]))
+    np.testing.assert_allclose(_expected_theta(sim, rq, Sigma, focal=foc, exclude=sim['sibship']), sim['theta'],
+                               rtol=1e-8, atol=1e-10)
+    rh = rdr_ibd.fit_classes(tab, sim['y'], calibration=_OracleMap(sim), **kw)
+    th = _expected_theta(sim, rh, Sigma, focal=foc, exclude=sim['sibship'])
+    assert np.abs(rdr_ibd.v_from_theta(th) - sim['v']).max() > 1e-3
+    with pytest.raises(ValueError, match='ClassMap'):
+        rdr_ibd.fit_classes(tab, sim['y'], grm=grm, **{k: v for k, v in kw.items() if k != 'map_se'})
+
+
+def test_fit_classes_threshold_lambda_is_exact_in_expectation(sim):
+    """A covariance (1 + lam) V^m + Z' [1, 2, 1] theta, with 2 grm = Z' + (1 + lam) D_TT (the short
+    IBD's slope lam on the long IBD), is recovered exactly by (1 + lam) L_HE + q' [1, 2, 1] with
+    fit_classes(lam=), and lam's SE widens the SEs."""
+    n = sim['n']
+    lam = 0.03
+    rng = np.random.default_rng(11)
+    F = rng.normal(size=(n, 3)) * 0.06
+    Z = F @ F.T
+    np.fill_diagonal(Z, 0.0)
+    tab = sim['table']
+    Dtt = np.zeros((n, n))
+    Dtt[tab['i'], tab['x']] = tab['D_TT']
+    Dtt += Dtt.T
+    grm = (Z + (1 + lam) * Dtt) / 2
+    np.fill_diagonal(grm, 1.0)
+    Sigma = (1 + lam) * (sim['Sigma'] - sim['v_sib'] * sim['S']) \
+        + Z * float(np.array([1.0, 2.0, 1.0]) @ sim['theta'])
+    np.fill_diagonal(Sigma, 2 * sim['theta'][0] + 2 * sim['theta'][2] + 0.5)
+    foc = sim['coverage'] >= 0.3
+    kw = dict(coverage=sim['coverage'], min_coverage=0.3, sibship=sim['sibship'], n_blocks=40, n_probes=20,
+              map_se=False)
+    rl = rdr_ibd.fit_classes(tab, sim['y'], calibration=_OracleMap(sim), grm=grm, lam=lam, **kw)
+    np.testing.assert_allclose(rl.calibration, (1 + lam) * rl.L_he + np.outer(rl.threshold_q, [1.0, 2.0, 1.0]))
+    assert rl.threshold_lambda == lam and rl.threshold_lambda_se == 0
+    np.testing.assert_allclose(_expected_theta(sim, rl, Sigma, focal=foc, exclude=sim['sibship']), sim['theta'],
+                               rtol=1e-8, atol=1e-10)
+    r0 = rdr_ibd.fit_classes(tab, sim['y'], calibration=_OracleMap(sim), grm=grm, **kw)
+    th0 = _expected_theta(sim, r0, Sigma, focal=foc, exclude=sim['sibship'])
+    assert np.abs(rdr_ibd.v_from_theta(th0) - sim['v']).max() > 1e-3
+    rs = rdr_ibd.fit_classes(tab, sim['y'], calibration=_OracleMap(sim), grm=grm, lam=(lam, 0.05), **kw)
+    np.testing.assert_allclose(rs.theta, rl.theta, rtol=1e-12)
+    assert np.all(rs.v_se >= rl.v_se - 1e-12) and np.any(rs.v_se > rl.v_se + 1e-6)
+    kw['map_se'] = True                                  # the map's own deletions, with lam
+
+    class _Finite(_OracleMap):                           # finite parameters: the derivative targets run
+        def params(self):
+            return np.array([1.0, 1.0, 1.0, np.nan])
+    rm = rdr_ibd.fit_classes(tab, sim['y'], calibration=_Finite(sim), grm=grm, lam=(lam, 0.05), **kw)
+    np.testing.assert_allclose(rm.theta, rl.theta, rtol=1e-10)
+    assert np.all(np.isfinite(rm.v_se))
+
+
+def test_linkage_kappa(sim):
+    """linkage_kappa equals fit_contrast's kappa_ibs over every pair, and over a subset of
+    chosen sides it is the slope over those pairs plus the C = 0 background (brute force)."""
+    n = sim['n']
+    tab = sim['table']
+    rng = np.random.default_rng(5)
+    F = rng.normal(size=(n, 4)) * 0.05
+    Dtt = np.zeros((n, n))
+    Dtt[tab['i'], tab['x']] = tab['D_TT']
+    Dtt += Dtt.T
+    g = (F @ F.T + 1.02 * Dtt) / 2
+    np.fill_diagonal(g, 1.0)
+    kw = dict(coverage=sim['coverage'], sibship=sim['sibship'], n_blocks=40)
+    rc = rdr_ibd.fit_contrast(tab, sim['y'], grm=g, **kw)
+    k = rdr_ibd.linkage_kappa(tab, g, **kw)
+    assert k['kappa'] == pytest.approx(rc.kappa_ibs, rel=1e-9, abs=1e-12) and k['se'] > 0
+    people = rng.random(n) < 0.5
+    kp = rdr_ibd.linkage_kappa(tab, g, people=people, **kw)
+    from falconer.he_pairs import _labels_codes
+    fc, _ = _labels_codes(sim['sibship'], n, 'family')
+    f = sim['coverage'] >= 0.5
+    cov_ = sim['coverage']
+    iu, xu = np.triu_indices(n, 1)
+    C = np.zeros((n, n))
+    ti, tx = np.asarray(tab['i']), np.asarray(tab['x'])
+    side = cov_[ti] >= cov_[tx]
+    cv = np.where(side, tab['C_i'], tab['C_x']) / 2.0
+    C[ti, tx] = C[tx, ti] = cv
+    P = np.zeros((n, n), bool)
+    P[ti, tx] = P[tx, ti] = people[np.where(side, ti, tx)]
+    m = (f[iu] | f[xu]) & (fc[iu] != fc[xu])
+    if 'window' in tab:
+        W = np.zeros((n, n), bool)
+        W[ti, tx] = W[tx, ti] = np.asarray(tab['window']) > 0
+        m &= ~W[iu, xu]
+    cc = C[iu, xu]
+    m &= (cc == 0) | P[iu, xu]
+    cc, rr = cc[m], 2 * g[iu, xu][m]
+    want = np.cov(cc, rr, bias=True)[0, 1] / np.var(cc) - 1
+    assert kp['kappa'] == pytest.approx(want, rel=1e-9) and 0 < kp['n_pairs'] < k['n_pairs']
+
+
+def test_constrained_vp(sim):
+    """v_p from the class fit with v_o, v_op fixed at the contrast's: exact when the class
+    coefficients agree with them (spare equations 0), the plugged-in values' variance carried
+    over, and on a simulated draw unbiased within its SE."""
+    from types import SimpleNamespace
+    v = np.array([0.4, 0.1, 0.15])
+    B = 30
+    rng = np.random.default_rng(1)
+    lt = rdr_ibd.V_TO_THETA @ v + 0.01 * rng.normal(size=(B, 3))
+    lv = v[:2] + 0.01 * rng.normal(size=(B, 2))
+    cls = SimpleNamespace(theta=rdr_ibd.V_TO_THETA @ v, theta_cov=np.diag([1e-4, 2e-4, 3e-4]), loo_theta=lt)
+    con = SimpleNamespace(v_o=v[0], v_op=v[1], v_o_se=0.02, v_op_se=0.03, loo_v_o=lv[:, 0], loo_v_op=lv[:, 1])
+    r = rdr_ibd.constrained_vp(cls, con)
+    assert r.v[2] == pytest.approx(v[2], abs=1e-12) and np.allclose(r.spare, 0, atol=1e-12)
+    assert r.check_stat == pytest.approx(0, abs=1e-10) and r.check_df == 2
+    assert r.v_se[0] == pytest.approx(0.02) and r.v_se[1] == pytest.approx(0.03)
+    assert r.cross_covariance == 'jackknife' and np.isfinite(r.v_p_se_jackknife)
+    ro = rdr_ibd.constrained_vp(cls, con, combine='ols', cross=False)
+    assert ro.v[2] == pytest.approx(v[2], abs=1e-12) and ro.cross_covariance == 'none'
+    # strongly correlated delete-one values with SEs of another scale: the covariance stays PSD
+    lv2 = np.column_stack([lv[:, 0], 2 * v[0] - lv[:, 0] + 1e-4 * rng.normal(size=B)])
+    con2 = SimpleNamespace(v_o=v[0], v_op=v[1], v_o_se=0.3, v_op_se=0.7, loo_v_o=lv2[:, 0], loo_v_op=lv2[:, 1])
+    r2 = rdr_ibd.constrained_vp(cls, con2)
+    assert np.linalg.eigvalsh(r2.v_cov).min() > -1e-12
+    assert r2.v_cov[0, 1] == pytest.approx(-0.3 * 0.7, rel=1e-3)
+    # a simulated draw: the class fit (true classes) and the contrast on the same blocks
+    tt = dict(sim['table'])
+    tt.update(sim['true'])
+    rc = rdr_ibd.fit_classes(tt, sim['y'], sibship=sim['sibship'], n_blocks=40, n_probes=50)
+    rt = rdr_ibd.fit_contrast(sim['table'], sim['y'], coverage=sim['coverage'], sibship=sim['sibship'],
+                              n_blocks=40)
+    rr = rdr_ibd.constrained_vp(rc, rt)
+    assert abs(rr.v[2] - sim['v'][2]) < 4 * rr.v_se[2] and rr.v_se[2] > 0
+    assert np.isfinite(rr.check_p) and rr.get('var', 'p').estimate == rr.v[2]

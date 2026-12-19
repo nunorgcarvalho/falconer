@@ -221,77 +221,61 @@ def _sums_of(F):
     return np.stack([F[:, 0], F[:, 1] + F[:, 2], F[:, 3]], 1)
 
 
-def test_class_map_against_the_fills():
-    """class_map is the calibrated fill's linear map: for one pair, the change of the filled
-    sums with each observed class (fill_classes is linear in the classes at fixed exposures);
-    over many pairs the mean of the pairs' maps; per band the mean over the band; the
-    identity map for w = 0 (the mean fill); delete-one-block maps on the calibration's
-    blocks."""
+def test_class_map_fill_and_low_rank():
+    """class_map holds the calibrated fill of the true sums: on the listed pairs fill_classes'
+    values (D_UU with its own slope by default), on the pairs without IBD its Chebyshev low-rank
+    form, equal to the direct fill of zero observed classes; uu='pooled' is the old fill."""
     from falconer import rdr_ibd
     ps, ii, xx, out, truth, c, rho = _toy(n=300, seed=4)
     cal = G.calibrate_fill(ps, n_blocks=20)
     tab = ps.table()
-    D = np.stack([tab[k] for k in ('D_TT', 'D_UT', 'D_TU', 'D_UU')], 1)
+    cov = ps.people()['coverage']
+    cm = G.class_map(tab, cal, cov)
+    D = np.stack([tab[k] for k in rdr_ibd.CLASS_COLUMNS], 1)
     e = np.stack([tab[k] for k in ('e_UT', 'e_TU', 'e_UU')], 1)
-    P = D.shape[0]
-    rng = np.random.default_rng(0)
-    per = []
-    for p in rng.choice(P, 25, replace=False).tolist():
-        rows = np.zeros(P, bool)
-        rows[p] = True
-        L = G.class_map(tab, cal, rows=rows).L
-        S0 = _sums_of(G.fill_classes(D[[p]], e[[p]], 'calibrated', cal))
-        for k in range(4):
-            Dh = D[[p]].copy()
-            Dh[0, k] += 1e-3
-            dS = (_sums_of(G.fill_classes(Dh, e[[p]], 'calibrated', cal)) - S0) / 1e-3
-            assert np.allclose(dS[0], L[k], rtol=1e-8, atol=1e-10), (p, k, dS, L[k])
-        per.append(L)
-    # the mean over pairs
-    rows = np.zeros(P, bool)
-    sel = rng.choice(P, 200, replace=False)
-    rows[sel] = True
-    Ls = np.array([G.class_map(tab, cal, rows=np.isin(np.arange(P), [q])).L for q in sel])
-    cm = G.class_map(tab, cal, rows=rows)
-    assert np.allclose(cm.L, Ls.mean(0)) and cm.columns == list(rdr_ibd.CLASS_COLUMNS)
-    assert cm.n_rows.tolist() == [200]
-    # default rows: pairs in different windows (all here) with a focal member
-    foc = c >= 0.5
-    cf = G.class_map(tab, cal, focal=foc)
-    assert cf.n_rows[0] == int((foc[tab['i']] | foc[tab['x']]).sum())
-    # bands: one map per band, stacked in banded_table's column order
-    band = G.coverage_bands(tab, c, cuts=(0.9,))
-    assert np.array_equal(band, (np.maximum(c[tab['i']], c[tab['x']]) >= 0.9).astype(int))
-    cb = G.class_map(tab, cal, band=band)
-    btab, bcols = G.banded_table(tab, band)
-    assert cb.columns == bcols and cb.L.shape == (8, 3)
-    for k in range(2):
-        assert np.allclose(cb.L[4 * k:4 * k + 4], G.class_map(tab, cal, rows=band == k).L)
-        assert np.allclose(btab['D_UT_b%d' % k], np.where(band == k, tab['D_UT'], 0.0))
-    assert np.allclose(sum(btab['D_TT_b%d' % k] for k in range(2)), tab['D_TT'])
-    # w = 0: the identity map (the mean fill)
-    z = G.FillCalibration(mu=cal.mu, tau2=0.0, sigma2=cal.sigma2, slope=0, w_full=0, w_one=0, w_none=0)
-    assert np.allclose(G.class_map(tab, z).L, rdr_ibd.IDENTITY_CALIBRATION)
-    # delete-one-block maps on the calibration's blocks (hash blocks of the family labels)
-    cl = G.class_map(tab, cal, band=band, groups=ps.family, n_blocks=20)
-    assert cl.loo.shape == (20, 8, 3)
-    from falconer.relreg import assign_blocks
-    blk = assign_blocks(ps.family, n_blocks=20, method='hash')
-    q = 0
-    b = int(cal.loo_blocks[q])
-    cb_ = G.FillCalibration(mu=cal.loo[q, 0], tau2=cal.loo[q, 1], sigma2=cal.loo[q, 2], slope=0,
-                            w_full=0, w_one=0, w_none=0)
-    keep = (blk[tab['i']] != b) & (blk[tab['x']] != b)
-    assert np.allclose(cl.loo[b], G.class_map(tab, cb_, rows=keep, band=band).L)
-    for b in set(range(20)) - set(cal.loo_blocks.tolist()):
-        assert np.allclose(cl.loo[b], cl.L)
-    # the map and its delete-one values feed the class regression
-    y = rng.normal(size=ps.n)
-    res = rdr_ibd.fit_classes(btab, y, coverage=c, sibship=ps.sibship, family=ps.family,
-                              columns=cl.columns, calibration=cl.L, calibration_loo=cl.loo,
-                              n_blocks=20, diag={k: (2.0 if k.startswith(('D_TT', 'D_UU')) else 0.0)
-                                                 for k in cl.columns})
-    assert np.all(np.isfinite(res.v)) and np.all(res.v_se > 0) and res.overid_df == 5
+    np.testing.assert_allclose(cm.sums(), _sums_of(G.fill_classes(D, e, 'calibrated', cal, uu='separate')))
+    cp = G.class_map(tab, cal, cov, uu='pooled')
+    np.testing.assert_allclose(cp.sums(), _sums_of(G.fill_classes(D, e, 'calibrated', cal)))
+    n = ps.n
+    I, X = np.triu_indices(n, 1)
+    e0 = np.stack([cov[I], cov[X], cov[I] * cov[X]], 1)
+    for m_, uu in ((cm, 'separate'), (cp, 'pooled')):
+        F0 = _sums_of(G.fill_classes(np.zeros((I.size, 4)), e0, 'calibrated', cal, uu=uu))
+        lr = m_.low_rank()
+        assert lr[0] is None
+        for k in (1, 2):
+            U, V = lr[k]
+            val = 0.5 * ((U[I] * V[X]).sum(1) + (U[X] * V[I]).sum(1))
+            assert np.abs(val - F0[:, k]).max() < 1e-10 * np.abs(F0[:, k]).max()
+    t, low, dg = cm.targets()
+    assert set(t) == {'S_TT', 'S_x', 'S_UU'} and dg == {'S_TT': 2.0, 'S_x': 0.0, 'S_UU': 2.0}
+    assert low['S_TT'] is None and len(low['S_x']) == 3
+    # w = 0 (the mean fill): the zero-IBD value is 4 mu (missing exposure)
+    z = G.FillCalibration(mu=cal.mu, tau2=0.0, sigma2=cal.sigma2, slope=0, w_full=0, w_one=0, w_none=0,
+                          tau2_uu=0.0)
+    U, V = G.class_map(tab, z, cov).low_rank()[1]
+    np.testing.assert_allclose(U[3] @ V[7], 4 * cal.mu * (2 - cov[3] - cov[7]), rtol=1e-10)
+    with pytest.raises(ValueError, match='tau2_uu'):
+        G.class_map(tab, G.FillCalibration(mu=cal.mu, tau2=cal.tau2, sigma2=cal.sigma2, slope=0, w_full=0,
+                                           w_one=0, w_none=0), cov)
+
+
+def test_calibrate_fill_uu_slope():
+    """D_UU's own slope, calibrated by hiding on pairs covered on both sides: in the toy every
+    class has the pair's rate, so tau2_uu estimates tau2 and mu_uu estimates mu; the bands of
+    the calibration's delete-one values carry them (columns 7 to 9)."""
+    ps, ii, xx, out, truth, c, rho = _toy(n=1200, seed=1)
+    cal = G.calibrate_fill(ps, n_blocks=20)
+    assert abs(cal.tau2_uu - cal.tau2) < 4 * cal.tau2_uu_se
+    assert abs(cal.mu_uu - cal.mu) < 4 * cal.mu_uu_se
+    assert cal.w_uu(16.0) == pytest.approx(cal.w_full * cal.tau2_uu / cal.tau2)
+    assert cal.loo.shape[1] == 10 and np.allclose(cal.loo[:, 7].mean(), cal.tau2_uu, rtol=0.2)
+    # the separate fill's D_UU predicts the held-out truth with slope about 1, as the pooled one
+    D = out.sum(2)[:, :4] / ps.L
+    e = np.stack([c[ii], c[xx], c[ii] * c[xx]], 1)
+    F = G.fill_classes(D, e, 'calibrated', cal, uu='separate')
+    part = (e[:, 2] > 0) & (e[:, 2] < 1)
+    assert abs(np.polyfit(F[part, 3], truth[part, 2], 1)[0] - 1) < 0.1
 
 
 def test_fill_rules_on_fully_covered_pairs_change_nothing():

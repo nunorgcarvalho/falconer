@@ -154,22 +154,54 @@ sums).  The slope of held-out on observed rates is reported too (F-weighted leas
 design's w), and all with delete-one-block jackknife standard errors over hash blocks of
 family labels (the blocks of `falconer.relreg.assign_blocks`).
 
-**The class map of the calibrated fill** (`class_map`; validation note 2.4, finding F4).  The
-class regression (`falconer.rdr_ibd.fit_classes`) regresses on the observed classes and maps
-the coefficients back with L, E[S | observed] = a + L' D (S = (D_TT, D_UT + D_TU, D_UU) the
-true class sums).  Under the calibrated fill a pair's filled classes are its observed ones plus
-4 (1 - e_k) (mu + w(E) (r - mu)), linear in the observed classes with slopes
+**D_UU's own slope.**  The fill weight above is calibrated on D_UT + D_TU, whose held-out part
+needs one member covered; D_UU's needs both.  `calibrate_fill` also estimates D_UU's covariance
+with the observed rate on its own, tau2_uu (the F_u-weighted mean of (r - mu)(y_UU - mu) over the
+pairs covered on both sides, F_u = 4 c1_i c1_x / t1 the held-out exposure), and its held-out mean
+mu_uu as a diagnostic.  With uu='separate' D_UU is filled with w_uu(E) = w(E) tau2_uu / tau2
+(the default of `class_map`; `fill_classes` and `assemble` keep the pooled slope by default).
+In a population where the classes of two families are exchangeable, tau2_uu = tau2.
 
-    a_x = 4 (2 - e_UT - e_TU) w(E) / E,    a_U = 4 (1 - e_UU) w(E) / E
+**The class map of the calibrated fill** (`class_map`; [M52-design]'s ruling on the class
+map).  The class regression (`falconer.rdr_ibd.fit_classes`) solves the moment equations
+M b = t of `falconer.he.fit_pairs`, t_a = tr(P A_a P V P).  If the covariance is
+V = sum_k theta_k S_k (S = (D_TT, D_UT + D_TU, D_UU) the true class sums), then b = M^-1 T theta
+exactly, T_ak = tr(P A_a P S_k): the map is whatever the estimator's own equations give, with
+the same projection, set of pairs and weights, and M and T run over every fitted column
+(environment and other extra components included); L is the class block of M^-1 T.  S_k is
+replaced by its calibrated fill, which needs only tr(P A_a P (S_k - S_k^fill)) = 0 for every
+column: the fill error orthogonal to each observed column, not small pair by pair.  `class_map`
+returns the fill (`ClassMap`): the filled sums of the listed pairs, and, for the pairs without
+IBD (observed classes 0, exposures from the two coverages), the fill
+4 (1 - e_k) mu (1 - w(E)) as a low-rank form (it depends on (1 + c_i)(1 + c_x) only;
+Chebyshev interpolation in one coverage, error near machine precision).  fit_classes computes
+T with these as `targets` of fit_pairs.  An averaged map (the pairs' fill slopes on every row,
+the map before December 2026) and an ordinary least-squares projection of the filled sums on
+the columns (with an intercept) are different estimators' maps: the first biased v_op by about
++0.15 in the validation, the second (dropped in review) moved v_o, v_op and v_p by
+(+0.105, -0.320, +0.459) in the HE-exact emulation.
 
-on every observed class (r is their sum over E), so the pair's map (rows D_TT, D_UT, D_TU,
-D_UU; columns theta_TT, theta_x, theta_UU) is [1, a_x, a_U], [0, 1 + a_x, a_U],
-[0, 1 + a_x, a_U], [0, a_x, 1 + a_U].  `class_map` averages a_x and a_U over the analysis
-pairs (one map), or over the pairs of each coverage band (`coverage_bands`, `banded_table`:
-one column per class and band, and one map per band stacked).  The identity map is the mean
-fill (w = 0).  With `groups=` it also gives the delete-one-block maps (the calibration's own
-delete-one-block w, and the block's pairs left out of the average) on hash blocks of the same
-labels as the fit, for `fit_classes(calibration_loo=)`.
+**The threshold term.**  Phenotypes follow all IBD, the calls only the segments above the
+caller's threshold m.  The short IBD of a haplotype pair is s = s_bar(rho) + lam (b - b_bar) +
+noise, b the pair's long IBD: one lam for every kind of haplotype pair, and the rest the same
+for all haplotype pairs of a pair of families (transmitted or not: true in expectation by
+Mendelian exchange).  The classes hold 4, 8, 4 haplotype pairs, so V^all = (1 + lam) V^m +
+Z (theta_TT + 2 theta_x + theta_UU), Z = 4 s_bar, and b = ((1 + lam) L_HE + q [1, 2, 1]) theta,
+q = M^-1 z, z_a = tr(P A_a P Z), the same HE weighting; it stays rank one.  Z comes from SNP
+relatedness, Z = 2 R^IBS_oo - (1 + lam) D_TT (fit_classes(grm=, lam=)), assuming SNP
+relatedness measures all IBD with slope 1 (design section 15.4, caveat 5); its noise is
+independent of the columns and averages out in the trace.  lam is kappa_ibs over the pairs whose
+chosen side is covered by full siblings only (`falconer.rdr_ibd.linkage_kappa`), where the
+called long IBD has no coverage boundary; the overall kappa_ibs where that subset is thin.  [1, 2, 1] theta =
+(2 v_o + 4 v_op + 4 v_p) / 4 (design section 15's factor).
+
+**Standard errors of the map.**  fit_classes(map_se=True, the default) recomputes the map in
+every jackknife block: M, T and z less the block's pairs, and T at the calibration's own
+delete-one-block values (mu, tau2, sigma2, tau2_uu; to first order, from finite-difference
+targets).  With se='jackknife' the estimates and the map are deleted together; with 'sandwich'
+the map's jackknife covariance (b fixed) is added to the sandwich (`ClassFitResult.v_cov_map`).
+The calibration's blocks line up with the fit's when both are hash blocks of the same labels
+(calibrate_fill's default groups and fit_classes' family units agree).
 
 Assembly (design sections 1 and 4)
 ----------------------------------
@@ -234,7 +266,7 @@ import scipy.sparse as sps
 
 __all__ = ['CohortMaps', 'PairSums', 'FillCalibration', 'AssembledR', 'ClassMap', 'trace_cohort',
            'segment_pass', 'calibrate_fill', 'fill_classes', 'class_map', 'banded_table',
-           'coverage_bands', 'assemble', 'indicators', 'select_focal', 'people_table',
+           'coverage_bands', 'assemble', 'indicators', 'select_focal', 'people_table', 'CLASS_MAP_PARAMS',
            'mean_rate', 'combine', 'CLASSES']
 
 CLASSES = ('TT', 'UT', 'TU', 'UU', 'TcT', 'TTc')
@@ -1335,7 +1367,16 @@ class FillCalibration:
                         design's w at the sample's exposures)
     w_full, w_one, w_none   w(E) for a pair with both members fully covered (E = 16), one
                         (E = 8), none (E = 4)
+    tau2_uu             the covariance of the observed rate with the held-out rate of D_UU,
+                        calibrated on its own by hiding on the pairs covered on both sides
+                        (module notes); w_uu(E) = tau2_uu / (tau2 + sigma2 / E) is D_UU's fill
+                        slope with fill_classes(uu='separate')
+    mu_uu               the held-out D_UU rate (diagnostic: mu if D_UU is exchangeable with the
+                        other classes)
+    w_uu_full           w_uu(16)
     *_se                delete-one-block jackknife standard errors
+    loo                 (B, 10) the delete-one-block values of mu, tau2, sigma2, slope, w_full,
+                        w_one, w_none, tau2_uu, mu_uu, w_uu_full (that order)
     n_pairs, n_blocks, holdout_share"""
     mu: float
     tau2: float
@@ -1351,6 +1392,12 @@ class FillCalibration:
     w_full_se: float = np.nan
     w_one_se: float = np.nan
     w_none_se: float = np.nan
+    tau2_uu: float = np.nan
+    mu_uu: float = np.nan
+    w_uu_full: float = np.nan
+    tau2_uu_se: float = np.nan
+    mu_uu_se: float = np.nan
+    w_uu_full_se: float = np.nan
     n_pairs: int = 0
     n_blocks: int = 0
     holdout_share: float = 0.0
@@ -1360,6 +1407,15 @@ class FillCalibration:
     def w(self, E):
         """w(E) = tau^2 / (tau^2 + sigma^2 / E), 0 when tau^2 <= 0."""
         return _w(self.tau2, self.sigma2, E)
+
+    def w_uu(self, E):
+        """D_UU's own fill slope tau2_uu / (tau^2 + sigma^2 / E) (0 when tau^2 <= 0); w(E)
+        when tau2_uu was not calibrated (a calibration made before it)."""
+        t = getattr(self, 'tau2_uu', np.nan)
+        if not np.isfinite(t):
+            return self.w(E)
+        return _w(self.tau2, self.sigma2, E) * (t / self.tau2) if self.tau2 > 0 else \
+            np.zeros_like(np.asarray(E, float))
 
 
 def _w(tau2, sigma2, E):
@@ -1387,6 +1443,11 @@ def _calib_moments(ps, people_idx, keep_pair):
     E = 4 * (t0 + c0[i] + c0[x] + g0 * c0[i] * c0[x])
     Y = D1[:, 1] + D1[:, 2]
     F = 4 * (c1[i] + c1[x])
+    # D_UU held out where both members are covered: exposure 4 c1_i c1_x / t1 (as on the kept
+    # part), so its calibration rests on the pairs covered on both sides only
+    g1 = 1.0 / t1 if t1 > 0 else 0.0
+    Yu = D1[:, 3]
+    Fu = 4 * g1 * c1[i] * c1[x]
     allD = ps.classes()[:, :4].sum(1)
     c = ps.coverage()
     Efull = 4 * (1 + c[i] + c[x] + c[i] * c[x])
@@ -1402,12 +1463,14 @@ def _calib_moments(ps, people_idx, keep_pair):
     N = tot(c, c, 1.0, 0.0, 0.0) - lst.sum() + sel.sum()
     sumE = tot(c0, c0, 4 * t0, 4.0, 4.0 * g0) - E[lst].sum() + E[sel].sum()
     sumF = tot(c1, c1, 0.0, 4.0, 0.0) - F[lst].sum() + F[sel].sum()
+    sumFu = tot(c1, c1, 0.0, 0.0, 4.0 * g1) - Fu[lst].sum() + Fu[sel].sum()
     sumEf = tot(c, c, 4.0, 4.0, 4.0) - Efull[lst].sum() + Efull[sel].sum()
     r = O[sel] / E[sel]
     return dict(N=N, S_D=allD[sel].sum(), S_Ef=sumEf, S_E=sumE, S_F=sumF,
                 ry=(r * Y[sel]).sum(), Fr=(F[sel] * r).sum(), Y=Y[sel].sum(),
                 O2E=(O[sel] ** 2 / E[sel]).sum(), O=O[sel].sum(),
-                Fr2=(F[sel] * r * r).sum())
+                Fr2=(F[sel] * r * r).sum(), S_Fu=sumFu, ryu=(r * Yu[sel]).sum(),
+                Fur=(Fu[sel] * r).sum(), Yu=Yu[sel].sum())
 
 
 def _calib_params(m):
@@ -1420,7 +1483,16 @@ def _calib_params(m):
     vr = m['Fr2'] - 2 * mu * m['Fr'] + mu * mu * m['S_F']
     slope = num / vr if vr > 0 else np.nan
     w = lambda E: tau2 / (tau2 + sigma2 / E) if tau2 > 0 else 0.0  # noqa: E731
-    return np.array([mu, tau2, sigma2, slope, w(16.0), w(8.0), w(4.0)])
+    # D_UU on its own: F_u-weighted mean of (r - mu)(y_UU - mu) over the pairs covered on both
+    # sides (pairs without IBD in closed form, as for tau2)
+    Su = m['S_Fu']
+    if Su > 0:
+        tau2_uu = (m['ryu'] - mu * m['Fur'] - mu * m['Yu'] + mu * mu * Su) / Su
+        mu_uu = m['Yu'] / Su
+    else:
+        tau2_uu = mu_uu = np.nan
+    w_uu = w(16.0) * tau2_uu / tau2 if tau2 > 0 else 0.0
+    return np.array([mu, tau2, sigma2, slope, w(16.0), w(8.0), w(4.0), tau2_uu, mu_uu, w_uu])
 
 
 def calibrate_fill(ps, *, n_blocks=100, groups=None, people=None):
@@ -1455,10 +1527,15 @@ def calibrate_fill(ps, *, n_blocks=100, groups=None, people=None):
         np.full(full.size, np.nan)
     m = int(sel_people.sum())
     m_nf = 0 if ps.focal is None else int((sel_people & ~ps.focal).sum())
-    return FillCalibration(*full.tolist(), *se.tolist(),
-                           n_pairs=m * (m - 1) // 2 - m_nf * (m_nf - 1) // 2, n_blocks=B,
+    kw = {nm: float(v) for nm, v in zip(_CALIB_NAMES, full)}
+    kw.update({nm + '_se': float(v) for nm, v in zip(_CALIB_NAMES, se)})
+    return FillCalibration(**kw, n_pairs=m * (m - 1) // 2 - m_nf * (m_nf - 1) // 2, n_blocks=B,
                            holdout_share=float(ps.L_part[1] / ps.L), loo=loo,
                            loo_blocks=used.astype(np.int64))
+
+
+_CALIB_NAMES = ('mu', 'tau2', 'sigma2', 'slope', 'w_full', 'w_one', 'w_none', 'tau2_uu', 'mu_uu',
+                'w_uu_full')
 
 
 # ---- the class map of the calibrated fill ------------------------------------------------------
@@ -1468,33 +1545,100 @@ _MAP_COLUMNS = ('D_TT', 'D_UT', 'D_TU', 'D_UU')
 
 @dataclass
 class ClassMap:
-    """`class_map`'s result: the calibration map of `falconer.rdr_ibd.fit_classes`.
+    """`class_map`'s result: the calibrated fill of the true class sums
+    S = (D_TT, D_UT + D_TU, D_UU) on every pair, from which `falconer.rdr_ibd.fit_classes`
+    builds its HE-weighted map (module notes, The class map).  Pass it as fit_classes'
+    `calibration`.
 
-    L           (4 n_bands, 3) rows: the class columns, band by band (`columns`); columns
-                theta_TT, theta_x, theta_UU
-    columns     the regressor names, D_TT .. D_UU (one band) or D_TT_b0 .. D_UU_b<k>
-                (`banded_table`)
-    a_x, a_U    (n_bands,) the mean slopes of the filled sums on the observed classes
-    n_rows      (n_bands,) pairs averaged
-    loo         (n_blocks, 4 n_bands, 3) delete-one-block maps (with groups=), else None"""
-    L: np.ndarray
-    columns: list
-    a_x: np.ndarray
-    a_U: np.ndarray
-    n_rows: np.ndarray
-    loo: np.ndarray = field(default=None, repr=False)
+    i, x        the pair table's rows (listed pairs)
+    D, e        (P, 4) observed classes and (P, 3) observed exposures of D_UT, D_TU, D_UU
+    coverage    (n,) expected coverage of each person: the exposures of the pairs not listed
+                (no IBD: e_UT = c_i, e_TU = c_x, e_UU = c_i c_x)
+    calibration the `FillCalibration`
+    uu          'separate' (D_UU filled with its own slope w_uu) or 'pooled'
+    n_cheb      Chebyshev nodes of the low-rank fill of the pairs not listed"""
+    i: np.ndarray
+    x: np.ndarray
+    D: np.ndarray
+    e: np.ndarray
+    coverage: np.ndarray
+    calibration: object
+    uu: str = 'separate'
+    n_cheb: int = 12
+
+    @property
+    def n(self):
+        return int(self.coverage.size)
+
+    def params(self):
+        """The calibration's values that set the fill, `CLASS_MAP_PARAMS` order."""
+        c = self.calibration
+        return np.array([c.mu, c.tau2, c.sigma2, getattr(c, 'tau2_uu', np.nan)], float)
+
+    def sums(self, params=None):
+        """(P, 3) the filled sums S_TT, S_x, S_UU of the listed pairs."""
+        mu, tau2, sigma2, tau2_uu = self.params() if params is None else params
+        F = _fill_core(self.D, self.e, mu, tau2, sigma2, tau2_uu, self.uu)
+        return np.stack([F[:, 0], F[:, 1] + F[:, 2], F[:, 3]], 1)
+
+    def low_rank(self, params=None):
+        """[None, (U, V), (U, V)]: U[i] @ V[x] the filled S_x, S_UU of a pair not listed
+        (none for S_TT, which is observed in full)."""
+        mu, tau2, sigma2, tau2_uu = self.params() if params is None else params
+        return _zero_fill_low_rank(self.coverage, mu, tau2, sigma2, tau2_uu, self.uu, self.n_cheb)
+
+    def targets(self, params=None, suffix=''):
+        """({name: (i, x, values)}, {name: low rank}, {name: diag}) of the three sums, the
+        `targets` of `falconer.he.fit_pairs`."""
+        S = self.sums(params)
+        lr = self.low_rank(params)
+        names = ['S_TT' + suffix, 'S_x' + suffix, 'S_UU' + suffix]
+        t = {nm: (self.i, self.x, S[:, k]) for k, nm in enumerate(names)}
+        low = {nm: (None if lr[k] is None else lr[k] + ((self.i, self.x),)) for k, nm in enumerate(names)}
+        dg = dict(zip(names, (2.0, 0.0, 2.0)))
+        return t, low, dg
 
 
-def _map_of(a_x, a_u):
-    return np.array([[1.0, a_x, a_u], [0.0, 1.0 + a_x, a_u], [0.0, 1.0 + a_x, a_u],
-                     [0.0, a_x, 1.0 + a_u]])
+CLASS_MAP_PARAMS = ('mu', 'tau2', 'sigma2', 'tau2_uu')
+_CLASS_MAP_LOO = (0, 1, 2, 7)                     # their columns in FillCalibration.loo
 
 
-def _map_slopes(e, tau2, sigma2):
-    """(P, 2) per pair: a_x, a_U of the calibrated fill (module notes)."""
-    E = 4.0 * (1.0 + e.sum(1))
-    w = _w(tau2, sigma2, E)
-    return np.stack([4.0 * (2.0 - e[:, 0] - e[:, 1]) * w / E, 4.0 * (1.0 - e[:, 2]) * w / E], axis=1)
+def _cheb_basis(u, nodes):
+    """(len(u), J) Lagrange basis of the Chebyshev (first-kind) nodes at u (barycentric)."""
+    J = nodes.size
+    wts = (-1.0) ** np.arange(J) * np.sin((2 * np.arange(J) + 1) * np.pi / (2 * J))
+    d = u[:, None] - nodes[None, :]
+    hit = d == 0
+    d = np.where(hit, 1.0, d)
+    t = wts[None, :] / d
+    out = t / t.sum(1, keepdims=True)
+    rows = hit.any(1)
+    if rows.any():
+        out[rows] = hit[rows].astype(float)
+    return out
+
+
+def _zero_fill_low_rank(c, mu, tau2, sigma2, tau2_uu, uu, n_cheb):
+    """The calibrated fill of a pair without IBD (observed classes 0, exposures c_i, c_x,
+    c_i c_x) as low-rank factors: S_x = 4 mu (2 - c_i - c_x) (1 - w(E)), S_UU = 4 mu
+    (1 - c_i c_x) (1 - w_uu(E)), E = 4 (1 + c_i)(1 + c_x); 1 - w depends on u_i u_x (u = 1 + c
+    in [1, 2]) and is interpolated in u_x on n_cheb Chebyshev nodes (error far below the fill's
+    own precision for the smooth 1 / (1 + a t))."""
+    c = np.clip(np.asarray(c, float), 0.0, 1.0)
+    u = 1.0 + c
+    J = int(n_cheb)
+    nodes = 1.5 + 0.5 * np.cos((2 * np.arange(J) + 1) * np.pi / (2 * J))
+    Lb = _cheb_basis(u, nodes)                               # (n, J) basis in u_x
+    E = 4.0 * u[:, None] * nodes[None, :]                    # (n, J) at u_i, node j
+    sep = uu == 'separate' and np.isfinite(tau2_uu)
+    g_x = 1.0 - _w(tau2, sigma2, E)
+    g_u = 1.0 - (_w(tau2, sigma2, E) * (tau2_uu / tau2) if sep and tau2 > 0 else _w(tau2, sigma2, E))
+    m4 = 4.0 * mu
+    Ux = np.hstack([m4 * g_x * (2.0 - c)[:, None], m4 * g_x])
+    Vx = np.hstack([Lb, -c[:, None] * Lb])
+    Uu = np.hstack([m4 * g_u, -m4 * g_u * c[:, None]])
+    Vu = np.hstack([Lb, c[:, None] * Lb])
+    return [None, (Ux, Vx), (Uu, Vu)]
 
 
 def coverage_bands(table, coverage, cuts=(0.9,)):
@@ -1523,88 +1667,55 @@ def banded_table(table, band, n_bands=None, columns=_MAP_COLUMNS):
     return out, cols
 
 
-def class_map(table, calibration, *, rows=None, focal=None, band=None, n_bands=None, groups=None,
-              n_blocks=100):
-    """The calibration map L of `falconer.rdr_ibd.fit_classes` for the calibrated fill
-    (module notes, The class map): a `ClassMap`.
+def class_map(table, calibration, coverage, *, uu='separate', n_cheb=12):
+    """The calibrated fill of the true class sums on every pair, for the HE-weighted class map
+    of `falconer.rdr_ibd.fit_classes` (module notes, The class map): a `ClassMap` to pass as
+    fit_classes(calibration=).
 
-    table        the pair table (`PairSums.table`: e_UT, e_TU, e_UU, i, x, window)
+    table        the pair table (`PairSums.table`: i, x, D_TT .. D_UU, e_UT, e_TU, e_UU)
     calibration  the `FillCalibration` (`calibrate_fill`)
-    rows         (P,) bool: the pairs averaged.  Default: the pairs in different windows
-                 (window share 0), with at least one `focal` member when focal is given
-                 (the analysis pairs of D-0190 (2))
-    band         (P,) band of each row (`coverage_bands`): one map per band, stacked in the
-                 order of `banded_table`'s columns; n_bands (default max + 1)
-    groups       (n,) labels: also the delete-one-block maps on hash blocks of them
-                 (`falconer.relreg.assign_blocks`, n_blocks), the blocks of fit_classes with
-                 family=groups and of calibrate_fill with groups=: block b uses the
-                 calibration's delete-one value for b (its `loo`) and leaves out the pairs with
-                 a member in b; a block the calibration did not delete takes the full map"""
+    coverage     (n,) each person's expected coverage (`PairSums.people()['coverage']`): the
+                 exposures of the pairs the table does not list (no IBD)
+    uu           'separate' (default): D_UU filled with its own calibrated slope (tau2_uu, by
+                 hiding on pairs covered on both sides); 'pooled': the slope of D_UT + D_TU
+    n_cheb       Chebyshev nodes of the low-rank fill of the pairs not listed"""
+    if uu not in ('separate', 'pooled'):
+        raise ValueError("uu must be 'separate' or 'pooled', got %r" % (uu,))
+    if uu == 'separate' and not np.isfinite(getattr(calibration, 'tau2_uu', np.nan)):
+        raise ValueError("uu='separate' needs a calibration with tau2_uu: run calibrate_fill again")
     i, x = np.asarray(table['i'], np.int64), np.asarray(table['x'], np.int64)
-    P = i.size
+    D = np.stack([np.asarray(table[k], float) for k in _MAP_COLUMNS], 1)
     e = np.clip(np.stack([np.asarray(table[k], float) for k in ('e_UT', 'e_TU', 'e_UU')], 1), 0, 1)
-    if rows is None:
-        rows = np.ones(P, bool)
-        if 'window' in table:
-            rows &= np.asarray(table['window'], float) == 0
-        if focal is not None:
-            f = np.asarray(focal, bool)
-            rows &= f[i] | f[x]
-    rows = np.asarray(rows, bool)
-    if rows.shape != (P,):
-        raise ValueError('rows must have one entry per row of the table (%d)' % P)
-    banded = band is not None
-    band = np.zeros(P, np.int64) if band is None else np.asarray(band, np.int64)
-    if band.shape != (P,):
-        raise ValueError('band must have one entry per row of the table (%d)' % P)
-    nb = (int(band.max()) + 1 if P else 1) if n_bands is None else int(n_bands)
-    cols = ['%s_b%d' % (c, k) for k in range(nb) for c in _MAP_COLUMNS] if banded else \
-        list(_MAP_COLUMNS)
-
-    def maps(slopes, keep, full=None):
-        L, ax, au, nr = [], [], [], []
-        for k in range(nb):
-            m = keep & (band == k)
-            if not m.any():
-                if full is None:
-                    raise ValueError('band %d has no pair to average' % k)
-                a = full[k]                              # a deletion emptied the band
-            else:
-                a = slopes[m].mean(0)
-            L.append(_map_of(a[0], a[1]))
-            ax.append(a[0])
-            au.append(a[1])
-            nr.append(int(m.sum()))
-        return np.vstack(L), np.array(ax), np.array(au), np.array(nr)
-    L, ax, au, nr = maps(_map_slopes(e, calibration.tau2, calibration.sigma2), rows)
-    loo = None
-    if groups is not None:
-        if calibration.loo is None or getattr(calibration, 'loo_blocks', None) is None:
-            raise ValueError('the calibration has no delete-one-block values by block: run '
-                             'calibrate_fill again')
-        from .relreg import assign_blocks
-        blk = assign_blocks(np.asarray(groups), n_blocks=int(n_blocks), method='hash')
-        has = {int(b): q for q, b in enumerate(np.asarray(calibration.loo_blocks).tolist())}
-        loo = np.repeat(L[None], int(n_blocks), axis=0)
-        bi, bx = blk[i], blk[x]
-        for b in range(int(n_blocks)):
-            q = has.get(b)
-            if q is None:
-                continue
-            mu_, tau2_, sigma2_ = calibration.loo[q, :3]
-            loo[b] = maps(_map_slopes(e, tau2_, sigma2_), rows & (bi != b) & (bx != b),
-                          full=np.stack([ax, au], 1))[0]
-    return ClassMap(L=L, columns=cols, a_x=ax, a_U=au, n_rows=nr, loo=loo)
+    cov = np.asarray(coverage, float)
+    if len(i) and max(i.max(), x.max()) >= cov.size:
+        raise ValueError('coverage must have one entry per person of the table')
+    return ClassMap(i=i, x=x, D=D, e=e, coverage=cov, calibration=calibration, uu=uu, n_cheb=int(n_cheb))
 
 
 # ---- fill and assembly ------------------------------------------------------------------------
 
-def fill_classes(D, e, rule='calibrated', calibration=None, mu=None):
+def _fill_core(D, e, mu, tau2, sigma2, tau2_uu=np.nan, uu='pooled'):
+    """The calibrated fill (module notes) with the given parameters; uu='separate' fills D_UU
+    with w_uu = w tau2_uu / tau2."""
+    out = D[:, :4].copy()
+    E = 4.0 * (1.0 + e.sum(1))
+    r = D[:, :4].sum(1) / E
+    w = _w(tau2, sigma2, E)
+    miss = 4.0 * (1.0 - e)
+    out[:, 1:3] += miss[:, :2] * (mu + w * (r - mu))[:, None]
+    wu = w * (tau2_uu / tau2) if (uu == 'separate' and np.isfinite(tau2_uu) and tau2 > 0) else w
+    out[:, 3] += miss[:, 2] * (mu + wu * (r - mu))
+    return out
+
+
+def fill_classes(D, e, rule='calibrated', calibration=None, mu=None, uu='pooled'):
     """Filled class sums (P, 4) (D_TT, D_UT, D_TU, D_UU; shares of the genome) from observed
     classes D (P, 4) and observed exposures e (P, 3) of D_UT, D_TU, D_UU (module notes).
 
     rule  'calibrated' (needs `calibration`), 'mean', 'ratio', or 'none' (observed only)
-    mu    the mean rate (default the calibration's)"""
+    mu    the mean rate (default the calibration's)
+    uu    'pooled' (default): D_UU takes the slope of the other classes; 'separate': its own
+          calibrated slope (`FillCalibration.w_uu`), as `class_map` uses by default"""
     D = np.asarray(D, float)
     e = np.clip(np.asarray(e, float), 0.0, 1.0)
     out = D[:, :4].copy()
@@ -1622,10 +1733,10 @@ def fill_classes(D, e, rule='calibrated', calibration=None, mu=None):
     elif rule == 'calibrated':
         if calibration is None:
             raise ValueError("rule 'calibrated' needs a calibration")
-        E = 4.0 * (1.0 + e.sum(1))
-        r = D[:, :4].sum(1) / E
-        mm = mu + calibration.w(E) * (r - mu)
-        m = np.repeat(mm[:, None], 3, axis=1)
+        if uu not in ('pooled', 'separate'):
+            raise ValueError("uu must be 'pooled' or 'separate', got %r" % (uu,))
+        return _fill_core(D, e, mu, calibration.tau2, calibration.sigma2,
+                          getattr(calibration, 'tau2_uu', np.nan), uu)
     else:
         raise ValueError('unknown fill rule %r' % rule)
     out[:, 1:4] += miss * m

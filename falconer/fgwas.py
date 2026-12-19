@@ -97,6 +97,10 @@ covariates within each group).  Regressions per group (all with the covariates):
     PATERNAL   y ~ g + g_p + g_m (m imp.)   y ~ t + g_p      t: the allele the father transmitted
     MATERNAL   y ~ g + g_p + g_m (p imp.)   y ~ t + g_m      t: the allele the mother transmitted
 
+In 'nt', where the unobserved parent is not given in any row of the group at a SNP (filled
+linearly as g/2 + f, collinear with g and the intercept), PATERNAL fits y ~ g + g_p and
+MATERNAL y ~ g + g_m.
+
 (with `par_sum=` only, PATERNAL/MATERNAL use Model 1 in 'nt').  `transmitted` gives t, the
 allele the observed parent transmitted (phase needed when parent and child are heterozygous).
 
@@ -1343,6 +1347,8 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
             gbar = np.asarray(Sm @ G) * inv_size[:, None]
             gsib = np.where(fam_code[rows][:, None] >= 0, gbar[np.maximum(fam_code[rows], 0)], Gu)
 
+        filled = {}                     # per parent: the cells par_cols filled linearly
+
         def par_cols(*, sum_only=False, capture_lin=False):
             """parental regressors of the analysed rows, NaN cells filled with g/2 + f."""
             fill = Gu * 0.5
@@ -1359,6 +1365,7 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
                 bad_m = ~np.isfinite(M)
                 if bad_m.any():
                     M[bad_m] = fill[bad_m]
+                filled['P'], filled['M'] = bad_p, bad_m
                 if sum_only:
                     P += M
                     return None, None, P, D_lin
@@ -1438,7 +1445,19 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
             S_, t_ = _cross_within(cols, yt, mask, Cg)
             cf, iv = _solve_batch(S_, t_)
             v = iv[:, 0, 0]
-            good = np.isfinite(cf[:, 0]) & np.isfinite(v) & (v > 0) & (cnt >= len(cols) + 1 + Cg.shape[1])
+            kq = np.full(hi - lo, len(cols))
+            if design == 'nt' and per_parent and q in (NT_PATERNAL, NT_MATERNAL):
+                # where the unobserved parent's column is the linear fill g/2 + f in every row of
+                # the group (collinear with g and the intercept), fit the observed parent alone
+                obs = 'M' if q == NT_PATERNAL else 'P'
+                lin = ~((~filled[obs]) & mask).any(axis=0)
+                if lin.any():
+                    keep_c = [g_w, wc('P', P) if q == NT_PATERNAL else wc('M', M)]
+                    S2, t2 = _cross_within([c[:, lin] for c in keep_c], yt, mask[:, lin], Cg)
+                    cf2, iv2 = _solve_batch(S2, t2)
+                    cf[lin, 0], v[lin] = cf2[:, 0], iv2[:, 0, 0]
+                    kq[lin] = 2
+            good = np.isfinite(cf[:, 0]) & np.isfinite(v) & (v > 0) & (cnt >= kq + 1 + Cg.shape[1])
             num[good] += cf[good, 0] / v[good]
             den[good] += 1.0 / v[good]
         with np.errstate(divide='ignore', invalid='ignore'):

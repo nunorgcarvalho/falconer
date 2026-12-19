@@ -378,6 +378,34 @@ def test_nt_groups_fit_their_own_covariate_effects():
         close(r.se[j], den ** -0.5, 'robust se SNP %d' % j, rtol=1e-7)
 
 
+def test_nt_parent_groups_without_the_unobserved_parent():
+    """'nt', per parent: where the unobserved parent is not given (filled linearly, collinear
+    with g and the intercept), the PATERNAL / MATERNAL groups fit the observed parent alone,
+    y ~ g + g_p (+ covariates), instead of dropping the SNP or reading a near-singular fit."""
+    d = _po_groups_with_ancestry(np.random.default_rng(12), m=10)
+    g, y, anc, grp, Gf, Gm = d['g'], d['y'], d['anc'], d['grp'], d['Gf'], d['Gm']
+    n, m = g.shape
+    nb, npat = d['nb'], d['npat']
+    mo, fa = Gm.copy(), Gf.copy()
+    mo[nb:nb + npat] = np.nan
+    fa[nb + npat:] = np.nan
+    ntg = np.repeat(np.where(grp == fgwas.NT_BOTH, fgwas.NT_NONE, grp)[:, None], m, 1)
+    for X in (None, anc[:, None]):
+        r = fgwas.fit(g, y, X, design='nt', mother=mo, father=fa, nt_group=ntg,
+                      varcomp=(0.0, 1.0))
+        assert np.isfinite(r.beta).all()
+        for j in range(m):
+            num = den = 0.0
+            for q, par in ((fgwas.NT_PATERNAL, Gf), (fgwas.NT_MATERNAL, Gm)):
+                sel = grp == q
+                Z = np.column_stack([g[sel, j], par[sel, j]] + ([] if X is None else [anc[sel]]))
+                b, v = _explicit_group_fit(Z, y[sel])
+                num += b / v
+                den += 1 / v
+            close(r.beta[j], num / den, 'nt beta SNP %d' % j, rtol=1e-7)
+            close(r.se[j], den ** -0.5, 'nt se SNP %d' % j, rtol=1e-7)
+
+
 def test_robust_equals_sib_difference_on_sib_pairs():
     """Guan et al. SI 2.5.1: with sib pairs only, robust is sib-differences (the IBD2 pairs,
     which carry no within-family variation, aside)."""

@@ -575,3 +575,52 @@ def test_band_matrices_validation_and_fit():
     b = he.fit_pairs(Tb, y, pairs=None, **kw)
     np.testing.assert_allclose(a.estimates, b.estimates, rtol=1e-10)
     np.testing.assert_allclose(a.cov_sandwich, b.cov_sandwich, rtol=1e-10)
+
+
+# ---- region blocks --------------------------------------------------------------------------------
+
+def test_region_blocks():
+    """One block per region; families kept whole in their most common region; merging into
+    n_blocks balanced or hashed; unknown regions in one block of their own."""
+    from falconer.he_pairs import grid_regions, region_blocks
+    reg = np.array(['a', 'a', 'b', 'b', 'b', 'c', None, 'c', 'd', 'a'], dtype=object)
+    blk = region_blocks(reg)
+    assert blk.tolist() == [0, 0, 1, 1, 1, 2, 4, 2, 3, 0]
+    fam = np.array([0, 0, 0, 1, 1, 2, 2, 3, 4, 5])        # family 0 mostly in 'a'; 2 has one known
+    blk = region_blocks(reg, groups=fam)
+    assert blk.tolist() == [0, 0, 0, 1, 1, 2, 2, 2, 3, 0]
+    tie = region_blocks(np.array(['b', 'a', 'a']), groups=np.array([7, 7, 8]))
+    assert tie.tolist() == [0, 0, 1]                     # the tie goes to the region seen first
+    rng = np.random.default_rng(5)
+    reg = rng.choice(40, 3000, p=rng.dirichlet(np.ones(40)))
+    bal = region_blocks(reg, n_blocks=8)
+    sizes = np.bincount(bal)
+    assert len(sizes) == 8 and sizes.min() > 0
+    for r in range(40):                                  # a region is never split
+        assert len(np.unique(bal[reg == r])) <= 1
+    hs = region_blocks(reg, n_blocks=8, method='hash')
+    assert np.array_equal(hs, assign_blocks(reg, n_blocks=8, method='hash'))
+    with pytest.raises(ValueError, match='two blocks'):
+        region_blocks(np.array(['a', 'a']))
+    u = rng.normal(size=500)
+    v = rng.normal(size=500)
+    u[3] = np.nan
+    g = grid_regions(u, v, n_u=4, n_v=5)
+    assert g[3] == -1 and g.max() < 20 and len(np.unique(g[g >= 0])) == 20
+    assert abs(np.bincount(g[g >= 0] // 5).min() - 499 / 4) <= 1
+    b2 = region_blocks(g)
+    assert b2[3] == b2.max() and len(np.unique(b2)) == 21
+
+
+def test_region_blocks_in_fit():
+    """region_blocks output works as fit_pairs blocks, with families nested in the regions."""
+    from falconer.he_pairs import region_blocks
+    d = _dense_case(n=120)
+    rng = np.random.default_rng(9)
+    region = rng.integers(0, 12, d['n'])
+    blk = region_blocks(region, groups=d['fam'])
+    regs = {k: v for k, v in d['regs'].items() if k != 'sib'}
+    res = he.fit_pairs(regs, d['Y'][:, 0], d['X'], blocks=blk, n_blocks=None, exclude_within=d['fam'],
+                       se='jackknife', dense=False)
+    assert res.block_method == 'given' and res.n_blocks == len(np.unique(blk))
+    assert np.all(np.isfinite(res.var_se))

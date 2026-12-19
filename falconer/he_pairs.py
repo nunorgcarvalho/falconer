@@ -89,8 +89,8 @@ pairs are wrong.  Both methods account for it:
   of 5,000 to 20,000), the sandwich SE was calibrated without one (empirical SD / SE 0.89 to
   1.07) but, with a 50 km geographic environment, 1.4 to 1.8 times too small in the long IBD
   bands and 5 to 6 times too small in the 2 to 13 cM bands.  A delete-birth-region jackknife
-  (63 regions) brought that down only to about 2 times.  Where such an environment is
-  plausible, treat both SEs as lower bounds.  Otherwise the sandwich remains the
+  (63 regions; `region_blocks`, `grid_regions`) brought that down only to about 2 times.  Where
+  such an environment is plausible, treat both SEs as lower bounds.  Otherwise the sandwich remains the
   recommended SE (se='sandwich' is the default and is unchanged).
 * se='sandwich' (default): the Gaussian sandwich of `falconer.he.fit`: q_a = r'C_a r with
   C = [A_1..A_K, I], cov(q_a, q_b) = 2 tr(C_a W C_b W), W = P V P at the fitted V, and
@@ -177,7 +177,8 @@ from ._he_core import (jackknife_cov, make_logger, orthonormalize_covariates,
 from .results import Result
 
 __all__ = ['HEPairsResult', 'SparseGRMs', 'fit_pairs', 'fit_pairs_models', 'table_regressors',
-           'group_matrix', 'sibling_matrix', 'band_matrices', 'band_name']
+           'group_matrix', 'sibling_matrix', 'band_matrices', 'band_name', 'region_blocks',
+           'grid_regions']
 
 _EXACT_SANDWICH_MAX_N = 6000
 
@@ -442,6 +443,123 @@ def band_matrices(i, x, length, edges, n, *, genome_length=None, scale=None, for
                 rem -= res[nm]
         res[band_name(0, e[0])] = rem
     return res
+
+
+def grid_regions(u, v, *, n_u=10, n_v=10):
+    """Regions as the cells of a quantile grid of two coordinates (for example birth easting
+    and northing): u cut at its n_u quantiles, v at its n_v quantiles; (n,) integer cell labels
+    u_cell * n_v + v_cell, -1 where a coordinate is missing.  Only occupied cells occur, so
+    region_blocks gives one block per occupied cell (Deff runs: a 10 x 10 grid, 63 occupied)."""
+    u = np.asarray(u, dtype=np.float64).reshape(-1)
+    v = np.asarray(v, dtype=np.float64).reshape(-1)
+    if u.shape != v.shape:
+        raise ValueError('u and v must have the same length')
+    ok = np.isfinite(u) & np.isfinite(v)
+    out = np.full(len(u), -1, dtype=np.int64)
+    if not ok.any():
+        return out
+
+    def cells(z, k):
+        q = np.quantile(z, np.linspace(0, 1, int(k) + 1)[1:-1])
+        return np.searchsorted(q, z, side='right')
+    out[ok] = cells(u[ok], n_u) * int(n_v) + cells(v[ok], n_v)
+    return out
+
+
+def region_blocks(regions, *, groups=None, n_blocks=None, method='balanced'):
+    """Jackknife blocks from region labels (for example birth regions), for
+    `fit_pairs(..., blocks=region_blocks(region), n_blocks=None)` (or blocks= of sibreg / relreg
+    fits).  Pass n_blocks=None with them: given blocks are otherwise padded with empty blocks up
+    to n_blocks (default 100), and the jackknife then counts those as blocks.
+
+    Why: the default blocks (whole families, hashed) are independent only if phenotypes of
+    people in different families are; a spatially structured environment correlates them, and
+    then both the family-block jackknife and the sandwich understate the uncertainty (module
+    docstring, Standard errors).  Deleting whole regions keeps the spatial correlation within
+    the blocks.  In Deff runs (cohort 20,000, a 50 km field) it cut the understatement of the
+    single-trait SD from about 8 times (family blocks) to about 2 times (63 birth regions);
+    with birth-region fixed effects as covariates, the region jackknife was conservative (0.7
+    to 0.95).  Treat it as a lower bound where finer structure than the regions is plausible.
+
+    regions     (n,) region labels; None, NaN or a negative integer = unknown (these people
+                form one block of their own, after the regions)
+    groups      optional (n,) family labels: each family is placed whole in the block of its
+                most common known region (ties: the region seen first), so a family is never
+                split across blocks (needed by exclude_within, and keeps relatives together);
+                a family with no known region is in the unknown block
+    n_blocks    None: one block per region.  Otherwise at most n_blocks blocks: the regions are
+                merged, by method
+    method      'balanced' (default): largest region first into the block with the fewest
+                people so far (blocks of nearly equal size; deterministic); 'hash': crc32 of the
+                region label mod n_blocks (relreg.assign_blocks), so the same region falls in
+                the same block in every subset and fit
+    Returns an (n,) int64 block per individual: the occupied blocks numbered 0, 1, ... (none
+    empty), the unknown block last; with 'hash', the hashed numbers (some may be empty)."""
+    import pandas as pd
+    lab = np.asarray(regions, dtype=object).reshape(-1)
+    n = len(lab)
+    miss = np.array([v is None or (isinstance(v, float) and np.isnan(v))
+                     or (isinstance(v, (int, np.integer)) and v < 0) for v in lab], dtype=bool)
+    code = np.full(n, -1, dtype=np.int64)
+    uniq = np.zeros(0, dtype=object)
+    if (~miss).any():
+        c_, uniq = pd.factorize(lab[~miss])
+        code[~miss] = c_
+    R = len(uniq)
+    if groups is not None:
+        g = np.asarray(groups, dtype=object).reshape(-1)
+        if g.shape != (n,):
+            raise ValueError('groups must have one label per individual (%d)' % n)
+        gc, _ = pd.factorize(g, use_na_sentinel=False)
+        G = int(gc.max()) + 1 if n else 0
+        known = code >= 0
+        best = np.full(G, -1, dtype=np.int64)
+        if known.any():
+            key = gc[known] * max(R, 1) + code[known]
+            uk, cnt = np.unique(key, return_counts=True)
+            kg, kr = uk // max(R, 1), uk % max(R, 1)
+            first = np.full(len(uk), n, dtype=np.int64)    # first appearance, for ties
+            pos = np.flatnonzero(known)
+            idx = np.searchsorted(uk, key)
+            np.minimum.at(first, idx, pos)
+            order = np.lexsort((first, -cnt, kg))
+            top = np.r_[True, kg[order][1:] != kg[order][:-1]]
+            best[kg[order][top]] = kr[order][top]
+        code = best[gc]
+    if n_blocks is None:
+        blk = code.copy()
+        B = R
+    else:
+        nb = int(n_blocks)
+        if nb < 2:
+            raise ValueError('n_blocks must be at least 2')
+        if method == 'hash':
+            from .relreg import assign_blocks
+            rb = assign_blocks(np.array([str(u) for u in uniq], dtype=object), n_blocks=nb,
+                               method='hash') if R else np.zeros(0, dtype=np.int64)
+            B = nb
+        elif method == 'balanced':
+            size = np.bincount(code[code >= 0], minlength=R)
+            B = min(nb, R)
+            rb = np.zeros(R, dtype=np.int64)
+            load = np.zeros(max(B, 1))
+            for r in np.lexsort((np.arange(R), -size)):
+                k = int(np.argmin(load))
+                rb[r] = k
+                load[k] += size[r]
+        else:
+            raise ValueError("method must be 'balanced' or 'hash', got %r" % (method,))
+        blk = np.where(code >= 0, rb[np.maximum(code, 0)] if R else 0, -1)
+    unknown = blk < 0
+    if method != 'hash' or n_blocks is None:          # number the occupied blocks 0, 1, ...
+        occ = np.unique(blk[~unknown])
+        blk[~unknown] = np.searchsorted(occ, blk[~unknown])
+        B = len(occ)
+    if unknown.any():
+        blk[unknown] = B
+    if len(np.unique(blk)) < 2:
+        raise ValueError('the jackknife needs at least two blocks (regions)')
+    return blk.astype(np.int64)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1934,6 +2052,7 @@ def _fit_dense(models, y, X, *, diag, groups, blocks, n_blocks, se, n_probes, se
     n_pairs = n * (n - 1) // 2
     dof = n - c_cols
     shared_msgs = list(msgs)
+    log_line = say
     out = {}
     for mi, ((mname, items), ix) in enumerate(zip(models, model_ix)):
         comps = [nm for nm, _ in items]
@@ -1945,7 +2064,12 @@ def _fit_dense(models, y, X, *, diag, groups, blocks, n_blocks, se, n_probes, se
             exact = ([mats[a] for a in ix], [mats[a] - np.diag(dvec[a]) for a in ix])
 
         def sandwich(Theta, probes, sseed, ix=ix, M=M, exact=exact):
-            return DMo.sandwich(ix, Theta, M, dof, probes, sseed, exact)
+            fresh = DMo._G is None and probes > 0
+            t1 = time.time()
+            cov = DMo.sandwich(ix, Theta, M, dof, probes, sseed, exact)
+            if fresh:
+                log_line('dense path: sandwich probe products in %.1f s' % (time.time() - t1))
+            return cov
 
         def cross(Theta, ix=ix):
             return DMo.cross(ix, Theta)

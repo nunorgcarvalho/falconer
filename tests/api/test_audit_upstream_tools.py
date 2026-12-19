@@ -190,3 +190,14 @@ def test_susie_median_abs_corr_alone_gives_sets():
     f = S.susie(X, y, L=3, min_abs_corr=None, median_abs_corr=0.5)
     assert f.sets is not None and len(f.sets.cs) >= 1      # was None (median filter ignored)
     assert any(7 in cs for cs in f.sets.cs)
+
+
+# --- #20 SuSiE: unnormalized prior weights with a null weight ---------------------------------
+def test_susie_priors_null_weight_with_unnormalized_weights():
+    from falconer import susie as S
+    pw, add_null, p = S._priors([10.0, 10.0], 0.5, 2)
+    assert add_null and p == 3
+    assert pw[-1] == pytest.approx(0.5)                  # was 0.0476
+    assert np.allclose(pw[:2], [0.25, 0.25])
+    pw2, _, _ = S._priors([0.5, 0.5], 0.5, 2)            # already normalized: unchanged
+    assert np.allclose(pw2, [0.25, 0.25, 0.5])

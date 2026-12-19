@@ -99,8 +99,14 @@ def _priors(prior_weights, null_weight, p):
     if add_null:
         if null_weight < 0 or null_weight >= 1:
             raise ValueError('Null weight must be between 0 and 1.')
-        pw = np.full(p, (1.0 - null_weight) / p) if prior_weights is None else \
-            np.asarray(prior_weights, dtype=np.float64) * (1.0 - null_weight)
+        if prior_weights is None:
+            pw = np.full(p, (1.0 - null_weight) / p)
+        else:
+            # normalize first, so the null variable gets exactly null_weight of the prior mass
+            pw = np.asarray(prior_weights, dtype=np.float64)
+            if pw.sum() > 0:
+                pw = pw / pw.sum()
+            pw = pw * (1.0 - null_weight)
         pw = np.append(pw, null_weight)
         p += 1
     else:

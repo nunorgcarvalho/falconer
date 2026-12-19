@@ -709,3 +709,28 @@ def test_focus_multi_pop_tissue_option_joins_without_tissue(monkeypatch):
     df = F.fine_map([0, 1], [None, None], [_Wt(), _Wt()], '1', 0, 10 ** 6, [None, None], 'b', opt, 1e-3)
     ga = df[df.ens_gene_id == 'GA'].iloc[0]
     assert np.isfinite(float(ga['twas_z_pop2'])) and ga['pips_pop2'] > 0.9   # pop 2 columns were NaN
+
+
+# --- #17 multi-trait MAGMA: neighbours a later gene of another trait group still needs --------
+def test_magma_multi_trait_keeps_neighbours_of_other_groups():
+    from falconer import magma
+    from falconer.geno import Bed
+    rng = np.random.default_rng(17)
+    n, per = 300, 6
+    G = rng.binomial(2, 0.3, size=(n, 4 * per)).astype(np.int8)
+    G[:, per:2 * per] = G[:, :per]                    # correlated neighbouring genes
+    G[:, 3 * per:] = G[:, :per]
+    bed = Bed.from_dosage(G)
+    snp = list(bed.bim['SNP'].values)
+    genes = [('g%d' % k, 1, 1000 + 10000 * k, 2000 + 10000 * k, snp[k * per:(k + 1) * per]) for k in range(4)]
+    # trait A reports the SNPs of genes 1 and 2; trait B those of genes 0 and 3
+    def trait(name, ks):
+        ids = [s for k in ks for s in snp[k * per:(k + 1) * per]]
+        return dict(name=name, snp=ids, chi2=rng.chisquare(1, len(ids)), n=np.full(len(ids), 1000.0))
+    A, B = trait('A', [1, 2]), trait('B', [0, 3])
+    rb_alone = magma.gene_analysis([bed], genes, [dict(B, snp=list(B['snp']))])[0][0]
+    res, _ = magma.gene_analysis([bed], genes, [A, B])
+    rb = res[1]
+    assert list(rb.gene) == list(rb_alone.gene)
+    for c1, c2 in zip(rb.corr, rb_alone.corr):
+        assert np.allclose(c1, c2)                    # gene 3 lost its correlation with gene 0

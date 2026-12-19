@@ -406,6 +406,7 @@ def _chunk(job):
     S = _W
     bed, cols, miss, mac, gv = S['bed'], S['cols'], S['miss'], S['mac'], S['gv']
     chi2, Nmat, front, grp, T = S['chi2'], S['N'], S['front'], S['grp'], S['T']
+    need = S['need']
     simple, bmax, n = S['simple'], S['bmax'], bed.n
     cap = 4096
     buf = np.empty((cap, n), dtype=np.float32)
@@ -423,7 +424,7 @@ def _chunk(job):
         anymiss = miss[allidx].max() > 0
         do_stats = g >= c0
         # drop neighbours that no trait needs any more
-        fmin = min(fr[g] for fr in front if fr[g] >= 0)
+        fmin = int(need[g])
         while glive and glive[0][0] < fmin:
             _, nr, ne, ns = glive.pop(0)
             r0 += nr
@@ -706,8 +707,14 @@ def gene_analysis(beds, genes, traits, threads=1, log=print, pidx=None):
                     f += 1
                 fr[g] = pl[f] if f < k else g
             front.append(fr)
+        # first neighbour still needed at or after each gene, by any trait group: a group that
+        # lacks gene g may still need an earlier neighbour for one of its later genes
+        need = np.arange(len(gl), dtype=np.int64)
+        for fr in front:
+            f = np.where(fr >= 0, fr, np.iinfo(np.int64).max)
+            need = np.minimum(need, np.minimum.accumulate(f[::-1])[::-1])
         _W.clear()
-        _W.update(bed=bed, cols=cols, miss=miss, mac=mac, gv=gv, loc=loc, chi2=chi2, N=Nmat, front=front, grp=pinv,
+        _W.update(bed=bed, cols=cols, miss=miss, mac=mac, gv=gv, loc=loc, chi2=chi2, N=Nmat, front=front, need=need, grp=pinv,
                   T=T, simple=simple, bmax=max(min(int(0.5 * bed.n), 1000), 1))
         # chunks of consecutive genes with about equal work; each starts with the neighbours it needs
         work = np.array([sum(len(v.idx) for v in vs) + 20.0 for vs in gv])

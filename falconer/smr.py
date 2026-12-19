@@ -187,12 +187,13 @@ def max_abs_id(z):
 
 
 def _py_max_abs_id(z):
-    a = np.abs(z)
+    # the kernel's chain exactly: the comparison value can drift below the running maximum
+    # through a chain of near-ties, so no element can be screened out in advance
+    a = np.abs(np.asarray(z, dtype=np.float64)).tolist()
     k, cmpv = 0, a[0]
-    # only elements within 1e-6 of the running maximum can replace the current one
-    for i in np.flatnonzero(a >= np.maximum.accumulate(a) - 1e-6)[1:] if len(a) > 64 else range(1, len(a)):
+    for i in range(1, len(a)):
         if cmpv - a[i] < 1e-6:
-            cmpv, k = a[i], int(i)
+            cmpv, k = a[i], i
     return k
 
 

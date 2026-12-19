@@ -812,3 +812,12 @@ def test_sumstats_impute_missing_n_does_not_poison_window(tmp_path):
     out = pd.read_csv(tmp_path / 'o.ss.sumstats.gz', sep='\t')
     imp = out[out.IMPUTED == 1]
     assert len(imp) > 0 and np.isfinite(imp.N).all()                 # was NaN for the window
+
+
+# --- #37 SMR max_abs_id: the Python fallback follows the kernel's near-tie chain --------------
+def test_smr_py_max_abs_id_matches_kernel_chain():
+    from falconer import smr
+    for n in (10, 100):
+        z = np.full(n, 0.1)
+        z[3], z[5], z[7] = 1.0, 1.0 - 0.9e-6, 1.0 - 1.8e-6
+        assert smr._py_max_abs_id(z) == 7 == smr.max_abs_id(z)     # Python gave 5 for n > 64

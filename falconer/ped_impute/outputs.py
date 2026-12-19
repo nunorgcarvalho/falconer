@@ -94,6 +94,7 @@ read_ped, write_ped, MAX_JOINT_PEDIGREES.
 """
 import heapq
 import itertools
+import multiprocessing as mp
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -620,9 +621,131 @@ def _joint_pedigrees(weights, cap):
     return outl
 
 
+_ASSEMBLE_CTX = None
+
+
+def _assemble_chunk(span):
+    """Assemble moment tables, pedigree tables, weights, and diagnostics for L2.blocks[lo:hi].
+    Pre-concatenates arrays per chunk so multiprocessing IPC transfers O(n_chunks) compact arrays."""
+    lo, hi = span
+    L2, groups_of, iids, rep, max_joint_pedigrees = _ASSEMBLE_CTX
+    parts = {name: [] for name in _MOMENT_NAMES}
+    ped_tabs, w_rows, latent_rows = [], [], []
+    blk_b, blk_r, blk_a = [], [], []
+    comp_upd = []
+    unsearched = []
+    n_split = n_windowed = n_truncated = 0
+    listed_min = 1.0
+    offset = 0
+    for idx in range(lo, hi):
+        blk = L2.blocks[idx]
+        b = blk.block
+        if blk.rows.size == 1:                       # a lone row
+            t = _lone_tables(blk.rows, offset)
+            for name in t:
+                parts[name].append(t[name])
+            offset += 1
+            blk_b.append(b)
+            blk_r.append(0.0)
+            blk_a.append(False)
+            continue
+        groups = groups_of.get(b)
+        if groups is None:
+            P0, reps = L2.block_partition(b)
+            if blk.uncertain.size:
+                unsearched.append(b)
+                groups = [_Group(P0, reps, [(P0, 1.0, 0.0)], 1.0, True, 'unsearched')]
+            else:
+                groups = [_Group(P0, reps, [(P0, 1.0, 0.0)], 0.0, False, 'skeleton')]
+        kinds = {g.kind for g in groups}
+        n_split += int('piece' in kinds)
+        n_windowed += int('windowed' in kinds)
+        g_tabs, g_w, g_ls, g_ent = [], [], [], []
+        brow = blk.rows.astype(_I64)
+        single_group = len(groups) == 1
+        for g in groups:
+            rows = brow if single_group else brow[np.isin(rep[brow], g.reps)]
+            loc = {int(r): q for q, r in enumerate(g.reps.tolist())}
+            row_person = np.array([loc[int(rep[r])] for r in rows.tolist()], dtype=_I64)
+            hyps = [(h[0], h[1]) for h in g.hyps]
+            av = average_moments(g.P0, hyps, row_person, iids=iids[g.reps], block=b,
+                                 pedigrees=True, validate=False)
+            t = av['tables']
+            t['couples']['couple_id'] = t['couples']['couple_id'] + offset
+            t['proband_couple'] = {'row': rows[t['proband_couple']['row']],
+                                   'couple_id': t['proband_couple']['couple_id'] + offset}
+            t['couple_relative'] = dict(t['couple_relative'],
+                                        couple_id=t['couple_relative']['couple_id'] + offset,
+                                        genotyped_row=rows[t['couple_relative']['genotyped_row']])
+            t['couple_couple'] = dict(t['couple_couple'],
+                                      couple_id1=t['couple_couple']['couple_id1'] + offset,
+                                      couple_id2=t['couple_couple']['couple_id2'] + offset)
+            t['kinship_expected'] = dict(t['kinship_expected'],
+                                         row1=rows[t['kinship_expected']['row1']],
+                                         row2=rows[t['kinship_expected']['row2']])
+            for name in _MOMENT_NAMES:
+                parts[name].append(t[name])
+            offset += t['couples']['couple_id'].size
+            g_tabs.append(_block_pedigree_rows(L2, rows, g.reps, av['pedigrees'], iids))
+            w = np.array([h[1] for h in g.hyps], dtype=float)
+            w = w / w.sum()
+            g_w.append(w)
+            g_ls.append([float(h[2]) for h in g.hyps])
+            g_ent.append(float(-(w[w > 0] * np.log(w[w > 0])).sum()))
+            for name, p in av['latent'].items():
+                latent_rows.append((b, name, min(p, 1.0)))
+        if single_group:
+            w0 = g_w[0]
+            ls0 = g_ls[0]
+            tabs0 = g_tabs[0]
+            listed = float(w0.sum())
+            for j in range(w0.size):
+                ped_tabs.append(tabs0[j])
+                w_rows.append((b, j, ls0[j], float(w0[j]) / listed))
+            n_joint = int(w0.size)
+        else:
+            joint = _joint_pedigrees(g_w, max_joint_pedigrees)
+            listed = sum(x for _, x in joint)
+            if listed < 1.0 - 1e-12:
+                n_truncated += 1
+                listed_min = min(listed_min, listed)
+            for j, (idx_j, x) in enumerate(joint):
+                tabs = [g_tabs[gi][k] for gi, k in enumerate(idx_j)]
+                tab = _concat(tabs, tabs[0].keys())
+                tab['pedigree'] = np.full(tab['iid'].size, j, dtype=_I64)
+                ped_tabs.append(tab)
+                w_rows.append((b, j, sum(g_ls[gi][k] for gi, k in enumerate(idx_j)), x / listed))
+            n_joint = len(joint)
+        res_b = 1.0 - float(np.prod([1.0 - g.residual for g in groups]))
+        appr_b = any(g.approximate for g in groups)
+        blk_b.append(b)
+        blk_r.append(min(max(res_b, 0.0), 1.0))
+        blk_a.append(appr_b)
+        extra = ['split'] * ('piece' in kinds) + ['windowed'] * ('windowed' in kinds)
+        if 'unsearched' in kinds and groups_of.get(b) is not None:
+            unsearched.append(b)
+        comp_upd.append((b, n_joint, float(sum(g_ent)), extra))
+    cat_parts = {name: (_concat(parts[name], _COLS[name]) if parts[name] else None)
+                 for name in _MOMENT_NAMES}
+    cat_ped = _concat(ped_tabs, ped_tabs[0].keys()) if ped_tabs else None
+    return {
+        'offset': offset,
+        'parts': cat_parts,
+        'ped': cat_ped,
+        'w_rows': w_rows,
+        'latent_rows': latent_rows,
+        'blk_b': blk_b, 'blk_r': blk_r, 'blk_a': blk_a,
+        'comp_upd': comp_upd,
+        'unsearched': unsearched,
+        'n_split': n_split, 'n_windowed': n_windowed,
+        'n_truncated': n_truncated, 'listed_min': listed_min,
+    }
+
+
 def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pairwise_weight=None,
              pairwise_weight_block=None, pairwise_weight_window=None, stratified=False,
-             temperature=1.0, density=True, max_joint_pedigrees=MAX_JOINT_PEDIGREES, mates=None):
+             temperature=1.0, density=True, max_joint_pedigrees=MAX_JOINT_PEDIGREES, mates=None,
+             procs=None):
     r"""The `PedImputeResult` of layers 1 to 3 (module notes).
 
     res          pairs.PairResult
@@ -681,6 +804,16 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
     if L3 is None:
         L3 = Layer3(blocks={}, post=res.post.copy(), searched=np.zeros(res.post.shape[0], bool),
                     params={}, _res=res, _L2=L2)
+    if procs is None:
+        dn_p = L3.params.get('dense') if isinstance(L3.params, dict) else None
+        if isinstance(dn_p, dict) and 'procs' in dn_p:
+            procs = max(int(dn_p['procs']), 1)
+        elif isinstance(L3.params, dict) and 'procs' in L3.params:
+            procs = max(int(L3.params['procs']), 1)
+        else:
+            procs = 1
+    else:
+        procs = max(int(procs), 1)
     groups_of = _block_groups(L2, L3)
     comp = L2.components_table()
     cpos = {int(b): q for q, b in enumerate(comp['block'].tolist())}
@@ -694,97 +827,57 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
     n_split, n_windowed, n_truncated, listed_min = 0, 0, 0, 1.0
     offset = 0
     rep = np.asarray(L2.rep)
-    for blk in L2.blocks:
-        b = blk.block
-        if blk.rows.size == 1:                       # a lone row
-            t = _lone_tables(blk.rows, offset)
-            for name in t:
-                parts[name].append(t[name])
-            offset += 1
-            blk_rows['block'].append(b)
-            blk_rows['residual'].append(0.0)
-            blk_rows['approximate'].append(False)
-            continue
-        groups = groups_of.get(b)
-        if groups is None:
-            P0, reps = L2.block_partition(b)
-            if blk.uncertain.size:
-                unsearched.add(b)
-                groups = [_Group(P0, reps, [(P0, 1.0, 0.0)], 1.0, True, 'unsearched')]
+    n_blocks = len(L2.blocks)
+    if n_blocks:
+        global _ASSEMBLE_CTX
+        _ASSEMBLE_CTX = (L2, groups_of, iids, rep, max_joint_pedigrees)
+        try:
+            if procs > 1 and n_blocks >= 64:
+                n_chunks = min(n_blocks, procs * 4)
+                edges = np.linspace(0, n_blocks, n_chunks + 1, dtype=np.int64).tolist()
+                spans = [(edges[i], edges[i + 1]) for i in range(n_chunks)
+                         if edges[i] < edges[i + 1]]
+                with mp.get_context('fork').Pool(procs) as pool:
+                    chunks = pool.map(_assemble_chunk, spans)
             else:
-                groups = [_Group(P0, reps, [(P0, 1.0, 0.0)], 0.0, False, 'skeleton')]
-        kinds = {g.kind for g in groups}
-        n_split += int('piece' in kinds)
-        n_windowed += int('windowed' in kinds)
-        g_tabs, g_w, g_ls, g_ent = [], [], [], []
-        brow = blk.rows.astype(_I64)
-        single_group = len(groups) == 1
-        for g in groups:
-            rows = brow if single_group else brow[np.isin(rep[brow], g.reps)]
-            loc = {int(r): q for q, r in enumerate(g.reps.tolist())}
-            row_person = np.array([loc[int(rep[r])] for r in rows.tolist()], dtype=_I64)
-            hyps = [(h[0], h[1]) for h in g.hyps]
-            av = average_moments(g.P0, hyps, row_person, iids=iids[g.reps], block=b,
-                                 pedigrees=True, validate=False)
-            t = av['tables']
-            t['couples']['couple_id'] = t['couples']['couple_id'] + offset
-            t['proband_couple'] = {'row': rows[t['proband_couple']['row']],
-                                   'couple_id': t['proband_couple']['couple_id'] + offset}
-            t['couple_relative'] = dict(t['couple_relative'],
-                                        couple_id=t['couple_relative']['couple_id'] + offset,
-                                        genotyped_row=rows[t['couple_relative']['genotyped_row']])
-            t['couple_couple'] = dict(t['couple_couple'],
-                                      couple_id1=t['couple_couple']['couple_id1'] + offset,
-                                      couple_id2=t['couple_couple']['couple_id2'] + offset)
-            t['kinship_expected'] = dict(t['kinship_expected'],
-                                         row1=rows[t['kinship_expected']['row1']],
-                                         row2=rows[t['kinship_expected']['row2']])
+                chunks = [_assemble_chunk((0, n_blocks))]
+        finally:
+            _ASSEMBLE_CTX = None
+        for ch in chunks:
+            cp = ch['parts']
+            if offset:
+                if cp['couples'] is not None:
+                    cp['couples']['couple_id'] = cp['couples']['couple_id'] + offset
+                if cp['proband_couple'] is not None:
+                    cp['proband_couple']['couple_id'] = cp['proband_couple']['couple_id'] + offset
+                if cp['couple_relative'] is not None:
+                    cp['couple_relative']['couple_id'] = cp['couple_relative']['couple_id'] + offset
+                if cp['couple_couple'] is not None:
+                    cp['couple_couple']['couple_id1'] = cp['couple_couple']['couple_id1'] + offset
+                    cp['couple_couple']['couple_id2'] = cp['couple_couple']['couple_id2'] + offset
             for name in _MOMENT_NAMES:
-                parts[name].append(t[name])
-            offset += t['couples']['couple_id'].size
-            g_tabs.append(_block_pedigree_rows(L2, rows, g.reps, av['pedigrees'], iids))
-            w = np.array([h[1] for h in g.hyps], dtype=float)
-            w = w / w.sum()
-            g_w.append(w)
-            g_ls.append([float(h[2]) for h in g.hyps])
-            g_ent.append(float(-(w[w > 0] * np.log(w[w > 0])).sum()))
-            for name, p in av['latent'].items():
-                latent_rows.append((b, name, min(p, 1.0)))
-        if single_group:
-            w0 = g_w[0]
-            ls0 = g_ls[0]
-            tabs0 = g_tabs[0]
-            listed = float(w0.sum())
-            for j in range(w0.size):
-                ped_tabs.append(tabs0[j])
-                w_rows.append((b, j, ls0[j], float(w0[j]) / listed))
-            n_joint = int(w0.size)
-        else:
-            joint = _joint_pedigrees(g_w, max_joint_pedigrees)
-            listed = sum(x for _, x in joint)
-            if listed < 1.0 - 1e-12:
-                n_truncated += 1
-                listed_min = min(listed_min, listed)
-            for j, (idx, x) in enumerate(joint):
-                tabs = [g_tabs[gi][k] for gi, k in enumerate(idx)]
-                tab = _concat(tabs, tabs[0].keys())
-                tab['pedigree'] = np.full(tab['iid'].size, j, dtype=_I64)
-                ped_tabs.append(tab)
-                w_rows.append((b, j, sum(g_ls[gi][k] for gi, k in enumerate(idx)), x / listed))
-            n_joint = len(joint)
-        res_b = 1.0 - float(np.prod([1.0 - g.residual for g in groups]))
-        appr_b = any(g.approximate for g in groups)
-        blk_rows['block'].append(b)
-        blk_rows['residual'].append(min(max(res_b, 0.0), 1.0))
-        blk_rows['approximate'].append(appr_b)
-        q = cpos[b]
-        c_npd[q] = n_joint
-        c_ent[q] = float(sum(g_ent))
-        extra = ['split'] * ('piece' in kinds) + ['windowed'] * ('windowed' in kinds)
-        if 'unsearched' in kinds and groups_of.get(b) is not None:
-            unsearched.add(b)
-        for f in extra:
-            c_flags[q] = c_flags[q] + ';' + f
+                if cp[name] is not None:
+                    parts[name].append(cp[name])
+            offset += ch['offset']
+            if ch['ped'] is not None:
+                ped_tabs.append(ch['ped'])
+            w_rows.extend(ch['w_rows'])
+            latent_rows.extend(ch['latent_rows'])
+            blk_rows['block'].extend(ch['blk_b'])
+            blk_rows['residual'].extend(ch['blk_r'])
+            blk_rows['approximate'].extend(ch['blk_a'])
+            unsearched.update(ch['unsearched'])
+            n_split += ch['n_split']
+            n_windowed += ch['n_windowed']
+            n_truncated += ch['n_truncated']
+            if ch['listed_min'] < listed_min:
+                listed_min = ch['listed_min']
+            for b, n_joint, ent, extra in ch['comp_upd']:
+                q = cpos[b]
+                c_npd[q] = n_joint
+                c_ent[q] = ent
+                for f in extra:
+                    c_flags[q] = c_flags[q] + ';' + f
     # rows in no block
     no_block = np.flatnonzero(L2.block_of < 0)
     if no_block.size:
@@ -859,10 +952,10 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
                  'n_joint_truncated_blocks': n_truncated, 'joint_listed_mass_min': listed_min})
     pairs_tab = (L3.pairs_table(min_p, pairwise_weight_block=eps_block,
                                 pairwise_weight_window=eps_window, stratified=True,
-                                temperature=temperature)
+                                temperature=temperature, validate=False)
                  if use_stratified
                  else L3.pairs_table(min_p, pairwise_weight=pairwise_weight,
-                                     temperature=temperature))
+                                     temperature=temperature, validate=False))
     out = PedImputeResult(pairs=pairs_tab,
                           skeleton=L2.skeleton_table(),
                           pedigrees=pedigrees, pedigree_weights=weights, blocks=blocks,

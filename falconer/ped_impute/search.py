@@ -1619,7 +1619,7 @@ class Layer3:
 
     def pairs_table(self, min_p=0.01, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT, *,
                     pairwise_weight_block=None, pairwise_weight_window=None,
-                    stratified=False, temperature=1.0):
+                    stratified=False, temperature=1.0, validate=True):
         """The schema 'pairs' table: `p` the reported (blended) marginal, `p_layer3` the
         pure pedigree marginal, `p_pairwise` layer 1.  `pairwise_weight` 0 reports the pure layer-3
         marginal as `p`.  Supports source-stratified weights (`stratified=True`,
@@ -1651,7 +1651,7 @@ class Layer3:
              'p_layer3': np.clip(col(P3)[order], 0, 1),
              'p_pairwise': np.clip(col(P1)[order], 0, 1)}
         del P, rr_o, c_o, order
-        return S.validate_table('pairs', t)
+        return S.validate_table('pairs', t) if validate else t
 
     def summary(self):
         """Aggregate statistics of the search (no individual-level values)."""

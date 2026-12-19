@@ -1192,6 +1192,10 @@ def _run(job):
         if kw.get('_drop_partitions'):
             for h in br.hypotheses:
                 h.partition = None
+        else:
+            for h in br.hypotheses:
+                if h.partition is not None:
+                    h.partition = h.partition.canonical()
         return key, br
     L2x, res, b, rows, kw = _JOBS[key]
     skw = {k: v for k, v in kw.items() if not k.startswith('_')}
@@ -1214,6 +1218,8 @@ def _run(job):
     for h in br.hypotheses:
         if kw.get('_drop_partitions'):
             h.partition = None
+        elif h.partition is not None:
+            h.partition = h.partition.canonical()
     return key, br
 
 
@@ -1568,6 +1574,7 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                                'block_cut': block_cut, 'bridge_deg1_max': bridge_deg1_max,
                                'rounds': rounds, 'block_time_limit': block_time_limit,
                                'window_time_limit': window_time_limit,
+                               'procs': int(procs),
                                'seconds': time.perf_counter() - t_all,
                                'density': dens,
                                **{k: v for k, v in search_kw.items()}},

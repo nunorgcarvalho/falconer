@@ -463,15 +463,26 @@ class PedImputeResult(Result):
             id1, id2, pv = p['id1'], p['id2'], p['p']
             if id1.size == 1:
                 tot = pv
-            elif bool(((id1[1:] > id1[:-1]) | ((id1[1:] == id1[:-1]) & (id2[1:] >= id2[:-1]))).all()):
-                starts = np.empty(id1.size, dtype=np.bool_)
-                starts[0] = True
-                starts[1:] = (id1[1:] != id1[:-1]) | (id2[1:] != id2[:-1])
-                tot = np.add.reduceat(pv, np.flatnonzero(starts))
             else:
-                keys = np.char.add(np.char.add(id1, '\t'), id2)
-                _, inv = np.unique(keys, return_inverse=True)
-                tot = np.bincount(inv, weights=pv)
+                diff = (id1[1:] != id1[:-1]) | (id2[1:] != id2[:-1])
+                n_runs = int(diff.sum()) + 1
+                cuts = np.empty(n_runs, dtype=np.int64)
+                cuts[0] = 0
+                cuts[1:] = np.flatnonzero(diff) + 1
+                r1, r2 = id1[cuts], id2[cuts]
+                if n_runs == 1 or bool(((r1[1:] > r1[:-1])
+                                        | ((r1[1:] == r1[:-1]) & (r2[1:] > r2[:-1]))).all()):
+                    runs_distinct = True
+                else:
+                    ro = np.lexsort((r2, r1))
+                    sr1, sr2 = r1[ro], r2[ro]
+                    runs_distinct = not bool(((sr1[1:] == sr1[:-1]) & (sr2[1:] == sr2[:-1])).any())
+                if runs_distinct:
+                    tot = np.add.reduceat(pv, cuts)
+                else:
+                    keys = np.char.add(np.char.add(id1, '\t'), id2)
+                    _, inv = np.unique(keys, return_inverse=True)
+                    tot = np.bincount(inv, weights=pv)
             if np.abs(tot - 1).max() > 1e-6:
                 raise schema.SchemaError("pairs: the p of each pair (with its 'other' row) "
                                          "must sum to 1")

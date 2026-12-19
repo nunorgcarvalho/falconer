@@ -264,6 +264,24 @@ def _wls(x, y, w):
     return np.linalg.lstsq(x * wn[:, None], (y * wn)[:, None], rcond=None)
 
 
+def _irwls_total(reg, x, M, Nbar, intercept):
+    '''(total h2 or genetic covariance, intercept) of one WLS fit x, for the IRWLS weights.
+
+    The coefficients are those of the N/Nbar-scaled annotations, then the intercept when it is
+    estimated: total = sum_k M_k coef_k / Nbar.  LDSC used M_tot * coef_0 / Nbar and took
+    coef_1 as the intercept, which is right only for one annotation.'''
+    coef = np.ravel(x[0])
+    k = len(coef) - (1 if intercept is None else 0)
+    Mk = getattr(reg, '_M_annot', None)
+    if Mk is not None and len(Mk) == k:
+        tot = float(np.dot(Mk, coef[:k])) / Nbar
+    else:                                   # one annotation (also the two-step first stage)
+        tot = M * coef[0] / Nbar
+    if intercept is None:
+        intercept = coef[k]
+    return tot, intercept
+
+
 def _wls_ref(X, rows, extra, N, Nbar, y, add_intercept, w):
     '''Weighted least squares directly from (X, rows, extra) without materialising
     the full (n, p) design matrix; falls back to lstsq if ill-conditioned.'''
@@ -358,6 +376,7 @@ class LD_Score_Regression(object):
         if M.shape != (1, n_annot):
             raise ValueError('M must have shape (1, n_annot).')
         M_tot = float(np.sum(M))
+        self._M_annot = np.asarray(M, dtype=np.float64).ravel()   # for the IRWLS weight updates
         if x_tot is None:
             x_tot = self.row_sums(X, rows, extra)
         self.constrain_intercept = intercept is not None
@@ -671,10 +690,8 @@ class Hsq(LD_Score_Regression):
         return self
 
     def _update_func(self, x, ref_ld_tot, w_ld, N, M, Nbar, intercept=None, ii=None):
-        hsq = M * x[0][0] / Nbar
-        if intercept is None:
-            intercept = max(x[0][1])  # the regression has an intercept column
-        return hsq_weights(ref_ld_tot, w_ld, N, M, hsq, intercept)
+        hsq, icpt = _irwls_total(self, x, M, Nbar, intercept)
+        return hsq_weights(ref_ld_tot, w_ld, N, M, hsq, icpt)
 
     def _update_weights(self, ld, w_ld, N, M, hsq, intercept, ii=None):
         if intercept is None:
@@ -828,9 +845,7 @@ class Gencov(LD_Score_Regression):
         return remove_brackets('\n'.join(out))
 
     def _update_func(self, x, ref_ld_tot, w_ld, N, M, Nbar, intercept=None, ii=None):
-        rho_g = M * x[0][0] / Nbar
-        if intercept is None:
-            intercept = x[0][1]
+        rho_g, intercept = _irwls_total(self, x, M, Nbar, intercept)
         if ii is not None:
             N1, N2 = self.N1[ii], self.N2[ii]
         else:

@@ -351,3 +351,30 @@ def test_mesc_expscore_sumstat_pvalue_and_bin_mean(tmp_path):
     bins = E.qbins(hsq.h2cis.values, 3)
     want = [np.mean(hsq.h2cis.values[bins == j]) for j in range(3)]       # was the median
     assert np.allclose(ave, want, atol=1e-4)
+
+
+# --- #1 LDSC partitioned IRWLS weights: total from every annotation, intercept from its column --
+def test_ldsc_partitioned_irwls_update_uses_all_annotations(monkeypatch):
+    R = import_tool('fastldsc', 'regressions')
+    rng = np.random.default_rng(1)
+    n = 4000
+    N = np.full(n, 50000.0)
+    l0 = rng.gamma(2, 20, n)
+    X = np.column_stack([l0 * 0.7, l0 * 0.3 + rng.gamma(2, 5, n)])
+    M = np.array([[n * 0.7, n * 0.3]])
+    z = rng.normal(size=n) * np.sqrt(1 + N * (X @ np.array([2e-5, 6e-5])))
+    h = R.Hsq(z ** 2, X, None, np.ones(n), N, M, n_blocks=50)
+    seen = []
+    monkeypatch.setattr(R, 'hsq_weights', lambda ld, w, N_, M_, hsq, icpt: seen.append((hsq, icpt)) or ld)
+    Nbar = 50000.0
+    coef = np.array([[3.0], [5.0], [1.2]])               # two annotations, then the intercept
+    h._update_func((coef,), X.sum(1), np.ones(n), N, float(M.sum()), Nbar)
+    hsq, icpt = seen[-1]
+    assert float(np.ravel(hsq)[0]) == pytest.approx((M.ravel() @ [3.0, 5.0]) / Nbar)
+    assert float(np.ravel(icpt)[0]) == pytest.approx(1.2)          # was coef_1 = 5.0
+    # one annotation: unchanged
+    h1 = R.Hsq(z ** 2, X[:, :1], None, np.ones(n), N, M[:, :1] + M[:, 1:], n_blocks=50)
+    h1._update_func((np.array([[3.0], [1.1]]),), X[:, 0], np.ones(n), N, float(M.sum()), Nbar)
+    hsq, icpt = seen[-1]
+    assert float(np.ravel(hsq)[0]) == pytest.approx(M.sum() * 3.0 / Nbar)
+    assert float(np.ravel(icpt)[0]) == pytest.approx(1.1)

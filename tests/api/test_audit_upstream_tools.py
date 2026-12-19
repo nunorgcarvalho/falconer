@@ -473,3 +473,21 @@ def test_sumstats_fusion_equal_alleles_and_missing_ids():
     y = c.encode(np.array(['ACG', np.nan], dtype=object))
     assert x[0] == y[1]                                          # ids differed by position
     assert x[0] != y[0] and x[0] >= 4
+
+
+# --- #11 PCA randomized block orthogonalization with a rank-deficient block -------------------
+def test_pca_orth_rank_deficient_block():
+    from falconer import pca as P
+    rng = np.random.default_rng(0)
+    n = 200
+    Qb = np.linalg.qr(rng.normal(size=(n, 10)))[0]
+    W = rng.normal(size=(n, 5))
+    W[:, 1] = W[:, 0] * 2.0                                  # collinear columns
+    Q = P._orth(W.copy(), Qb, np.random.default_rng(1))
+    assert Q.shape == (n, 5)
+    assert np.abs(Qb.T @ Q).max() < 1e-12                   # was 1.5e-2
+    assert np.abs(Q.T @ Q - np.eye(5)).max() < 1e-12
+    Wp = W - Qb @ (Qb.T @ W)
+    # span(W) (rank 4) lies inside span(Q)
+    res = Wp - Q @ (Q.T @ Wp)
+    assert np.linalg.norm(res) < 1e-10 * np.linalg.norm(Wp)

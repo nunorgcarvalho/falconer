@@ -509,19 +509,23 @@ def _exact(Z, k, side, say):
 
 def _orth(W, Qb, rng):
     """Orthonormal basis of W after removing its projection on the columns of Qb (twice);
-    columns that vanish are replaced by random directions orthogonal to everything."""
+    directions W lacks (numerical rank below its width) are filled with random directions
+    orthogonal to everything.  A column-pivoted QR finds the rank: with plain QR, a
+    rank-deficient W gave columns that were neither orthogonal to Qb nor inside span(W)."""
+    from scipy.linalg import qr as _qr
     nrm = np.linalg.norm(W, axis=0)
     for _ in range(2):
         if Qb is not None:
             W -= Qb @ (Qb.T @ W)
-    Q, R = np.linalg.qr(W)
-    bad = np.abs(np.diag(R)) <= 1e-10 * np.maximum(nrm, 1e-300)
-    if bad.any():
-        X = rng.standard_normal((W.shape[0], int(bad.sum())))
-        B = Q[:, ~bad] if Qb is None else np.hstack([Qb, Q[:, ~bad]])
+    Q, R, _piv = _qr(W, mode='economic', pivoting=True)
+    d = np.abs(np.diag(R))
+    r = int(np.sum(d > 1e-10 * max(float(nrm.max()) if nrm.size else 0.0, 1e-300)))
+    if r < W.shape[1]:
+        X = rng.standard_normal((W.shape[0], W.shape[1] - r))
+        B = Q[:, :r] if Qb is None else np.hstack([Qb, Q[:, :r]])
         for _ in range(2):
             X -= B @ (B.T @ X)
-        Q[:, bad] = np.linalg.qr(X)[0]
+        Q = np.hstack([Q[:, :r], np.linalg.qr(X)[0]])
     return Q
 
 

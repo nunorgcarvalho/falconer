@@ -519,3 +519,45 @@ def test_pca_all_heterozygous_snp_not_counted():
     a = P.pca(G, k=4, method='exact')
     b = P.pca(Gh, k=4, method='exact')
     assert np.allclose(b.values, a.values, rtol=1e-10)      # was scaled by 60/61
+
+
+# --- #12 TWAS post-processing: the top1 model predicts from its lead SNP only ------------------
+def test_twas_post_predicted_top1_lead_snp_only():
+    import pandas as pd
+    twas = os.path.join(ROOT, 'twas')
+    if twas not in sys.path:
+        sys.path.insert(0, twas)
+    from fasttwas import post
+    from falconer.sumstats import CODER
+    rng = np.random.default_rng(12)
+    p, n = 8, 50
+    Xs = rng.normal(size=(p, n))
+
+    class _Bed:
+        def standardized(self, idx, zero_mono=False):
+            return Xs[idx]
+
+    class _Ref:
+        pass
+    ref = _Ref()
+    ref.n, ref.snp, ref.bed = n, np.array(['s%d' % k for k in range(p)], dtype=object), _Bed()
+    ref.a1 = CODER.encode(np.array(['A'] * p, dtype=object))
+    ref.a2 = CODER.encode(np.array(['G'] * p, dtype=object))
+    z = rng.normal(size=p)
+    z[3] = 5.0
+
+    class _G:
+        pass
+    g = _G()
+    g.snp, g.models = ref.snp.copy(), ['top1', 'lasso']
+    g.W = np.column_stack([z, 0.1 * z])
+    g.a1c, g.a2c = ref.a1.copy(), ref.a2.copy()
+
+    class _W:
+        def get(self, f):
+            return g
+    wl = pd.DataFrame(dict(FILE=['g.wgt.RDat'], MODEL=['top1']))
+    ge, _ = post._predicted(ref, _W(), wl, 'MODEL', lambda i: wl['MODEL'].iloc[i])
+    assert np.allclose(ge[:, 0], 5.0 * Xs[3])                   # was the full z @ X
+    ge2, _ = post._predicted(ref, _W(), wl.assign(MODEL='lasso'), 'MODEL', lambda i: 'lasso')
+    assert np.allclose(ge2[:, 0], (0.1 * z) @ Xs)

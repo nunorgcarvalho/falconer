@@ -92,8 +92,14 @@ def _predicted(ref, wts, wl, model_col, name_of):
         mod = [k for k, c in enumerate(g.models) if c == want]
         if not mod:
             continue
+        w = W[:, mod[0]]
+        if want[:4] == 'top1' and len(w):
+            # the top1 column holds the marginal eQTL Z-scores: the model is the lead SNP alone
+            # (as assoc does)
+            k = int(np.argmax(w ** 2))
+            w = np.where(np.arange(len(w)) == k, w, 0.0)
         X = ref.bed.standardized(idx, zero_mono=True)          # p x n
-        ge[:, i] = W[:, mod[0]] @ X
+        ge[:, i] = w @ X
     return ge, used
 
 

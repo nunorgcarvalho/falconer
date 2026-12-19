@@ -565,11 +565,15 @@ class Transmission(Method):
         st.hap_local = {int(r): i for i, r in enumerate(hl.tolist())}
         st.target_nodes = {}                              # extra node id -> (node, target)
         if extra is not None:
+            # trace targets are person ids (rows, labels or '~n<node>'): back to graph nodes
+            node_of = {}
+            for v, s_ in enumerate(ids.tolist()):
+                node_of.setdefault(str(s_), v)
             for t, ct in enumerate(traces):
                 for tid in ct.targets:
                     if tid in st.latent_parents[t] or tid in st.target_nodes:
                         continue
-                    st.target_nodes[tid] = (int(tid[2:]), t)
+                    st.target_nodes[tid] = (node_of[tid], t)
         st.sites = ctx.sites
         st.chrom = None if ctx.chrom is None else np.asarray(ctx.chrom).astype(str)
         st.cm = None if ctx.cm is None else np.asarray(ctx.cm, dtype=np.float64)

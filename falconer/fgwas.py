@@ -88,14 +88,18 @@ IBD0), ONE (one, parent unknown: sib pairs in IBD1 without a genotyped parent), 
 father's: father-child pairs), MATERNAL; NONE rows are not used at that SNP.  Groups must be
 family-level (all members of a sibship in the same group at a SNP), so the groups' estimates
 are independent under V and the meta-analysis weights are the inverse variances.  Each group's
-regression has its own intercept (covariates are projected out once over all rows; snipar
-projects them within each group).  Regressions per group:
+regression has its own intercept and covariate effects (as snipar's, which projects the
+covariates within each group).  Regressions per group (all with the covariates):
 
     group      nt                           robust
     BOTH       y ~ g + g_par                y ~ g + g_par
     ONE        y ~ g + g_par (imputed)      y ~ g + gbar_sib
     PATERNAL   y ~ g + g_p + g_m (m imp.)   y ~ t + g_p      t: the allele the father transmitted
     MATERNAL   y ~ g + g_p + g_m (p imp.)   y ~ t + g_m      t: the allele the mother transmitted
+
+In 'nt', where the unobserved parent is not given in any row of the group at a SNP (filled
+linearly as g/2 + f, collinear with g and the intercept), PATERNAL fits y ~ g + g_p and
+MATERNAL y ~ g + g_m.
 
 (with `par_sum=` only, PATERNAL/MATERNAL use Model 1 in 'nt').  `transmitted` gives t, the
 allele the observed parent transmitted (phase needed when parent and child are heterozygous).
@@ -169,6 +173,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ._linalg import independent_columns, orthonormal_basis
 from .gwas import _LUT, _Source, _labels
 from .results import Result
 
@@ -870,6 +875,10 @@ def reml_sibship(y, C, starts):
     from scipy.optimize import minimize_scalar
     y = np.asarray(y, dtype=np.float64)
     C = np.asarray(C, dtype=np.float64)
+    # Drop exactly dependent columns once, on the raw design: the whitening is an invertible
+    # row transform, so it keeps the same columns independent at every h, and the REML
+    # log-determinant then refers to one fixed column set.
+    C = C[:, independent_columns(C)]
     sizes = np.diff(starts).astype(np.float64)
     N = y.size
 
@@ -881,13 +890,11 @@ def reml_sibship(y, C, starts):
         yt = _whiten(y, lr, starts, sc)
         Q, R = np.linalg.qr(Ct)
         d = np.abs(np.diag(R))
-        keep = d > 1e-10 * max(d.max(initial=0.0), 1.0)
-        p = int(keep.sum())
-        Q = Q[:, keep]
+        p = C.shape[1]
         r = yt - Q @ (Q.T @ yt)
         rss = float(r @ r)
         ldw = float(np.sum((sizes - 1) * math.log(1.0 - h) + np.log(1.0 - h + sizes * h)))
-        ll = -0.5 * ((N - p) * math.log(rss / (N - p)) + ldw + 2 * np.sum(np.log(d[keep])))
+        ll = -0.5 * ((N - p) * math.log(rss / (N - p)) + ldw + 2 * np.sum(np.log(d)))
         return -ll, rss / (N - p)
 
     if np.all(sizes <= 1):
@@ -987,25 +994,48 @@ def _solve_batch(S, t):
     return coef, inv
 
 
-def _cross(cols, y, mask=None, iota=None):
-    """Cross-products of the (n, w) columns (and the (n,) group intercept iota) under the
-    (n, w) row mask: S (w, k, k) and t (w, k)."""
-    Z = list(cols)
-    k = len(Z) + (iota is not None)
-    w = Z[0].shape[1]
+def _cross(cols, y):
+    """Cross-products of the (n, w) columns: S (w, k, k) and t (w, k)."""
+    k = len(cols)
+    w = cols[0].shape[1]
     S = np.empty((w, k, k))
     t = np.empty((w, k))
-    if mask is not None:
-        Mf = mask.astype(np.float64)
-        Z = [z * Mf for z in Z]
-        if iota is not None:
-            Z.append(Mf * iota[:, None])
-    elif iota is not None:
-        Z.append(np.broadcast_to(iota[:, None], Z[0].shape))
+    for a in range(k):
+        t[:, a] = y @ cols[a]
+        for b in range(a, k):
+            S[:, a, b] = S[:, b, a] = np.einsum('ij,ij->j', cols[a], cols[b])
+    return S, t
+
+
+def _cross_within(cols, y, mask, Cg, rcond=1e-10):
+    """`_cross` of one NT group with the group's own covariate effects: the (n, w) columns and
+    y regressed within the (n, w) row mask on [cols, Cg] (Cg (n, c) the whitened covariates,
+    intercept included), returned as the Schur complement over Cg, S (w, k, k) and t (w, k),
+    so that `_solve_batch` gives the columns' coefficients and their block of the inverse.
+    Covariates dependent within a group (e.g. constant there) are handled by the
+    pseudo-inverse of the covariate block."""
+    Mf = mask.astype(np.float64)
+    Z = [z * Mf for z in cols]
+    k, c = len(Z), Cg.shape[1]
+    w = Mf.shape[1]
+    S = np.empty((w, k, k))
+    t = np.empty((w, k))
     for a in range(k):
         t[:, a] = y @ Z[a]
         for b in range(a, k):
             S[:, a, b] = S[:, b, a] = np.einsum('ij,ij->j', Z[a], Z[b])
+    ia, ib = np.triu_indices(c)
+    Scc = np.empty((w, c, c))
+    v = (Cg[:, ia] * Cg[:, ib]).T @ Mf                   # (c (c + 1) / 2, w)
+    Scc[:, ia, ib] = v.T
+    Scc[:, ib, ia] = v.T
+    Szc = np.stack([Cg.T @ z for z in Z], axis=1).T      # (w, k, c)
+    tc = ((Cg * y[:, None]).T @ Mf).T                    # (w, c)
+    with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+        P = np.linalg.pinv(Scc, rcond=rcond, hermitian=True)
+        SzcP = np.einsum('wkc,wcd->wkd', Szc, P)
+        S -= np.einsum('wkd,wld->wkl', SzcP, Szc)
+        t -= np.einsum('wkd,wd->wk', SzcP, tc)
     return S, t
 
 
@@ -1238,13 +1268,11 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
                if vc['sigma2_s'] > 0 else None)
     sc = math.sqrt(vc['sigma2_e'])
     Ct = _whiten(C, lam_row, starts, sc)
-    Q, R = np.linalg.qr(Ct)
-    d = np.abs(np.diag(R))
-    keep = d > max(Ct.shape) * np.finfo(float).eps * max(d.max(initial=0.0), 1e-300)
+    Q, _, keep = orthonormal_basis(Ct, 1e-10)
     if (~keep).any():
         say('dropped %d covariate(s) linearly dependent on the others' % int((~keep).sum()))
-    Q = np.ascontiguousarray(Q[:, keep])
-    iota = Ct[:, 0].copy()                  # whitened intercept (the groups' own intercepts)
+    Q = np.ascontiguousarray(Q)
+    Cg = np.ascontiguousarray(Ct[:, keep])  # whitened covariates (each NT group's own effects)
     yt = _whiten(y[rows], lam_row, starts, sc)
     yt -= Q @ (Q.T @ yt)
 
@@ -1319,6 +1347,8 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
             gbar = np.asarray(Sm @ G) * inv_size[:, None]
             gsib = np.where(fam_code[rows][:, None] >= 0, gbar[np.maximum(fam_code[rows], 0)], Gu)
 
+        filled = {}                     # per parent: the cells par_cols filled linearly
+
         def par_cols(*, sum_only=False, capture_lin=False):
             """parental regressors of the analysed rows, NaN cells filled with g/2 + f."""
             fill = Gu * 0.5
@@ -1335,6 +1365,7 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
                 bad_m = ~np.isfinite(M)
                 if bad_m.any():
                     M[bad_m] = fill[bad_m]
+                filled['P'], filled['M'] = bad_p, bad_m
                 if sum_only:
                     P += M
                     return None, None, P, D_lin
@@ -1411,10 +1442,22 @@ def fit(geno, y, X=None, *, design='unified', mother=None, father=None, par_sum=
                     else None
                 if cols is None:
                     raise ValueError("robust's parent groups need mother= and father=")
-            S_, t_ = _cross(cols, yt, mask=mask, iota=iota)
+            S_, t_ = _cross_within(cols, yt, mask, Cg)
             cf, iv = _solve_batch(S_, t_)
             v = iv[:, 0, 0]
-            good = np.isfinite(cf[:, 0]) & np.isfinite(v) & (v > 0) & (cnt >= len(cols) + 2)
+            kq = np.full(hi - lo, len(cols))
+            if design == 'nt' and per_parent and q in (NT_PATERNAL, NT_MATERNAL):
+                # where the unobserved parent's column is the linear fill g/2 + f in every row of
+                # the group (collinear with g and the intercept), fit the observed parent alone
+                obs = 'M' if q == NT_PATERNAL else 'P'
+                lin = ~((~filled[obs]) & mask).any(axis=0)
+                if lin.any():
+                    keep_c = [g_w, wc('P', P) if q == NT_PATERNAL else wc('M', M)]
+                    S2, t2 = _cross_within([c[:, lin] for c in keep_c], yt, mask[:, lin], Cg)
+                    cf2, iv2 = _solve_batch(S2, t2)
+                    cf[lin, 0], v[lin] = cf2[:, 0], iv2[:, 0, 0]
+                    kq[lin] = 2
+            good = np.isfinite(cf[:, 0]) & np.isfinite(v) & (v > 0) & (cnt >= kq + 1 + Cg.shape[1])
             num[good] += cf[good, 0] / v[good]
             den[good] += 1.0 / v[good]
         with np.errstate(divide='ignore', invalid='ignore'):

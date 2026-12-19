@@ -46,7 +46,9 @@ class _Model(object):
         v = np.zeros(self.n)
         for t, s in zip(theta, comps):
             v += t * s
-        if not np.all(np.isfinite(v)) or np.any(v == 0.0):
+        # V must be positive definite: an indefinite V (ve < 0 on a rank-deficient kinship)
+        # can have a larger |V|-based "likelihood" than any admissible point
+        if not np.all(np.isfinite(v)) or np.any(v <= 0.0):
             return None
         d = 1.0 / v
         DX = Xt * d[:, None]
@@ -56,9 +58,9 @@ class _Model(object):
             sgn, ld_x = np.linalg.slogdet(XDX)
         except np.linalg.LinAlgError:
             return None
-        if sgn == 0 or not np.all(np.isfinite(W)):
+        if sgn <= 0 or not np.all(np.isfinite(W)):
             return None
-        logdet = float(np.sum(np.log(np.abs(v))))
+        logdet = float(np.sum(np.log(v)))
         q = d * yt - DX @ (W @ (DX.T @ yt))                 # U' P y
         yPy = float(yt @ q)
         logL = -0.5 * (logdet + ld_x + yPy)
@@ -107,6 +109,9 @@ def _polish(model, theta, st):
             break
         moved = False
         for _h in range(30):
+            if np.any(theta + delta < 0.0):          # variance components stay >= 0
+                delta = 0.5 * delta
+                continue
             st2 = model.at(theta + delta)
             if st2 is not None and np.isfinite(st2['logL']) and st2['logL'] >= st['logL']:
                 theta, st, moved = theta + delta, st2, True
@@ -214,11 +219,10 @@ def reml(A, y, X=None, eig=None, se='observed'):
         raise RemlError('information matrix is not invertible')
     vg, ve = float(theta[0]), float(theta[1])
     vp = vg + ve
-    var_vp = float(Vm.sum())
-    cov_g_vp = float(Vm[0, 0] + Vm[0, 1])
     hsq = vg / vp
-    var_h = hsq * hsq * (Vm[0, 0] / (vg * vg) + var_vp / (vp * vp) - 2.0 * cov_g_vp / (vg * vp)) \
-        if vg != 0 else float('nan')
+    # delta method with the gradient of vg / vp, (ve, -vg) / vp^2: defined at vg = 0 too
+    grad = np.array([ve, -vg]) / (vp * vp)
+    var_h = float(grad @ Vm @ grad)
     logL, logL0 = st['logL'], st0['logL']
     lrt = 2.0 * (logL - logL0)
     if lrt < 0:

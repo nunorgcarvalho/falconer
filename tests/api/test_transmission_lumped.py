@@ -564,3 +564,29 @@ if __name__ == '__main__':
             t = time.time()
             f()
             print('%-45s ok  %.1f s' % (k, time.time() - t))
+
+
+def test_log_z_const_mixes_to_log_z_on_the_lumped_chain():
+    """log_z_const (Z given each value of the constant bits) mixed with the constant bit's
+    prior gives log_z, on the lumped chain as on the exact one: the per-value sums must carry
+    the class sizes (they were off by -log 2 for an aunt, -log 4 for two aunts or a cousin).
+    Checked on the C path and on the Python path."""
+    import falconer.fam_impute.transmission._lumped as LM
+    for kw in (dict(nkids=2, mat='aunt'), dict(nkids=3, mat='aunt', pat='aunt'),
+               dict(nkids=2, mat='cousin')):
+        P, tg = tc.proto(**kw)
+        cp = tc.compiled(P, tg, True, unoriented=[tuple(tg)])
+        spec = tc.make_spec(cp, L=300.0, ratio=3.0)
+        pts = tc.simulate_path(spec, 300.0, np.random.default_rng(2))
+        tr = tc.track_from_path(spec.sp, pts, 300.0)
+        base_rerun = LM._BASE_RERUN
+        for force_python in (False, True):
+            if force_python:
+                LM._BASE_RERUN = object()          # LumpedRunner.run then takes the Python path
+            try:
+                for chain in ('exact', 'lumped'):
+                    r = run_chain(spec, tr, ChainOptions(prune=0.0), chain=chain)
+                    mix = np.log(sum(0.5 * np.exp(v) for v in r.log_z_const.values()))
+                    assert abs(mix - r.log_z) < 1e-9, (kw, chain, force_python, mix - r.log_z)
+            finally:
+                LM._BASE_RERUN = base_rerun

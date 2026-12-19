@@ -79,7 +79,7 @@ def test_matches_brute_force(small, mode, excl):
     b, loo, n_pairs = _brute(small, mode, excl, 7)
     assert res.n_pairs == n_pairs
     np.testing.assert_allclose(res.estimates[:3], b, rtol=0, atol=1e-10)
-    np.testing.assert_allclose(res.loo[:, :3], loo, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(res.loo_raw[:, :3], loo, rtol=0, atol=1e-10)
     assert res.block_method == 'hash'
 
 
@@ -95,7 +95,7 @@ def test_explicit_pairs(small):
     bb, loo, n_pairs = _brute(small, 'all', False, 7, explicit=(a, b))
     assert res.n_pairs == n_pairs
     np.testing.assert_allclose(res.estimates[:3], bb, atol=1e-10)
-    np.testing.assert_allclose(res.loo[:, :3], loo, atol=1e-10)
+    np.testing.assert_allclose(res.loo_raw[:, :3], loo, atol=1e-10)
 
 
 def test_input_forms_agree(small):
@@ -136,7 +136,7 @@ def test_equals_he_fit():
     hj = he.fit([K, S], y, X, se='jackknife', groups=fam, n_blocks=20)
     np.testing.assert_allclose(r0.var, h.var, rtol=1e-6, atol=1e-7)          # he.fit: single precision
     np.testing.assert_allclose(r0.var_se, h.var_se, rtol=1e-5)
-    np.testing.assert_allclose(r0.jackknife, hj.jackknife, rtol=1e-5, atol=1e-7)
+    np.testing.assert_allclose(r0.loo_raw[:, :3], hj.jackknife, rtol=1e-5, atol=1e-7)
     np.testing.assert_allclose(r1.var_se, r0.var_se, rtol=0.1)
     assert r0.se_probes == 0 and r1.se_probes == 400
     assert r0.cov_jackknife.shape == (4, 4)
@@ -211,7 +211,8 @@ def test_low_rank_equals_dense(kw):
                      **opts)
     assert a.n_pairs == b.n_pairs
     assert np.allclose(a.estimates, b.estimates, rtol=1e-10, atol=1e-12)
-    assert np.allclose(a.loo, b.loo, rtol=1e-10, atol=1e-12)
+    assert np.allclose(a.loo_raw, b.loo_raw, rtol=1e-10, atol=1e-12)
+    assert np.allclose(a.loo, b.loo, rtol=1e-8, atol=1e-10)              # the correction too
     assert np.allclose(a.cov_sandwich, b.cov_sandwich, rtol=1e-9, atol=1e-14)
     # probes: the same estimator, the sandwich from probes through the low-rank operators
     c = he.fit_pairs(d['sparse'], d['y'], d['X'], n_probes=50, low_rank=d['lrs'], **opts)
@@ -223,7 +224,7 @@ def test_zero_low_rank_changes_nothing():
     z = [(np.zeros((d['n'], 1)), np.zeros((d['n'], 1)))] * 3
     a = he.fit_pairs(d['sparse'], d['y'], d['X'], pairs=d['focal'])
     b = he.fit_pairs(d['sparse'], d['y'], d['X'], pairs=d['focal'], low_rank=z)
-    assert np.array_equal(a.estimates, b.estimates) and np.array_equal(a.loo, b.loo)
+    assert np.array_equal(a.estimates, b.estimates) and np.allclose(a.loo, b.loo, rtol=1e-8, atol=1e-10)
     assert np.array_equal(a.cov_sandwich, b.cov_sandwich)
     with pytest.raises(ValueError):
         he.fit_pairs(d['sparse'], d['y'], d['X'], pairs='listed', low_rank=d['lrs'])
@@ -235,8 +236,10 @@ def _same_fit(a, b, rtol=1e-9):
     """Two HEPairsResult equal to rounding: estimates, delete-one values, both covariances."""
     assert a.n == b.n and a.n_pairs == b.n_pairs and a.components == b.components
     assert np.allclose(a.estimates, b.estimates, rtol=rtol, atol=1e-13)
-    assert np.allclose(a.loo, b.loo, rtol=rtol, atol=1e-13, equal_nan=True)
-    assert np.allclose(a.cov_jackknife, b.cov_jackknife, rtol=rtol, atol=1e-15)
+    assert np.allclose(a.loo_raw, b.loo_raw, rtol=rtol, atol=1e-13, equal_nan=True)
+    # the cross-block pair correction's eigenvalue floor carries rounding up to about 1e-11
+    assert np.allclose(a.loo, b.loo, rtol=1e-8, atol=1e-9, equal_nan=True)
+    assert np.allclose(a.cov_jackknife, b.cov_jackknife, rtol=1e-8, atol=1e-12)
     if b.cov_sandwich is not None:
         assert np.allclose(a.cov_sandwich, b.cov_sandwich, rtol=rtol, atol=1e-15)
     assert np.allclose(a.var_se, b.var_se, rtol=rtol, atol=1e-13)
@@ -298,3 +301,61 @@ def test_multi_inputs():
     Y[4, 1] = np.nan
     with pytest.raises(ValueError, match='missingness'):
         he.fit_pairs(d['sparse'], Y, d['X'])
+
+
+# ---- jackknife: cross-block pairs ---------------------------------------------------------------
+
+def test_jackknife_counts_cross_block_pairs_once(small):
+    """The plain delete-one-block jackknife removes a pair across blocks b, b' with b and again
+    with b'; the fit subtracts the second count, (B - 1)/B M^-1 (sum_{b<b'} v v') M^-T with v the
+    pairs' moment residuals 2 A_ij (r_i r_j - sum_k theta_k K_k,ij), enumerated here densely
+    (the covariate projection's share is not part of v), and maps loo to that covariance."""
+    y, X, Ks, fam = small['y'], small['X'], small['Ks'], small['fam']
+    B = 7
+    res = he.fit_pairs(Ks, y, X, groups=fam, n_blocks=B, se='jackknife')
+    used = np.flatnonzero(np.isfinite(y))
+    Q, _ = np.linalg.qr(np.column_stack([np.ones(used.size), X[used]]))
+    r = y[used] - Q @ (Q.T @ y[used])
+    blk = assign_blocks(fam[used], n_blocks=B, method='hash')
+    th = res.estimates[:2]
+    V = {}
+    for i in range(used.size):
+        for j in range(i + 1, used.size):
+            if blk[i] == blk[j]:
+                continue
+            key = (min(blk[i], blk[j]), max(blk[i], blk[j]))
+            fit = sum(th[k] * Ks[k][used[i], used[j]] for k in range(2))
+            e = [2 * Ks[a][used[i], used[j]] * (r[i] * r[j] - fit) for a in range(2)] + [0.0]
+            V[key] = V.get(key, np.zeros(3)) + np.array(e)
+    S = sum(np.outer(v, v) for v in V.values())
+    Mi = np.linalg.inv(res.M)
+    C = res.cov_jackknife_raw[:3, :3] - (B - 1) / B * Mi @ S @ Mi.T
+    w, U = np.linalg.eigh(C)                     # (negative eigenvalues, from 7 blocks, set to 0)
+    np.testing.assert_allclose((U * np.maximum(w, 0)) @ U.T, res.cov_jackknife[:3, :3],
+                               rtol=1e-6, atol=1e-7)
+    jc = lambda L: (len(L) - 1) / len(L) * (L - L.mean(0)).T @ (L - L.mean(0))
+    np.testing.assert_allclose(jc(res.loo), res.cov_jackknife, rtol=1e-8, atol=1e-12)
+    np.testing.assert_allclose(jc(res.loo_raw), res.cov_jackknife_raw, rtol=1e-12, atol=1e-15)
+    assert np.allclose(res.loo[:, 3], res.loo_raw[:, 3])                     # var_y unchanged
+
+
+def test_jackknife_calibrated_with_weak_relatedness():
+    """Unrelated people with a GRM (all pairs weakly related, the pair-level part dominates):
+    over phenotypes, the plain jackknife overstates the empirical SD by about sqrt(2); the
+    corrected one matches it, as the sandwich does."""
+    rng = np.random.default_rng(3)
+    n, m, T = 400, 1500, 40
+    Z = rng.binomial(2, rng.uniform(0.1, 0.5, m), (n, m)).astype(float)
+    Z = (Z - Z.mean(0)) / Z.std(0)
+    G = Z @ Z.T / m
+    Y = np.column_stack([Z @ rng.normal(0, np.sqrt(0.5 / m), m) + rng.normal(0, np.sqrt(0.5), n)
+                         for _ in range(T)])
+    out = he.fit_pairs([G], Y, groups=np.arange(n), n_blocks=50, se='sandwich', n_probes=50)
+    est = np.array([r.estimates[:2] for r in out])
+    sd = est.std(0, ddof=1)
+    jk = np.array([np.sqrt(np.diag(r.cov_jackknife)[:2]) for r in out]).mean(0) / sd
+    raw = np.array([np.sqrt(np.diag(r.cov_jackknife_raw)[:2]) for r in out]).mean(0) / sd
+    sw = np.array([np.sqrt(np.diag(r.cov_sandwich)[:2]) for r in out]).mean(0) / sd
+    assert np.all(raw > 1.2), raw
+    assert np.all(np.abs(jk - 1) < 0.15), jk
+    assert np.all(np.abs(sw - 1) < 0.2), sw

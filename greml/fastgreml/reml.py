@@ -494,14 +494,10 @@ def _orthonormalize_hutch_pcs(U, n, max_s):
         return None
     if U.shape[1] > max_s:
         U = U[:, :max_s]
-    Q, R = np.linalg.qr(U, mode='reduced')
-    diag = np.abs(np.diag(R))
-    if diag.size == 0 or diag.max() == 0:
-        return None
-    keep = diag > 1e-12 * diag.max()
+    Q, _, keep = linalg.orthonormal_basis(U, 1e-12)
     if not keep.any():
         return None
-    return np.ascontiguousarray(Q[:, keep], dtype=np.float64)
+    return np.ascontiguousarray(Q, dtype=np.float64)
 
 
 def _auto_deflate_pcs(grms, s, seed=0, n_power=2):
@@ -794,12 +790,12 @@ class Model(object):
             if has_u:
                 GU_w *= self.mask[None, :, None]
                 U_w = U_base * self.mask[:, None]
-                Qm, Rm = np.linalg.qr(U_w, mode='reduced')
-                diag_r = np.abs(np.diag(Rm))
-                keep = diag_r > 1e-10 * max(float(diag_r.max()) if diag_r.size else 0.0, 1e-300)
+                # Q of the independent columns only: Q[:, keep] of a rank-deficient
+                # factorization need not span col(U_w), and then GU_w[:, keep] R^-1 is not G Q.
+                Qm, Rm, keep = linalg.orthonormal_basis(U_w, 1e-10)
                 if keep.any():
-                    Qm = np.ascontiguousarray(Qm[:, keep], dtype=np.float64)
-                    Rinv = np.linalg.inv(Rm[np.ix_(keep, keep)])
+                    Qm = np.ascontiguousarray(Qm, dtype=np.float64)
+                    Rinv = np.linalg.inv(Rm)
                     GU_m = np.empty((K, n, Qm.shape[1]), dtype=np.float64)
                     for i in range(K):
                         GU_m[i] = GU_w[i][:, keep] @ Rinv
@@ -1055,13 +1051,19 @@ class Model(object):
                         samples[p] += _coldot(PZ[sk], a_g)
                     if self.control_variates and wmode:
                         ctrl0[p] = _coldot(WZ, a_k)
-                        ctrl1[p] = _coldot(AZ, a_k)
+                        # the second control needs the weighted Gram tr(G_a W G_b), which a
+                        # BedGRM does not provide (gram() is None): the genetic traces then
+                        # keep only the first (ctrl1 stays zero, so the regression drops it)
+                        if i >= K or self._Sw is not None:
+                            ctrl1[p] = _coldot(AZ, a_k)
                         if i < K and off:
                             mu0[p] = 0.0
-                            mu1[p] = theta[:K] @ (self._Sw[:, i] - (self.dG * wv) @ self.dG[i])
+                            if self._Sw is not None:
+                                mu1[p] = theta[:K] @ (self._Sw[:, i] - (self.dG * wv) @ self.dG[i])
                         elif i < K:
                             mu0[p] = wv @ self.dG[i]
-                            mu1[p] = theta[:K] @ self._Sw[:, i]
+                            if self._Sw is not None:
+                                mu1[p] = theta[:K] @ self._Sw[:, i]
                         else:
                             mu0[p] = n
                             mu1[p] = theta[:K] @ self.dG.sum(axis=1)
@@ -1125,6 +1127,9 @@ class Model(object):
             tr_bulk = samples.mean(axis=1)
             self.trace_plain = (tr_exact + tr_bulk).copy()
             mc_sd = samples.std(axis=1, ddof=1) / np.sqrt(r)     # Monte-Carlo SD of each trace
+            # per-probe errors of every trace: all traces share the probes, so their
+            # Monte-Carlo errors are correlated (rows become control-variate residuals below)
+            resid = samples - samples.mean(axis=1, keepdims=True)
             if self.control_variates:
                 # Regression-adjusted Monte Carlo.  For every probe we also know two
                 # statistics whose expectations are known EXACTLY and which are strongly
@@ -1141,7 +1146,17 @@ class Model(object):
                     beta = np.linalg.lstsq(Cc, yc, rcond=None)[0]
                     err = np.array([ctrl0[p].mean() - mu0[p], ctrl1[p].mean() - mu1[p]])[keepc]
                     tr_bulk[p] -= beta @ err
-                    mc_sd[p] = (yc - Cc @ beta).std(ddof=1 + Cc.shape[1]) / np.sqrt(r)
+                    resid[p] = yc - Cc @ beta
+                    mc_sd[p] = resid[p].std(ddof=1 + Cc.shape[1]) / np.sqrt(r)
+            # covariance of the Monte-Carlo errors: the probe correlation of the residuals,
+            # scaled to each trace's own Monte-Carlo SD
+            rn = np.sqrt(np.einsum('ij,ij->i', resid, resid))
+            with np.errstate(divide='ignore', invalid='ignore'):
+                corr = (resid @ resid.T) / np.outer(rn, rn)
+            corr[~np.isfinite(corr)] = 0.0
+            np.fill_diagonal(corr, 1.0)
+            mc_cov = corr * np.outer(mc_sd, mc_sd)
+            jac = None                       # d tr / d tr_bulk of the rescaling below
             # sum_p theta_p tr(P dH_p) = tr(P H) = nT - rank(X) exactly: remove that component
             # of the Monte-Carlo error as well (keeping exact low-rank trace untouched)
             if not wmode:
@@ -1150,17 +1165,27 @@ class Model(object):
                     bulk_dot = float(theta @ tr_bulk)
                     if rem_dof > 0 and bulk_dot > 0:
                         tr = tr_exact + tr_bulk * (rem_dof / bulk_dot)
+                        sc_, a_ = rem_dof / bulk_dot, tr_bulk
                     else:
                         tr = (tr_exact + tr_bulk) * (self.dof / float(theta @ (tr_exact + tr_bulk)))
+                        sc_, a_ = self.dof / float(theta @ (tr_exact + tr_bulk)), tr_exact + tr_bulk
                 else:
                     tr = tr_bulk * (self.dof / float(theta @ tr_bulk))
+                    sc_, a_ = self.dof / float(theta @ tr_bulk), tr_bulk
+                # tr = sc_ a_ with sc_ = const / theta'a_: the Jacobian projects the
+                # Monte-Carlo error onto theta' d tr = 0
+                jac = sc_ * (np.eye(len(a_)) - np.outer(a_, theta) / float(theta @ a_))
+                mc_cov = jac @ mc_cov @ jac.T
             else:
                 tr = tr_exact + tr_bulk
         self._tick('traces / gradient', t0)
         ev = dict(theta=theta.copy(), grad=0.5 * (q - tr), q=q, tr=tr, Py=Py, Pyb=Pyb, GP=GP, SX=SX,
                   Winv=Winv, W=W, ypy=float(yv @ Py))
         if not sv.exact:
-            ev['grad_mc_sd'] = 0.5 * mc_sd
+            # Monte-Carlo covariance of the gradient 0.5 (q - tr), after the dof rescaling;
+            # grad_mc_sd is its diagonal
+            ev['grad_mc_cov'] = 0.25 * mc_cov
+            ev['grad_mc_sd'] = np.sqrt(np.maximum(np.diag(ev['grad_mc_cov']), 0.0))
         if sv.logdet is not None:
             ev['logdet_H'] = sv.logdet
             ev['logdet_W'] = 2.0 * np.sum(np.log(np.diag(Wc)))
@@ -1380,7 +1405,7 @@ class Model(object):
         self.mc_rel = None
         if 'grad_mc_sd' in self.ev:
             cov = np.linalg.inv(self.AI)
-            mc_cov = cov @ np.diag(self.ev['grad_mc_sd'] ** 2) @ cov
+            mc_cov = cov @ self.ev['grad_mc_cov'] @ cov
             self.mc_rel = np.sqrt(np.diag(mc_cov) / np.diag(cov))
 
     def evaluate_at(self, theta, compute_loglik=True):

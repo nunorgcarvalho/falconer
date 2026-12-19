@@ -71,6 +71,17 @@ pairs are wrong.  Both methods account for it:
   that the delete-one-block values line up with those of `falconer.sibreg` / `relreg` fits
   on the same labels and can be combined with them; or given directly (an integer array).
   The delete-one-block values of every estimate are kept (`loo`).
+  A pair with its members in two blocks leaves with either block, so the plain jackknife counts
+  its own term twice (the Efron-Stein excess of a pair statistic: about 2 for the pair-level
+  part, a +30% to +50% SE where weak relatedness spread over many pairs dominates).  The fit
+  removes that second count: with v_bb' the moment-equation residual of the pairs across blocks
+  b and b', cov_jackknife = cov_jackknife_raw - (B - 1)/B M^-1 (sum_{b<b'} v_bb' v_bb'') M^-T
+  (the pair-robust, "dyadic" variance), and `loo` holds the delete-one-block values mapped to
+  that covariance (`loo_raw`, `cov_jackknife_raw` keep the plain ones).  The jackknife treats blocks as independent: under population structure (a few
+  demes sharing genetic and environmental deme means) the deme-level variance of the
+  parental and shared-environment components is invisible to any deletion of family blocks,
+  and their jackknife SEs are too small (toy, 4 demes, F_ST 0.05: 0.4 to 0.8 of the
+  empirical SD); the sandwich, which models V, stays calibrated there.
 * se='sandwich' (default): the Gaussian sandwich of `falconer.he.fit`: q_a = r'C_a r with
   C = [A_1..A_K, I], cov(q_a, q_b) = 2 tr(C_a W C_b W), W = P V P at the fitted V, and
   cov(estimates) = M^-1 cov(q) M^-T.  The traces come from n_probes Rademacher probes
@@ -78,8 +89,8 @@ pairs are wrong.  Both methods account for it:
   values are computed as well (`loo`, `cov_jackknife`), for combinations with other
   jackknifed fits.
 
-As for `falconer.he.fit`, the jackknife of a pair statistic tends to overstate the SE where
-pair-level noise dominates (weak relatedness); the sandwich assumes a Gaussian phenotype.
+The sandwich assumes a Gaussian phenotype; the jackknife (after the cross-block pair
+correction) does not, but needs independent blocks.
 
 Scale: O((K + 1)^2 (stored pairs + n c^2)) for the equations and their deletions (c the
 covariate columns); the sandwich probes cost O(n_probes (K + 1)^2 (stored pairs + n c)).
@@ -156,7 +167,9 @@ class HEPairsResult(Result):
         var_y               residual variance of the phenotype
     `var` / `var_se` / `cov` hold the K coefficients and var_e (the layout of he.HEResult);
     `estimates` / `estimates_cov` hold [var (K + 1), var_y]; `loo` their delete-one-block
-    values (B, K + 2); `jackknife` the (B, K + 1) delete-one-block values of `var` (as
+    values (B, K + 2), corrected for the cross-block pairs (module docstring) so that
+    cov_jackknife = jackknife_cov(loo); `loo_raw` / `cov_jackknife_raw` the values as solved and
+    their plain jackknife covariance; `jackknife` the (B, K + 1) values of `var` from `loo` (as
     he.HEResult); M, q the moment equations."""
     components: list
     covariates: list
@@ -173,11 +186,13 @@ class HEPairsResult(Result):
     estimates: np.ndarray = None
     estimates_cov: np.ndarray = None
     cov_jackknife: np.ndarray = None
+    cov_jackknife_raw: np.ndarray = None     # jackknife_cov(loo_raw): before the cross-block pair correction
     cov_sandwich: np.ndarray = None
     n_blocks: int = 0
     block_method: str = None
     loo: np.ndarray = field(default=None, repr=False)
     jackknife: np.ndarray = field(default=None, repr=False)
+    loo_raw: np.ndarray = field(default=None, repr=False)        # the delete-one-block fits as solved
     se_probes: int = 0
     se_seed: int = None
     M: np.ndarray = field(default=None, repr=False)
@@ -185,7 +200,7 @@ class HEPairsResult(Result):
     block: np.ndarray = field(default=None, repr=False)          # (n,) block of each individual used
     individuals: np.ndarray = field(default=None, repr=False)    # rows of the input used
 
-    _dict_exclude = ('loo', 'jackknife', 'block', 'individuals', 'M', 'q')
+    _dict_exclude = ('loo', 'loo_raw', 'jackknife', 'block', 'individuals', 'M', 'q')
 
     @property
     def var_e(self):
@@ -739,8 +754,20 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
     cond = float(np.linalg.cond(M))
     elapsed = time.time() - t_start
     out = []
+    # every pair across two blocks leaves with either block, so the delete-one-block jackknife
+    # counts its own term twice (Efron-Stein): remove the second count (`_cross_block_pairs`)
+    Mi = np.linalg.inv(M)
+    cross = [((B - 1) / B) * Mi @ S @ Mi.T for S in _cross_block_pairs(At, Kmod, R, Theta, block, B)]
     for t in range(T):
-        lt = loo[t]
+        lt_raw = loo[t]
+        cov_jk_raw = jackknife_cov(lt_raw)
+        lt = lt_raw
+        if cross[t] is not None:
+            lt = _adjust_loo(lt_raw, cov_jk_raw, cross[t], K + 1)
+            if lt is None:
+                lt = lt_raw
+                say('jackknife: a delete-one-block fit failed; cov_jackknife is the plain '
+                    'delete-one-block covariance (no cross-block pair correction)')
         cov_jk = jackknife_cov(lt)
         cov_sw = cov_sws[t]
         cov_all = cov_sw if se == 'sandwich' else cov_jk
@@ -751,7 +778,9 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
             pair_set=mode, var=est[sel], var_se=sd[sel], cov=cov_all[np.ix_(sel, sel)],
             var_y=float(var_y[t]), var_y_se=float(sd[K + 1]),
             se_method=se, estimates=est, estimates_cov=cov_all, cov_jackknife=cov_jk, cov_sandwich=cov_sw,
-            n_blocks=int(B), block_method=bmethod, loo=lt, jackknife=lt[:, sel], se_probes=probes,
+            cov_jackknife_raw=cov_jk_raw,
+            n_blocks=int(B), block_method=bmethod, loo=lt, loo_raw=lt_raw, jackknife=lt[:, sel],
+            se_probes=probes,
             se_seed=sseed, M=M, q=q[t], block=block, individuals=used, messages=list(shared) + list(head),
             diagnostics=dict(condition=cond, n_covariates=int(c_cols),
                              n_stored_any=int(n_stored_all), mean_diag=[float(np.mean(d)) for d in dvec],
@@ -1047,6 +1076,105 @@ def _qmoments(At, Aw, R, block, B):
 def _qmoments_lr(At, R, block, B):
     """`_qmoments` for sparse + low-rank test matrices (`_SLR`)."""
     return _qmoments(At, None, R, block, B)
+
+
+def _psd_sqrt(A, inverse=False):
+    w, U = np.linalg.eigh((A + A.T) / 2)
+    w = np.maximum(w, 0.0)
+    if inverse:
+        tol = w.max() * 1e-12 if w.size and w.max() > 0 else 0.0
+        w = np.where(w > tol, 1.0 / np.sqrt(np.where(w > tol, w, 1.0)), 0.0)
+    else:
+        w = np.sqrt(w)
+    return (U * w) @ U.T
+
+
+def _adjust_loo(loo, cov_raw, excess, p):
+    """Delete-one-block values whose jackknife covariance is cov_raw - excess in the first p
+    columns: the deviations from their mean mapped by the symmetric A with A' R A = C (R the raw
+    and C the corrected covariance, its negative eigenvalues set to 0; A = R^-1/2 (R^1/2 C
+    R^1/2)^1/2 R^-1/2, the map that moves the values least; eigenvalues of C below 1e-7 tr(R)
+    are raised to it).  Linear combinations of the
+    returned values (and of their differences across fits) then carry the corrected covariance.
+    None if a value is not finite."""
+    if not np.all(np.isfinite(loo)):
+        return None
+    R = cov_raw[:p, :p]
+    C = R - excess
+    w, U = np.linalg.eigh((C + C.T) / 2)
+    floor = 1e-7 * max(float(np.trace(R)), 0.0)         # keeps the square roots smooth
+    C = (U * np.maximum(w, floor)) @ U.T
+    Rh, Rih = _psd_sqrt(R), _psd_sqrt(R, inverse=True)
+    A = Rih @ _psd_sqrt(Rh @ C @ Rh) @ Rih
+    out = loo.copy()
+    mu = loo[:, :p].mean(axis=0)
+    out[:, :p] = mu + (loo[:, :p] - mu) @ A
+    return out
+
+
+def _cross_block_pairs(At, Kmod, R, Theta, block, B):
+    """Per phenotype, sum over block pairs b < b' of v v' (K + 1, K + 1), v the moment-equation
+    residual of the pairs with one member in b and one in b': v_a = sum over those pairs of
+    2 A_a,ij (r_i r_j - sum_k theta_k K_k,ij) (a < K; the identity equation has no pairs, v_K = 0).
+    The delete-one-block jackknife removes every such pair with block b and again with block b', so
+    sum_b u_b u_b' (u_b what block b removes) holds sum_{b<b'} v v' twice where the pair-robust
+    (dyadic) variance holds it once; with M^-1 on both sides this is the excess of the jackknife
+    covariance.  The covariate projection's share of the pair terms (order c / n) is left out.
+    Sparse and sparse + low-rank (`_SLR`) matrices: A = S_A + X Y', K = S_K + P Q', summed over
+    block pairs as (B, B) matrices without forming the dense ones."""
+    sp = _sparse()
+    K = len(At)
+    T = R.shape[1]
+    n = R.shape[0]
+    Z = sp.csr_matrix((np.ones(n), (np.arange(n), block)), shape=(n, B))
+    e0 = np.zeros((n, 0))
+
+    def parts(M):
+        return (M.sp.tocsr(), M.X, M.Y) if isinstance(M, _SLR) else (sp.csr_matrix(M), e0, e0)
+
+    def agg(i, j, w):
+        return np.bincount(block[i].astype(np.int64) * B + block[j], weights=w,
+                           minlength=B * B).astype(np.float64).reshape(B, B)
+
+    def off(M):
+        C = M.tocoo()
+        o = block[C.row] != block[C.col]
+        return C.row[o], C.col[o], C.data[o]
+
+    A_parts = [parts(M) for M in At]
+    K_parts = [parts(M) for M in Kmod]
+    A_off = [off(p[0]) for p in A_parts]
+    K_off = [off(p[0]) for p in K_parts]
+    F = np.zeros((K, K, B, B))                  # sum over block pairs of A_a,ij K_k,ij
+    for a in range(K):
+        SA, X, Y = A_parts[a]
+        ia, ja, va = A_off[a]
+        for k in range(K):
+            SK, P, Q = K_parts[k]
+            kij = np.asarray(SK[ia, ja]).reshape(-1) if len(ia) else np.zeros(0)
+            if P.shape[1]:
+                kij = kij + _rowdot(P[ia], Q[ja])
+            F[a, k] = agg(ia, ja, va * kij)
+            if X.shape[1]:
+                ik, jk, vk = K_off[k]
+                F[a, k] += agg(ik, jk, vk * _rowdot(X[ik], Y[jk]))
+                if P.shape[1]:
+                    F[a, k] += np.asarray(Z.T @ _rowkron(X, P)) @ np.asarray(Z.T @ _rowkron(Y, Q)).T
+    iu = np.triu_indices(B, 1)
+    out = []
+    for t in range(T):
+        r = R[:, t]
+        V = np.zeros((len(iu[0]), K + 1))
+        for a in range(K):
+            SA, X, Y = A_parts[a]
+            ia, ja, va = A_off[a]
+            Mt = agg(ia, ja, va * r[ia] * r[ja])
+            if X.shape[1]:
+                Mt += np.asarray(Z.T @ (r[:, None] * X)) @ np.asarray(Z.T @ (r[:, None] * Y)).T
+            Mt -= np.tensordot(Theta[t, :K], F[a], axes=1)
+            V[:, a] = (Mt + Mt.T)[iu]               # 2 x the sum over the pairs across b, b'
+        out.append(V.T @ V)
+    return out
 
 
 def _sym(n, r, c, v):

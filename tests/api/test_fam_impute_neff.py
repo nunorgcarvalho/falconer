@@ -67,6 +67,11 @@ def test_closed_forms():
                   tp['sib_ibd_phased'], tp['halfsib_maternal_blup'], tp['single']],
                  [1, 0.5, 0.5, 0.5, 1 / 15, 0])
     assert close(ne.theta_perp_from_omega(ne.omega_linear_sibship(2)), 1 / 3)
+    # phased-IBD sibs: Omega~ = J_2 / 8; the parent-of-origin variant keeps the same theta_perp
+    one = np.ones(2)
+    assert close(O['sib_ibd_phased'], np.full((2, 2), 0.125))
+    for k in ('sib_ibd_phased', 'sib_ibd_phased_po'):
+        assert close(one @ O[k] @ one, ne.theta_perp_from_omega(O[k])) and close(tp[k], 0.5)
 
 
 def test_lemma_omega_from_pcov():
@@ -419,9 +424,9 @@ GWAS_PILOT_PRED = [
     ('all', 'M1', 0.3, 16000, 10761.8), ('all', 'M2', 0.3, 16000, 10626.7),
     ('all', 'strat', 0.3, 16000, 9810.4), ('all', 'sibdiff', 0.3, 16000, 5714.3),
 ]
-PILOT_TYPES = {      # pilot type -> (Omega~, phenotyped sibs)
+PILOT_TYPES = {      # pilot type -> (Omega~, phenotyped sibs); the pilot's sib_ibd matrix is _po
     'trio': (O['trio'], 1), 'duo': (O['duo_mother_observed'], 1),
-    'sib_ibd': (O['sib_ibd_phased'], 2), 'sib_lin': (ne.omega_linear_sibship(2), 2),
+    'sib_ibd': (O['sib_ibd_phased_po'], 2), 'sib_lin': (ne.omega_linear_sibship(2), 2),
     'single': (O['single'], 1), 'halfsib': (O['halfsib_maternal_blup'], 1),
 }
 PILOT_COHORTS = {

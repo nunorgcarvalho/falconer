@@ -62,7 +62,10 @@ needs a fourth-moment trace for every pair of pairs; the jackknife gives all of 
 * `fit_cross_streaming` (genotypes): blocks of **SNPs** (contiguous, in the order given),
   the randomized Haseman-Elston jackknife of RHE-mc.  Every sum of the estimator is a sum over
   SNP blocks, and the delete-one-block estimates are recomputed from the sums with one block
-  removed, with the same probes.  What it captures: the variation of the estimates due to
+  removed from the test matrices (and from y'A y), with the same probes; the model side keeps
+  the full K, since y carries the genetic variance of every SNP (as fastgreml.rhe).  So the
+  delete-one-block estimates are centered on the full estimate (removing the block from both
+  sides would shrink them by (B - 1) / B and add the spread of the block sizes).  What it captures: the variation of the estimates due to
   which SNPs (and so which pieces of the genome) carry the genetic signal, which for
   polygenic traits in unrelated samples is how the sampling error of HE regression arises.
   What it does not capture: variation due to the particular people sampled when it is not
@@ -115,6 +118,7 @@ import numpy as np
 
 from ._he_core import (contiguous_blocks, jackknife_cov, jackknife_se as _jk_se,
                        make_logger, prep_covariates)
+from ._linalg import orthonormal_basis
 from ._tools import import_tool
 from .geno import geno_n_rows as _n_rows
 from .greml import _as_grmset
@@ -397,6 +401,22 @@ def _assemble(st, diagonal):
     return M, q
 
 
+def _tkk(st, j):
+    """TKK[k, l] (G, G) from the probe estimates estT and their covariate parts lowT.  For
+    the full sample (j = 0) only k <= l is stored and TKK is symmetric in (k, l); with a
+    deleted block (j > 0) the first index is the test matrix and the second the full model
+    component, so every (k, l) is stored."""
+    K = st['estT'].shape[0]
+    TKK = np.zeros_like(st['estT'])
+    for k in range(K):
+        for l in range(k if j == 0 else 0, K):
+            est = st['estT'][k, l] - st['lowT'][k, l]
+            TKK[k, l] = 0.5 * (est + est.T)
+            if j == 0:
+                TKK[l, k] = TKK[k, l]
+    return TKK
+
+
 def _safe_div(num, den):
     return np.divide(num, den, out=np.zeros_like(num, dtype=np.float64), where=den > 0)
 
@@ -542,18 +562,15 @@ def _setup(Y, X, n_all, traits, add_intercept, covariate_names, sample, individu
 
 def _build_bases(m, X):
     """Orthonormal covariate bases U (n, C) and column counts [c_g] for group masks m (n, G)."""
-    from scipy.linalg import qr
     n, G = m.shape
     bases, cols = [], []
     for g in range(G):
         rows = np.flatnonzero(m[:, g] > 0)
         Ug = np.zeros((n, 0))
         if X.shape[1] and len(rows):
-            Qg, Rg = qr(X[rows], mode='economic')
-            dg = np.abs(np.diag(Rg))
-            keepc = dg > 1e-10 * (dg.max() if len(dg) else 1.0)
-            Ug = np.zeros((n, int(keepc.sum())))
-            Ug[rows] = Qg[:, keepc]
+            Qg, _, _ = orthonormal_basis(X[rows], 1e-10)
+            Ug = np.zeros((n, Qg.shape[1]))
+            Ug[rows] = Qg
         bases.append(Ug)
         cols.append(Ug.shape[1])
     U = np.hstack(bases) if bases else np.zeros((n, 0))
@@ -1142,12 +1159,22 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
             d_j = d_raw / c_j[:, None]
             UKU = np.array([UKU[k] / c_j[k] for k in range(K)]).reshape(K, C, C)
             UKW = [UKW[k] / c_j[k] for k in range(K)]
+            if j == 0:
+                d0, UKU0, UKW0 = d_j, UKU, UKW
+            # a deleted block of SNPs leaves the test matrices A_k (first index) and keeps the
+            # full K_l on the side of the model (second index): y still carries the genetic
+            # variance of every SNP (as fastgreml.rhe)
             st = _reduce_n(m, np.ones(n), d_j, u)
-            st.update(_lows(UU, UKU, UDU / c_j[:, None, None], UU, UKU, E))
+            if j:
+                st['bdd'] = np.array([[(m * (d_j[k] * d0[l])[:, None]).T @ m for l in range(K)]
+                                      for k in range(K)])
+            st.update(_lows(UU, UKU, UDU / c_j[:, None, None], UU, UKU0, E))
             lowT = np.zeros((K, K, G, G))
             for k in range(K):
-                for l in range(k, K):
-                    lowT[k, l] = lowT[l, k] = E.T @ (UKW[k] * UKW[l]) @ Fp / Bp
+                for l in range(k if j == 0 else 0, K):
+                    lowT[k, l] = E.T @ (UKW[k] * UKW0[l]) @ Fp / Bp
+                    if j == 0:
+                        lowT[l, k] = lowT[k, l]
             st.update(RR=RR, RKR=np.array([RKR[k] / c_j[k] for k in range(K)]),
                       RDR=RDR / c_j[:, None, None], lowT=lowT, d=d_j, c=c_j,
                       xv=np.zeros((K, G, G)), xdvt=np.zeros((K, K, G, G)), estT=np.zeros((K, K, G, G)))
@@ -1189,7 +1216,6 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
         else:
             SXW_b = Tw = None
         x_b = np.zeros((nb, K, G, g1 - g0))                                        # m' v_b
-        xd_b = np.zeros((nb, K, K, G, g1 - g0))                                    # (m d_k)' v_b,l - parts
         for b in range(nb):
             vb = []
             for k in range(K):
@@ -1207,9 +1233,6 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
             with blas_threads(nt):
                 for k in range(K):
                     x_b[b, k] = m.T @ vb[k]
-                    mdb = m * dblk[b, k][:, None]
-                    for l in range(K):
-                        xd_b[b, k, l] = (mdb - md_tot[k]).T @ vb[l]               # (m d_b)' v_b - (m d)' v_b
         del Tb, Tw
         vt = [_group_rowsum(Ub * SXU[k], sb) for k in range(K)]                    # unnormalized, full sample
         del SXU
@@ -1224,9 +1247,9 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
                     st['xv'][k][:, g0:g1] = xv / c_j[k]
                     for l in range(K):
                         xd = xd_t[k][l]
-                        if j:
-                            xd = xd + xd_b[j - 1, k, l] - (m * dblk[j - 1, k][:, None]).T @ vt[l]
-                        st['xdvt'][k, l][:, g0:g1] = xd / (c_j[k] * c_j[l])
+                        if j:                       # (m d_k^(-b))' vt_l with the full vt_l
+                            xd = xd - (m * dblk[j - 1, k][:, None]).T @ vt[l]
+                        st['xdvt'][k, l][:, g0:g1] = xd / (c_j[k] * cnt[l])
         del vt
         Sd = np.empty_like(SXW)
         for j in range(nb + 1):
@@ -1244,8 +1267,10 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
                 Sd[k] /= st['c'][k]
             with blas_threads(nt):
                 for k in range(K):
-                    for l in range(k, K):
-                        hh = (Sd[k] * Sd[l]).reshape(n, g1 - g0, Bp).sum(axis=2) / Bp
+                    for l in range(k if j == 0 else 0, K):
+                        # deleted K_k W on the test side, the full K_l W on the model side
+                        Sl = Sd[l] if j == 0 else SXW[l] / cnt[l]
+                        hh = (Sd[k] * Sl).reshape(n, g1 - g0, Bp).sum(axis=2) / Bp
                         st['estT'][k, l][:, g0:g1] = m.T @ hh
         del SXW, Sd, SXW_b
     timing['products'] = time.time() - t0
@@ -1261,12 +1286,7 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
             for j in range(nb + 1):
                 st = small[j]
                 st['xvt'] = st['xv']
-                TKK = np.zeros((K, K, G, G))
-                for k in range(K):
-                    for l in range(k, K):
-                        est = st['estT'][k, l] - st['lowT'][k, l]
-                        TKK[k, l] = TKK[l, k] = 0.5 * (est + est.T)
-                st['TKK'] = TKK
+                st['TKK'] = _tkk(st, j)
                 c_j = st['c']
                 if j == 0:
                     bd_pair = bd_tot / c_j[:, None, None]
@@ -1275,24 +1295,23 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
                     bd_pair = (bd_tot - np.array([okf.T @ (dblk[b, k][:, None] * okf) for k in range(K)])) / c_j[:, None, None]
                 bdd_pair = None
                 if diagonal:
-                    d_j = st['d']
+                    d_j, d_0 = st['d'], small[0]['d']
                     bdd_pair = np.zeros((K, K, T, T))
                     for k in range(K):
-                        for l in range(k, K):
-                            bdd_pair[k, l] = bdd_pair[l, k] = okf.T @ ((d_j[k] * d_j[l])[:, None] * okf)
+                        for l in range(K):
+                            bdd_pair[k, l] = okf.T @ ((d_j[k] * d_0[l])[:, None] * okf)
                 Mj, qj = _assemble_coalesced(st, bool(diagonal), ratios, bd_pair, bdd_pair)
+                if j:                               # identity test matrix: the full-sample row
+                    Mj[:, :, K, :] = sol[0][0][:, :, K, :]
                 sol.append((Mj, qj, _solve_pairs(Mj, qj, None)))
     else:
         for j in range(nb + 1):
             st = small[j]
             st['xvt'] = st['xv']
-            TKK = np.zeros((K, K, G, G))
-            for k in range(K):
-                for l in range(k, K):
-                    est = st['estT'][k, l] - st['lowT'][k, l]
-                    TKK[k, l] = TKK[l, k] = 0.5 * (est + est.T)
-            st['TKK'] = TKK
+            st['TKK'] = _tkk(st, j)
             Mj, qj = _assemble(st, bool(diagonal))
+            if j:                                   # identity test matrix: the full-sample row
+                Mj[:, :, K, :] = sol[0][0][:, :, K, :]
             sol.append((Mj, qj, _solve_pairs(Mj, qj, group)))
     M, q, theta = sol[0]
     loo = np.array([s[2] for s in sol[1:]])

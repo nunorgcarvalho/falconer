@@ -756,6 +756,37 @@ def test_phased_truncation():
     assert n >= 1
 
 
+def test_lumped_phased_truncation_with_a_fixed_label():
+    """With a fixed event (a label bit pinned, as trace_pedigree does for a genotyped person
+    without segments on the chromosome) the lumped chain indexes its free events only; the
+    label-switch event of a phase switch must still be looked up among all events.  With
+    every state its own class the lumped chain equals the exact one."""
+    M = _m('SFGTU', MEASURED, q2=0.04)
+    n = 0
+    for nkids in (3,):
+        cp = _family(dict(nkids=nkids, lab=True), True)
+        for v, b in sorted(cp.label_bit.items())[:1]:
+            spec = tc.make_spec(cp, L=L, ratio=1.6, switch=3.0, fixed={b: 0})
+            for seed in range(1, 9):
+                rng = np.random.default_rng(seed)
+                pts = tc.simulate_path(spec, L, rng)
+                tr, nd = drop_after_switch(spec.sp, tc.track_from_path(spec.sp, pts, L), 2.0)
+                if not nd:
+                    continue
+                o = ChainOptions(prune=0.0, knot_cm=20.0, soft=M, root=0)
+                ex = run_chain(spec, tr, o)
+                ls = run_chain(spec, tr, o, chain='lumped-state')
+                sp = spec.sp
+                for k in range(ex.pos.size):
+                    A = dict(zip(sp.to_ints(ex.live[k]), ex.post[k]))
+                    B = dict(zip(sp.to_ints(ls.live[k]), ls.post[k]))
+                    e = max(abs(A.get(x, 0) - B.get(x, 0)) for x in set(A) | set(B))
+                    assert e < 1e-6, (seed, k, e)
+                assert abs(ex.log_z - ls.log_z) < 1e-6 * max(1, abs(ex.log_z)), (seed, ex.log_z, ls.log_z)
+                n += 1
+    assert n >= 1
+
+
 def test_readout_truncation_mixing():
     """Design 9.4: with T in the model, a SNP on the lower side of a called end one pair sees
     alone, at distance d < m, takes s (m - d) from the far side besides the core's weight;

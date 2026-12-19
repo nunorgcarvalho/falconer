@@ -39,8 +39,11 @@ Standard errors
   (RHE-mc).  The sites of each component are cut into n_blocks contiguous blocks (in the
   order given, i.e. genome order for a .bed); every quantity above is a sum over blocks, so
   the delete-one-block equations are the full sums minus one block's contribution
-  (K_k^(-b) = (S_k - S_k^b) / (m_k - m_k^b)), solved with the same probes.  Block b of
-  every component is removed together.  The per-block contributions are kept in memory when
+  (K_k^(-b) = (S_k - S_k^b) / (m_k - m_k^b)), solved with the same probes.  The block is
+  removed from the test matrices (and from y'A y) only: the model side keeps the full K_k,
+  since y carries the genetic variance of every site (as fastgreml.rhe), so the
+  delete-one-block estimates are centered on the full estimate.  Block b of every component
+  is removed together.  The per-block contributions are kept in memory when
   they fit in `max_memory_gb`; otherwise only the small projections Z_b' w are kept and
   the products Z_b (Z_b' w) recomputed (one more matvec pass).
   It treats the site blocks as independent replicates, so it sees only how the
@@ -225,29 +228,46 @@ def _add(a, b, sign=1.0):
     return {k: (None if a[k] is None else a[k] + sign * b[k]) for k in a}
 
 
-def _moments(S, cnt, Q, r, B, diagonal):
-    """The moment equations (M, q) from block sums S and the site counts cnt (K,)."""
+def _moments(S, cnt, Q, r, B, diagonal, S_col=None, cnt_col=None):
+    """The moment equations (M, q) from block sums S and the site counts cnt (K,).
+
+    S_col, cnt_col (default S, cnt): the sums behind the model side of the equations.  Row
+    a is E[r' A_a r] = sum_k tr(P A_a P K_k) theta_k + tr(P A_a P) theta_e: the test matrix
+    A_a comes from S, the model's K_k from S_col.  A delete-one-block jackknife drops the
+    block from the test matrices only: y still carries the genetic variance of every site,
+    so the model side keeps the full K_k (as fastgreml.rhe does)."""
+    if S_col is None:
+        S_col, cnt_col = S, cnt
     K, n = S['SV'].shape[0], S['SV'].shape[1]
     c = Q.shape[1]
     M, q = np.zeros((K + 1, K + 1)), np.zeros(K + 1)
-    KW = [S['SV'][k][:, :B] / cnt[k] for k in range(K)]
-    KQ = [S['SV'][k][:, B:] / cnt[k] for k in range(K)]
-    QKW = [Q.T @ KW[k] for k in range(K)]
-    QKQ = [Q.T @ KQ[k] for k in range(K)]
+
+    def parts(S_, cnt_):
+        KW = [S_['SV'][k][:, :B] / cnt_[k] for k in range(K)]
+        KQ = [S_['SV'][k][:, B:] / cnt_[k] for k in range(K)]
+        QKW = [Q.T @ KW[k] for k in range(K)]
+        QKQ = [Q.T @ KQ[k] for k in range(K)]
+        trPK = np.array([S_['tr'][k] / cnt_[k] - np.trace(QKQ[k]) for k in range(K)])
+        return KW, KQ, QKW, QKQ, trPK
+    KW, KQ, QKW, QKQ, trPK = parts(S, cnt)
+    same = S_col is S
+    KWc, KQc, QKWc, QKQc, trPKc = (KW, KQ, QKW, QKQ, trPK) if same else parts(S_col, cnt_col)
     for a in range(K):
-        for k in range(a, K):
-            t = (np.vdot(KW[a], KW[k]) - np.vdot(QKW[a], QKW[k])) / B
-            M[a, k] = M[k, a] = t
-    trPK = np.array([S['tr'][k] / cnt[k] - np.trace(QKQ[k]) for k in range(K)])
+        for k in range(K):
+            if same and k < a:
+                M[a, k] = M[k, a]
+                continue
+            M[a, k] = (np.vdot(KW[a], KWc[k]) - np.vdot(QKW[a], QKWc[k])) / B
     M[:K, K] = trPK
-    M[K, :K] = trPK
+    M[K, :K] = trPKc
     M[K, K] = n - c
     q[:K] = S['rr'] / cnt
     q[K] = float(r @ r)
     if not diagonal:
-        # A_a = K_a - D_a: remove sum_i d_a,i (P B P)_ii from row a and sum_i d_a,i r_i^2 from q_a
+        # A_a = K_a - D_a: remove sum_i d_a,i (P K_k P)_ii from row a and sum_i d_a,i r_i^2 from q_a
         dd = [S['d'][k] / cnt[k] for k in range(K)]
-        pdiag = [dd[k] - 2.0 * np.sum(Q * KQ[k], axis=1) + np.sum((Q @ QKQ[k]) * Q, axis=1)
+        ddc = dd if same else [S_col['d'][k] / cnt_col[k] for k in range(K)]
+        pdiag = [ddc[k] - 2.0 * np.sum(Q * KQc[k], axis=1) + np.sum((Q @ QKQc[k]) * Q, axis=1)
                  for k in range(K)] + [1.0 - np.sum(Q * Q, axis=1)]
         rr2 = r * r
         for a in range(K):
@@ -398,7 +418,8 @@ def _streaming_fit(ops, comps, Q, y, *, diagonal=False, n_probes=50, seed=0, jac
             p, U = pieces[b]
             if p['SV'] is None:
                 p = dict(p, SV=_expand(ops, comps, b, U, n, nv))
-            Mb, qb = _moments(_add(full, p, -1.0), cnt - cnt_b[b], Q, r, B, diagonal)
+            Mb, qb = _moments(_add(full, p, -1.0), cnt - cnt_b[b], Q, r, B, diagonal,
+                              S_col=full, cnt_col=cnt)
             jk[b] = np.linalg.solve(Mb, qb)
         timing['jackknife'] = time.time() - t0
     cov_sw = cov_mc = None

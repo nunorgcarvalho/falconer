@@ -194,10 +194,13 @@ def _row_moments(g, probands, rows):
         tt = tg.target
         S[np.ix_(ins, inr)] = Sn[np.ix_(tt, npos)]
         M[np.ix_(ins, ins)] = Mn[np.ix_(tt, tt)]
-        rp = np.searchsorted(obs, tg.rep)
-        v = np.diag(Mn)
-        s_rep = Sn[np.arange(tg.n), rp]
-        tau2_self[ins] = (v - s_rep ** 2 / Kn[rp, rp])[tt]
+        # each proband's own genotype (tg.rep, the couple's child with the smallest row, need
+        # not be among the rows: indexing obs by it crashed or read another person)
+        pin = pnode[ins]
+        pp = np.searchsorted(obs, pin)
+        if np.any(pp >= obs.size) or np.any(obs[np.minimum(pp, obs.size - 1)] != pin):
+            raise ValueError('_row_moments: every proband in g must be among rows')
+        tau2_self[ins] = np.diag(Mn)[tt] - Sn[tt, pp] ** 2 / Kn[pp, pp]
     return K, S, M, tau2_self
 
 
@@ -280,14 +283,16 @@ def mixture_plan(ens, probands, *, key='glaive', **kw):
         # a parent genotyped (and the same) in every member enters exactly
         for j, pr in enumerate(pc.tolist()):
             for side in (0, 1):
-                exact = True
+                exact, prow = True, None
                 for k in ks:
                     g = ens.graphs[k]
                     v = g._node_of_int(pr)
                     par = (g.mother if side == 0 else g.father)[v] if v >= 0 else -1
-                    if par < 0 or g.row[par] < 0:
+                    # genotyped in every member, and the same genotyped person in each
+                    if par < 0 or g.row[par] < 0 or (prow is not None and g.row[par] != prow):
                         exact = False
                         break
+                    prow = g.row[par]
                 status[pi[j], side] = 0 if exact else 1
     rows_u, W = assemble(p, np.concatenate(tgt_e), np.concatenate(rows_e), np.concatenate(w_e))
     with np.errstate(divide='ignore', invalid='ignore'):

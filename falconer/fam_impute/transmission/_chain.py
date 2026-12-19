@@ -635,7 +635,12 @@ class _Runner:
 
     def _pi(self, P):
         """Start weights: 1/2 per tracked bit times the prior of each constant bit."""
-        return np.exp(self.log_prior) * self.spec.const_weight(P)
+        return self._pi_free(P) * self.spec.const_weight(P)
+
+    def _pi_free(self, P):
+        """The start weights without the constant bits' prior (what `_log_z_const` sums
+        given each value of the constant bits)."""
+        return np.full(P.shape[0], np.exp(self.log_prior))
 
     def _budget(self):
         return self.o.max_steps - self.steps
@@ -1085,15 +1090,29 @@ class _Runner:
                 np.array(eo_l, dtype=np.int32), np.array(epr_l, dtype=np.float64),
                 np.array(self.const, dtype=np.int32), self._const_tab())
 
-    def _log_z_const(self, root, e0, msgL0, msgR0, log_z, ls_sum=None):
-        """Log Z given each combination of constant bits (shared by exact, lumped, soft)."""
+    def _log_z_const(self, root, e0, msgL0, msgR0, log_z, ls_sum=None, post0=None):
+        """Log Z given each combination of constant bits (shared by exact, lumped, soft): the
+        sum over the root states with those values of their start weight without the constant
+        bits' prior (`_pi_free`, with the class sizes on a lumped chain) times the emission and
+        both messages.  post0: the root posterior instead of the messages (the C lumped path,
+        whose class sizes stay in C): Z_H(c) = Z sum_{root in c} post0 / const_weight."""
         if not self.const:
             return {(): float(log_z)}
+        cv = np.stack([self.sp.bit(root, b) for b in self.const], axis=1)
+        if post0 is not None:
+            cw = self.spec.const_weight(root)
+            ok = cw > 0
+            w = np.zeros(root.shape[0])
+            w[ok] = np.asarray(post0, float)[ok] / cw[ok]
+            lzc = {}
+            for vals in {tuple(int(x) for x in r) for r in cv}:
+                zc = float(w[np.all(cv == np.array(vals), axis=1)].sum())
+                lzc[vals] = float(np.log(zc) + log_z) if zc > 0 else -np.inf
+            return lzc
         if ls_sum is None:
             z0 = float((self._pi(root) * e0 * msgR0 * msgL0).sum())
             ls_sum = log_z - float(np.log(z0))
-        cv = np.stack([self.sp.bit(root, b) for b in self.const], axis=1)
-        base = np.exp(self.log_prior) * e0 * msgR0 * msgL0
+        base = self._pi_free(root) * e0 * msgR0 * msgL0      # with the lumped class sizes
         lzc = {}
         for vals in {tuple(int(x) for x in r) for r in cv}:
             m = np.all(cv == np.array(vals), axis=1)

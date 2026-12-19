@@ -279,6 +279,24 @@ def test_equals_snipar_end_to_end():
     assert d['n_chroms_failed'] == 0 and d['cells']['cells_nan'] == 0
 
 
+def test_extra_nodes_with_label_segment_ids():
+    # nodes= extra targets map back to graph nodes through the ids, also when the ids are the
+    # graph's labels (the latent ones are not '~n<node>' there)
+    s = sim('relatives')
+    seg = s.segments()
+    meth = 'transmission:switch_per_cm=0,error=0,nodes=all'
+    r0 = s.run(meth, ibd=seg, phased=s.phased, per_parent=True)
+    lab = np.array([str(r) if r >= 0 else 'latent%d' % v for v, r in enumerate(s.row)])
+    fam_l = FamilyGraph.from_pedigree(s.mother, s.father, s.row, s.sex, labels=lab)
+    r1 = impute(s.geno, fam_l, meth + ',segment_ids=labels', ibd=seg, phased=s.phased,
+                per_parent=True, chrom=s.chrom, cm=s.cm, pos=s.pos, neff=False)
+    assert r0.nodes is not None and r1.nodes is not None and r0.nodes.n > 0
+    assert np.array_equal(np.sort(r0.nodes.nodes), np.sort(r1.nodes.nodes))
+    o0, o1 = np.argsort(r0.nodes.nodes), np.argsort(r1.nodes.nodes)
+    assert np.allclose(r0.nodes.dosage[o0], r1.nodes.dosage[o1], equal_nan=True)
+    assert np.allclose(r0.par_sum, r1.par_sum, equal_nan=True)
+
+
 def test_determinism_blocks_threads():
     s = sim('relatives')
     seg = s.segments()

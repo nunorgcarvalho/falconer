@@ -478,9 +478,14 @@ class LumpedRunner(_Runner):
     # -- weights ------------------------------------------------------------------------------
 
     def _pi(self, P):
+        return self._pi_free(P) * self.spec.const_weight(P)
+
+    def _pi_free(self, P):
+        """Start weight of each class (its representative P) without the constant bits'
+        prior: 1/2 per tracked bit times the class size."""
         cids = self.C.of_reps(P)
         ls = np.array([self.C.log_size(c) for c in cids])
-        return np.exp(self.log_prior + ls) * self.spec.const_weight(P)
+        return np.exp(self.log_prior + ls)
 
     # -- operators ----------------------------------------------------------------------------
 
@@ -764,7 +769,7 @@ class LumpedRunner(_Runner):
                     for k in range(self.K)]
         root = live[k0]
         lzc = self._log_z_const(root, self._emit(k0, root), rc['msgL0'], rc['msgR0'],
-                                log_z, rc['ls_sum'])
+                                log_z, rc['ls_sum'], post0=post[k0])
         orient = self._orient_post(root, post[k0])
         diag = self._base_diag(j0, root.shape[0], rc['tried'], rc['total_states'])
         diag['lump'] = dict(mode=C.mode, classes=rc['n_classes'],

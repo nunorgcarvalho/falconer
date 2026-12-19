@@ -73,6 +73,37 @@ def test_fastgreml_pc_bases():
     assert Q.shape[1] == 2 and _resid(Q, x) < 1e-12
 
 
+def test_rdr_ols_pc_effects_columns():
+    """rdr._ols_pc_effects keeps the independent PC columns (a dependent one, and a small-scale
+    independent one, as the plain |diag R| test of the unpivoted QR did) and its effects are the
+    OLS ones on [1, X, kept PCs]."""
+    from falconer.rdr import _ols_pc_effects
+
+    class Dense:
+        K, names = 1, ['g']
+
+        def __init__(self, Kmat):
+            self.Kmat = Kmat
+
+        def symv(self, k, A):
+            return self.Kmat @ A
+
+    rng = np.random.default_rng(1)
+    n = 80
+    X = rng.standard_normal((n, 1))
+    C = rng.standard_normal((n, 4))
+    C[:, 2] = 2 * C[:, 0] - C[:, 1]          # dependent on the earlier PCs
+    C[:, 3] *= 1e-8                          # small scale, independent
+    y = rng.standard_normal(n)
+    var = np.array([0.4, 0.6])
+    beta, cov, kept = _ols_pc_effects(Dense(np.eye(n)), y, X, C, var, 1)
+    assert list(kept) == [0, 1, 3]
+    A = np.column_stack([np.ones(n), X, C[:, [0, 1, 3]]])
+    ref = np.linalg.lstsq(A, y, rcond=None)[0][2:]
+    np.testing.assert_allclose(beta, ref, rtol=1e-6, atol=1e-8 * 1e0)
+    assert cov.shape == (3, 3) and np.all(np.isfinite(cov))
+
+
 if __name__ == '__main__':
     for name, f in list(globals().items()):
         if name.startswith('test_'):

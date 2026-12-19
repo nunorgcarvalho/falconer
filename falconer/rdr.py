@@ -213,6 +213,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ._linalg import independent_columns
 from ._he_core import make_logger, prep_covariates
 from .results import Result
 
@@ -1259,11 +1260,7 @@ def _ols_pc_effects(G, y, X, C, var, n_threads, low_rank=None, names=None):
     the positions of the PC columns kept (the rest are linearly dependent)."""
     n = len(y)
     A = np.column_stack([np.ones(n)] + ([] if X is None else [X]) + [C])
-    Qa, Ra = np.linalg.qr(A)
-    # column j is kept iff its residual on the earlier columns is not negligible relative to
-    # its own norm (a small-scale but independent column is kept; cf. the batch-1
-    # `falconer._linalg.independent_columns` helper, to switch to once both merge)
-    keep = np.abs(np.diag(Ra)) > 1e-10 * np.linalg.norm(A, axis=0)
+    keep = independent_columns(A)        # a small-scale but independent column is kept
     pc_cols = np.arange(A.shape[1] - C.shape[1], A.shape[1])
     keep_pc = keep[pc_cols]
     A = A[:, keep]

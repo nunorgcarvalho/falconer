@@ -821,3 +821,20 @@ def test_smr_py_max_abs_id_matches_kernel_chain():
         z = np.full(n, 0.1)
         z[3], z[5], z[7] = 1.0, 1.0 - 0.9e-6, 1.0 - 1.8e-6
         assert smr._py_max_abs_id(z) == 7 == smr.max_abs_id(z)     # Python gave 5 for n > 64
+
+
+# --- #38 gwas.assoc sib_difference with per-trait samples: reported covariates ----------------
+def test_gwas_sib_per_trait_reports_kept_covariates():
+    from falconer import gwas as G
+    rng = np.random.default_rng(38)
+    nf, sz = 150, 2
+    n = nf * sz
+    fam = np.repeat(np.arange(nf), sz)
+    g = rng.binomial(2, 0.3, size=(n, 8)).astype(float)
+    famconst = rng.normal(size=nf)[fam]                  # constant within families: no information
+    varying = rng.normal(size=n)
+    X = np.column_stack([famconst, varying])
+    Y = rng.normal(size=(n, 2))
+    Y[rng.random(n) < 0.2, 1] = np.nan                   # second trait: its own sample
+    r = G.assoc(g, Y, X, design='sib_difference', family=fam, covariate_names=['fc', 'v'])
+    assert list(r.covariates) == ['v'], r.covariates      # 'fc' was reported although dropped

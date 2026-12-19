@@ -58,26 +58,17 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
 
-from ._kinship import degree_of_kinship
+from ._blup import (THETA_PERP_CLASSES, classify, decompose_theta_perp, GaussianPlanBuilder,
+                    _W_EPS, _N_REL_EPS)
 from ._neighborhood import cap_groups, neighbor_pairs, pedigree_score, set_pairs, two_set_pcov
-from ._plan import LinearPlan, assemble, node_entries
+from ._plan import LinearPlan
 
 __all__ = ['GaussianPlan', 'covariance_plan', 'THETA_PERP_CLASSES', 'MAX_COMPONENT',
            'MAX_RELATIVES', 'classify', 'targets_of', 'Targets']
 
-THETA_PERP_CLASSES = ('FS', 'par', 'offspring', 'avuncular', 'grandparent', 'half_sib',
-                      'first_cousin', 'deg_eq1', 'deg_eq2', 'deg_eq3', 'deg_eq4',
-                      'deg_leq1', 'deg_leq2', 'deg_leq3', 'deg_leq4')
 MAX_COMPONENT = 2000            # genotyped nodes above which a component is not solved jointly
 MAX_RELATIVES = 200             # default cap on a neighborhood's conditioning set (glaive)
 _NEIGHBORHOOD_DEGREE = 3        # neighborhoods of oversized components when degree is None
-_MAX_CLASS_DEGREE = 4
-_W_EPS = 1e-12                  # weights at or below this are dropped from W
-_N_REL_EPS = 1e-8               # glaive's threshold for counting a relative as used
-_CAT = {c: k for k, c in enumerate(THETA_PERP_CLASSES)}
-_TYPE_CAT = {'FS': 'FS', 'parent': 'par', 'offspring': 'offspring', 'avuncular': 'avuncular',
-             'grandparent': 'grandparent', 'half_sib': 'half_sib',
-             'first_cousin': 'first_cousin'}
 
 
 @dataclass
@@ -307,99 +298,10 @@ def _solve(K, S):
         return out
 
 
-# ---- classification and the decomposition ------------------------------------------------------
-
-def classify(fam, rep, slots, others, two_phi, assumed=None):
-    """(degree, type) of each node in `others` relative to the representative child `rep` of
-    a target with parent nodes `slots` ([mother, father], -1 phantom); `two_phi` (len(others),)
-    is 2 phi(o, rep).  type is one of 'FS', 'parent', 'offspring', 'avuncular',
-    'grandparent', 'half_sib', 'first_cousin', or None (degree only); degree is -1 when
-    unrelated.  `assumed` (N,) bool marks latent nodes of the degree convention (types through
-    them are not certain).  glaive's classify_relative, on a FamilyGraph."""
-    mo, fa = fam.mother, fam.father
-    asm = assumed if assumed is not None else np.zeros(fam.n_nodes, dtype=bool)
-    a, b = int(slots[0]), int(slots[1])
-    real = [s for s in (a, b) if s >= 0]
-    deg = np.where(two_phi > 1e-6, degree_of_kinship(0.5 * np.asarray(two_phi, float)), -1)
-    types = []
-    for k, o in enumerate(np.asarray(others, dtype=np.int64)):
-        om, of_ = int(mo[o]), int(fa[o])
-        opar = {x for x in (om, of_) if x >= 0}
-        t = None
-        if a >= 0 and b >= 0 and opar == {a, b}:
-            t = 'FS'
-        elif o in real:
-            t = 'parent'
-        elif rep in opar:
-            t = 'offspring'
-        else:
-            for p in real:
-                # o shares both parents with a parent of the couple (a full-sib link is
-                # certain whatever wiring later reached those parents), or is its parent
-                pp_ = {x for x in (int(mo[p]), int(fa[p])) if x >= 0}
-                if len(pp_) == 2 and opar == pp_ and o != p:
-                    t = 'avuncular'
-                    break
-                if o in pp_:
-                    t = 'grandparent'
-                    break
-            if t is None:
-                shared = set(real) & opar
-                if len(shared) == 1 and not asm[next(iter(shared))]:
-                    t = 'half_sib'
-            if t is None:
-                for s1 in real:
-                    g1 = (int(mo[s1]), int(fa[s1]))
-                    if g1[0] < 0 or g1[1] < 0:
-                        continue
-                    for s2 in opar:
-                        g2 = (int(mo[s2]), int(fa[s2]))
-                        if set(g1) == set(g2) and not (asm[g1[0]] or asm[g1[1]]):
-                            t = 'first_cousin'
-                            break
-                    if t is not None:
-                        break
-        if t in ('FS', 'parent', 'offspring'):
-            deg[k] = 1
-        types.append(t)
-    return deg, types
-
-
 def _decompose(fam, gk, K, S_t, rep, slots, var_t, tau2_self, assumed):
-    """theta_perp per class and the classes string of one target (see the module docstring)."""
-    R, o = gk.R, gk.obs_pos
-    obs = R[o]
-    i = int(np.flatnonzero(obs == rep)[0])
-    # only relatives of the representative can have a type or a degree
-    others = np.flatnonzero((obs != rep) & (K[:, i] > 1e-6))
-    two_phi = K[others, i]
-    deg, types = classify(fam, rep, slots, obs[others], two_phi, assumed)
-    members = {c: [] for c in THETA_PERP_CLASSES}
-    classes = {'self'}
-    for k, (d, ty) in enumerate(zip(deg, types)):
-        j = int(others[k])
-        if ty is not None:
-            classes.add(ty)
-            members[_TYPE_CAT[ty]].append(j)
-        if 1 <= d <= _MAX_CLASS_DEGREE:
-            members['deg_eq%d' % d].append(j)
-            for kk in range(d, _MAX_CLASS_DEGREE + 1):
-                members['deg_leq%d' % kk].append(j)
-            if ty is None:
-                classes.add('deg%d' % d)
-    out = np.zeros(len(THETA_PERP_CLASSES))
-    done = {}                       # classes often share a node set (FS = deg_eq1 = ...)
-    for c, js in members.items():
-        if not js:
-            continue
-        key = tuple(sorted(js))
-        if key not in done:
-            idx = np.array([i] + list(key))
-            s = S_t[idx]
-            sks = float(s @ np.linalg.solve(K[np.ix_(idx, idx)], s))
-            done[key] = min(max(1.0 - (var_t - sks) / tau2_self, 0.0), 1.0)
-        out[_CAT[c]] = done[key]
-    return out, ';'.join(sorted(classes))
+    """theta_perp per class and the classes string of one target (`_blup.decompose_theta_perp`)."""
+    return decompose_theta_perp(fam, gk.R[gk.obs_pos], K, K, S_t, rep, slots, var_t, tau2_self,
+                                assumed)
 
 
 # ---- the plan --------------------------------------------------------------------------------------
@@ -485,24 +387,11 @@ def covariance_plan(fam, probands, *, degree=3, max_component=MAX_COMPONENT, dec
     max_relatives  cap on the size of a neighborhood set (None: no cap)"""
     probands = np.asarray(probands, dtype=np.int64).reshape(-1)
     tg = targets_of(fam, probands)
-    t = tg.n
     groups = _groups(fam, tg, degree, int(max_component))
     uncapped = _uncapped_sets(groups)
     groups, n_capped = cap_groups(groups, tg.rep, pedigree_score(fam, tg), max_relatives)
     assumed = getattr(fam, 'assumed', None)
-
-    tau2 = np.empty(t)
-    var_t = np.empty(t)
-    tau2_self = np.empty(t)
-    group = np.empty(t, dtype=np.int64)
-    solver = np.empty(t, dtype=object)
-    by = np.full((t, len(THETA_PERP_CLASSES)), np.nan) if decompose else None
-    classes = np.empty(t, dtype=object) if decompose else None
-    ent_t, ent_n, ent_w = [], [], []
-    p_rows, p_cols, p_vals = [], [], []
-    n_rel = np.zeros(t)
-    eff_n = np.zeros(t)
-    nb_t, nb_nodes, nb_w = [], [], []
+    bld = GaussianPlanBuilder(fam, probands, tg, decompose, pcov)
 
     # moments of every group, then batched solves by (n_obs, n_targets)
     Rs = [_group_nodes(obs, ts, tg) for obs, ts, _ in groups]
@@ -524,86 +413,19 @@ def covariance_plan(fam, probands, *, degree=3, max_component=MAX_COMPONENT, dec
             Bs[g] = Bb[k]
 
     for g, ((obs, ts, how), (gk, K, S, M), B) in enumerate(zip(groups, mom, Bs)):
-        P = M - B @ S.T
-        P = 0.5 * (P + P.T)
-        obs_n = gk.R[gk.obs_pos]
-        rep_pos = np.searchsorted(obs_n, tg.rep[ts])
-        v = np.diag(M).copy()
-        s_rep = S[np.arange(ts.size), rep_pos]
-        k_rep = K[rep_pos, rep_pos]
-        tau2[ts] = np.diag(P)
-        var_t[ts] = v
-        tau2_self[ts] = v - s_rep ** 2 / k_rep
-        group[ts] = g
-        solver[ts] = how
-        for k, tt in enumerate(ts):
-            w = B[k]
-            keep = np.abs(w) > _W_EPS
-            ent_t.append(np.full(int(keep.sum()), tt))
-            ent_n.append(obs_n[keep])
-            ent_w.append(w[keep])
-            used = np.abs(w) > _N_REL_EPS
-            n_rel[tt] = used.sum()
-            eff_n[tt] = (w.sum() ** 2) / (np.sum(w ** 2) + 1e-30) if used.any() else 0.0
-            if decompose:
-                by[tt], classes[tt] = _decompose(fam, gk, K, S[k], int(tg.rep[tt]), tg.slots[tt],
-                                                 v[k], tau2_self[tt], assumed)
-        if pcov:
-            if how == 'component':
-                r, c = np.meshgrid(ts, ts, indexing='ij')
-                p_rows.append(r.ravel())
-                p_cols.append(c.ravel())
-                p_vals.append(P.ravel())
-            else:
-                p_rows.append(ts)
-                p_cols.append(ts)
-                p_vals.append(np.diag(P))
-                nb_t.append(int(ts[0]))
-                nb_nodes.append(obs_n)
-                nb_w.append(B[0])
+        bld.add_group(g, how, gk.R[gk.obs_pos], ts, K, S, M, B, assumed=assumed)
     n_pairs = 0
-    if pcov and len(nb_t) > 1:
-        r_, c_, v_ = _two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, structure=False,
+    if pcov and len(bld.nb_t) > 1:
+        r_, c_, v_ = _two_set(fam, tg, degree, bld.nb_t, bld.nb_nodes, bld.nb_w, structure=False,
                               uncapped=uncapped)
-        p_rows += [r_, c_]
-        p_cols += [c_, r_]
-        p_vals += [v_, v_]
+        bld.add_two_set(r_, c_, v_)
         n_pairs = r_.size
 
-    # W on genotype rows: an MZ node's weight is split among its rows
-    if ent_t:
-        et, en, ew = np.concatenate(ent_t), np.concatenate(ent_n), np.concatenate(ent_w)
-    else:
-        et, en, ew = (np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0))
-    idx, rows, w = node_entries(fam, en, ew)
-    rows_u, W = assemble(t, et[idx], rows, w)
-    with np.errstate(divide='ignore', invalid='ignore'):
-        theta = 1.0 - tau2 / var_t
-        theta_perp = 1.0 - tau2 / tau2_self
-    pc = None
-    if pcov:
-        pc = sp.csr_matrix((np.concatenate(p_vals) if p_vals else np.zeros(0),
-                            (np.concatenate(p_rows) if p_rows else np.zeros(0, np.int64),
-                             np.concatenate(p_cols) if p_cols else np.zeros(0, np.int64))),
-                           shape=(t, t))
-        pc.sort_indices()
-    # status: a genotyped parent enters exactly (the BLUP passes it through), else imputed
-    sl = tg.slots[tg.target]
-    status = np.where((sl >= 0) & fam.genotyped[np.maximum(sl, 0)], 0, 1).astype(np.int8)
-    rep_row = fam.row[tg.rep]
-    tid = np.where(tg.couple >= 0, np.char.add('c', rep_row.astype(str)),
-                   np.char.add('p', rep_row.astype(str)))
-    n_nb = int(np.sum(solver == 'neighborhood'))
+    n_nb = int(np.sum(bld.solver == 'neighborhood'))
     diag = {'n_groups': len(groups), 'max_group_obs': int(max((g[0].size for g in groups),
                                                                default=0)),
             'n_targets_neighborhood': n_nb,
             'n_targets_phantom_parent': int(np.sum(tg.slots < 0, axis=1).astype(bool).sum()),
             'degree': None if degree is None else int(degree)}
     diag.update(_solver_diagnostics(groups, max_relatives, n_capped, n_pairs))
-    return GaussianPlan(
-        key=key, rows=rows_u, W=W, probands=probands, target=tg.target, theta=theta,
-        theta_perp=theta_perp, tau2=tau2, status=status, var_target=var_t,
-        n_relatives=n_rel, eff_n_relatives=eff_n, target_ids=tid, weights='blup', pcov=pc,
-        diagnostics=diag, slots=tg.slots, rep=tg.rep, rep_row=rep_row, group=group,
-        solver=solver.astype(str), tau2_self=tau2_self, theta_perp_by=by,
-        classes=None if classes is None else classes.astype(str))
+    return bld.finish(GaussianPlan, key, diag)

@@ -188,3 +188,88 @@ def scale(g):
         sd = np.sqrt((x * x).sum(axis=0) / (g.shape[0] - 1))
         x /= sd
     return x
+
+
+class GenoSource(object):
+    """Shared genotype input wrapper for 2-bit packed (`Bed`, `(packed, n)` tuple) or dense
+    `(n, m)` dosage arrays across `grm`, `gwas`, `fgwas`, `he_stream`, `rdr_stream`, and
+    `fam_impute`."""
+
+    def __init__(self, geno, what='geno'):
+        self.packed, self.dense, self.bim, self.fam = None, None, None, None
+        if isinstance(geno, tuple):
+            if len(geno) != 2:
+                raise ValueError('%s: a tuple must be (packed, n)' % what)
+            self.packed = np.ascontiguousarray(geno[0], dtype=np.uint8)
+            self.n = int(geno[1])
+        elif hasattr(geno, 'packed') and hasattr(geno, 'n'):          # falconer.geno.Bed
+            self.packed = np.ascontiguousarray(geno.packed, dtype=np.uint8)
+            self.n = int(geno.n)
+            self.bim, self.fam = getattr(geno, 'bim', None), getattr(geno, 'fam', None)
+        else:
+            self.dense = np.asarray(geno)
+            if self.dense.ndim != 2 or self.dense.dtype.kind not in 'biuf':
+                raise ValueError('%s must be an (n, m) numeric dosage matrix, a falconer.geno.Bed, '
+                                 'or a (packed, n) tuple' % what)
+            self.n, self.m = self.dense.shape
+            self.bps = 0
+            return
+        if self.packed.ndim != 2 or self.packed.shape[1] != (self.n + 3) // 4:
+            raise ValueError('%s: packed genotypes must be (m, ceil(n/4)) = (m, %d), got %s'
+                             % (what, (self.n + 3) // 4, self.packed.shape))
+        self.m, self.bps = self.packed.shape
+
+    def raw(self, rows, lo, hi, out):
+        """(hi-lo, n) float64 raw dosages (NaN or negative = missing)."""
+        w = hi - lo
+        n = self.n if rows is None else len(rows)
+        X = out[:w * n].reshape(w, n)
+        if self.packed is not None:
+            g = _LUT[self.packed[lo:hi]].reshape(w, -1)[:, :self.n]
+            X[...] = g if rows is None else g[:, rows]
+        else:
+            g = self.dense[:, lo:hi] if rows is None else self.dense[rows, lo:hi]
+            X[...] = g.T
+        return X
+
+
+def geno_n_rows(geno):
+    """Number of individuals in a genotype input (`Bed`, `(packed, n)` tuple, or `(n, m)` array)."""
+    if isinstance(geno, tuple):
+        return int(geno[1])
+    if hasattr(geno, 'packed') and hasattr(geno, 'n'):
+        return int(geno.n)
+    return int(np.asarray(geno).shape[0])
+
+
+def geno_slicer(geno, what='geno'):
+    """Return `(n, m, slice_fn)` where `slice_fn(lo, hi)` yields a genotype block of SNPs
+    `lo:hi` in the input's native format (`(packed[lo:hi], n)` or `dense[:, lo:hi]`)."""
+    if isinstance(geno, tuple) and len(geno) == 2:
+        packed, n = np.asarray(geno[0]), int(geno[1])
+        return n, packed.shape[0], (lambda lo, hi: (packed[lo:hi], n))
+    if hasattr(geno, 'packed') and hasattr(geno, 'n'):
+        packed, n = geno.packed, int(geno.n)
+        return n, packed.shape[0], (lambda lo, hi: (packed[lo:hi], n))
+    G = np.asarray(geno)
+    if G.ndim != 2:
+        raise ValueError('%s must be a falconer.geno.Bed, an (n, m) matrix, or a (packed, n) tuple'
+                         % what)
+    return G.shape[0], G.shape[1], (lambda lo, hi: G[:, lo:hi])
+
+
+def resolve_individuals(individuals, n_all):
+    """Resolve an `individuals` mask/index argument against `n_all` rows; return `(rows, idx)`
+    where `rows` is `None` when all rows are selected in order."""
+    if individuals is None:
+        return None, np.arange(n_all, dtype=np.int64)
+    r = np.asarray(individuals)
+    if r.dtype == bool:
+        if r.shape != (n_all,):
+            raise ValueError('individuals: a mask must have one entry per row of geno (%d)' % n_all)
+        r = np.flatnonzero(r)
+    r = np.ascontiguousarray(r, dtype=np.int64).reshape(-1)
+    if len(r) and (r.min() < 0 or r.max() >= n_all):
+        raise ValueError('individuals: row indices out of bounds')
+    rows = None if np.array_equal(r, np.arange(n_all)) else r
+    return rows, r

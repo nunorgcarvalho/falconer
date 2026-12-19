@@ -180,9 +180,9 @@ from . import segments as G
 from . import slots as Sl
 from . import types as T
 
-__all__ = ['MultiwayParams', 'Multiway', 'BlockEvidence', 'SibshipLibrary', 'HapLibrary',
+__all__ = ['MultiwayParams', 'Multiway', 'BlockEvidence', 'SibshipLibrary',
            'Structure',
-           'sibship_psi', 'log_psi', 'side_loglik', 'estimate_switch_rate', 'rescore_block',
+           'sibship_psi', 'log_psi', 'estimate_switch_rate', 'rescore_block',
            'side_probabilities', 'layer3_block', 'infer_pedigrees', 'adaptive_search_delta',
            'parent_offspring_pairs',
            'resolve_switch_rate', 'sided_code', 'MIN_PO_PAIRS', 'DEFAULT_SEARCH_DELTA',
@@ -194,8 +194,8 @@ PSI_DF = 8                  # degrees of freedom of the Student-t of log psi
 MIN_PIECE_CM = 2.0          # shortest exclusive piece of a segment used as a phase observation
 MAX_FREE = 10               # free relatives summed over in the side term (the most observed)
 MAX_EXACT_FREE = 4          # components with <= this many free relatives use exact 2^k (PED-A4)
-TERMS = ('side', 'overlap', 'sibship', 'hap', 'hapseq')
-DEFAULT_TERMS = ('side', 'overlap', 'sibship', 'hapseq')     # module notes: not 'hap' with these
+TERMS = ('side', 'overlap', 'sibship', 'hapseq')
+DEFAULT_TERMS = TERMS
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'library_data')
 _UN, _CX = T.UNRELATED, T.COMPLEX
 
@@ -316,79 +316,6 @@ class SibshipLibrary:
         return float(lr - (special.logsumexp(mix) - math.log(len(mix))))
 
 
-class HapLibrary:
-    """The haplotype-score densities of the types (module notes), from `library_data/hapscore_t*.json`.
-
-    Per raw type (from the younger member's view as simulated: the first member x, the second y)
-    and per switch-error rate on the library's grid, a histogram of $1 - h$ for x and for y over
-    `edges`; log densities are interpolated linearly in the rate."""
-
-    def __init__(self, d):
-        self.d = d
-        self.min_cm = float(d['min_cm'])
-        self.edges = np.asarray(d['edges'], float)
-        self.rho = np.asarray(d['rho'], float)
-        w = np.diff(self.edges)
-        self.types = {}
-        for c, e in d['types'].items():
-            self.types[c] = tuple(np.log(np.maximum(np.asarray(e[m], float), 1e-12) / w)
-                                  for m in ('x', 'y'))        # (rates, bins)
-        self._all = set(self.types) | {_reverse(c) for c in self.types}
-        self.by_degree = {}
-        for c in sorted(self._all):
-            self.by_degree.setdefault(_raw_degree(c), []).append(c)
-
-    @classmethod
-    def load(cls, min_cm=None, path=None):
-        """The shipped library at threshold `min_cm` (the nearest one at or below it), or a
-        file."""
-        if path is None:
-            have = sorted(float(f[len('hapscore_t'):-5]) for f in os.listdir(DATA_DIR)
-                          if f.startswith('hapscore_t') and f.endswith('.json'))
-            if not have:
-                raise FileNotFoundError('no haplotype-score library in %s' % DATA_DIR)
-            t = 0.0 if min_cm is None else float(min_cm)
-            below = [h for h in have if h <= t + 1e-9]
-            t = below[-1] if below else have[0]
-            path = os.path.join(DATA_DIR, 'hapscore_t%g.json' % t)
-        with open(path) as f:
-            return cls(json.load(f))
-
-    def _dens(self, arr, u, rho):
-        b = min(max(int(np.searchsorted(self.edges, u, 'right')) - 1, 0), arr.shape[1] - 1)
-        r = float(np.clip(rho, self.rho[0], self.rho[-1]))
-        k = min(max(int(np.searchsorted(self.rho, r, 'right')) - 1, 0), self.rho.size - 2) \
-            if self.rho.size > 1 else 0
-        if self.rho.size == 1:
-            return float(arr[0, b])
-        w = (r - self.rho[k]) / (self.rho[k + 1] - self.rho[k])
-        return float((1 - w) * arr[k, b] + w * arr[k + 1, b])
-
-    def logpdf(self, code, h_a, h_b, rho=0.0):
-        """log density of the scores (h_a of the first person, h_b of the second, whose
-        relationship is `code` from the first's view) under the type, or None when the library
-        has neither the type nor its reverse."""
-        if code in self.types:
-            lx, ly = self.types[code]
-            ua, ub = 1.0 - h_a, 1.0 - h_b
-        elif _reverse(code) in self.types:
-            lx, ly = self.types[_reverse(code)]
-            ua, ub = 1.0 - h_b, 1.0 - h_a
-        else:
-            return None
-        return self._dens(lx, ua, rho) + self._dens(ly, ub, rho)
-
-    def term(self, code, h_a, h_b, rho=0.0):
-        """log f_R(h_a, h_b) minus the log of the equal mixture over the library's types of R's
-        degree (0 when the library lacks R)."""
-        lr = self.logpdf(code, h_a, h_b, rho)
-        if lr is None:
-            return 0.0
-        mix = [self.logpdf(c, h_a, h_b, rho) for c in self.by_degree.get(_raw_degree(code), [])]
-        mix = [x for x in mix if x is not None]
-        return float(lr - (special.logsumexp(mix) - math.log(len(mix))))
-
-
 _subtract = G.subtract
 
 
@@ -483,31 +410,6 @@ def _forward(start, end, O, same, seg_error, rate_gap, rate_in, boundary, tol):
 
 
 # ---- the side model ----------------------------------------------------------------------------
-
-def side_loglik(pos, obs, seg_error, switch_per_cm):
-    """log P(observations) on one chromosome under the side model (module notes): `pos` the
-    sorted positions (cM), `obs` the reported indices already XOR-ed with each relative's
-    side.  Forward algorithm over the two hidden states, uniform at the start."""
-    if len(pos) == 0:
-        return 0.0
-    e = float(seg_error)
-    le, l1 = math.log(e), math.log1p(-e)
-    # log alpha for z = 0, 1
-    a0 = math.log(0.5) + (l1 if obs[0] == 0 else le)
-    a1 = math.log(0.5) + (l1 if obs[0] == 1 else le)
-    for q in range(1, len(pos)):
-        d = pos[q] - pos[q - 1]
-        if switch_per_cm > 0:
-            st = 0.5 * (1.0 + math.exp(-2.0 * switch_per_cm * d))
-            ls, lf = math.log(st), math.log1p(-st) if st < 1 else -np.inf
-            b0 = np.logaddexp(a0 + ls, a1 + lf)
-            b1 = np.logaddexp(a1 + ls, a0 + lf)
-        else:
-            b0, b1 = a0, a1
-        o = obs[q]
-        a0 = b0 + (l1 if o == 0 else le)
-        a1 = b1 + (l1 if o == 1 else le)
-    return float(np.logaddexp(a0, a1))
 
 
 def estimate_switch_rate(index, pairs, min_cm=5.0, orient=False):
@@ -606,7 +508,7 @@ def resolve_switch_rate(mw, res, switch_per_cm='auto', *, min_pairs=MIN_PO_PAIRS
     params = mw.params
     if info['source'] in ('user', 'estimated'):
         params = replace(params, switch_per_cm=info['switch_per_cm'])
-    off = [t for t in ('hap', 'hapseq') if t in params.terms]
+    off = [t for t in ('hapseq',) if t in params.terms]
     if info['source'] == 'unavailable' and off:
         params = replace(params, terms=tuple(t for t in params.terms if t not in off))
         info['terms_off'] = off
@@ -636,7 +538,7 @@ class Structure:
     def __init__(self, P, rel=None):
         q = P.quotient()
         self.q = q
-        ty = Se._Typer(q)
+        ty = Sl.Typer(q)
         self._ty = ty
         node = q.node_of_row.tolist()
         n = len(node)
@@ -705,17 +607,13 @@ class Multiway:
     genome_cm   total map length (default the library's)
     """
 
-    def __init__(self, index, iids, params=None, *, library=None, min_cm=None, genome_cm=None,
-                 hap_library=None):
+    def __init__(self, index, iids, params=None, *, library=None, min_cm=None, genome_cm=None):
         self.index = index
         self.iids = np.asarray(iids).astype(str)
         self.params = params or MultiwayParams()
         if 'sibship' in self.params.terms and library is None:
             library = SibshipLibrary.load(min_cm)
         self.library = library
-        if 'hap' in self.params.terms and hap_library is None and index.phased:
-            hap_library = HapLibrary.load(min_cm)
-        self.hap_library = hap_library
         self.genome_cm = float(genome_cm) if genome_cm else (
             library.genome_cm if library is not None else None)
 
@@ -752,8 +650,6 @@ class BlockEvidence:
         self._sib = {}          # (sibship, x, code) -> term
         self._psi = {}          # (sibship, x) -> (psi, k)
         self._cov = {}
-        self._hs = {}           # (a, b) -> haplotype scores of the pair
-        self._hap = {}          # (a, b, code) -> haplotype-score term
         self._seq = {}          # (a, b, sided?) -> log P(b's phase observations at a)
         self._seqt = {}         # (a, b, code) -> hapseq term
         self._ovp = {}          # a -> pairs of relatives whose sharing with a overlaps
@@ -874,26 +770,6 @@ class BlockEvidence:
             for (a, b), s in st.side.items():
                 if s >= 0:
                     cand.setdefault(a, set()).add(b)
-        self._set_candidates(cand)
-
-    def prepare_search(self, P0, pair_codes):
-        """Fix the candidate relatives before a search (`search.search_block` with
-        evidence), from the search space rather than from hypotheses: a relative is a
-        candidate of focal person a when it is sided from a in the skeleton `P0`, or when
-        their pair is an uncertain pair with a candidate type that is sided from a's view.
-        `pair_codes` {(a, b): candidate type codes from a's view} lists the uncertain pairs.
-        A relative that only implication (another pair's decision) makes sided is not a
-        candidate: its sharing with a is not a phase observation of any hypothesis."""
-        cand = {}
-        for (a, b), s in Structure(P0).side.items():
-            if s >= 0:
-                cand.setdefault(a, set()).add(b)
-        for (a, b), codes in pair_codes.items():
-            for c in codes:
-                if sided_code(c):
-                    cand.setdefault(a, set()).add(b)
-                if sided_code(_reverse(c)):
-                    cand.setdefault(b, set()).add(a)
         self._set_candidates(cand)
 
     def _set_candidates(self, cand):
@@ -1369,50 +1245,6 @@ class BlockEvidence:
             self._sib[key] = v
         return v
 
-    def sibship_max(self, gi, x):
-        """The most the sibship term of (gi, x) can be under any type (0 when no type
-        scores): a bound for the search."""
-        lib = self.mw.library
-        if lib is None:
-            return 0.0
-        psi, k = self._psi_of(gi, x)
-        if not np.isfinite(psi):
-            return 0.0
-        v = [lib.term(c, k, psi, self.p.psi_sd_floor) for c in lib.types
-             if _raw_degree(c) in self.p.sib_degrees]
-        return max([0.0] + v)
-
-    def hap_scores(self, a, b):
-        """`segments.HapScores` of block people a and b (a's view), cached."""
-        k = (a, b)
-        v = self._hs.get(k)
-        if v is None:
-            v = G.hap_scores(self.mw.index.pair(self.ids[a], self.ids[b]))
-            self._hs[k] = v
-        return v
-
-    def hap_term(self, st):
-        """Sum over pairs sharing segments that the hypothesis calls a type of degree in
-        `hap_degrees` of the haplotype-score term (module notes)."""
-        if self.mw.hap_library is None or not self.mw.phased:
-            return 0.0
-        return sum(self.hap_pair(a, b, code) for (a, b), code in st.rel.items() if a < b)
-
-    def hap_pair(self, a, b, code):
-        """The haplotype-score term of block people a < b under raw type `code` (a's view)."""
-        lib = self.mw.hap_library
-        if lib is None or not self.mw.phased or code in (_UN, _CX) or \
-                _raw_degree(code) not in self.p.hap_degrees:
-            return 0.0
-        key = (a, b, code)
-        v = self._hap.get(key)
-        if v is None:
-            hs = self.hap_scores(a, b)
-            v = 0.0 if not np.isfinite(hs.h_x) or not np.isfinite(hs.h_y) else lib.term(
-                code, hs.h_x, hs.h_y, self.p.switch_per_cm)
-            self._hap[key] = v
-        return v
-
     def seq_loglik(self, a, b, view):
         """log P(the phase observations of relative b at a, `observations`) under the model of
         one relative seen from a (module notes): `view` 'sided' (the index stays, but for
@@ -1474,8 +1306,6 @@ class BlockEvidence:
             out['overlap'] = self.overlap_term(st)
         if 'sibship' in self.p.terms:
             out['sibship'] = self.sibship_term(st)
-        if 'hap' in self.p.terms:
-            out['hap'] = self.hap_term(st)
         if 'hapseq' in self.p.terms:
             out['hapseq'] = self.hapseq_term(st)
         return out, st
@@ -1572,7 +1402,6 @@ def adaptive_search_delta(ev, delta=Se.DEFAULT_DELTA, *, weights=None):
     w_ovl = _w('overlap')
     w_sib = _w('sibship') if ev.mw.library is not None else 0.0
     w_hapseq = _w('hapseq') if ev.mw.phased else 0.0
-    w_hap = _w('hap') if (ev.mw.phased and ev.mw.hap_library is not None) else 0.0
 
     bound_mw = 0.0
     n = ev.n
@@ -1613,23 +1442,16 @@ def adaptive_search_delta(ev, delta=Se.DEFAULT_DELTA, *, weights=None):
                 vals = [lib.term(c, k, psi, ev.p.psi_sd_floor) for c in sib_codes]
                 if vals:
                     bound_mw += w_sib * (max(0.0, max(vals)) - min(0.0, min(vals)))
-    # 4. Single-relative phase terms (hapseq / hap)
-    if (w_hapseq > 0.0 or w_hap > 0.0) and n >= 2:
+    # 4. Single-relative phase term (hapseq)
+    if w_hapseq > 0.0 and n >= 2:
         for a in range(n):
             for b in range(a + 1, n):
                 if not ev.long_pair(a, b):
                     continue
-                if w_hapseq > 0.0:
-                    vals = [ev.hapseq_pair(a, b, c)
-                            for d in ev.p.hap_degrees for c in _seq_types(d)]
-                    if vals:
-                        bound_mw += w_hapseq * (max(0.0, max(vals)) - min(0.0, min(vals)))
-                if w_hap > 0.0:
-                    vals = [ev.hap_pair(a, b, c)
-                            for d in ev.p.hap_degrees
-                            for c in ev.mw.hap_library.by_degree.get(d, ())]
-                    if vals:
-                        bound_mw += w_hap * (max(0.0, max(vals)) - min(0.0, min(vals)))
+                vals = [ev.hapseq_pair(a, b, c)
+                        for d in ev.p.hap_degrees for c in _seq_types(d)]
+                if vals:
+                    bound_mw += w_hapseq * (max(0.0, max(vals)) - min(0.0, min(vals)))
     if bound_mw <= 0.0:
         return delta, 0.0
     eff = delta + min(DEFAULT_SEARCH_DELTA, max(2.0, bound_mw))
@@ -1674,18 +1496,8 @@ def layer3_block(L2, res, b, rows, mw, *, mode='rescore', delta=Se.DEFAULT_DELTA
             br.stats['bound_mw'] = bound_mw
         return br
 
-    if mode == 'search' and ev is not None:
-        br = Se.search_block(L2, res, b, rows=rows,
-                             delta=delta if mates is None else eff_sd, evidence=ev,
-                             weights=weights, search_delta=eff_sd, **search_kw)
-        br.stats['multiway_seconds'] = br.stats['evidence_seconds']
-        if mates is None:
-            return _tag(br)
-        sec = br.stats['multiway_seconds']
-        out = rescore_block(L2, res, br, None, rows=rows, delta=delta, weights=weights,
-                            mates=mates, **rkw)
-        out.stats['multiway_seconds'] += sec
-        return _tag(out)
+    if mode != 'rescore':
+        raise ValueError("only mode='rescore' is supported (got %r)" % (mode,))
     br = Se.search_block(L2, res, b, rows=rows, delta=eff_sd, **search_kw)
     out = rescore_block(L2, res, br, ev, rows=rows, delta=delta, weights=weights,
                         mates=mates, model=getattr(br, '_model', None), **rkw)
@@ -1734,8 +1546,8 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
 
     The pair marginals to report are the blended ones (`search.Layer3.blended_post`,
     `outputs.assemble`)."""
-    if mode not in ('search', 'rescore'):
-        raise ValueError("mode must be 'search' or 'rescore'")
+    if mode != 'rescore':
+        raise ValueError("only mode='rescore' is supported (got %r)" % (mode,))
     if driver not in ('dense', 'plain'):
         raise ValueError("driver must be 'dense' or 'plain'")
     if driver == 'dense' and max_people is not None:

@@ -331,33 +331,8 @@ class Background:
         """log of P(n | n >= 1) Gamma(L - n t; shape_mult n, scale) in ibd1 units, with the
         count or the length marginalized where absent; the count is Poisson, or negative
         binomial with variance lam (1 + phi) for phi > 0."""
-        g = self.genome_cm
-        lam = max(lam, 1e-9)
-        out = np.zeros(nn.size)
-        both = has_n & has_l
-        if both.any():
-            k = np.maximum(np.rint(nn[both]), 1.0)
-            ex = g * ibd1[both] - k * self.min_cm
-            lp = _zt_count_logpmf(k, lam, phi)
-            lg = np.where(ex > 0, stats.gamma.logpdf(np.maximum(ex, 1e-9), shape_mult * k,
-                                                     scale=scale) + math.log(g), -50.0)
-            out[both] = lp + lg
-        only_l = has_l & ~has_n
-        if only_l.any():
-            ks = np.arange(1, 40, dtype=float)
-            lp = _zt_count_logpmf(ks, lam, phi)
-            ex = g * ibd1[only_l][:, None] - ks[None, :] * self.min_cm
-            lg = np.where(ex > 0, stats.gamma.logpdf(np.maximum(ex, 1e-9),
-                                                     shape_mult * ks[None, :],
-                                                     scale=scale) + math.log(g), -np.inf)
-            out[only_l] = special.logsumexp(lp[None, :] + lg, axis=1)
-        only_n = has_n & ~has_l
-        if only_n.any():
-            k = np.maximum(np.rint(nn[only_n]), 1.0)
-            out[only_n] = _zt_count_logpmf(k, lam, phi)
-        if self.cut > 0:
-            out -= self._log_pass(lam, shape_mult, scale, phi)
-        return out
+        m = Lb.CountGammaModel(lam, shape_mult, scale, self.min_cm, self.genome_cm, phi)
+        return m.joint_logpdf_zt(nn, ibd1, has_n, has_l, cut=self.cut)
 
     def _degree_log_pass(self, comps, phis):
         """(k,) log P(IBD1 >= `cut` | listed) of theory components ((degree, members), ...)."""
@@ -370,14 +345,8 @@ class Background:
 
     def _log_pass(self, lam, shape_mult, scale, phi=0.0):
         """log P(IBD1 >= `cut` | n >= 1) of one count component (the truncation of `cut`)."""
-        g = self.genome_cm
-        lam = max(lam, 1e-9)
-        hi = int(lam + 12 * math.sqrt(lam * (1 + phi)) + 40)
-        k = np.arange(1, hi + 1, dtype=float)
-        lp = _zt_count_logpmf(k, lam, phi)
-        ls = stats.gamma.logsf(np.maximum(g * self.cut - k * self.min_cm, 0.0),
-                               shape_mult * k, scale=scale)
-        return max(float(special.logsumexp(lp + ls)), -700.0)
+        return Lb.CountGammaModel(lam, shape_mult, scale, self.min_cm,
+                                  self.genome_cm, phi).log_pass(self.cut)
 
     def _components(self, stats_):
         """(C, n) log densities of the count model's components (distant degrees, then the
@@ -493,18 +462,7 @@ class Background:
         ok = np.isfinite(ibd1) & (w > 0)
         if w[ok].sum() < 5:
             return self
-        x2 = np.asarray(stats_.get('ibd2', np.full(ibd1.size, np.nan)), float)
-        o2 = ok & np.isfinite(x2)
-        ibd2_sd = self.ibd2_sd
-        if w[o2].sum() >= 5:
-            # scale of the half-normal part: weighted by its responsibility against the
-            # background part of the density, floored as the library's (`learn.LEARNABLE`)
-            x = np.maximum(x2[o2], 0.0)
-            hn = Lb.zero_logpdf(x, self.ibd2_sd)
-            tot = Lb.zero_logpdf(x, self.ibd2_sd, Lb.ZERO_EPS, Lb.ZERO_BG_CM / self.genome_cm)
-            rw = w[o2] * np.exp(math.log1p(-Lb.ZERO_EPS) + hn - tot)
-            if rw.sum() >= 5:
-                ibd2_sd = max(math.sqrt(np.average(x ** 2, weights=rw)), IBD2_SD_FLOOR)
+        ibd2_sd = self._ibd2_sd_fit(stats_, w)
         if self.kind == 'gamma':
             m = np.average(ibd1[ok], weights=w[ok])
             v = np.average((ibd1[ok] - m) ** 2, weights=w[ok])
@@ -719,17 +677,8 @@ class Background:
 
 
 def _zt_count_logpmf(k, lam, phi=0.0):
-    """$\\log P(n = k \\mid n \\ge 1)$ for a Poisson count with mean lam (phi = 0) or a
-    negative binomial with mean lam and variance $\\lambda (1 + \\phi)$ (size
-    $r = \\lambda / \\phi$)."""
-    k = np.asarray(k, float)
-    if phi < 1e-6:
-        return k * math.log(lam) - lam - special.gammaln(k + 1) - math.log(-math.expm1(-lam))
-    r = lam / phi
-    lq = -math.log1p(phi)                       # log of r / (r + lam)
-    l1q = math.log(phi) - math.log1p(phi)       # log of lam / (r + lam)
-    return (special.gammaln(k + r) - special.gammaln(r) - special.gammaln(k + 1) + r * lq
-            + k * l1q - math.log(-math.expm1(r * lq)))
+    """$\\log P(n = k \\mid n \\ge 1)$ via `library.CountGammaModel`."""
+    return Lb.CountGammaModel(lam, 1.0, 1.0, phi=phi).zt_count_logpmf(k)
 
 
 def distant_count_shape(lib, d_max, min_cm):

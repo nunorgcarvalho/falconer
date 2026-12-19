@@ -696,24 +696,17 @@ def mate_tables(result, L2, me, *, params=None):
     extra = sorted({x for e in edges for x in e[:2]} - set(pos))
     allp = people + extra
     idx = {x: k for k, x in enumerate(allp)}
-    parent = list(range(len(allp)))
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
+    from .skeleton import DSU
+    dsu = DSU(len(allp))
     first = {}
     for r, cl in enumerate(np.asarray(comp).tolist()):
         if cl in first:
-            parent[find(r)] = find(first[cl])
+            dsu.union(r, first[cl])
         else:
             first[cl] = r
     for a, c, _, _ in edges:
-        ra, rc = find(idx[a]), find(idx[c])
-        if ra != rc:
-            parent[ra] = rc
-    root = np.array([find(k) for k in range(len(allp))], dtype=_I64)
+        dsu.union(idx[a], idx[c])
+    root = np.array([dsu.find(k) for k in range(len(allp))], dtype=_I64)
     _, lab = np.unique(root, return_inverse=True)
     size = np.bincount(lab)
     ne = np.zeros(size.size, dtype=_I64)

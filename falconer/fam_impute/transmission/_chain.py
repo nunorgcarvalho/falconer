@@ -132,11 +132,9 @@ probability at the state it leads to.
 from dataclasses import dataclass, field
 
 import numpy as np
-import scipy.linalg
 import scipy.sparse as sps
-from scipy.sparse.linalg import expm_multiply
 
-from ._compile import KIND_MEIOSIS, KIND_LINK
+from ._compile import KIND_MEIOSIS
 from ._states import LimitExceeded
 from ._track import WINDOW, RESTART, MASKED
 from . import _kernel
@@ -266,22 +264,6 @@ class ChainSpec:
     evidence: list = field(default_factory=list)
     n_fixed: int = 0
     const_prior: dict = field(default_factory=dict)
-    links: list = field(default_factory=list)
-
-    @property
-    def n_link_bits(self):
-        return int(sum(len(g['bits']) for g in self.links))
-
-    def link_weight(self, P):
-        """(k,) stationary weight of the link values of states P (1 without links)."""
-        out = np.ones(P.shape[0])
-        for g in self.links:
-            bits = np.stack([self.sp.bit(P, b) for b in g['bits']], axis=1).astype(bool)
-            w = np.full(P.shape[0], g['pi_off'])
-            for q in range(bits.shape[1]):
-                w = np.where(bits[:, q], g['pi'][q], w)
-            out *= w
-        return out
 
     @property
     def const_bits(self):
@@ -310,8 +292,6 @@ class ChainSpec:
             if e.kind == KIND_MEIOSIS:
                 base[k] = int(e.sex0) if e.sex0 >= 0 else 0
                 orient[k] = int(e.orient)
-            elif e.kind == KIND_LINK:
-                continue                         # below, after the label maps
             else:
                 v = int(e.person)
                 if v not in lmap:
@@ -324,52 +304,6 @@ class ChainSpec:
                     lmap[v] = len(maps)
                     maps.append(pm)
                 base[k] = lmap[v]
-        # link events (TM-2c): (enter, leave) maps at an even index, the direction bit
-        lgroups = []
-        if cp.links:
-            from ._links import group_law, leave_map, scaled
-            if len(maps) % 2:
-                maps.append(PiecewiseMap([0, L], [0, 0]))
-            pair_maps = {}
-            for g, G in enumerate(cp.links):
-                law = G['meta']
-                if law is None:
-                    raise ValueError('link %d has no law (LinkInput.meta)' % g)
-                pi_off, pi = group_law(law, G['doubles'])
-                lgroups.append(dict(bits=list(G['bits']), pi_off=float(pi_off), pi=pi))
-                npair = len(G['pairs'])
-            for k, e in enumerate(ev):
-                if e.kind != KIND_LINK:
-                    continue
-                G, gl = cp.links[e.link], lgroups[e.link]
-                law = G['meta']
-                npair = len(G['pairs'])
-                q = e.side                       # the value whose bit is the direction bit
-                if q < 0:                        # single k1 <-> single k2 (k1's bit)
-                    k1, k2 = G['switches'][-1 - q]
-                    key = (e.link, 'switch', k1, k2)
-                    if key not in pair_maps:
-                        pair_maps[key] = len(maps)
-                        maps += [leave_map(sexmaps, chrom, law.switch.get((k2, k1), (0.0, 0.0))),
-                                 leave_map(sexmaps, chrom, law.switch.get((k1, k2), (0.0, 0.0)))]
-                    base[k] = pair_maps[key]
-                    orient[k] = int(e.dirbit)
-                    continue
-                if q < npair:                    # off <-> single q
-                    ratio = gl['pi'][q] / gl['pi_off']
-                    lm_c = law.pairs[e.value]
-                else:                            # single (the other pair) <-> double
-                    k1, k2 = G['doubles'][q - npair]
-                    other = k1 if e.value == k2 else k2
-                    ratio = gl['pi'][q] / gl['pi'][other]
-                    lm_c = law.total(e.value)
-                key = (e.link, e.value, q, round(float(ratio), 15))
-                if key not in pair_maps:
-                    lm = leave_map(sexmaps, chrom, lm_c)
-                    pair_maps[key] = len(maps)
-                    maps += [scaled(lm, ratio), lm]
-                base[k] = pair_maps[key]
-                orient[k] = int(e.dirbit)
         evid = []
         if labels is not None and ids is not None:
             for v, b in cp.label_bit.items():
@@ -387,7 +321,7 @@ class ChainSpec:
         cpri = {}
         for k, v in (const_prior or {}).items():
             cpri[tuple(int(x) for x in k) if isinstance(k, tuple) else int(k)] = float(v)
-        return cls(sp, maps, base, orient, evid, len(sp.fixed), cpri, lgroups)
+        return cls(sp, maps, base, orient, evid, len(sp.fixed), cpri)
 
     def const_weight(self, P):
         """(k,) prior of the constant bits' values of states P."""
@@ -529,42 +463,8 @@ class _Coo(_Op):
         self.nd = int(kept.size)
 
 
-class _Dense(_Op):
-    def __init__(self, E, src_idx):
-        self.E = E[src_idx]                           # rows: src, columns: the closure set
-
-    def fwd(self, v):
-        return v @ self.E
-
-    def back(self, v):
-        return self.E @ v
-
-    def restrict(self, kept):
-        self.E = np.ascontiguousarray(self.E[:, kept])
-
-
-class _Sparse(_Op):
-    def __init__(self, A, src_idx, n):
-        self.A, self.src_idx, self.n = A, src_idx, n
-        self.AT = A.T.tocsr()
-        self.kept = np.arange(n)
-
-    def fwd(self, v):
-        x = np.zeros(self.n)
-        x[self.src_idx] = v
-        return expm_multiply(self.AT, x)[self.kept]
-
-    def back(self, v):
-        x = np.zeros(self.n)
-        x[self.kept] = v
-        return expm_multiply(self.A, x)[self.src_idx]
-
-    def restrict(self, kept):
-        self.kept = self.kept[kept]
-
-
 class _Unif(_Op):
-    """exp(A) of the hidden moves without links (K10, `_kernel.Generator`): applied to vectors
+    """exp(A) of the hidden moves (K10, `_kernel.Generator`): applied to vectors
     by uniformization, never formed; fwd and back are the same product, A being symmetric."""
 
     def __init__(self, gen, src_idx):
@@ -584,49 +484,30 @@ class _Unif(_Op):
 class _Window(_Op):
     """A merged window: the product over the active events e of F_e = (1 - p_e) I + p_e X_e
     (X_e flips event e's bits; Haldane p_e from the window's length on e's map), keeping at most
-    kmax events in all when kmax >= 0.  The F_e commute and are symmetric (an event never flips
-    an orientation bit, so p_e(s) = p_e(s ^ mask_e)), so fwd and back are the same expansion run
-    from either end.  Vectors are pushed through the events one at a time over (state, count)
-    entries, so no (source, state) table is formed; the entries are capped at `cap`."""
+    kmax events in all when kmax >= 0."""
 
     def __init__(self, runner, src, lens, act, kmax, dst, cap, reverse=False):
         self.r, self.src, self.lens, self.act = runner, src, lens, act
         self.kmax, self.dst, self.cap = kmax, dst, cap
-        # going leftward the operator is the time reversal of the left-to-right product: the
-        # same events in reverse order (the same as forward unless link events, whose flip
-        # probabilities depend on the state, make the factors not commute)
         self.reverse = bool(reverse)
 
     def _p(self, S, e):
-        """Probability of event e's flip over the window from states S: a two-state chain
-        with the rate from S and the rate back (equal except for link events)."""
-        mi = self.r._mapidx(S)[:, e]
-        l1 = self.lens[mi]
-        if not self.r.link_ev[e]:
-            return 0.5 * (1.0 - np.exp(-2.0 * l1))
-        l2 = self.lens[mi ^ 1]
-        tot = l1 + l2
-        with np.errstate(invalid='ignore', divide='ignore'):
-            return np.where(tot > 0, l1 / np.where(tot > 0, tot, 1) * (1.0 - np.exp(-tot)), 0.0)
+        """Haldane flip probability of event e over the window from states S."""
+        l1 = self.lens[self.r._mapidx(S)[:, e]]
+        return 0.5 * (1.0 - np.exp(-2.0 * l1))
 
     def push(self, S, w, transpose=False):
-        """(states, weights) after the events, from (states, weights) before them;
-        transpose=True applies the transposed operator (the backward pass: events in the
-        opposite order, each flip weighted by its probability at the state it leads to)."""
+        """(states, weights) after the events, from (states, weights) before them."""
         sp, kmax = self.r.sp, self.kmax
         c = np.zeros(S.shape[0], np.int64)
         order = self.act[::-1] if (transpose != self.reverse) else self.act
         for e in order:
             p = self._p(S, e)
-            pf = self._p(S ^ sp.event_masks[e], e) if (transpose and self.r.link_ev[e]) else p
-            go = pf > 0
+            go = p > 0
             if kmax >= 0:
                 go &= c < kmax
             Sn = S[go] ^ sp.event_masks[e]
-            wn, cn = w[go] * pf[go], c[go] + 1
-            if self.r.link_ev[e]:
-                ok = sp.valid(Sn)                # a link value never jumps to another
-                Sn, wn, cn = Sn[ok], wn[ok], cn[ok]
+            wn, cn = w[go] * p[go], c[go] + 1
             S = np.concatenate([S, Sn])
             w = np.concatenate([w * (1.0 - p), wn])
             c = np.concatenate([c, cn])
@@ -690,11 +571,7 @@ class _Runner:
         self.free = np.array([sp.event_free[k] and sp.cp.events[k].mask != 0
                               for k in range(E)], bool) if E else np.zeros(0, bool)
         self.const = spec.const_bits
-        self.log_prior = -np.log(2.0) * (sp.B - spec.n_fixed - len(self.const)
-                                         - spec.n_link_bits)
-        self.link_ev = np.array([e.kind == KIND_LINK for e in sp.cp.events], bool) if E else \
-            np.zeros(0, bool)
-        self.has_links = bool(spec.links)
+        self.log_prior = -np.log(2.0) * (sp.B - spec.n_fixed - len(self.const))
         self.restart_pos = []
         self.mask_restarts = 0
         self.mask_restart_pos = []
@@ -757,9 +634,8 @@ class _Runner:
         return out
 
     def _pi(self, P):
-        """Start weights: 1/2 per tracked bit, the prior of each constant bit, the
-        stationary law of each link group."""
-        return np.exp(self.log_prior) * self.spec.const_weight(P) * self.spec.link_weight(P)
+        """Start weights: 1/2 per tracked bit times the prior of each constant bit."""
+        return np.exp(self.log_prior) * self.spec.const_weight(P)
 
     def _budget(self):
         return self.o.max_steps - self.steps
@@ -805,151 +681,53 @@ class _Runner:
 
     def _hidden(self, k, src, alpha, codes=None):
         """Hidden moves from site k to k+1 (same interval), inside the compatible set of
-        `codes` (default: the interval's)."""
+        `codes` (default: the interval's), via C kernel K11 + K10."""
         sp = self.sp
         lens = self.cum[:, k + 1] - self.cum[:, k]
         act = self._active(lens)
         j = int(self.itv[k])
-        if act.size == 0:
+        if act.size == 0 or src.shape[0] == 0:
             return _Mat(sps.identity(src.shape[0], format='csr')), src, alpha.copy()
         cj = self.track.codes[j] if codes is None else codes
         h = sp._kernel()
-        # Hoisted interval closure reuse (exact): when stepping across knots within the same
-        # interval with the same active events and every connected component hit by src, the
-        # closure S and CSR topology are identical to the previous knot's.
-        hc = getattr(self, '_hid_cache', None) if (codes is None and not self.has_links) else None
+        # Hoisted interval closure reuse (exact): same interval, same active events, every
+        # connected component hit by src -> reuse closure S and CSR topology.
+        hc = getattr(self, '_hid_cache', None) if codes is None else None
         if (hc is not None and hc['j'] == j and hc['sidx'] is not None
-                and np.array_equal(hc['act'], act) and src.shape[0]):
+                and np.array_equal(hc['act'], act)):
             sidx = hc['sidx']
             if hc['n_comp'] <= 1 or np.unique(hc['comp'][sidx]).size == hc['n_comp']:
                 S, n = hc['S'], hc['n']
-                mi = hc['mi']
-                ell = lens[mi]
+                ell = lens[hc['mi']]
                 r0, c0, q0 = hc['r0'], hc['c0'], hc['q0']
                 w0 = ell[r0, q0]
                 L = ell.sum(axis=1)
                 if not (np.isfinite(w0).all() and np.isfinite(L).all()):
                     raise ChainError('non-finite map length between %.6g and %.6g cM'
                                      % (self.pos[k], self.pos[k + 1]))
-                if h is not None:
-                    op = _Unif(_kernel.Generator(h.lib, n, r0, c0, w0, L,
-                                                 uexp_tail=getattr(self.o, 'uexp_tail', 1e-18)),
-                               np.ascontiguousarray(sidx, np.int64))
-                    return op, S, np.maximum(op.fwd(alpha), 0.0)
-                idx = np.arange(n)
-                rows = np.concatenate([r0, idx])
-                cols = np.concatenate([c0, idx])
-                vals = np.concatenate([w0, -L])
-                A = sps.csr_matrix((vals, (rows, cols)), shape=(n, n))
-                if n <= self.o.dense_max:
-                    Ad = A.toarray()
-                    w, V = np.linalg.eigh(Ad)
-                    Ex = (V * np.exp(w)) @ V.T
-                    np.maximum(Ex, 0.0, out=Ex)
-                    op = _Dense(Ex, sidx)
-                else:
-                    op = _Sparse(A, sidx, n)
+                op = _Unif(_kernel.Generator(h.lib, n, r0, c0, w0, L,
+                                             uexp_tail=getattr(self.o, 'uexp_tail', 1e-18)),
+                           np.ascontiguousarray(sidx, np.int64))
                 return op, S, np.maximum(op.fwd(alpha), 0.0)
-        if h is not None and not self.has_links and src.shape[0]:
-            # K11 (`_kernel.hidden`): closure, generator and source indices in one call; K10
-            # for the exponential (module notes)
-            st, status, size, S, g, sidx, bad = _kernel.hidden(
-                h, src, cj, act, self.spec.ev_base, self.spec.ev_orient, lens,
-                self._budget(), self.o.closure_cap, uexp_tail=getattr(self.o, 'uexp_tail', 1e-18))
-            if status == 1:
-                raise LimitExceeded('steps', 'closure')
-            if status == 2:
-                raise LimitExceeded('live', 'closure of %d states' % size)
-            self._count(st)
-            if bad:
-                raise ChainError('non-finite map length between %.6g and %.6g cM'
-                                 % (self.pos[k], self.pos[k + 1]))
-            if codes is None and getattr(self, '_hoist_enabled', False):
-                r0, c0, q0 = _kernel.flip_entries(h, S, act)
-                mi = _kernel.mapidx(h, S, act, self.spec.ev_base, self.spec.ev_orient)
-                comp, n_comp = self._components(S.shape[0], r0, c0)
-                self._hid_cache = dict(j=j, act=act.copy(), S=S, n=S.shape[0], comp=comp,
-                                       n_comp=n_comp, r0=r0, c0=c0, q0=q0, mi=mi,
-                                       sidx=np.arange(S.shape[0], dtype=np.int64))
-            op = _Unif(g, sidx)
-            return op, S, np.maximum(op.fwd(alpha), 0.0)
-        S, st = sp.closure(src, cj, act, budget=self._budget(), cap=self.o.closure_cap)
+        st, status, size, S, g, sidx, bad = _kernel.hidden(
+            h, src, cj, act, self.spec.ev_base, self.spec.ev_orient, lens,
+            self._budget(), self.o.closure_cap, uexp_tail=getattr(self.o, 'uexp_tail', 1e-18))
+        if status == 1:
+            raise LimitExceeded('steps', 'closure')
+        if status == 2:
+            raise LimitExceeded('live', 'closure of %d states' % size)
         self._count(st)
-        n = S.shape[0]
-        fast = h is not None and not self.has_links
-        mi = _kernel.mapidx(h, S, act, self.spec.ev_base, self.spec.ev_orient) if fast else \
-            self._mapidx(S)[:, act]
-        ell = lens[mi]
-        if self.has_links:
-            # a link event into a state that is not valid (one value straight to another) is
-            # not a move of the chain: no rate
-            for q, e in enumerate(act.tolist()):
-                if self.link_ev[e]:
-                    ell[:, q] *= sp.valid(S ^ sp.event_masks[e])
-        idx = np.arange(n)
-        if fast:
-            # K6 (`_kernel.flip_entries`) for the entries, K10 (`_kernel.Generator`) for the
-            # exponential: uniformization, applied to vectors (module notes)
-            r0, c0, q0 = _kernel.flip_entries(h, S, act)
-            w0 = ell[r0, q0]
-            L = ell.sum(axis=1)
-            if not (np.isfinite(w0).all() and np.isfinite(L).all()):
-                raise ChainError('non-finite map length between %.6g and %.6g cM'
-                                 % (self.pos[k], self.pos[k + 1]))
-            if codes is None and getattr(self, '_hoist_enabled', False):
-                comp, n_comp = self._components(n, r0, c0)
-                self._hid_cache = dict(j=j, act=act.copy(), S=S, n=n, comp=comp, n_comp=n_comp,
-                                       r0=r0, c0=c0, q0=q0, mi=mi,
-                                       sidx=np.arange(n, dtype=np.int64))
-            op = _Unif(_kernel.Generator(h.lib, n, r0, c0, w0, L,
-                                         uexp_tail=getattr(self.o, 'uexp_tail', 1e-18)),
-                       np.ascontiguousarray(sp.lookup(S, src), np.int64))
-            return op, S, np.maximum(op.fwd(alpha), 0.0)
-        else:
-            rows_e, cols_e, qs_e, vals_e = [], [], [], []
-            for q, e in enumerate(act.tolist()):
-                part = sp.lookup(S, S ^ sp.event_masks[e])
-                sel = part >= 0
-                r_q = idx[sel]
-                rows_e.append(r_q)
-                cols_e.append(part[sel])
-                qs_e.append(np.full(r_q.size, q, np.int64))
-                vals_e.append(ell[sel, q])
-            r0 = np.concatenate(rows_e) if rows_e else np.zeros(0, np.int64)
-            c0 = np.concatenate(cols_e) if cols_e else np.zeros(0, np.int64)
-            q0 = np.concatenate(qs_e) if qs_e else np.zeros(0, np.int64)
-            w0 = np.concatenate(vals_e) if vals_e else np.zeros(0, np.float64)
-            L = ell.sum(axis=1)
-            rows = np.concatenate([r0, idx])
-            cols = np.concatenate([c0, idx])
-            vals = np.concatenate([w0, -L])
-            if codes is None and not self.has_links and getattr(self, '_hoist_enabled', False):
-                comp, n_comp = self._components(n, r0, c0)
-                self._hid_cache = dict(j=j, act=act.copy(), S=S, n=n, comp=comp, n_comp=n_comp,
-                                       r0=r0, c0=c0, q0=q0, mi=mi,
-                                       sidx=np.arange(n, dtype=np.int64))
-        A = sps.csr_matrix((vals, (rows, cols)), shape=(n, n))
-        src_idx = sp.lookup(S, src)
-        if not np.isfinite(vals).all():
+        if bad:
             raise ChainError('non-finite map length between %.6g and %.6g cM'
                              % (self.pos[k], self.pos[k + 1]))
-        if n <= self.o.dense_max:
-            # numpy's eigh (LAPACK syevd): scipy's default driver (syevr) has failed with
-            # "Internal Error" on some valid symmetric generators here.  With links the
-            # generator is reversible, not symmetric: symmetrize by the stationary weights
-            Ad = A.toarray()
-            if self.has_links:
-                d = np.sqrt(self.spec.link_weight(S))
-                Ad = Ad * d[:, None] / d[None, :]
-                Ad = 0.5 * (Ad + Ad.T)
-            w, V = np.linalg.eigh(Ad)
-            Ex = (V * np.exp(w)) @ V.T
-            if self.has_links:
-                Ex = Ex / d[:, None] * d[None, :]
-            np.maximum(Ex, 0.0, out=Ex)
-            op = _Dense(Ex, src_idx)
-        else:
-            op = _Sparse(A, src_idx, n)
+        if codes is None and getattr(self, '_hoist_enabled', False):
+            r0, c0, q0 = _kernel.flip_entries(h, S, act)
+            mi = _kernel.mapidx(h, S, act, self.spec.ev_base, self.spec.ev_orient)
+            comp, n_comp = self._components(S.shape[0], r0, c0)
+            self._hid_cache = dict(j=j, act=act.copy(), S=S, n=S.shape[0], comp=comp,
+                                   n_comp=n_comp, r0=r0, c0=c0, q0=q0, mi=mi,
+                                   sidx=np.arange(S.shape[0], dtype=np.int64))
+        op = _Unif(g, sidx)
         return op, S, np.maximum(op.fwd(alpha), 0.0)
 
     def _jump(self, k, src, alpha, j_next, x):
@@ -959,10 +737,8 @@ class _Runner:
         act = self._active(rates)
         if act.size == 0 or src.shape[0] == 0:
             return None
-        h = sp._kernel()
-        if h is not None and sp.incremental and not (self.has_links and sp.lazy):
-            # K5 (`_kernel.jump`): the same moves, distinct states, check and entries in C
-            nu, U, er, ec, ed = _kernel.jump(h, src, act, self.spec.ev_base,
+        if sp.incremental:
+            nu, U, er, ec, ed = _kernel.jump(sp._kernel(), src, act, self.spec.ev_base,
                                              self.spec.ev_orient, rates,
                                              self.track.codes[j_next],
                                              self.track.codes[int(self.itv[k])])
@@ -971,32 +747,21 @@ class _Runner:
                 return None
             op = _Coo(er, ec, ed, src.shape[0], U.shape[0])
             return op, U, np.maximum(op.fwd(alpha), 0.0)
-        mi = self._mapidx(src)[:, act]
-        lam = rates[mi]                                                # (k, Ea)
+        lam = rates[self._mapidx(src)[:, act]]
         cand = (src[:, None, :] ^ sp.event_masks[act][None, :, :]).reshape(-1, sp.nbytes)
         w = lam.reshape(-1)
         si = np.repeat(np.arange(src.shape[0]), act.size)
-        ev = np.tile(act, src.shape[0])
         keep = w > 0
-        cand, w, si, ev = cand[keep], w[keep], si[keep], ev[keep]
-        codes = self.track.codes[j_next]
-        if self.has_links and sp.lazy:
-            cand, w, si = self._composite(cand, w, si, ev)
-            U, inv = sp.unique(cand)
-            self._count(U.shape[0])
-            ok = sp.consistent(U, codes)
-        else:
-            # single-event moves from live states that match this interval's codes
-            U, first, inv = sp.unique(cand, return_index=True)
-            self._count(U.shape[0])
-            ok = sp.consistent_moves(src, si[first], U, ev[first], codes,
-                                     prev=self.track.codes[int(self.itv[k])])
+        cand, w, si = cand[keep], w[keep], si[keep]
+        U, inv = sp.unique(cand)
+        self._count(U.shape[0])
+        ok = sp.consistent(U, self.track.codes[j_next])
         if not ok.any():
             return None
         newi = np.cumsum(ok) - 1
         m = ok[inv]
-        M = sps.csr_matrix((w[m], (si[m], newi[inv[m]])), shape=(src.shape[0], int(ok.sum())))
-        op = _Mat(M)
+        op = _Mat(sps.csr_matrix((w[m], (si[m], newi[inv[m]])),
+                                 shape=(src.shape[0], int(ok.sum()))))
         return op, U[ok], np.maximum(op.fwd(alpha), 0.0)
 
     def _rates(self, x):
@@ -1009,42 +774,6 @@ class _Runner:
             jr = self._jr = {float(X[j]): np.ascontiguousarray(R[:, j]) for j in range(X.size)}
         r = jr.get(float(x))
         return r if r is not None else np.array([m.slope(x) for m in self.spec.maps], float)
-
-    def _composite(self, cand, w, si, ev):
-        """Lazy links (`StateSpace.lazy`): a lazy chain holds a link off while it is not
-        needed, so *off* stands for "off, or on where nothing observed shows it" (the dormant
-        value lumped with off, as configurations are in design 4.5.3).  A window event can
-        then make a dormant value visible, or hide one: with each candidate after a window
-        event, the same state with one group turned on to value v (weight times
-        pi_v / pi_off: the lumped state's chance of being in v) or turned off (weight times 1).
-        The consistency check keeps only the moves the observation needs."""
-        sp, spec = self.sp, self.spec
-        base = ~self.link_ev[ev]
-        C, W, I = [cand], [w], [si]
-        bc, bw, bi = cand[base], w[base], si[base]
-        if not bc.shape[0]:
-            return cand, w, si
-        for g in spec.links:
-            bits = g['bits']
-            on = np.zeros(bc.shape[0], bool)
-            for b in bits:
-                on |= sp.bit(bc, b).astype(bool)
-            off = np.flatnonzero(~on)
-            for q, b in enumerate(bits):
-                t = bc[off].copy()
-                t[:, b >> 3] |= np.uint8(1 << (b & 7))
-                C.append(t)
-                W.append(bw[off] * (g['pi'][q] / g['pi_off']))
-                I.append(bi[off])
-            onr = np.flatnonzero(on)
-            if onr.size:
-                t = bc[onr].copy()
-                for b in bits:
-                    t[:, b >> 3] &= np.uint8(0xFF ^ (1 << (b & 7)))
-                C.append(t)
-                W.append(bw[onr])
-                I.append(bi[onr])
-        return np.concatenate(C), np.concatenate(W), np.concatenate(I)
 
     def _window(self, k, src, alpha, j_next, lo, hi, kmax, reverse=False):
         """A merged window [lo, hi]: up to kmax events (Haldane probabilities)."""
@@ -1121,10 +850,7 @@ class _Runner:
             mis = [int(spec.ev_base[e])]
             if spec.ev_orient[e] >= 0:
                 mis.append(mis[0] ^ 1)
-            if self.link_ev[e]:
-                p = max(1.0 - math.exp(-lens[mi]) for mi in mis)
-            else:
-                p = max(0.5 * (1.0 - math.exp(-2.0 * lens[mi])) for mi in mis)
+            p = max(0.5 * (1.0 - math.exp(-2.0 * lens[mi])) for mi in mis)
             for n in range(kmax + 1, 0, -1):
                 dist[n] = dist[n] * (1.0 - p) + dist[n - 1] * p
             dist[0] *= 1.0 - p
@@ -1186,32 +912,14 @@ class _Runner:
                     observed_cm=float(np.sum(np.asarray(tr.end) - np.asarray(tr.start))))
 
     def _prune(self, a):
-        """Indices kept after pruning a normalized vector, and the mass dropped."""
+        """Indices kept after pruning a normalized vector, and the mass dropped (C K12)."""
         if a.size <= 1:
             return np.arange(a.size), 0.0
         bk = getattr(self.o, 'beam_k', None)
         use_beam = bk is not None and int(bk) > 0 and a.size > int(bk)
         if self.o.prune <= 0 and not use_beam:
             return np.flatnonzero(a > 0), float(a[a <= 0].sum())
-        r = _kernel.prune(a, self.o.prune, _TIE_RTOL, _TIE_ATOL, beam_k=bk)   # K12
-        if r is not None:
-            return r
-        o = np.argsort(a, kind='stable')
-        s = a[o]
-        # tie groups (module notes, "CPU-robust pruning"): sorted neighbors closer than the
-        # tie tolerance are one group; inside a group the states go in index order
-        grp = np.r_[0, np.cumsum(np.diff(s) > _TIE_RTOL * s[1:] + _TIE_ATOL)]
-        o = o[np.lexsort((o, grp))]
-        c = np.cumsum(a[o])
-        if self.o.prune > 0:
-            nd = int(np.searchsorted(c, self.o.prune, side='right'))
-        else:
-            nd = int(np.searchsorted(a[o], 0.0, side='right'))
-        if use_beam and a.size - nd > int(bk):
-            nd = a.size - int(bk)
-        nd = min(nd, a.size - 1)
-        keep = np.sort(o[nd:])
-        return keep, float(c[nd - 1]) if nd > 0 else 0.0
+        return _kernel.prune(a, self.o.prune, _TIE_RTOL, _TIE_ATOL, beam_k=bk)
 
     def filter(self, k0, root, a0, direction):
         """Filter outward from site k0 (direction +1 or -1): live sets, operators, weights."""
@@ -1249,11 +957,11 @@ class _Runner:
                 an = an[keep] / an[keep].sum()
                 self.discarded += dropped
                 if self._hid_cache is not None and same_itv:
-                    if isinstance(op, (_Unif, _Dense, _Sparse)):
+                    if isinstance(op, _Unif):
                         self._hid_cache['sidx'] = keep
                     else:
                         self._hid_cache = None
-            elif self._hid_cache is not None and same_itv and isinstance(op, (_Unif, _Dense, _Sparse)):
+            elif self._hid_cache is not None and same_itv and isinstance(op, _Unif):
                 self._hid_cache['sidx'] = np.arange(P.shape[0], dtype=np.int64)
             if P.shape[0] > self.o.max_live:
                 raise LimitExceeded('live', '%d states at site %d' % (P.shape[0], kn))
@@ -1350,9 +1058,9 @@ class _Runner:
             tab *= np.where((codes >> q) & 1, p1, 1.0 - p1)
         return tab
 
-    def _run_c(self, h, j0, k0, root, tried):
-        """Fused C execution of `_Runner.run()` via `tm_run_chain` (no links, no WINDOW/MASKED)."""
-        tr, o, sp, spec = self.track, self.o, self.sp, self.spec
+    def _c_inputs(self, h):
+        """Prepare C-kernel arrays shared by `_Runner._run_c` and `LumpedRunner._run_c`."""
+        tr, sp, spec = self.track, self.sp, self.spec
         if sp._kplan[1] is None:
             sp._kplan[1] = _kernel.SearchPlan(h, sp.fixed)
         splan = sp._kplan[1]
@@ -1365,7 +1073,6 @@ class _Runner:
             )
         else:
             rates = np.zeros((0, n_maps), dtype=np.float64)
-        # CSR site evidence
         evid_ptr = np.zeros(self.K + 1, dtype=np.int32)
         eb_l, eo_l, epr_l = [], [], []
         for k, evs in enumerate(self.site_ev):
@@ -1374,11 +1081,59 @@ class _Runner:
                 eo_l.append(int(ob))
                 epr_l.append(float(pr))
             evid_ptr[k + 1] = len(eb_l)
-        evid_b = np.array(eb_l, dtype=np.int32)
-        evid_o = np.array(eo_l, dtype=np.int32)
-        evid_pr = np.array(epr_l, dtype=np.float64)
-        const_bits = np.array(self.const, dtype=np.int32)
-        const_tab = self._const_tab()
+        return (splan, J, n_maps, rates, evid_ptr, np.array(eb_l, dtype=np.int32),
+                np.array(eo_l, dtype=np.int32), np.array(epr_l, dtype=np.float64),
+                np.array(self.const, dtype=np.int32), self._const_tab())
+
+    def _log_z_const(self, root, e0, msgL0, msgR0, log_z, ls_sum=None):
+        """Log Z given each combination of constant bits (shared by exact, lumped, soft)."""
+        if not self.const:
+            return {(): float(log_z)}
+        if ls_sum is None:
+            z0 = float((self._pi(root) * e0 * msgR0 * msgL0).sum())
+            ls_sum = log_z - float(np.log(z0))
+        cv = np.stack([self.sp.bit(root, b) for b in self.const], axis=1)
+        base = np.exp(self.log_prior) * e0 * msgR0 * msgL0
+        lzc = {}
+        for vals in {tuple(int(x) for x in r) for r in cv}:
+            m = np.all(cv == np.array(vals), axis=1)
+            zc = float(base[m].sum())
+            lzc[vals] = float(np.log(zc) + ls_sum) if zc > 0 else -np.inf
+        return lzc
+
+    def _orient_post(self, root_live, g0):
+        """Posterior probability P(bit = 1) for each orientation bit."""
+        sp = self.sp
+        return {b: (float(sp.fixed[b]) if b in sp.fixed
+                    else float(g0[sp.bit(root_live, b) == 1].sum()))
+                for b in sp.cp._orient_bits}
+
+    def _base_diag(self, j0, root_size, tried, total_states, include_extra_limits=True):
+        """Standard diagnostics dict shared by exact, lumped, and soft runners."""
+        o = self.o
+        lim = dict(max_live=int(o.max_live), max_steps=int(o.max_steps), prune=float(o.prune))
+        if include_extra_limits:
+            if o.beam_k is not None:
+                lim['beam_k'] = int(o.beam_k)
+            if o.uexp_tail != 1e-18:
+                lim['uexp_tail'] = float(o.uexp_tail)
+        diag = dict(root=int(j0), root_size=int(root_size), candidates=tried,
+                    steps=int(self.steps), max_live=int(self.max_live),
+                    discarded=float(self.discarded), restarts=int(self.restarts),
+                    restart_pos=list(self.restart_pos),
+                    restart_skipped_cm=float(sum(h_ - l_ for l_, h_ in self.restart_pos)),
+                    limits=lim, states=int(total_states), sites=int(self.K),
+                    intervals=int(self.track.J))
+        diag.update(self._mask_diag())
+        if self.restarts or self.mask_restarts:
+            diag['log_z_pieces'] = True
+        return diag
+
+    def _run_c(self, h, j0, k0, root, tried):
+        """Fused C execution of `_Runner.run()` via `tm_run_chain` (no WINDOW/MASKED)."""
+        tr, o, sp, spec = self.track, self.o, self.sp, self.spec
+        (splan, J, n_maps, rates, evid_ptr, evid_b, evid_o, evid_pr,
+         const_bits, const_tab) = self._c_inputs(h)
         rc = _kernel.run_chain_c(
             h, splan, self.K, J, n_maps,
             self.itv, self.pos, tr.codes, tr.kind, tr.lo, tr.hi,
@@ -1428,45 +1183,9 @@ class _Runner:
         all_packed = _kernel.to_packed(all_words, sp.nbytes)
         live = [all_packed[site_off[k]:site_off[k + 1]] for k in range(self.K)]
         post = [all_post[site_off[k]:site_off[k + 1]] for k in range(self.K)]
-        # log Z given the constant bits: use msgR0, msgL0 and exact log_z
-        lzc = {}
-        if self.const:
-            e0 = self._emit(k0, root)
-            msgL0, msgR0 = rc['msgL0'], rc['msgR0']
-            w0 = self._pi(root) * e0 * msgR0 * msgL0
-            z0 = float(w0.sum())
-            ls_sum = log_z - float(np.log(z0))
-            cv = np.stack([sp.bit(root, b) for b in self.const], axis=1)
-            base = np.exp(self.log_prior) * e0 * msgR0 * msgL0
-            for vals in {tuple(int(x) for x in r) for r in cv}:
-                m = np.all(cv == np.array(vals), axis=1)
-                zc = float(base[m].sum())
-                lzc[vals] = float(np.log(zc) + ls_sum) if zc > 0 else -np.inf
-        else:
-            lzc[()] = float(log_z)
-        g0 = post[k0]
-        orient = {}
-        for b in sp.cp._orient_bits:
-            if b in sp.fixed:
-                orient[b] = float(sp.fixed[b])
-            else:
-                orient[b] = float(g0[sp.bit(root, b) == 1].sum())
-        lim = dict(max_live=int(o.max_live), max_steps=int(o.max_steps), prune=float(o.prune))
-        if o.beam_k is not None:
-            lim['beam_k'] = int(o.beam_k)
-        if o.uexp_tail != 1e-18:
-            lim['uexp_tail'] = float(o.uexp_tail)
-        diag = dict(root=int(j0), root_size=int(root.shape[0]), candidates=tried,
-                    steps=int(self.steps), max_live=int(self.max_live),
-                    discarded=float(self.discarded), restarts=int(self.restarts),
-                    restart_pos=list(self.restart_pos),
-                    restart_skipped_cm=float(sum(h_ - l_ for l_, h_ in self.restart_pos)),
-                    limits=lim,
-                    states=int(rc['total_states']), sites=int(self.K),
-                    intervals=int(tr.J))
-        diag.update(self._mask_diag())
-        if self.restarts or self.mask_restarts:
-            diag['log_z_pieces'] = True
+        lzc = self._log_z_const(root, self._emit(k0, root), rc['msgL0'], rc['msgR0'], log_z)
+        orient = self._orient_post(root, post[k0])
+        diag = self._base_diag(j0, root.shape[0], tried, rc['total_states'])
         res = ChainResult(float(log_z), self.pos, self.itv, live, post, orient, diag, lzc,
                           list(self.const))
         res._c_words = all_words
@@ -1475,13 +1194,12 @@ class _Runner:
         return res
 
     def run(self):
-        tr, o, sp = self.track, self.o, self.sp
+        tr, sp = self.track, self.sp
         # the root: the smallest compatible set among the intervals with most active segments
         j0, root, tried = self._choose_root()
         k0 = int(np.flatnonzero(self.itv == j0)[0])
         h = sp._kernel()
-        if (type(self) is _Runner and h is not None and not self.has_links
-                and sp.memo and sp.incremental and len(self.const) <= 16
+        if (type(self) is _Runner and sp.memo and sp.incremental and len(self.const) <= 16
                 and _Runner.filter is _BASE_FILTER and _Runner.backward is _BASE_BACKWARD
                 and _Runner.rerun is _BASE_RERUN
                 and not (tr.kind.size and np.any((tr.kind == WINDOW) | (tr.kind == MASKED)))):
@@ -1502,31 +1220,14 @@ class _Runner:
         w0 = pie0 * msgR[k0] * msgL[k0]
         z0 = w0.sum()
         if not z0 > 0:
-            # a zero normalizer (every state of the root has zero weight once the branches'
-            # messages are applied): no posterior exists, restarting cannot help; never 'ok'
-            # with log Z = -inf and NaN posteriors
             raise ChainError('zero normalizer: the observation has probability zero')
         log_z = np.log(z0) + lsR + lsL
-        # log Z given the constant bits: the root's states split by their values
-        lzc = {}
-        if self.const:
-            cv = np.stack([sp.bit(root, b) for b in self.const], axis=1)
-            # Z given the values: the uniform start weight over the other bits, no prior
-            base = np.exp(self.log_prior) * e0 * msgR[k0] * msgL[k0]
-            for vals in {tuple(int(x) for x in r) for r in cv}:
-                m = np.all(cv == np.array(vals), axis=1)
-                zc = base[m].sum()
-                lzc[vals] = float(np.log(zc) + lsR + lsL) if zc > 0 else -np.inf
-        else:
-            lzc[()] = float(log_z)
-        # Right branch posteriors directly from alphaR * msgR (no rerun(+1)!)
+        lzc = self._log_z_const(root, e0, msgL[k0], msgR[k0], log_z, lsR + lsL)
         postR = {k0: w0 / z0}
         for k in range(k0 + 1, self.K):
             g = alphaR[k] * msgR[k]
             gs = g.sum()
             postR[k] = g / gs if gs > 0 else g
-        # Left branch posteriors: skip rerun(-1) when root has 1 state, k0 == K - 1, or
-        # msgR[k0] is constant on positive-weight root states
         pos_r = pie0 > 0
         mR0 = msgR[k0][pos_r]
         skip_L = (root.shape[0] == 1) or (k0 == self.K - 1) or (mR0.size == 0) or np.all(mR0 == mR0[0])
@@ -1538,36 +1239,10 @@ class _Runner:
                 postL[k] = g / gs if gs > 0 else g
         else:
             postL = self.rerun(k0, liveL, opsL, pie0 * msgR[k0], msgL, -1)
-        live = [None] * self.K
-        post = [None] * self.K
-        for k in range(self.K):
-            if k >= k0:
-                live[k], post[k] = liveR[k], postR[k]
-            else:
-                live[k], post[k] = liveL[k], postL[k]
-        g0 = post[k0]
-        orient = {}
-        for b in sp.cp._orient_bits:
-            if b in sp.fixed:
-                orient[b] = float(sp.fixed[b])
-            else:
-                orient[b] = float(g0[sp.bit(root, b) == 1].sum())
-        lim = dict(max_live=int(o.max_live), max_steps=int(o.max_steps), prune=float(o.prune))
-        if o.beam_k is not None:
-            lim['beam_k'] = int(o.beam_k)
-        if o.uexp_tail != 1e-18:
-            lim['uexp_tail'] = float(o.uexp_tail)
-        diag = dict(root=int(j0), root_size=int(root.shape[0]), candidates=tried,
-                    steps=int(self.steps), max_live=int(self.max_live),
-                    discarded=float(self.discarded), restarts=int(self.restarts),
-                    restart_pos=list(self.restart_pos),
-                    restart_skipped_cm=float(sum(h - l for l, h in self.restart_pos)),
-                    limits=lim,
-                    states=int(sum(x.shape[0] for x in live)), sites=int(self.K),
-                    intervals=int(tr.J))
-        diag.update(self._mask_diag())
-        if self.restarts or self.mask_restarts:
-            diag['log_z_pieces'] = True
+        live = [liveR[k] if k >= k0 else liveL[k] for k in range(self.K)]
+        post = [postR[k] if k >= k0 else postL[k] for k in range(self.K)]
+        orient = self._orient_post(root, post[k0])
+        diag = self._base_diag(j0, root.shape[0], tried, sum(x.shape[0] for x in live))
         return ChainResult(float(log_z), self.pos, self.itv, live, post, orient, diag, lzc,
                            list(self.const))
 

@@ -95,42 +95,8 @@ _PRUNE = 1e-13               # weights below this are dropped from W
 _REPAIR_IDS = 20             # repair_targets lists at most this many ids per cause
 
 
-# ---- the solve ---------------------------------------------------------------------------------
-
-def blup_solve(K, s, v_t, rtol=_RTOL):
-    r"""BLUP weights of a batch of targets (see the module docstring).
-
-    K     (B, n, n) relationship matrices ($K_{AA}$, sigma^2 units) of the conditioning sets
-    s     (B, n) covariances of each member with the target $T$
-    v_t   (B,) $\mathrm{Var}(T)$
-
-    Returns (w, tau2, causes): w (B, n) weights $K^{-1}s$ (pseudo-inverse after repair),
-    tau2 (B,) $V_T-s^\top w$, causes a dict cause -> (B,) bool (REPAIR_CAUSES)."""
-    K = np.asarray(K, dtype=np.float64)
-    s = np.asarray(s, dtype=np.float64)
-    v_t = np.asarray(v_t, dtype=np.float64)
-    B, n = s.shape
-    causes = {c: np.zeros(B, dtype=bool) for c in REPAIR_CAUSES}
-    if B == 0 or n == 0:
-        return np.zeros((B, n)), v_t.copy(), causes
-    bad = ~(np.isfinite(K).all(axis=(1, 2)) & np.isfinite(s).all(axis=1))
-    causes['nonfinite'] = bad
-    K = np.where(bad[:, None, None], np.eye(n)[None], 0.5 * (K + K.swapaxes(1, 2)))
-    s = np.where(bad[:, None], 0.0, s)
-    lam, V = np.linalg.eigh(K)
-    tol = rtol * np.maximum(lam[:, -1], 1.0)
-    lam_min = lam[:, 0]
-    causes['indefinite'] = lam_min < -tol
-    causes['singular'] = (lam_min >= -tol) & (lam_min <= tol)
-    keep = lam > tol[:, None]
-    inv = np.where(keep, 1.0 / np.where(keep, lam, 1.0), 0.0)
-    proj = np.einsum('bij,bi->bj', V, s)                     # V' s
-    w = np.einsum('bij,bj->bi', V, inv * proj)
-    tau2 = v_t - np.einsum('bi,bi->b', s, w)
-    over = tau2 < 0
-    causes['tau2_clipped'] = over & ~bad & (tau2 < -1e-9 * np.maximum(v_t, 1e-300))
-    tau2 = np.where(over, 0.0, tau2)
-    return w, tau2, causes
+# ---- the solve (shared in _blup) ---------------------------------------------------------------
+from .._blup import blup_solve, REPAIR_CAUSES  # noqa: E402,F401
 
 
 # ---- conditioning sets -----------------------------------------------------------------------

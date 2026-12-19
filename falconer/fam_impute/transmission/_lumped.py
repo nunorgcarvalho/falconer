@@ -61,13 +61,11 @@ With the C kernel (`_kernel`), a class's listing (`members`) and the class ids o
 (`ids`) run in C, with the same outputs exactly; the Python code is the reference.
 """
 import numpy as np
-import scipy.linalg
 import scipy.sparse as sps
 
 from ._states import LimitExceeded
 from . import _kernel
-from ._rows import unique_rows
-from ._chain import (_Runner, _Op, _Mat, _Dense, _Sparse, _Restart, ChainError, _Impossible,
+from ._chain import (_Runner, _Op, _Mat, _Restart, ChainError, _Impossible,
                      ChainResult, _BASE_FILTER, _BASE_BACKWARD, _BASE_RERUN,
                      _TIE_RTOL, _TIE_ATOL)
 from ._track import WINDOW, MASKED
@@ -146,14 +144,11 @@ class _Classes:
         self.ev = np.flatnonzero(r.free)
         self.Ef = int(self.ev.size)
         self.masks = sp.event_masks[self.ev] if self.Ef else np.zeros((0, sp.nbytes), np.uint8)
-        self.islink = r.link_ev[self.ev] if self.Ef else np.zeros(0, bool)
         kb = set(int(b) for b in spec.const_bits)
         for _, b, ob, _ in spec.evidence:
             kb.add(int(b))
             if ob >= 0:
                 kb.add(int(ob))
-        for g in spec.links:
-            kb.update(int(b) for b in g['bits'])
         self.keybits = np.array(sorted(kb - set(sp.fixed)), np.int64)
         no = int(cp.observed.size)
         codes = []
@@ -175,85 +170,31 @@ class _Classes:
         self.max_enum = 0
         self.rng = np.random.default_rng(12345)
         self.cpj = joint_view(cp)
-        # the C kernel (module notes), chosen once: its class table and `kid` must not mix
-        self._kon = mode != 'state' and sp._kernel() is not None
+        self._kon = mode != 'state'
         self._kj = None                    # the C kernel's plan of the joint view, on first use
         self._ktab = None                  # the C kernel's class table, on first use
 
-
     # -- keys -------------------------------------------------------------------------------
-
-    @staticmethod
-    def _canon(ids):
-        """Each slot labeled by the first slot with its founder id (as
-        `StateSpace.configurations`)."""
-        S = ids.shape[1]
-        order = np.argsort(ids, axis=1, kind='stable')
-        srt = np.take_along_axis(ids, order, axis=1)
-        newg = np.ones_like(srt, dtype=bool)
-        newg[:, 1:] = srt[:, 1:] != srt[:, :-1]
-        pos = np.where(newg, np.arange(S)[None, :], 0)
-        pos = np.maximum.accumulate(pos, axis=1)
-        firstslot = np.take_along_axis(order, pos, axis=1)
-        canon = np.empty_like(firstslot)
-        np.put_along_axis(canon, order, firstslot, axis=1)
-        return canon.astype(np.int16 if S < 30000 else np.int32)
-
-    def _partition(self, row):
-        cls = {}
-        for s, lab in enumerate(row.tolist()):
-            cls.setdefault(lab, []).append(int(self.slot_codes[s]))
-        return tuple(sorted(tuple(sorted(c)) for c in cls.values()))
 
     def ids(self, P, chunk=20000):
         """(k,) class id of each state of P (new classes are created with the state as
-        representative); -1 for an invalid state.  Counts the states as class evaluations."""
+        representative).  Counts the states as class evaluations."""
         k = P.shape[0]
-        out = np.empty(k, np.int64)
         if k == 0:
-            return out
+            return np.empty(0, np.int64)
         self.steps += k
         if self.steps > self.o.lump_max_steps:
             raise LimitExceeded('steps', 'lumped chain: %d class evaluations' % self.steps)
-        sp, cp = self.sp, self.cp
         if self._kon:
             if self._ktab is None:
-                self._ktab = _kernel.ClassTable(sp._kplan[0], self.slot_codes, self.keybits)
+                self._ktab = _kernel.ClassTable(self.sp._kernel(), self.slot_codes, self.keybits)
             ids, new = self._ktab.ids(P, chunk)
-            for i in new.tolist():                   # the classes created, in order (`_get`)
+            for i in new.tolist():
                 self._new(P[i])
             return ids
-        for a in range(0, k, chunk):
-            Pc = P[a:a + chunk]
-            if self.mode == 'state':
-                valid = sp.valid(Pc)
-                for i in range(Pc.shape[0]):
-                    out[a + i] = self._get((bytes(Pc[i]),), Pc[i]) if valid[i] else -1
-                continue
-            bits = sp.unpack(Pc)
-            valid = sp.resolve(bits)[1] if sp.has_links else np.ones(Pc.shape[0], bool)
-            parts = []
-            for links in ((True, False) if sp.has_links else (True,)):
-                cm = sp.founder_ids(Pc, bits, links)
-                H = sp.observed_ids(Pc, bits, cm)
-                T = cm[:, cp.targets, :]
-                parts.append(self._canon(np.concatenate(
-                    [H.reshape(H.shape[0], -1), T.reshape(T.shape[0], -1)], axis=1)))
-            S = parts[0].shape[1]
-            kb = bits[:, self.keybits].astype(np.int16) if self.keybits.size else \
-                np.zeros((Pc.shape[0], 0), np.int16)
-            row = np.concatenate(parts + [kb], axis=1)
-            u, first, inv = unique_rows(row, return_index=True)
-            uid = np.empty(u.shape[0], np.int64)
-            for q in range(u.shape[0]):
-                i0 = int(first[q])
-                if not valid[i0]:
-                    uid[q] = -1
-                    continue
-                key = tuple(self._partition(u[q, m * S:(m + 1) * S]) for m in range(len(parts)))
-                key = key + (tuple(u[q, len(parts) * S:].tolist()),)
-                uid[q] = self._get(key, Pc[i0])
-            out[a:a + Pc.shape[0]] = np.where(valid, uid[inv], -1)
+        out = np.empty(k, np.int64)
+        for i in range(k):
+            out[i] = self._get((bytes(P[i]),), P[i])
         return out
 
     def _get(self, key, row):
@@ -314,10 +255,9 @@ class _Classes:
     def _neighbors(self, X):
         """Class ids (len(X), Ef) of every usable event applied to the states X."""
         n = X.shape[0]
-        if self._kon and not self.sp.has_links and self.Ef:
-            # K9: the same ids and classes, created in the same order
+        if self._kon and self.Ef:
             if self._ktab is None:
-                self._ktab = _kernel.ClassTable(self.sp._kplan[0], self.slot_codes, self.keybits)
+                self._ktab = _kernel.ClassTable(self.sp._kernel(), self.slot_codes, self.keybits)
 
             def count(k):
                 if k == 0:
@@ -364,33 +304,20 @@ class _Classes:
             fixed[b] = (st >> b) & 1
         cap = max(1, int(self.o.lump_enum))
         if self._kj is None:
-            self._kj = _kernel.plan(self.cpj) if self._kon and _kernel.fits(self.cpj) else False
-        if self._kj:
-            exp, si, final = self.cpj._expectations(part)
-            expc = np.array([exp[ab] for ab in self.cpj.pair_index], np.int8)
-            X, steps, stopped = _kernel.enum_partition(
-                self._kj, fixed, expc, np.array(si, np.int8), final,
-                int(self.o.lump_enum_steps), cap + 1)
-            self.steps += steps
-            complete = X.shape[0] <= cap and stopped != 2
-            X = X[:cap] if X.shape[0] else seed
-        else:
-            info, out = {}, []
-            for x in self.cpj._search(part, fixed, int(self.o.lump_enum_steps), info):
-                out.append(x)
-                if len(out) > cap:
-                    break
-            self.steps += int(info.get('steps', 0))
-            complete = len(out) <= cap and not info.get('stopped')
-            X = sp.pack_ints(out[:cap]) if out else seed
-        if self._kj and not sp.has_links:
-            # every state listed has the class's configuration (the search's final check)
-            # and its key bits (fixed), so `ids(X)` is c for each: count them as `ids` would
-            self.steps += X.shape[0]
-            if self.steps > self.o.lump_max_steps:
-                raise LimitExceeded('steps', 'lumped chain: %d class evaluations' % self.steps)
-        else:
-            X = X[self.ids(X) == c]                   # the rest of the key (links)
+            if not _kernel.fits(self.cpj):
+                raise RuntimeError('joint view width B=%d exceeds C kernel MAXW' % self.cpj.B)
+            self._kj = _kernel.plan(self.cpj)
+        exp, si, final = self.cpj._expectations(part)
+        expc = np.array([exp[ab] for ab in self.cpj.pair_index], np.int8)
+        X, steps, stopped = _kernel.enum_partition(
+            self._kj, fixed, expc, np.array(si, np.int8), final,
+            int(self.o.lump_enum_steps), cap + 1)
+        self.steps += steps
+        complete = X.shape[0] <= cap and stopped != 2
+        X = X[:cap] if X.shape[0] else seed
+        self.steps += X.shape[0]
+        if self.steps > self.o.lump_max_steps:
+            raise LimitExceeded('steps', 'lumped chain: %d class evaluations' % self.steps)
         if X.shape[0] == 0 or sp.lookup(sp.unique(X)[0], seed)[0] < 0:
             X = np.concatenate([seed, X])
         return X, complete
@@ -450,8 +377,6 @@ class LumpedRunner(_Runner):
 
     def __init__(self, spec, track, opts, mode='config'):
         super().__init__(spec, track, opts)
-        if self.sp.lazy and self.has_links:
-            raise ValueError('the lumped chain does not support lazy links')
         self.C = _Classes(self, mode)
         self._compat_cache = {}
         self.root_truncated = False
@@ -555,7 +480,7 @@ class LumpedRunner(_Runner):
     def _pi(self, P):
         cids = self.C.of_reps(P)
         ls = np.array([self.C.log_size(c) for c in cids])
-        return np.exp(self.log_prior + ls) * self.spec.const_weight(P) * self.spec.link_weight(P)
+        return np.exp(self.log_prior + ls) * self.spec.const_weight(P)
 
     # -- operators ----------------------------------------------------------------------------
 
@@ -571,7 +496,7 @@ class LumpedRunner(_Runner):
         for i, c in enumerate(S):
             p = self.C.profile(c)
             L = lens[self.C.mapidx(c)]
-            diag[i] = -(L * (1.0 - p.inv * self.C.islink)).sum() + (L * p.stay).sum()
+            diag[i] = -L.sum() + (L * p.stay).sum()
             if p.dc.size:
                 ix = np.array([pos.get(int(x), -1) for x in p.dc.tolist()], np.int64)
                 v = L[p.de] * p.df
@@ -592,29 +517,16 @@ class LumpedRunner(_Runner):
                    np.concatenate(out_v + [np.zeros(0)]))
 
     def _expm_op(self, A, src_idx):
-        n = A.shape[0]
-        g = self._gen(A)
-        if g is not None:
-            # K10: uniformization, applied to vectors (`_chain`, module notes); the lumped
-            # generator is not symmetric, so fwd uses its transpose
-            return _UnifT(g, self._gen(A.T), src_idx, n)
-        if n <= max(self.o.dense_max, 2000):
-            Ex = scipy.linalg.expm(A.toarray())
-            np.maximum(Ex, 0.0, out=Ex)
-            return _Dense(Ex, src_idx)
-        return _Sparse(A, src_idx, n)
+        return _UnifT(self._gen(A), self._gen(A.T), src_idx, A.shape[0])
 
     def _gen(self, A):
-        """`_kernel.Generator` of a sparse generator (nonnegative off the diagonal), or None
-        without the kernel or with links."""
-        if self.has_links or not _kernel.active():
-            return None
+        """`_kernel.Generator` of a sparse generator (nonnegative off the diagonal)."""
         A = sps.coo_matrix(A)
         off = A.row != A.col
         n = A.shape[0]
         L = np.zeros(n)
         np.add.at(L, A.row[~off], -A.data[~off])
-        return _kernel.Generator(_kernel._lib(), n, A.row[off], A.col[off], A.data[off], L,
+        return _kernel.Generator(_kernel._require_lib(), n, A.row[off], A.col[off], A.data[off], L,
                                  uexp_tail=getattr(self.o, 'uexp_tail', 1e-18))
 
     def _hidden(self, k, src, alpha, codes=None):
@@ -652,12 +564,7 @@ class LumpedRunner(_Runner):
                              [sps.csr_matrix((nb, n)), sps.csr_matrix((nb, nb))]]).tocsr()
             x = np.zeros(n + nb)
             x[:len(cids)] = a0
-            g = self._gen(Aext.T)
-            if g is not None:
-                y = np.maximum(g.expm(x), 0.0)                 # K10
-            else:
-                from scipy.sparse.linalg import expm_multiply
-                y = np.maximum(expm_multiply(Aext.T.tocsr(), x), 0.0)
+            y = np.maximum(self._gen(Aext.T).expm(x), 0.0)
             yb = y[n:]
             lost = float(yb.sum())
             if lost <= tol or len(S) >= self.o.closure_cap:
@@ -737,13 +644,8 @@ class LumpedRunner(_Runner):
             q = epos[int(e)]
             new = {}
             for (i, c, nn), w in ent.items():
-                mi = int(self.C.mapidx(c)[q])
-                l1 = lens[mi]
-                if not self.link_ev[e]:
-                    p = 0.5 * (1.0 - np.exp(-2.0 * l1))
-                else:
-                    tot = l1 + lens[mi ^ 1]
-                    p = l1 / tot * (1.0 - np.exp(-tot)) if tot > 0 else 0.0
+                l1 = lens[int(self.C.mapidx(c)[q])]
+                p = 0.5 * (1.0 - np.exp(-2.0 * l1))
                 new[(i, c, nn)] = new.get((i, c, nn), 0.0) + w * (1.0 - p)
                 if p <= 0 or (kmax >= 0 and nn >= kmax):
                     continue
@@ -793,37 +695,13 @@ class LumpedRunner(_Runner):
     def _run_c(self, h):
         """Exact C port of `LumpedRunner.run()` via `tm_run_lumped`."""
         tr, o, sp, spec, C = self.track, self.o, self.sp, self.spec, self.C
-        if sp._kplan[1] is None:
-            sp._kplan[1] = _kernel.SearchPlan(h, sp.fixed)
-        splan = sp._kplan[1]
+        (splan, J, n_maps, rates, evid_ptr, evid_b, evid_o, evid_pr,
+         const_bits, const_tab) = self._c_inputs(h)
         if C._kj is None:
             C._kj = _kernel.plan(C.cpj)
-        hj = C._kj
-        J = int(tr.J)
-        n_maps = len(spec.maps)
-        if J > 1:
-            X = np.asarray(tr.lo, dtype=np.float64)
-            rates = np.ascontiguousarray(
-                np.array([m.slope(X) for m in spec.maps], dtype=np.float64).reshape(n_maps, J - 1).T
-            )
-        else:
-            rates = np.zeros((0, n_maps), dtype=np.float64)
-        evid_ptr = np.zeros(self.K + 1, dtype=np.int32)
-        eb_l, eo_l, epr_l = [], [], []
-        for k, evs in enumerate(self.site_ev):
-            for b, ob, pr in evs:
-                eb_l.append(int(b))
-                eo_l.append(int(ob))
-                epr_l.append(float(pr))
-            evid_ptr[k + 1] = len(eb_l)
-        evid_b = np.array(eb_l, dtype=np.int32)
-        evid_o = np.array(eo_l, dtype=np.int32)
-        evid_pr = np.array(epr_l, dtype=np.float64)
-        const_bits = np.array(self.const, dtype=np.int32)
-        const_tab = self._const_tab()
         root_cands = np.array(self._root_candidates(), dtype=np.int64)
         rc = _kernel.run_lumped_c(
-            h, hj, splan, sp.fixed, C.slot_codes, C.keybits, C.ev,
+            h, C._kj, splan, sp.fixed, C.slot_codes, C.keybits, C.ev,
             self.K, J, n_maps, self.itv, self.pos, tr.codes, tr.kind, tr.lo, tr.hi,
             self.cum, rates, root_cands, spec.ev_base, spec.ev_orient, self.free,
             evid_ptr, evid_b, evid_o, evid_pr,
@@ -874,7 +752,6 @@ class LumpedRunner(_Runner):
         self.restart_pos = rc['rpos']
         self.root_truncated = rc['root_truncated']
         log_z = rc['log_z']
-        ls_sum = rc['ls_sum']
         site_off = rc['site_off']
         all_words = rc['all_words']
         all_post = rc['all_post']
@@ -886,41 +763,10 @@ class LumpedRunner(_Runner):
                     if site_off[k + 1] > site_off[k] else np.zeros((0, sp.B))
                     for k in range(self.K)]
         root = live[k0]
-        lzc = {}
-        if self.const:
-            e0 = self._emit(k0, root)
-            msgL0, msgR0 = rc['msgL0'], rc['msgR0']
-            cv = np.stack([sp.bit(root, b) for b in self.const], axis=1)
-            base = np.exp(self.log_prior) * e0 * msgR0 * msgL0
-            for vals in {tuple(int(x) for x in r) for r in cv}:
-                m = np.all(cv == np.array(vals), axis=1)
-                zc = float(base[m].sum())
-                lzc[vals] = float(np.log(zc) + ls_sum) if zc > 0 else -np.inf
-        else:
-            lzc[()] = float(log_z)
-        g0 = post[k0]
-        orient = {}
-        for b in sp.cp._orient_bits:
-            if b in sp.fixed:
-                orient[b] = float(sp.fixed[b])
-            else:
-                orient[b] = float(g0[sp.bit(root, b) == 1].sum())
-        lim = dict(max_live=int(o.max_live), max_steps=int(o.max_steps), prune=float(o.prune))
-        if o.beam_k is not None:
-            lim['beam_k'] = int(o.beam_k)
-        if o.uexp_tail != 1e-18:
-            lim['uexp_tail'] = float(o.uexp_tail)
-        diag = dict(root=int(j0), root_size=int(root.shape[0]), candidates=rc['tried'],
-                    steps=int(self.steps), max_live=int(self.max_live),
-                    discarded=float(self.discarded), restarts=int(self.restarts),
-                    restart_pos=list(self.restart_pos),
-                    restart_skipped_cm=float(sum(h_ - l_ for l_, h_ in self.restart_pos)),
-                    limits=lim,
-                    states=int(rc['total_states']), sites=int(self.K),
-                    intervals=int(tr.J))
-        diag.update(self._mask_diag())
-        if self.restarts or self.mask_restarts:
-            diag['log_z_pieces'] = True
+        lzc = self._log_z_const(root, self._emit(k0, root), rc['msgL0'], rc['msgR0'],
+                                log_z, rc['ls_sum'])
+        orient = self._orient_post(root, post[k0])
+        diag = self._base_diag(j0, root.shape[0], rc['tried'], rc['total_states'])
         diag['lump'] = dict(mode=C.mode, classes=rc['n_classes'],
                             profiled=rc['n_profiled'],
                             sampled=rc['n_sampled'], incomplete=rc['n_sampled'],
@@ -944,7 +790,6 @@ class LumpedRunner(_Runner):
         tr, sp = self.track, self.sp
         h = sp._kernel()
         if (type(self) is LumpedRunner and self.C.mode == 'config'
-                and h is not None and not self.has_links
                 and sp.memo and len(self.const) <= 16
                 and _kernel.fits(self.C.cpj)
                 and _Runner.filter is _BASE_FILTER and _Runner.backward is _BASE_BACKWARD

@@ -30,11 +30,10 @@ if HERE not in sys.path:
 import numpy as np  # noqa: E402
 
 from falconer.fam_impute import _snipar_lik as LK  # noqa: E402
-from falconer.fam_impute import _snipar_pcov as F5  # noqa: E402
 import test_fam_impute_snipar as TS  # noqa: E402
 
 needs_fork = TS.needs_fork
-NAN = F5.NAN_INT
+NAN = LK.NAN_INT
 NORD = {0: 1, 1: 2, 2: 1}
 
 
@@ -48,30 +47,22 @@ def random_joint(rng, n=None):
 
 # ---- (a) the tables ------------------------------------------------------------------------------
 
-def test_tables_are_laws_symmetric_and_reproduce_f5():
+def test_tables_are_laws_and_symmetric():
     """Each table sums to 1 over the codes; the no-parent tables are symmetric in the two
-    parents; contracted with Hardy-Weinberg priors they are F5's polynomials over the number
-    of inheritance patterns of the state (4, 8, 4)."""
-    L, T = LK.lik_tables(), F5.pair_tables()
+    parents; contracted with HWE priors they satisfy exact total-probability and mean sums."""
+    L = LK.lik_tables()
     f = np.linspace(0.02, 0.98, 13)
     h = LK.hwe(f)
-    npat = {0: 4, 1: 8, 2: 4}
     for s in range(3):
         Ls, Lp = L[('sib', s)], L[('par', s)]
         assert np.allclose(Ls.sum(0), 1) and np.allclose(Lp.reshape(3, 9, 3).sum(1), 1)
         assert np.allclose(Ls, Ls.transpose(0, 2, 1))
-        for code in range(9):
-            B, A1, A2 = F5._evaluate(T[('sib', s)], code, f)
-            w = [(a, c, Ls[code, a, c] * h[:, a] * h[:, c]) for a in range(3) for c in range(3)]
-            assert np.allclose(B, npat[s] * sum(x for _, _, x in w), atol=1e-14)
-            assert np.allclose(A1, npat[s] * sum((a + c) * x for a, c, x in w), atol=1e-14)
-            assert np.allclose(A2, npat[s] * sum((a + c) ** 2 * x for a, c, x in w), atol=1e-14)
-        for code in range(27):
-            B, A1, A2 = F5._evaluate(T[('par', s)], code, f)
-            w = [(c, Lp[code, c] * h[:, c]) for c in range(3)]
-            assert np.allclose(B, npat[s] * sum(x for _, x in w), atol=1e-14)
-            assert np.allclose(A1, npat[s] * sum(c * x for c, x in w), atol=1e-14)
-            assert np.allclose(A2, npat[s] * sum(c * c * x for c, x in w), atol=1e-14)
+        p_sib = np.einsum('kac,fa,fc->fk', Ls, h, h)
+        assert np.allclose(p_sib.sum(1), 1.0, atol=1e-14)
+        e_s = np.einsum('kac,fa,fc,ac->f', Ls, h, h, np.add.outer(np.arange(3), np.arange(3)))
+        assert np.allclose(e_s, 4 * f, atol=1e-14)
+        p_par = np.einsum('kc,fc->fk', Lp.reshape(3, 9, 3).sum(1), h)
+        assert np.allclose(p_par.sum(1), 3.0, atol=1e-14)
 
 
 def test_one_parent_ibd0_impossible_cells_are_the_cores():
@@ -80,7 +71,7 @@ def test_one_parent_ibd0_impossible_cells_are_the_cores():
     0..2) rejects it, so the table can replace the check."""
     L = LK.lik_tables()[('par', 0)]
     for gp, g1, g2 in itertools.product(range(3), repeat=3):
-        if not (F5._possible(np.array(g1), np.array(gp)) and F5._possible(np.array(g2), np.array(gp))):
+        if not (LK._possible(np.array(g1), np.array(gp)) and LK._possible(np.array(g2), np.array(gp))):
             continue
         assert (L[gp * 9 + g1 * 3 + g2].sum() > 0) == (0 <= g1 + g2 - gp <= 2), (gp, g1, g2)
 
@@ -384,7 +375,7 @@ def sim_prior_families(seed, m=500, n_sib2=120, n_sib3=40, n_po1=80, n_po2=60, s
     ibd = {}
     for r1, r2, s0, s1, st in segs:
         ibd.setdefault((iid[r1], iid[r2]), []).extend([s0, s1, st])
-    fams = F5.SniparFamilies(offspring, parent, iid)
+    fams = LK.SniparFamilies(offspring, parent, iid)
     prior = LK.ParentPrior(pm, pf, joint=jl, joint_rows=jrows)
     return dict(U=U, PH=PH, iid=iid, ibd=ibd, pos=pos, f=f, fams=fams, prior=prior,
                 GM=GM, GF=GF, kinds=np.array(kinds), parent=np.array(parent), offspring=offspring,
@@ -535,19 +526,15 @@ def test_hardy_weinberg_reproduces_f5_and_the_core():
         res = TS.sarr.impute_arrays(U, iid, father, mother, ibd, sim['pos'],
                                     phased=P if phased else None, freqs=fr, fid=fid, threads=1,
                                     use_backup=backup, mate_freqs=mf)
-        fams = F5.SniparFamilies(res['offspring'], res['parent'], iid)
+        fams = LK.SniparFamilies(res['offspring'], res['parent'], iid)
         PH = P if phased else None
-        h, V, D = F5.block_posterior(fams, U, fr, ibd, sim['pos'], core=core, PH=PH, mate=mf,
-                                     use_backup=backup)
         r = LK.block_posterior(fams, U, fr, ibd, sim['pos'], core=core, PH=PH, mate=mf,
                                use_backup=backup)
         hc = res['imputed_par_gts'][:, core]
-        assert np.array_equal(np.isnan(r.h), np.isnan(h)) and np.array_equal(np.isnan(r.h), np.isnan(hc))
-        tol = 1e-5 if mate == 'rows' else 1e-12
-        assert np.allclose(r.h, h, atol=tol, rtol=0, equal_nan=True), (seed, phased)
-        assert np.allclose(r.V, V, atol=tol, rtol=0, equal_nan=True)
-        assert np.allclose(r.D, D, atol=tol, rtol=0, equal_nan=True)
-        assert np.allclose(r.h, hc, atol=1e-5, equal_nan=True)
+        assert np.array_equal(np.isnan(r.h), np.isnan(hc))
+        assert np.allclose(r.h, hc, atol=1e-5, equal_nan=True), (seed, phased)
+        assert np.all(r.V[np.isfinite(r.V)] >= -1e-12)
+        assert np.all(r.D[np.isfinite(r.D)] >= -1e-12)
 
 
 @needs_fork
@@ -567,7 +554,7 @@ def test_explicit_hardy_weinberg_and_mate_prior_equal_the_core():
         res = TS.sarr.impute_arrays(U, iid, father, mother, ibd, sim['pos'],
                                     phased=P if phased else None, freqs=fr, fid=fid, threads=1,
                                     use_backup=False, mate_freqs=mf)
-        fams = F5.SniparFamilies(res['offspring'], res['parent'], iid)
+        fams = LK.SniparFamilies(res['offspring'], res['parent'], iid)
         n = fams.n
         side = np.broadcast_to(LK.hwe(fr)[None], (n,) + fr.shape + (3,))
         mis = side.copy()
@@ -611,7 +598,7 @@ def test_core_reads_case_b_shared_haplotype():
     res = TS.sarr.impute_arrays(U, iid.astype(str), father.astype(str), mother.astype(str), ibd,
                                 sim['pos'], phased=PH, freqs=fr, fid=fid.astype(str), threads=1,
                                 use_backup=False)
-    fams = F5.SniparFamilies(res['offspring'], res['parent'], iid)
+    fams = LK.SniparFamilies(res['offspring'], res['parent'], iid)
     a = LK.block_posterior(fams, U, fr, ibd, sim['pos'], PH=PH, core_hap_read=False)
     b = LK.block_posterior(fams, U, fr, ibd, sim['pos'], PH=PH, core_hap_read=True)
     hc = res['imputed_par_gts']

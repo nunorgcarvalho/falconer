@@ -39,7 +39,7 @@ import falconer.fam_impute as fi  # noqa: E402
 from falconer.fam_impute import transmission as T  # noqa: E402
 from falconer.fam_impute._messages import message_plan  # noqa: E402
 from falconer.fam_impute._snipar_lik import block_posterior, ParentPrior  # noqa: E402
-from falconer.fam_impute._snipar_pcov import SniparFamilies, NAN_INT  # noqa: E402
+from falconer.fam_impute._snipar_lik import SniparFamilies, NAN_INT  # noqa: E402
 from falconer.fam_impute.transmission._compile import _pair_code  # noqa: E402
 from falconer.fam_impute.transmission._readout import read_configs, single_locus_weights  # noqa: E402
 from falconer.fam_impute.transmission._states import StateSpace  # noqa: E402

@@ -15,7 +15,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import numpy as np  # noqa: E402
 
-from falconer.ped_impute import pairs as Pa, plots as PL, types as T, validate as V  # noqa: E402
+from falconer.ped_impute import pairs as Pa, types as T  # noqa: E402
+from falconer.ped_impute.eval import plots as PL, validate as V  # noqa: E402
 
 
 def test_metrics_calibrated_and_overconfident():

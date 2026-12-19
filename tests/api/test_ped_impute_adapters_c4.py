@@ -25,7 +25,8 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from falconer.ped_impute import schema as S  # noqa: E402
-from falconer.ped_impute.adapters import hapibd, ibdkin, ibis, pofo, probabilistic  # noqa: E402
+from falconer.ped_impute.adapters import hapibd  # noqa: E402
+from falconer.ped_impute.adapters._archive import ibdkin, ibis, pofo, probabilistic  # noqa: E402
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'c4')
 P = lambda n: os.path.join(DATA, n)  # noqa: E731

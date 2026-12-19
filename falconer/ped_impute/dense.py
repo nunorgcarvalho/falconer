@@ -384,7 +384,7 @@ def _glue_bridge_pair(M_full, V1, h1, V2, h2, cut):
                     seen_ek.add(ek)
                     q2 = P2.quotient()
                     nd2 = q2.node_of_row
-                    ty2 = Se._Typer(q2)
+                    ty2 = Sl.Typer(q2)
                     if M_full.mapped(ty2.relationship(int(nd2[u_loc]), int(nd2[v_loc]))) != code_uv:
                         continue
                     rel12 = ty2.all_pairs(nd2)
@@ -526,7 +526,7 @@ def _glue_cut_vertex_pair(M_full, V1, h1, V2, h2, cut):
             continue
         q = P_glued.quotient()
         nd = q.node_of_row
-        ty = Se._Typer(q)
+        ty = Sl.Typer(q)
         rel = ty.all_pairs(nd)
         ok = True
         dE = 0.0
@@ -622,7 +622,7 @@ def _glue_tree_assignment(M_full, plan, brs, assign, cut_codes, bfs_edges):
                     seen_ek.add(ek)
                     q2 = P2.quotient()
                     nd2 = q2.node_of_row
-                    ty2 = Se._Typer(q2)
+                    ty2 = Sl.Typer(q2)
                     if M_full.mapped(ty2.relationship(int(nd2[u_loc]), int(nd2[v_loc]))) != code_uv:
                         continue
                     rel2 = ty2.all_pairs(nd2)
@@ -662,7 +662,7 @@ def _glue_tree_assignment(M_full, plan, brs, assign, cut_codes, bfs_edges):
                     continue
                 q = P_glued.quotient()
                 nd = q.node_of_row
-                ty = Se._Typer(q)
+                ty = Sl.Typer(q)
                 rel = ty.all_pairs(nd)
                 ok = True
                 dE = 0.0
@@ -696,7 +696,7 @@ def _glue_tree_assignment(M_full, plan, brs, assign, cut_codes, bfs_edges):
     # Compute exact full-block score parts on P_full
     q = P_full.quotient()
     nd = q.node_of_row
-    ty = Se._Typer(q)
+    ty = Sl.Typer(q)
     rel = ty.all_pairs(nd)
     E0 = sum(M_full.delta(k, M_full.mapped(c)) for k, c in M_full.skeleton_rel().items())
     E = sum(M_full.delta(k, M_full.mapped(c)) for k, c in rel.items()) - E0
@@ -1133,7 +1133,7 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
     br_out = Se.BlockResult(block=M_full.block, reps=M_full.reps, hypotheses=hyps_out,
                             residual=residual, approximate=approximate, pair_post=pair_post,
                             unlisted=unl, stats=stats, pair_post_kept=kept_post,
-                            ids=M_full.ids, scorer='composite')
+                            ids=M_full.ids)
     br_out._model = M_full
     return br_out
 

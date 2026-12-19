@@ -406,7 +406,7 @@ def _called_set(called):
 
 
 def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unoriented=(),
-                 orientation_prior=None, links=(), called=None, **kw):
+                 orientation_prior=None, called=None, **kw):
     """Stage B on a window (`couple_window` output), per chromosome: {chrom: ChromTrace}
     (`trace_pedigree`, whose keywords it takes).
 
@@ -421,7 +421,6 @@ def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unorient
                (`called`) is unlabeled: her label is what segments' haplotype indices tell,
                and she has none.  A `LabelModel` is used as given (her origin evidence, if
                any, still labels her)
-    links      `LinkInput`s in the window's local node indices (TM-2c; `outside_links`)
     called     ids of the people with IBD calls (`trace_pedigree`); None: everyone"""
     from ._maps import resolve_labels
     nodes = np.asarray(win['nodes'])
@@ -438,7 +437,7 @@ def trace_window(win, ids, segments, maps, labels=None, *, chroms=None, unorient
                             any(labels.prior(gid[i]) != 0.5 for i in np.flatnonzero(lab)))
     cp = compile_pedigree(win['mother'], win['father'], genotyped=gen, labeled=lab,
                           targets=win['targets'], sex=win['sex'], unoriented=uo,
-                          orientation='track' if track_o else 'exchangeable', links=links)
+                          orientation='track' if track_o else 'exchangeable')
     cpri = {}
     for (a, b), pr in (orientation_prior or {}).items():
         if int(a) in loc and int(b) in loc:
@@ -453,7 +452,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                    opts=None, tol_cm=0.0, merge_tol_cm=None, kmax=2, edge_cm=1e-3,
                    unconstrained=None, masked_regions=None, mask_rule='piece',
                    mask_min_piece_cm=None, min_weight=1e-9, max_cum_mass=1.0,
-                   renormalize_weights=False, configs=True, lazy=False, config_links=False,
+                   renormalize_weights=False, configs=True,
                    lumped=False, static_route=False, called=None):
     """Stage B on a compiled pedigree, per chromosome: {chrom: ChromTrace}.  No couple is
     assumed: the observed people are the compiled pedigree's genotyped ones and the targets
@@ -563,13 +562,13 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
             elif not shares[j] and (o < 0 or (not ev and p0 == 0.5)):
                 fixed[b] = 0                             # free: dropped, side-coded
                 own.append((pid, b))
-        sp = StateSpace(cp, fixed, lazy=lazy)
+        sp = StateSpace(cp, fixed)
         sp._part_memo = part_memo                        # keyed by the slot codes (cp only)
         spec = ChainSpec.build(sp, maps, ch, labels, ids_obs, const_prior=constant_prior)
         exact_limit, exact_reason, exact_seconds = None, None, 0.0
         cx = window_complexity(cp, fixed) if rcfg is not None else None
         route_lump = (rcfg is not None and lumped and lumped != 'always'
-                      and not (lazy and cp.links) and _should_route_lumped(cx, rcfg))
+                      and _should_route_lumped(cx, rcfg))
         try:
             tr = build_track(sp, ids_obs, segments, ch, L, tol_cm=tol_cm, kmax=kmax,
                              edge_cm=edge_cm, unconstrained=free,
@@ -586,9 +585,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
                 else:
                     res = run_chain(spec, tr, opts, prepared=prep)
             except LimitExceeded as e:
-                if exact_limit is not None:
-                    raise
-                if not lumped or (lazy and cp.links):
+                if exact_limit is not None or not lumped:
                     raise
                 exact_limit, exact_reason = e.what, str(e)
                 exact_seconds = time.time() - t0
@@ -643,7 +640,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
             b = cp.label_bit.get(v)
             if b is not None and b not in fixed:
                 lab.append((j, b, int(cp.label_orientation.get(b, -1))))
-        h_k = sp._kernel(lazy_ok=True) if not sp.has_links else None
+        h_k = sp._kernel()
         c_words = getattr(res, '_c_words', None)
         c_post = getattr(res, '_c_post', None)
         c_off = getattr(res, '_c_off', None)
@@ -651,7 +648,7 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
             # all labels at once per site: P(bit b, xor its orientation bit, is 1)
             bb = np.array([b for _, b, _ in lab], np.int64)
             ob = np.array([o for _, _, o in lab], np.int64)
-            if h_k is not None and c_words is not None:
+            if c_words is not None:
                 arrs = _kernel.label_post(c_words, c_post, c_off, h_k.W, bb, ob)
             else:
                 arrs = np.empty((len(lab), res.pos.size))
@@ -697,138 +694,41 @@ def trace_pedigree(cp, ids, segments, maps, labels=None, *, chroms=None, constan
         side_coded = {pid for pid, _ in own}
         ct.side_coded = sorted(side_coded)
         if configs:
-            if h_k is not None and not config_links:
-                from ._readout import ConfigTable
-                if c_words is None:
-                    K_ = res.pos.size
-                    lens_ = np.array([P.shape[0] for P in res.live], np.int64)
-                    c_off = np.zeros(K_ + 1, np.int64)
-                    if K_:
-                        c_off[1:] = np.cumsum(lens_)
-                    tot_ = int(c_off[-1])
-                    if tot_:
-                        c_words = _kernel.to_words(np.concatenate(res.live, axis=0), h_k.W)
-                        c_post = np.ascontiguousarray(
-                            np.concatenate([np.asarray(w, np.float64) for w in res.post]),
-                            dtype=np.float64,
-                        )
-                    else:
-                        c_words = np.zeros((0, h_k.W), np.uint64)
-                        c_post = np.zeros(0, np.float64)
-                lab_obs = cp.labeled[cp.observed]
-                obs_kind = np.array(
-                    [0 if not lab_obs[j] else (2 if ids_obs[j] in side_coded else 1)
-                     for j in range(len(ids_obs))],
-                    dtype=np.int8,
-                )
-                cfg_ncls, cfg_slots, sptr, scid, sw, dropped = _kernel.extract_configs(
-                    h_k, c_words, c_post, c_off, obs_kind, min_weight,
-                    max_cum_mass=mcm, renormalize=renorm,
-                )
-                ct._cfg_table = ConfigTable.from_c_slots(ids_obs, tids, obs_kind,
-                                                         cfg_ncls, cfg_slots)
-                ct._site_ptr, ct._site_cid, ct._site_w = sptr, scid, sw
-                ct.configs = [(scid[sptr[k]:sptr[k + 1]], sw[sptr[k]:sptr[k + 1]])
-                              for k in range(res.pos.size)]
-                ct.diagnostics['dropped_mass'] = dropped
-            else:
-                keys, kidx = [], {}
-                kmemo = key_memo.setdefault(frozenset(side_coded), {})   # Partition -> key
-                per = []
-                dropped = 0.0
-                prev = None                                  # (live set, parts, index)
-                use_cum = 0.0 < mcm < 1.0
-                for k in range(res.pos.size):
-                    P = res.live[k]
-                    if prev is not None and (P is prev[0] or (P.shape == prev[0].shape
-                                                              and np.array_equal(P, prev[0]))):
-                        parts, pix = prev[1], prev[2]  # the same live set as the site before
-                    else:
-                        parts, pix = sp.configurations(P, links=config_links)
-                        prev = (P, parts, pix)
-                    w = np.bincount(pix, weights=np.asarray(res.post[k], float),
-                                    minlength=len(parts))
-                    # Merge equal keys (exchangeable relabelings) before weight filtering so
-                    # the Python path matches `tm_extract_configs` identically.
-                    key_w = {}
-                    for p in range(len(parts)):
-                        wp = float(w[p])
-                        key = kmemo.get(parts[p])
-                        if key is None:
-                            key = kmemo[parts[p]] = _config_key(parts[p], cp, ids_obs, tids,
-                                                                side_coded)
-                        key_w[key] = key_w.get(key, 0.0) + wp
-                    if not key_w:
-                        per.append((np.zeros(0, np.int64), np.zeros(0, np.float64)))
-                        continue
-                    items = list(key_w.items())
-                    if not use_cum and not renorm:
-                        kept_items = [(ky, wk) for ky, wk in items if wk >= min_weight]
-                        dr_k = sum(wk for _, wk in items if wk < min_weight)
-                        if not kept_items:
-                            best_item = max(items, key=lambda kv: kv[1])
-                            kept_items = [best_item]
-                            dr_k = max(0.0, dr_k - best_item[1])
-                    else:
-                        tot_w = sum(wk for _, wk in items)
-                        max_w = max(wk for _, wk in items)
-                        thr = float(min_weight) * tot_w
-                        eff_min = thr if max_w >= thr else 0.5 * max_w
-                        cand_items = [(ky, wk) for ky, wk in items if wk >= eff_min]
-                        if use_cum and len(cand_items) > 1:
-                            cand_items.sort(key=lambda kv: (-kv[1], kv[0]))
-                            target = mcm * tot_w
-                            cum = cand_items[0][1]
-                            cut_w = cand_items[0][1]
-                            n_sel = 1
-                            for idx_i in range(1, len(cand_items)):
-                                wi = cand_items[idx_i][1]
-                                if cum < target:
-                                    cum += wi
-                                    cut_w = wi
-                                    n_sel = idx_i + 1
-                                elif cut_w - wi <= 1e-11 * cut_w + 1e-13:
-                                    cum += wi
-                                    n_sel = idx_i + 1
-                                else:
-                                    break
-                            cand_items = cand_items[:n_sel]
-                        kept_sum = sum(wk for _, wk in cand_items)
-                        dr_k = max(0.0, tot_w - kept_sum)
-                        if renorm and kept_sum > 0.0:
-                            inv_s = 1.0 / kept_sum
-                            kept_items = [(ky, wk * inv_s) for ky, wk in cand_items]
-                        else:
-                            kept_items = cand_items
-                    dropped = max(dropped, float(dr_k))
-                    pairs = []
-                    for key, wk in kept_items:
-                        q = kidx.get(key)
-                        if q is None:
-                            q = kidx[key] = len(keys)
-                            keys.append(key)
-                        pairs.append((q, wk))
-                    pairs.sort(key=lambda x: x[0])
-                    ix = np.array([q for q, _ in pairs], np.int64)
-                    ww = np.array([wk for _, wk in pairs], np.float64)
-                    per.append((ix, ww))
-                ct.configs, ct.keys = per, keys
-                ct.diagnostics['dropped_mass'] = dropped
+            from ._readout import ConfigTable
+            if c_words is None:
+                K_ = res.pos.size
+                lens_ = np.array([P.shape[0] for P in res.live], np.int64)
+                c_off = np.zeros(K_ + 1, np.int64)
+                if K_:
+                    c_off[1:] = np.cumsum(lens_)
+                tot_ = int(c_off[-1])
+                if tot_:
+                    c_words = _kernel.to_words(np.concatenate(res.live, axis=0), h_k.W)
+                    c_post = np.ascontiguousarray(
+                        np.concatenate([np.asarray(w, np.float64) for w in res.post]),
+                        dtype=np.float64,
+                    )
+                else:
+                    c_words = np.zeros((0, h_k.W), np.uint64)
+                    c_post = np.zeros(0, np.float64)
+            lab_obs = cp.labeled[cp.observed]
+            obs_kind = np.array(
+                [0 if not lab_obs[j] else (2 if ids_obs[j] in side_coded else 1)
+                 for j in range(len(ids_obs))],
+                dtype=np.int8,
+            )
+            cfg_ncls, cfg_slots, sptr, scid, sw, dropped = _kernel.extract_configs(
+                h_k, c_words, c_post, c_off, obs_kind, min_weight,
+                max_cum_mass=mcm, renormalize=renorm,
+            )
+            ct._cfg_table = ConfigTable.from_c_slots(ids_obs, tids, obs_kind,
+                                                     cfg_ncls, cfg_slots)
+            ct._site_ptr, ct._site_cid, ct._site_w = sptr, scid, sw
+            ct.configs = [(scid[sptr[k]:sptr[k + 1]], sw[sptr[k]:sptr[k + 1]])
+                          for k in range(res.pos.size)]
+            ct.diagnostics['dropped_mass'] = dropped
         ct.diagnostics['B'] = int(cp.B)
         ct.diagnostics['fixed'] = len(fixed)
-        ct.diagnostics['links'] = len(cp.links)
-        ct.diagnostics['link_bits'] = int(sum(len(G['bits']) for G in cp.links))
-        if cp.links:
-            # mass on states with some link on, over the sites
-            on = []
-            for k in range(res.pos.size):
-                P = res.live[k]
-                m = np.zeros(P.shape[0], bool)
-                for G in cp.links:
-                    for b in G['bits']:
-                        m |= sp.bit(P, b).astype(bool)
-                on.append(float(res.post[k][m].sum()))
-            ct.diagnostics['link_on_mean'] = float(np.mean(on)) if on else 0.0
         ct.seconds = time.time() - t0
         out[ch] = ct
     return out
@@ -866,7 +766,7 @@ def _with_targets(win, extra):
 
 def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3,
                  fallback_degree=2, fallback_scope='chromosome', chroms=None,
-                 mask_outside=True, unconstrained=None, links=None, lumped=True, called=None,
+                 mask_outside=True, unconstrained=None, lumped=True, called=None,
                  extra_targets=None, windows=None, max_genotyped_relatives=None,
                  static_route=False, mode=None, preset=None, **kw):
     """Stage B on a couple (module notes): a `CoupleTrace`, or None when the couple has no
@@ -965,28 +865,20 @@ def trace_couple(fam, couple, segments, maps, labels=None, *, ids=None, degree=3
     has = _called_set(called)
 
     def mask(win):
-        """(unconstrained pairs, links, builder info) of a window (over its called members)."""
+        """Unconstrained pairs of a window (over its called members)."""
         if has is not None:
             gen = np.asarray(win['genotyped'], bool)
             ok = np.array([str(ids[int(v)]) in has for v in np.asarray(win['nodes']).tolist()],
                           bool)
             win = dict(win, genotyped=gen & ok)
         if not mask_outside:
-            return extra, [], None
-        if links is None:
-            return outside_pairs(fam, win, ids) + extra, [], None
-        from ._links import outside_links
-        L, unc, info = outside_links(fam, win, ids, **links)
-        return unc + extra, L, info
+            return extra
+        return outside_pairs(fam, win, ids) + extra
 
     def run(win, chs_):
-        unc, L, info = mask(win)
-        out_ = trace_window(win, ids, segments, maps, labels, chroms=chs_, unconstrained=unc,
-                            links=L, lumped=lumped, static_route=static_route, called=has, **kw)
-        if info is not None:
-            for r in out_.values():
-                r.diagnostics['link_build'] = dict(info)
-        return out_
+        return trace_window(win, ids, segments, maps, labels, chroms=chs_,
+                            unconstrained=mask(win), lumped=lumped,
+                            static_route=static_route, called=has, **kw)
 
     # Static cap-2 routing (FALC-A2): skip degree-3 completely on extreme windows
     if rcfg is not None and fallback_degree is not None and int(degree) > int(fallback_degree):

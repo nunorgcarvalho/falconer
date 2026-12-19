@@ -919,42 +919,7 @@ def _realize(fam, obs, Kb, Sb, M, slots):
     return Kr, Sr, Mr, int((~found).sum()), int(desc.any(axis=1).sum())
 
 
-def _decompose(fam, obs, Kc, K, s, rep, slots, var_t, tau2_self, assumed=None):
-    """theta_perp per class (glaive's decomposition) for one target: classes from the
-    skeleton (types through genotyped intermediaries) and the expected degrees `Kc`; the
-    per-class solves on the mode's K and s."""
-    i = int(np.flatnonzero(obs == rep)[0])
-    others = np.flatnonzero((obs != rep) & (Kc[:, i] > 1e-6))
-    deg, types = classify(fam, rep, slots, obs[others], Kc[others, i], assumed)
-    members = {c: [] for c in THETA_PERP_CLASSES}
-    classes = {'self'}
-    for k, (d, ty) in enumerate(zip(deg, types)):
-        j = int(others[k])
-        if ty is not None:
-            classes.add(ty)
-            members[_TYPE_CAT[ty]].append(j)
-        if 1 <= d <= _MAX_CLASS_DEGREE:
-            members['deg_eq%d' % d].append(j)
-            for kk in range(d, _MAX_CLASS_DEGREE + 1):
-                members['deg_leq%d' % kk].append(j)
-            if ty is None:
-                classes.add('deg%d' % d)
-    out = np.zeros(len(THETA_PERP_CLASSES))
-    done = {}
-    for c, js in members.items():
-        if not js:
-            continue
-        key = tuple(sorted(js))
-        if key not in done:
-            idx = np.array([i] + list(key))
-            sv = s[idx]
-            try:
-                x = np.linalg.solve(K[np.ix_(idx, idx)], sv)
-            except np.linalg.LinAlgError:
-                x = np.linalg.lstsq(K[np.ix_(idx, idx)], sv, rcond=None)[0]
-            done[key] = min(max(1.0 - (var_t - float(sv @ x)) / tau2_self, 0.0), 1.0)
-        out[_CAT[c]] = done[key]
-    return out, ';'.join(sorted(classes))
+from ._blup import GaussianPlanBuilder, decompose_theta_perp as _decompose
 
 
 # ---- the parental path ---------------------------------------------------------------------------
@@ -990,22 +955,10 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
     uncapped = _uncapped_sets(groups)
     groups, n_capped = cap_groups(groups, tg.rep, structure_score(fam, tg), max_relatives)
     realized = kinship == 'realized'
-
-    tau2 = np.empty(t)
-    var_t = np.empty(t)
-    tau2_self = np.empty(t)
-    group = np.empty(t, dtype=np.int64)
-    solver = np.empty(t, dtype=object)
-    by = np.full((t, len(THETA_PERP_CLASSES)), np.nan) if decompose else None
-    classes = np.empty(t, dtype=object) if decompose else None
+    bld = GaussianPlanBuilder(fam, probands, tg, decompose, pcov)
     rep_causes = {c: np.zeros(t, dtype=bool) for c in REPAIR_CAUSES}
-    ent_t, ent_n, ent_w = [], [], []
-    p_rows, p_cols, p_vals = [], [], []
-    n_rel = np.zeros(t)
-    eff_n = np.zeros(t)
     n_miss = n_desc = 0
     alpha_min = 1.0
-    nb_t, nb_nodes, nb_w = [], [], []
 
     cid_t = fam.couple_id[tg.couple]
     phis = _group_phis(fam, [obs for obs, _, _ in groups])
@@ -1061,76 +1014,22 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
         if causes is not None:
             for c in REPAIR_CAUSES:
                 rep_causes[c][ts] |= causes[c]
-        P = M - B @ Su.T
-        P = 0.5 * (P + P.T)
-        P[np.diag_indices_from(P)] = t2
-        rep_pos = np.searchsorted(obs_n, tg.rep[ts])
-        v = np.diag(M).copy()
-        s_rep = Su[np.arange(ts.size), rep_pos]
-        k_rep = Ku[rep_pos, rep_pos]
-        tau2[ts] = t2
-        var_t[ts] = v
-        tau2_self[ts] = v - s_rep ** 2 / k_rep
-        group[ts] = g
-        solver[ts] = how
-        for k, tt in enumerate(ts):
-            w = B[k]
-            keep = np.abs(w) > _W_EPS
-            ent_t.append(np.full(int(keep.sum()), tt))
-            ent_n.append(obs_n[keep])
-            ent_w.append(w[keep])
-            used = np.abs(w) > _N_REL_EPS
-            n_rel[tt] = used.sum()
-            eff_n[tt] = (w.sum() ** 2) / (np.sum(w ** 2) + 1e-30) if used.any() else 0.0
-            if decompose:
-                by[tt], classes[tt] = _decompose(fam, obs_n, Kc, Ku, Su[k], int(tg.rep[tt]),
-                                                 tg.slots[tt], v[k], tau2_self[tt])
-        if pcov:
-            if how == 'component':
-                r, c = np.meshgrid(ts, ts, indexing='ij')
-                p_rows.append(r.ravel())
-                p_cols.append(c.ravel())
-                p_vals.append(P.ravel())
-            else:
-                p_rows.append(ts)
-                p_cols.append(ts)
-                p_vals.append(np.diag(P))
-                nb_t.append(int(ts[0]))
-                nb_nodes.append(obs_n)
-                nb_w.append(B[0])
+        bld.add_group(g, how, obs_n, ts, Ku, Su, M, B, Kc=Kc, t2=t2)
     n_pairs = n_skipped = 0
-    if pcov and len(nb_t) > 1:
+    if pcov and len(bld.nb_t) > 1:
         if realized:
-            r_, c_, v_, n_skipped = _realized_two_set(fam, tg, degree, nb_t, nb_nodes, nb_w,
-                                                      rep_causes, uncapped)
+            r_, c_, v_, n_skipped = _realized_two_set(fam, tg, degree, bld.nb_t, bld.nb_nodes,
+                                                      bld.nb_w, rep_causes, uncapped)
         else:
-            r_, c_, v_ = _two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, structure=True,
-                                  uncapped=uncapped)
-        p_rows += [r_, c_]
-        p_cols += [c_, r_]
-        p_vals += [v_, v_]
+            r_, c_, v_ = _two_set(fam, tg, degree, bld.nb_t, bld.nb_nodes, bld.nb_w,
+                                  structure=True, uncapped=uncapped)
+        bld.add_two_set(r_, c_, v_)
         n_pairs = r_.size
 
-    if ent_t:
-        et, en, ew = np.concatenate(ent_t), np.concatenate(ent_n), np.concatenate(ent_w)
-    else:
-        et, en, ew = (np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0))
-    idx, rows, w = node_entries(fam, en, ew)
-    rows_u, W = assemble(t, et[idx], rows, w)
-    theta, theta_perp = accuracy(tau2, var_t, tau2_self)
-    pc = None
-    if pcov:
-        pc = sp.csr_matrix((np.concatenate(p_vals) if p_vals else np.zeros(0),
-                            (np.concatenate(p_rows) if p_rows else np.zeros(0, np.int64),
-                             np.concatenate(p_cols) if p_cols else np.zeros(0, np.int64))),
-                           shape=(t, t))
-        pc.sort_indices()
-    sl = tg.slots[tg.target]
-    status = np.where((sl >= 0) & fam.genotyped[np.maximum(sl, 0)], 0, 1).astype(np.int8)
     rep_row = fam.row[tg.rep]
     tid = np.where(tg.couple >= 0, np.char.add('c', rep_row.astype(str)),
                    np.char.add('p', rep_row.astype(str)))
-    n_nb = int(np.sum(solver == 'neighborhood'))
+    n_nb = int(np.sum(bld.solver == 'neighborhood'))
     cp = fam.couples()
     unori = int(np.sum((tg.couple >= 0) & ~fam.oriented[np.maximum(tg.couple, 0)])) if cp.n else 0
     diag = {'path': 'moments', 'kinship': kinship, 'n_groups': len(groups),
@@ -1147,13 +1046,7 @@ def structure_plan(fam, probands, *, kinship='expected', degree=3, max_component
         if n_skipped:
             diag['pcov_offdiag_skipped_repaired'] = int(n_skipped)
     diag.update(_solver_diagnostics(groups, max_relatives, n_capped, n_pairs))
-    return GaussianPlan(
-        key=key, rows=rows_u, W=W, probands=probands, target=tg.target, theta=theta,
-        theta_perp=theta_perp, tau2=tau2, status=status, var_target=var_t,
-        n_relatives=n_rel, eff_n_relatives=eff_n, target_ids=tid, weights='blup', pcov=pc,
-        diagnostics=diag, slots=tg.slots, rep=tg.rep, rep_row=rep_row, group=group,
-        solver=solver.astype(str), tau2_self=tau2_self, theta_perp_by=by,
-        classes=None if classes is None else classes.astype(str))
+    return bld.finish(GaussianPlan, key, diag)
 
 
 def _realized_two_set(fam, tg, degree, nb_t, nb_nodes, nb_w, rep_causes, uncapped=None):

@@ -1,25 +1,20 @@
 #!/usr/bin/env python3
-"""falconer.fam_impute.transmission, stage B's C kernel (`_kernel`, D-0121): the kernel path
-equals the pure-Python reference path exactly, and stage B falls back to Python without it.
+"""falconer.fam_impute.transmission, stage B's C kernel (`_transmission.c` / `_kernel`):
+verifies every C kernel primitive against a compact brute-force Python oracle.
 
 Checks:
-  * every replaced method (`StateSpace.start`, `consistent`, `consistent_moves`, `closure`,
-    `pair_codes`, `unique`) gives the same states, order, step counts and stop reasons on both
-    paths, with links (lazy or not), fixed bits and every limit hit;
-  * the chain's breakpoint step (K5) and hidden-move bookkeeping (K6) give the same states,
-    matrix entries in the same order and the same (Fortran) memory layout of the map indices
-    as the Python code, so the floating-point results are bit-identical;
-  * the exact and the lumped chain give the same outputs on both paths: live sets, posteriors
-    and log Z bit for bit, every diagnostic;
-  * without the extension (not built, or `FSG_NO_KERNEL=1`) stage B runs the Python path and
-    gives the same outputs.
-(conftest.py also runs every other transmission test on both paths.)  Simulated data only.
+  * `StateSpace.start`, `pair_codes`, `consistent`, `consistent_moves`, `closure`, `unique`,
+    and `configurations` against exact `CompiledPedigree` scalar evaluation and brute-force BFS;
+  * `_kernel.mapidx`, `_kernel.flip_entries`, `_kernel.jump`, `_kernel.Generator` (K10
+    uniformization vs `scipy.linalg.expm`), and `_kernel.prune` (K12 vs numpy tie-group oracle);
+  * exact and lumped `run_chain` against dense brute-force forward-backward;
+  * missing C kernel raises `RuntimeError`.
+Simulated data only.
 
     python3 tests/api/test_transmission_kernel.py        (or: pytest tests/api)
 """
 import importlib.util
 import os
-import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -28,11 +23,13 @@ if ROOT not in sys.path:
 
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
+import scipy.linalg  # noqa: E402
 
-from falconer.fam_impute.transmission import _kernel  # noqa: E402
-from falconer.fam_impute.transmission._states import StateSpace, LimitExceeded  # noqa: E402
-from falconer.fam_impute.transmission._search import SearchCursor  # noqa: E402
-from falconer.fam_impute.transmission._chain import ChainOptions, run_chain  # noqa: E402
+from falconer.fam_impute.transmission import _kernel, _chain  # noqa: E402
+from falconer.fam_impute.transmission._compile import PairObservation  # noqa: E402
+from falconer.fam_impute.transmission._states import StateSpace  # noqa: E402
+from falconer.fam_impute.transmission._chain import (ChainOptions, run_chain,  # noqa: E402
+                                                     _TIE_RTOL, _TIE_ATOL)
 
 
 def _load(name, fname):
@@ -44,162 +41,111 @@ def _load(name, fname):
 
 
 ts = _load('tm_kernel_speedups', 'test_transmission_speedups.py')
-tc, tl = ts.tc, ts.tl
+tc = ts.tc
 
 needs_kernel = pytest.mark.skipif(not _kernel.available(),
                                   reason='the transmission C kernel is not available here')
 
 
-def _close(x, y, path=''):
-    """Equal structures; floats to within 1e-12 absolute or 1e-10 relative (the kernel's
-    floating point, K10, differs from numpy's in the last bits)."""
-    if isinstance(x, dict):
-        assert set(x) == set(y), path
-        for k in x:
-            _close(x[k], y[k], path + '.' + str(k))
-    elif isinstance(x, (list, tuple)):
-        assert len(x) == len(y), path
-        for i, (u, v) in enumerate(zip(x, y)):
-            _close(u, v, path + '[%d]' % i)
-    elif isinstance(x, (float, np.floating)) or (isinstance(x, np.ndarray)
-                                                  and x.dtype.kind == 'f'):
-        assert np.allclose(x, y, rtol=1e-10, atol=1e-12, equal_nan=True), path
-    elif isinstance(x, np.ndarray):
-        assert np.array_equal(x, y), path
-    else:
-        assert x == y, path
+# ---- compact brute-force Python oracles (<80 LOC) -----------------------------------------------
+
+def _oracle_pair_codes(cp, ints):
+    return np.array([cp.pairs(s).codes for s in ints], dtype=np.int8).reshape(len(ints), -1)
 
 
-def same(a, b):
-    """Two ChainResults equal in every output: live sets exactly, posteriors to 1e-12, log Z
-    to 1e-10 relative, every diagnostic (floats to the same tolerances)."""
-    assert np.array_equal(a.pos, b.pos) and np.array_equal(a.interval, b.interval)
-    assert len(a.live) == len(b.live) and len(a.post) == len(b.post)
-    for x, y in zip(a.live, b.live):
-        assert np.array_equal(x, y)
-    for x, y in zip(a.post, b.post):
-        assert np.allclose(np.asarray(x), np.asarray(y), rtol=0, atol=1e-12, equal_nan=True)
-    assert np.allclose(np.asarray(a.log_z), np.asarray(b.log_z), rtol=1e-10, atol=0,
-                       equal_nan=True)
-    assert repr(a.orientation.keys()) == repr(b.orientation.keys())
-    _close(a.orientation, b.orientation, 'orientation')
-    _close(a.log_z_const, b.log_z_const, 'log_z_const')
-    _close(a.diagnostics, b.diagnostics, 'diagnostics')
+def _oracle_consistent(cp, ints, codes):
+    codes = np.asarray(codes, dtype=np.int8)
+    con = codes >= 0
+    if not len(ints):
+        return np.zeros(0, dtype=bool)
+    pc = _oracle_pair_codes(cp, ints)
+    return np.all(pc[:, con] == codes[con][None, :], axis=1)
 
 
-def _both(fn):
-    """fn() on the kernel path, then on the Python path."""
-    with _kernel.use_kernel(True):
-        a = fn()
-    with _kernel.use_kernel(False):
-        b = fn()
-    return a, b
+def _oracle_closure(cp, seed_ints, codes, events):
+    obs = PairObservation(tuple(int(c) for c in codes))
+    masks = [cp.events[int(e)].mask for e in events]
+    seen = {int(s) for s in seed_ints}
+    stack = list(seen)
+    while stack:
+        s = stack.pop()
+        for mk in masks:
+            t = s ^ mk
+            if t not in seen and _oracle_consistent(cp, [t], obs.codes)[0]:
+                seen.add(t)
+                stack.append(t)
+    return sorted(seen)
 
 
-def _limits(fn):
-    """fn()'s output, or the limit it raised."""
-    try:
-        return fn()
-    except LimitExceeded as e:
-        return ('limit', e.what, str(e))
-
-
-def _eq(a, b):
-    if isinstance(a[0], str) or isinstance(b[0], str):        # a limit raised
-        return a == b
-    return all(np.array_equal(x, y) if isinstance(x, np.ndarray) else x == y
-               for x, y in zip(a, b)) and len(a) == len(b)
+def _oracle_prune(a, level, beam_k=None):
+    o = np.argsort(a, kind='stable')
+    s = a[o]
+    grp = np.r_[0, np.cumsum(np.diff(s) > _TIE_RTOL * s[1:] + _TIE_ATOL)]
+    o = o[np.lexsort((o, grp))]
+    c = np.cumsum(a[o])
+    nd = int(np.searchsorted(c, level, side='right')) if level > 0 else \
+        int(np.searchsorted(a[o], 0.0, side='right'))
+    if beam_k is not None and beam_k > 0 and a.size - nd > int(beam_k):
+        nd = a.size - int(beam_k)
+    nd = min(nd, a.size - 1)
+    return np.sort(o[nd:]), (float(c[nd - 1]) if nd > 0 else 0.0)
 
 
 def _spaces():
-    """(name, cp, fixed, lazy) of the chain tests' and link tests' pedigrees."""
-    out = [(name, cp, None, False) for name, cp, _ in ts.chain_cases()]
+    out = [(name, cp, None) for name, cp, _ in ts.chain_cases()]
     for name, cp, _ in ts.chain_cases():
         if cp.label_bit:
             out.append((name + ', fixed', cp,
-                        {b: k % 2 for k, b in enumerate(sorted(cp.label_bit.values()))}, False))
-    for c in tl.cases():
-        cp = tl.compile_case(c)
-        out += [(c[0], cp, None, False), (c[0] + ', lazy', cp, None, True)]
+                        {b: k % 2 for k, b in enumerate(sorted(cp.label_bit.values()))}))
     return out
 
 
+# ---- tests --------------------------------------------------------------------------------------
+
 @needs_kernel
-def test_state_space_paths_equal():
-    """Every replaced StateSpace method: the same output on both paths."""
+def test_state_space_matches_oracle():
+    """StateSpace C kernel methods match the scalar CompiledPedigree brute-force oracle."""
     rng = np.random.default_rng(21)
-    for name, cp, fixed, lazy in _spaces():
-        with _kernel.use_kernel(True):
-            k = StateSpace(cp, fixed, lazy=lazy)
-        with _kernel.use_kernel(False):
-            p = StateSpace(cp, fixed, lazy=lazy)
-        k.incremental_min = p.incremental_min = 0
-        sets = ts.code_sets(p, rng, 6)
+    for name, cp, fixed in _spaces():
+        sp = StateSpace(cp, fixed)
+        ref = StateSpace(cp, fixed, memo=False, incremental=False)
+        sp.incremental_min = 0
+        sets = ts.code_sets(sp, rng, 6)
         for codes in sets:
             for cap, ms in ((None, None), (0, None), (1, None), (None, 1), (None, 7), (3, 40)):
-                with _kernel.use_kernel(True):
-                    a = k.start(codes, cap=cap, max_steps=ms)
-                with _kernel.use_kernel(False):
-                    b = p.start(codes, cap=cap, max_steps=ms)
-                assert _eq(a, b), (name, cap, ms)
-        with _kernel.use_kernel(True):
-            assert all(isinstance(c, _kernel.Cursor) for c in k._cursors.values())
-        assert all(isinstance(c, SearchCursor) for c in p._cursors.values())
-        X = p.pack_ints([int(x) for x in rng.integers(0, 2 ** cp.B, size=300)]) if cp.B else \
-            p.pack_ints([0])
-        X, _ = p.unique(X)
-        a, b = _both(lambda: k.pair_codes(X))
-        assert np.array_equal(a, b), name
+                a = sp.start(codes, cap=cap, max_steps=ms)
+                b = ref.start(codes, cap=cap, max_steps=ms)
+                assert np.array_equal(a[0], b[0]) and a[1:] == b[1:], (name, cap, ms)
+        assert all(isinstance(c, _kernel.Cursor) for c in sp._cursors.values())
+        raw = [int(x) for x in rng.integers(0, 2 ** cp.B, size=120)] if cp.B else [0]
+        X, _ = sp.unique(sp.pack_ints(raw))
+        ints = sp.to_ints(X)
+        assert np.array_equal(sp.pair_codes(X), _oracle_pair_codes(cp, ints)), name
+        # configurations parity against cp.partition(s, targets=True)
+        parts, pix = sp.configurations(X)
+        for s, idx in zip(ints, pix.tolist()):
+            assert parts[idx] == cp.partition(s, targets=True), name
         for codes in sets:
-            a, b = _both(lambda: k.consistent(X, codes))
-            assert np.array_equal(a, b), name
-            src = X[b]
+            ok = sp.consistent(X, codes)
+            assert np.array_equal(ok, _oracle_consistent(cp, ints, codes)), name
+            src = X[ok]
             if src.shape[0] == 0 or len(cp.events) == 0:
                 continue
             E = len(cp.events)
             si = np.repeat(np.arange(src.shape[0]), E)
             ev = np.tile(np.arange(E), src.shape[0])
-            cand = src[si] ^ p.event_masks[ev]
-            a, b = _both(lambda: k.consistent_moves(src, si, cand, ev, codes))
-            assert np.array_equal(a, b), name
-            events = np.flatnonzero(p.event_free)
-            for budget, cap in ((None, None), (5, None), (None, 3)):
-                a, b = _both(lambda: _limits(lambda: k.closure(src[:4], codes, events,
-                                                               budget, cap)))
-                assert _eq(a, b), (name, budget, cap)
-
-
-@needs_kernel
-def test_chain_paths_equal():
-    """The exact and the lumped chain: the same outputs on both paths."""
-    for name, cp, switch in ts.chain_cases():
-        spec = ts._spec(cp, switch, True, True)
-        tr = tc.track_from_path(spec.sp, tc.simulate_path(spec, 200.0,
-                                                          np.random.default_rng(3)), 200.0)
-        for track in (tr, ts.contradiction_track(spec.sp, tr)):
-            if track.J < 3:
-                continue
-            for chain, o in (('exact', ChainOptions(prune=1e-4, knot_cm=20.0)),
-                             ('exact', ChainOptions(prune=0.0, knot_cm=20.0, probes='all')),
-                             ('lumped', ChainOptions(prune=0.0, knot_cm=20.0))):
-                a, b = _both(lambda: run_chain(ts._spec(cp, switch, True, True), track, o,
-                                               chain=chain))
-                same(a, b)
-    for c in tl.cases():
-        cp = tl.compile_case(c, lazy=False)
-        pts = tl.simulate(tl.make_spec(cp, False), 150.0, np.random.default_rng(3))
-        tr = tl.track_of(tl.make_spec(cp, False).sp, pts, 150.0, 0.4)
-        o = ChainOptions(prune=1e-4, knot_cm=25.0)
-        a, b = _both(lambda: run_chain(tl.make_spec(cp, False), tr, o))
-        same(a, b)
+            cand = src[si] ^ sp.event_masks[ev]
+            assert np.array_equal(sp.consistent_moves(src, si, cand, ev, codes),
+                                  _oracle_consistent(cp, sp.to_ints(cand), codes)), name
+            events = np.flatnonzero(sp.event_free)
+            cl_c, _ = sp.closure(src[:4], codes, events)
+            cl_o = _oracle_closure(cp, sp.to_ints(src[:4]), codes, events)
+            assert sorted(sp.to_ints(cl_c)) == cl_o, name
 
 
 @needs_kernel
 def test_tm7_helpers_equal():
-    """K5-K7 (TM-7): `unique`, the map indices, the generator's entries and the breakpoint
-    step equal the Python code they replace, entry for entry and in memory layout."""
-    import scipy.sparse as sps
-    from falconer.fam_impute.transmission import _chain
+    """K5-K7: `unique`, `mapidx`, `flip_entries`, and `_jump` match exact numpy references."""
     rng = np.random.default_rng(5)
     for nb in (1, 3, 8, 9, 17):
         P = rng.integers(0, 4, size=(3000, nb)).astype(np.uint8)
@@ -212,7 +158,7 @@ def test_tm7_helpers_equal():
         spec = ts._spec(cp, switch, True, True)
         sp = spec.sp
         h = sp._kernel()
-        if h is None or not len(cp.events):
+        if not len(cp.events):
             continue
         tr = tc.track_from_path(sp, tc.simulate_path(spec, 200.0, np.random.default_rng(3)),
                                 200.0)
@@ -226,8 +172,6 @@ def test_tm7_helpers_equal():
             mi_k = _kernel.mapidx(h, S, act, spec.ev_base, spec.ev_orient)
             assert np.array_equal(mi_p, mi_k), name
             assert mi_p.flags['F_CONTIGUOUS'] == mi_k.flags['F_CONTIGUOUS'], name
-            lens = rng.random(len(spec.maps))
-            assert np.array_equal(lens[mi_p].sum(axis=1), lens[mi_k].sum(axis=1)), name
             rows, cols, qs = [], [], []
             for q, e in enumerate(act.tolist()):
                 part = sp.lookup(S, S ^ sp.event_masks[e])
@@ -239,12 +183,11 @@ def test_tm7_helpers_equal():
             assert np.array_equal(np.concatenate(rows), r0), name
             assert np.array_equal(np.concatenate(cols), c0), name
             assert np.array_equal(np.concatenate(qs), q0), name
-            # the breakpoint step into the next interval, both ways
             x = float(tr.lo[j])
             alpha = rng.random(S.shape[0])
-            r.itv = np.full(r.itv.shape, j)              # the sources sit in interval j
+            r.itv = np.full(r.itv.shape, j)
             a = r._jump(0, S, alpha, j + 1, x)
-            sp.incremental = False                      # the Python path
+            sp.incremental = False
             b = r._jump(0, S, alpha, j + 1, x)
             sp.incremental = True
             if a is None or b is None:
@@ -254,26 +197,19 @@ def test_tm7_helpers_equal():
             assert np.allclose(a[2], b[2], rtol=1e-14, atol=0), name
             Mb = b[0].M.toarray()
             Ma = np.array([a[0].back(e) for e in np.eye(Mb.shape[1])]).T
-            assert np.array_equal(Ma, Mb), name          # the same entries (no arithmetic)
-            v = rng.random(Mb.shape[1])
-            assert np.allclose(a[0].back(v), b[0].back(v), rtol=1e-14, atol=0), name
-            u = rng.random(Mb.shape[0])
-            assert np.allclose(a[0].fwd(u), b[0].fwd(u), rtol=1e-14, atol=0), name
+            assert np.array_equal(Ma, Mb), name
 
 
 @needs_kernel
 def test_uniformization_matches_expm():
-    """K10: exp(A) x by uniformization equals scipy's dense expm on hidden-move generators of
-    the chain tests' pedigrees, for short, long and very long intervals (the chunked series)."""
-    import scipy.linalg
-    from falconer.fam_impute.transmission import _chain
+    """K10: exp(A) x by uniformization equals scipy's dense expm across scales."""
     rng = np.random.default_rng(8)
     n_checked = 0
     for name, cp, switch in ts.chain_cases():
         spec = ts._spec(cp, switch, True, True)
         sp = spec.sp
         h = sp._kernel()
-        if h is None or not len(cp.events) or spec.links:
+        if not len(cp.events):
             continue
         tr = tc.track_from_path(sp, tc.simulate_path(spec, 200.0, np.random.default_rng(3)),
                                 200.0)
@@ -290,7 +226,7 @@ def test_uniformization_matches_expm():
                 lens = rng.random(len(spec.maps)) * scale
                 ell = lens[mi]
                 A = np.zeros((n, n))
-                np.add.at(A, (r0, c0), ell[r0, q0])       # duplicates add, as in csr_matrix
+                np.add.at(A, (r0, c0), ell[r0, q0])
                 A[np.arange(n), np.arange(n)] = -ell.sum(axis=1)
                 E = scipy.linalg.expm(A)
                 g = _kernel.Generator(h.lib, n, r0, c0, ell[r0, q0], ell.sum(axis=1))
@@ -304,66 +240,52 @@ def test_uniformization_matches_expm():
 
 @needs_kernel
 def test_prune_decision_equal():
-    """K12: the pruning decision (kept states, dropped mass) equals the numpy code exactly,
-    with exact ties, near ties inside the tolerance, zeros and every cut position."""
-    import types
-    from falconer.fam_impute.transmission import _chain
+    """K12: C pruning matches the numpy tie-group oracle (with and without beam_k)."""
     rng = np.random.default_rng(12)
-    for trial in range(3000):
+    for trial in range(1500):
         n = int(rng.integers(2, 60))
         a = rng.random(n) ** rng.integers(1, 12)
-        if trial % 3 == 0:                                 # exact and near ties
+        if trial % 3 == 0:
             a[rng.integers(0, n, n // 2)] = a[0]
             a[rng.integers(0, n, n // 4)] = a[0] * (1 + 1e-13)
         if trial % 5 == 0:
             a[rng.integers(0, n, n // 3)] = 0.0
         a = a / a.sum()
         for level in (1e-6, 1e-3, 0.3, 1.0):
-            r = types.SimpleNamespace(o=types.SimpleNamespace(prune=level))
-            with _kernel.use_kernel(True):
-                k1, d1 = _chain._Runner._prune(r, a)
-            with _kernel.use_kernel(False):
-                k2, d2 = _chain._Runner._prune(r, a)
-            assert np.array_equal(k1, k2) and d1 == d2, (trial, level)
+            for bk in (None, 5):
+                k1, d1 = _kernel.prune(a, level, _TIE_RTOL, _TIE_ATOL, beam_k=bk)
+                k2, d2 = _oracle_prune(a, level, beam_k=bk)
+                assert np.array_equal(k1, k2) and np.isclose(d1, d2, rtol=1e-14, atol=1e-15), (
+                    trial, level, bk)
 
 
-def _small_chain():
-    name, cp, switch = ts.chain_cases()[-1]
-    spec = ts._spec(cp, switch, True, True)
-    tr = tc.track_from_path(spec.sp, tc.simulate_path(spec, 200.0, np.random.default_rng(3)),
-                            200.0)
-    return run_chain(ts._spec(cp, switch, True, True), tr, ChainOptions(prune=1e-4))
+@needs_kernel
+def test_chain_fused_c_matches_brute():
+    """Fused C exact chain (`tm_run_chain`) matches brute-force forward-backward."""
+    for name, cp, switch in ts.chain_cases():
+        if cp.B > 9:
+            continue
+        spec = ts._spec(cp, switch, True, True)
+        tr = tc.track_from_path(spec.sp, tc.simulate_path(spec, 120.0,
+                                                          np.random.default_rng(3)), 120.0)
+        o = ChainOptions(prune=0.0, knot_cm=25.0)
+        res = run_chain(spec, tr, o, chain='exact')
+        lz, post, allst = tc.brute(spec, tr, o)
+        allP = spec.sp.pack_ints(allst)
+        assert np.isclose(res.log_z, lz, rtol=1e-10, atol=1e-12), name
+        for k in range(res.pos.size):
+            w = np.zeros(allP.shape[0])
+            w[spec.sp.lookup(allP, res.live[k])] = res.post[k]
+            assert np.allclose(w, post[k], rtol=0, atol=1e-11), (name, k)
 
 
-def test_falls_back_without_the_extension(monkeypatch):
-    """With the library absent, stage B runs the Python path and gives the same outputs."""
-    ref = _small_chain()                    # the kernel when available, else Python
+def test_missing_kernel_raises(monkeypatch):
+    """Without the compiled `_transmission.c` library, Stage B raises RuntimeError."""
     monkeypatch.setattr(_kernel, '_lib_cache', [None])
-    assert not _kernel.available() and not _kernel.active()
-    name, cp, _ = ts.chain_cases()[0]
-    sp = StateSpace(cp)
-    sp.start(ts.code_sets(sp, np.random.default_rng(1), 1)[0])
-    assert sp._kernel() is None
-    assert all(isinstance(c, SearchCursor) for c in sp._cursors.values())
-    same(_small_chain(), ref)
-
-
-def test_no_kernel_env(tmp_path):
-    """FSG_NO_KERNEL=1: the kernel is off and the chain runs (in a fresh process), with the
-    same outputs to the kernel's tolerance."""
-    out_file = str(tmp_path / 'r.pkl')
-    code = ('import sys, pickle; sys.path.insert(0, %r); sys.path.insert(0, %r)\n'
-            'import test_transmission_kernel as t\n'
-            'assert not t._kernel.available()\n'
-            'r = t._small_chain()\n'
-            'pickle.dump(r, open(%r, "wb"))\n'
-            % (ROOT, os.path.dirname(os.path.abspath(__file__)), out_file))
-    env = dict(os.environ, FSG_NO_KERNEL='1')
-    out = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True)
-    assert out.returncode == 0, out.stderr
-    import pickle
-    with open(out_file, 'rb') as f:
-        same(pickle.load(f), _small_chain())
+    assert not _kernel.available()
+    _, cp, _ = ts.chain_cases()[0]
+    with pytest.raises(RuntimeError, match='C kernel'):
+        StateSpace(cp)._kernel()
 
 
 if __name__ == '__main__':

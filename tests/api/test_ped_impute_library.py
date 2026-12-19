@@ -18,6 +18,7 @@ import numpy as np  # noqa: E402
 from scipy import special, stats  # noqa: E402
 
 from falconer.ped_impute import library as L, types as T  # noqa: E402
+from falconer.ped_impute.eval import calibration as Cal  # noqa: E402
 from falconer.ped_impute.schema import EvidenceProfile  # noqa: E402
 
 G = 3560.0            # cM, popstatgensim's human_like map
@@ -109,7 +110,7 @@ def _synthetic(rng, n=4000):
 def _fit(codes, data):
     members = {'u1v1a2': ['u1v1a2'], 'u1v1a1': ['u1v1a1'], 'deg4': ['u3v2a2', 'u2v2a1']}
     prov = {'genome_cm': G, 'n_chrom': 22}
-    d = L.fit_profile('segments', data, codes, members=members, provenance=prov,
+    d = Cal.fit_profile('segments', data, codes, members=members, provenance=prov,
                       profile={'tool': 'simulated', 'mode': 'exact', 'min_cm': 2.0},
                       nuisance={'ibd2_zero_sd': 0.002, 'ratio_fm': 1.0},
                       sd_floor={'ibd1': 0.005, 'ibd2': 0.005, 'n_seg_merged': 1.0},
@@ -179,7 +180,7 @@ def test_pit_is_uniform_under_the_model():
     lib = _fit(codes, data)
     test_codes, test = _synthetic(np.random.default_rng(6))
     lis = test['n_seg_merged'] >= 1
-    p = L.pit(lib, {k: v[lis] for k, v in test.items()}, test_codes[lis])
+    p = Cal.pit(lib, {k: v[lis] for k, v in test.items()}, test_codes[lis])
     assert set(p) == {'u1v1a2', 'u1v1a1', 'deg4'}
     assert set(p['u1v1a2']) == {'ibd1', 'ibd2', 'n_seg_merged'} and set(p['u1v1a1']) == {'ibd1', 'n_seg_merged'}
     for c, d in p.items():

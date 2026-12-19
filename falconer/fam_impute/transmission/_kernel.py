@@ -157,6 +157,14 @@ def _lib():
     return lib
 
 
+def _require_lib():
+    """Return the loaded transmission C library or raise RuntimeError."""
+    lib = _lib()
+    if lib is None:
+        raise RuntimeError('transmission C kernel (_transmission.c) is required but unavailable')
+    return lib
+
+
 def available():
     """True when the kernel is built and loads here (whatever `use_kernel` says)."""
     return _lib() is not None
@@ -263,19 +271,53 @@ def _words_in(X, W):
 
 # ---- the plan of a compiled pedigree --------------------------------------------------------
 
+def _search_frontier(cp, sbit):
+    """Per depth d of cp._enum_order: the placed nodes, observed people, and bits read below d,
+    plus pair ordering by deepest endpoint (for C tm_splan_new memo keys)."""
+    n = int(cp.n)
+    order = list(cp._enum_order)
+    pos = [int(x) for x in cp._obs_pos]
+    depth = [0] * n
+    for d, v in enumerate(order):
+        depth[v] = d
+    before, done = {}, []
+    for v in order:
+        if pos[v] >= 0:
+            before[v] = list(done)
+            done.append(pos[v])
+    owner = {int(b): v for v in range(n) for b in cp._unit_bits[v]}
+    reads_al = [set() for _ in range(n)]
+    reads_bits = [set() for _ in range(n)]
+    for v in range(n):
+        for sr in cp._src[v]:
+            if sr[0] != OWN:
+                reads_al[v].add(int(sr[1]))
+            if sr[0] == BIT:
+                reads_bits[v].add(int(sr[2]))
+        if sbit[v] >= 0:
+            reads_bits[v].add(int(sbit[v]))
+    obs_depth = {pos[v]: depth[v] for v in range(n) if pos[v] >= 0}
+    later_al, later_ids, later_bits = set(), set(), set()
+    need_al, need_ids, need_bits = [()] * (n + 1), [()] * (n + 1), [()] * (n + 1)
+    for d in range(n - 1, -1, -1):
+        w = order[d]
+        later_al |= reads_al[w]
+        later_bits |= reads_bits[w]
+        if pos[w] >= 0:
+            later_ids.update(before[w])
+        need_al[d] = tuple(sorted(u for u in later_al if depth[u] < d))
+        need_ids[d] = tuple(sorted(j for j in later_ids if obs_depth[j] < d))
+        need_bits[d] = tuple(sorted(b for b in later_bits
+                                    if b not in owner or depth[owner[b]] < d))
+    later = np.array([max(obs_depth[a], obs_depth[b]) for a, b in cp.pair_index], np.int64)
+    pair_order = np.argsort(-later, kind='stable')
+    ld = later[pair_order]
+    n_below = [int(np.sum(ld >= d)) for d in range(n + 1)]
+    return need_al, need_ids, need_bits, pair_order, n_below
+
+
 def _flatten(cp):
-    """The kernel's view of a `CompiledPedigree`: sizes and the int32 arrays of `_FIELDS`.
-      src_kind/src_arg/src_bit (n, 2)  side u of node v is founder id src_arg (OWN), the
-          parent src_arg's maternal allele (PIN), or its allele chosen by bit src_bit (BIT)
-      obs_node (n_obs), obs_pos (n), sbit (n)  observed people; label bit (-2 unlabeled, -1
-          labeled founder)
-      pair_a, pair_b, pair_kind (P), pair_of (n_obs, n_obs)  pairs in `pair_index` order
-      grp_bits_ptr/grp_bits, grp_later, rw_ptr/rw (R, 6), raw (n, 2), later_ptr/later_grp
-          link groups in link order, their rewrites, `resolve`'s founder columns
-      order, unit_ptr/unit_bits, orient_bits, need_*_ptr/need_*, pair_order, n_below  the
-          search (`_search.SearchPlan`)
-      targets"""
-    from ._search import SearchPlan
+    """The kernel's view of a `CompiledPedigree`: sizes and the int32 arrays of `_FIELDS`."""
     n, B = int(cp.n), int(cp.B)
     NF = int(cp.n_founder_alleles)
     a = {}
@@ -312,26 +354,22 @@ def _flatten(cp):
         m = int(e.mask)
         for w in range(W):
             ev[k, w] = np.uint64((m >> (64 * w)) & 0xFFFFFFFFFFFFFFFF)
-    lo = list(cp._link_order)
-    a['grp_bits_ptr'], a['grp_bits'] = _csr([list(cp.links[g]['bits']) for g in lo])
-    a['grp_later'] = np.array([cp.links[g]['later'] for g in lo], np.int32)
-    rws = [[tuple(r) for r in rq] for g in lo for rq in cp.links[g]['rewrites']]
-    rw_ptr, rwf = _csr([[x for r in rq for x in r] for rq in rws])
-    a['rw_ptr'] = (rw_ptr // 6).astype(np.int32)
-    a['rw'] = rwf.reshape(-1, 6) if rwf.size else np.zeros((0, 6), np.int32)
-    a['later_ptr'], a['later_grp'] = _csr([[q for q, g in enumerate(lo)
-                                            if cp.links[g]['later'] == v] for v in range(n)])
-    sp = SearchPlan(cp, None)
-    a['need_al_ptr'], a['need_al'] = _csr([list(x) for x in sp.need_al])
-    a['need_ids_ptr'], a['need_ids'] = _csr([list(x) for x in sp.need_ids])
-    a['need_bits_ptr'], a['need_bits'] = _csr([list(x) for x in sp.need_bits])
+    a['grp_bits_ptr'], a['grp_bits'] = _csr([])
+    a['grp_later'] = np.zeros(0, np.int32)
+    a['rw_ptr'] = np.zeros(1, np.int32)
+    a['rw'] = np.zeros((0, 6), np.int32)
+    a['later_ptr'], a['later_grp'] = _csr([[] for _ in range(n)])
+    need_al, need_ids, need_bits, pair_order, n_below = _search_frontier(cp, a['sbit'].tolist())
+    a['need_al_ptr'], a['need_al'] = _csr([list(x) for x in need_al])
+    a['need_ids_ptr'], a['need_ids'] = _csr([list(x) for x in need_ids])
+    a['need_bits_ptr'], a['need_bits'] = _csr([list(x) for x in need_bits])
     a['unit_ptr'], a['unit_bits'] = _csr([list(cp._unit_bits[v]) for v in range(n)])
     a['order'] = np.array(cp._enum_order, np.int32)
     a['orient_bits'] = np.array(list(cp._orient_bits), np.int32)
-    a['pair_order'] = np.asarray(sp.pair_order, np.int32)
-    a['n_below'] = np.array(sp.n_below, np.int32)
+    a['pair_order'] = np.asarray(pair_order, np.int32)
+    a['n_below'] = np.array(n_below, np.int32)
     a['targets'] = np.asarray(cp.targets, np.int32)
-    sizes = dict(n=n, B=B, W=W, NF=NF, no=no, P=int(pi.shape[0]), E=E, G=len(lo),
+    sizes = dict(n=n, B=B, W=W, NF=NF, no=no, P=int(pi.shape[0]), E=E, G=0,
                  nt=int(a['targets'].size))
     return sizes, a, ev
 
@@ -340,7 +378,7 @@ class Plan:
     """A compiled pedigree in C memory (`plan(cp)`)."""
 
     def __init__(self, cp):
-        lib = _lib()
+        lib = _require_lib()
         sz, a, ev = _flatten(cp)
         arrs = [np.ascontiguousarray(a[f], np.int32).ravel() for f in _FIELDS]
         lens = [x.size for x in arrs]
@@ -707,19 +745,18 @@ def hidden(h, src, codes, act, ev_base, ev_orient, lens, budget, cap, uexp_tail=
 
 def prune(a, level, rtol, atol, beam_k=None):
     """`_Runner._prune`'s decision: (kept indices, increasing; dropped mass), matching the
-    numpy code (including optional `beam_k` live-state cap), or None when the kernel is off."""
-    if not active():
-        return None
+    tie-group specification (including optional `beam_k` live-state cap)."""
+    lib = _require_lib()
     a = np.ascontiguousarray(a, np.float64)
     keep = np.empty(a.size, np.int64)
     dr = np.zeros(1)
     bk = 0 if (beam_k is None or int(beam_k) <= 0) else int(beam_k)
     if bk:
-        nk = int(_lib().tm_prune_beam(_a(a), a.size, float(level), bk, float(rtol), float(atol),
-                                      _a(keep), _a(dr)))
+        nk = int(lib.tm_prune_beam(_a(a), a.size, float(level), bk, float(rtol), float(atol),
+                                   _a(keep), _a(dr)))
     else:
-        nk = int(_lib().tm_prune(_a(a), a.size, float(level), float(rtol), float(atol), _a(keep),
-                                 _a(dr)))
+        nk = int(lib.tm_prune(_a(a), a.size, float(level), float(rtol), float(atol), _a(keep),
+                              _a(dr)))
     return keep[:nk], float(dr[0])
 
 

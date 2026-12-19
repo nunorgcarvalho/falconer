@@ -1,18 +1,18 @@
-"""Pieces shared by the segment-tool adapters (hap-IBD, IBDkin, IBIS): id handling, the
-individuals and universe tables from a PLINK fam, and canonical pair order."""
+"""Shared helpers for `ped_impute.adapters`: PLINK `.fam`/`.psam` reading, genetic map
+interpolation, canonical pair ordering, and segment-table construction."""
 import numpy as np
 import pandas as pd
 
 from .. import schema as S
-from .king import read_fam
 
-__all__ = ['strip_fid', 'canon_ids', 'individuals_from', 'segment_table', 'map_function']
+__all__ = ['strip_fid', 'canon_ids', 'read_fam', 'individuals_from', 'segment_table',
+           'map_function', 'interpolate_cm']
 
 
 def strip_fid(ids, sep):
-    """Drop a family id from ids joined as FID<sep>IID (hap-IBD with h2est's FID_IID names,
-    IBDkin, IBIS's FID:IID).  The split is at the first `sep`; ids without it are unchanged.
-    `sep=None` returns the ids as they are."""
+    """Drop a family id from ids joined as FID<sep>IID (hap-IBD with h2est's FID_IID names).
+    The split is at the first `sep`; ids without it are unchanged.  `sep=None` returns the ids
+    as they are."""
     ids = np.asarray(ids, dtype=str)
     if sep is None:
         return ids
@@ -26,10 +26,44 @@ def canon_ids(id1, id2):
     return np.where(sw, id2, id1).astype(str), np.where(sw, id1, id2).astype(str), sw
 
 
+def _plink_map(path):
+    """{chrom: (bp, cM)} from a PLINK .map/.bim (chrom, id, cM, bp, ...)."""
+    df = pd.read_csv(path, sep=r'\s+', header=None, dtype=str, usecols=[0, 2, 3])
+    df.columns = ['chrom', 'cm', 'bp']
+    df['cm'] = pd.to_numeric(df['cm'])
+    df['bp'] = pd.to_numeric(df['bp'])
+    out = {}
+    for ch, g in df.groupby('chrom'):
+        g = g.sort_values('bp')
+        out[str(ch)] = (g['bp'].to_numpy(float), g['cm'].to_numpy(float))
+    return out
+
+
 def map_function(m):
     """A map given as a callable f(chrom, bp) -> cM, or a PLINK .map/.bim path."""
-    from .king import _map_function
-    return _map_function(m)
+    if callable(m):
+        return m
+    tab = _plink_map(m)
+
+    def f(chrom, bp):
+        if str(chrom) not in tab:
+            raise S.SchemaError('map has no chromosome %r' % chrom)
+        x, y = tab[str(chrom)]
+        return np.interp(bp, x, y)
+    return f
+
+
+def interpolate_cm(chrom, start_bp, end_bp, map):
+    """(start_cm, end_cm) interpolated through `map` (or (None, None) when `map` is None)."""
+    if map is None:
+        return None, None
+    f = map_function(map)
+    n = len(chrom)
+    sc, ec = np.full(n, np.nan), np.full(n, np.nan)
+    for ch in np.unique(chrom):
+        k = chrom == ch
+        sc[k], ec[k] = f(ch, start_bp[k]), f(ch, end_bp[k])
+    return sc, ec
 
 
 def segment_table(id1, hap1, id2, hap2, chrom, start_bp, end_bp, ibd_type, start_cm=None,
@@ -52,10 +86,38 @@ def segment_table(id1, hap1, id2, hap2, chrom, start_bp, end_bp, ibd_type, start
     return t
 
 
+def read_fam(path):
+    """A PLINK .fam or .psam as (iid, sex int8, father, mother); parents '' when absent.
+
+    .psam has a header line starting '#' (or 'IID' ...) naming IID and optionally SEX, PAT, MAT;
+    columns not named are absent."""
+    if str(path).endswith('.psam'):
+        df = pd.read_csv(path, sep=r'\s+', dtype=str, keep_default_na=False)
+        df.columns = [c.lstrip('#') for c in df.columns]
+        if 'IID' not in df.columns:
+            raise S.SchemaError('%s: no IID column' % path)
+        iid = df['IID'].to_numpy().astype(str)
+        sex = pd.to_numeric(df['SEX'], errors='coerce').to_numpy() if 'SEX' in df.columns \
+            else np.zeros(len(df))
+        fa = df['PAT'].to_numpy().astype(str) if 'PAT' in df.columns else np.full(len(df), '0')
+        mo = df['MAT'].to_numpy().astype(str) if 'MAT' in df.columns else np.full(len(df), '0')
+    else:
+        df = pd.read_csv(path, sep=r'\s+', header=None, dtype=str, keep_default_na=False)
+        if df.shape[1] < 5:
+            raise S.SchemaError('%s: a .fam has six columns' % path)
+        iid = df[1].to_numpy().astype(str)
+        sex = pd.to_numeric(df[4], errors='coerce').to_numpy()
+        fa, mo = df[2].to_numpy().astype(str), df[3].to_numpy().astype(str)
+    sex = np.nan_to_num(np.asarray(sex, dtype=np.float64), nan=0.0)
+    fa = np.where(np.isin(fa, ('0', 'NA', '.')), '', fa)
+    mo = np.where(np.isin(mo, ('0', 'NA', '.')), '', mo)
+    return iid, S.sex_from_plink(sex), fa, mo
+
+
 def individuals_from(fam, ids):
-    """(individuals, universe, known_links) from a PLINK .fam/.psam (as `king.read` does), or
-    individuals from `ids` alone (sex unknown, universe None, no links) when `fam` is None.
-    `ids` are the ids found in the evidence files; any not in the fam is a SchemaError."""
+    """(individuals, universe, known_links) from a PLINK .fam/.psam, or individuals from `ids`
+    alone (sex unknown, universe None, no links) when `fam` is None.  `ids` are the ids found
+    in the evidence files; any not in the fam is a SchemaError."""
     ids = set(ids)
     if fam is None:
         order = np.array(sorted(ids), dtype=str)

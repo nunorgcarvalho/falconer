@@ -32,7 +32,6 @@ Tables.
    IID.  `fam` gives sex, the universe and documented parents as in the KING adapter.
 """
 import glob as _glob
-import gzip
 import os
 
 import numpy as np
@@ -93,13 +92,7 @@ def read_ibd(ibd, *, map=None, fid_sep=None):
     end = pd.to_numeric(df['end_bp']).to_numpy(np.int64)
     cm = pd.to_numeric(df['cM']).to_numpy(np.float64)
     chrom = df['chrom'].to_numpy(str)
-    sc = ec = None
-    if map is not None:
-        f = C.map_function(map)
-        sc, ec = np.full(n, np.nan), np.full(n, np.nan)
-        for ch in np.unique(chrom):
-            k = chrom == ch
-            sc[k], ec[k] = f(ch, start[k]), f(ch, end[k])
+    sc, ec = C.interpolate_cm(chrom, start, end, map)
     return C.segment_table(
         id1, pd.to_numeric(df['hap1']).to_numpy() - 1, id2, pd.to_numeric(df['hap2']).to_numpy() - 1,
         chrom, start, end, np.ones(n, dtype=np.int64), sc, ec, length_cm=cm)

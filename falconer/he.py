@@ -78,6 +78,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ._he_core import (contiguous_blocks as _blocks, jackknife_cov, make_logger,
+                       orthonormalize_covariates, prep_covariates, sd_from_cov as _sd,
+                       shares as _shares, shares_cov_delta)
 from ._tools import import_tool
 from .greml import _as_grmset
 from .results import Result
@@ -132,25 +135,6 @@ class HEResult(Result):
         for i, nm in enumerate(self.components):
             yield 'h2', nm, (), self.pve[i], self.pve_se[i]
         yield 'h2', None, (), self.h2, self.h2_se
-
-
-def _sd(C):
-    with np.errstate(invalid='ignore'):
-        return np.sqrt(np.diag(C))
-
-
-def _blocks(n, n_blocks, groups):
-    """(n,) jackknife block per individual: contiguous runs in the given order, or whole
-    groups (in the order of their sorted labels)."""
-    if groups is None:
-        B = max(2, min(int(n_blocks), n))
-        return (np.arange(n) * B // n).astype(np.int64)
-    _, code = np.unique(groups, return_inverse=True)
-    n_groups = int(code.max()) + 1 if n else 0
-    if n_groups < 2:
-        raise ValueError('groups must define at least two jackknife units')
-    B = max(2, min(int(n_blocks), n_groups))
-    return (code * B // n_groups).astype(np.int64)
 
 
 def _equations(G, Q, y, diagonal):
@@ -308,12 +292,6 @@ def _deletions(G, Q, y, dG, GQ, block, diagonal, chunk):
     return Dq, DM
 
 
-def _shares(th):
-    """(..., K + 1) variance components -> (..., K + 2): the K + 1 shares, then h2."""
-    tot = th.sum(axis=-1, keepdims=True)
-    return np.concatenate([th / tot, th[..., :-1].sum(axis=-1, keepdims=True) / tot], axis=-1)
-
-
 def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', groups=None, n_blocks=100,
         add_intercept=True, covariate_names=None, chunk_rows=None, log=None, n_threads=1,
         n_probes=200, seed=0):
@@ -348,13 +326,7 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
     Individuals with a missing phenotype or covariate (or group) are dropped;
     HEResult.individuals gives the rows used, in the order of the input."""
     t_start = time.time()
-    msgs = []
-
-    def say(*a):
-        line = ' '.join(str(x) for x in a)
-        msgs.append(line)
-        if log is not None:
-            log(line)
+    msgs, say = make_logger(log)
 
     if se not in ('sandwich', 'jackknife'):
         raise ValueError("se must be 'sandwich' or 'jackknife', got %r" % (se,))
@@ -367,8 +339,6 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
         raise ValueError('seed must be an integer, got %r' % (seed,))
     n_probes = int(n_probes) if se == 'sandwich' else 0
     seed = int(seed) if n_probes else None
-    inout = import_tool('fastgreml', 'inout')
-    from scipy.linalg import qr
 
     G = _as_grmset(grms, n_threads)
     nt = int(n_threads) if n_threads else G.nt
@@ -385,23 +355,7 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
         raise ValueError('he.fit fits one phenotype: y must be (n,), got shape %s' % (y.shape,))
     if y.shape[0] != n_all:
         raise ValueError('y must have one value per individual of the GRMs (%d), got %d' % (n_all, len(y)))
-    if X is None:
-        X = np.zeros((n_all, 0))
-        cnames = []
-    else:
-        X = np.asarray(X, dtype=np.float64)
-        X = X[:, None] if X.ndim == 1 else X
-        if X.shape[0] != n_all:
-            raise ValueError('X must have one row per individual (%d), got %s' % (n_all, X.shape))
-        cnames = list(covariate_names) if covariate_names is not None else \
-            ['x%d' % (j + 1) for j in range(X.shape[1])]
-        if len(cnames) != X.shape[1]:
-            raise ValueError('covariate_names must name each column of X')
-    if add_intercept:
-        X = np.column_stack([np.ones(n_all), X])
-        cnames = ['intercept'] + cnames
-    if X.shape[1] == 0:
-        raise ValueError('no fixed effects: add_intercept=False needs covariates in X')
+    X, cnames = prep_covariates(n_all, X, add_intercept, covariate_names, require_nonempty=True)
     ok = np.isfinite(y) & np.all(np.isfinite(X), axis=1)
     if groups is not None:
         groups = np.asarray(groups)
@@ -428,8 +382,7 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
     with blas_threads(nt):
         t0 = time.time()
         Gs = G if n == n_all and np.array_equal(keep, np.arange(n)) else G.subset(keep)
-        Xk, cnames = inout.independent_columns(X[keep], cnames, say)
-        Q, _ = qr(Xk, mode='economic')
+        Q, cnames = orthonormalize_covariates(X[keep], cnames, say)
         yk = y[keep]
         M, q, dG, GQ = _equations(Gs, Q, yk, bool(diagonal))
         theta = np.linalg.solve(M, q)
@@ -441,22 +394,12 @@ def fit(grms, y, X=None, *, grm_names=None, diagonal=False, se='sandwich', group
                 cov = _sandwich(Gs, Q, theta, M, dG, bool(diagonal), chunk)
             else:
                 cov = _sandwich_probes(Gs, Q, theta, M, dG, bool(diagonal), n_probes, seed)
-            tot = theta.sum()
-            J = np.zeros((K + 2, K + 1))                  # d(shares, h2) / d(theta)
-            J[:K + 1] = (np.eye(K + 1) - shares[:K + 1, None]) / tot
-            J[K + 1] = (np.r_[np.ones(K), 0.0] - shares[K + 1]) / tot
-            scov = J @ cov @ J.T
+            scov = shares_cov_delta(theta, cov, shares)
             jk = None
         else:
             Dq, DM = _deletions(Gs, Q, yk, dG, GQ, block, bool(diagonal), chunk)
             jk = np.stack([np.linalg.solve(M - DM[b], q - Dq[b]) for b in range(B)])
-            f = (B - 1) / B
-
-            def jcov(Z):
-                D = Z - Z.mean(axis=0)
-                return f * D.T @ D
-
-            cov, scov = jcov(jk), jcov(_shares(jk))
+            cov, scov = jackknife_cov(jk), jackknife_cov(_shares(jk))
         timing['se'] = time.time() - t0
     shares_se = _sd(scov)
     res = HEResult(

@@ -113,7 +113,10 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ._he_core import (contiguous_blocks, jackknife_cov, jackknife_se as _jk_se,
+                       make_logger, prep_covariates)
 from ._tools import import_tool
+from .geno import geno_n_rows as _n_rows
 from .greml import _as_grmset
 from .results import Result
 from .threads import available_cpus, blas_threads
@@ -276,20 +279,12 @@ class HECrossResult(Result):
             arr, idx = self._find(key)
             cols.append(loo[arr][(slice(None),) + idx])
         L = np.column_stack(cols)
-        B = L.shape[0]
-        D = L - L.mean(axis=0)
-        return (B - 1) / B * D.T @ D
+        return jackknife_cov(L)
 
 
 def _name(param, label, traits):
     from .results import estimate_name
     return estimate_name(param, label, traits)
-
-
-def _jk_se(L):
-    """Jackknife SE over the first axis (blocks)."""
-    B = L.shape[0]
-    return np.sqrt((B - 1) / B * ((L - L.mean(axis=0)) ** 2).sum(axis=0))
 
 
 # --------------------------------------------------------------------------
@@ -513,21 +508,7 @@ def _setup(Y, X, n_all, traits, add_intercept, covariate_names, sample, individu
     names = ['y%d' % (t + 1) for t in range(T)] if traits is None else [str(t) for t in traits]
     if len(names) != T or len(set(names)) != T:
         raise ValueError('traits must give %d distinct names' % T)
-    if X is None:
-        X = np.zeros((n_all, 0))
-        cnames = []
-    else:
-        X = np.asarray(X, dtype=np.float64)
-        X = X[:, None] if X.ndim == 1 else X
-        if X.shape[0] != n_all:
-            raise ValueError('X must have one row per individual (%d), got %s' % (n_all, X.shape))
-        cnames = list(covariate_names) if covariate_names is not None else \
-            ['x%d' % (j + 1) for j in range(X.shape[1])]
-        if len(cnames) != X.shape[1]:
-            raise ValueError('covariate_names must name each column of X')
-    if add_intercept:
-        X = np.column_stack([np.ones(n_all), X])
-        cnames = ['intercept'] + cnames
+    X, cnames = prep_covariates(n_all, X, add_intercept, covariate_names, require_nonempty=False)
     ok = np.isfinite(Y) & np.all(np.isfinite(X), axis=1)[:, None]
     if sample is not None:
         if isinstance(sample, str):
@@ -725,15 +706,7 @@ def _blocks_of_people(n, n_blocks, groups, blocks):
     if blocks is not None:
         _, code = np.unique(np.asarray(blocks), return_inverse=True)
         return code.astype(np.int64)
-    if groups is None:
-        B = max(2, min(int(n_blocks), n))
-        return (np.arange(n) * B // n).astype(np.int64)
-    _, code = np.unique(np.asarray(groups), return_inverse=True)
-    ng = int(code.max()) + 1 if n else 0
-    if ng < 2:
-        raise ValueError('groups must define at least two jackknife units')
-    B = max(2, min(int(n_blocks), ng))
-    return (code * B // ng).astype(np.int64)
+    return contiguous_blocks(n, n_blocks, groups)
 
 
 def _finish(theta, loo, names, comps, cnames, ok, group, M, q, diagonal, unit, keep, msgs, extra):
@@ -849,13 +822,7 @@ def fit_cross(grms, Y, X=None, *, traits=None, grm_names=None, diagonal=False, s
     covariate columns summed over the G sample groups); memory O(n (C + T + G)) besides the
     matrices."""
     t_start = time.time()
-    msgs = []
-
-    def say(*a):
-        line = ' '.join(str(x) for x in a)
-        msgs.append(line)
-        if log is not None:
-            log(line)
+    msgs, say = make_logger(log)
 
     G0 = _as_grmset(grms, n_threads)
     nt = int(n_threads) if n_threads else G0.nt
@@ -1028,15 +995,9 @@ def fit_cross_streaming(geno, Y, X=None, *, traits=None, grm_names=None, diagona
     for U' diag(K) U (diagonal=False).  Memory: n m / 4 bytes of genotypes, 8 m (T +
     C + G B) bytes of projections (4 in single precision), about 8 n (2 C + 6 (C + G B))
     bytes of covariate bases and products (the products scale down with the batches)."""
-    from .he_stream import _blocks_of, _cross_diags, _n_rows
+    from .he_stream import _blocks_of, _cross_diags
     t_start = time.time()
-    msgs = []
-
-    def say(*a):
-        line = ' '.join(str(x) for x in a)
-        msgs.append(line)
-        if log is not None:
-            log(line)
+    msgs, say = make_logger(log)
 
     nt = int(n_threads) if n_threads else available_cpus()
     genos = list(geno) if isinstance(geno, list) else [geno]

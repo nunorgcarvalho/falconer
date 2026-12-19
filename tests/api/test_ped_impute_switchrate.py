@@ -58,7 +58,7 @@ def _cohort(n, rate, phased=True, seed=2, params=None):
                                                       'ibd2': np.array(ibd2)}))
     ids = np.unique(np.r_[tab['id1'], tab['id2']])
     mw = MW.Multiway(G.SegmentIndex(tab), ids, params or MW.MultiwayParams(),
-                     library=None, hap_library=object(), min_cm=3.0)
+                     library=None, min_cm=3.0)
     return res, mw
 
 
@@ -104,10 +104,10 @@ def test_too_few_pairs_turns_the_hap_term_off_with_a_warning():
     assert info['source'] == 'unavailable' and info['terms_off'] == ['hapseq']
     assert 'hapseq' not in mw2.params.terms and 'side' in mw2.params.terms
     assert 'hapseq' in mw.params.terms
-    # both single-relative terms go off when both are asked for
+    # default terms include hapseq, which goes off when too few PO pairs are available
     mwb = _cohort(MW.MIN_PO_PAIRS - 1, 0.005, params=MW.MultiwayParams(terms=MW.TERMS))[1]
     with pytest.warns(UserWarning):
-        assert MW.resolve_switch_rate(mwb, res)[1]['terms_off'] == ['hap', 'hapseq']
+        assert MW.resolve_switch_rate(mwb, res)[1]['terms_off'] == ['hapseq']
     res0, mw0 = _cohort(0, 0.0)                              # no pairs at all
     with pytest.warns(UserWarning):
         assert MW.resolve_switch_rate(mw0, res0)[1]['n_pairs'] == 0

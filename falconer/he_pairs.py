@@ -124,6 +124,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ._he_core import (jackknife_cov, make_logger, orthonormalize_covariates,
+                       prep_covariates, resolve_blocks)
 from .results import Result
 
 __all__ = ['HEPairsResult', 'SparseGRMs', 'fit_pairs', 'table_regressors', 'group_matrix',
@@ -418,32 +420,6 @@ def _labels_codes(labels, n, what):
 # the fit
 # ---------------------------------------------------------------------------------------------
 
-def _blocks_of(n, groups, blocks, n_blocks, say):
-    """(block per individual (n,), B, method)."""
-    from .he import _blocks
-    if blocks is not None and not isinstance(blocks, str):
-        blk = np.asarray(blocks)
-        if blk.shape != (n,) or blk.dtype.kind not in 'iu':
-            raise ValueError('blocks must be "hash", "contiguous" or one integer block per individual (%d)' % n)
-        if n and blk.min() < 0:
-            raise ValueError('block numbers must be non-negative')
-        B = max(int(blk.max()) + 1 if n else 0, int(n_blocks) if n_blocks else 0)
-        if B < 2:
-            raise ValueError('the jackknife needs at least two blocks')
-        return blk.astype(np.int64), B, 'given'
-    method = blocks if blocks is not None else ('hash' if groups is not None else 'contiguous')
-    if method == 'hash':
-        if groups is None:
-            raise ValueError("blocks='hash' places groups (families) in blocks: give groups=")
-        from .relreg import assign_blocks
-        B = int(n_blocks)
-        return assign_blocks(groups, n_blocks=B, method='hash'), B, 'hash'
-    if method == 'contiguous':
-        blk = _blocks(n, n_blocks, groups)
-        return blk, int(blk.max()) + 1, 'contiguous'
-    raise ValueError("blocks must be 'hash', 'contiguous' or an integer array, got %r" % (blocks,))
-
-
 def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude_pairs=None,
               low_rank=None, names=None, grm_names=None,
               diag=None, groups=None, blocks=None, n_blocks=100, se='sandwich', n_probes=200, seed=0,
@@ -494,16 +470,8 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
     Individuals with a missing phenotype, covariate, focal flag or label are dropped with
     their pairs; result.individuals gives the rows used."""
     t_start = time.time()
-    msgs = []
+    msgs, say = make_logger(log)
 
-    def say(*a):
-        line = ' '.join(str(v) for v in a)
-        msgs.append(line)
-        if log is not None:
-            log(line)
-
-    from scipy.linalg import qr
-    from ._tools import import_tool
     sp = _sparse()
     if se not in ('jackknife', 'sandwich'):
         raise ValueError("se must be 'jackknife' or 'sandwich', got %r" % (se,))
@@ -529,20 +497,7 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
     K = len(comps)
 
     # covariates
-    if X is None:
-        Xm = np.zeros((n_all, 0))
-        cnames = []
-    else:
-        Xm = np.asarray(X, dtype=np.float64)
-        Xm = Xm[:, None] if Xm.ndim == 1 else Xm
-        if Xm.shape[0] != n_all:
-            raise ValueError('X must have one row per individual (%d), got %s' % (n_all, Xm.shape))
-        cnames = list(covariate_names) if covariate_names is not None else ['x%d' % (j + 1) for j in range(Xm.shape[1])]
-        if len(cnames) != Xm.shape[1]:
-            raise ValueError('covariate_names must name each column of X')
-    if add_intercept:
-        Xm = np.column_stack([np.ones(n_all), Xm])
-        cnames = ['intercept'] + cnames
+    Xm, cnames = prep_covariates(n_all, X, add_intercept, covariate_names, require_nonempty=False)
     ok = fin[:, 0] & np.all(np.isfinite(Xm), axis=1)
 
     # the set of pairs
@@ -680,23 +635,17 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
         gfoc = np.zeros(n, dtype=bool)
 
     # residuals
-    inout = import_tool('fastgreml', 'inout')
-    Xk, cnames = inout.independent_columns(Xm[used], cnames, say)
+    Qm, cnames = orthonormalize_covariates(Xm[used], cnames, say)
     Yu = Y[used]
-    if Xk.shape[1]:
-        Qm, _ = qr(Xk, mode='economic')
-        R = Yu - Qm @ (Qm.T @ Yu)
-    else:
-        Qm = np.zeros((n, 0))
-        R = Yu.copy()
-    c_cols = Xk.shape[1]
+    R = Yu - Qm @ (Qm.T @ Yu) if Qm.shape[1] else Yu.copy()
+    c_cols = Qm.shape[1]
 
     # blocks
     gsub = None if groups is None else np.asarray(groups)[used]
     bsub = blocks
     if blocks is not None and not isinstance(blocks, str) and np.shape(blocks) == (n_all,):
         bsub = np.asarray(blocks)[used]
-    block, B, bmethod = _blocks_of(n, gsub, bsub, n_blocks, say)
+    block, B, bmethod = resolve_blocks(n, gsub, bsub, n_blocks)
     if lab_code is not None:
         lc = lab_code[used]
         nl = int(lc.max()) + 1
@@ -792,9 +741,7 @@ def fit_pairs(regressors, y, X=None, *, pairs=None, exclude_within=None, exclude
     out = []
     for t in range(T):
         lt = loo[t]
-        with np.errstate(invalid='ignore'):
-            Dl = lt - lt.mean(axis=0)
-            cov_jk = (B - 1) / B * Dl.T @ Dl
+        cov_jk = jackknife_cov(lt)
         cov_sw = cov_sws[t]
         cov_all = cov_sw if se == 'sandwich' else cov_jk
         sd = np.sqrt(np.maximum(np.diag(cov_all), 0.0))

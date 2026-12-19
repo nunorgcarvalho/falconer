@@ -80,6 +80,8 @@ import time
 import numpy as np
 
 from . import grm as _grm
+from ._he_core import make_logger, prep_y_X
+from .geno import geno_slicer as _slicer
 from .pca import Standardized
 from .threads import available_cpus
 
@@ -239,22 +241,6 @@ def _repack(geno_block, rows, n_threads):
     return (out, n), None
 
 
-def _slicer(geno):
-    """(n, m, sub) of a genotype input: sub(lo, hi) the input restricted to sites lo..hi-1,
-    in a form pca.Standardized takes."""
-    if isinstance(geno, tuple):
-        packed, n = np.asarray(geno[0]), int(geno[1])
-        return n, packed.shape[0], (lambda lo, hi: (packed[lo:hi], n))
-    if hasattr(geno, 'packed') and hasattr(geno, 'n'):
-        packed, n = geno.packed, int(geno.n)
-        return n, packed.shape[0], (lambda lo, hi: (packed[lo:hi], n))
-    G = np.asarray(geno)
-    if G.ndim != 2:
-        raise ValueError('genotypes must be an (n, m) dosage matrix, a falconer.geno.Bed, or a '
-                         '(packed, n) tuple')
-    return G.shape[0], G.shape[1], (lambda lo, hi: G[:, lo:hi])
-
-
 # --------------------------------------------------------------------------
 # the operator set
 # --------------------------------------------------------------------------
@@ -331,13 +317,7 @@ def operators(geno, mother=None, father=None, *, parental_sum=None, rows=None, f
     Building it decodes nothing: it computes the frequencies and an individual-major copy of
     the packed genotypes for the offspring and (true parents) the [mothers; fathers] rows."""
     t_start = time.time()
-    msgs = []
-
-    def say(*a):
-        line = ' '.join(str(x) for x in a)
-        msgs.append(line)
-        if log is not None:
-            log(line)
+    msgs, say = make_logger(log)
 
     nt = int(n_threads) if n_threads else available_cpus()
     lib = _grm._lib()
@@ -455,13 +435,7 @@ def _he_fit(G, y, X=None, *, grm_names=None, covariate_names=None, log=None, n_t
     dropped."""
     from .he_stream import _fit_ops
     t_start = time.time()
-    msgs = []
-
-    def say(*a):
-        line = ' '.join(str(x) for x in a)
-        msgs.append(line)
-        if log is not None:
-            log(line)
+    msgs, say = make_logger(log)
 
     if se not in ('auto', 'jackknife', 'sandwich', None, 'none'):
         raise ValueError("se must be 'auto', 'jackknife', 'sandwich' or None for the randomized "
@@ -475,29 +449,9 @@ def _he_fit(G, y, X=None, *, grm_names=None, covariate_names=None, log=None, n_t
     jackknife = se == 'jackknife'
     if jackknife and G.n_blocks < 2:
         raise ValueError('the jackknife needs at least 2 blocks of sites (operators(n_blocks=))')
-    y = np.asarray(y, dtype=np.float64).reshape(-1)
-    if y.shape[0] != G.n:
-        raise ValueError('y must have one value per offspring row (%d), got %d' % (G.n, y.shape[0]))
-    if X is None:
-        X, cnames = np.zeros((G.n, 0)), []
-    else:
-        X = np.asarray(X, dtype=np.float64)
-        X = X[:, None] if X.ndim == 1 else X
-        if X.shape[0] != G.n:
-            raise ValueError('X must have one row per offspring row (%d), got %s' % (G.n, X.shape))
-        cnames = list(covariate_names) if covariate_names is not None else \
-            ['x%d' % (j + 1) for j in range(X.shape[1])]
-    if add_intercept:
-        X = np.column_stack([np.ones(G.n), X])
-        cnames = ['intercept'] + cnames
-    if X.shape[1] == 0:
-        raise ValueError('no fixed effects: add_intercept=False needs covariates in X')
-    keep = np.flatnonzero(np.isfinite(y) & np.all(np.isfinite(X), axis=1))
+    keep, y, X, cnames = prep_y_X(G.n, y, X, add_intercept, covariate_names, say)
     if len(keep) < G.n:
-        say('%d of %d individuals have the phenotype and every covariate observed' % (len(keep), G.n))
         G = G.subset(keep)
-    if len(keep) < 10:
-        raise ValueError('there are <10 individuals in analysis.')
     comps = list(grm_names) if grm_names is not None else list(G.names)
     if len(comps) != 3:
         raise ValueError('grm_names must name the three matrices')

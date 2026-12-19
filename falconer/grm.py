@@ -73,7 +73,7 @@ import time
 
 import numpy as np
 
-from . import _lapack, bedops as _bedops, build as _build
+from . import _lapack, bedops as _bedops, build as _build, geno as _geno
 from .threads import available_cpus, blas_threads
 
 __all__ = ['allele_freq', 'build', 'dominance', 'dgrm', 'rdr', 'write', 'project_covariates',
@@ -135,30 +135,16 @@ def _colstart(j, n):
 # --------------------------------------------------------------------------
 # genotype sources
 # --------------------------------------------------------------------------
-class _Geno(object):
+from .geno import GenoSource as _GenoSource
+
+
+class _Geno(_GenoSource):
     """Genotypes as given: 2-bit packed (Bed, (packed, n)) or a dense (n, m) matrix.
     `counts` and `decode` work on the individuals `rows` (None: all, in order)."""
 
     def __init__(self, geno, lib):
-        self.lib, self.packed, self.dense, self.bim, self.fam = lib, None, None, None, None
-        if isinstance(geno, tuple):
-            if len(geno) != 2:
-                raise ValueError('geno: a tuple must be (packed, n)')
-            self.packed, self.n = np.ascontiguousarray(geno[0], dtype=np.uint8), int(geno[1])
-        elif hasattr(geno, 'packed') and hasattr(geno, 'n'):          # falconer.geno.Bed
-            self.packed, self.n = np.ascontiguousarray(geno.packed, dtype=np.uint8), int(geno.n)
-            self.bim, self.fam = getattr(geno, 'bim', None), getattr(geno, 'fam', None)
-        else:
-            self.dense = np.asarray(geno)
-            if self.dense.ndim != 2 or self.dense.dtype.kind not in 'biuf':
-                raise ValueError('geno must be an (n, m) numeric dosage matrix, a falconer.geno.Bed, '
-                                 'or a (packed, n) tuple')
-            self.n, self.m = self.dense.shape
-            return
-        if self.packed.ndim != 2 or self.packed.shape[1] != (self.n + 3) // 4:
-            raise ValueError('packed genotypes must be (m, ceil(n/4)) = (m, %d), got %s'
-                             % ((self.n + 3) // 4, self.packed.shape))
-        self.m, self.bps = self.packed.shape
+        super().__init__(geno, what='geno')
+        self.lib = lib
 
     def _dense_block(self, rows, cols):
         X = self.dense[:, cols] if rows is None else self.dense[np.ix_(rows, cols)]
@@ -1792,39 +1778,9 @@ class DominanceOperator(object):
 
     def __init__(self, geno, individuals=None, freq=None, n_threads=1, block_snps=None):
         self.n_threads = int(n_threads) if n_threads else available_cpus()
-        self.packed = self.dense = None
-        if isinstance(geno, tuple):
-            if len(geno) != 2:
-                raise ValueError('geno: a tuple must be (packed, n)')
-            self.packed, n_all = np.ascontiguousarray(geno[0], dtype=np.uint8), int(geno[1])
-        elif hasattr(geno, 'packed') and hasattr(geno, 'n'):
-            self.packed, n_all = np.ascontiguousarray(geno.packed, dtype=np.uint8), int(geno.n)
-        else:
-            self.dense = np.asarray(geno)
-            if self.dense.ndim != 2 or self.dense.dtype.kind not in 'biuf':
-                raise ValueError('geno must be an (n, m) numeric dosage matrix, a falconer.geno.Bed, '
-                                 'or a (packed, n) tuple')
-            n_all, self.m = self.dense.shape
-        if self.packed is not None:
-            if self.packed.ndim != 2 or self.packed.shape[1] != (n_all + 3) // 4:
-                raise ValueError('packed genotypes must be (m, ceil(n/4)) = (m, %d), got %s'
-                                 % ((n_all + 3) // 4, self.packed.shape))
-            self.m, self.bps = self.packed.shape
-        self.n_all = n_all
-        if individuals is None:
-            self.rows = None
-            self.individuals = np.arange(n_all, dtype=np.int64)
-        else:
-            r = np.asarray(individuals)
-            if r.dtype == bool:
-                if r.shape != (n_all,):
-                    raise ValueError('individuals: a mask must have one entry per row of geno (%d)' % n_all)
-                r = np.flatnonzero(r)
-            r = np.ascontiguousarray(r, dtype=np.int64).reshape(-1)
-            if len(r) and (r.min() < 0 or r.max() >= n_all):
-                raise ValueError('individuals: row indices out of bounds')
-            self.rows = None if np.array_equal(r, np.arange(n_all)) else r
-            self.individuals = r
+        src = _geno.GenoSource(geno)
+        self.packed, self.dense, self.n_all, self.m, self.bps = src.packed, src.dense, src.n, src.m, src.bps
+        self.rows, self.individuals = _geno.resolve_individuals(individuals, self.n_all)
         self.n = len(self.individuals)
         if self.n == 0:
             raise ValueError('no individuals to analyze')
@@ -1964,40 +1920,10 @@ class DGRMOperator(object):
         self.method = method
         self.between = method == 'between_chroms'
         self.n_threads = int(n_threads) if n_threads else available_cpus()
-        self.packed = self.dense = self.bim = None
-        if isinstance(geno, tuple):
-            if len(geno) != 2:
-                raise ValueError('geno: a tuple must be (packed, n)')
-            self.packed, n_all = np.ascontiguousarray(geno[0], dtype=np.uint8), int(geno[1])
-        elif hasattr(geno, 'packed') and hasattr(geno, 'n'):
-            self.packed, n_all = np.ascontiguousarray(geno.packed, dtype=np.uint8), int(geno.n)
-            self.bim = getattr(geno, 'bim', None)
-        else:
-            self.dense = np.asarray(geno)
-            if self.dense.ndim != 2 or self.dense.dtype.kind not in 'biuf':
-                raise ValueError('geno must be an (n, m) numeric dosage matrix, a falconer.geno.Bed, '
-                                 'or a (packed, n) tuple')
-            n_all, self.m = self.dense.shape
-        if self.packed is not None:
-            if self.packed.ndim != 2 or self.packed.shape[1] != (n_all + 3) // 4:
-                raise ValueError('packed genotypes must be (m, ceil(n/4)) = (m, %d), got %s'
-                                 % ((n_all + 3) // 4, self.packed.shape))
-            self.m, self.bps = self.packed.shape
-        self.n_all = n_all
-        if individuals is None:
-            self.rows = None
-            self.individuals = np.arange(n_all, dtype=np.int64)
-        else:
-            r = np.asarray(individuals)
-            if r.dtype == bool:
-                if r.shape != (n_all,):
-                    raise ValueError('individuals: a mask must have one entry per row of geno (%d)' % n_all)
-                r = np.flatnonzero(r)
-            r = np.ascontiguousarray(r, dtype=np.int64).reshape(-1)
-            if len(r) and (r.min() < 0 or r.max() >= n_all):
-                raise ValueError('individuals: row indices out of bounds')
-            self.rows = None if np.array_equal(r, np.arange(n_all)) else r
-            self.individuals = r
+        src = _geno.GenoSource(geno)
+        self.packed, self.dense, self.bim = src.packed, src.dense, src.bim
+        self.n_all, self.m, self.bps = src.n, src.m, src.bps
+        self.rows, self.individuals = _geno.resolve_individuals(individuals, self.n_all)
         self.n = len(self.individuals)
         if self.n < 2:
             raise ValueError('a DGRM needs at least two individuals')

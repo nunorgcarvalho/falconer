@@ -25,7 +25,7 @@ per person, in [0, 1].
 import numpy as np
 import pandas as pd
 
-from .. import schema as S
+from ... import schema as S
 
 __all__ = ['side_from_table', 'read_side', 'side_from_haplotypes', 'person_probs', 'attach']
 

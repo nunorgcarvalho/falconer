@@ -17,9 +17,10 @@ for p in (ROOT, HERE):
 import numpy as np  # noqa: E402
 
 import test_ped_impute_search as TP  # noqa: E402
-from falconer.ped_impute import outputs as O, plot_pedigree as PP, search as Se  # noqa: E402
+from falconer.ped_impute import outputs as O, search as Se  # noqa: E402
 from falconer.ped_impute import skeleton as Sk  # noqa: E402
-from falconer.ped_impute.plots import _plt  # noqa: E402
+from falconer.ped_impute.eval import plot_pedigree as PP  # noqa: E402
+from falconer.ped_impute.eval.plots import _plt  # noqa: E402
 
 NAN = np.nan
 CASES = {

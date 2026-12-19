@@ -17,10 +17,9 @@ TM-2, stage B: the chain over transmission states (design 4.5.2):
     priors and evidence, switch-error maps (presets 'unphased', 'phased', 'origin');
     `resolve_labels`, `SWITCH_PER_CM`: stage B reads segments phased by default (D-0159),
     with the J-3 census's switch rate, and `labels='unphased'` on request.
-  * `StateSpace`: the state set behind one interface (packed bits, vectorized consistency
+  * `StateSpace`: the state set behind one interface (packed bits, C-kernel consistency
     check, closure from live states, configurations); `LimitExceeded`.  Its search is
-    memoized and resumable (`_search`) and its move checks incremental (`_moves`), exactly
-    (D-0110: the same states and the same step counts, in algorithm steps).
+    memoized and resumable and its move checks incremental in `_transmission.c` (D-0110).
   * `Track`, `build_track`: a chromosome's intervals from a SegmentIndex (points, or merged
     windows within a tolerance); `RegionMask`, `read_region_mask`: masked regions (design
     `J3_soft_evidence_design.md` section 11), unobserved, crossed as merged windows; calls
@@ -78,8 +77,7 @@ TM-4, the fam_impute block method `transmission` (`methods/transmission.py`, exp
 the outputs of design 6.2.  It changes no default (`best` does not use it yet)."""
 from ._compile import (compile_pedigree, CompiledPedigree, Partition, PairObservation,  # noqa: F401
                        CompatibleSet, Event, KIND_MEIOSIS, KIND_LABEL, KIND_ORIENTATION,
-                       KIND_LINK, KIND_SIDE, KIND_NAMES, LinkInput)
-from ._links import PairLaw, LinkLaw  # noqa: F401,E402
+                       KIND_NAMES)
 from ._window import couple_window, ShapeCache  # noqa: F401
 from ._maps import PiecewiseMap, SexMaps, LabelModel, SWITCH_PER_CM, resolve_labels  # noqa: F401,E402
 from ._states import StateSpace, LimitExceeded  # noqa: F401,E402

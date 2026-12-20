@@ -69,7 +69,8 @@ for the pairs no exactly searched piece holds (table `window_coparents`), and `m
 them alongside the pedigree tables, which stay authoritative where they are exact.
 
 Public names: DenseLayer3, infer_pedigrees_dense, METHODS, DEFAULT_MAX_PEOPLE,
-DEFAULT_MAX_UNCERTAIN, DEFAULT_WINDOW_PEOPLE.
+DEFAULT_MAX_UNCERTAIN, DEFAULT_WINDOW_PEOPLE, DEFAULT_BLOCK_TIME_LIMIT,
+DEFAULT_WINDOW_TIME_LIMIT, DEFAULT_BLOCK_MAX_EXPAND, DEFAULT_WINDOW_MAX_EXPAND.
 """
 import heapq
 import math
@@ -88,12 +89,18 @@ from . import slots as Sl
 from . import types as T
 
 __all__ = ['DenseLayer3', 'infer_pedigrees_dense', 'solve_block_cut', 'METHODS',
-           'DEFAULT_MAX_PEOPLE', 'DEFAULT_MAX_UNCERTAIN', 'DEFAULT_WINDOW_PEOPLE']
+           'DEFAULT_MAX_PEOPLE', 'DEFAULT_MAX_UNCERTAIN', 'DEFAULT_WINDOW_PEOPLE',
+           'DEFAULT_BLOCK_TIME_LIMIT', 'DEFAULT_WINDOW_TIME_LIMIT',
+           'DEFAULT_BLOCK_MAX_EXPAND', 'DEFAULT_WINDOW_MAX_EXPAND']
 
 DEFAULT_MAX_PEOPLE = 16
 DEFAULT_MAX_UNCERTAIN = 40
 DEFAULT_WINDOW_PEOPLE = 8
 DEFAULT_EPS_COUSIN = 0.01
+DEFAULT_BLOCK_TIME_LIMIT = 300.0
+DEFAULT_WINDOW_TIME_LIMIT = 300.0
+DEFAULT_BLOCK_MAX_EXPAND = Se.DEFAULT_MAX_EXPAND
+DEFAULT_WINDOW_MAX_EXPAND = 1250
 #: Sources of a pair's posterior, by the codes of `DenseLayer3.method`.
 METHODS = ('layer1', 'block', 'window', 'fallback')
 _L1, _BLOCK, _WINDOW, _FALLBACK = range(4)
@@ -168,6 +175,8 @@ class DenseLayer3(Se.Layer3):
                     'window_seconds_total': float(sec.sum()),
                     'window_people_max': int(max((x['people'] for x in w), default=0)),
                     'windows_approximate': int(sum(x['approximate'] for x in w)),
+                    'windows_hit_max_expand': int(sum(bool(x.get('hit_max_expand', False)) for x in w)),
+                    'windows_hit_time_limit': int(sum(bool(x.get('hit_time_limit', False)) for x in w)),
                     'window_coparents': self.coparent_summary,
                     'rounds': self.rounds})
         return out
@@ -1162,6 +1171,8 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
         'complete': int(sum(br.stats.get('complete', 0) for br in brs)),
         'kept': len(hyps_out),
         'pruned_beam': int(sum(br.stats.get('pruned_beam', 0) for br in brs)),
+        'hit_max_expand': any(bool(br.stats.get('hit_max_expand', False)) for br in brs),
+        'hit_time_limit': any(bool(br.stats.get('hit_time_limit', False)) for br in brs),
         'seconds': time.perf_counter() - t0,
         'block_cut': True,
         'n_pieces': K,
@@ -1210,7 +1221,10 @@ def _run(job):
                              weights=mws['weights'], mates=mws.get('mates'), **skw)
     if kind == 'window':
         return key, {'pair_post': br.pair_post, 'seconds': br.stats['seconds'],
+                     'expanded': int(br.stats.get('expanded', 0)),
                      'approximate': bool(br.approximate), 'residual': float(br.residual),
+                     'hit_max_expand': bool(br.stats.get('hit_max_expand', False)),
+                     'hit_time_limit': bool(br.stats.get('hit_time_limit', False)),
                      'people': int(br.stats['n_people']),
                      'uncertain': int(br.stats['n_uncertain']),
                      'reps': np.asarray(br.reps, dtype=np.int64),
@@ -1356,7 +1370,10 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                           eps_cousin=DEFAULT_EPS_COUSIN, fallback_evidence='flat',
                           block_cut=True, bridge_deg1_max=Sk.DEFAULT_BRIDGE_DEG1_MAX,
                           rounds=1, individuals=None, blocks=None, multiway=None, density=True,
-                          block_time_limit=20.0, window_time_limit=5.0, procs=1,
+                          block_time_limit=DEFAULT_BLOCK_TIME_LIMIT,
+                          window_time_limit=DEFAULT_WINDOW_TIME_LIMIT,
+                          block_max_expand=DEFAULT_BLOCK_MAX_EXPAND,
+                          window_max_expand=DEFAULT_WINDOW_MAX_EXPAND, procs=1,
                           keep_partitions=True, verbose=False, depth=Sl.DEFAULT_DEPTH,
                           min_gap=Sl.DEFAULT_MIN_GAP, **search_kw):
     """Layer 3 over every block of layer 2, with the blocks over budget split, windowed and
@@ -1383,7 +1400,11 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
     density          compute the cohort's density measures from layer 1 and layer 2
                      (`density.density`; the headline, R3 first, in `DenseLayer3.density` and
                      printed with `verbose`; default True)
-    block_time_limit, window_time_limit   seconds per exact search and per window
+    block_time_limit, window_time_limit   wall-clock limits in seconds per exact search and
+                     per window (safety net when `block_max_expand` / `window_max_expand` bind)
+    block_max_expand, window_max_expand   deterministic state-expansion caps per exact search
+                     and per window (`None`: no expansion limit; passing `max_expand` in
+                     `search_kw` overrides `block_max_expand`)
     procs            processes (fork) for the searches
     keep_partitions  keep the pedigrees' partitions in the block results (memory)
     search_kw        passed to `search.search_block` (delta, beam, eps_cand, temperature,
@@ -1405,8 +1426,13 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
     blocks_out, pieces, windows, round_stats = {}, [], [], []
     win_cop = []                           # per window: its co-parent marginals and seeds
     piece_block, piece_round = [], []
-    kw_block = dict(search_kw, time_limit=block_time_limit, depth=depth, min_gap=min_gap)
-    kw_win = dict(search_kw, time_limit=window_time_limit, depth=depth, min_gap=min_gap)
+    skw_base = dict(search_kw)
+    if 'max_expand' in skw_base:
+        block_max_expand = skw_base.pop('max_expand')
+    kw_block = dict(skw_base, max_expand=block_max_expand, time_limit=block_time_limit,
+                    depth=depth, min_gap=min_gap)
+    kw_win = dict(skw_base, max_expand=window_max_expand, time_limit=window_time_limit,
+                  depth=depth, min_gap=min_gap)
     if not keep_partitions:
         kw_block['_drop_partitions'] = True
     if multiway is not None:
@@ -1530,8 +1556,9 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                         post[r] = out['pair_post'][r]
                         method[r] = _WINDOW
                         windowed.append(r)
-                windows.append({k: out[k] for k in ('people', 'uncertain', 'seconds',
-                                                     'approximate', 'residual')}
+                windows.append({k: out[k] for k in ('people', 'uncertain', 'expanded', 'seconds',
+                                                     'approximate', 'hit_max_expand',
+                                                     'hit_time_limit', 'residual')}
                                | {'targets': len(trs), 'round': rnd})
                 rp, pd_ = np.asarray(cur_L2.rep), cur_res.data
                 sp = {(int(min(x, y)), int(max(x, y))) for x, y in
@@ -1578,10 +1605,12 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                                'block_cut': block_cut, 'bridge_deg1_max': bridge_deg1_max,
                                'rounds': rounds, 'block_time_limit': block_time_limit,
                                'window_time_limit': window_time_limit,
+                               'block_max_expand': block_max_expand,
+                               'window_max_expand': window_max_expand,
                                'procs': int(procs),
                                'seconds': time.perf_counter() - t_all,
                                'density': dens,
-                               **{k: v for k, v in search_kw.items()}},
+                               **{k: v for k, v in skw_base.items()}},
                        _res=res, _L2=L2, method=method, pieces=pieces,
                        piece_block=np.array(piece_block, dtype=np.int64),
                        piece_round=np.array(piece_round, dtype=np.int64), windows=windows,

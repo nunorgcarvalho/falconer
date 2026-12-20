@@ -190,7 +190,7 @@ DEFAULT_DELTA = math.log(1000.0)
 DEFAULT_BEAM = 2000
 DEFAULT_EPS_CAND = 1e-3
 DEFAULT_MAX_EXPAND = 5000
-DEFAULT_MAX_WORK = None
+DEFAULT_MAX_WORK = 50000
 #: Weight of layer 1 in the reported pair marginals (module notes, `blend_posterior`).
 DEFAULT_PAIRWISE_WEIGHT = 0.5
 #: Source-stratified calibration defaults (PED-A2): exact blocks vs windowed pairs.

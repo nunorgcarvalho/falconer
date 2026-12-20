@@ -45,11 +45,12 @@ def test_within_budget_equals_infer_pedigrees():
 def test_window_covering_the_block_reproduces_the_search():
     for res, L2, b in (_cousins(), _aunt()):
         n = L2.blocks[b].reps.size
-        L3 = Se.infer_pedigrees(L2, res, delta=np.inf, beam=None, max_expand=None)
-        # exhaustive search: disable both the expansion cap and the safety wall-clock limit
+        L3 = Se.infer_pedigrees(L2, res, delta=np.inf, beam=None, max_expand=None, max_work=None)
+        # exhaustive search: disable expansion, work, and safety wall-clock caps
         D3 = Dn.infer_pedigrees_dense(L2, res, max_people=1, window_people=n,
                                       cousin_fallback=False, delta=np.inf, beam=None,
-                                      window_max_expand=None, window_time_limit=None)
+                                      window_max_expand=None, window_max_work=None,
+                                      window_time_limit=None)
         unc = L2.blocks[b].uncertain
         assert (D3.method[unc] == 2).all()
         np.testing.assert_allclose(D3.post[unc], L3.post[unc], atol=1e-9)

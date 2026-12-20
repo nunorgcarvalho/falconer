@@ -35,6 +35,9 @@ def test_default_layer3_runs_the_dense_driver():
     assert Se.DEFAULT_MAX_EXPAND == 5000
     assert Dn.DEFAULT_BLOCK_MAX_EXPAND == 5000
     assert Dn.DEFAULT_WINDOW_MAX_EXPAND == 1250
+    assert Se.DEFAULT_MAX_WORK == 50000
+    assert Dn.DEFAULT_BLOCK_MAX_WORK == 50000
+    assert Dn.DEFAULT_WINDOW_MAX_WORK == 12500
     assert Dn.DEFAULT_BLOCK_TIME_LIMIT == 300.0
     assert Dn.DEFAULT_WINDOW_TIME_LIMIT == 300.0
 

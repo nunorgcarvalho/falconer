@@ -189,7 +189,7 @@ __all__ = ['Layer3', 'BlockResult', 'Hypothesis', 'infer_pedigrees',
 DEFAULT_DELTA = math.log(1000.0)
 DEFAULT_BEAM = 2000
 DEFAULT_EPS_CAND = 1e-3
-DEFAULT_MAX_EXPAND = 200000
+DEFAULT_MAX_EXPAND = 5000
 #: Weight of layer 1 in the reported pair marginals (module notes, `blend_posterior`).
 DEFAULT_PAIRWISE_WEIGHT = 0.5
 #: Source-stratified calibration defaults (PED-A2): exact blocks vs windowed pairs.

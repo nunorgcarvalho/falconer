@@ -32,6 +32,11 @@ def test_default_layer3_runs_the_dense_driver():
         # within budget the two drivers give the same answer
         np.testing.assert_allclose(L3.post, plain.post, atol=1e-12)
         assert L3.method_counts()['window'] == 0
+    assert Se.DEFAULT_MAX_EXPAND == 5000
+    assert Dn.DEFAULT_BLOCK_MAX_EXPAND == 5000
+    assert Dn.DEFAULT_WINDOW_MAX_EXPAND == 1250
+    assert Dn.DEFAULT_BLOCK_TIME_LIMIT == 300.0
+    assert Dn.DEFAULT_WINDOW_TIME_LIMIT == 300.0
 
 
 def test_dense_driver_with_the_multiway_terms():

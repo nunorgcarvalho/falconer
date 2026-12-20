@@ -1912,12 +1912,17 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
     completes = []
     seed = _greedy_seed(S_, root, U) if (U > 0 and not math.isinf(stop)) else None
     best = seed.score if seed is not None else -np.inf
+    # Discard pruned states immediately once a complete hypothesis is guaranteed (by `_greedy_seed`
+    # or once `completes` is non-empty); otherwise track only the single highest-score fallback.
+    need_left = seed is None
+    best_left = None
+    if not need_left:
+        root = None
     seen = [set() for _ in range(U + 1)]
-    seen[0].add(root.key)
+    seen[0].add(heap[0][2].key)
     S_.seen = seen
     expanded = [0] * (U + 1)
     out_mass = []
-    left = []                             # discarded partial states (for a fallback)
     approximate = False
     beam = None if beam is None else int(beam)
     max_expand = None if max_expand is None else int(max_expand)
@@ -1926,13 +1931,15 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
         nb, _, st = heapq.heappop(heap)
         if -nb < best - stop:
             out_mass.append(min(st.mass, st.bound))
-            left.append(st)
+            if need_left and (best_left is None or st.score > best_left.score):
+                best_left = st
             stopped = True
             break
         if isinstance(st, _Pending):            # build the children of one candidate type
             if time_limit is not None and time.perf_counter() - t0 > time_limit:
                 out_mass.append(min(st.mass, st.bound))
-                left.append(st)
+                if need_left and (best_left is None or st.score > best_left.score):
+                    best_left = st
                 stats['hit_time_limit'] = True
                 approximate = True
                 stopped = True
@@ -1946,17 +1953,32 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
                 seen[c.depth].add(c.key)
                 if c.bound < best - stop:
                     out_mass.append(min(c.mass, c.bound))
-                    left.append(c)
+                    if need_left and (best_left is None or c.score > best_left.score):
+                        best_left = c
                     continue
                 heapq.heappush(heap, (-c.bound, next(counter), c))
             continue
         if st.depth == U:
             completes.append(st)
-            best = max(best, st.score)
+            if need_left:
+                need_left = False
+                best_left = None
+                root = None
+            if st.score > best:
+                best = st.score
+                if not math.isinf(stop):
+                    floor = best - stop
+                    for cs in completes:
+                        if cs.P is not None and cs.score < floor:
+                            cs.P = None
+                            cs.rel = None
+                            cs.ages = None
+                            cs.masks = None
             continue
         if beam is not None and expanded[st.depth] >= beam:
             out_mass.append(min(st.mass, st.bound))
-            left.append(st)
+            if need_left and (best_left is None or st.score > best_left.score):
+                best_left = st
             stats['pruned_beam'] += 1
             approximate = True
             continue
@@ -1965,7 +1987,8 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
                                          time.perf_counter() - t0 > time_limit)
         if hit_expand or hit_time:
             out_mass.append(min(st.mass, st.bound))
-            left.append(st)
+            if need_left and (best_left is None or st.score > best_left.score):
+                best_left = st
             stats['hit_max_expand'] = bool(hit_expand)
             stats['hit_time_limit'] = bool(hit_time)
             approximate = True
@@ -1982,34 +2005,47 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
             seen[c.depth].add(c.key)
             if c.bound < best - stop:
                 out_mass.append(min(c.mass, c.bound))
-                left.append(c)
+                if need_left and (best_left is None or c.score > best_left.score):
+                    best_left = c
                 continue
             heapq.heappush(heap, (-c.bound, next(counter), c))
         for p in pend:
             if p.bound < best - stop:
                 out_mass.append(min(p.mass, p.bound))
-                left.append(p)
+                if need_left and (best_left is None or p.score > best_left.score):
+                    best_left = p
                 continue
             heapq.heappush(heap, (-p.bound, next(counter), p))
+    st = states = pend = c = p = None
     if stopped:
         out_mass.extend(min(s.mass, s.bound) for _, _, s in heap)
-        left.extend(s for _, _, s in heap)
+        if need_left:
+            for _, _, s in heap:
+                if best_left is None or s.score > best_left.score:
+                    best_left = s
+    heap.clear()
     if seed is not None and seed.key not in {s.key for s in completes}:
         # the seed set the pruning floor (`best`), so it is kept even when the search stopped
         # early (beam, max_expand, time_limit) before reaching it again
         completes.append(seed)
     if not completes:                     # complete the best state left with distant choices
-        st = max(left, key=lambda s: s.score) if left else root
+        st = best_left if best_left is not None else root
+        best_left = None
         if isinstance(st, _Pending):
             st = st.parent
         while st.depth < U:
             st = S_.expand(st)[0][0]          # the implied or the distant child
         completes.append(st)
         approximate = True
+    best_left = None
+    root = None
     stats['complete'] = len(completes)
     stats['image_cut'] = S_.image_cut
     stats['deduplicated'] += S_.n_dup
     approximate |= S_.image_cut
+    S_.ccache.clear()
+    S_.seen = None
+    seen.clear()
     lse = _lse1d(out_mass) if out_mass else -np.inf
     stats['seconds'] = time.perf_counter() - t0
     return _assemble(M, completes, lse, approximate, stats, delta)

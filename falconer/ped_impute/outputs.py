@@ -96,6 +96,7 @@ import heapq
 import itertools
 import multiprocessing as mp
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -742,6 +743,13 @@ def _assemble_chunk(span):
     }
 
 
+def _assemble_chunks_parallel(spans, procs):
+    """Run `_assemble_chunk` across `spans` in a forked ProcessPoolExecutor so abrupt worker
+    death (e.g. kernel OOM SIGKILL) raises BrokenProcessPool immediately instead of hanging."""
+    with ProcessPoolExecutor(max_workers=procs, mp_context=mp.get_context('fork')) as ex:
+        return list(ex.map(_assemble_chunk, spans))
+
+
 def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pairwise_weight=None,
              pairwise_weight_block=None, pairwise_weight_window=None, stratified=False,
              temperature=1.0, density=True, max_joint_pedigrees=MAX_JOINT_PEDIGREES, mates=None,
@@ -837,8 +845,7 @@ def assemble(res, L2, L3=None, *, individuals=None, min_p=0.01, params=None, pai
                 edges = np.linspace(0, n_blocks, n_chunks + 1, dtype=np.int64).tolist()
                 spans = [(edges[i], edges[i + 1]) for i in range(n_chunks)
                          if edges[i] < edges[i + 1]]
-                with mp.get_context('fork').Pool(procs) as pool:
-                    chunks = pool.map(_assemble_chunk, spans)
+                chunks = _assemble_chunks_parallel(spans, procs)
             else:
                 chunks = [_assemble_chunk((0, n_blocks))]
         finally:

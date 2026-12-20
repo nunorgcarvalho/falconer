@@ -1,7 +1,10 @@
 """Tests for pedImpute Design A2 work-unit budget, bit-exact RSS trim, and fail-fast worker pools."""
+import concurrent.futures as cf
 import gc
 import os
+import signal
 import sys
+import time
 import weakref
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -11,7 +14,7 @@ if HERE not in sys.path:
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
-from falconer.ped_impute import search as Se  # noqa: E402
+from falconer.ped_impute import dense as Dn, outputs as O, search as Se  # noqa: E402
 import test_ped_impute_search as TS  # noqa: E402
 
 
@@ -66,3 +69,58 @@ def test_left_rss_trim_releases_pruned_partitions_and_preserves_fallback(monkeyp
     assert br_fallback.approximate is True
     assert br_fallback.n_pedigrees == 1
     assert br_fallback.stats['hit_max_expand'] is True
+
+
+def _sigkill_dense_job(job):
+    """Top-level worker helper that simulates an abrupt kernel OOM SIGKILL on job 1 while
+    job 0 stays busy, verifying the parent never hangs."""
+    _, idx = job
+    if idx == 0:
+        time.sleep(30.0)
+        return idx, 'slow'
+    if idx == 1:
+        time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGKILL)
+    return idx, 'ok'
+
+
+def _sigkill_assemble_span(span):
+    lo, hi = span
+    if lo == 0:
+        time.sleep(30.0)
+        return lo
+    if lo == 1:
+        time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGKILL)
+    return lo
+
+
+def test_dense_run_all_fails_fast_on_worker_sigkill(monkeypatch):
+    """When a forked worker dies via SIGKILL (e.g. OOM killer), dense._run_all must raise
+    BrokenProcessPool immediately rather than hanging on Pool.map_async.get()."""
+    monkeypatch.setattr(Dn, '_run', _sigkill_dense_job)
+
+    # Single-tier path (n_jobs <= head_n + procs)
+    jobs_small = [('block', i) for i in range(4)]
+    t0 = time.perf_counter()
+    with pytest.raises(cf.process.BrokenProcessPool):
+        Dn._run_all(jobs_small, procs=2)
+    assert time.perf_counter() - t0 < 5.0
+
+    # Two-tier path (n_jobs > head_n + procs): head single-futures + batched tail chunks
+    jobs_large = [('block', i) for i in range(30)]
+    t0 = time.perf_counter()
+    with pytest.raises(cf.process.BrokenProcessPool):
+        Dn._run_all(jobs_large, procs=2)
+    assert time.perf_counter() - t0 < 5.0
+
+
+def test_outputs_assemble_pool_fails_fast_on_worker_sigkill(monkeypatch):
+    """Parallel outputs.assemble must also raise BrokenProcessPool immediately on worker SIGKILL."""
+    monkeypatch.setattr(O, '_assemble_chunk', _sigkill_assemble_span)
+    spans = [(i, i + 1) for i in range(4)]
+    t0 = time.perf_counter()
+    with pytest.raises(cf.process.BrokenProcessPool):
+        O._assemble_chunks_parallel(spans, procs=2)
+    assert time.perf_counter() - t0 < 5.0
+

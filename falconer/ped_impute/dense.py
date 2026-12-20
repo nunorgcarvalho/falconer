@@ -76,6 +76,7 @@ import heapq
 import math
 import multiprocessing as mp
 import time
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
@@ -1314,22 +1315,34 @@ def _combine_coparents(wins):
     return out, summ
 
 
+def _run_batch(batch):
+    return [_run(j) for j in batch]
+
+
 def _run_all(jobs, procs):
     if procs <= 1 or len(jobs) <= 1:
         return [_run(j) for j in jobs]
     n_jobs = len(jobs)
     # Two-tier IPC chunking: chunksize=1 for the top ~5% largest jobs (longest-first load
     # balance), batched chunks (up to 64) for the remaining bulk small jobs.
+    # ProcessPoolExecutor (fork) preserves COW sharing of `_JOBS` while failing fast with
+    # BrokenProcessPool if any worker dies unexpectedly (e.g. kernel OOM SIGKILL).
     head_n = max(procs * 4, (n_jobs + 19) // 20)
-    with mp.get_context('fork').Pool(procs) as pool:
+    ctx = mp.get_context('fork')
+    with ProcessPoolExecutor(max_workers=procs, mp_context=ctx) as ex:
         if n_jobs <= head_n + procs:
-            return pool.map(_run, jobs, chunksize=1)
+            futs = [ex.submit(_run, j) for j in jobs]
+            return [f.result() for f in futs]
         head = jobs[:head_n]
         tail = jobs[head_n:]
         bulk_chunk = min(64, max(1, len(tail) // (procs * 4)))
-        r_head = pool.map_async(_run, head, chunksize=1)
-        r_tail = pool.map_async(_run, tail, chunksize=bulk_chunk)
-        return r_head.get() + r_tail.get()
+        head_futs = [ex.submit(_run, j) for j in head]
+        tail_futs = [ex.submit(_run_batch, tail[i:i + bulk_chunk])
+                     for i in range(0, len(tail), bulk_chunk)]
+        out = [f.result() for f in head_futs]
+        for f in tail_futs:
+            out.extend(f.result())
+        return out
 
 
 # ---- the driver ----------------------------------------------------------------------------

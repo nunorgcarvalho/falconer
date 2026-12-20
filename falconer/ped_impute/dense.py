@@ -70,7 +70,8 @@ them alongside the pedigree tables, which stay authoritative where they are exac
 
 Public names: DenseLayer3, infer_pedigrees_dense, METHODS, DEFAULT_MAX_PEOPLE,
 DEFAULT_MAX_UNCERTAIN, DEFAULT_WINDOW_PEOPLE, DEFAULT_BLOCK_TIME_LIMIT,
-DEFAULT_WINDOW_TIME_LIMIT, DEFAULT_BLOCK_MAX_EXPAND, DEFAULT_WINDOW_MAX_EXPAND.
+DEFAULT_WINDOW_TIME_LIMIT, DEFAULT_BLOCK_MAX_EXPAND, DEFAULT_WINDOW_MAX_EXPAND,
+DEFAULT_BLOCK_MAX_WORK, DEFAULT_WINDOW_MAX_WORK.
 """
 import heapq
 import math
@@ -92,7 +93,8 @@ from . import types as T
 __all__ = ['DenseLayer3', 'infer_pedigrees_dense', 'solve_block_cut', 'METHODS',
            'DEFAULT_MAX_PEOPLE', 'DEFAULT_MAX_UNCERTAIN', 'DEFAULT_WINDOW_PEOPLE',
            'DEFAULT_BLOCK_TIME_LIMIT', 'DEFAULT_WINDOW_TIME_LIMIT',
-           'DEFAULT_BLOCK_MAX_EXPAND', 'DEFAULT_WINDOW_MAX_EXPAND']
+           'DEFAULT_BLOCK_MAX_EXPAND', 'DEFAULT_WINDOW_MAX_EXPAND',
+           'DEFAULT_BLOCK_MAX_WORK', 'DEFAULT_WINDOW_MAX_WORK']
 
 DEFAULT_MAX_PEOPLE = 16
 DEFAULT_MAX_UNCERTAIN = 40
@@ -102,6 +104,8 @@ DEFAULT_BLOCK_TIME_LIMIT = 300.0
 DEFAULT_WINDOW_TIME_LIMIT = 300.0
 DEFAULT_BLOCK_MAX_EXPAND = Se.DEFAULT_MAX_EXPAND
 DEFAULT_WINDOW_MAX_EXPAND = 1250
+DEFAULT_BLOCK_MAX_WORK = Se.DEFAULT_MAX_WORK
+DEFAULT_WINDOW_MAX_WORK = None if Se.DEFAULT_MAX_WORK is None else Se.DEFAULT_MAX_WORK // 4
 #: Sources of a pair's posterior, by the codes of `DenseLayer3.method`.
 METHODS = ('layer1', 'block', 'window', 'fallback')
 _L1, _BLOCK, _WINDOW, _FALLBACK = range(4)
@@ -177,6 +181,7 @@ class DenseLayer3(Se.Layer3):
                     'window_people_max': int(max((x['people'] for x in w), default=0)),
                     'windows_approximate': int(sum(x['approximate'] for x in w)),
                     'windows_hit_max_expand': int(sum(bool(x.get('hit_max_expand', False)) for x in w)),
+                    'windows_hit_max_work': int(sum(bool(x.get('hit_max_work', False)) for x in w)),
                     'windows_hit_time_limit': int(sum(bool(x.get('hit_time_limit', False)) for x in w)),
                     'window_coparents': self.coparent_summary,
                     'rounds': self.rounds})
@@ -1162,18 +1167,41 @@ def solve_block_cut(L2, res, b, plan, *, rows=None, depth=Sl.DEFAULT_DEPTH,
                 d = unl.setdefault(k, {})
                 d[m_c] = d.get(m_c, 0.0) + h.p
 
+    hit_mw = any(bool(br.stats.get('hit_max_work', False)) for br in brs)
+    hit_me = any(bool(br.stats.get('hit_max_expand', False)) for br in brs)
+    hit_tl = any(bool(br.stats.get('hit_time_limit', False)) for br in brs)
+    pruned_b = int(sum(br.stats.get('pruned_beam', 0) for br in brs))
+    img_cut = any(bool(br.stats.get('image_cut', False)) for br in brs)
+    if hit_mw:
+        stop_reason = 'max_work'
+    elif hit_me:
+        stop_reason = 'max_expand'
+    elif hit_tl:
+        stop_reason = 'time_limit'
+    elif pruned_b > 0:
+        stop_reason = 'beam'
+    elif img_cut:
+        stop_reason = 'image_cut'
+    elif approximate:
+        stop_reason = 'fallback'
+    else:
+        stop_reason = 'exact'
     stats = {
         'n_people': M_full.n,
         'n_uncertain': len(M_full.unc),
         'expanded': int(sum(br.stats.get('expanded', 0) for br in brs)),
         'applied': int(sum(br.stats.get('applied', 0) for br in brs)),
         'generated': int(sum(br.stats.get('generated', 0) for br in brs)),
+        'n_age_misses': int(sum(br.stats.get('n_age_misses', 0) for br in brs)),
+        'work': int(sum(br.stats.get('work', 0) for br in brs)),
         'deduplicated': int(sum(br.stats.get('deduplicated', 0) for br in brs)),
         'complete': int(sum(br.stats.get('complete', 0) for br in brs)),
         'kept': len(hyps_out),
-        'pruned_beam': int(sum(br.stats.get('pruned_beam', 0) for br in brs)),
-        'hit_max_expand': any(bool(br.stats.get('hit_max_expand', False)) for br in brs),
-        'hit_time_limit': any(bool(br.stats.get('hit_time_limit', False)) for br in brs),
+        'pruned_beam': pruned_b,
+        'hit_max_expand': hit_me,
+        'hit_max_work': hit_mw,
+        'hit_time_limit': hit_tl,
+        'stop_reason': stop_reason,
         'seconds': time.perf_counter() - t0,
         'block_cut': True,
         'n_pieces': K,
@@ -1223,9 +1251,13 @@ def _run(job):
     if kind == 'window':
         return key, {'pair_post': br.pair_post, 'seconds': br.stats['seconds'],
                      'expanded': int(br.stats.get('expanded', 0)),
+                     'work': int(br.stats.get('work', 0)),
+                     'n_age_misses': int(br.stats.get('n_age_misses', 0)),
                      'approximate': bool(br.approximate), 'residual': float(br.residual),
                      'hit_max_expand': bool(br.stats.get('hit_max_expand', False)),
+                     'hit_max_work': bool(br.stats.get('hit_max_work', False)),
                      'hit_time_limit': bool(br.stats.get('hit_time_limit', False)),
+                     'stop_reason': str(br.stats.get('stop_reason', 'exact')),
                      'people': int(br.stats['n_people']),
                      'uncertain': int(br.stats['n_uncertain']),
                      'reps': np.asarray(br.reps, dtype=np.int64),
@@ -1386,7 +1418,9 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                           block_time_limit=DEFAULT_BLOCK_TIME_LIMIT,
                           window_time_limit=DEFAULT_WINDOW_TIME_LIMIT,
                           block_max_expand=DEFAULT_BLOCK_MAX_EXPAND,
-                          window_max_expand=DEFAULT_WINDOW_MAX_EXPAND, procs=1,
+                          window_max_expand=DEFAULT_WINDOW_MAX_EXPAND,
+                          block_max_work=DEFAULT_BLOCK_MAX_WORK,
+                          window_max_work=DEFAULT_WINDOW_MAX_WORK, procs=1,
                           keep_partitions=True, verbose=False, depth=Sl.DEFAULT_DEPTH,
                           min_gap=Sl.DEFAULT_MIN_GAP, **search_kw):
     """Layer 3 over every block of layer 2, with the blocks over budget split, windowed and
@@ -1418,6 +1452,9 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
     block_max_expand, window_max_expand   deterministic state-expansion caps per exact search
                      and per window (`None`: no expansion limit; passing `max_expand` in
                      `search_kw` overrides `block_max_expand`)
+    block_max_work, window_max_work   deterministic work-unit (`generated + n_age_misses`) caps
+                     per exact search and per window (`None`: no work limit; passing `max_work`
+                     in `search_kw` overrides `block_max_work`)
     procs            processes (fork) for the searches
     keep_partitions  keep the pedigrees' partitions in the block results (memory)
     search_kw        passed to `search.search_block` (delta, beam, eps_cand, temperature,
@@ -1442,10 +1479,12 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
     skw_base = dict(search_kw)
     if 'max_expand' in skw_base:
         block_max_expand = skw_base.pop('max_expand')
-    kw_block = dict(skw_base, max_expand=block_max_expand, time_limit=block_time_limit,
-                    depth=depth, min_gap=min_gap)
-    kw_win = dict(skw_base, max_expand=window_max_expand, time_limit=window_time_limit,
-                  depth=depth, min_gap=min_gap)
+    if 'max_work' in skw_base:
+        block_max_work = skw_base.pop('max_work')
+    kw_block = dict(skw_base, max_expand=block_max_expand, max_work=block_max_work,
+                    time_limit=block_time_limit, depth=depth, min_gap=min_gap)
+    kw_win = dict(skw_base, max_expand=window_max_expand, max_work=window_max_work,
+                  time_limit=window_time_limit, depth=depth, min_gap=min_gap)
     if not keep_partitions:
         kw_block['_drop_partitions'] = True
     if multiway is not None:
@@ -1569,9 +1608,10 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                         post[r] = out['pair_post'][r]
                         method[r] = _WINDOW
                         windowed.append(r)
-                windows.append({k: out[k] for k in ('people', 'uncertain', 'expanded', 'seconds',
-                                                     'approximate', 'hit_max_expand',
-                                                     'hit_time_limit', 'residual')}
+                windows.append({k: out[k] for k in ('people', 'uncertain', 'expanded', 'work',
+                                                     'seconds', 'approximate', 'hit_max_expand',
+                                                     'hit_max_work', 'hit_time_limit',
+                                                     'stop_reason', 'residual')}
                                | {'targets': len(trs), 'round': rnd})
                 rp, pd_ = np.asarray(cur_L2.rep), cur_res.data
                 sp = {(int(min(x, y)), int(max(x, y))) for x, y in
@@ -1620,6 +1660,8 @@ def infer_pedigrees_dense(L2, res, *, max_people=DEFAULT_MAX_PEOPLE,
                                'window_time_limit': window_time_limit,
                                'block_max_expand': block_max_expand,
                                'window_max_expand': window_max_expand,
+                               'block_max_work': block_max_work,
+                               'window_max_work': window_max_work,
                                'procs': int(procs),
                                'seconds': time.perf_counter() - t_all,
                                'density': dens,

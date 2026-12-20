@@ -1654,6 +1654,8 @@ def infer_pedigrees(L2, res, mw, *, blocks=None, delta=Se.DEFAULT_DELTA,
         skw = dict(search_kw)
         if 'time_limit' in skw:
             kw.setdefault('block_time_limit', skw.pop('time_limit'))
+        if 'max_expand' in skw:
+            kw.setdefault('block_max_expand', skw.pop('max_expand'))
         L3 = Dn.infer_pedigrees_dense(
             L2, res, blocks=blocks, verbose=verbose,
             multiway={'mw': mw, 'mode': mode, 'delta': delta, 'search_delta': search_delta,

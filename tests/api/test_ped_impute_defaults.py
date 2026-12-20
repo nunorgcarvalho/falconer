@@ -60,8 +60,12 @@ def test_driver_arguments():
         MW.infer_pedigrees(L2, res, None, driver='other')
     with pytest.raises(ValueError):
         MW.infer_pedigrees(L2, res, None, max_people=10)        # a plain-driver option
-    L3 = MW.infer_pedigrees(L2, res, None, time_limit=7.0)
+    L3 = MW.infer_pedigrees(L2, res, None, time_limit=7.0, max_expand=123,
+                            dense_kw={'window_max_expand': 45, 'window_time_limit': 9.0})
     assert L3.params['dense']['block_time_limit'] == 7.0
+    assert L3.params['dense']['window_time_limit'] == 9.0
+    assert L3.params['dense']['block_max_expand'] == 123
+    assert L3.params['dense']['window_max_expand'] == 45
     # blocks= restricts the dense driver too
     none = MW.infer_pedigrees(L2, res, None, blocks=[])
     assert none.method_counts()['layer1'] == res.post.shape[0]
@@ -164,3 +168,74 @@ def test_density_of_layer1_with_the_distant_class():
     res, L2, b = TD._aunt()
     r = D.density(res, layer2=L2)
     assert r.n == L2.n and r.R3 > 0
+
+
+def test_procs_determinism_under_max_expand():
+    """With a fixed max_expand and a generous safety wall-clock limit, procs=1 and procs>1
+    produce bit-identical Layer 3 search results and assembled output tables, including on
+    blocks truncated by max_expand (which remain flagged approximate)."""
+    import test_ped_impute_search as TS
+    from falconer.ped_impute import pairs as Pa, skeleton as Sk
+
+    # Build 4 independent blocks: 2 harder 5-person blocks (hit max_expand=6) and 2 small
+    # blocks (finish exact under max_expand=6).
+    sex = [0, 1, 1, 0, 0,  0, 1, 1, 0, 0,  1, 0, 1,  1, 0, 0, 1]
+    by = [1945, 1953, 1986, 1994, 1973,
+          1946, 1952, 1985, 1993, 1974,
+          1960, 1958, 1957,
+          1990, 1962, TS.NAN, TS.NAN]
+    pairs = [
+        # block A (5 people, hits max_expand=6)
+        (0, 2, TS.FS_NOSEG), (0, 3, TS.SECOND), (1, 2, TS.FS_NOSEG), (1, 3, TS.FS_NOSEG),
+        (2, 4, TS.SECOND),
+        # block B (5 people, hits max_expand=6)
+        (5, 7, TS.FS_NOSEG), (5, 8, TS.SECOND), (6, 7, TS.FS_NOSEG), (6, 8, TS.FS_NOSEG),
+        (7, 9, TS.SECOND),
+        # block C (3 people, exact)
+        (10, 11, '1C'), (10, 12, '1C'),
+        (11, 12, {'ibd1': 0.4, 'ibd2': 0.0016, 'n_seg_merged': 36}),
+        # block D (4 people, exact)
+        (13, 14, TS.PAR), (13, 15, TS.SECOND), (14, 15, TS.FS_NOSEG), (13, 16, TS.SECOND),
+    ]
+    inp = TS.make_input(sex, by, pairs, n_extra=20)
+    res = Pa.infer_pairs(inp, learn=False)
+    L2 = Sk.build(res, inp.individuals)
+
+    dkw_base = {'block_time_limit': 300.0, 'window_time_limit': 300.0}
+    L3_1 = MW.infer_pedigrees(L2, res, None, max_expand=6, dense_kw={**dkw_base, 'procs': 1})
+    r_1 = O.assemble(res, L2, L3_1, individuals=inp.individuals)
+
+    # Confirm both exact and max_expand-truncated blocks are exercised without hitting time cap
+    n_hit_me = sum(1 for br in L3_1.blocks.values() if br.stats['hit_max_expand'])
+    n_exact = sum(1 for br in L3_1.blocks.values() if not br.approximate)
+    n_hit_tl = sum(1 for br in L3_1.blocks.values() if br.stats['hit_time_limit'])
+    assert n_hit_me >= 2 and n_exact >= 1 and n_hit_tl == 0
+    assert r_1.blocks['approximate'].sum() == n_hit_me
+
+    for procs in (2, 4):
+        L3_p = MW.infer_pedigrees(L2, res, None, max_expand=6,
+                                  dense_kw={**dkw_base, 'procs': procs})
+        r_p = O.assemble(res, L2, L3_p, individuals=inp.individuals)
+        assert np.array_equal(L3_1.post, L3_p.post)
+        assert np.array_equal(L3_1.blended_post(), L3_p.blended_post())
+        assert np.array_equal(L3_1.searched, L3_p.searched)
+        assert np.array_equal(L3_1.method, L3_p.method)
+        assert set(L3_1.blocks) == set(L3_p.blocks)
+        for bid in L3_1.blocks:
+            b1, bp = L3_1.blocks[bid], L3_p.blocks[bid]
+            assert b1.approximate == bp.approximate
+            assert b1.residual == bp.residual
+            for k in ('expanded', 'applied', 'generated', 'deduplicated', 'complete',
+                      'kept', 'pruned_beam', 'hit_max_expand', 'hit_time_limit'):
+                assert b1.stats[k] == bp.stats[k]
+            assert len(b1.hypotheses) == len(bp.hypotheses)
+            for h1, hp in zip(b1.hypotheses, bp.hypotheses):
+                assert h1.log_score == hp.log_score
+                assert h1.p == hp.p
+                assert h1.types == hp.types
+                assert h1.partition.canonical_key() == hp.partition.canonical_key()
+        for tname in ('pairs', 'pedigree_weights', 'blocks', 'components'):
+            t1, tp = getattr(r_1, tname), getattr(r_p, tname)
+            for col in t1:
+                a1, ap = np.asarray(t1[col]), np.asarray(tp[col])
+                assert np.array_equal(a1, ap, equal_nan=(a1.dtype.kind == 'f'))

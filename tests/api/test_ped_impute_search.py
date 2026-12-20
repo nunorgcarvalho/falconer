@@ -564,6 +564,26 @@ def test_joint_ages_match_the_pair_form():
     assert abs(lr - want) < 1e-7
 
 
+def test_max_expand_sets_approximate_well_below_time_limit():
+    """Hitting max_expand flags the block approximate and records hit_max_expand=True
+    with hit_time_limit=False even when elapsed wall time is far below time_limit;
+    max_expand=None disables the expansion cap."""
+    res, L2, b = case([0, 1, 1, 0, 0], [1945, 1953, 1986, 1994, 1973],
+                      [(0, 2, FS_NOSEG), (0, 3, SECOND), (1, 2, FS_NOSEG), (1, 3, FS_NOSEG),
+                       (2, 4, SECOND)], n_extra=10)
+    br = Se.search_block(L2, res, b, max_expand=5, time_limit=300.0)
+    assert br.approximate is True
+    assert br.stats['expanded'] == 5
+    assert br.stats['hit_max_expand'] is True
+    assert br.stats['hit_time_limit'] is False
+    assert br.stats['seconds'] < 30.0
+    br_unlim = Se.search_block(L2, res, b, max_expand=None, time_limit=300.0)
+    assert br_unlim.approximate is False
+    assert br_unlim.stats['hit_max_expand'] is False
+    assert br_unlim.stats['hit_time_limit'] is False
+    assert br_unlim.stats['expanded'] > 5
+
+
 def test_infer_pedigrees_tables():
     inp = make_input([1, 0, 1, 0, 1], [1990, 1962, NAN, 1985, 1960],
                      [(0, 1, PAR), (0, 2, SECOND), (3, 4, PAR), (3, 0, THIRD)])

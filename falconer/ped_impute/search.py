@@ -182,8 +182,9 @@ from . import types as T
 
 __all__ = ['Layer3', 'BlockResult', 'Hypothesis', 'infer_pedigrees',
            'search_block', 'blend_posterior', 'DEFAULT_DELTA', 'DEFAULT_BEAM',
-           'DEFAULT_EPS_CAND', 'DEFAULT_PAIRWISE_WEIGHT', 'DEFAULT_PAIRWISE_WEIGHT_BLOCK',
-           'DEFAULT_PAIRWISE_WEIGHT_WINDOW', 'CAND_FLOOR', 'CAND_FLOOR_FAST']
+           'DEFAULT_EPS_CAND', 'DEFAULT_MAX_EXPAND', 'DEFAULT_PAIRWISE_WEIGHT',
+           'DEFAULT_PAIRWISE_WEIGHT_BLOCK', 'DEFAULT_PAIRWISE_WEIGHT_WINDOW',
+           'CAND_FLOOR', 'CAND_FLOOR_FAST']
 
 DEFAULT_DELTA = math.log(1000.0)
 DEFAULT_BEAM = 2000
@@ -1904,7 +1905,8 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
     root = S_.finish(S_.root())
     U = len(M.unc)
     stats = {'n_people': M.n, 'n_uncertain': U, 'expanded': 0, 'applied': 0, 'generated': 1,
-             'deduplicated': 0, 'complete': 0, 'pruned_beam': 0}
+             'deduplicated': 0, 'complete': 0, 'pruned_beam': 0,
+             'hit_max_expand': False, 'hit_time_limit': False}
     heap = [(-root.bound, 0, root)]
     counter = itertools.count(1)
     completes = []
@@ -1918,6 +1920,7 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
     left = []                             # discarded partial states (for a fallback)
     approximate = False
     beam = None if beam is None else int(beam)
+    max_expand = None if max_expand is None else int(max_expand)
     stopped = False
     while heap:
         nb, _, st = heapq.heappop(heap)
@@ -1927,6 +1930,13 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
             stopped = True
             break
         if isinstance(st, _Pending):            # build the children of one candidate type
+            if time_limit is not None and time.perf_counter() - t0 > time_limit:
+                out_mass.append(min(st.mass, st.bound))
+                left.append(st)
+                stats['hit_time_limit'] = True
+                approximate = True
+                stopped = True
+                break
             stats['applied'] += 1
             for c in S_.expand_code(st.parent, st.code):
                 stats['generated'] += 1
@@ -1950,10 +1960,14 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
             stats['pruned_beam'] += 1
             approximate = True
             continue
-        if stats['expanded'] >= max_expand or (time_limit is not None and
-                                               time.perf_counter() - t0 > time_limit):
+        hit_expand = max_expand is not None and stats['expanded'] >= max_expand
+        hit_time = (not hit_expand) and (time_limit is not None and
+                                         time.perf_counter() - t0 > time_limit)
+        if hit_expand or hit_time:
             out_mass.append(min(st.mass, st.bound))
             left.append(st)
+            stats['hit_max_expand'] = bool(hit_expand)
+            stats['hit_time_limit'] = bool(hit_time)
             approximate = True
             stopped = True
             break
@@ -2166,6 +2180,8 @@ class Layer3:
                 'seconds': q(sec), 'expanded': q(exp), 'residual': q(res_),
                 'n_pedigrees': q(nped),
                 'approximate': int(sum(b.approximate for b in br)),
+                'hit_max_expand': int(sum(bool(b.stats.get('hit_max_expand', False)) for b in br)),
+                'hit_time_limit': int(sum(bool(b.stats.get('hit_time_limit', False)) for b in br)),
                 'residual_over_1e-3': int((res_ > 1e-3).sum())}
 
 

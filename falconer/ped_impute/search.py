@@ -182,14 +182,15 @@ from . import types as T
 
 __all__ = ['Layer3', 'BlockResult', 'Hypothesis', 'infer_pedigrees',
            'search_block', 'blend_posterior', 'DEFAULT_DELTA', 'DEFAULT_BEAM',
-           'DEFAULT_EPS_CAND', 'DEFAULT_MAX_EXPAND', 'DEFAULT_PAIRWISE_WEIGHT',
-           'DEFAULT_PAIRWISE_WEIGHT_BLOCK', 'DEFAULT_PAIRWISE_WEIGHT_WINDOW',
-           'CAND_FLOOR', 'CAND_FLOOR_FAST']
+           'DEFAULT_EPS_CAND', 'DEFAULT_MAX_EXPAND', 'DEFAULT_MAX_WORK',
+           'DEFAULT_PAIRWISE_WEIGHT', 'DEFAULT_PAIRWISE_WEIGHT_BLOCK',
+           'DEFAULT_PAIRWISE_WEIGHT_WINDOW', 'CAND_FLOOR', 'CAND_FLOOR_FAST']
 
 DEFAULT_DELTA = math.log(1000.0)
 DEFAULT_BEAM = 2000
 DEFAULT_EPS_CAND = 1e-3
 DEFAULT_MAX_EXPAND = 5000
+DEFAULT_MAX_WORK = 50000
 #: Weight of layer 1 in the reported pair marginals (module notes, `blend_posterior`).
 DEFAULT_PAIRWISE_WEIGHT = 0.5
 #: Source-stratified calibration defaults (PED-A2): exact blocks vs windowed pairs.
@@ -578,6 +579,7 @@ class _Model:
         self._V = {}
         self._gens = {}
         self._age_cache = {}
+        self.n_age_misses = 0
         self.root_cx = set()
 
     def generators_screened(self, a, b, code):
@@ -874,6 +876,7 @@ class _Model:
         cached = self._age_cache.get(sig)
         if cached is not None:
             return cached
+        self.n_age_misses += 1
         val = A.joint_log_density(q.mother, q.father, q.sex, nodes, self.year[p_idx],
                                   self.ages, obs_var=self.obs_var[p_idx],
                                   h_mean=self.h_mean, h_var=self.h_var, group=group)
@@ -1878,8 +1881,9 @@ def _greedy_seed(S_, root, U):
 
 def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEAM,
                  eps_cand=DEFAULT_EPS_CAND, cand_floor=CAND_FLOOR, temperature=1.0,
-                 max_expand=DEFAULT_MAX_EXPAND, time_limit=None, birth_year_sd=None,
-                 implied_gain=False, depth=Sl.DEFAULT_DEPTH, min_gap=Sl.DEFAULT_MIN_GAP):
+                 max_expand=DEFAULT_MAX_EXPAND, max_work=DEFAULT_MAX_WORK, time_limit=None,
+                 birth_year_sd=None, implied_gain=False, depth=Sl.DEFAULT_DEPTH,
+                 min_gap=Sl.DEFAULT_MIN_GAP):
     """Best-first search of block b (module notes).  Returns a `BlockResult`.
 
     rows        the layer-1 rows inside the block (default: found from L2)
@@ -1889,7 +1893,8 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
     eps_cand    candidate types of an uncertain pair hold 1 - eps_cand of its layer-1 mass
                 (0: every explicit type with positive mass)
     temperature T of section 2.5 (default 1)
-    max_expand, time_limit   overall limits (the block is then flagged approximate)
+    max_expand, max_work, time_limit   overall limits (the block is then flagged approximate);
+                `max_work` bounds exact integer work `generated + n_age_misses`
     implied_gain  a wider residual estimate that also counts, for a pair decided distant, the
                 mass of a type outside its candidates (reachable only by implication; the
                 bound always credits it)
@@ -1905,35 +1910,48 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
     root = S_.finish(S_.root())
     U = len(M.unc)
     stats = {'n_people': M.n, 'n_uncertain': U, 'expanded': 0, 'applied': 0, 'generated': 1,
-             'deduplicated': 0, 'complete': 0, 'pruned_beam': 0,
-             'hit_max_expand': False, 'hit_time_limit': False}
+             'n_age_misses': 0, 'work': 0, 'deduplicated': 0, 'complete': 0, 'pruned_beam': 0,
+             'hit_max_expand': False, 'hit_max_work': False, 'hit_time_limit': False,
+             'stop_reason': 'exact'}
     heap = [(-root.bound, 0, root)]
     counter = itertools.count(1)
     completes = []
     seed = _greedy_seed(S_, root, U) if (U > 0 and not math.isinf(stop)) else None
     best = seed.score if seed is not None else -np.inf
+    # Discard pruned states immediately once a complete hypothesis is guaranteed (by `_greedy_seed`
+    # or once `completes` is non-empty); otherwise track only the single highest-score fallback.
+    need_left = seed is None
+    best_left = None
+    if not need_left:
+        root = None
     seen = [set() for _ in range(U + 1)]
-    seen[0].add(root.key)
+    seen[0].add(heap[0][2].key)
     S_.seen = seen
     expanded = [0] * (U + 1)
     out_mass = []
-    left = []                             # discarded partial states (for a fallback)
     approximate = False
     beam = None if beam is None else int(beam)
     max_expand = None if max_expand is None else int(max_expand)
+    max_work = None if max_work is None else int(max_work)
     stopped = False
     while heap:
         nb, _, st = heapq.heappop(heap)
         if -nb < best - stop:
             out_mass.append(min(st.mass, st.bound))
-            left.append(st)
+            if need_left and (best_left is None or st.score > best_left.score):
+                best_left = st
             stopped = True
             break
         if isinstance(st, _Pending):            # build the children of one candidate type
-            if time_limit is not None and time.perf_counter() - t0 > time_limit:
+            hit_work = max_work is not None and (stats['generated'] + M.n_age_misses) >= max_work
+            hit_time = (not hit_work) and (time_limit is not None and
+                                           time.perf_counter() - t0 > time_limit)
+            if hit_work or hit_time:
                 out_mass.append(min(st.mass, st.bound))
-                left.append(st)
-                stats['hit_time_limit'] = True
+                if need_left and (best_left is None or st.score > best_left.score):
+                    best_left = st
+                stats['hit_max_work'] = bool(hit_work)
+                stats['hit_time_limit'] = bool(hit_time)
                 approximate = True
                 stopped = True
                 break
@@ -1946,26 +1964,44 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
                 seen[c.depth].add(c.key)
                 if c.bound < best - stop:
                     out_mass.append(min(c.mass, c.bound))
-                    left.append(c)
+                    if need_left and (best_left is None or c.score > best_left.score):
+                        best_left = c
                     continue
                 heapq.heappush(heap, (-c.bound, next(counter), c))
             continue
         if st.depth == U:
             completes.append(st)
-            best = max(best, st.score)
+            if need_left:
+                need_left = False
+                best_left = None
+                root = None
+            if st.score > best:
+                best = st.score
+                if not math.isinf(stop):
+                    floor = best - stop
+                    for cs in completes:
+                        if cs.P is not None and cs.score < floor:
+                            cs.P = None
+                            cs.rel = None
+                            cs.ages = None
+                            cs.masks = None
             continue
         if beam is not None and expanded[st.depth] >= beam:
             out_mass.append(min(st.mass, st.bound))
-            left.append(st)
+            if need_left and (best_left is None or st.score > best_left.score):
+                best_left = st
             stats['pruned_beam'] += 1
             approximate = True
             continue
-        hit_expand = max_expand is not None and stats['expanded'] >= max_expand
-        hit_time = (not hit_expand) and (time_limit is not None and
-                                         time.perf_counter() - t0 > time_limit)
-        if hit_expand or hit_time:
+        hit_work = max_work is not None and (stats['generated'] + M.n_age_misses) >= max_work
+        hit_expand = (not hit_work) and (max_expand is not None and stats['expanded'] >= max_expand)
+        hit_time = (not hit_work and not hit_expand) and (
+            time_limit is not None and time.perf_counter() - t0 > time_limit)
+        if hit_work or hit_expand or hit_time:
             out_mass.append(min(st.mass, st.bound))
-            left.append(st)
+            if need_left and (best_left is None or st.score > best_left.score):
+                best_left = st
+            stats['hit_max_work'] = bool(hit_work)
             stats['hit_max_expand'] = bool(hit_expand)
             stats['hit_time_limit'] = bool(hit_time)
             approximate = True
@@ -1982,34 +2018,63 @@ def search_block(L2, res, b, *, rows=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEA
             seen[c.depth].add(c.key)
             if c.bound < best - stop:
                 out_mass.append(min(c.mass, c.bound))
-                left.append(c)
+                if need_left and (best_left is None or c.score > best_left.score):
+                    best_left = c
                 continue
             heapq.heappush(heap, (-c.bound, next(counter), c))
         for p in pend:
             if p.bound < best - stop:
                 out_mass.append(min(p.mass, p.bound))
-                left.append(p)
+                if need_left and (best_left is None or p.score > best_left.score):
+                    best_left = p
                 continue
             heapq.heappush(heap, (-p.bound, next(counter), p))
+    st = states = pend = c = p = None
     if stopped:
         out_mass.extend(min(s.mass, s.bound) for _, _, s in heap)
-        left.extend(s for _, _, s in heap)
+        if need_left:
+            for _, _, s in heap:
+                if best_left is None or s.score > best_left.score:
+                    best_left = s
+    heap.clear()
     if seed is not None and seed.key not in {s.key for s in completes}:
         # the seed set the pruning floor (`best`), so it is kept even when the search stopped
         # early (beam, max_expand, time_limit) before reaching it again
         completes.append(seed)
     if not completes:                     # complete the best state left with distant choices
-        st = max(left, key=lambda s: s.score) if left else root
+        st = best_left if best_left is not None else root
+        best_left = None
         if isinstance(st, _Pending):
             st = st.parent
         while st.depth < U:
             st = S_.expand(st)[0][0]          # the implied or the distant child
         completes.append(st)
         approximate = True
+    best_left = None
+    root = None
     stats['complete'] = len(completes)
     stats['image_cut'] = S_.image_cut
     stats['deduplicated'] += S_.n_dup
+    stats['n_age_misses'] = int(M.n_age_misses)
+    stats['work'] = int(stats['generated'] + M.n_age_misses)
     approximate |= S_.image_cut
+    if stats['hit_max_work']:
+        stats['stop_reason'] = 'max_work'
+    elif stats['hit_max_expand']:
+        stats['stop_reason'] = 'max_expand'
+    elif stats['hit_time_limit']:
+        stats['stop_reason'] = 'time_limit'
+    elif stats['pruned_beam'] > 0:
+        stats['stop_reason'] = 'beam'
+    elif S_.image_cut:
+        stats['stop_reason'] = 'image_cut'
+    elif approximate:
+        stats['stop_reason'] = 'fallback'
+    else:
+        stats['stop_reason'] = 'exact'
+    S_.ccache.clear()
+    S_.seen = None
+    seen.clear()
     lse = _lse1d(out_mass) if out_mass else -np.inf
     stats['seconds'] = time.perf_counter() - t0
     return _assemble(M, completes, lse, approximate, stats, delta)
@@ -2171,24 +2236,26 @@ class Layer3:
             return {'n_blocks': 0}
         sec = np.array([b.stats['seconds'] for b in br])
         exp = np.array([b.stats['expanded'] for b in br])
+        wrk = np.array([b.stats.get('work', 0) for b in br])
         res_ = np.array([b.residual for b in br])
         nped = np.array([b.n_pedigrees for b in br])
 
         def q(x):
             return {str(k): float(np.quantile(x, k)) for k in (0.5, 0.9, 0.99, 1.0)}
         return {'n_blocks': len(br), 'seconds_total': float(sec.sum()),
-                'seconds': q(sec), 'expanded': q(exp), 'residual': q(res_),
+                'seconds': q(sec), 'expanded': q(exp), 'work': q(wrk), 'residual': q(res_),
                 'n_pedigrees': q(nped),
                 'approximate': int(sum(b.approximate for b in br)),
                 'hit_max_expand': int(sum(bool(b.stats.get('hit_max_expand', False)) for b in br)),
+                'hit_max_work': int(sum(bool(b.stats.get('hit_max_work', False)) for b in br)),
                 'hit_time_limit': int(sum(bool(b.stats.get('hit_time_limit', False)) for b in br)),
                 'residual_over_1e-3': int((res_ > 1e-3).sum())}
 
 
 def infer_pedigrees(L2, res, *, blocks=None, delta=DEFAULT_DELTA, beam=DEFAULT_BEAM,
                     eps_cand=DEFAULT_EPS_CAND, cand_floor=CAND_FLOOR, temperature=1.0,
-                    max_expand=DEFAULT_MAX_EXPAND, time_limit=None, max_people=None,
-                    birth_year_sd=None, verbose=False):
+                    max_expand=DEFAULT_MAX_EXPAND, max_work=DEFAULT_MAX_WORK, time_limit=None,
+                    max_people=None, birth_year_sd=None, verbose=False):
     """Layer 3 over the blocks of layer 2 (module notes).
 
     L2          skeleton.Layer2;  res  the pairs.PairResult it was built from
@@ -2208,7 +2275,7 @@ def infer_pedigrees(L2, res, *, blocks=None, delta=DEFAULT_DELTA, beam=DEFAULT_B
             continue
         br = search_block(L2, res, b, rows=rows_by.get(b, []), delta=delta, beam=beam,
                           eps_cand=eps_cand, cand_floor=cand_floor, temperature=temperature,
-                          max_expand=max_expand, time_limit=time_limit,
+                          max_expand=max_expand, max_work=max_work, time_limit=time_limit,
                           birth_year_sd=birth_year_sd)
         br.__dict__.pop('_model', None)    # the scoring model holds L2, res and caches
         out[b] = br
@@ -2223,6 +2290,6 @@ def infer_pedigrees(L2, res, *, blocks=None, delta=DEFAULT_DELTA, beam=DEFAULT_B
     return Layer3(blocks=out, post=post, searched=searched,
                   params={'delta': delta, 'beam': beam, 'eps_cand': eps_cand,
                           'cand_floor': cand_floor, 'temperature': temperature,
-                          'max_expand': max_expand, 'time_limit': time_limit,
-                          'max_people': max_people},
+                          'max_expand': max_expand, 'max_work': max_work,
+                          'time_limit': time_limit, 'max_people': max_people},
                   _res=res, _L2=L2)
